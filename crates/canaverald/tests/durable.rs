@@ -700,6 +700,7 @@ async fn flat_store_is_refused_without_provisioning() {
     let work = WorkingDirectory::new();
     let state = work.path().join("state");
     std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     let database = state.join("state.sqlite3");
     for flat_file in [&database, &state.join("state.sqlite3-wal")] {
         std::fs::write(flat_file, b"old development store").unwrap();
@@ -829,6 +830,87 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     let mut daemon = Daemon::from_child(start_control(0, 0)).await;
     daemon.login(&control).await;
     let endpoint = daemon.enrolment.unwrap().to_string();
+    let nodes = daemon.cli(&control, &["node", "list"]).await;
+    let local = &nodes["items"][0];
+    let local_id = local["id"].as_str().unwrap();
+    let version = local["version"].as_u64().unwrap().to_string();
+    let renamed = daemon
+        .cli(
+            &control,
+            &[
+                "node",
+                "update",
+                local_id,
+                "--version",
+                &version,
+                "--name",
+                "Control fixture",
+            ],
+        )
+        .await;
+    assert_eq!(renamed["name"], "Control fixture");
+    let version = renamed["version"].as_u64().unwrap().to_string();
+    let identity = daemon
+        .cli(
+            &control,
+            &[
+                "node",
+                "identity",
+                local_id,
+                "--version",
+                &version,
+                "--mesh-public-key",
+                "control-fixture-mesh",
+                "--endpoint",
+                &endpoint,
+            ],
+        )
+        .await;
+    assert_eq!(
+        identity["cluster"]["identity"]["endpoints"],
+        json!([endpoint])
+    );
+
+    let defaults = daemon.cli(&control, &["node-defaults", "show"]).await;
+    let roles = control.path().join("roles.json");
+    let budgets = control.path().join("budgets.json");
+    std::fs::write(&roles, defaults["roles"].to_string()).unwrap();
+    std::fs::write(&budgets, defaults["budgets"].to_string()).unwrap();
+    let version = defaults["version"].as_u64().unwrap().to_string();
+    let updated = daemon
+        .cli(
+            &control,
+            &[
+                "node-defaults",
+                "update",
+                "--version",
+                &version,
+                "--roles-file",
+                roles.to_str().unwrap(),
+                "--budgets-file",
+                budgets.to_str().unwrap(),
+            ],
+        )
+        .await;
+    assert_eq!(updated["roles"], defaults["roles"]);
+    assert_eq!(updated["budgets"], defaults["budgets"]);
+
+    let revoked = daemon
+        .cli(&control, &["join-token", "create", "--endpoint", &endpoint])
+        .await;
+    let token_id = revoked["joinToken"]["id"].as_str().unwrap();
+    let version = revoked["joinToken"]["version"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    daemon
+        .cli(
+            &control,
+            &["join-token", "revoke", token_id, "--version", &version],
+        )
+        .await;
+    let revoked_list = daemon.cli(&control, &["join-token", "list"]).await;
+    assert_eq!(revoked_list["items"][0]["state"], "revoked");
     let offer = daemon
         .cli(&control, &["join-token", "create", "--endpoint", &endpoint])
         .await;
@@ -884,7 +966,11 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     let pending: Value = serde_json::from_str(&pending_file).unwrap();
     assert_eq!(pending["phase"]["state"], "pending");
     let list = daemon.cli(&control, &["join-token", "list"]).await;
-    assert_eq!(list["items"][0]["state"], "available");
+    assert!(list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| { entry["id"] == offer["joinToken"]["id"] && entry["state"] == "available" }));
     std::fs::write(&offer_path, text).unwrap();
     let joined = timeout(TIMEOUT, join().output()).await.unwrap().unwrap();
     assert!(
@@ -976,5 +1062,101 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
         .await;
     let removed = daemon.cli(&control, &["node", "show", node_id]).await;
     assert_eq!(removed["cluster"]["state"], "removed");
+    daemon.stop("-TERM").await;
+}
+
+#[tokio::test]
+async fn daemon_configuration_applies_transport_limits() {
+    let work = WorkingDirectory::new();
+    for (name, value) in [
+        ("max_connections", 0),
+        ("max_connections_per_prefix", 0),
+        ("max_watch_streams", 0),
+        ("max_watches_per_principal", 0),
+        ("watch_ping_seconds", 0),
+        ("watch_missed_pongs", 0),
+    ] {
+        for from_file in [true, false] {
+            let config = if from_file {
+                json!({name: value})
+            } else {
+                json!({})
+            };
+            std::fs::write(&work.config, config.to_string()).unwrap();
+            let mut command = Daemon::command(&work, 0);
+            if !from_file {
+                command.args([format!("--{}", name.replace('_', "-")), value.to_string()]);
+            }
+            let output = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+            assert!(!output.status.success(), "{name} from_file={from_file}");
+            let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert!(
+                diagnostic
+                    .to_string()
+                    .contains("invalid connection, stream or request limits"),
+                "{name} from_file={from_file}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn enrolment_configuration_rejects_bad_intervals() {
+    let work = WorkingDirectory::new();
+    for (name, diagnostic) in [
+        (
+            "node_certificate_seconds",
+            "invalid node certificate lifetime",
+        ),
+        (
+            "node_renew_before_seconds",
+            "invalid node certificate renewal interval",
+        ),
+    ] {
+        for from_file in [true, false] {
+            std::fs::write(
+                &work.config,
+                if from_file {
+                    json!({name: 0})
+                } else {
+                    json!({})
+                }
+                .to_string(),
+            )
+            .unwrap();
+            let mut command = Daemon::command(&work, 0);
+            if !from_file {
+                command.args([format!("--{}", name.replace('_', "-")), "0".into()]);
+            }
+            let output = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+        }
+    }
+}
+
+#[tokio::test]
+async fn enrolment_bind_failure_keeps_control_plane_ready() {
+    let work = WorkingDirectory::new();
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = taken.local_addr().unwrap();
+    let child = Daemon::command(&work, 0)
+        .args(["--enrolment-bind", &address.to_string()])
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon::from_child(child).await;
+    daemon.login(&work).await;
+    assert!(daemon.cli(&work, &["node", "list"]).await["items"][0]["id"].is_string());
+    drop(taken);
+    timeout(TIMEOUT, async {
+        loop {
+            if tokio::net::TcpStream::connect(address).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("enrolment never rebound its listener");
     daemon.stop("-TERM").await;
 }

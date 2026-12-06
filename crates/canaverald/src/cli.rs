@@ -519,3 +519,29 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     };
     Ok(Some(result))
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn subcommand_inventory() {
+        fn collect(command: &clap::Command, prefix: &str, paths: &mut Vec<String>) {
+            for subcommand in command.get_subcommands() {
+                let name = subcommand.get_name();
+                let path = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix} {name}")
+                };
+                collect(subcommand, &path, paths);
+                paths.push(path);
+            }
+        }
+
+        let command = super::Args::command();
+        let mut paths = Vec::new();
+        collect(&command, "", &mut paths);
+        println!("CORE_CLI_SUBCOMMANDS={}", serde_json::json!(paths));
+    }
+}

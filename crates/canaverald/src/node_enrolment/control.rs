@@ -23,7 +23,7 @@ const CA_FILE: &str = "control-ca.json";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Authority {
+struct Authority {
     node: NodeActor,
     installation: Uuid,
     certificate: PublicControlCa,
@@ -32,6 +32,7 @@ pub(crate) struct Authority {
 
 struct Cluster {
     installation_id: Uuid,
+    revision: u64,
     nodes: Vec<Node>,
 }
 
@@ -52,17 +53,48 @@ impl Cluster {
         certificate: &CertificateDer<'_>,
     ) -> Result<(SubjectId, String), Failure> {
         let (subject, key, _) = decode_claim(certificate)?;
+        self.check_identity(subject, &key)?;
+        Ok((subject, key))
+    }
+
+    fn check_identity(&self, subject: SubjectId, key: &str) -> Result<(), Failure> {
         if subject.installation_id != self.installation_id
             || !self.nodes.iter().any(|node| {
                 node.id == subject.node_id
                     && node.cluster.state == NodeState::Active
                     && node.cluster.incarnation == subject.incarnation
-                    && node.cluster.identity.enrolment_public_key.as_deref() == Some(&key)
+                    && node.cluster.identity.enrolment_public_key.as_deref() == Some(key)
             })
         {
             return Err(Failure::Api(ErrorCode::InvalidCredentials));
         }
-        Ok((subject, key))
+        Ok(())
+    }
+
+    fn trust(&self) -> Trust {
+        let mut endpoints = Vec::new();
+        for node in self.nodes.iter().filter(|node| {
+            node.cluster.state == NodeState::Active
+                && node.cluster.roles.control
+                && node.cluster.control_ca.is_some()
+        }) {
+            for endpoint in &node.cluster.identity.endpoints {
+                if let Ok(address) = endpoint.parse::<SocketAddr>() {
+                    if address.port() != 0
+                        && !address.ip().is_unspecified()
+                        && !endpoints.contains(&address)
+                        && endpoints.len() < 16
+                    {
+                        endpoints.push(address);
+                    }
+                }
+            }
+        }
+        Trust {
+            revision: self.revision,
+            authorities: self.authorities(),
+            endpoints,
+        }
     }
     fn client_verifier(&self) -> Result<Arc<dyn ClientCertVerifier>, Failure> {
         WebPkiClientVerifier::builder_with_provider(
@@ -94,6 +126,7 @@ async fn cluster(store: &impl Store) -> Result<Cluster, Failure> {
     };
     Ok(Cluster {
         installation_id,
+        revision: reply.cursor.0,
         nodes,
     })
 }
@@ -124,7 +157,7 @@ async fn propose(
     }
 }
 
-pub(crate) async fn control_identity(
+async fn control_identity(
     store: &SqliteStore,
     directory: &Path,
     enabled: bool,
@@ -240,7 +273,17 @@ impl Authority {
         public_key: &impl PublicKeyData,
         lifetime: u64,
     ) -> Result<Issued, Failure> {
-        let mut params = leaf_params(lifetime)?;
+        self.issue_at(subject, public_key, lifetime, now())
+    }
+
+    fn issue_at(
+        &self,
+        subject: SubjectId,
+        public_key: &impl PublicKeyData,
+        lifetime: u64,
+        issued_at: u64,
+    ) -> Result<Issued, Failure> {
+        let mut params = leaf_params(lifetime, issued_at)?;
         params.subject_alt_names = vec![SanType::URI(
             subject.uri().try_into().map_err(|_| crypto_error())?,
         )];
@@ -257,9 +300,9 @@ impl Authority {
         })
     }
 
-    fn listener(&self, cluster: Arc<Cluster>) -> Result<tokio_rustls::TlsAcceptor, Failure> {
+    fn server_key(&self) -> Result<Arc<rustls::sign::CertifiedKey>, Failure> {
         let key = key()?;
-        let mut params = leaf_params(3600)?;
+        let mut params = leaf_params(3600, now())?;
         params.subject_alt_names = vec![SanType::DnsName(
             SERVER_NAME.try_into().map_err(|_| crypto_error())?,
         )];
@@ -267,31 +310,38 @@ impl Authority {
         let server = params
             .signed_by(&key, &self.issuer()?)
             .map_err(|_| crypto_error())?;
+        rustls::sign::CertifiedKey::from_der(vec![server.der().clone()], pkcs8(&key), &provider())
+            .map(Arc::new)
+            .map_err(|_| crypto_error())
+    }
+
+    fn listener(
+        cluster: Arc<Cluster>,
+        key: Arc<rustls::sign::CertifiedKey>,
+    ) -> Result<tokio_rustls::TlsAcceptor, Failure> {
         let webpki = cluster.client_verifier()?;
         let verifier = Arc::new(Verifier { webpki, cluster });
         let mut config = rustls::ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| crypto_error())?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(vec![server.der().clone()], pkcs8(&key))
-            .map_err(|_| crypto_error())?;
+            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
         // Never allow resumption to bypass a fresh revocation check.
         config.send_tls13_tickets = 0;
         Ok(Arc::new(config).into())
     }
 }
 
-fn leaf_params(seconds: u64) -> Result<CertificateParams, Failure> {
+fn leaf_params(seconds: u64, now: u64) -> Result<CertificateParams, Failure> {
     use ring::rand::SecureRandom;
     let mut params = CertificateParams::default();
-    let now = now();
     let mut serial = [0; 20];
     ring::rand::SystemRandom::new()
         .fill(&mut serial)
         .map_err(|_| crypto_error())?;
     serial[0] = (serial[0] & 0x7f) | 1;
     params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
-    params.not_before = certificate_time(now.saturating_sub(60))?;
+    params.not_before = certificate_time(now.saturating_sub(CLOCK_SKEW_SECONDS))?;
     params.not_after = certificate_time(now + seconds)?;
     params.is_ca = IsCa::ExplicitNoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -353,27 +403,87 @@ impl ClientCertVerifier for Verifier {
     }
 }
 
+pub(crate) struct Listener {
+    address: Option<SocketAddr>,
+    socket: Option<TcpListener>,
+    retry_at: Instant,
+    #[cfg(test)]
+    fail_once: bool,
+}
+
+impl Listener {
+    pub(crate) fn new(address: Option<SocketAddr>) -> Self {
+        Self {
+            address,
+            socket: None,
+            retry_at: Instant::now(),
+            #[cfg(test)]
+            fail_once: false,
+        }
+    }
+
+    pub(crate) async fn bind(&mut self) {
+        if let (None, Some(address)) = (&self.socket, self.address) {
+            match TcpListener::bind(address).await {
+                Ok(socket) => {
+                    if let Ok(address) = socket.local_addr() {
+                        tracing::info!(%address, "node enrolment listening");
+                    }
+                    self.socket = Some(socket);
+                }
+                Err(error) => tracing::warn!(kind = ?error.kind(), "node enrolment bind failed"),
+            }
+        }
+    }
+
+    async fn accept(&mut self) -> Option<(TcpStream, SocketAddr)> {
+        tokio::time::sleep_until(self.retry_at).await;
+        let socket = self.socket.as_ref()?;
+        #[cfg(test)]
+        let result = if std::mem::take(&mut self.fail_once) {
+            Err(std::io::ErrorKind::ConnectionAborted.into())
+        } else {
+            socket.accept().await
+        };
+        #[cfg(not(test))]
+        let result = socket.accept().await;
+        match result {
+            Ok(accepted) => Some(accepted),
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "node enrolment accept failed");
+                self.retry_at = Instant::now() + Duration::from_millis(100);
+                None
+            }
+        }
+    }
+}
+
 pub(crate) async fn listen(
-    listener: Option<TcpListener>,
+    mut listener: Listener,
     store: Arc<SqliteStore>,
     directory: &Path,
-    initial: Option<Authority>,
+    enabled: bool,
     lifetime: u64,
     signal: Option<ChangeSignal>,
     mut stop: tokio::sync::watch::Receiver<()>,
-) -> Result<(), Failure> {
-    let mut authority = initial.map(Arc::new);
-    let mut limits = Window::default();
-    let slots = Arc::new(Semaphore::new(32));
+) {
+    let mut authority = None::<Arc<Authority>>;
+    let mut server_key = None::<(Instant, Arc<rustls::sign::CertifiedKey>)>;
+    let mut snapshot = None::<(Arc<Cluster>, tokio_rustls::TlsAcceptor)>;
+    let limits = Arc::new(Admission::default());
+    let handshakes = Arc::new(Semaphore::new(32));
+    let members = Arc::new(Semaphore::new(512));
+    let visitors = Arc::new(Semaphore::new(16));
     let issuance = Arc::new(Mutex::new(()));
     let mut connections = JoinSet::new();
     let mut refresh = tokio::time::interval(Duration::from_secs(1));
     let mut changes = signal.as_ref().map(ChangeSignal::subscribe);
     loop {
         tokio::select! {
+            biased;
             _ = stop.changed() => {
                 connections.shutdown().await;
-                return Ok(());
+                return;
             }
             _ = async {
                 tokio::select! {
@@ -384,47 +494,141 @@ pub(crate) async fn listen(
                     } => {}
                 }
             } => {
-                let Ok(current) = cluster(&*store).await else { continue };
+                if enabled { listener.bind().await; }
+                let Ok(mut current) = cluster(&*store).await else {
+                    snapshot = None;
+                    continue;
+                };
                 let local = current.nodes.iter().find(|node| node.id == store.identity().node_id)
                     .filter(|node| node.cluster.roles.control && node.cluster.state == NodeState::Active);
                 let current_ca = local.and_then(|node| node.cluster.control_ca.as_ref());
-                if authority.as_ref().is_some_and(|ca| current_ca != Some(&ca.certificate)) {
+                if !enabled || authority.as_ref().is_some_and(|ca| current_ca != Some(&ca.certificate)) {
                     connections.shutdown().await;
                     authority = None;
-                    if local.is_none() {
-                        private_file::remove_durable(&directory.join(CA_FILE))
-                            .map_err(|_| super::local("could not destroy the local control CA"))?;
+                    server_key = None;
+                    snapshot = None;
+                }
+                if local.is_none() {
+                    let path = directory.join(CA_FILE);
+                    if path.symlink_metadata().is_ok() && private_file::remove_durable(&path).is_err() {
+                        tracing::error!("could not destroy the local control CA");
+                    }
+                } else if enabled && authority.is_none() {
+                    match control_identity(&store, directory, true, signal.as_ref()).await {
+                        Ok(Some(ca)) => {
+                            authority = Some(Arc::new(ca));
+                            let Ok(updated) = cluster(&*store).await else { continue };
+                            current = updated;
+                        }
+                        Ok(None) => {}
+                        Err(_) => tracing::error!("could not initialise the local control CA; retrying"),
                     }
                 }
-                if authority.is_none() && local.is_some() {
-                    authority = control_identity(&store, directory, true, signal.as_ref()).await?.map(Arc::new);
+                let Some(ca) = &authority else { continue };
+                if !current.authorities().contains(&ca.certificate) {
+                    snapshot = None;
+                    continue;
+                }
+                if server_key.as_ref().is_none_or(|(issued, _)| issued.elapsed() >= Duration::from_secs(1800)) {
+                    match ca.server_key() {
+                        Ok(key) => {
+                            server_key = Some((Instant::now(), key));
+                            snapshot = None;
+                        }
+                        Err(_) => {
+                            tracing::error!("could not issue the enrolment TLS server certificate; retrying");
+                            snapshot = None;
+                            continue;
+                        }
+                    }
+                }
+                if snapshot.as_ref().is_none_or(|(old, _)| old.revision != current.revision
+                    || old.installation_id != current.installation_id)
+                {
+                    let current = Arc::new(current);
+                    let (_, key) = server_key.as_ref().expect("server key cached");
+                    snapshot = Authority::listener(Arc::clone(&current), Arc::clone(key))
+                        .map(|acceptor| (current, acceptor))
+                        .map_err(|_| tracing::error!("could not prepare enrolment TLS trust; retrying")).ok();
                 }
             }
-            incoming = accept(listener.as_ref()), if authority.is_some() => {
-                let (stream, peer) = incoming?;
-                if !limits.take(peer.ip()) { continue; }
-                let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else { continue };
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            incoming = async {
+                let slot = Arc::clone(&handshakes).acquire_owned().await.expect("handshake pool open");
+                listener.accept().await.map(|connection| (connection, slot))
+            }, if snapshot.is_some() && listener.socket.is_some() => {
+                let Some(((stream, peer), slot)) = incoming else { continue; };
+                let (captured, acceptor) = snapshot.as_ref().expect("TLS snapshot cached").clone();
                 let store = Arc::clone(&store);
-                let authority = Arc::clone(authority.as_ref().expect("active control CA"));
+                let ca = Arc::clone(authority.as_ref().expect("active control CA"));
                 let issuance = Arc::clone(&issuance);
                 let signal = signal.clone();
+                let limits = Arc::clone(&limits);
+                let slots = [Arc::clone(&visitors), Arc::clone(&members)];
                 connections.spawn(async move {
-                    let _slot = slot;
-                    let _ = tokio::time::timeout(DEADLINE, connection(stream, &store, &authority, &issuance, lifetime, signal.as_ref())).await;
+                    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+                    drop(slot);
+                    let Ok(Ok(stream)) = tls else { return; };
+                    let authenticated = stream.get_ref().1.peer_certificates().is_some();
+                    let Ok(_slot) = Arc::clone(&slots[usize::from(authenticated)]).try_acquire_owned() else { return };
+                    let services = Services { store: &store, ca: &ca, issuance: &issuance, lifetime, signal: signal.as_ref(), limits: &limits };
+                    let _ = tokio::time::timeout(DEADLINE - HANDSHAKE_TIMEOUT, connection(stream, peer, &captured, services)).await;
                 });
             }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
 }
 
-async fn accept(listener: Option<&TcpListener>) -> Result<(TcpStream, SocketAddr), Failure> {
-    match listener {
-        Some(listener) => listener
-            .accept()
-            .await
-            .map_err(|_| local("node enrolment listener failed")),
-        None => std::future::pending().await,
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Admission {
+    joins: std::sync::Mutex<Window>,
+    members: std::sync::Mutex<MemberWindow>,
+}
+
+struct MemberWindow {
+    start: Instant,
+    calls: BTreeMap<Uuid, u8>,
+}
+
+impl Default for MemberWindow {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            calls: BTreeMap::new(),
+        }
+    }
+}
+
+impl MemberWindow {
+    fn take(&mut self, node: Uuid, now: Instant) -> bool {
+        if now.duration_since(self.start) >= MIN_HEARTBEAT {
+            self.start = now;
+            self.calls.clear();
+        }
+        let count = self.calls.entry(node).or_default();
+        // One normal heartbeat per window, with room for recovery and retries.
+        if *count >= 8 {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+impl Admission {
+    fn member(&self, node: Uuid) -> Result<(), Failure> {
+        if self
+            .members
+            .lock()
+            .expect("member budget")
+            .take(node, Instant::now())
+        {
+            Ok(())
+        } else {
+            Err(Failure::Api(ErrorCode::RateLimited))
+        }
     }
 }
 
@@ -475,46 +679,84 @@ impl Window {
     }
 }
 
-async fn connection(
-    stream: TcpStream,
-    store: &SqliteStore,
-    ca: &Authority,
-    issuance: &Mutex<()>,
+#[derive(Clone, Copy)]
+struct Services<'a> {
+    store: &'a SqliteStore,
+    ca: &'a Authority,
+    issuance: &'a Mutex<()>,
     lifetime: u64,
-    signal: Option<&ChangeSignal>,
+    signal: Option<&'a ChangeSignal>,
+    limits: &'a Admission,
+}
+
+async fn connection(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    peer_addr: SocketAddr,
+    captured: &Cluster,
+    services: Services<'_>,
 ) -> Result<(), Failure> {
-    let captured = Arc::new(cluster(store).await?);
-    if !captured.authorities().contains(&ca.certificate) {
-        return Err(crypto_error());
-    }
-    let mut stream = ca
-        .listener(captured)?
-        .accept(stream)
-        .await
-        .map_err(|_| crypto_error())?;
+    let Services {
+        store,
+        ca,
+        issuance,
+        lifetime,
+        signal,
+        limits,
+    } = services;
     let (_, tls) = stream.get_ref();
     let peer = tls.peer_certificates().map(<[_]>::to_vec);
     let exporter = tls
         .export_keying_material([0; 32], EXPORTER, None)
         .map_err(|_| crypto_error())?;
     let request = read_frame(&mut stream, REQUEST_LIMIT).await?;
-    let result = match request {
+    let result = match &request {
         Request::Enrol { .. } if peer.is_none() => {
-            let _enrolment = issuance.lock().await;
-            enrol(store, ca, signal, exporter, request, lifetime)
-                .await
-                .map(Some)
+            let admitted = limits
+                .joins
+                .lock()
+                .expect("join budget")
+                .take(peer_addr.ip());
+            if admitted {
+                let _enrolment = issuance.lock().await;
+                enrol(store, ca, signal, exporter, request, lifetime)
+                    .await
+                    .map(Some)
+            } else {
+                Err(Failure::Api(ErrorCode::RateLimited))
+            }
         }
-        Request::Report { inventory, renew } => match peer {
-            Some(leaf) => report(store, ca, signal, leaf, inventory, renew, lifetime).await,
-            None => Err(Failure::Api(ErrorCode::InvalidCredentials)),
-        },
+        Request::Reanchor {
+            subject,
+            csr,
+            proof,
+        } if peer.is_none() => reanchor(
+            captured,
+            store,
+            ca,
+            limits,
+            ReanchorClaim {
+                subject: *subject,
+                csr,
+                proof,
+                input: request.proof_bytes(&exporter)?,
+            },
+            lifetime,
+        )
+        .await
+        .map(Some),
+        Request::Report { inventory, renew } => {
+            if let Some(chain) = peer {
+                report(services, chain, inventory.clone(), *renew).await
+            } else {
+                Err(Failure::Api(ErrorCode::InvalidCredentials))
+            }
+        }
         _ => Err(Failure::Api(ErrorCode::InvalidCredentials)),
     };
     let reply = match result {
         Ok(certificate) => Reply::Accepted {
             certificate,
-            authorities: cluster(store).await?.authorities(),
+            trust: cluster(store).await?.trust(),
         },
         Err(Failure::Api(code)) => Reply::Rejected { code },
         Err(_) => Reply::Rejected {
@@ -522,6 +764,33 @@ async fn connection(
         },
     };
     write_frame(&mut stream, &reply, REPLY_LIMIT).await
+}
+
+struct ReanchorClaim<'a> {
+    subject: SubjectId,
+    csr: &'a str,
+    proof: &'a str,
+    input: [u8; 64],
+}
+
+async fn reanchor(
+    captured: &Cluster,
+    store: &SqliteStore,
+    ca: &Authority,
+    limits: &Admission,
+    claim: ReanchorClaim<'_>,
+    lifetime: u64,
+) -> Result<Issued, Failure> {
+    let key = verify_csr(&claim.input, claim.subject.node_id, claim.csr, claim.proof)?;
+    let enrolled = public_key(&key);
+    captured.check_identity(claim.subject, &enrolled)?;
+    limits.member(claim.subject.node_id)?;
+    let current = cluster(store).await?;
+    current.check_identity(claim.subject, &enrolled)?;
+    if !current.authorities().contains(&ca.certificate) {
+        return Err(crypto_error());
+    }
+    ca.issue(claim.subject, &key, lifetime)
 }
 
 async fn enrol(
@@ -532,6 +801,7 @@ async fn enrol(
     request: Request,
     lifetime: u64,
 ) -> Result<Issued, Failure> {
+    let input = request.proof_bytes(&exporter)?;
     let Request::Enrol {
         installation_id,
         operation_id,
@@ -550,7 +820,7 @@ async fn enrol(
     if installation_id != ca.installation {
         return Err(crypto_error());
     }
-    let key = verify_csr(&exporter, node_id, &csr, &proof)?;
+    let key = verify_csr(&input, node_id, &csr, &proof)?;
     let signing_key = public_key(&key);
     let verifier = CredentialKind::Join
         .verifier(&token)
@@ -579,6 +849,10 @@ async fn enrol(
     let Applied::Resource(Resource::Node(record)) = outcome else {
         return Err(crypto_error());
     };
+    #[cfg(test)]
+    if record.cluster.state == NodeState::Joining {
+        crash_boundary("consumed");
+    }
     let current = cluster(store).await?;
     if !current.authorities().contains(&ca.certificate) {
         return Err(crypto_error());
@@ -627,22 +901,30 @@ async fn enrol(
             }),
         )
         .await?;
+        #[cfg(test)]
+        crash_boundary("activated");
     }
     Ok(issued)
 }
 
 async fn report(
-    store: &SqliteStore,
-    ca: &Authority,
-    signal: Option<&ChangeSignal>,
+    services: Services<'_>,
     chain: Vec<CertificateDer<'_>>,
     inventory: NodeInventory,
     renew: bool,
-    lifetime: u64,
 ) -> Result<Option<Issued>, Failure> {
+    let Services {
+        store,
+        ca,
+        signal,
+        limits,
+        lifetime,
+        ..
+    } = services;
     let current = cluster(store).await?;
     let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
     let (subject, key) = current.authenticate(leaf)?;
+    limits.member(subject.node_id)?;
     current
         .client_verifier()?
         .verify_client_cert(leaf, intermediates, UnixTime::now())
@@ -672,6 +954,10 @@ async fn report(
 }
 
 #[cfg(test)]
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::node_enrolment::member::{connect, exchange};
@@ -694,6 +980,33 @@ mod tests {
         assert!(!limiter.take("2001:db8:0:2::1".parse().unwrap()));
     }
 
+    #[test]
+    fn member_budgets_are_independent_of_join_prefixes_and_other_nodes() {
+        let mut joins = Window::default();
+        let prefix = "192.0.2.1".parse().unwrap();
+        for _ in 0..30 {
+            assert!(joins.take(prefix));
+        }
+        assert!(!joins.take(prefix));
+
+        let mut members = MemberWindow::default();
+        let start = members.start;
+        // All 254 usable addresses in one /24, even at the target 5 s heartbeat.
+        for round in 0..12 {
+            let tick = start + MIN_HEARTBEAT * round;
+            for node in 1..=254 {
+                assert!(members.take(Uuid::from_u128(node), tick));
+            }
+        }
+        let end = members.start;
+        for _ in 1..8 {
+            assert!(members.take(Uuid::from_u128(1), end));
+        }
+        assert!(!members.take(Uuid::from_u128(1), end));
+        assert!(members.take(Uuid::from_u128(2), end));
+        assert!(members.take(Uuid::from_u128(1), end + REPORT_INTERVAL));
+    }
+
     fn operation(fingerprint: &[u8]) -> Option<Operation> {
         Some(Operation {
             id: Uuid::new_v4(),
@@ -704,7 +1017,6 @@ mod tests {
     async fn test_listener(
         store: &Arc<SqliteStore>,
         directory: &Path,
-        authority: Authority,
     ) -> (
         SocketAddr,
         tokio::sync::watch::Sender<()>,
@@ -717,16 +1029,19 @@ mod tests {
         let directory = directory.to_owned();
         let transport = tokio::spawn(async move {
             listen(
-                Some(listener),
+                Listener {
+                    socket: Some(listener),
+                    fail_once: true,
+                    ..Listener::new(None)
+                },
                 store,
                 &directory,
-                Some(authority),
+                true,
                 600,
                 None,
                 receiver,
             )
-            .await
-            .unwrap();
+            .await;
         });
         (endpoint, stop, transport)
     }
@@ -759,34 +1074,22 @@ mod tests {
             .await
             .unwrap(),
         );
-        let authority = control_identity(&store, directory, true, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let (endpoint, stop, transport) = test_listener(&store, directory, authority).await;
+        let (endpoint, stop, transport) = test_listener(&store, directory).await;
         (store, endpoint, stop, transport)
     }
 
-    #[tokio::test]
-    async fn tls_enrolment_recovers_lost_reply_and_rejects_other_claims() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = temp.path().join("store.sqlite3");
+    pub(super) async fn fixture(directory: &Path, db: &Path) -> (Arc<SqliteStore>, Actor) {
         let store = Arc::new(
-            SqliteStore::create(&db, canaveral_store::OpenOptions::default())
+            SqliteStore::create(db, canaveral_store::OpenOptions::default())
                 .await
                 .unwrap(),
         );
-        let installed = store.identity();
-        let loaded = canaverald::initialise_durable(
-            &store,
-            temp.path(),
-            "Fixture",
-            "Control",
-            false,
-            |_| Ok(()),
-        )
-        .await
-        .unwrap();
+        let loaded =
+            canaverald::initialise_durable(&store, directory, "Fixture", "Control", false, |_| {
+                Ok(())
+            })
+            .await
+            .unwrap();
         let bootstrap = CredentialKind::Setup
             .verifier(&loaded.setup_credential.unwrap())
             .unwrap();
@@ -823,6 +1126,101 @@ mod tests {
         .await
         .unwrap();
         let operator = Actor::Session(operator_session);
+        (store, operator)
+    }
+
+    async fn alternate_authority(
+        store: &SqliteStore,
+        operator: Actor,
+        current: &Authority,
+        inventory: &NodeInventory,
+    ) -> Authority {
+        let token = CredentialKind::Join.generate().unwrap();
+        let verifier = CredentialKind::Join.verifier(&token).unwrap();
+        let ca = Authority::generate(
+            NodeActor {
+                node_id: Uuid::new_v4(),
+                incarnation: 1,
+            },
+            current.installation,
+        )
+        .unwrap();
+        propose(
+            store,
+            None,
+            operator,
+            Mutation::CreateJoinToken {
+                id: Uuid::new_v4(),
+                verifier,
+                ttl_seconds: None,
+                name: None,
+                roles: Some(NodeRoles {
+                    control: true,
+                    ..NodeRoles::default()
+                }),
+            },
+            operation(b"second control token"),
+        )
+        .await
+        .unwrap();
+        propose(
+            store,
+            None,
+            Actor::Join(verifier),
+            Mutation::EnrolNode {
+                node_id: ca.node.node_id,
+                previous_incarnation: None,
+                name: "Second control".into(),
+                inventory: inventory.clone(),
+                mesh_public_key: "second-control-mesh".into(),
+                enrolment_public_key: None,
+                endpoints: vec![],
+            },
+            operation(b"second control enrol"),
+        )
+        .await
+        .unwrap();
+        propose(
+            store,
+            None,
+            Actor::Node(current.node),
+            Mutation::ActivateNode {
+                node: ca.node,
+                certificate_fingerprint: "second-control-leaf".into(),
+                certificate_issuer: ControlCaIssuer {
+                    node_id: current.node.node_id,
+                    ca_fingerprint: current.certificate.fingerprint().to_owned(),
+                },
+                control_ca: Some(ca.certificate.clone()),
+            },
+            operation(b"activate second control"),
+        )
+        .await
+        .unwrap();
+        ca
+    }
+
+    fn reanchor_request(
+        tls: &rustls::ClientConnection,
+        subject: SubjectId,
+        key: &KeyPair,
+    ) -> Request {
+        let exporter = tls.export_keying_material([0; 32], EXPORTER, None).unwrap();
+        let mut request = Request::Reanchor {
+            subject,
+            csr: STANDARD.encode(csr(key, subject.node_id).unwrap()),
+            proof: String::new(),
+        };
+        request.sign(&exporter, key).unwrap();
+        request
+    }
+
+    #[tokio::test]
+    async fn tls_enrolment_recovers_lost_reply_and_rejects_other_claims() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("store.sqlite3");
+        let (store, operator) = fixture(temp.path(), &db).await;
+        let installed = store.identity();
         let token = CredentialKind::Join.generate().unwrap();
         let token_id = Uuid::new_v4();
         propose(
@@ -895,7 +1293,7 @@ mod tests {
         assert_ne!(unpublished.certificate, authority.certificate);
         let trusted = vec![authority.certificate.clone()];
         let private_value = authority.private_key.clone();
-        let (endpoint, stop, transport) = test_listener(&store, temp.path(), authority).await;
+        let (endpoint, stop, transport) = test_listener(&store, temp.path()).await;
 
         let other_ca = {
             let key = key().unwrap();
@@ -920,7 +1318,7 @@ mod tests {
             |tls: &rustls::ClientConnection, key: &KeyPair, csr_for: Uuid, token: &str| {
                 let exporter = tls.export_keying_material([0; 32], EXPORTER, None).unwrap();
                 let request = csr(key, csr_for).unwrap();
-                Request::Enrol {
+                let mut message = Request::Enrol {
                     installation_id: installed.installation_id,
                     node_id,
                     operation_id: op,
@@ -929,9 +1327,11 @@ mod tests {
                     inventory: inventory.clone(),
                     mesh_public_key: "fixture-mesh".into(),
                     token: token.to_owned(),
-                    proof: STANDARD.encode(key.sign(&proof_input(&exporter, &request)).unwrap()),
+                    proof: String::new(),
                     csr: STANDARD.encode(request),
-                }
+                };
+                message.sign(&exporter, key).unwrap();
+                message
             };
         let unknown = CredentialKind::Join.generate().unwrap();
         let refusal = serde_json::to_vec(&Reply::Rejected {
@@ -964,6 +1364,23 @@ mod tests {
         assert!(matches!(
             err,
             Some(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+        let captured = connect(&[endpoint], &trusted, None).await.unwrap();
+        let claim = request(captured.get_ref().1, &original_key, node_id, &token);
+        drop(captured);
+        let mut different_session = connect(&[endpoint], &trusted, None).await.unwrap();
+        assert!(matches!(
+            exchange(&mut different_session, &claim).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+        let mut altered = connect(&[endpoint], &trusted, None).await.unwrap();
+        let mut claim = request(altered.get_ref().1, &original_key, node_id, &token);
+        if let Request::Enrol { name, .. } = &mut claim {
+            name.push_str(" changed");
+        }
+        assert!(matches!(
+            exchange(&mut altered, &claim).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
         ));
 
         // Simulate a process stopping after consuming the token and before
@@ -1031,7 +1448,7 @@ mod tests {
         let replay = request(retry.get_ref().1, &original_key, node_id, &token);
         let (issued, bundle) = exchange(&mut retry, &replay).await.unwrap();
         let issued = issued.unwrap();
-        assert_eq!(bundle, trusted);
+        assert_eq!(bundle.authorities, trusted);
         let active = cluster(&*store)
             .await
             .unwrap()
@@ -1064,6 +1481,116 @@ mod tests {
         let control_authority = load::<Authority>(&temp.path().join(CA_FILE))
             .unwrap()
             .unwrap();
+        let expired_leaf = control_authority
+            .issue_at(issued.subject, &original_key, 60, now() - 120)
+            .unwrap();
+        let expired_state = tempfile::tempdir().unwrap();
+        assert_eq!(
+            recover_fixture(
+                expired_state.path(),
+                endpoint,
+                trusted.clone(),
+                &original_key,
+                expired_leaf
+            )
+            .await,
+            trusted
+        );
+
+        let alternate = alternate_authority(&store, operator, &control_authority, &inventory).await;
+        let old_leaf = alternate.issue(issued.subject, &original_key, 600).unwrap();
+        let with_alternate = vec![alternate.certificate.clone(), trusted[0].clone()];
+        let old_node = cluster(&*store)
+            .await
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == alternate.node.node_id)
+            .unwrap();
+        let Outcome::V1(removed) = store
+            .propose(Command::V2(CommandV2 {
+                actor: operator,
+                operation: operation(b"remove issuing control"),
+                at: now(),
+                if_match: Some(old_node.version),
+                mutation: Mutation::RemoveNode {
+                    node: alternate.node,
+                    force: false,
+                },
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(removed, Applied::Empty));
+        let changed_state = tempfile::tempdir().unwrap();
+        assert_eq!(
+            recover_fixture(
+                changed_state.path(),
+                endpoint,
+                with_alternate,
+                &original_key,
+                old_leaf
+            )
+            .await,
+            trusted
+        );
+
+        for (subject, key) in [
+            (
+                SubjectId {
+                    incarnation: issued.subject.incarnation + 1,
+                    ..issued.subject
+                },
+                &original_key,
+            ),
+            (issued.subject, &different_key),
+        ] {
+            let mut connection = connect(&[endpoint], &trusted, None).await.unwrap();
+            let claim = reanchor_request(connection.get_ref().1, subject, key);
+            assert!(matches!(
+                exchange(&mut connection, &claim).await,
+                Err(Failure::Api(ErrorCode::InvalidCredentials))
+            ));
+        }
+
+        let mut saturated = false;
+        for _ in 0..31 {
+            let mut connection = connect(&[endpoint], &trusted, None).await.unwrap();
+            let claim = request(connection.get_ref().1, &original_key, node_id, &unknown);
+            match exchange(&mut connection, &claim).await {
+                Err(Failure::Api(ErrorCode::RateLimited)) => {
+                    saturated = true;
+                    break;
+                }
+                Err(Failure::Api(ErrorCode::InvalidCredentials)) => {}
+                _ => panic!("unexpected admission result for an invalid credential"),
+            }
+        }
+        assert!(saturated, "join prefix never reached its admission limit");
+
+        let unauthenticated =
+            futures_util::future::join_all((0..32).map(|_| TcpStream::connect(endpoint)))
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        tokio::time::timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(4), async {
+            let mut member = connect(&[endpoint], &trusted, Some((&original_key, &issued)))
+                .await
+                .unwrap();
+            exchange(
+                &mut member,
+                &Request::Report {
+                    inventory: inventory.clone(),
+                    renew: false,
+                },
+            )
+            .await
+            .unwrap();
+        })
+        .await
+        .expect("pre-authentication sockets delayed a member report");
+        drop(unauthenticated);
+
         let snapshot = Arc::new(cluster(&*store).await.unwrap());
         let verifier = Verifier {
             webpki: snapshot.client_verifier().unwrap(),
@@ -1076,6 +1603,12 @@ mod tests {
         let (_, _, expires) = decode_claim(&presented).unwrap();
         let after = UnixTime::since_unix_epoch(Duration::from_secs(expires + 1));
         assert!(verifier.verify_client_cert(&presented, &[], after).is_err());
+        let before =
+            UnixTime::since_unix_epoch(Duration::from_secs(expires - 600 - CLOCK_SKEW_SECONDS - 1));
+        let too_early = verifier
+            .verify_client_cert(&presented, &[], before)
+            .unwrap_err();
+        assert!(super::super::member::certificate_diagnostic(&too_early).is_some());
         for subject in [
             SubjectId {
                 installation_id: Uuid::new_v4(),
@@ -1134,6 +1667,36 @@ mod tests {
         slow.write_u32(100).await.unwrap();
         slow.write_all(b"{").await.unwrap();
         slow.flush().await.unwrap();
+        let mut pre_rotation = connect(&[endpoint], &trusted, Some((&original_key, &issued)))
+            .await
+            .unwrap();
+        assert_eq!(
+            mtls.get_ref().1.peer_certificates(),
+            pre_rotation.get_ref().1.peer_certificates(),
+            "trust changes should not reissue the cached TLS server certificate"
+        );
+        propose(
+            &*store,
+            None,
+            Actor::Node(control_authority.node),
+            Mutation::ReplaceNodeEnrolmentKey {
+                node: issued.subject.actor(),
+                previous_key: public_key(&original_key),
+                replacement_key: public_key(&different_key),
+            },
+            operation(b"replace member key"),
+        )
+        .await
+        .unwrap();
+        assert!(exchange(
+            &mut pre_rotation,
+            &Request::Report {
+                inventory: inventory.clone(),
+                renew: false
+            }
+        )
+        .await
+        .is_err());
         let Outcome::V1(applied) = store
             .propose(Command::V2(CommandV2 {
                 actor: operator,
@@ -1157,6 +1720,12 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(applied, Applied::Empty));
+        let mut refused_anchor = connect(&[endpoint], &trusted, None).await.unwrap();
+        let claim = reanchor_request(refused_anchor.get_ref().1, issued.subject, &different_key);
+        assert!(matches!(
+            exchange(&mut refused_anchor, &claim).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
         if let Ok(mut refused) =
             connect(&[endpoint], &trusted, Some((&original_key, &issued))).await
         {

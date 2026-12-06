@@ -224,12 +224,25 @@ certificates and SHA-256 DER fingerprints), and the one-time `token`.
 Node messages use four-byte big-endian lengths followed by UTF-8 JSON.
 The joining client authenticates the server with the pinned authorities
 before sending the token. It sends a PKCS#10 request and a P-256 signature
-over the TLS 1.3 exporter and CSR hash. The control node validates the
+over the TLS 1.3 exporter and the SHA-256 hash of the JSON request with its
+proof field empty. This covers the CSR and all claim fields. The control node validates the
 claim in the domain, activates it once and returns a node certificate
 and the current public trust bundle. Inventory and renewal use the
 enrolled certificate with mutual TLS. Fresh connections verify the
 current bundle and node record. The control node does not enable TLS
-resumption for enrolment or member connections.
+resumption for enrolment or member connections. The listener caches its
+server certificate and trust snapshot, rebuilds the trust view on committed
+changes, and checks committed identity again before accepting a report.
+
+A member whose certificate expired or whose issuer was removed opens
+server-authenticated TLS using an authority it already pins. A
+`reanchor` request includes the installation, node and incarnation, a
+CSR for the enrolled signing key, and the same exporter-bound request
+proof. The control node checks the active record and returns a fresh
+certificate and trust view. If the member cannot authenticate any
+reachable control node using a stored authority, the operator must
+restore access to an already trusted control or remove the node and
+issue a new offer for re-enrolment in a fresh state directory.
 
 Control CA keys and member signing keys use ECDSA P-256 from the daemon's
 ring provider. The control CA has zero subordinate CA depth. Member leaves
@@ -239,8 +252,19 @@ be used. Members request renewal two hours early to tolerate interruptions.
 Set `--node-certificate-seconds` on the control daemon and
 `--node-renew-before-seconds` on members to override those defaults.
 Set the renewal window below the configured lifetime for normal operation.
-The listener uses eight-second connection deadlines, a 16 KiB request
-limit, at most 32 concurrent connections, and per-prefix and global limits.
+Keep clocks synchronised within 60 seconds. A certificate outside its
+validity interval produces a clock-synchronisation diagnostic.
+
+The listener permits up to 32 simultaneous TLS handshakes with a two-second
+deadline, followed by up to six seconds for a 16 KiB request and 128 KiB
+reply. The post-handshake pools allow 16 visitors and 512 authenticated
+members. Join requests have a per-minute budget of 30 per IPv4 /24 or
+IPv6 /64 and 512 across all sources. Reports and valid re-anchoring
+requests share a separate budget of eight per node per five seconds.
+The inventory interval is 15 seconds. A flood can still exhaust the
+shared TCP backlog or handshake bandwidth before authentication.
+Enrolment bind, accept and local CA failures are retried independently
+of the tenant API.
 
 Private keys stay in owner-only files with mode 0600. The control node
 keeps `control-ca.json` in the state directory and publishes only the
@@ -250,15 +274,26 @@ committed change. The member persists `node-enrolment.json` before making
 the first request and atomically replaces it on activation and renewal.
 The pending record has a stable operation ID, node ID and key. It carries
 no copy of the token. Only one daemon or join operation can own the state
-directory at a time.
+directory at a time. The daemon checks the state directory and its parents
+for trusted ownership and refuses symlink traversal through the data tree.
+Whole-directory backups include private keys. Exclude `control-ca.json`,
+`node-enrolment.json` and any protected join offer or bootstrap credential
+files from backups intended to contain cluster state only.
 
 Replication can read the current installation ID, node records and
 trusted public CA entries with `QueryKind::LocalCluster`. A
 `ChangeSignal::subscribe()` receiver marks the trust view stale after a
 committed change. Use the persisted local identity and replace TLS roots
-from a fresh snapshot before a new connection. The inventory transport
-does this per connection and also replaces the member's saved trust bundle
-after a successful contact. Store replication, workload recovery, setting
+from a fresh snapshot before a new connection. A contact returns the
+trust bundle and advertised endpoints from the same committed snapshot.
+The member persists the committed change-stream cursor as its trust revision.
+It rejects older revisions, conflicting bundles at the same revision, and
+updates without any overlap with its existing pins. It uses committed
+control endpoints when advertised and keeps its existing endpoints otherwise.
+A compromised former control can still claim a high revision and invent
+a bundle with one overlapping CA. Replication must provide quorum-backed
+proof of the trust view before members can rely on these updates against
+a compromised signer. Store replication, workload recovery, setting
 up WireGuard, and the proof-authorized TLS key replacement exchange are
 separate. The domain supports deliberate replacement of the enrolled TLS
 key independently from ordinary renewal.

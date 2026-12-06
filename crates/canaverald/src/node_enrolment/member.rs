@@ -1,7 +1,7 @@
 use super::*;
 use clap::Args;
 use rustls::pki_types::ServerName;
-use std::path::PathBuf;
+use std::{os::unix::fs::MetadataExt, path::PathBuf};
 use tokio::net::TcpStream;
 
 #[derive(Args)]
@@ -23,18 +23,20 @@ pub(crate) struct Join {
     previous_incarnation: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemberState {
     installation_id: Uuid,
     node_id: Uuid,
     endpoints: Vec<SocketAddr>,
     authorities: Vec<PublicControlCa>,
+    #[serde(default)]
+    bundle_revision: u64,
     private_key: String,
     phase: Phase,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum Phase {
     Pending {
@@ -60,9 +62,19 @@ impl MemberState {
 }
 
 pub(crate) fn lock_state(directory: &Path) -> Result<std::fs::File, Failure> {
-    private_file::private_dir(directory).map_err(|_| local("could not create state directory"))?;
+    private_file::private_state_dir(directory).map_err(|_| {
+        local("state directory must be private and use trusted, non-symlink parents")
+    })?;
     let lock = private_file::open_private(&directory.join("daemon-state.lock"), true)
         .map_err(|_| local("could not open daemon state lock"))?;
+    if lock
+        .metadata()
+        .map_err(|_| local("could not inspect daemon state lock"))?
+        .uid()
+        != rustix::process::geteuid().as_raw()
+    {
+        return Err(local("daemon state lock must belong to this user"));
+    }
     lock.try_lock()
         .map_err(|_| local("the daemon state directory is already in use"))?;
     Ok(lock)
@@ -121,6 +133,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
                 node_id: args.node_id.unwrap_or_else(Uuid::new_v4),
                 endpoints: offer.endpoints.clone(),
                 authorities: offer.authorities.clone(),
+                bundle_revision: 0,
                 private_key: STANDARD.encode(key()?.serialize_der()),
                 phase: Phase::Pending {
                     operation_id: Uuid::new_v4(),
@@ -133,6 +146,8 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
                 },
             };
             state.write(&directory, false)?;
+            #[cfg(test)]
+            crash_boundary("pending");
             state
         }
     };
@@ -154,31 +169,29 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
         .1
         .export_keying_material([0; 32], EXPORTER, None)
         .map_err(|_| crypto_error())?;
-    let proof = key
-        .sign(&proof_input(&exporter, &request))
-        .map_err(|_| crypto_error())?;
-    let (issued, bundle) = exchange(
-        &mut stream,
-        &Request::Enrol {
-            installation_id: state.installation_id,
-            node_id: state.node_id,
-            operation_id: *operation_id,
-            previous_incarnation: *previous_incarnation,
-            name: name.clone(),
-            inventory: inventory.clone(),
-            mesh_public_key: mesh_public_key.clone(),
-            token: offer.token,
-            csr: STANDARD.encode(request),
-            proof: STANDARD.encode(proof),
-        },
-    )
-    .await?;
+    let mut request = Request::Enrol {
+        installation_id: state.installation_id,
+        operation_id: *operation_id,
+        previous_incarnation: *previous_incarnation,
+        node_id: state.node_id,
+        name: name.clone(),
+        inventory: inventory.clone(),
+        mesh_public_key: mesh_public_key.clone(),
+        token: offer.token,
+        csr: STANDARD.encode(request),
+        proof: String::new(),
+    };
+    request.sign(&exporter, &key)?;
+    let (issued, trust) = exchange(&mut stream, &request).await?;
     let certificate = issued.ok_or_else(crypto_error)?;
     let subject = check_issued(&state, &key, &certificate, None)?.0;
     state.endpoints = offer.endpoints;
-    state.authorities = bundle;
+    state.authorities = offer.authorities;
+    state.update_trust(trust, Some(&certificate))?;
     state.phase = Phase::Active { certificate };
     state.write(&directory, true)?;
+    #[cfg(test)]
+    crash_boundary("certificate");
     Ok(
         serde_json::json!({"installationId": subject.installation_id, "nodeId": subject.node_id, "incarnation": subject.incarnation}),
     )
@@ -196,11 +209,135 @@ fn check_issued(
         || certificate.subject.uri() != subject.uri()
         || enrolled != public_key(key)
         || previous_incarnation.is_some_and(|prior| subject.incarnation != prior)
-        || expires <= now()
     {
         return Err(crypto_error());
     }
     Ok((subject, expires))
+}
+
+impl MemberState {
+    fn update_trust(&mut self, trust: Trust, issued: Option<&Issued>) -> Result<bool, Failure> {
+        if trust.revision < self.bundle_revision
+            || (trust.revision == self.bundle_revision
+                && (trust.authorities != self.authorities
+                    || (!trust.endpoints.is_empty() && trust.endpoints != self.endpoints)))
+        {
+            return Err(local(
+                "control node returned a stale or conflicting trust revision",
+            ));
+        }
+        if !self
+            .authorities
+            .iter()
+            .any(|ca| trust.authorities.contains(ca))
+        {
+            return Err(local(
+                "control node returned a trust bundle without a pinned authority",
+            ));
+        }
+        if let Some(issued) = issued {
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots(&trust.authorities)?),
+                provider(),
+            )
+            .build()
+            .map_err(|_| crypto_error())?;
+            verifier
+                .verify_client_cert(
+                    &leaf_der(&issued.certificate)?,
+                    &[],
+                    rustls::pki_types::UnixTime::now(),
+                )
+                .map_err(|error| certificate_diagnostic(&error).unwrap_or_else(crypto_error))?;
+        }
+        let changed = self.bundle_revision != trust.revision
+            || (!trust.endpoints.is_empty() && trust.endpoints != self.endpoints);
+        self.authorities = trust.authorities;
+        self.bundle_revision = trust.revision;
+        if !trust.endpoints.is_empty() {
+            self.endpoints = trust.endpoints;
+        }
+        Ok(changed)
+    }
+}
+
+async fn reanchor(
+    state: &MemberState,
+    key: &KeyPair,
+    subject: SubjectId,
+) -> Result<(Option<Issued>, Trust), Failure> {
+    let mut stream = connect(&state.endpoints, &state.authorities, None).await?;
+    let exporter = stream
+        .get_ref()
+        .1
+        .export_keying_material([0; 32], EXPORTER, None)
+        .map_err(|_| crypto_error())?;
+    let mut request = Request::Reanchor {
+        subject,
+        csr: STANDARD.encode(csr(key, subject.node_id)?),
+        proof: String::new(),
+    };
+    request.sign(&exporter, key)?;
+    let (certificate, trust) = exchange(&mut stream, &request).await?;
+    Ok((Some(certificate.ok_or_else(crypto_error)?), trust))
+}
+
+async fn contact(
+    state: &mut MemberState,
+    directory: &Path,
+    key: &KeyPair,
+    renew_before: u64,
+) -> Result<(), Failure> {
+    let Phase::Active { certificate } = &state.phase else {
+        return Err(crypto_error());
+    };
+    let (subject, expiry) = check_issued(state, key, certificate, None)?;
+    let now = now();
+    let result = if expiry <= now {
+        reanchor(state, key, subject).await
+    } else {
+        let inventory = canaverald::inventory(directory, true)
+            .await
+            .map_err(Failure::Api)?;
+        let report = async {
+            let mut stream = connect(
+                &state.endpoints,
+                &state.authorities,
+                Some((key, certificate)),
+            )
+            .await?;
+            exchange(
+                &mut stream,
+                &Request::Report {
+                    inventory,
+                    renew: expiry.saturating_sub(now) <= renew_before,
+                },
+            )
+            .await
+        };
+        match report.await {
+            Err(Failure::Api(code)) if code != ErrorCode::InvalidCredentials => {
+                Err(Failure::Api(code))
+            }
+            Err(_) => reanchor(state, key, subject).await,
+            ok => ok,
+        }
+    };
+    let (renewed, trust) = result?;
+    if let Some(certificate) = &renewed {
+        check_issued(state, key, certificate, Some(subject.incarnation))?;
+    }
+    let mut updated = state.clone();
+    let changed = updated.update_trust(trust, renewed.as_ref())?;
+    let rotated = renewed.is_some();
+    if let Some(certificate) = renewed {
+        updated.phase = Phase::Active { certificate };
+    }
+    if changed || rotated {
+        updated.write(directory, true)?;
+        *state = updated;
+    }
+    Ok(())
 }
 
 pub(crate) async fn run_member(
@@ -215,7 +352,7 @@ pub(crate) async fn run_member(
         ));
     }
     let key = key_from_base64(&state.private_key)?;
-    let mut interval = tokio::time::interval(Duration::from_secs(15));
+    let mut interval = tokio::time::interval(REPORT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(shutdown);
     let mut failed = false;
@@ -225,45 +362,15 @@ pub(crate) async fn run_member(
             _ = &mut shutdown => return Ok(()),
             _ = interval.tick() => {}
         }
-        let task = async {
-            let Phase::Active { certificate } = &state.phase else {
-                return Err(crypto_error());
-            };
-            let (subject, expiry) = check_issued(&state, &key, certificate, None)?;
-            let inventory = canaverald::inventory(directory, true)
-                .await
-                .map_err(Failure::Api)?;
-            let mut stream = connect(
-                &state.endpoints,
-                &state.authorities,
-                Some((&key, certificate)),
-            )
-            .await?;
-            let (renewed, authorities) = exchange(
-                &mut stream,
-                &Request::Report {
-                    inventory,
-                    renew: expiry.saturating_sub(now()) <= renew_before,
-                },
-            )
-            .await?;
-            let rotated = renewed.is_some();
-            if let Some(certificate) = renewed {
-                check_issued(&state, &key, &certificate, Some(subject.incarnation))?;
-                state.phase = Phase::Active { certificate };
-            }
-            if state.authorities != authorities || rotated {
-                state.authorities = authorities;
-                state.write(directory, true)?;
-            }
-            Ok::<(), Failure>(())
-        };
-        let success = tokio::select! {
+        let result = tokio::select! {
             _ = &mut shutdown => return Ok(()),
-            result = task => result.is_ok()
+            result = contact(&mut state, directory, &key, renew_before) => result
         };
-        if !success && !failed {
-            tracing::warn!("node inventory contact failed");
+        let success = result.is_ok();
+        if let Err(error) = result {
+            if !failed {
+                tracing::warn!(%error, "node inventory contact failed");
+            }
         }
         if success && !connected {
             tracing::info!("node inventory contact established");
@@ -273,6 +380,25 @@ pub(crate) async fn run_member(
         }
         failed = !success;
     }
+}
+
+pub(super) fn certificate_diagnostic(error: &rustls::Error) -> Option<Failure> {
+    use rustls::CertificateError::*;
+    match error {
+        rustls::Error::InvalidCertificate(
+            NotValidYet | NotValidYetContext { .. } | Expired | ExpiredContext { .. },
+        ) => Some(local(
+            "node TLS certificate is outside its validity interval; check clock synchronisation",
+        )),
+        _ => None,
+    }
+}
+
+fn handshake_error(error: &std::io::Error) -> Option<Failure> {
+    error
+        .get_ref()?
+        .downcast_ref::<rustls::Error>()
+        .and_then(certificate_diagnostic)
 }
 
 type Connection = tokio_rustls::client::TlsStream<TcpStream>;
@@ -295,8 +421,9 @@ pub(super) async fn connect(
     config.resumption = rustls::client::Resumption::disabled();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     tokio::time::timeout(DEADLINE, async {
+        let mut diagnostic = None;
         for endpoint in endpoints {
-            let result = tokio::time::timeout(Duration::from_secs(2), async {
+            let result = tokio::time::timeout(Duration::from_secs(4), async {
                 let stream = TcpStream::connect(endpoint)
                     .await
                     .map_err(|_| Failure::Network)?;
@@ -306,16 +433,18 @@ pub(super) async fn connect(
                         stream,
                     )
                     .await
-                    .map_err(|_| crypto_error())
+                    .map_err(|error| handshake_error(&error).unwrap_or(Failure::Network))
             })
             .await;
-            if let Ok(Ok(stream)) = result {
-                return Ok(stream);
+            match result {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(Failure::Local(message))) => diagnostic = Some(Failure::Local(message)),
+                _ => {}
             }
         }
-        Err(local(
-            "could not authenticate a control node with the configured trust bundle",
-        ))
+        Err(diagnostic.unwrap_or_else(|| {
+            local("could not authenticate a control node with the configured trust bundle")
+        }))
     })
     .await
     .map_err(|_| Failure::Network)?
@@ -324,20 +453,127 @@ pub(super) async fn connect(
 pub(super) async fn exchange(
     stream: &mut Connection,
     request: &Request,
-) -> Result<(Option<Issued>, Vec<PublicControlCa>), Failure> {
+) -> Result<(Option<Issued>, Trust), Failure> {
     tokio::time::timeout(DEADLINE, async {
         write_frame(stream, request, REQUEST_LIMIT).await?;
         match read_frame(stream, REPLY_LIMIT).await? {
             Reply::Rejected { code } => Err(Failure::Api(code)),
-            Reply::Accepted {
-                certificate,
-                authorities,
-            } => {
-                roots(&authorities)?;
-                Ok((certificate, authorities))
+            Reply::Accepted { certificate, trust } => {
+                roots(&trust.authorities)?;
+                if trust.endpoints.len() > 16
+                    || trust
+                        .endpoints
+                        .iter()
+                        .any(|address| address.port() == 0 || address.ip().is_unspecified())
+                {
+                    return Err(local("invalid committed enrolment endpoints"));
+                }
+                Ok((certificate, trust))
             }
         }
     })
     .await
     .map_err(|_| Failure::Network)?
+}
+
+#[cfg(test)]
+pub(super) async fn recover_fixture(
+    directory: &Path,
+    endpoint: SocketAddr,
+    authorities: Vec<PublicControlCa>,
+    key: &KeyPair,
+    certificate: Issued,
+) -> Vec<PublicControlCa> {
+    let subject = certificate.subject;
+    let mut state = MemberState {
+        installation_id: subject.installation_id,
+        node_id: subject.node_id,
+        endpoints: vec![endpoint],
+        authorities,
+        bundle_revision: 0,
+        private_key: STANDARD.encode(key.serialize_der()),
+        phase: Phase::Active { certificate },
+    };
+    state.write(directory, false).unwrap();
+    contact(&mut state, directory, key, RENEW_BEFORE_SECONDS)
+        .await
+        .unwrap();
+    let Phase::Active { certificate } = &MemberState::read(directory).unwrap().unwrap().phase
+    else {
+        panic!("member lost its active identity");
+    };
+    assert!(
+        check_issued(&state, key, certificate, Some(subject.incarnation))
+            .unwrap()
+            .1
+            > now()
+    );
+    state.authorities
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn authority() -> PublicControlCa {
+        let key = key().unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let certificate = params.self_signed(&key).unwrap();
+        PublicControlCa::from_base64(&STANDARD.encode(certificate.der())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn member_accepts_only_monotonic_overlapping_trust_and_updates_endpoints() {
+        let first = authority();
+        let survivor = authority();
+        let old_endpoint = "127.0.0.1:10100".parse().unwrap();
+        let new_endpoint = "127.0.0.1:10200".parse().unwrap();
+        let mut state = MemberState {
+            installation_id: Uuid::nil(),
+            node_id: Uuid::nil(),
+            endpoints: vec![old_endpoint],
+            authorities: vec![first.clone()],
+            bundle_revision: 10,
+            private_key: String::new(),
+            phase: Phase::Pending {
+                operation_id: Uuid::nil(),
+                previous_incarnation: None,
+                name: String::new(),
+                inventory: canaverald::inventory(Path::new("."), false).await.unwrap(),
+                mesh_public_key: String::new(),
+            },
+        };
+        let update = |revision, authorities| Trust {
+            revision,
+            authorities,
+            endpoints: vec![new_endpoint],
+        };
+        assert!(state
+            .update_trust(update(9, vec![first.clone()]), None)
+            .is_err());
+        assert!(state
+            .update_trust(update(10, vec![first.clone()]), None)
+            .is_err());
+        assert!(state
+            .update_trust(update(10, vec![first.clone(), survivor.clone()]), None)
+            .is_err());
+        assert!(state
+            .update_trust(update(11, vec![survivor.clone()]), None)
+            .is_err());
+        assert_eq!(state.endpoints, vec![old_endpoint]);
+        assert_eq!(state.bundle_revision, 10);
+        assert!(state
+            .update_trust(update(11, vec![first.clone(), survivor.clone()]), None)
+            .unwrap());
+        assert!(state
+            .update_trust(update(12, vec![survivor.clone()]), None)
+            .unwrap());
+        assert!(state
+            .update_trust(update(11, vec![first, survivor.clone()]), None)
+            .is_err());
+        assert_eq!(state.endpoints, vec![new_endpoint]);
+        assert_eq!(state.authorities, vec![survivor]);
+        assert_eq!(state.bundle_revision, 12);
+    }
 }

@@ -20,7 +20,9 @@ use uuid::Uuid;
 
 mod control;
 mod member;
-pub(crate) use control::{control_identity, listen};
+pub(crate) use control::{listen, Listener};
+#[cfg(test)]
+use member::recover_fixture;
 pub(crate) use member::{join, lock_state, run_member, Join, MemberState};
 
 const FILE: &str = "node-enrolment.json";
@@ -29,6 +31,9 @@ const EXPORTER: &[u8] = b"EXPORTER-Canaveral-Node-Enrolment-v1";
 const REQUEST_LIMIT: usize = 16 * 1024;
 const REPLY_LIMIT: usize = 128 * 1024;
 const DEADLINE: Duration = Duration::from_secs(8);
+const REPORT_INTERVAL: Duration = Duration::from_secs(15);
+const MIN_HEARTBEAT: Duration = Duration::from_secs(5);
+const CLOCK_SKEW_SECONDS: u64 = 60;
 pub(crate) const CERTIFICATE_SECONDS: u64 = 12 * 3600;
 pub(crate) const RENEW_BEFORE_SECONDS: u64 = 2 * 3600;
 
@@ -79,7 +84,7 @@ impl Offer {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubjectId {
     installation_id: Uuid,
@@ -103,7 +108,7 @@ impl SubjectId {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Enrol {
@@ -122,9 +127,38 @@ enum Request {
         inventory: NodeInventory,
         renew: bool,
     },
+    Reanchor {
+        subject: SubjectId,
+        csr: String,
+        proof: String,
+    },
 }
 
-#[derive(Serialize, Deserialize)]
+impl Request {
+    fn proof(&mut self) -> Result<&mut String, Failure> {
+        match self {
+            Self::Enrol { proof, .. } | Self::Reanchor { proof, .. } => Ok(proof),
+            Self::Report { .. } => Err(crypto_error()),
+        }
+    }
+
+    fn proof_bytes(&self, exporter: &[u8; 32]) -> Result<[u8; 64], Failure> {
+        let mut canonical = self.clone();
+        canonical.proof()?.clear();
+        let request = serde_json::to_vec(&canonical).map_err(|_| crypto_error())?;
+        Ok(proof_input(exporter, &request))
+    }
+
+    fn sign(&mut self, exporter: &[u8; 32], key: &KeyPair) -> Result<(), Failure> {
+        let proof = key
+            .sign(&self.proof_bytes(exporter)?)
+            .map_err(|_| crypto_error())?;
+        *self.proof()? = STANDARD.encode(proof);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Issued {
     subject: SubjectId,
@@ -139,8 +173,16 @@ enum Reply {
     },
     Accepted {
         certificate: Option<Issued>,
-        authorities: Vec<PublicControlCa>,
+        trust: Trust,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Trust {
+    revision: u64,
+    authorities: Vec<PublicControlCa>,
+    endpoints: Vec<SocketAddr>,
 }
 
 fn now() -> u64 {
@@ -157,6 +199,17 @@ fn certificate_time(seconds: u64) -> Result<OffsetDateTime, Failure> {
 
 fn crypto_error() -> Failure {
     local("node certificate operation failed")
+}
+
+#[cfg(test)]
+fn crash_boundary(point: &str) {
+    if std::env::var("CANAVERAL_TEST_ENROLMENT_BOUNDARY").as_deref() == Ok(point) {
+        println!("ENROLMENT_BOUNDARY {point}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        loop {
+            std::thread::park();
+        }
+    }
 }
 
 fn key() -> Result<KeyPair, Failure> {
@@ -255,7 +308,7 @@ fn proof_input(exporter: &[u8; 32], request: &[u8]) -> [u8; 64] {
 }
 
 fn verify_csr(
-    exporter: &[u8; 32],
+    input: &[u8; 64],
     node_id: Uuid,
     bytes: &str,
     proof: &str,
@@ -278,7 +331,7 @@ fn verify_csr(
         .data;
     let signature = STANDARD.decode(proof).map_err(|_| crypto_error())?;
     ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, raw)
-        .verify(&proof_input(exporter, &der), &signature)
+        .verify(input, &signature)
         .map_err(|_| crypto_error())?;
     let request = rcgen::CertificateSigningRequestParams::from_der(&der.as_slice().into())
         .map_err(|_| crypto_error())?;

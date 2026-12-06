@@ -1775,6 +1775,15 @@ async fn verify_cluster(
         Applied::Rejected(ErrorCode::NotFound)
     );
 
+    assert!(matches!(
+        read(store, at, operator, QueryKind::NodeDefaults)
+            .await
+            .unwrap()
+            .value,
+        View::Resource(Resource::NodeDefaults(defaults))
+            if defaults.version == 2 && defaults.roles == roles && defaults.budgets == budgets
+    ));
+
     let token_id = id(30_002);
     let credential = verifier(CredentialKind::Join);
     let issue = Mutation::CreateJoinToken {
@@ -1960,6 +1969,24 @@ async fn verify_cluster(
     else {
         panic!("expected second node")
     };
+    let View::CapacityLedger(ledger) = read(
+        store,
+        at,
+        Actor::Internal,
+        QueryKind::CapacityLedger { node: host },
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("expected capacity ledger")
+    };
+    assert_eq!(ledger.revision, node.cluster.ledger_revision);
+    assert_eq!(
+        ledger.reservations.get(&request.workload_id),
+        Some(&request)
+    );
+
     let shrunk = send(
         store,
         at,
@@ -2050,6 +2077,10 @@ async fn verify_cluster(
         Applied::Empty
     );
 
+    assert!(matches!(
+        read(store, at, operator, read_object(Collection::Nodes, host.node_id)).await.unwrap().value,
+        View::Resource(Resource::Node(node)) if node.cluster.state == NodeState::Removed
+    ));
     let returning_credential = verifier(CredentialKind::Join);
     assert!(matches!(
         send(
@@ -2105,6 +2136,21 @@ async fn verify_cluster(
         .await,
         Applied::Empty
     );
+    assert!(matches!(
+        read(
+            store,
+            at,
+            operator,
+            read_object(Collection::JoinTokens, id(30_011))
+        )
+        .await
+        .unwrap()
+        .value,
+        View::Resource(Resource::JoinToken(JoinToken {
+            state: JoinTokenState::Revoked,
+            ..
+        }))
+    ));
     assert_eq!(
         send(
             store,

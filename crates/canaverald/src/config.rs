@@ -229,15 +229,10 @@ impl Serve {
             None
         };
         let change_signal = listener.as_ref().map(BoundListener::change_signal);
-        let enrolment = match flags.enrolment_bind.or(file.enrolment_bind) {
-            Some(address) if control => Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|error| Failure::Startup(error.to_string()))?,
-            ),
-            Some(_) => return Err(local("the enrolment listener requires the control role")),
-            None => None,
-        };
+        let enrolment_address = flags.enrolment_bind.or(file.enrolment_bind);
+        if enrolment_address.is_some() && !control {
+            return Err(local("the enrolment listener requires the control role"));
+        }
         let certificate_seconds = flags
             .node_certificate_seconds
             .or(file.node_certificate_seconds)
@@ -279,20 +274,11 @@ impl Serve {
             )
             .await
             .map_err(Failure::Api)?;
-            let authority = node_enrolment::control_identity(&store, &state, control, change_signal.as_ref()).await?;
-            if let Some(listener) = &enrolment {
-                let address = listener.local_addr().map_err(|_| local("could not read enrolment address"))?;
-                tracing::info!(%address, "node enrolment listening");
-            }
+            let mut enrolment = node_enrolment::Listener::new(enrolment_address);
+            enrolment.bind().await;
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
-            let transport = async {
-                if control {
-                    node_enrolment::listen(enrolment, Arc::clone(&store), &state, authority,
-                        certificate_seconds, change_signal.clone(), stop_receiver).await
-                } else {
-                    std::future::pending().await
-                }
-            };
+            let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
+                certificate_seconds, change_signal.clone(), stop_receiver);
             if !self.system && bootstrap.setup_credential.is_some() {
                 match output {
                     Output::Json => {
@@ -329,19 +315,17 @@ impl Serve {
                 }
                 Ok(())
             };
-            tokio::pin!(transport);
-            let result = tokio::select! {
-                result = &mut transport => return result,
-                _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
-                result = control_plane => result,
-                _ = inventory => Err(local("host role stopped")),
-            };
-            if control {
+            let run = async {
+                let result = tokio::select! {
+                    _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
+                    result = control_plane => result,
+                    _ = inventory => Err(local("host role stopped")),
+                };
                 let _ = stop_enrolment.send(());
-                result.and(transport.await)
-            } else {
                 result
-            }
+            };
+            let (result, ()) = tokio::join!(run, transport);
+            result
         }
         .await;
 

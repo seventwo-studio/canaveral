@@ -2198,14 +2198,15 @@ components:
             type: "string"
             minLength: 1
             maxLength: 2048
+    NodeState:
+      type: string
+      enum: ["joining","active","removed"]
     NodeCluster:
       type: "object"
       additionalProperties: false
       required: ["state","incarnation","roles","budgets","identity","controlCa","joinedAt","updatedAt","ledgerRevision","overCommitted"]
       properties:
-        state:
-          type: "string"
-          enum: ["joining","active","removed"]
+        state: {$ref: "#/components/schemas/NodeState"}
         incarnation: {"$ref":"#/components/schemas/Version"}
         roles: {"$ref":"#/components/schemas/NodeRoles"}
         budgets: {"$ref":"#/components/schemas/NodeBudgets"}
