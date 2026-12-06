@@ -576,4 +576,40 @@ mod tests {
         assert_eq!(state.authorities, vec![survivor]);
         assert_eq!(state.bundle_revision, 12);
     }
+
+    #[tokio::test]
+    async fn former_control_can_forge_a_higher_revision_until_quorum_proofs_exist() {
+        let former = authority();
+        let survivor = authority();
+        let legitimate_endpoint = "127.0.0.1:10100".parse().unwrap();
+        let fork_endpoint = "127.0.0.1:10200".parse().unwrap();
+        let mut state = MemberState {
+            installation_id: Uuid::nil(),
+            node_id: Uuid::nil(),
+            endpoints: vec![legitimate_endpoint],
+            authorities: vec![former.clone(), survivor],
+            bundle_revision: 10,
+            private_key: String::new(),
+            phase: Phase::Pending {
+                operation_id: Uuid::nil(),
+                previous_incarnation: None,
+                name: String::new(),
+                inventory: canaverald::inventory(Path::new("."), false).await.unwrap(),
+                mesh_public_key: String::new(),
+            },
+        };
+        // The member has not seen the removal, so a response from the former
+        // control still arrives over a channel authenticated by its old pin.
+        // Replication must reverse this expectation, retain the previous
+        // trust view, and fence the peer when the purported update forks.
+        let forged = Trust {
+            revision: 50,
+            authorities: vec![former.clone()],
+            endpoints: vec![fork_endpoint],
+        };
+        assert!(state.update_trust(forged, None).unwrap());
+        assert_eq!(state.bundle_revision, 50);
+        assert_eq!(state.authorities, vec![former]);
+        assert_eq!(state.endpoints, vec![fork_endpoint]);
+    }
 }
