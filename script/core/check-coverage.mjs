@@ -42,8 +42,8 @@ const nodeRuns = [
   },
   {
     job: 'validate',
-    command: 'node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs',
-    files: ['script/core/ci-plan.test.mjs', 'script/core/ci-gate.test.mjs'],
+    command: 'node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs script/core/ci-history.test.mjs',
+    files: ['script/core/ci-plan.test.mjs', 'script/core/ci-gate.test.mjs', 'script/core/ci-history.test.mjs'],
     target: 'ci-scoping',
   },
 ];
@@ -152,9 +152,10 @@ export function checkRegistry({ map, sources, inventories, validate, core, scope
   const needs = new Set([validate.jobs['ci-required']?.needs ?? []].flat());
   const mandatory = id => workflows[id] && !workflows[id]['continue-on-error']
     && (workflows[id].if === undefined || workflows[id].if === condition(id));
-  if (!Object.hasOwn(validate.on ?? {}, 'pull_request')
-      || Object.keys(validate.on.pull_request ?? {}).some(key => key !== 'types')
-      || (validate.on.pull_request?.types && !['opened', 'synchronize', 'reopened'].every(type => validate.on.pull_request.types.includes(type)))
+  const pullRequest = validate.on?.pull_request;
+  const events = ['opened', 'synchronize', 'reopened', 'labeled', 'unlabeled', 'ready_for_review', 'edited'];
+  if (!Array.isArray(pullRequest?.types) || !events.every(type => pullRequest.types.includes(type))
+      || Object.keys(pullRequest).some(key => key !== 'types')
       || validate.jobs[caller]?.uses !== './.github/workflows/core.yaml'
       || !Object.hasOwn(core.on ?? {}, 'workflow_call')) {
     issues.push('The unfiltered pull_request workflow must call core.yaml');

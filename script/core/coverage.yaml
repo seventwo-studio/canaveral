@@ -589,3 +589,17 @@ coverage:
           - ci-scoping::missing proof
           - ci-scoping::missing coverage proof
           - coverage-checker::a sibling job outside coverage must still be accounted for
+  - capabilities:
+      - feature:ci-incremental-draft-checkpoint
+    checks:
+      - job: validate
+        tests:
+          - ci-scoping::ordinary draft push
+          - ci-scoping::a base-only merge with an unchanged base SHA uses whole PR scope
+          - ci-scoping::draft becomes ready
+          - coverage-checker::default pull request events omit required review and retarget runs
+          - ci-scoping::previous failure in an untouched area remains selected until it passes
+          - ci-scoping::a detection checkpoint carries selected jobs on cancellation without widening scope
+          - ci-scoping::missing history including cancellation carries uncertain jobs forward
+          - ci-scoping::an older checkpoint cannot clear jobs in an unobserved push
+          - ci-scoping::the Actions API uses the final checkpoint when its run completed

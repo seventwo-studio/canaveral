@@ -30,10 +30,18 @@
       "script/build_android_transfer.mjs"
     ],
     "mesh": [
-      "docs/core/mesh-fixtures/"
+      "docs/core/mesh-fixtures/",
+      "script/core/linux-mesh-fixture.test.mjs",
+      "script/core/linux-mesh.coverage.mjs",
+      "script/core/macos-mesh.coverage.mjs",
+      "script/test_mesh_linux.sh",
+      "script/test_mesh_macos.sh"
     ],
     "vm": [
-      "fixtures/vm/"
+      "fixtures/vm/",
+      "script/core/build-firecracker-fixture.sh",
+      "script/core/run-firecracker-fixture.sh",
+      "script/core/vm.coverage.mjs"
     ],
     "images": [
       "Dockerfile",

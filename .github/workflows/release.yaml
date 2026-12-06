@@ -23,6 +23,7 @@ jobs:
   validation:
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/validate.yaml
   qualification:
     needs: validation

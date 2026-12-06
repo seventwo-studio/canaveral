@@ -1,8 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { jobCheckpoint } from './ci-gate.mjs';
+import { carryJobs, chooseMode, hasHistoryGap, previousCheckpoint } from './ci-history.mjs';
+import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMembers, packageKey, workflowJobs, workflowPinsChanged } from './ci-inputs.mjs';
 
 export const config = JSON.parse(readFileSync(new URL('./ci-areas.json', import.meta.url), 'utf8'));
 export const coreJobsInput = "${{ toJSON(fromJSON(needs.detect.outputs.plan).core) }}";
@@ -15,18 +18,16 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const run = (cwd, cmd, args) => execFileSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
 const matches = (path, entry) => entry.endsWith('/') ? path.startsWith(entry) : path === entry;
 
-export function rustAreas(metadata, cwd, selectors = config.cargo) {
+function rustDependencies(metadata, selectors, allowMissing = false) {
   const members = new Set(metadata.workspace_members);
   const nodes = new Map(metadata.resolve.nodes.map(node => [node.id, node.dependencies]));
-  const paths = new Map(metadata.packages.filter(pkg => pkg.source === null)
-    .map(pkg => [pkg.id, relative(cwd, dirname(pkg.manifest_path)).replaceAll('\\', '/') + '/']));
-  const areas = new Map([...paths.values()].map(path => [path, new Set()]));
+  const areas = new Map(metadata.packages.map(pkg => [pkg.id, new Set()]));
   for (const [area, selector] of Object.entries(selectors)) {
     const roots = metadata.packages.filter(pkg => members.has(pkg.id) &&
       (!selector.binsOnly || pkg.targets.some(target => target.kind.includes('bin'))) &&
       (selector.workspaceExcept ? !selector.workspaceExcept.includes(pkg.name)
         : selector.packages.includes(pkg.name) || selector.prefixes?.some(prefix => pkg.name.startsWith(prefix))));
-    for (const name of selector.optional ? [] : selector.packages ?? []) {
+    for (const name of allowMissing || selector.optional ? [] : selector.packages ?? []) {
       if (!roots.some(pkg => pkg.name === name)) throw Error(`Missing Cargo root ${name} for ${area}`);
     }
     const pending = roots.map(pkg => pkg.id);
@@ -35,7 +36,7 @@ export function rustAreas(metadata, cwd, selectors = config.cargo) {
       const id = pending.pop();
       if (visited.has(id)) continue;
       visited.add(id);
-      if (paths.has(id)) areas.get(paths.get(id)).add(area);
+      if (areas.has(id)) areas.get(id).add(area);
       if (!nodes.has(id)) throw Error(`Missing dependency node for ${id}`);
       pending.push(...nodes.get(id));
     }
@@ -43,11 +44,32 @@ export function rustAreas(metadata, cwd, selectors = config.cargo) {
   return areas;
 }
 
+export function rustAreas(metadata, cwd, selectors = config.cargo, allowMissing = false) {
+  const dependencies = rustDependencies(metadata, selectors, allowMissing);
+  return new Map(metadata.packages.filter(pkg => pkg.source === null)
+    .map(pkg => [relative(cwd, dirname(pkg.manifest_path)).replaceAll('\\', '/') + '/', dependencies.get(pkg.id)]));
+}
+
+const cargoOnly = Object.fromEntries(Object.entries(config.cargo).filter(([area]) => !['images', 'typescript'].includes(area)));
+
+export function lockAreas(packages, ...graphs) {
+  const areas = new Set();
+  for (const metadata of graphs) {
+    const dependencies = rustDependencies(metadata, cargoOnly, true);
+    for (const pkg of metadata.packages) {
+      if (packages.has(packageKey(pkg.name, pkg.version, pkg.source))) for (const area of dependencies.get(pkg.id)) areas.add(area);
+    }
+  }
+  return areas;
+}
+
 const markdown = path => /^docs\/.*\.md$/i.test(path) || /(^|\/)README(?:\.[^/]+)?$/i.test(path);
 
-const globalPath = path => path.startsWith('.github/') ||
-  path.startsWith('script/core/') && !config.paths.foundation.includes(path) ||
-  /^(?:Cargo\.(?:toml|lock)|package(?:-lock)?\.json|rust-toolchain(?:\.toml)?|\.cargo\/.*|\.nvmrc|\.node-version)$/.test(path);
+const workflowFile = path => /^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path);
+const refined = path => ['Cargo.lock', 'Cargo.toml', 'script/core/coverage.yaml'].includes(path) || workflowFile(path);
+const globalPath = path => path === '.github/workflows/validate.yaml' || path.startsWith('.github/') && !workflowFile(path) ||
+  path.startsWith('script/core/') && !Object.values(config.paths).flat().some(entry => matches(path, entry)) ||
+  /^(?:package(?:-lock)?\.json|rust-toolchain(?:\.toml)?|\.cargo\/.*|\.nvmrc|\.node-version)$/.test(path);
 
 export function classify(paths, cargo, docInputs = new Map()) {
   const areas = Object.fromEntries(Object.keys(config.paths).map(area => [area, false]));
@@ -74,7 +96,7 @@ export function classify(paths, cargo, docInputs = new Map()) {
 }
 
 export function planJobs(scope, validate, core, { browser = false, tls = false } = {}) {
-  const selected = id => !config.jobs[id] || config.jobs[id].some(area => scope.areas[area]);
+  const selected = id => scope.jobs?.includes(id) || !config.jobs[id] || config.jobs[id].some(area => scope.areas[area]);
   const nested = Object.fromEntries(Object.keys(core.jobs).map(id => [id, selected(`core/${id}`)]));
   const top = Object.fromEntries(Object.keys(validate.jobs).filter(id => !['detect', 'ci-required'].includes(id))
     .map(id => [id, selected(id)]));
@@ -84,18 +106,28 @@ export function planJobs(scope, validate, core, { browser = false, tls = false }
   return { ...scope, validate: top, core: nested };
 }
 
-export function diffPaths(cwd, base, head) {
+export function diffPaths(cwd, base, head, incremental = false) {
   if (!/^[\da-f]{40}$/i.test(base ?? '') || !/^[\da-f]{40}$/i.test(head ?? '')) throw Error('Expected base and head commit IDs');
-  const mergeBase = run(cwd, 'git', ['merge-base', base, head]).trim();
+  const mergeBase = incremental ? base : run(cwd, 'git', ['merge-base', base, head]).trim();
   return run(cwd, 'git', ['diff', '--no-renames', '--name-only', '-z', mergeBase, head, '--']).split('\0').filter(Boolean);
 }
 
-export function classifyCheckout(cwd, base, head, graphRoot = cwd) {
+export function classifyCheckout(cwd, base, head, graphRoot = cwd, { incremental = false, validate, core, oldGraph, newGraph } = {}) {
   try {
-    const graphDirectory = realpathSync(graphRoot);
-    const paths = diffPaths(cwd, base, head);
+    const graphDirectory = newGraph?.directory ?? realpathSync(graphRoot);
+    const paths = diffPaths(cwd, base, head, incremental);
     const global = paths.find(globalPath);
     if (global) return classify([global], new Map());
+    const start = incremental ? base : run(cwd, 'git', ['merge-base', base, head]).trim();
+    const readAt = (revision, path) => run(cwd, 'git', ['show', `${revision}:${path}`]);
+    const readMetadata = dir => JSON.parse(run(dir, 'cargo', ['metadata', '--locked', '--all-features', '--format-version', '1']));
+    const workflows = revision => new Map(run(cwd, 'git', ['ls-tree', '-r', '--name-only', revision, '.github/workflows'])
+      .split('\n').filter(workflowFile).map(path => [path, readAt(revision, path)]));
+    if (paths.some(workflowFile)) {
+      if (workflowPinsChanged(workflows(start), workflows(head))) {
+        return { ...classify(null, new Map()), reason: 'action or toolchain pin changed' };
+      }
+    }
     const docs = paths.filter(markdown);
     const inputDocs = new Map(docs.map(path => {
       const isReadme = /(^|\/)README(?:\.[^/]+)?$/i.test(path);
@@ -116,9 +148,52 @@ export function classifyCheckout(cwd, base, head, graphRoot = cwd) {
       }
     }));
     const inputs = paths.flatMap(path => markdown(path) ? inputDocs.get(path) : [path]);
-    const cargo = inputs.some(path => path.startsWith('crates/'))
-      ? rustAreas(JSON.parse(run(graphDirectory, 'cargo', ['metadata', '--locked', '--all-features', '--format-version', '1'])), graphDirectory) : new Map();
-    return classify(paths, cargo, inputDocs);
+    const cargoSource = inputs.some(path => path.startsWith('crates/'));
+    let metadata = newGraph?.metadata;
+    const graph = () => metadata ??= readMetadata(graphDirectory);
+    const cargo = cargoSource ? rustAreas(graph(), graphDirectory) : new Map();
+    const scope = classify(paths.filter(path => !refined(path)), cargo, inputDocs);
+    if (scope.full) return scope;
+    const jobs = new Set();
+    if (paths.includes('script/core/coverage.yaml')) {
+      for (const job of changedCoverageJobs(readAt(start, 'script/core/coverage.yaml'), readAt(head, 'script/core/coverage.yaml'))) jobs.add(job);
+    }
+    for (const path of paths.filter(workflowFile)) {
+      if (!validate || !core) return { ...classify(null, new Map()), reason: 'missing workflow graph' };
+      for (const job of workflowJobs(path, validate, core)) jobs.add(job);
+    }
+    if (paths.includes('Cargo.lock') || paths.includes('Cargo.toml')) {
+      try {
+        const previous = () => (oldGraph ??= archivedMetadata(cwd, start, readMetadata));
+        if (paths.includes('Cargo.lock')) {
+          const before = readAt(start, 'Cargo.lock'), after = readAt(head, 'Cargo.lock');
+          const format = text => /^version = (\d+)$/m.exec(text)?.[1];
+          const affected = format(before) === format(after)
+            ? lockAreas(changedLockPackages(before, after), graph(), previous().metadata)
+            : new Set(Object.keys(cargoOnly));
+          for (const area of affected) scope.areas[area] = true;
+        }
+        if (paths.includes('Cargo.toml')) {
+          const members = changedMembers(readAt(start, 'Cargo.toml'), readAt(head, 'Cargo.toml'));
+          if (!members || [...members].some(member => /[*?\[]/.test(member))) {
+            for (const area of Object.keys(cargoOnly)) scope.areas[area] = true;
+          } else if (members.size) {
+            const old = previous();
+            const mappings = [rustAreas(graph(), graphDirectory), rustAreas(old.metadata, old.directory, config.cargo, true)];
+            for (const member of members) {
+              const key = member.replace(/^\.\//, '').replace(/\/$/, '') + '/';
+              if (!mappings.some(mapping => mapping.has(key))) throw Error(`unresolved workspace member ${member}`);
+              for (const mapping of mappings) for (const area of mapping.get(key) ?? []) scope.areas[area] = true;
+            }
+          }
+        }
+      } catch (error) {
+        console.error(`Cargo scope unavailable, selecting all Rust jobs: ${error.message}`);
+        for (const area of Object.keys(cargoOnly)) scope.areas[area] = true;
+        scope.reason = 'Cargo graph unavailable, all Rust jobs selected';
+      }
+    }
+    return { ...scope, jobs: [...jobs] };
   } catch (error) {
     console.error(`Scope unavailable, running the full required suite: ${error.message}`);
     return classify(null, new Map());
@@ -129,15 +204,63 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const readWorkflow = name => parse(readFileSync(resolve(root, '.github/workflows', name), 'utf8'));
   const [base, head] = process.argv.slice(2);
   const event = process.env.GITHUB_EVENT_PATH ? JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')) : {};
+  const validate = readWorkflow('validate.yaml'), core = readWorkflow('core.yaml');
   const pr = event.pull_request;
-  const scope = base || head || (process.env.GITHUB_EVENT_NAME === 'pull_request' && !pr?.labels?.some(label => label.name === 'ci:full'))
-    ? classifyCheckout(root, base ?? pr?.base?.sha, head ?? pr?.head?.sha)
-    : classify(null, new Map());
-  const plan = planJobs(scope, readWorkflow('validate.yaml'), readWorkflow('core.yaml'), {
+  const repository = process.env.GITHUB_REPOSITORY, runId = Number(process.env.GITHUB_RUN_ID), attempt = Number(process.env.GITHUB_RUN_ATTEMPT ?? 1);
+  let prior, uncertain = false;
+  if (pr && !base && !head) {
+    try {
+      prior = await previousCheckpoint({ pr, repository, run: runId, token: process.env.CI_HISTORY_TOKEN, api: process.env.GITHUB_API_URL });
+      uncertain = hasHistoryGap(event, prior);
+    } catch {
+      // Errors from network clients can include internal URLs. The summary only needs the outcome.
+      console.error('Prior job checkpoint unavailable. Carrying forward jobs with unknown results.');
+      uncertain = true;
+    }
+  }
+  const ancestor = (before, after) => {
+    if (![before, after].every(sha => /^[\da-f]{40}$/i.test(sha ?? ''))) return false;
+    try {
+      run(root, 'git', ['merge-base', '--is-ancestor', before, after]);
+      return true;
+    } catch { return false; }
+  };
+  const advancedBase = (before, after) => {
+    try {
+      return run(root, 'git', ['merge-base', pr.base.sha, after])
+        !== run(root, 'git', ['merge-base', pr.base.sha, before]);
+    } catch { return true; }
+  };
+  const selection = base || head ? { mode: 'whole PR', why: 'explicit comparison' }
+    : chooseMode(process.env.GITHUB_EVENT_NAME, event, prior, ancestor, attempt, advancedBase);
+  const incremental = selection.mode === 'incremental';
+  const scope = selection.mode === 'full' ? classify(null, new Map()) : classifyCheckout(root,
+    base ?? (incremental ? event.before : pr?.base?.sha), head ?? pr?.head?.sha, root, { incremental, validate, core });
+  const plan = carryJobs(planJobs(scope, validate, core, {
     browser: process.env.BROWSER_REQUESTED === 'true',
     tls: process.env.TLS_REQUESTED === 'true',
-  });
+  }), prior, uncertain);
+  Object.assign(plan, selection);
+  if (pr && !base && !head) plan.checkpoint = { repository, pr: pr.number, run: runId, attempt, base: pr.base.sha, branch: pr.base.ref, head: pr.head.sha };
   const result = JSON.stringify(plan);
+  if (plan.checkpoint) {
+    const selected = jobCheckpoint({ detect: { result: 'success', outputs: { plan: result } } });
+    writeFileSync('ci-selected.json', JSON.stringify(selected));
+  }
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `plan=${result}\n`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const jobs = (flags, prefix = '') => Object.entries(flags).filter(([, ready]) => ready).map(([id]) => prefix + id);
+    const selected = [...jobs(plan.validate).filter(id => id !== 'core'), ...jobs(plan.core, 'core/')];
+    const reason = scope.reason.replace(/[\r\n`<>]/g, ' ');
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+      '## CI selection', '',
+      `- Mode: **${selection.mode}** (${selection.why})`,
+      `- Scope: ${scope.full ? 'full suite; ' : ''}${reason}`,
+      `- Changed areas: ${Object.keys(scope.areas).filter(area => scope.areas[area]).join(', ') || 'none'}`,
+      `- Workflow or coverage jobs: ${scope.jobs?.join(', ') || 'none'}`,
+      `- Selected: detect, ${selected.join(', ')}, ci-required`,
+      `- Carried forward: ${plan.carried.join(', ') || 'none'}${uncertain ? ' (history could not establish prior results)' : ''}`, '',
+    ].join('\n'));
+  }
   console.log(result);
 }

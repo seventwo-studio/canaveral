@@ -14,6 +14,7 @@ jobs:
   validation:
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/validate.yaml
   repeat:
     name: Repeat and soak (${{ matrix.os }})

@@ -133,12 +133,28 @@ listed in the schedule and provide additional evidence.
 
 ## Scoped required CI
 
-`ci-required` is the required pull-request check. Change detection compares the
-PR head with its merge base and passes a job plan to the workflows and the gate.
+`ci-required` is the required pull-request check. The first run of a PR,
+ready-for-review runs and retargeted PRs compare the head with its merge base.
+Draft pushes use the synchronize event's before and after commits when the
+older commit is an ancestor and matches the previous run's checkpoint. A
+missing before commit, rewritten history or new merge base uses the whole PR.
+The run summary shows mode, areas, selected jobs and carried jobs.
+
+The detector reads prior run and artifact metadata with `actions: read`, plus
+the existing `contents: read` for checkout. Every PR run saves its selected-job
+checkpoint before scoped work starts. The gate saves any selected job that
+failed, skipped unexpectedly, or did not finish with its proof. A later push
+carries those jobs until they pass. A superseded run with only a selection
+checkpoint carries those selected jobs. If history cannot be read or an
+intervening push is missing, the run uses the whole PR and includes the jobs
+whose prior result cannot be established.
+
 Ordinary documentation changes run workflow lint, repository lint and the core
 coverage inventory. Documentation read by tests is an input to those tests.
-Unknown files, an unavailable diff or dependency graph, workflow edits, scoping
-tool edits, and root manifests, locks and toolchain pins select the full suite.
+Changes to the coverage map select jobs from the modified capability rows.
+Edits to `core.yaml` select its jobs, and reusable workflow edits select their
+callers. Changes to `validate.yaml`, the checker, detector, gate or tool pins
+select the full suite. Unknown inputs and unavailable diffs also select all jobs.
 
 Add the `ci:full` label or dispatch **Validate Canaveral** to force a full run.
 A push to `main`, release validation and the nightly soak always select the
@@ -150,7 +166,10 @@ reusable jobs.
 The [area registry](../../script/core/ci-areas.json) records path inputs and
 Cargo build roots. Detection asks Cargo for the locked, all-features dependency
 graph, including build, dev and target-specific edges, so a change can select
-more than one area.
+more than one area. Changes confined to the root lockfile use changed package
+identities from both graphs and scope only Rust jobs. Workspace membership
+changes use the jobs that build the affected members. Other root manifest
+changes, such as profile adjustments, run the Rust suite.
 
 | Area | Jobs |
 | --- | --- |

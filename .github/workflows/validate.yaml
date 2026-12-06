@@ -20,7 +20,7 @@ on:
         type: string
   workflow_call:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, edited]
   push:
     branches: [main]
 permissions:
@@ -32,6 +32,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   detect:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -47,9 +50,17 @@ jobs:
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       - id: scope
         env:
+          CI_HISTORY_TOKEN: ${{ github.token }}
           BROWSER_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_browser_image || inputs.verify_browser_vm) }}
           TLS_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.tls_controller_url != '' }}
         run: node script/core/ci-plan.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'pull_request'
+        with:
+          name: ci-selected-${{ github.run_attempt }}
+          path: ci-selected.json
+          retention-days: 14
+          if-no-files-found: error
   browser-vm-image:
     needs: detect
     if: fromJSON(needs.detect.outputs.plan).validate['browser-vm-image'] == true
@@ -151,7 +162,7 @@ jobs:
             ~/.cargo/git
             target
           key: core-inventory-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs
+      - run: node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs script/core/ci-history.test.mjs
       - run: node --test script/core/check-coverage.test.mjs
       - id: core-coverage
         run: |
@@ -443,5 +454,12 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: node script/core/ci-gate.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && !cancelled() && github.event_name == 'pull_request'
+        with:
+          name: ci-state-${{ github.run_attempt }}
+          path: ci-state.json
+          retention-days: 14
+          if-no-files-found: error
       - if: cancelled()
         run: exit 1

@@ -10,7 +10,7 @@ function fixture() {
     sources: { api: ['api:list'] },
     inventories: { 'core/foundation': { commands: [command], tests: new Set(['http::verified']) } },
     validate: {
-      on: { pull_request: null },
+      on: { pull_request: { types: ['opened', 'synchronize', 'reopened', 'labeled', 'unlabeled', 'ready_for_review', 'edited'] } },
       jobs: {
         detect: {},
         core: { uses: './.github/workflows/core.yaml', needs: 'detect', if: condition('core'), with: { jobs: coreJobsInput } },
@@ -28,6 +28,12 @@ function fixture() {
 
 test('complete registry passes', () => {
   assert.doesNotThrow(() => checkRegistry(fixture()));
+});
+
+test('default pull request events omit required review and retarget runs', () => {
+  const data = fixture();
+  data.validate.on.pull_request = null;
+  assert.throws(() => checkRegistry(data), /The unfiltered pull_request workflow must call core.yaml/);
 });
 
 test('missing derived capability fails', () => {
