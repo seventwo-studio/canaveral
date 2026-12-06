@@ -4,6 +4,8 @@
 use super::*;
 use std::future::Future;
 
+pub mod network;
+
 pub mod property;
 pub mod streams;
 

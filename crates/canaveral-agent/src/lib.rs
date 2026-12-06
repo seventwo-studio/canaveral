@@ -1,6 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! A capability adapter for an already isolated guest. It opens no listener.
+//! A capability adapter for an already isolated guest. The private transport is provided by its supervisor.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod files;
@@ -19,6 +19,7 @@ pub use unsupported::Agent;
 
 #[cfg(unix)]
 mod broker;
+mod network;
 mod server;
 #[cfg(unix)]
 pub use broker::{broker_from_fd, serve_broker};

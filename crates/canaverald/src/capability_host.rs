@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{interval, sleep_until, timeout, Instant, MissedTickBehavior};
+use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
+
+mod network;
+pub use network::{NetworkEvent, NetworkHandle, NetworkOperation};
 use uuid::Uuid;
 
 pub const MAX_CAPABILITY_SESSIONS: usize = 32;
@@ -71,6 +74,12 @@ pub struct TargetAdvertisement {
 /// The control-to-host seam. Both calls carry a lease proof and the exact host incarnation.
 /// Each exchange carries one bounded request and at most one bounded reply.
 pub trait CapabilityHop: Send + Sync {
+    fn open_network(
+        &self,
+        caller: CapabilityCaller,
+        channel: Uuid,
+        operation: NetworkOperation,
+    ) -> CapabilityFuture<'_, NetworkHandle>;
     fn advertisement(&self, caller: CapabilityCaller) -> CapabilityFuture<'_, TargetAdvertisement>;
     fn invoke(&self, caller: CapabilityCaller, call: CapabilityCall)
         -> CapabilityFuture<'_, Reply>;
@@ -221,7 +230,7 @@ pub(crate) async fn authorise(
     result.unwrap_or(Err(ErrorCode::Unavailable))
 }
 
-async fn revalidate(
+pub(crate) async fn revalidate(
     store: &impl Store,
     clock: &ClockProgress,
     caller: CapabilityCaller,
@@ -250,6 +259,7 @@ struct Session {
     channel: Uuid,
     verifier: Verifier,
     calls: mpsc::Sender<Pending>,
+    network: network::Outbound,
     state: watch::Receiver<SessionState>,
 }
 
@@ -340,11 +350,13 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
 
         let channel = Uuid::new_v4();
         let (calls, inbound) = mpsc::channel(CAPABILITY_QUEUE_DEPTH);
+        let (network, opens, lane) = network::channels();
         let (status, state) = watch::channel(SessionState::Connecting);
         let session = Session {
             channel,
             verifier: caller.verifier,
             calls,
+            network,
             state,
         };
         sessions.insert(scope, session.clone());
@@ -360,7 +372,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
             let error = tokio::select! {
                 biased;
                 error = monitor(&*store, &clock, caller, changes, shutdown) => error,
-                error = run(&*store, &clock, caller, channel, &*connector, &status, inbound) => error,
+                error = run(&*store, &clock, caller, channel, &*connector, &status, Inputs { calls: inbound, opens, network: lane }) => error,
             };
             if let Ok(mut sessions) = registry.lock() {
                 sessions.remove(&scope);
@@ -375,6 +387,22 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
 }
 
 impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
+    fn open_network(
+        &self,
+        caller: CapabilityCaller,
+        channel: Uuid,
+        operation: NetworkOperation,
+    ) -> CapabilityFuture<'_, NetworkHandle> {
+        Box::pin(async move {
+            self.check(caller).await?;
+            let mut session = self.session(caller, Some(channel))?;
+            if session.ready().await?.limits.network.is_none() {
+                return Err(ErrorCode::CapabilityUnsupported);
+            }
+            session.network.open(operation)
+        })
+    }
+
     fn advertisement(&self, caller: CapabilityCaller) -> CapabilityFuture<'_, TargetAdvertisement> {
         Box::pin(async move {
             self.check(caller).await?;
@@ -399,6 +427,9 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
             let advertisement = session.ready().await?;
             if !advertisement.supports(call.request.operation) {
                 return Ok(Reply::Error(contract::Error::CapabilityUnsupported));
+            }
+            if call.request.operation.capability() == contract::Capability::Network {
+                return Err(ErrorCode::UpgradeRequired);
             }
             call.request.validate_arguments().map_err(contract_error)?;
             let (reply, result) = oneshot::channel();
@@ -448,6 +479,35 @@ pub(crate) async fn monitor(
     }
 }
 
+struct Inputs {
+    calls: mpsc::Receiver<Pending>,
+    opens: mpsc::Receiver<network::Open>,
+    network: network::Lane,
+}
+
+enum Work {
+    Call(Pending),
+    Network(network::Open),
+}
+
+impl Work {
+    fn abandoned(&self) -> bool {
+        match self {
+            Self::Call(call) => call.reply.is_closed(),
+            Self::Network(open) => open.abandoned(),
+        }
+    }
+
+    fn fail(self, error: ErrorCode) {
+        match self {
+            Self::Call(call) => {
+                let _ = call.reply.send(Err(error));
+            }
+            Self::Network(open) => open.fail(error),
+        }
+    }
+}
+
 async fn run(
     store: &impl Store,
     clock: &ClockProgress,
@@ -455,7 +515,11 @@ async fn run(
     channel: Uuid,
     connector: &dyn TargetConnector,
     status: &watch::Sender<SessionState>,
-    mut inbound: mpsc::Receiver<Pending>,
+    Inputs {
+        mut calls,
+        mut opens,
+        mut network,
+    }: Inputs,
 ) -> ErrorCode {
     let connect = async {
         let connection = connector.connect(caller.target).await?;
@@ -487,65 +551,79 @@ async fn run(
         let Some(next) = id.checked_add(1) else {
             return ErrorCode::CapabilityChannelLost;
         };
-        let mut waiting: Option<Pending> = None;
-        let idle = sleep_until(Instant::now() + CAPABILITY_SESSION_IDLE);
-        tokio::pin!(idle);
+        let mut waiting: Option<Work> = None;
+        let idle = Instant::now();
         let event = loop {
             let outbound = async {
                 loop {
                     if waiting.is_none() {
-                        waiting = inbound.recv().await;
+                        waiting = Some(tokio::select! {
+                            Some(call) = calls.recv() => Work::Call(call),
+                            Some(open) = opens.recv() => Work::Network(open),
+                            else => pending().await,
+                        });
                     }
-                    let Some(call) = &waiting else {
+                    let Some(work) = &waiting else {
                         return pending().await;
                     };
-                    if call.reply.is_closed() {
+                    if work.abandoned() {
                         waiting = None;
                         continue;
                     }
                     if let Err(error) = revalidate(store, clock, caller).await {
-                        if let Some(call) = waiting.take() {
-                            let _ = call.reply.send(Err(error));
+                        if let Some(work) = waiting.take() {
+                            work.fail(error);
                         }
                         continue;
                     }
-                    if call.reply.is_closed() {
+                    if work.abandoned() {
                         waiting = None;
                         continue;
                     }
-                    return match reconnect_binding(&call.request, mutation_high_water) {
-                        Some(binding) => Message::StreamOpen { id: next, binding },
-                        None => Message::Request {
-                            id: next,
-                            request: call.request.clone(),
+                    let Work::Call(call) = work else { return None };
+                    return Some(
+                        match reconnect_binding(&call.request, mutation_high_water) {
+                            Some(binding) => Message::StreamOpen { id: next, binding },
+                            None => Message::Request {
+                                id: next,
+                                request: call.request.clone(),
+                            },
                         },
-                    };
+                    );
                 }
             };
-            match tokio::select! {
-                event = driver.next_with(outbound) => event,
-                _ = &mut idle => return ErrorCode::CapabilityChannelLost,
-            } {
-                Ok(DriverEvent::Received(Message::Pong { .. })) => continue,
+            match network.drive(&mut driver, outbound, Some(idle)).await {
+                Ok(Some(DriverEvent::Received(Message::Pong { .. }))) => continue,
                 event => break event,
             }
         };
-        let Some(Pending {
+        let Some(work) = waiting else {
+            return ErrorCode::CapabilityChannelLost;
+        };
+        let Pending {
             reply: owner,
             request,
-        }) = waiting
-        else {
-            return ErrorCode::CapabilityChannelLost;
+        } = match work {
+            Work::Call(call) => call,
+            Work::Network(open) => {
+                if !matches!(event, Ok(None))
+                    || network.open(&mut driver, next, open).await.is_err()
+                {
+                    return ErrorCode::CapabilityChannelLost;
+                }
+                id = next;
+                continue;
+            }
         };
         let reconnect = reconnect_binding(&request, mutation_high_water).is_some();
         let mutation = request.mutation;
         match event {
-            Ok(DriverEvent::Sent) => {
+            Ok(Some(DriverEvent::Sent)) => {
                 id = next;
                 if reconnect {
                     // The WebSocket may have gone away while the shared agent
                     // channel stayed up. Detach the PTY at its validated cursor.
-                    match next_response(&mut driver).await {
+                    match network.response(&mut driver).await {
                         Ok(Message::StreamReady { id: stream }) if stream == id => {}
                         Ok(Message::StreamAbort { id: stream, error }) if stream == id => {
                             let _ = owner.send(Ok(Reply::Error(error)));
@@ -570,7 +648,7 @@ async fn run(
                 } else if let Some(mutation) = mutation {
                     mutation_high_water = mutation_high_water.max(mutation);
                 }
-                match next_response(&mut driver).await {
+                match network.response(&mut driver).await {
                     Ok(Message::Reply {
                         id: reply_id,
                         reply,
@@ -580,7 +658,7 @@ async fn run(
                     _ => return ErrorCode::CapabilityChannelLost,
                 }
             }
-            Ok(DriverEvent::Refused(wire::Fault::FrameSize)) => {
+            Ok(Some(DriverEvent::Refused(wire::Fault::FrameSize))) => {
                 let _ = owner.send(Err(ErrorCode::PayloadTooLarge));
             }
             _ => return ErrorCode::CapabilityChannelLost,
@@ -600,17 +678,6 @@ fn reconnect_binding(request: &Request, high_water: u64) -> Option<StreamBinding
         .args()
         .ok()
         .map(|terminal| StreamBinding::Terminal { terminal })
-}
-
-async fn next_response(
-    driver: &mut NodeDriver<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
-) -> wire::Result<Message> {
-    loop {
-        match driver.next().await? {
-            Message::Pong { .. } => continue,
-            response => return Ok(response),
-        }
-    }
 }
 
 pub(crate) fn contract_error(error: contract::Error) -> ErrorCode {

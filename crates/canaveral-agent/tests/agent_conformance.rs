@@ -152,8 +152,10 @@ fn process(program: &str, args: &[&str]) -> Process {
     }
 }
 
-async fn suite(client: &mut impl Harness) {
+async fn suite(client: &mut Client<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>) {
     conformance::unsupported(client).await;
+    network::conformance(client).await;
+
     conformance::files(client).await;
     conformance::processes(
         client,
@@ -1445,3 +1447,6 @@ async fn live_agent_expires_idle_and_absolute_transfers_and_terminals() {
         task.await.unwrap();
     }
 }
+
+#[path = "agent_conformance/network.rs"]
+mod network;

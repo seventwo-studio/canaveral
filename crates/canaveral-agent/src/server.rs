@@ -1,10 +1,14 @@
 use canaveral_agent_protocol::{
     self as protocol, Binding, Fault, Message, Session, Side, StreamBinding, IO_TIMEOUT,
 };
-use canaveral_capability::{ByteRange, Error, Reply, Request, Target, TerminalRead};
+use canaveral_capability::{
+    ByteRange, Empty, Error, NetworkForward, NetworkTunnel, Operation, Reply, Request, Target,
+    TerminalRead,
+};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
 
 pub const TICK: Duration = Duration::from_millis(20);
 
@@ -82,28 +86,42 @@ pub async fn serve_with_tick(
     if !contract_versions.contains(&target.advertisement().version) {
         return Err(Fault::Version);
     }
-    emit(
-        &mut session,
-        &mut writer,
-        Message::Ready {
-            version: protocol::VERSION,
-            binding: binding.clone(),
-            advertisement: target.advertisement().clone(),
-        },
-    )
-    .await?;
-    let result = active(target, &mut session, &mut reader, &mut writer, tick).await;
+    let ready = Message::Ready {
+        version: protocol::VERSION,
+        binding: binding.clone(),
+        advertisement: target.advertisement().clone(),
+    };
+    session.outgoing(&ready)?;
+    protocol::send(&mut writer, &ready, IO_TIMEOUT).await?;
+
+    // Keep reading while sending a frame. Both peers can have bytes to send
+    // when the transport buffer is smaller than one encoded data frame.
+    let (outbound, frames) = mpsc::channel(protocol::MAX_PENDING + protocol::MAX_STREAMS * 3);
+    let result = tokio::select! {
+        result = active(target, &mut session, &mut reader, &outbound, tick) => result,
+        result = write_frames(&mut writer, frames) => result,
+    };
     target.disconnected();
     result
 }
 
-async fn emit(
-    session: &mut Session,
+async fn write_frames(
     writer: &mut (impl AsyncWrite + Unpin),
+    mut frames: mpsc::Receiver<Message>,
+) -> protocol::Result<()> {
+    while let Some(message) = frames.recv().await {
+        protocol::send(writer, &message, IO_TIMEOUT).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn emit(
+    session: &mut Session,
+    writer: &mpsc::Sender<Message>,
     message: Message,
 ) -> protocol::Result<()> {
     session.outgoing(&message)?;
-    protocol::send(writer, &message, IO_TIMEOUT).await
+    writer.send(message).await.map_err(|_| Fault::Disconnected)
 }
 
 enum Event {
@@ -116,12 +134,17 @@ async fn active(
     target: &mut impl ServedTarget,
     session: &mut Session,
     reader: &mut (impl AsyncRead + Unpin),
-    writer: &mut (impl AsyncWrite + Unpin),
+    writer: &mpsc::Sender<Message>,
     mut tick: tokio::time::Interval,
 ) -> protocol::Result<()> {
     let mut pending = BTreeMap::<u64, Option<Request>>::new();
     let mut terminals = BTreeMap::<u64, TerminalRead>::new();
 
+    let mut network = target
+        .advertisement()
+        .limits
+        .network
+        .map(crate::network::Network::new);
     let mut last_input = tokio::time::Instant::now();
     loop {
         // Keep the frame future alive over ticks and dispatch so an interrupted
@@ -140,13 +163,29 @@ async fn active(
                 Event::Tick => {
                     target.tick().map_err(|_| Fault::Io)?;
                     pump(target, session, writer, &mut terminals).await?;
+                    if let Some(network) = &mut network {
+                        network.tick(session, writer).await?;
+                    }
                 }
                 Event::Dispatch => {
                     let Some((id, request)) = pending.pop_first() else {
                         return Err(Fault::Unexpected);
                     };
-                    let reply =
-                        request.map_or(Reply::Error(Error::Cancelled), |call| target.invoke(call));
+                    let reply = request.map_or(Reply::Error(Error::Cancelled), |call| {
+                        if matches!(
+                            call.operation,
+                            Operation::NetworkTunnel | Operation::NetworkForward
+                        ) && network.is_some()
+                        {
+                            if target.advertisement().supports(call.operation) {
+                                Reply::from_result(network_intent(&call))
+                            } else {
+                                Reply::Error(Error::CapabilityUnsupported)
+                            }
+                        } else {
+                            target.invoke(call)
+                        }
+                    });
                     emit(session, writer, Message::Reply { id, reply }).await?;
                 }
             }
@@ -164,6 +203,18 @@ async fn active(
             }
             Message::Ping { nonce } => emit(session, writer, Message::Pong { nonce }).await?,
             Message::Pong { .. } | Message::StreamCredit { .. } => {}
+            message @ Message::StreamOpen {
+                binding:
+                    StreamBinding::Tunnel { .. }
+                    | StreamBinding::ForwardControl { .. }
+                    | StreamBinding::ForwardConnection { .. },
+                ..
+            } => {
+                let Some(network) = &mut network else {
+                    return Err(Fault::Unexpected);
+                };
+                network.message(message, session, writer).await?;
+            }
             Message::StreamOpen { id, binding } => {
                 let terminal = match binding {
                     StreamBinding::Terminal { terminal } => Some(terminal),
@@ -190,8 +241,22 @@ async fn active(
                     Err(error) => emit(session, writer, Message::StreamAbort { id, error }).await?,
                 }
             }
-            Message::StreamAborted { .. } => {}
+            message @ (Message::StreamAborted { .. }
+            | Message::StreamData { .. }
+            | Message::StreamEnd { .. }
+            | Message::StreamEventReject { .. }) => {
+                if let Some(network) = &mut network {
+                    network.message(message, session, writer).await?;
+                } else if !matches!(message, Message::StreamAborted { .. }) {
+                    return Err(Fault::Unexpected);
+                }
+            }
             Message::StreamAbort { id, .. } => {
+                if let Some(network) = &mut network {
+                    network
+                        .close(id, true, Error::Cancelled, session, writer)
+                        .await?;
+                }
                 if let Some(terminal) = terminals.remove(&id) {
                     target.detach_terminal(terminal.session);
                 }
@@ -202,10 +267,28 @@ async fn active(
     }
 }
 
+fn network_intent(call: &Request) -> canaveral_capability::Result<Empty> {
+    let (port, id) = match call.operation {
+        Operation::NetworkTunnel => {
+            let args = call.args::<NetworkTunnel>()?;
+            (args.port, args.stream)
+        }
+        Operation::NetworkForward => {
+            let args = call.args::<NetworkForward>()?;
+            (args.port, args.control)
+        }
+        _ => return Err(Error::CapabilityUnsupported),
+    };
+    if call.mutation.is_some() || port == 0 || id == 0 {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(Empty {})
+}
+
 async fn pump(
     target: &mut impl ServedTarget,
     session: &mut Session,
-    writer: &mut (impl AsyncWrite + Unpin),
+    writer: &mpsc::Sender<Message>,
     terminals: &mut BTreeMap<u64, TerminalRead>,
 ) -> protocol::Result<()> {
     let mut ended = Vec::new();

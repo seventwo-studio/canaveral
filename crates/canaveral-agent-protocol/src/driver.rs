@@ -168,6 +168,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
         &self.advertisement
     }
 
+    /// Includes acknowledged, pending, and aborting stream reservations.
+    pub fn can_reserve_stream(&self) -> bool {
+        self.session.can_reserve_stream()
+    }
+
+    pub fn has_stream(&self, id: u64) -> bool {
+        self.session.has_stream(id)
+    }
+
     pub fn pending_capacity(&self) -> usize {
         self.session.pending_capacity()
     }
@@ -335,6 +344,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
         &mut self,
         outbound: impl Future<Output = Message>,
     ) -> Result<DriverEvent> {
+        self.next_with_wakeup(async { Some(outbound.await) })
+            .await?
+            .ok_or(Fault::Unexpected)
+    }
+
+    /// A local wakeup preserves partial frames and the transport.
+    pub async fn next_with_wakeup(
+        &mut self,
+        outbound: impl Future<Output = Option<Message>>,
+    ) -> Result<Option<DriverEvent>> {
         if self.writer.is_none() {
             self.reader = None;
             return Err(Fault::Disconnected);
@@ -352,12 +371,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
     async fn next_message(
         &mut self,
         reader: &mut R,
-        outbound: impl Future<Output = Message>,
-    ) -> Result<DriverEvent> {
+        outbound: impl Future<Output = Option<Message>>,
+    ) -> Result<Option<DriverEvent>> {
         enum Work {
             Timer(DeadlineKind, u64),
             Incoming(Result<Message>),
-            Outbound(Message),
+            Outbound(Option<Message>),
             Heartbeat,
         }
         tokio::pin!(outbound);
@@ -409,13 +428,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                         error: Error::DeadlineExceeded,
                     })
                     .await?;
-                    return Ok(DriverEvent::StreamExpired { id, reason });
+                    return Ok(Some(DriverEvent::StreamExpired { id, reason }));
                 }
                 Work::Timer(kind, _) => return Err(Fault::PeerDeadline(kind)),
-                Work::Outbound(message) => {
+                Work::Outbound(None) => return Ok(None),
+                Work::Outbound(Some(message)) => {
                     return match self.emit(&message).await {
-                        Ok(()) => Ok(DriverEvent::Sent),
-                        Err(error) if self.writer.is_some() => Ok(DriverEvent::Refused(error)),
+                        Ok(()) => Ok(Some(DriverEvent::Sent)),
+                        Err(error) if self.writer.is_some() => {
+                            Ok(Some(DriverEvent::Refused(error)))
+                        }
                         Err(error) => Err(error),
                     };
                 }
@@ -471,8 +493,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                     self.retire(*id);
                 }
                 Message::StreamAbort { id, .. } => {
-                    self.streams.remove(id);
+                    let was_open = self.streams.remove(id).is_some();
                     self.emit(&Message::StreamAborted { id: *id }).await?;
+                    if !was_open {
+                        continue;
+                    }
                 }
                 Message::StreamAborted { id } => {
                     self.aborts.remove(id);
@@ -487,7 +512,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                 }
                 _ => {}
             }
-            return Ok(DriverEvent::Received(message));
+            return Ok(Some(DriverEvent::Received(message)));
         }
     }
 }

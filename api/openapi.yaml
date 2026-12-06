@@ -103,6 +103,7 @@ paths:
         the original channel and mutation. A missing target file or handle returns capability_not_found.
         Lease authority failures use concealed not_found. Use the capability WebSocket for files.upload,
         files.download, commands.inspect, terminal.attach, terminal.reconnect and terminal.write.
+        Use the Network WebSocket for network.tunnel and network.forward.
         Directory creation uses files.write as its path and files.mkdir as its request operation.
       x-authorization:
         - action: invoke_capability
@@ -164,6 +165,16 @@ paths:
         request or framing. Code 4408 means reconnect after idle timeout. Code 4410 means stop
         using the ended or revoked credential. Code 4412 means rediscover the channel before
         sending new work. Code 1013 means retry with backoff.
+        For TCP negotiate canaveral.network.v1 and send one NetworkOpen frame within five
+        seconds. network.tunnel dials a guest port and network.forward opens a guest listener.
+        Both are pinned to 127.0.0.1. Open a new WebSocket with accept and its opaque ticket to
+        attach an incoming connection. The listener can reject the ticket. An open event
+        confirms readiness. Binary frames contain between 1 and 32768 bytes and must fit
+        within available send credit. A half_close event ends only its sender's direction.
+        A close event ends the stream. Problem frames precede abnormal closes, including
+        channel loss. Tickets are single use and scoped to their live lease and channel.
+        Network shares the same socket admission and live lease checks. Network streams
+        have no Operation-Id, resume cursor, or replay.
       x-authorization:
         - action: invoke_capability
           actors: [lease_key]
@@ -177,8 +188,19 @@ paths:
         - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
       x-websocket-request: {$ref: '#/components/schemas/CapabilityCall'}
       x-websocket-response: {$ref: '#/components/schemas/CapabilityFrame'}
+      x-websocket-subprotocols:
+        canaveral.capability.v1:
+          request: {$ref: '#/components/schemas/CapabilityCall'}
+          response: {$ref: '#/components/schemas/CapabilityFrame'}
+        canaveral.network.v1:
+          firstRequest: {$ref: '#/components/schemas/NetworkOpen'}
+          control: {$ref: '#/components/schemas/NetworkControl'}
+          event: {$ref: '#/components/schemas/NetworkEvent'}
+          problem: {$ref: '#/components/schemas/CapabilityFrame'}
+          binary: true
       x-websocket-refusals:
-        "4400": invalid_request
+        "4400": [invalid_request, limit_exceeded]
+        "4404": [not_found, capability_not_found]
         "4408": deadline_exceeded
         "4410": capability_lease_ended
         "4412": capability_channel_lost
@@ -3018,7 +3040,73 @@ components:
                 stdin_bytes: {type: integer, minimum: 0}
                 reconnect_ms: {type: integer, minimum: 0}
                 receipts: {type: integer, minimum: 0}
+                network: {$ref: '#/components/schemas/NetworkLimits'}
               required: [list_entries, list_bytes, directory_scan_entries, file_bytes, transfer_bytes, chunk_bytes, concurrent_transfers, concurrent_commands, concurrent_terminals, process_output_bytes, terminal_replay_bytes, timeout_ms, idle_ms, absolute_ms, env_entries, env_bytes, stdin_bytes, reconnect_ms, receipts]
+    NetworkLimits:
+      type: object
+      additionalProperties: false
+      required: [endpoint, listeners, streams, window_bytes, connect_ms, accept_ms, idle_ms, lifetime_ms]
+      properties:
+        endpoint: {const: ipv4_loopback}
+        listeners: {type: integer, minimum: 1}
+        streams: {type: integer, minimum: 1}
+        window_bytes: {type: integer, minimum: 1}
+        connect_ms: {type: integer, minimum: 1}
+        accept_ms: {type: integer, minimum: 1}
+        idle_ms: {type: integer, minimum: 1}
+        lifetime_ms: {type: integer, minimum: 1}
+    NetworkOpen:
+      type: object
+      additionalProperties: false
+      required: [channel, request]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        request:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [operation, port]
+              properties:
+                operation: {enum: [network.tunnel, network.forward]}
+                port: {type: integer, minimum: 1, maximum: 65535}
+            - type: object
+              additionalProperties: false
+              required: [operation, ticket]
+              properties:
+                operation: {const: accept}
+                ticket: {$ref: '#/components/schemas/Id'}
+    NetworkControl:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {enum: [half_close, close]}
+        - type: object
+          additionalProperties: false
+          required: [type, ticket]
+          properties:
+            type: {const: reject}
+            ticket: {$ref: '#/components/schemas/Id'}
+    NetworkEvent:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {enum: [open, half_close, close]}
+        - type: object
+          additionalProperties: false
+          required: [type, bytes]
+          properties:
+            type: {const: credit}
+            bytes: {type: integer, minimum: 1, maximum: 32768}
+        - type: object
+          additionalProperties: false
+          required: [type, ticket]
+          properties:
+            type: {const: incoming}
+            ticket: {$ref: '#/components/schemas/Id'}
     EphemeralKind:
       enum: [linux_sandbox, desktop, mobile_device, browser_session]
     EphemeralState:

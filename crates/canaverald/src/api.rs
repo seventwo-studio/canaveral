@@ -26,6 +26,7 @@ use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
 mod capabilities;
+mod capability_network;
 pub(crate) mod input;
 
 #[derive(Clone)]

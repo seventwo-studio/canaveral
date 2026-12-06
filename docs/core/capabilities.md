@@ -316,6 +316,7 @@ progress can be observed again.
 | Agent sessions and capability WebSockets per daemon | 32 each |
 | Capability WebSockets per lease | 4 |
 | In-flight requests and queued calls per lease | 1 and 8 |
+| Queued Network opens and stream commands per lease | 4 and 8 |
 | Host-to-agent terminal reconnect streams per lease | 1 at a time |
 | Request body, WebSocket message, and private protocol frame | 128 KiB each |
 | Buffered WebSocket writes | 256 KiB per socket |
@@ -340,8 +341,9 @@ identity, deadline and explicit cancellation, including cancellation when
 the upstream client disappears. The host must correlate the final
 outcome with that identity even when cancellation races dispatch. The
 hop must enforce one-request/one-reply pacing and carry stream IDs, credit
-and consumption acknowledgements for sustained data lanes. Each hop
-endpoint needs independent buffer limits and must retire its streams
+and consumption acknowledgements for sustained data lanes. The in-process hop
+uses one serialized request and open lane plus a separate bounded stream lane.
+Each hop endpoint needs independent buffer limits and must retire its streams
 when the connection is lost. Losing the hop ends the call as
 `capability_channel_lost`. Replay across a new channel requires a new
 client decision. The in-process hop returns `capability_remote` for a
@@ -351,6 +353,44 @@ current multi-voter clock restriction can refuse admission earlier.
 The daemon's default connector refuses with `capability_unavailable`.
 Hosted tests supply a connector to an ordinary child-process agent. The
 real VM transport, mesh hop, host adapters and SSH and VNC/RDP fallbacks
-remain to be built. Display, Input, Accessibility, Apps, Network and
-Lifecycle return `capability_unsupported` through the same route family.
+remain to be built. Display, Input, Accessibility, Apps and Lifecycle return `capability_unsupported` through the same route family.
 Native VM acceptance is tracked separately from the hosted fixture.
+
+
+## Network
+
+A lease holder uses `network.tunnel` to dial a TCP port in the guest and
+`network.forward` to listen for guest TCP connections. Both operations pin
+the endpoint to the literal IPv4 address `127.0.0.1`. The client supplies
+only a nonzero port. Other loopback addresses, IPv6, hostnames, and
+destination rewrites are outside the contract. The holder can reach any
+TCP service listening on that guest address, and processes in the guest
+can reach a forwarded listener there. Workload ingress, UDP, and the mesh
+hop to another node are outside this implementation.
+
+The guest advertises an IPv4 loopback endpoint, four listeners, and up to
+16 streams per channel. A listener and each accepted connection occupy
+separate slots in the shared channel stream limit. The node-to-agent
+channel uses 32 KiB of credit per direction. Bytes replenish credit after
+consumption, and a stalled TCP peer stops its own stream as its window
+fills. The agent gives a dial up to five seconds to connect. Each listener
+can hold one offered socket for up to ten seconds. Expiry closes the
+pending socket and the node retires its ticket.
+Duplex sockets expire after 15 minutes without byte activity,
+and both listeners and sockets have an absolute one-hour lifetime.
+Closing a listener closes its pending and accepted connections. Closing
+the lease or losing its channel closes every socket on that channel.
+
+Use the authenticated lease `capability-stream` route with WebSocket
+subprotocol `canaveral.network.v1`. The first text frame specifies the
+current channel and an operation with its port, or `accept` with an opaque
+ticket received from a listener. Wait for the `open` event. A listener can
+reject a ticket instead of accepting it. Each accepted connection uses its
+own WebSocket and counts toward the four sockets per lease shared with
+other capability streams. A ticket can be used once on its original lease
+and channel. Write binary frames only within the send credit announced in
+`credit` events. Send `half_close` to end the write direction and continue
+reading until the peer ends its direction. A clean close sends a `close`
+event. An abnormal end sends a typed problem followed by a WebSocket close
+frame. Network uses neither Operation-Id nor replay. After channel loss,
+rediscover the channel before explicitly opening a new stream.

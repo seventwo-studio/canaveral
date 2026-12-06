@@ -909,3 +909,107 @@ stream_cases! {
     reservation_ordering => ReservationOrdering,
     shared_stream_capacity => SharedStreamCapacity,
 }
+
+#[test]
+fn ticket_open_crossing_listener_abort_keeps_the_channel() {
+    let mut node = active(Side::Node);
+    let mut agent = active(Side::Agent);
+    let setup = [
+        (
+            Side::Node,
+            Message::Request {
+                id: 1,
+                request: Request::new(
+                    Operation::NetworkForward,
+                    None,
+                    canaveral_capability::NetworkForward {
+                        port: 8443,
+                        control: 1,
+                    },
+                )
+                .unwrap(),
+            },
+        ),
+        (
+            Side::Agent,
+            Message::Reply {
+                id: 1,
+                reply: Reply::Ok(json!({})),
+            },
+        ),
+        (
+            Side::Node,
+            Message::StreamOpen {
+                id: 1,
+                binding: StreamBinding::ForwardControl {
+                    request: 1,
+                    port: 8443,
+                },
+            },
+        ),
+        (Side::Agent, Message::StreamReady { id: 1 }),
+        (
+            Side::Node,
+            Message::StreamCredit {
+                id: 1,
+                bytes: CONTROL_EVENT_CREDIT,
+            },
+        ),
+        (
+            Side::Agent,
+            Message::StreamEvent {
+                id: 1,
+                event: 0,
+                notification: StreamEvent::ForwardConnection,
+            },
+        ),
+    ];
+    for (sender, message) in setup {
+        exchange(&mut node, &mut agent, sender, &message);
+    }
+
+    let closing = Message::StreamAbort {
+        id: 1,
+        error: Error::DeadlineExceeded,
+    };
+    agent.outgoing(&closing).unwrap();
+    // The node has its ticket and hasn't received the abort yet.
+    exchange(
+        &mut node,
+        &mut agent,
+        Side::Node,
+        &Message::StreamOpen {
+            id: 2,
+            binding: StreamBinding::ForwardConnection {
+                control: 1,
+                event: 0,
+            },
+        },
+    );
+    node.incoming(&closing).unwrap();
+    for (sender, message) in [
+        (Side::Node, Message::StreamAborted { id: 1 }),
+        (
+            Side::Agent,
+            Message::StreamAbort {
+                id: 2,
+                error: Error::NotFound,
+            },
+        ),
+        (Side::Node, Message::StreamAborted { id: 2 }),
+        (Side::Node, Message::Ping { nonce: 1 }),
+        (Side::Agent, Message::Pong { nonce: 1 }),
+    ] {
+        exchange(&mut node, &mut agent, sender, &message);
+    }
+    assert_eq!(
+        node.outgoing(&Message::StreamOpen {
+            id: 3,
+            binding: StreamBinding::ForwardConnection {
+                control: 1,
+                event: 0
+            },
+        }),
+        Err(Fault::Unexpected)
+    );
+}

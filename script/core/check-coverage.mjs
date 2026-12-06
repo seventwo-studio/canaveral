@@ -135,6 +135,8 @@ function deriveCapabilities(contract, cli) {
   add('capability-error', rustMembers(`${capability}/src/lib.rs`, 'pub enum Error', variant).map(snakeCase));
   add('agent-message', rustMembers(`${protocol}/src/lib.rs`, 'pub enum Message', variant).map(snakeCase));
   add('capability-limit', rustMembers(`${capability}/src/bounds.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
+  add('capability-limit', rustMembers(`${capability}/src/bounds.rs`, 'pub struct NetworkLimits', /^    pub (\w+):/gm)
+    .map(limit => `network.${limit}`));
   add('node-deadline', rustMembers(`${protocol}/src/driver.rs`, 'pub struct Deadlines', /^    pub (\w+):/gm));
   add('stream-conformance', rustMembers(`${capability}/src/conformance/streams.rs`, 'pub enum Case', variant).map(snakeCase));
   add('agent-protocol-limit', ['codec.rs', 'session.rs'].flatMap(file =>

@@ -1375,6 +1375,57 @@ coverage:
         tests:
           - http::capability_routes::api_conformance_against_child_agent
   - capabilities:
+      - trait:CapabilityHop.open_network
+      - feature:lease-network-websocket
+      - feature:network-ticket-isolation-and-rejection
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::network_websockets_route_duplex_and_isolate_tickets
+  - capabilities:
+      - feature:network-live-revocation
+      - feature:network-websocket-admission
+      - feature:network-daemon-and-channel-loss
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::network_streams_end_on_live_revocation
+          - http::capability_routes::network_channel_loss_is_explicit_and_closes_the_socket
+          - http::capability_routes::network_shutdown_closes_socket_and_guest_connections
+  - capabilities:
+      - capability-limit:network
+      - capability-limit:network.endpoint
+      - capability-limit:network.listeners
+      - capability-limit:network.streams
+      - capability-limit:network.window_bytes
+      - capability-limit:network.connect_ms
+      - capability-limit:network.accept_ms
+      - capability-limit:network.idle_ms
+      - capability-limit:network.lifetime_ms
+      - feature:guest-network-duplex-and-half-close
+      - feature:guest-network-credit-isolation
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::in_process_conformance
+          - agent_conformance::child_process_conformance
+          - agent_conformance::network::network_refuses_caller_selected_addresses
+          - agent_conformance::network::network_window_stalls_only_the_uncredited_stream
+          - agent_conformance::network::network_listener_and_channel_stream_bounds
+          - agent_conformance::network::network_tickets_idle_and_absolute_lifetimes
+          - canaveral_agent::network::tests::network_connect_timeout_is_distinct_from_refusal
+  - capabilities:
+      - feature:network-crossed-abort
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::crossed_network_abort_does_not_interrupt_another_stream
+          - protocol::ticket_open_crossing_listener_abort_keeps_the_channel
+      - job: core/capability-windows
+        tests:
+          - node_driver::crossed_network_abort_does_not_interrupt_another_stream
+          - protocol::ticket_open_crossing_listener_abort_keeps_the_channel
+  - capabilities:
       - error:capability_busy
       - error:capability_channel_lost
       - feature:capability-host-admission

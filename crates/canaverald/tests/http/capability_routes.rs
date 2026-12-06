@@ -10,6 +10,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -234,6 +235,17 @@ async fn claim(server: &Server, f: &Fixture, lease_path: &str) -> Auth {
 }
 
 async fn ws(server: &Server, base: &str, auth: &Auth) -> Socket {
+    ws_protocol(server, base, auth, STREAM_PROTOCOL)
+        .await
+        .unwrap()
+}
+
+async fn ws_protocol(
+    server: &Server,
+    base: &str,
+    auth: &Auth,
+    protocol: &str,
+) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
     let path = format!("{base}/capability-stream");
     let mut request = format!(
         "ws{}/api/v1{path}",
@@ -246,18 +258,19 @@ async fn ws(server: &Server, base: &str, auth: &Auth) -> Socket {
         .insert("authorization", auth.0.as_ref().unwrap().parse().unwrap());
     request
         .headers_mut()
-        .insert("sec-websocket-protocol", STREAM_PROTOCOL.parse().unwrap());
-    let (socket, response) = timeout(WAIT, connect_async(request))
-        .await
-        .unwrap()
-        .unwrap();
+        .insert("sec-websocket-protocol", protocol.parse().unwrap());
+    let (socket, response) = timeout(WAIT, connect_async(request)).await.unwrap()?;
+    assert_eq!(
+        response.headers().get("sec-websocket-protocol").unwrap(),
+        protocol
+    );
     Reply {
         status: 101,
         headers: response.headers().clone(),
         bytes: Vec::new(),
     }
     .validate(&Method::GET, &path);
-    socket
+    Ok(socket)
 }
 
 async fn ws_frame(socket: &mut Socket) -> Value {
@@ -980,90 +993,7 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
             Some(lease.id)
         );
 
-        match end {
-            End::Release => {
-                let path = format!(
-                    "{}/ephemeral-requests/{}/release",
-                    f.project_path(),
-                    id(950)
-                );
-                server
-                    .send(Method::PUT, &path, &Auth::key(&f.key), None, None)
-                    .await
-                    .assert_status(200);
-            }
-            End::Expire => {
-                canaveral_domain::testing::tick_to(&*f.s, lease.deadline).await;
-                // Deliberately omit the API change signal.
-            }
-            End::Preempt => {
-                let mut spec = ephemeral_spec();
-                spec.priority = 7;
-                let actor = Actor::ProjectKey(verifier(CredentialKind::ProjectKey, &f.key));
-                proposal(
-                    &f.s,
-                    actor,
-                    Mutation::SubmitEphemeral {
-                        project: f.project,
-                        request_id: id(952),
-                        spec,
-                    },
-                    None,
-                    time(),
-                )
-                .await;
-                let Applied::EphemeralNotices(notices) = proposal(
-                    &f.s,
-                    Actor::Node(lease.node),
-                    Mutation::NoticeEphemeralPreemption {
-                        trigger: EphemeralPreemption::HigherPriority {
-                            project: f.project,
-                            request_id: id(952),
-                        },
-                    },
-                    None,
-                    time(),
-                )
-                .await
-                else {
-                    panic!("no preemption notice")
-                };
-                assert_eq!(notices.len(), 1);
-                assert_eq!(notices[0].lease_id, lease.id);
-                canaveral_domain::testing::tick_to(&*f.s, notices[0].deadline).await;
-                // The elapsed notice alone must invalidate the key.
-            }
-            End::DisableOrganisation => {
-                let View::Resource(Resource::Organisation(org)) =
-                    f.s.read(Query {
-                        actor: f.operator,
-                        at: time(),
-                        kind: QueryKind::Get(Subject::Object(Object {
-                            collection: Collection::Organisations,
-                            id: f.org,
-                        })),
-                    })
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .value
-                else {
-                    panic!("no organisation")
-                };
-                proposal(
-                    &f.s,
-                    f.operator,
-                    Mutation::EditOrganisation {
-                        organisation_id: f.org,
-                        state: OrganisationState::Disabled,
-                    },
-                    Some(org.version),
-                    time(),
-                )
-                .await;
-            }
-            End::StopClock => {}
-        }
+        revoke(end, &f, &server, &lease, 950).await;
         let response = ws_frame(&mut socket).await;
         let (error, close, admission) = if matches!(end, End::StopClock) {
             (
@@ -1089,6 +1019,93 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
             .code(admission);
         join_peers(&tasks).await;
         timeout(WAIT, server.stop()).await.unwrap();
+    }
+}
+
+async fn revoke(end: End, f: &Fixture, server: &Server, lease: &EphemeralLease, request: u128) {
+    match end {
+        End::Release => {
+            let path = format!(
+                "{}/ephemeral-requests/{}/release",
+                f.project_path(),
+                id(request)
+            );
+            server
+                .send(Method::PUT, &path, &Auth::key(&f.key), None, None)
+                .await
+                .assert_status(200);
+        }
+        End::Expire => {
+            canaveral_domain::testing::tick_to(&*f.s, lease.deadline).await;
+            // Deliberately omit the API change signal.
+        }
+        End::Preempt => {
+            let mut spec = ephemeral_spec();
+            spec.priority = 7;
+            let actor = Actor::ProjectKey(verifier(CredentialKind::ProjectKey, &f.key));
+            proposal(
+                &f.s,
+                actor,
+                Mutation::SubmitEphemeral {
+                    project: f.project,
+                    request_id: id(952),
+                    spec,
+                },
+                None,
+                time(),
+            )
+            .await;
+            let Applied::EphemeralNotices(notices) = proposal(
+                &f.s,
+                Actor::Node(lease.node),
+                Mutation::NoticeEphemeralPreemption {
+                    trigger: EphemeralPreemption::HigherPriority {
+                        project: f.project,
+                        request_id: id(952),
+                    },
+                },
+                None,
+                time(),
+            )
+            .await
+            else {
+                panic!("no preemption notice")
+            };
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].lease_id, lease.id);
+            canaveral_domain::testing::tick_to(&*f.s, notices[0].deadline).await;
+            // The elapsed notice alone must invalidate the key.
+        }
+        End::DisableOrganisation => {
+            let View::Resource(Resource::Organisation(org)) =
+                f.s.read(Query {
+                    actor: f.operator,
+                    at: time(),
+                    kind: QueryKind::Get(Subject::Object(Object {
+                        collection: Collection::Organisations,
+                        id: f.org,
+                    })),
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+            else {
+                panic!("no organisation")
+            };
+            proposal(
+                &f.s,
+                f.operator,
+                Mutation::EditOrganisation {
+                    organisation_id: f.org,
+                    state: OrganisationState::Disabled,
+                },
+                Some(org.version),
+                time(),
+            )
+            .await;
+        }
+        End::StopClock => {}
     }
 }
 
@@ -1545,4 +1562,543 @@ async fn closing_socket_with_a_pending_call_releases_its_lease_slot() {
     drop(sockets);
     server.stop().await;
     join_peers(&tasks).await;
+}
+
+const NETWORK_PROTOCOL: &str = "canaveral.network.v1";
+
+async fn network_ws(
+    server: &Server,
+    path: &str,
+    key: &Auth,
+    channel: Uuid,
+    request: Value,
+) -> Socket {
+    let mut socket = ws_protocol(server, path, key, NETWORK_PROTOCOL)
+        .await
+        .unwrap();
+    let open = json!({"channel":channel, "request":request});
+    check_schema(
+        "network open".into(),
+        &json!({"$ref":"#/components/schemas/NetworkOpen"}),
+        &open,
+    );
+    send_network(&mut socket, open).await;
+    socket
+}
+
+async fn send_network(socket: &mut Socket, event: Value) {
+    socket
+        .send(Message::Text(event.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn next_network(socket: &mut Socket) -> Message {
+    timeout(WAIT, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+async fn network_event(socket: &mut Socket) -> Value {
+    let Message::Text(text) = next_network(socket).await else {
+        panic!("expected Network event")
+    };
+    let event: Value = serde_json::from_str(&text).unwrap();
+    let schema = if event.get("problem").is_some() {
+        "CapabilityFrame"
+    } else {
+        "NetworkEvent"
+    };
+    check_schema(
+        schema.into(),
+        &json!({"$ref": format!("#/components/schemas/{schema}")}),
+        &event,
+    );
+    event
+}
+
+async fn network_problem(socket: &mut Socket, expected: ErrorCode, close: u16) {
+    let event = network_event(socket).await;
+    assert_eq!(event["problem"]["code"], expected.code(), "{event:?}");
+    assert!(
+        matches!(next_network(socket).await, Message::Close(Some(frame)) if u16::from(frame.code) == close)
+    );
+}
+
+async fn network_opened(socket: &mut Socket, data: bool) {
+    assert_eq!(network_event(socket).await, json!({"type":"open"}));
+    if data {
+        assert_eq!(
+            network_event(socket).await,
+            json!({"type":"credit","bytes":32768})
+        );
+    }
+}
+
+async fn network_echo(socket: &mut Socket, peer: &mut TcpStream, data: &[u8]) {
+    socket
+        .send(Message::Binary(data.to_vec().into()))
+        .await
+        .unwrap();
+    let mut bytes = vec![0; data.len()];
+    timeout(WAIT, peer.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, data);
+    peer.write_all(data).await.unwrap();
+    let mut echoed = Vec::new();
+    while echoed.len() < data.len() {
+        match next_network(socket).await {
+            Message::Binary(bytes) => echoed.extend(bytes),
+            Message::Text(text) => {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(event["type"], "credit", "{event:?}");
+            }
+            other => panic!("unexpected echo frame {other:?}"),
+        }
+    }
+    assert_eq!(echoed, data);
+}
+
+async fn loopback() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+#[tokio::test]
+async fn network_websockets_route_duplex_and_isolate_tickets() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (a, _) = reserve(&f, 1600, 1601, 1).await;
+    let (b, _) = reserve(&f, 1602, 1603, 1).await;
+    let root = tempfile::tempdir().unwrap();
+    let (connector, mut exits) = connector(root.path());
+    let server = start(f.s.clone(), f.node, connector, ChangeSignal::default()).await;
+    let key_a = claim(&server, &f, &a).await;
+    let key_b = claim(&server, &f, &b).await;
+    let Err(tokio_tungstenite::tungstenite::Error::Http(refused)) =
+        ws_protocol(&server, &a, &key_b, NETWORK_PROTOCOL).await
+    else {
+        panic!("cross-lease upgrade was admitted")
+    };
+    assert_eq!(refused.status(), 404);
+    let ad_a = target(&server, &a, &key_a).await;
+    let ad_b = target(&server, &b, &key_b).await;
+    assert_eq!(
+        ad_a.advertisement.limits.network,
+        Some(cap::NetworkLimits::default())
+    );
+
+    let service = loopback().await;
+    let port = service.local_addr().unwrap().port();
+    let ordinary_call = CapabilityCall {
+        channel: ad_a.channel,
+        request: cap::Request::new(
+            cap::Operation::NetworkTunnel,
+            None,
+            cap::NetworkTunnel { port, stream: 1 },
+        )
+        .unwrap(),
+    };
+    server
+        .send(
+            Method::PUT,
+            &format!("{a}/capabilities/network.tunnel"),
+            &key_a,
+            Some(serde_json::to_value(&ordinary_call).unwrap()),
+            None,
+        )
+        .await
+        .code(ErrorCode::UpgradeRequired);
+    let mut ordinary_socket = ws(&server, &a, &key_a).await;
+    send_network(
+        &mut ordinary_socket,
+        serde_json::to_value(&ordinary_call).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        ws_frame(&mut ordinary_socket).await["problem"]["code"],
+        ErrorCode::UpgradeRequired.code()
+    );
+    ordinary_socket.close(None).await.unwrap();
+    drop(ordinary_socket);
+    let mut direct = network_ws(
+        &server,
+        &a,
+        &key_a,
+        ad_a.channel,
+        json!({"operation":"network.tunnel","port":port}),
+    )
+    .await;
+    network_opened(&mut direct, true).await;
+    let (mut peer, _) = timeout(WAIT, service.accept()).await.unwrap().unwrap();
+    network_echo(&mut direct, &mut peer, b"direct").await;
+
+    let reserved = loopback().await;
+    let addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let mut listening = network_ws(
+        &server,
+        &a,
+        &key_a,
+        ad_a.channel,
+        json!({"operation":"network.forward","port":addr.port()}),
+    )
+    .await;
+    network_opened(&mut listening, false).await;
+    let reverse_peer = TcpStream::connect(addr).await.unwrap();
+    let event = network_event(&mut listening).await;
+    assert_eq!(event["type"], "incoming");
+    let mut rejected = reverse_peer;
+    send_network(
+        &mut listening,
+        json!({"type":"reject","ticket":event["ticket"]}),
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, rejected.read(&mut [0u8; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let mut reverse_peer = TcpStream::connect(addr).await.unwrap();
+    let event = network_event(&mut listening).await;
+    assert_eq!(event["type"], "incoming");
+    let accept = json!({"operation":"accept","ticket":event["ticket"]});
+    let mut invalid = network_ws(
+        &server,
+        &a,
+        &key_a,
+        ad_a.channel,
+        json!({"operation":"accept","ticket":Uuid::new_v4()}),
+    )
+    .await;
+    network_problem(&mut invalid, ErrorCode::NotFound, 4404).await;
+    server
+        .send(
+            Method::PUT,
+            &format!("{a}/capabilities/files.stat"),
+            &key_a,
+            Some(serde_json::to_value(stat(ad_a.channel)).unwrap()),
+            None,
+        )
+        .await
+        .code(ErrorCode::CapabilityNotFound);
+
+    let mut other = network_ws(&server, &b, &key_b, ad_b.channel, accept.clone()).await;
+    network_problem(&mut other, ErrorCode::NotFound, 4404).await;
+    let mut reverse = network_ws(&server, &a, &key_a, ad_a.channel, accept.clone()).await;
+    network_opened(&mut reverse, true).await;
+    let mut reused = network_ws(&server, &a, &key_a, ad_a.channel, accept).await;
+    network_problem(&mut reused, ErrorCode::NotFound, 4404).await;
+    network_echo(&mut reverse, &mut reverse_peer, b"forwarded").await;
+
+    send_network(&mut reverse, json!({"type":"half_close"})).await;
+    assert_eq!(
+        timeout(WAIT, reverse_peer.read(&mut [0u8; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    reverse_peer.write_all(b"tail").await.unwrap();
+    assert!(
+        matches!(next_network(&mut reverse).await, Message::Binary(data) if data.as_ref() == b"tail")
+    );
+
+    send_network(&mut listening, json!({"type":"close"})).await;
+    assert_eq!(network_event(&mut listening).await, json!({"type":"close"}));
+    assert!(
+        matches!(next_network(&mut listening).await, Message::Close(Some(frame)) if u16::from(frame.code) == 1000)
+    );
+    assert_eq!(
+        timeout(WAIT, reverse_peer.read(&mut [0u8; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    network_echo(&mut direct, &mut peer, b"still independent").await;
+
+    let reserved = loopback().await;
+    let port = reserved.local_addr().unwrap().port();
+    drop(reserved);
+    let mut uncredited = network_ws(
+        &server,
+        &a,
+        &key_a,
+        ad_a.channel,
+        json!({"operation":"network.forward","port":port}),
+    )
+    .await;
+    network_opened(&mut uncredited, false).await;
+    uncredited
+        .send(Message::Binary(vec![42].into()))
+        .await
+        .unwrap();
+    network_problem(&mut uncredited, ErrorCode::CapabilityLimitExceeded, 4400).await;
+
+    direct
+        .send(Message::Binary(vec![1; cap::CHUNK_BYTES + 1].into()))
+        .await
+        .unwrap();
+    network_problem(&mut direct, ErrorCode::CapabilityLimitExceeded, 4400).await;
+    drop(reverse);
+    timeout(WAIT, server.stop()).await.unwrap();
+    for _ in 0..2 {
+        assert!(timeout(WAIT, exits.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+    }
+}
+
+#[tokio::test]
+async fn network_shutdown_closes_socket_and_guest_connections() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (path, _) = reserve(&f, 1610, 1611, 10).await;
+    let root = tempfile::tempdir().unwrap();
+    let (connector, mut exits) = connector(root.path());
+    let server = start(f.s.clone(), f.node, connector, ChangeSignal::default()).await;
+    let key = claim(&server, &f, &path).await;
+    let ad = target(&server, &path, &key).await;
+    let service = loopback().await;
+    let mut socket = network_ws(
+        &server,
+        &path,
+        &key,
+        ad.channel,
+        json!({"operation":"network.tunnel","port":service.local_addr().unwrap().port()}),
+    )
+    .await;
+    network_opened(&mut socket, true).await;
+    let mut peer = timeout(WAIT, service.accept()).await.unwrap().unwrap().0;
+    peer.shutdown().await.unwrap();
+    assert_eq!(
+        network_event(&mut socket).await,
+        json!({"type":"half_close"})
+    );
+    socket.send(Message::Binary(vec![42].into())).await.unwrap();
+    assert_eq!(timeout(WAIT, peer.read_u8()).await.unwrap().unwrap(), 42);
+    assert_eq!(
+        network_event(&mut socket).await,
+        json!({"type":"credit","bytes":1})
+    );
+    let shutdown = tokio::spawn(server.stop());
+    network_problem(&mut socket, ErrorCode::CapabilityChannelLost, 4412).await;
+    let mut byte = [0];
+    assert_eq!(
+        timeout(WAIT, peer.read(&mut byte)).await.unwrap().unwrap(),
+        0
+    );
+    assert!(timeout(WAIT, exits.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    timeout(WAIT, shutdown).await.unwrap().unwrap();
+}
+
+struct IncarnationFixture {
+    inner: Arc<MemoryStore>,
+    replaced: std::sync::atomic::AtomicBool,
+}
+
+impl Store for IncarnationFixture {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        self.inner.ephemeral_clock_available().await
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        let mut result = self.inner.read(query).await;
+        if self.replaced.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok(Ok(versioned)) = &mut result {
+                if let View::LeaseTarget(target) = &mut versioned.value {
+                    target.node.incarnation += 1;
+                }
+            }
+        }
+        result
+    }
+
+    async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        self.inner.propose(command).await
+    }
+
+    async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
+        self.inner.changes(scope, cursor).await
+    }
+}
+
+#[tokio::test]
+async fn network_streams_end_on_live_revocation() {
+    for case in [
+        Some(End::Release),
+        Some(End::Expire),
+        Some(End::Preempt),
+        Some(End::DisableOrganisation),
+        None,
+        Some(End::StopClock),
+    ] {
+        eprintln!("Network revocation fixture {case:?}");
+        let f = Fixture::build().await;
+        seed_ephemeral_matrix(&f, "submitEphemeral").await;
+        let (path, lease) = reserve(&f, 1620, 1621, 10).await;
+        let store = Arc::new(IncarnationFixture {
+            inner: f.s.clone(),
+            replaced: false.into(),
+        });
+        let root = tempfile::tempdir().unwrap();
+        let (connector, mut exits) = connector(root.path());
+        let server = start_with_store(
+            store.clone(),
+            f.node,
+            connector,
+            ChangeSignal::default(),
+            Limits::default(),
+        )
+        .await;
+        let key = claim(&server, &f, &path).await;
+        let ad = target(&server, &path, &key).await;
+        let service = loopback().await;
+        let request =
+            json!({"operation":"network.tunnel","port":service.local_addr().unwrap().port()});
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            let mut socket = network_ws(&server, &path, &key, ad.channel, request.clone()).await;
+            network_opened(&mut socket, true).await;
+            let peer = timeout(WAIT, service.accept()).await.unwrap().unwrap().0;
+            streams.push((socket, peer));
+        }
+        let Err(tokio_tungstenite::tungstenite::Error::Http(refused)) =
+            ws_protocol(&server, &path, &key, NETWORK_PROTOCOL).await
+        else {
+            panic!("fifth lease socket was admitted")
+        };
+        assert_eq!(refused.status(), 429);
+        if let Some(end) = case {
+            revoke(end, &f, &server, &lease, 1620).await;
+        } else {
+            store
+                .replaced
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let started = tokio::time::Instant::now();
+        let (error, code) = if matches!(case, Some(End::StopClock)) {
+            (ErrorCode::EphemeralClockUnavailable, 1013)
+        } else {
+            (ErrorCode::CapabilityLeaseEnded, 4410)
+        };
+        for (mut socket, mut peer) in streams {
+            network_problem(&mut socket, error, code).await;
+            assert_eq!(
+                timeout(WAIT, peer.read(&mut [0u8; 1]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+        assert!(started.elapsed() < WAIT);
+        assert!(timeout(WAIT, exits.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+        timeout(WAIT, server.stop()).await.unwrap();
+    }
+}
+
+struct CutChannel {
+    child: Arc<Connector>,
+    cut: watch::Receiver<()>,
+}
+
+impl TargetConnector for CutChannel {
+    fn connect(&self, target: LeaseTarget) -> CapabilityFuture<'_, AgentConnection> {
+        Box::pin(async move {
+            let AgentConnection {
+                generation,
+                mut reader,
+                writer,
+            } = self.child.connect(target).await?;
+            let (mut bridge, read) = tokio::io::duplex(8192);
+            let mut cut = self.cut.clone();
+            cut.borrow_and_update();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy(&mut reader, &mut bridge) => {}
+                    _ = cut.changed() => {}
+                }
+            });
+            Ok(AgentConnection {
+                generation,
+                reader: Box::new(read),
+                writer,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn network_channel_loss_is_explicit_and_closes_the_socket() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (path, _) = reserve(&f, 1630, 1631, 10).await;
+    let root = tempfile::tempdir().unwrap();
+    let (child, mut exits) = connector(root.path());
+    let (break_link, cut) = watch::channel(());
+    let server = start(
+        f.s.clone(),
+        f.node,
+        Arc::new(CutChannel { child, cut }),
+        ChangeSignal::default(),
+    )
+    .await;
+    let key = claim(&server, &f, &path).await;
+    let ad = target(&server, &path, &key).await;
+    let service = loopback().await;
+    let mut socket = network_ws(
+        &server,
+        &path,
+        &key,
+        ad.channel,
+        json!({"operation":"network.tunnel","port":service.local_addr().unwrap().port()}),
+    )
+    .await;
+    network_opened(&mut socket, true).await;
+    let mut peer = timeout(WAIT, service.accept()).await.unwrap().unwrap().0;
+    network_echo(&mut socket, &mut peer, b"before channel loss").await;
+    break_link.send_replace(());
+    network_problem(&mut socket, ErrorCode::CapabilityChannelLost, 4412).await;
+    assert_eq!(
+        timeout(WAIT, peer.read(&mut [0u8; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    timeout(WAIT, exits.recv()).await.unwrap().unwrap();
+    let renewed = target(&server, &path, &key).await;
+    assert_ne!(renewed.channel, ad.channel);
+    let mut stale = network_ws(
+        &server,
+        &path,
+        &key,
+        ad.channel,
+        json!({"operation":"network.tunnel","port":service.local_addr().unwrap().port()}),
+    )
+    .await;
+    network_problem(&mut stale, ErrorCode::CapabilityChannelLost, 4412).await;
+    timeout(WAIT, server.stop()).await.unwrap();
+    assert!(timeout(WAIT, exits.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
 }

@@ -7,6 +7,41 @@ pub const CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_COMPONENT_BYTES: usize = 255;
 
+/// TCP access offered by an isolated guest agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkLimits {
+    pub endpoint: NetworkEndpoint,
+    pub listeners: u8,
+    pub streams: u8,
+    pub window_bytes: u32,
+    pub connect_ms: u32,
+    pub accept_ms: u32,
+    pub idle_ms: u32,
+    pub lifetime_ms: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkEndpoint {
+    Ipv4Loopback,
+}
+
+impl Default for NetworkLimits {
+    fn default() -> Self {
+        Self {
+            endpoint: NetworkEndpoint::Ipv4Loopback,
+            listeners: 4,
+            streams: 16,
+            window_bytes: CHUNK_BYTES as u32,
+            connect_ms: 5_000,
+            accept_ms: 10_000,
+            idle_ms: 900_000,
+            lifetime_ms: 3_600_000,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
     pub list_entries: u32,
@@ -28,6 +63,8 @@ pub struct Limits {
     pub stdin_bytes: u32,
     pub reconnect_ms: u32,
     pub receipts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkLimits>,
 }
 
 impl Default for Limits {
@@ -52,6 +89,7 @@ impl Default for Limits {
             stdin_bytes: CHUNK_BYTES as u32,
             reconnect_ms: 30_000,
             receipts: 128,
+            network: None,
         }
     }
 }

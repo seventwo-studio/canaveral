@@ -17,7 +17,8 @@ mod watch;
 pub use api::{router, router_with_connector, ApiConfig, API_ROUTES};
 pub use capability_host::{
     AgentConnection, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop,
-    CapabilityResult, TargetAdvertisement, TargetConnector,
+    CapabilityResult, NetworkEvent, NetworkHandle, NetworkOperation, TargetAdvertisement,
+    TargetConnector,
 };
 pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;

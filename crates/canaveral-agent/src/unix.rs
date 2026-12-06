@@ -48,6 +48,8 @@ impl Agent {
         if target.is_nil() || generation == 0 || !valid_limits(&limits) {
             return Err(Error::InvalidRequest);
         }
+        let mut operations = OPERATIONS.to_vec();
+        operations.extend([Operation::NetworkTunnel, Operation::NetworkForward]);
         Ok(Self {
             target,
             generation,
@@ -55,8 +57,11 @@ impl Agent {
             processes: Processes::default(),
             advertisement: Advertisement {
                 version: VERSION,
-                operations: OPERATIONS.to_vec(),
-                limits,
+                operations,
+                limits: Limits {
+                    network: Some(limits.network.unwrap_or_default()),
+                    ..limits
+                },
             },
             receipts: BTreeMap::new(),
             watermark: 0,
@@ -179,6 +184,28 @@ fn valid_limits(limits: &Limits) -> bool {
         reconnect_ms,
         receipts,
     ) && limits.idle_ms <= limits.absolute_ms
+        && limits.network.is_none_or(valid_network_limits)
+}
+
+fn valid_network_limits(limits: NetworkLimits) -> bool {
+    let defaults = NetworkLimits::default();
+    macro_rules! bounded {
+        ($($field:ident),+ $(,)?) => {
+            $(limits.$field > 0 && limits.$field <= defaults.$field)&&+
+        };
+    }
+    bounded!(
+        listeners,
+        streams,
+        window_bytes,
+        connect_ms,
+        accept_ms,
+        idle_ms,
+        lifetime_ms
+    ) && limits.listeners <= limits.streams
+        && limits.idle_ms <= limits.lifetime_ms
+        && limits.accept_ms <= limits.lifetime_ms
+        && limits.connect_ms <= limits.lifetime_ms
 }
 
 impl Target for Agent {

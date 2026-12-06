@@ -743,3 +743,23 @@ async fn bidirectional_data_refreshes_idle_but_not_absolute_lifetime() {
         assert!(now.elapsed() >= duration && now.elapsed() <= duration + Duration::from_millis(10));
     }
 }
+
+#[tokio::test]
+async fn crossed_network_abort_does_not_interrupt_another_stream() {
+    let (mut driver, mut peer) = connect(Deadlines::default()).await;
+    open_tunnel(&mut driver, &mut peer, 1).await;
+    open_tunnel(&mut driver, &mut peer, 2).await;
+    let abort = Message::StreamAbort {
+        id: 1,
+        error: Error::Cancelled,
+    };
+    driver.send(abort.clone()).await.unwrap();
+    assert_eq!(receive(&mut peer, IO_TIMEOUT).await.unwrap(), abort);
+    send(&mut peer, &abort, IO_TIMEOUT).await.unwrap();
+    let acknowledged = Message::StreamAborted { id: 1 };
+    send(&mut peer, &acknowledged, IO_TIMEOUT).await.unwrap();
+    let ready = Message::StreamReady { id: 2 };
+    send(&mut peer, &ready, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), ready);
+    assert_eq!(receive(&mut peer, IO_TIMEOUT).await.unwrap(), acknowledged);
+}

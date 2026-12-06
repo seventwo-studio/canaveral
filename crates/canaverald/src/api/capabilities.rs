@@ -36,7 +36,7 @@ use uuid::Uuid;
 const MAX_CAPABILITY_SOCKETS: usize = 32;
 const MAX_SOCKETS_PER_LEASE: usize = 4;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(300);
-const SOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const SOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const SUBPROTOCOL: &str = "canaveral.capability.v1";
 
 pub(super) async fn dispatch<S: Store + 'static>(
@@ -197,6 +197,7 @@ impl Drop for SocketPermit {
 fn check_implemented(operation: Operation) -> ApiResult<()> {
     match operation.capability() {
         Capability::Files | Capability::Commands | Capability::Terminal => Ok(()),
+        Capability::Network => Err(ErrorCode::UpgradeRequired.into()),
         _ => Err(ErrorCode::CapabilityUnsupported.into()),
     }
 }
@@ -239,13 +240,20 @@ async fn upgrade<S: Store + 'static>(
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &state)
         .await
         .map_err(|_| ErrorCode::UpgradeRequired)?;
-    if !ws.requested_protocols().any(|value| value == SUBPROTOCOL) {
+    let protocol = if ws
+        .requested_protocols()
+        .any(|value| value == super::capability_network::SUBPROTOCOL)
+    {
+        super::capability_network::SUBPROTOCOL
+    } else if ws.requested_protocols().any(|value| value == SUBPROTOCOL) {
+        SUBPROTOCOL
+    } else {
         return Err(ErrorCode::UpgradeRequired.into());
-    }
+    };
     let permit = state.capability_sockets.take(caller.target.scope)?;
     let connection = parts.extensions.remove::<Arc<ConnectionPermit>>();
     let changes = state.config.change_signal.subscribe();
-    Ok(ws.protocols([SUBPROTOCOL])
+    Ok(ws.protocols([protocol])
         .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .write_buffer_size(0)
@@ -255,7 +263,13 @@ async fn upgrade<S: Store + 'static>(
             let result = tokio::select! {
                 biased;
                 error = host::monitor(&*state.store, &state.capability_clock, caller, changes, state.shutdown.clone()) => Some(error),
-                result = serve(&state, &mut socket, caller) => result,
+                result = async {
+                    if protocol == super::capability_network::SUBPROTOCOL {
+                        super::capability_network::serve(&state, &mut socket, caller).await
+                    } else {
+                        serve(&state, &mut socket, caller).await
+                    }
+                } => result,
             };
             if let Some(error) = result {
                 tracing::info!(code = error.code(), "capability stream closed");
@@ -328,7 +342,7 @@ async fn serve<S: Store>(
     }
 }
 
-trait SocketRead {
+pub(super) trait SocketRead {
     fn receive(&mut self) -> impl Future<Output = Option<Result<Message, ()>>> + Send;
 }
 
@@ -338,7 +352,7 @@ impl SocketRead for WebSocket {
     }
 }
 
-async fn receive_text(
+pub(super) async fn receive_text(
     deadline: Instant,
     socket: &mut impl SocketRead,
 ) -> Result<Option<Utf8Bytes>, ErrorCode> {
@@ -355,7 +369,8 @@ async fn receive_text(
 
 fn close_code(error: ErrorCode) -> u16 {
     match error {
-        ErrorCode::InvalidRequest => 4400,
+        ErrorCode::InvalidRequest | ErrorCode::CapabilityLimitExceeded => 4400,
+        ErrorCode::NotFound | ErrorCode::CapabilityNotFound => 4404,
         ErrorCode::CapabilityDeadlineExceeded => 4408,
         ErrorCode::CapabilityLeaseEnded => 4410,
         ErrorCode::CapabilityChannelLost => 4412,
@@ -363,7 +378,7 @@ fn close_code(error: ErrorCode) -> u16 {
     }
 }
 
-async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
+pub(super) async fn send(socket: &mut WebSocket, frame: impl Serialize) -> bool {
     let Ok(data) = serde_json::to_string(&frame) else {
         return false;
     };

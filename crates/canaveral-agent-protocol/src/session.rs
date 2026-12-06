@@ -123,6 +123,10 @@ impl Session {
         self.apply(self.local.peer(), message)
     }
 
+    pub(crate) fn has_stream(&self, id: u64) -> bool {
+        self.streams.contains_key(&id)
+    }
+
     pub fn pending_capacity(&self) -> usize {
         MAX_PENDING - self.requests.len()
     }
@@ -140,6 +144,15 @@ impl Session {
             .ok()
             .and_then(|index| self.streams.get(&id).map(|flow| flow.closing[index]))
             .unwrap_or(false)
+    }
+
+    pub(crate) fn can_reserve_stream(&self) -> bool {
+        let pending = self
+            .requests
+            .values()
+            .filter(|request| request.plan.is_some())
+            .count();
+        self.streams.len() + self.planned.len() + pending < MAX_STREAMS
     }
 
     pub fn send_credit(&self, id: u64) -> u32 {
@@ -243,12 +256,7 @@ impl Session {
                     {
                         return Err(Fault::Unexpected);
                     }
-                    let pending = self
-                        .requests
-                        .values()
-                        .filter(|request| request.plan.is_some())
-                        .count();
-                    if self.streams.len() + self.planned.len() + pending >= MAX_STREAMS {
+                    if !self.can_reserve_stream() {
                         return Err(Fault::Limit);
                     }
                 }
@@ -474,12 +482,7 @@ impl Session {
     }
     fn open_stream(&mut self, id: u64, binding: &StreamBinding) -> Result<()> {
         let planned = self.planned.get(&id);
-        let pending = self
-            .requests
-            .values()
-            .filter(|request| request.plan.is_some())
-            .count();
-        if self.streams.len() + self.planned.len() + pending >= MAX_STREAMS && planned.is_none() {
+        if planned.is_none() && !self.can_reserve_stream() {
             return Err(Fault::Limit);
         }
         let mut ticket = None;
@@ -498,7 +501,12 @@ impl Session {
             StreamBinding::ForwardConnection { control, event }
             | StreamBinding::DisplayFrame { control, event } => {
                 let parent = self.streams.get(control).ok_or(Fault::Unexpected)?;
-                if parent.closing != [false, false] {
+                // A node redemption already sent can cross an agent's listener abort.
+                // Keep the ticket checks and reserve the child for a typed refusal.
+                let crosses_agent_abort = self.local == Side::Agent
+                    && parent.closing == [false, true]
+                    && matches!(binding, StreamBinding::ForwardConnection { .. });
+                if parent.closing != [false, false] && !crosses_agent_abort {
                     return Err(Fault::Unexpected);
                 }
                 let notification = parent.events.get(event).ok_or(Fault::Unexpected)?;

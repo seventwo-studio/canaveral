@@ -112,6 +112,7 @@ async fn worker(store: Arc<Fixture>) -> Worker {
     let task = tokio::spawn({
         let clock = clock.clone();
         async move {
+            let (_network, opens, lane) = network::channels();
             run(
                 &*store,
                 &clock,
@@ -119,7 +120,11 @@ async fn worker(store: Arc<Fixture>) -> Worker {
                 Uuid::from_u128(6),
                 &Connector(Mutex::new(Some(a))),
                 &status,
-                receive,
+                Inputs {
+                    calls: receive,
+                    opens,
+                    network: lane,
+                },
             )
             .await
         }
