@@ -12,6 +12,7 @@ struct Fixture {
     caller: CapabilityCaller,
     logical: AtomicU64,
     incarnation: AtomicU64,
+    expired: std::sync::atomic::AtomicBool,
     gate: AtomicU64,
     checking: Notify,
     allow: Notify,
@@ -40,6 +41,7 @@ impl Fixture {
             },
             logical: AtomicU64::new(1),
             incarnation: AtomicU64::new(1),
+            expired: false.into(),
             gate: AtomicU64::new(0),
             checking: Notify::new(),
             allow: Notify::new(),
@@ -55,10 +57,13 @@ impl Store for Fixture {
     async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
         let value = match query.kind {
             QueryKind::Clock => View::Clock(self.logical.load(Ordering::SeqCst)),
-            QueryKind::LeaseTarget { .. } => {
+            QueryKind::LeaseTarget { .. } | QueryKind::LifecycleLeaseTarget { .. } => {
                 if self.gate.load(Ordering::SeqCst) != 0 {
                     self.checking.notify_one();
                     self.allow.notified().await;
+                }
+                if self.expired.load(Ordering::SeqCst) {
+                    return Ok(Err(ErrorCode::NotFound));
                 }
                 let mut target = self.caller.target;
                 target.node.incarnation = self.incarnation.load(Ordering::SeqCst);
@@ -399,4 +404,92 @@ async fn advertisement_admission_releases_a_cancelled_request() {
         hop.advertisement(caller).await,
         Err(ErrorCode::CapabilityBusy)
     ));
+}
+
+#[derive(Default)]
+struct QueuedHost {
+    entered: Notify,
+    release: Notify,
+    calls: AtomicU64,
+}
+
+impl HostCapabilityProvider for QueuedHost {
+    fn advertisement(&self, _: LeaseTarget) -> Advertisement {
+        Advertisement {
+            version: contract::VERSION,
+            operations: vec![contract::Operation::FilesStat],
+            limits: contract::Limits::default(),
+        }
+    }
+
+    fn invoke(&self, _: LeaseTarget, _: Uuid, _: Request) -> CapabilityFuture<'_, Reply> {
+        Box::pin(async {
+            let count = self.calls.fetch_add(1, Ordering::SeqCst);
+            if count == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(Reply::Error(contract::Error::NotFound))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_call_queued_before_revocation_never_reaches_the_provider() {
+    let store = Fixture::new();
+    let host = Arc::<QueuedHost>::default();
+    let (send, receive) = mpsc::channel(8);
+    let (status, mut state) = watch::channel(SessionState::Connecting);
+    let mut bindings = ProviderBindings::default();
+    bindings.bind(
+        contract::Operation::FilesStat,
+        Some(CapabilityProvider::Host(host.clone())),
+    );
+    let clock = ClockProgress::default();
+    let _ = clock.sample(&*store).await;
+    store.logical.store(2, Ordering::SeqCst);
+    clock.sample(&*store).await.unwrap();
+    let fixture = store.clone();
+    let worker = tokio::spawn(async move {
+        let (_network, opens, lane) = network::channels();
+        run(
+            &LeaseAuthority {
+                store: &*store,
+                clock: &clock,
+                caller: store.caller,
+            },
+            Uuid::from_u128(6),
+            &Connector(Mutex::new(None)),
+            &bindings,
+            None,
+            &status,
+            Inputs {
+                calls: receive,
+                opens,
+                network: lane,
+                display_progress: Arc::default(),
+            },
+        )
+        .await
+    });
+    state
+        .wait_for(|state| matches!(state, SessionState::Open(_)))
+        .await
+        .unwrap();
+    let first = call(&send);
+    host.entered.notified().await;
+    let queued = call(&send);
+    // The full session has another independent monitor. Run the actual
+    // actor here without it so only the admission check can stop dispatch.
+    // The in-flight first call pins the second one in its queue.
+    fixture.expired.store(true, Ordering::SeqCst);
+    host.release.notify_one();
+    assert_eq!(
+        first.await.unwrap(),
+        Ok(Reply::Error(contract::Error::NotFound))
+    );
+    assert_eq!(queued.await.unwrap(), Err(ErrorCode::CapabilityLeaseEnded));
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+    drop(send);
+    assert_eq!(worker.await.unwrap(), ErrorCode::CapabilityChannelLost);
 }

@@ -295,9 +295,19 @@ impl LifecycleProvider {
                         && status.ledger_sequence == LifecycleSequence::Committed(ledger.sequence)
                 })
             });
+        if ledger.is_none() {
+            tracing::warn!(lease_id = %target.scope.lease_id, condition = "lifecycle_ledger_held", "Lifecycle checkpoint requires operator recovery");
+        }
         let provider = Self::new(directory, lock, target, driver, ledger);
         provider.spawn_observer();
         Ok(provider)
+    }
+
+    /// True when the supervisor needs to recover the execution checkpoint.
+    pub fn ledger_held(&self) -> bool {
+        self.state
+            .lock()
+            .map_or(true, |state| state.ledger.is_none())
     }
 
     fn new(

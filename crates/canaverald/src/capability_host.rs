@@ -522,7 +522,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
                         Inputs { calls: inbound, opens, network: lane, display_progress },
                     ) => SessionExit::End(error),
                 };
-                bindings.disconnected(caller.target, channel);
+                bindings.disconnected(caller.target, channel).await;
                 match exit {
                     SessionExit::End(error) => (error, None),
                     SessionExit::Lifecycle(prepared, reply) => {

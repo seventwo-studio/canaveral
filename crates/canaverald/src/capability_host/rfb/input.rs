@@ -1,6 +1,7 @@
 use super::protocol::Size;
 use canaveral_capability::{Keys, Pointer, Text};
 use canaveral_domain::ErrorCode;
+use std::collections::BTreeSet;
 
 pub(super) const MAX_KEYS: usize = 32;
 pub(super) const MAX_TEXT: usize = 64;
@@ -94,22 +95,130 @@ pub(super) fn keys(keys: Keys) -> Result<Events, ErrorCode> {
     })
 }
 
-pub(super) fn text(text: Text) -> Result<Events, ErrorCode> {
-    if text.text.len() > MAX_TEXT {
-        return Err(ErrorCode::CapabilityLimitExceeded);
+const SHIFT: [u32; 2] = [0xffe1, 0xffe2];
+const OTHER_MODIFIERS: [u32; 6] = [0xffe3, 0xffe4, 0xffe9, 0xffea, 0xffeb, 0xffec];
+const UPPER: &[u8] = b"~!@#$%^&*()_+{}|:\"<>?";
+const BASE: &[u8] = b"\x601234567890-=[]\\;',./";
+
+pub(super) enum Input {
+    Pointer(Pointer),
+    Keys(Keys),
+    Text(Text),
+}
+
+#[derive(Default)]
+pub(super) struct Held {
+    keys: BTreeSet<u32>,
+    pointer: Option<(u8, [u8; 4])>,
+}
+
+impl Held {
+    pub fn packet(&mut self, packet: &[u8]) {
+        match packet {
+            [4, pressed, _, _, a, b, c, d] => {
+                let key = u32::from_be_bytes([*a, *b, *c, *d]);
+                if *pressed == 0 {
+                    self.keys.remove(&key);
+                } else {
+                    self.keys.insert(key);
+                }
+            }
+            [5, mask, x1, x2, y1, y2] => {
+                self.pointer = Some((*mask, [*x1, *x2, *y1, *y2]));
+            }
+            _ => {}
+        }
     }
-    if !text.text.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
-        return Err(ErrorCode::InvalidRequest);
+
+    pub fn release(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for &key in &self.keys {
+            key_event(&mut bytes, key, false);
+        }
+        if let Some((buttons, coords)) = self.pointer {
+            if buttons != 0 {
+                bytes.extend([5, 0]);
+                bytes.extend(coords);
+            }
+        }
+        bytes
     }
-    let mut bytes = Vec::with_capacity(text.text.len() * 16);
-    for byte in text.text.bytes() {
-        key_event(&mut bytes, u32::from(byte), true);
-        key_event(&mut bytes, u32::from(byte), false);
+
+    pub fn encode(&self, input: Input, size: Size) -> Result<Events, ErrorCode> {
+        match input {
+            Input::Pointer(args) => pointer(args, size),
+            Input::Keys(args) => keys(args),
+            Input::Text(args) => self.text(args),
+        }
     }
-    Ok(Events {
-        bytes,
-        count: 2 * text.text.len() as u32,
-    })
+
+    fn text(&self, text: Text) -> Result<Events, ErrorCode> {
+        if text.text.len() > MAX_TEXT {
+            return Err(ErrorCode::CapabilityLimitExceeded);
+        }
+        if !text.text.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let mut bytes = Vec::new();
+        if text.text.is_empty() {
+            return Ok(Events { bytes, count: 0 });
+        }
+        let mut shifts = SHIFT.map(|key| self.keys.contains(&key));
+        let original = shifts;
+        let other = OTHER_MODIFIERS
+            .iter()
+            .copied()
+            .filter(|key| self.keys.contains(key));
+        for key in other.clone() {
+            key_event(&mut bytes, key, false);
+        }
+        for byte in text.text.bytes() {
+            let (base, shifted) = text_key(byte);
+            if shifted && !shifts.iter().any(|held| *held) {
+                key_event(&mut bytes, SHIFT[0], true);
+                shifts[0] = true;
+            } else if !shifted {
+                for (held, key) in shifts.iter_mut().zip(SHIFT) {
+                    if *held {
+                        key_event(&mut bytes, key, false);
+                        *held = false;
+                    }
+                }
+            }
+            let key = u32::from(base);
+            let held = self.keys.contains(&key);
+            if held {
+                key_event(&mut bytes, key, false);
+            }
+            key_event(&mut bytes, key, true);
+            key_event(&mut bytes, key, false);
+            if held {
+                key_event(&mut bytes, key, true);
+            }
+        }
+        for ((current, before), key) in shifts.into_iter().zip(original).zip(SHIFT) {
+            if current != before {
+                key_event(&mut bytes, key, before);
+            }
+        }
+        for key in other {
+            key_event(&mut bytes, key, true);
+        }
+        Ok(Events {
+            count: (bytes.len() / 8) as u32,
+            bytes,
+        })
+    }
+}
+
+fn text_key(byte: u8) -> (u8, bool) {
+    if byte.is_ascii_uppercase() {
+        (byte.to_ascii_lowercase(), true)
+    } else if let Some(index) = UPPER.iter().position(|&shifted| shifted == byte) {
+        (BASE[index], true)
+    } else {
+        (byte, false)
+    }
 }
 
 pub(super) fn pointer(pointer: Pointer, size: Size) -> Result<Events, ErrorCode> {
@@ -138,7 +247,6 @@ pub(super) fn pointer(pointer: Pointer, size: Size) -> Result<Events, ErrorCode>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
     fn key_table_round_trips_press_and_release_and_refuses_unmapped_keys() {
@@ -172,9 +280,44 @@ mod tests {
             Err(ErrorCode::InvalidRequest)
         ));
         assert!(matches!(
-            text(Text { text: "é".into() }),
+            Held::default().text(Text { text: "é".into() }),
             Err(ErrorCode::InvalidRequest)
         ));
+    }
+
+    #[test]
+    fn text_types_shifted_ascii_and_restores_held_modifiers() {
+        assert_eq!(UPPER.len(), BASE.len());
+        let mut held = Held::default();
+        let mut before = Vec::new();
+        key_event(&mut before, SHIFT[1], true);
+        key_event(&mut before, OTHER_MODIFIERS[0], true);
+        for packet in before.as_chunks::<8>().0 {
+            held.packet(packet);
+        }
+        let events = held.text(Text { text: "A!b".into() }).unwrap();
+        let mut typed = Vec::new();
+        for packet in events.bytes.as_chunks::<8>().0 {
+            let key = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+            if (32..=126).contains(&key) && packet[1] != 0 {
+                let shift = SHIFT.iter().any(|key| held.keys.contains(key));
+                assert!(!held.keys.contains(&OTHER_MODIFIERS[0]));
+                let byte = key as u8;
+                typed.push(if shift && byte == b'1' {
+                    b'!'
+                } else if shift {
+                    byte.to_ascii_uppercase()
+                } else {
+                    byte
+                });
+            }
+            held.packet(packet);
+        }
+        assert_eq!(typed, b"A!b");
+        assert_eq!(
+            held.keys,
+            [SHIFT[1], OTHER_MODIFIERS[0]].into_iter().collect()
+        );
     }
 
     #[test]

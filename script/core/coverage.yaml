@@ -1416,7 +1416,7 @@ coverage:
           - canaverald::capability_host::rfb::tests::superseded_display_images_are_released_while_the_viewer_is_stalled
           - canaverald::capability_host::rfb::protocol::tests::png_uses_rgb24_and_stays_within_the_maximum_frame
           - http::capability_routes::rfb::rfb_socket_refuses_public_paths_symlinks_and_regular_files
-          - http::capability_routes::rfb::display_credit_coalesces_updates_and_input_reaches_only_the_bound_endpoint
+          - http::capability_routes::rfb::display_credit_controls_reads_and_input_reaches_only_the_bound_endpoint
           - http::capability_routes::rfb::display_child_endpoint_refuses_excess_credit_and_allows_resume
           - http::capability_routes::rfb::display_qemu_software_smoke
   - capabilities:
@@ -1436,9 +1436,32 @@ coverage:
           - canaverald::capability_host::rfb::protocol::tests::handshake_validates_dimensions_pixel_format_and_name_before_allocation
           - canaverald::capability_host::rfb::protocol::tests::handshake_refuses_other_versions_security_and_failed_authentication
           - canaverald::capability_host::rfb::protocol::tests::refuses_oversized_count_sizes_copy_source_and_unrequested_encodings
+          - canaverald::capability_host::rfb::protocol::tests::cumulative_rectangles_cannot_cover_more_than_one_surface
           - canaverald::capability_host::rfb::protocol::tests::a_server_stalled_mid_rectangle_hits_the_total_read_deadline
           - canaverald::capability_host::rfb::protocol::tests::seeded_hostile_frames_stay_within_the_allocated_surface
           - canaverald::capability_host::rfb::protocol::tests::raw_copy_rect_and_desktop_size_are_bounded
+  - capabilities:
+      - error:display_size_exceeded
+      - feature:host-display-fault-recovery
+      - feature:host-display-incremental-idle
+      - feature:host-rfb-input-release
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::rfb::display_faults_release_held_input_and_reopen_the_endpoint
+          - http::capability_routes::rfb::idle_display_keeps_the_view_and_detach_releases_input
+          - http::capability_routes::rfb::display_truncated_frame_never_completes_after_lease_end
+          - http::capability_routes::rfb::display_restart_ends_the_old_view_and_uses_the_new_endpoint
+          - canaverald::capability_host::rfb::protocol::tests::incremental_idle_can_stay_silent_and_interleaved_notices_are_discarded
+  - capabilities:
+      - feature:host-rfb-input-channel-and-live-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::rfb::input_only_applies_http_wire_event_budget_without_requesting_frames
+          - http::capability_routes::rfb::display_truncated_frame_never_completes_after_lease_end
+          - canaverald::capability_host::rfb::tests::stale_channel_cannot_write_input_on_a_live_rfb_connection
+          - canaverald::capability_host::heartbeat_tests::host_call_queued_before_revocation_never_reaches_the_provider
   - capabilities:
       - feature:host-rfb-input-mapping-and-budget
     checks:
@@ -1446,8 +1469,10 @@ coverage:
         tests:
           - canaverald::capability_host::rfb::input::tests::key_table_round_trips_press_and_release_and_refuses_unmapped_keys
           - canaverald::capability_host::rfb::input::tests::scroll_emits_bounded_wheel_pulses_and_preserves_held_buttons
+          - canaverald::capability_host::rfb::input::tests::text_types_shifted_ascii_and_restores_held_modifiers
+          - http::capability_routes::rfb::display_qemu_software_smoke
           - canaverald::capability_host::rfb::tests::input_budget_refuses_excess_and_refills_once_per_second
-          - http::capability_routes::rfb::display_credit_coalesces_updates_and_input_reaches_only_the_bound_endpoint
+          - http::capability_routes::rfb::display_credit_controls_reads_and_input_reaches_only_the_bound_endpoint
   - capabilities:
       - trait:TargetConnector.lifecycle
       - trait:CapabilityHop.invoke_lifecycle
@@ -1462,6 +1487,7 @@ coverage:
   - capabilities:
       - trait:LifecycleDriver.record_sequence
       - feature:lifecycle-checkpoint-hold
+      - feature:lifecycle-checkpoint-operator-condition
     checks:
       - job: core/foundation
         tests:

@@ -442,11 +442,16 @@ execution record, reports it in `LifecycleStatus` and implements a durable
 compare-and-set in `LifecycleDriver::record_sequence`. The daemon reserves
 the next sequence there, writes the ledger, then confirms the sequence
 before dispatch. Keep the sequence record separate from the ledger's
-backup and restore lifecycle.
+backup and restore lifecycle. Restoring both records to the same older,
+matching checkpoint is undetectable by the daemon. The supervisor must
+preserve the monotonic execution record across ledger restores.
 
 A missing, invalid, rolled-back or partially checkpointed ledger places the
 execution on hold. Lifecycle calls return `capability_unavailable` and
-the node refuses guest admission. The supervisor must retain that binding
+the node refuses guest admission. The provider reports a held checkpoint
+through `LifecycleProvider::ledger_held` and logs the operator-visible
+condition `lifecycle_ledger_held` when reattachment enters the hold. The
+supervisor must retain that binding
 even if the ledger or its directory becomes unreadable. Hold the execution
 for recorded operator recovery, which requires independent proof of the
 last power effect and restoration of the matching execution record and
@@ -563,16 +568,23 @@ frame with changed dimensions. A reconnect on the same view receives the
 latest frame newer than its cursor. Skipped sequences are normal. Send
 `close` to detach, or invoke `display.close` to release the view.
 
-The node sends at most four full frames a second, each up to 4 MiB. The
-adapter keeps the decoded surface, the newest encoded image and at most
-one snapshot held by the subscribed viewer. The encoder can construct one
-additional image while publishing a replacement. New snapshots replace the
-old ones while the viewer waits for credit. Read and encode work continues
-independently of viewer backpressure. An idle Display WebSocket closes
-after five minutes. Lease revocation interrupts frame delivery and
-prevents an incomplete image from being committed. A Lifecycle restart
-ends the old view with `capability_channel_lost`. Rediscover the channel
-and open a new view on the replacement execution.
+The node sends up to four frames a second, each up to 4 MiB. It waits for
+a grant before requesting and encoding a new frame. The first request
+and the request after a resize ask for the full surface. Later requests
+are incremental. A desktop that stays unchanged can leave a grant pending
+without expiring the view. With no grant, there is no new framebuffer
+read or encode work. Input-only sessions make no framebuffer requests.
+The adapter keeps a decoded surface, the newest image, a snapshot held
+by the viewer, and at most one image under construction. A WebSocket
+waiting for its next grant closes after five minutes.
+
+Lease revocation interrupts frame delivery and prevents an incomplete
+image from being committed. A Lifecycle restart ends the old view with
+`capability_channel_lost`. Rediscover the channel and open a view on the
+replacement execution. A resize beyond the negotiated dimensions ends the
+view with `display_size_exceeded`. A malformed update or stalled rectangle
+ends it with `capability_channel_lost`. After a display endpoint failure,
+open a fresh view. The next Display or Input call reconnects the endpoint.
 
 Input uses the ordinary lease capability PUT route and ordered mutation
 numbers. Pointer positions are framebuffer pixels. Button bits 0–2 are
@@ -581,11 +593,15 @@ pulses. Each pulse sends a press and release while preserving held buttons.
 Keys use DOM physical code identifiers for letters, digits, punctuation,
 modifiers, navigation and F1–F12. Unmapped codes are refused. Each call
 allows up to 32 key codes. Text accepts up to 64 printable ASCII characters
-(U+0020 through U+007E), each typed as a press and release. A lease target
-allows 128 RFB input events per one-second window, including scroll pulses
-and text expansion. The node rechecks live lease access for every request.
-The provider writes input within the authorized call and holds no detached
-input queue.
+(U+0020 through U+007E) on a US keyboard layout with Caps Lock off. It
+synthesizes Shift for upper case and shifted punctuation, releases modifiers
+that would change the text and restores their prior held state. A lease
+target allows 128 RFB input events per one-second window, including scroll
+pulses and modifier changes. The node rechecks live lease access for every
+call. It holds no detached input queue. Viewer detach, view close, endpoint
+failure, lease revocation and Lifecycle restart release the keys and buttons
+held by the connection. The release attempt has a 500 ms deadline. A peer
+that has already closed its socket cannot accept that cleanup.
 
 The adapter speaks RFB 3.8, chooses SecurityType None and selects 32-bit
 little-endian pixels with 24-bit RGB color and shifts 16, 8 and 0. It
@@ -593,8 +609,11 @@ decodes Raw and CopyRect plus the DesktopSize pseudo-encoding. Frame and
 rectangle dimensions, source and destination geometry, pixel layout,
 encoding, name length and rectangle count are checked before using them.
 The parser caps the desktop name at 4 KiB, an update at 256 rectangles
-and the combined rectangle area at one surface. There is a three-second
-deadline on each read and write and on the whole handshake or update.
+and the combined rectangle area at one surface. The adapter discards Bell and
+ServerCutText and allows up to 64 notification messages and 64 KiB per
+clipboard message while waiting for an update. The handshake and writes
+have three-second deadlines. Once an update or clipboard body starts it
+must finish within three seconds.
 SecurityType None is allowed on the supervisor's private Unix socket.
 The adapter treats the RFB server as hostile even over that socket.
 
