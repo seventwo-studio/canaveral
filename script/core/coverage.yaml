@@ -577,6 +577,72 @@ coverage:
 
   # Bounded model evidence. The lease acceptance table records the remaining gates.
   - capabilities:
+      - feature:lease-model-proof-repeated-loss-drain
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/LossDrain/none/pass
+          - lease-model::full/LossDrainTurnover/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-grant-cutoff-and-installation
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/LossDrain/ignore-grant-cutoff/Guarantee
+          - lease-model::mutations/LossDrain/skip-install-wait/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-loss-clock-and-physical-tail
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/LossDrain/equal-rates/Guarantee
+          - lease-model::mutations/LossDrain/omit-stop-tail/Guarantee
+          - lease-model::mutations/LossDrain/omit-wake-error/Guarantee
+          - lease-model::mutations/LossDrain/reuse-clock-origin/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-deposed-renewal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/LossDrain/stale-sign/Guarantee
+  - capabilities:
+      - feature:lease-model-witness-loss-turnover
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/LossDrainTurnover/none/NoTurnoverRace/NoTurnoverRace
+          - lease-model::witnesses/LossDrainTurnover/none/NoInheritedLoss/NoInheritedLoss
+  - capabilities:
+      - feature:lease-model-witness-loss-grant-and-tail
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/LossDrain/none/NoRenewalTail/NoRenewalTail
+          - lease-model::witnesses/LossDrain/none/NoGrantAfterCutoff/NoGrantAfterCutoff
+  - capabilities:
+      - feature:lease-model-proof-maintenance-installation
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/MaintenanceInstall/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-maintenance-installation
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/MaintenanceInstall/commit-arms/LeaseUnchanged
+          - lease-model::mutations/MaintenanceInstall/partial-ack/LeaseUnchanged
+          - lease-model::mutations/MaintenanceInstall/ignore-tail/Guarantee
+  - capabilities:
+      - feature:lease-model-witness-maintenance-crash-and-outage
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/MaintenanceInstall/none/NoCrashBeforeCommit/NoCrashBeforeCommit
+          - lease-model::witnesses/MaintenanceInstall/none/NoCrashBeforeAck/NoCrashBeforeAck
+          - lease-model::witnesses/MaintenanceInstall/none/NoMaintenanceOutage/NoMaintenanceOutage
+          - lease-model::witnesses/MaintenanceInstall/none/NoMaintenanceTail/NoMaintenanceTail
+  - capabilities:
       - feature:lease-model-proof-ordinary-renewal
     checks:
       - job: core/lease-protocol-model
@@ -1086,9 +1152,11 @@ coverage:
 # These packages remain gated in the lease acceptance table.
 uncovered:
   - capability: feature:lease-declare-loss
-    reason: Exact-entry matching-prefix induction and the composed grant cutoff are still open.
+    reason: Timed drain passes at the Raft boundary. Exact matching-prefix and local application refinement across adjacent positions are still open.
   - capability: feature:lease-promises
     reason: Repeated challenges and independently drifting clocks still need to compose with the wire protocol.
+  - capability: feature:lease-maintenance-authority
+    reason: The fixed-clock installation check assumes durable application and authentic acknowledgements. Maintenance holds still need Raft and drifting-clock composition.
   - capability: feature:lease-control-membership
     reason: Seal production and new-only final activation are absent from the concrete wire proof.
   - capability: feature:lease-failover-execution

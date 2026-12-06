@@ -90,6 +90,25 @@ check() (
 )
 
 proofs() {
+    check LossDrain LossDrain none pass
+    check LossDrainTurnover LossDrain none pass
+    for mutation in ignore-grant-cutoff skip-install-wait equal-rates omit-stop-tail \
+        omit-wake-error reuse-clock-origin stale-sign; do
+        check LossDrain LossDrain "$mutation" Guarantee
+    done
+    for target in NoTurnoverRace NoInheritedLoss; do
+        check LossDrainTurnover LossDrain none "$target" "$target"
+    done
+    for target in NoRenewalTail NoGrantAfterCutoff; do
+        check LossDrain LossDrain none "$target" "$target"
+    done
+    check MaintenanceInstall MaintenanceInstall none pass
+    check MaintenanceInstall MaintenanceInstall commit-arms LeaseUnchanged
+    check MaintenanceInstall MaintenanceInstall partial-ack LeaseUnchanged
+    check MaintenanceInstall MaintenanceInstall ignore-tail Guarantee
+    for target in NoCrashBeforeCommit NoCrashBeforeAck NoMaintenanceOutage NoMaintenanceTail; do
+        check MaintenanceInstall MaintenanceInstall none "$target" "$target"
+    done
     check OrdinaryRenewal OrdinaryRenewal none pass
     check OrdinaryRenewal OrdinaryRenewal receipt-clock Deadline
     check OrdinaryRenewal OrdinaryRenewal ignore-effective Certified
