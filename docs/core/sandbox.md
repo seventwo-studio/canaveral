@@ -28,20 +28,35 @@ The state root needs a short path on an executable filesystem. It and
 the engine store must have root-owned, non-writable-by-others
 ancestors with no symlinks. The state root itself is owner-only. The
 operator supplies trusted kernel and initrd paths with the same ancestor
-requirements. The optional TAP needs `/dev/net/tun` and the root-owned
-iproute2 executable at `/usr/bin/ip`. The launcher needs a dedicated
+requirements. The optional TAP needs `/dev/net/tun` and a trusted
+iproute2 executable at `/usr/bin/ip`, `/usr/sbin/ip`, `/bin/ip`, or
+`/sbin/ip`. The launcher checks those paths and executes the opened
+binary. The launcher needs a dedicated
 writable cgroup v2 subtree and early helper dispatch via
 `qemu::run_helper`. Host root, the launch helper, and those host inputs
 are trusted.
 
 ## Isolation and recovery
 
-Reserve a numeric ID range for each installation, exclusively for its
-sandbox UIDs and GIDs. The driver records the assigned identity and
+Provision a small numeric ID range starting at 65,536 or higher. This
+floor excludes the conventional low system and login IDs, the
+systemd dynamic ID band, and the 65,534 overflow identity. The driver
+checks the configured range against the host user and group databases
+at configuration and again before each reservation. Lookup errors block
+allocation. The operator must reserve non-overlapping ranges on the
+same host and exclude subordinate IDs from `/etc/subuid`, `/etc/subgid`,
+or the site's subordinate ID provider. Host account lookup cannot detect
+either overlap. The operator must keep the assigned IDs reserved for the
+full lifetime of each instance.
+
+The driver records the assigned identity and
 supervisor verifier in a durable receipt before writing any jail-owned
 file. It releases the identity only after removing the instance's
-files and confirming the generation cannot run. A retry of an interrupted
-prepare keeps its receipt. A retry of destroy can use the separate
+files and confirming the generation cannot run. A failed prepare removes
+its unpublished staging files before releasing the ID. A later allocation
+can reclaim an interrupted prepare once it owns that instance's lock and
+finds no published or detached directory. A same-ID retry can keep its
+receipt if it has not been reclaimed. A retry of destroy can use the separate
 identity receipt after the detached directory's inner record is gone.
 Drain instances created by the earlier fixed-identity driver before
 enabling the range. [Firecracker v1.18.0 production guidance](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/prod-host-setup.md)
@@ -71,14 +86,17 @@ workload absent before removing its jail, writable disk, boot files,
 sockets, and logs. Linux removes processes, cgroups, and namespaces on
 reboot. The recorded boot ID prevents an old generation from
 identifying a new process. Linux QEMU and Firecracker retain at most
-4 MiB of each instance's serial log across launches.
+4 MiB from the current launch and replace that log on the next launch.
 
 ## Callers and verification
 
-Call `select_engine(&VmSpec) -> SandboxSelection` with the full device
-request. Firecracker handles direct kernel boot with the minimal device
-set and either `Network::None` or `Network::Isolated`. Requests with
-other requirements select the `HostCredentials` boundary for QEMU.
+Call `select_engine(&VmSpec, SandboxBoundary::JailedMicroVm)` with the
+full device request. Firecracker handles direct kernel boot with the
+minimal device set and either `Network::None` or `Network::Isolated`.
+Other requests require the caller to explicitly pass
+`SandboxBoundary::HostCredentials` to select QEMU. The legacy attachment
+name `"isolated"` is refused even with that acceptance. Use
+`Network::Isolated` to request the private network.
 That QEMU path runs with the helper's host credentials and currently
 lacks a chroot, credential drop, and QEMU seccomp. It refuses
 `Network::Isolated` and additional devices it cannot provide. Using it
@@ -97,6 +115,11 @@ builds a static echo init. It exercises lifecycle, crash recovery,
 watchdog loss, identity isolation, and the agent stream. The network
 test also places a reachable TCP canary directly on the TAP to check that
 the guest detects a broken boundary. Setup or KVM absence fails the job.
+The fixture logs the source commit and dirty state. Labs using metadata-free
+snapshots pass `CNV_FIXTURE_SOURCE_HEAD` and `CNV_FIXTURE_SOURCE_DIRTY` from
+the source checkout. `force_stop` has a two-second caller budget. The native
+deadline test uses that duration to bound task containment after expiry.
+Its watchdog-loss ceiling and readiness windows accommodate test scheduling.
 ARM64 uses the same fixture in the nested-KVM lab. A physical host
 reboot and suspend timing require additional native runs. The Apple
 backend, image store, routed attachments, snapshots, warm pools, and

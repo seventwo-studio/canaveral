@@ -191,8 +191,8 @@ function invoke(executable, args, env = {}, cwd = '.') {
   });
 }
 
-function rustTests(binary, args = []) {
-  return invoke(binary, ['--list', '--format', 'terse', ...args])
+function rustTests(binary, args, invokeTest) {
+  return invokeTest(binary, ['--list', '--format', 'terse', ...args])
     .split(/\r?\n/)
     .filter(line => line.endsWith(': test'))
     .map(line => line.slice(0, -': test'.length));
@@ -207,8 +207,9 @@ export function assertFixtureRequiresSetup(executable, variable, execute = spawn
   }
 }
 
-function rustInventory({ targets, command, suffix = '', env, cwd, customTargets = [], requiredSetup = {} }, cli) {
-  const output = invoke('cargo', [
+export function rustInventory({ targets, command, suffix = '', env, cwd, customTargets = [], requiredSetup = {} },
+  cli, { invokeTest = invoke, execute = spawnSync } = {}) {
+  const output = invokeTest('cargo', [
     ...command.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env, cwd);
   const names = new Set();
@@ -220,14 +221,14 @@ function rustInventory({ targets, command, suffix = '', env, cwd, customTargets 
     const target = artifact.target.kind.includes('bin') ? `${artifact.target.name}-bin` : artifact.target.name;
     if (!targets.includes(target)) continue;
     found.add(target);
-    for (const variable of requiredSetup[target] ?? []) assertFixtureRequiresSetup(artifact.executable, variable);
-    const ignored = new Set(customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored']));
-    for (const name of rustTests(artifact.executable)) {
+    for (const variable of requiredSetup[target] ?? []) assertFixtureRequiresSetup(artifact.executable, variable, execute);
+    const ignored = new Set(customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored'], invokeTest));
+    for (const name of rustTests(artifact.executable, [], invokeTest)) {
       const inventory = ignored.has(name) ? skipped : names;
       inventory.add(`${target}${suffix}::${name}`);
     }
     if (target === 'canaverald-bin') {
-      const inventory = invoke(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
+      const inventory = invokeTest(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
       if (!line) throw new Error('Canaverald did not report its CLI command tree');
       for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.add(name);

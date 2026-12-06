@@ -1,5 +1,5 @@
 //! Linux sandbox request selection, engine pins and Firecracker configuration.
-use crate::{Architecture, Boot, Network, VmSpec};
+use crate::{Architecture, Boot, DriverError, ErrorCode, Network, Result, VmSpec};
 #[cfg(any(test, target_os = "linux"))]
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -30,26 +30,51 @@ pub enum SandboxBoundary {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SandboxSelection {
-    pub engine: SandboxEngine,
-    pub boundary: SandboxBoundary,
+    engine: SandboxEngine,
+    boundary: SandboxBoundary,
 }
 
-/// Select using the actual request. A caller must explicitly accept the
-/// host-credential boundary before routing a sandbox to QEMU.
-pub fn select_engine(spec: &VmSpec) -> SandboxSelection {
+impl SandboxSelection {
+    pub fn engine(self) -> SandboxEngine {
+        self.engine
+    }
+
+    pub fn boundary(self) -> SandboxBoundary {
+        self.boundary
+    }
+}
+
+const LEGACY_ISOLATED_ATTACHMENT: &str = "isolated";
+
+pub(crate) fn reject_legacy_isolated_attachment(spec: &VmSpec) -> Result<()> {
+    if matches!(&spec.network, Network::NamedAttachment(name) if name == LEGACY_ISOLATED_ATTACHMENT)
+    {
+        return Err(DriverError::Refused(ErrorCode::LegacyIsolatedAttachment));
+    }
+    Ok(())
+}
+
+/// Route a sandbox with the specified minimum isolation. Only an explicit
+/// `HostCredentials` acceptance permits selection of the QEMU sandbox route.
+pub fn select_engine(spec: &VmSpec, accepted: SandboxBoundary) -> Result<SandboxSelection> {
+    reject_legacy_isolated_attachment(spec)?;
     if spec.additional_devices.is_empty()
         && matches!(spec.boot, Boot::Kernel { .. })
         && matches!(spec.network, Network::None | Network::Isolated)
     {
-        SandboxSelection {
+        Ok(SandboxSelection {
             engine: SandboxEngine::Firecracker,
             boundary: SandboxBoundary::JailedMicroVm,
-        }
-    } else {
-        SandboxSelection {
+        })
+    } else if accepted == SandboxBoundary::HostCredentials {
+        Ok(SandboxSelection {
             engine: SandboxEngine::Qemu,
             boundary: SandboxBoundary::HostCredentials,
-        }
+        })
+    } else {
+        Err(DriverError::Refused(
+            ErrorCode::SandboxHostCredentialsNotAccepted,
+        ))
     }
 }
 
@@ -107,7 +132,7 @@ pub fn render_config(spec: &VmSpec) -> io::Result<Value> {
     else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    if select_engine(spec).engine != SandboxEngine::Firecracker
+    if select_engine(spec, SandboxBoundary::JailedMicroVm).is_err()
         || spec.vcpus == 0
         || spec.memory_mib == 0
     {
@@ -161,17 +186,23 @@ mod tests {
     #[test]
     fn selection_and_device_rendering_are_explicit() {
         let mut request = spec();
-        assert_eq!(select_engine(&request).engine, SandboxEngine::Firecracker);
+        use SandboxBoundary::{HostCredentials, JailedMicroVm};
+        assert_eq!(
+            select_engine(&request, JailedMicroVm).unwrap().engine(),
+            SandboxEngine::Firecracker
+        );
         request
             .additional_devices
             .push(crate::AdditionalDevice::UsbController);
         assert_eq!(
-            select_engine(&request),
-            SandboxSelection {
-                engine: SandboxEngine::Qemu,
-                boundary: SandboxBoundary::HostCredentials,
-            }
+            select_engine(&request, JailedMicroVm),
+            Err(DriverError::Refused(
+                ErrorCode::SandboxHostCredentialsNotAccepted
+            ))
         );
+        let accepted = select_engine(&request, HostCredentials).unwrap();
+        assert_eq!(accepted.engine(), SandboxEngine::Qemu);
+        assert_eq!(accepted.boundary(), HostCredentials);
         assert!(render_config(&request).is_err());
         request.additional_devices.clear();
         let config = render_config(&request).unwrap();
@@ -188,11 +219,17 @@ mod tests {
         let config = render_config(&request).unwrap();
         assert_eq!(config["network-interfaces"][0]["host_dev_name"], TAP);
         request.network = Network::NamedAttachment("routed".into());
-        assert_eq!(select_engine(&request).engine, SandboxEngine::Qemu);
+        assert_eq!(
+            select_engine(&request, HostCredentials).unwrap().engine(),
+            SandboxEngine::Qemu
+        );
         assert!(render_config(&request).is_err());
         request.network = Network::None;
         request.boot = Boot::Efi;
-        assert_eq!(select_engine(&request).engine, SandboxEngine::Qemu);
+        assert_eq!(
+            select_engine(&request, HostCredentials).unwrap().engine(),
+            SandboxEngine::Qemu
+        );
         assert!(render_config(&request).is_err());
         request.boot = Boot::Kernel {
             kernel: "/arbitrary/name".into(),
@@ -210,6 +247,22 @@ mod tests {
         assert!(render_config(&request).is_err());
         request.vcpus = 1;
         request.memory_mib = 0;
+        assert!(render_config(&request).is_err());
+    }
+
+    #[test]
+    fn legacy_isolated_attachment_cannot_be_routed() {
+        let mut request = spec();
+        request.network = serde_json::from_str(r#"{"NamedAttachment":"isolated"}"#).unwrap();
+        for boundary in [
+            SandboxBoundary::JailedMicroVm,
+            SandboxBoundary::HostCredentials,
+        ] {
+            assert_eq!(
+                select_engine(&request, boundary),
+                Err(DriverError::Refused(ErrorCode::LegacyIsolatedAttachment))
+            );
+        }
         assert!(render_config(&request).is_err());
     }
 

@@ -11,6 +11,7 @@ mod native {
         Network, Prepared, RunRef, StopOutcome, SupervisorToken, VmSpec, VmState,
     };
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
     use sha2::{Digest, Sha256};
     use std::{
         env, fs,
@@ -27,6 +28,7 @@ mod native {
     use uuid::Uuid;
 
     const LIMIT: Duration = Duration::from_secs(30);
+    const FIRST_ID: u32 = 70_001;
 
     fn path(name: &str) -> PathBuf {
         env::var_os(name)
@@ -45,7 +47,7 @@ mod native {
                 vcpus: 2,
                 memory_mib: 1024,
             },
-            jail_ids: 47001..=47008,
+            jail_ids: FIRST_ID..=FIRST_ID + 7,
         }
     }
 
@@ -194,8 +196,6 @@ mod native {
         owner: &SupervisorToken,
         injected_error: bool,
     ) {
-        use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
-
         let scoped = driver.for_supervisor(owner);
         let prepared = scoped.prepare(Uuid::new_v4(), &spec()).unwrap();
         let run = scoped.start_paused(&prepared.instance).unwrap();
@@ -209,21 +209,49 @@ mod native {
         let pid = fs::read_to_string(watchdog.join("cgroup.procs")).unwrap();
         let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
         let pidfd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+        let group = subgroup.join(name);
+        let dir = root.join(prepared.instance.id.to_string());
+        let marker = dir.join("fixture-watchdog-error");
         if injected_error {
-            fs::write(
-                root.join(prepared.instance.id.to_string())
-                    .join("fixture-watchdog-error"),
-                b"",
-            )
-            .unwrap();
+            fs::write(&marker, b"").unwrap();
             let due = scoped.continuous_now().unwrap().checked_add(LIMIT).unwrap();
             let _ = scoped.arm_deadline(&run, due, 1);
+            await_condition(
+                "watchdog did not park after its error-path cgroup kill",
+                || {
+                    dir.join("fixture-watchdog-error-parked")
+                        .exists()
+                        .then_some(())
+                },
+            );
         } else {
             pidfd_send_signal(&pidfd, Signal::KILL).unwrap();
         }
-        let bound = Instant::now() + Duration::from_secs(2);
-        let events = subgroup.join(name).join("cgroup.events");
-        while match fs::read_to_string(&events) {
+        // This is a test ceiling for a scheduled kernel kill, independent of
+        // the driver's synchronous force-stop budget. Keep the watchdog alive
+        // to exclude both its parent-death signal and its PID-group fallback.
+        let bound = Instant::now() + Duration::from_secs(8);
+        while cgroup_populated(&group) && Instant::now() < bound {
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
+        let contained = !cgroup_populated(&group);
+        if injected_error {
+            let watchdog_exited = pidfd_ready(&pidfd, Duration::ZERO);
+            fs::remove_file(marker).unwrap();
+            assert!(
+                !watchdog_exited,
+                "watchdog exited before containment was checked"
+            );
+        }
+        assert!(contained, "watchdog loss left the workload running");
+        let _ = scoped.force_stop(&run).unwrap();
+        scoped.acknowledge_exit(&run).unwrap();
+        scoped.destroy(&prepared.instance).unwrap();
+        assert_removed(root, &run);
+    }
+
+    fn cgroup_populated(group: &Path) -> bool {
+        match fs::read_to_string(group.join("cgroup.events")) {
             Ok(value) => {
                 assert!(value
                     .lines()
@@ -232,17 +260,20 @@ mod native {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => panic!("read workload cgroup events: {error}"),
-        } {
-            assert!(
-                Instant::now() < bound,
-                "watchdog loss left the workload running"
-            );
-            std::thread::park_timeout(Duration::from_millis(5));
         }
-        let _ = scoped.force_stop(&run).unwrap();
-        scoped.acknowledge_exit(&run).unwrap();
-        scoped.destroy(&prepared.instance).unwrap();
-        assert_removed(root, &run);
+    }
+
+    fn pidfd_ready(pidfd: &rustix::fd::OwnedFd, timeout: Duration) -> bool {
+        let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: timeout.as_secs() as i64,
+            tv_nsec: timeout.subsec_nanos().into(),
+        };
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(events) => events != 0,
+            Err(rustix::io::Errno::INTR) => false,
+            Err(error) => panic!("poll pidfd: {error}"),
+        }
     }
 
     fn rejects_untrusted_agent_socket(
@@ -287,7 +318,7 @@ mod native {
 
     fn identities_are_isolated(root: &Path, installation: Uuid, owner: &SupervisorToken) {
         let driver = FirecrackerDriver::new(Config {
-            jail_ids: 47001..=47002,
+            jail_ids: FIRST_ID..=FIRST_ID + 1,
             ..config(root, installation)
         })
         .unwrap();
@@ -363,6 +394,136 @@ mod native {
         scoped.destroy(&reused.instance).unwrap();
     }
 
+    fn identity_range_policy(root: &Path, installation: Uuid) {
+        // The account changes are visible only inside this child mount namespace.
+        let status = Command::new("unshare")
+            .args(["--mount", "--propagation", "private", "--"])
+            .arg(env::current_exe().unwrap())
+            .arg("fixture-identity-policy")
+            .arg(root)
+            .arg(installation.to_string())
+            .status()
+            .unwrap();
+        assert!(status.success(), "identity policy fixture failed: {status}");
+    }
+
+    fn identity_policy_in_child(root: &Path, installation: Uuid) {
+        let invalid = DriverError::Refused(ErrorCode::FirecrackerIdentityRangeInvalid);
+        let in_use = DriverError::Refused(ErrorCode::FirecrackerIdentityInUse);
+        for jail_ids in [
+            65_535..=65_536,
+            FIRST_ID..=u32::MAX,
+            std::ops::RangeInclusive::new(FIRST_ID + 1, FIRST_ID),
+        ] {
+            assert_eq!(
+                FirecrackerDriver::new(Config {
+                    jail_ids,
+                    ..config(root, installation)
+                })
+                .err(),
+                Some(invalid)
+            );
+        }
+        let driver = driver(root, installation);
+        let owner = SupervisorToken::issue();
+        let scoped = driver.for_supervisor(&owner);
+        let request = spec();
+        let tail = FIRST_ID + 7;
+        for (database, collision) in [
+            (
+                "/etc/passwd",
+                format!("canaveral-fixture:x:{tail}:0::/:/bin/false"),
+            ),
+            ("/etc/group", format!("canaveral-fixture:x:{tail}:")),
+        ] {
+            let original = fs::read_to_string(database).unwrap();
+            let mock = tempfile::NamedTempFile::new_in(root).unwrap();
+            fs::write(mock.path(), format!("{original}\n{collision}\n")).unwrap();
+            assert!(Command::new("mount")
+                .arg("--bind")
+                .arg(mock.path())
+                .arg(database)
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(
+                FirecrackerDriver::new(config(root, installation)).err(),
+                Some(in_use)
+            );
+            let id = Uuid::new_v4();
+            assert_eq!(scoped.prepare(id, &request), Err(in_use));
+            assert!(!root.join(format!(".fc-identity-{id}")).exists());
+            assert!(Command::new("umount")
+                .arg(database)
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
+
+    fn failed_prepares_release_identity(root: &Path, installation: Uuid, owner: &SupervisorToken) {
+        let driver = FirecrackerDriver::new(Config {
+            jail_ids: FIRST_ID..=FIRST_ID,
+            ..config(root, installation)
+        })
+        .unwrap();
+        let scoped = driver.for_supervisor(owner);
+        let request = spec();
+        let mut bad = request.clone();
+        let Boot::Kernel { kernel, .. } = &mut bad.boot else {
+            unreachable!()
+        };
+        *kernel = root.join("missing-kernel");
+        for _ in 0..3 {
+            let id = Uuid::new_v4();
+            assert_eq!(
+                scoped.prepare(id, &bad),
+                Err(DriverError::Failed(
+                    ErrorCode::CannotStageInstanceDiskOrBootFiles
+                ))
+            );
+            for name in [
+                format!(".fc-identity-{id}"),
+                format!(".fc-stage-{id}"),
+                format!(".fc-stage-{id}.owner"),
+            ] {
+                assert!(!root.join(name).exists());
+            }
+        }
+        let abandoned = Uuid::new_v4();
+        let marker = root.join("fixture-firecracker-reserve");
+        fs::write(&marker, b"").unwrap();
+        let mut child = Launcher(
+            Command::new(env::current_exe().unwrap())
+                .arg("fixture-directory")
+                .arg(root)
+                .arg(installation.to_string())
+                .arg(abandoned.to_string())
+                .arg("reserve")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        serde_json::to_writer(child.0.stdin.take().unwrap(), owner).unwrap();
+        assert_eq!(child.0.wait().unwrap().code(), Some(86));
+        fs::remove_file(marker).unwrap();
+        let reservation = root.join(format!(".fc-identity-{abandoned}"));
+        assert!(reservation.is_file());
+        assert!(!root.join(format!(".fc-stage-{abandoned}")).exists());
+        let fresh = scoped.prepare(Uuid::new_v4(), &request).unwrap();
+        assert!(!reservation.exists());
+        assert_eq!(
+            fs::metadata(
+                root.join(fresh.instance.id.to_string())
+                    .join("sandbox-disk")
+            )
+            .unwrap()
+            .uid(),
+            FIRST_ID
+        );
+        scoped.destroy(&fresh.instance).unwrap();
+    }
+
     fn assert_removed(root: &Path, run: &RunRef) {
         assert!(!root.join(run.instance.id.to_string()).exists());
         await_condition("generation left an owned cgroup", || {
@@ -425,7 +586,7 @@ mod native {
         let engine = engine_pid(root, &run);
         let interface = Command::new("/usr/bin/nsenter")
             .arg(format!("--net=/proc/{engine}/ns/net"))
-            .args(["/usr/bin/ip", "-json", "address", "show", "dev", "sandbox0"])
+            .args(["ip", "-json", "address", "show", "dev", "sandbox0"])
             .output()
             .unwrap();
         assert!(
@@ -491,7 +652,7 @@ mod native {
                 .args([
                     "/bin/sh",
                     "-ec",
-                    "/usr/bin/ip addr add 192.0.2.1/24 dev sandbox0; exec \"$1\" fixture-canary",
+                    "ip addr add 192.0.2.1/24 dev sandbox0; exec \"$1\" fixture-canary",
                     "fixture",
                 ])
                 .arg(env::current_exe().unwrap())
@@ -584,7 +745,7 @@ mod native {
         let owner = serde_json::from_reader(io::stdin().lock()).unwrap();
         let driver = driver(root, installation);
         let scoped = driver.for_supervisor(&owner);
-        if operation == "prepare" {
+        if matches!(operation, "prepare" | "reserve") {
             scoped.prepare(id, &spec()).unwrap();
         } else {
             let prepared = driver
@@ -660,6 +821,9 @@ mod native {
     ) {
         let scoped = driver.for_supervisor(owner);
         let prepared = scoped.prepare(Uuid::new_v4(), &spec()).unwrap();
+        let dir = root.join(prepared.instance.id.to_string());
+        let park_exit = dir.join("fixture-watchdog-exit");
+        fs::write(&park_exit, b"").unwrap();
         let mut child = Launcher(
             Command::new(env::current_exe().unwrap())
                 .arg("fixture-daemon")
@@ -695,41 +859,77 @@ mod native {
                 .unwrap(),
         );
         let run = read_run(root, &prepared.instance);
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join(run.instance.id.to_string()).join("run.json")).unwrap(),
+        )
+        .unwrap();
+        let pid =
+            Pid::from_raw(i32::try_from(record["identity"]["pid"].as_i64().unwrap()).unwrap())
+                .unwrap();
+        let workload = pidfd_open(pid, PidfdFlags::empty()).unwrap();
         drop(child);
         let group = path("CNV_FC_CGROUP").join(format!("{}-{}", run.instance.id, run.generation));
         let now = || driver.continuous_now().unwrap().elapsed();
-        let just_before = due - Duration::from_millis(400);
-        assert!(now() < just_before, "launcher death was not before expiry");
-        while now() < just_before {
-            assert!(
-                group.exists(),
-                "workload stopped prematurely after launcher death"
-            );
-            std::thread::park_timeout(Duration::from_millis(5));
-        }
-        assert_eq!(
-            scoped.observe(&run.instance).unwrap().state,
-            VmState::Running
+        let midpoint = due - Duration::from_secs(5);
+        assert!(
+            now() < midpoint,
+            "launcher death was not before the deadline midpoint"
         );
-        assert!(now() < due, "running state was not observed before expiry");
-        while group.exists() {
+        while now() < midpoint {
+            assert!(
+                !pidfd_ready(&workload, midpoint.saturating_sub(now())),
+                "workload exited early after launcher death"
+            );
+        }
+        // Check guest execution with time to retry a transient observation,
+        // then leave the watchdog's lock alone around the expiry transition.
+        loop {
+            assert!(
+                now() < due - driver.stop_bound(),
+                "no running observation before deadline"
+            );
+            if scoped
+                .observe(&run.instance)
+                .is_ok_and(|state| state.state == VmState::Running)
+            {
+                break;
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        while now() < due {
+            let exited = pidfd_ready(&workload, due.saturating_sub(now()));
+            assert!(!exited || now() >= due, "workload exited before deadline");
+        }
+        // Bound task containment, independently of unlinking cgroup files.
+        while cgroup_populated(&group) {
             assert!(
                 now() < due + driver.stop_bound(),
                 "deadline left the workload alive beyond the driver stop bound"
             );
             std::thread::park_timeout(Duration::from_millis(5));
         }
-        assert!(now() >= due);
-        let physical = scoped.observe(&run.instance).unwrap().state;
-        assert!(matches!(
-            physical,
-            VmState::Stopped | VmState::ExitedUnverified
-        ));
+        let physical = await_condition("driver did not recover containment after deadline", || {
+            let state = scoped.observe(&run.instance).ok()?.state;
+            matches!(state, VmState::Stopped | VmState::ExitedUnverified).then_some(state)
+        });
         if physical == VmState::ExitedUnverified {
             // The cgroup proved the exit. A timed-out pause remains unverified.
             scoped.acknowledge_exit(&run).unwrap();
         }
         assert!(scoped.resume(&run).is_err());
+        await_condition("watchdog did not park after guest containment", || {
+            dir.join("fixture-watchdog-exit-parked")
+                .exists()
+                .then_some(())
+        });
+        assert_eq!(
+            scoped.destroy(&run.instance),
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::CannotVerifyEmptyInstanceCgroup
+            ))
+        );
+        assert!(dir.join("run.json").exists());
+        fs::remove_file(park_exit).unwrap();
         scoped.destroy(&run.instance).unwrap();
         assert_removed(root, &run);
     }
@@ -754,12 +954,63 @@ mod native {
         let due = scoped
             .continuous_now()
             .unwrap()
-            .checked_add(Duration::from_secs(5))
+            .checked_add(Duration::from_secs(10))
             .unwrap();
         scoped.arm_deadline(&run, due, 2).unwrap();
         println!("running {}", due.elapsed().as_nanos());
         let _ = io::stdin().read_line(&mut String::new());
     }
+
+    struct Fixture<'a> {
+        root: &'a Path,
+        installation: Uuid,
+        driver: &'a FirecrackerDriver,
+        owner: &'a SupervisorToken,
+    }
+
+    type Case = (&'static str, fn(&Fixture<'_>));
+    const CASES: &[Case] = &[
+        ("engine_refuses_unverified_executable", |f| {
+            engine_refusal(f.root, f.installation, f.owner)
+        }),
+        ("jail_identity_range_policy", |f| {
+            identity_range_policy(f.root, f.installation)
+        }),
+        ("failed_prepares_release_identity", |f| {
+            failed_prepares_release_identity(f.root, f.installation, f.owner)
+        }),
+        ("rejects_untrusted_agent_socket", |f| {
+            rejects_untrusted_agent_socket(f.root, f.driver, f.owner)
+        }),
+        ("identities_are_isolated", |f| {
+            identities_are_isolated(f.root, f.installation, f.owner)
+        }),
+        ("jailed_lifecycle_and_network", |f| {
+            lifecycle(f.root, f.driver, f.owner)
+        }),
+        ("isolation_positive_control", |f| {
+            isolation_positive_control(f.root, f.driver, f.owner)
+        }),
+        ("shared_supervised_driver_conformance", |f| {
+            let reopened = driver(f.root, f.installation);
+            supervised_driver_conformance(f.driver, &reopened, Uuid::new_v4(), &spec(), *f.owner);
+        }),
+        ("crash_cut_cleanup", |f| {
+            crash_recovery(f.root, f.installation, f.driver, f.owner)
+        }),
+        ("directory_transaction_recovery", |f| {
+            directory_recovery(f.root, f.installation, f.driver, f.owner)
+        }),
+        ("watchdog_kill_contains_guest", |f| {
+            watchdog_loss(f.root, f.driver, f.owner, false)
+        }),
+        ("watchdog_error_contains_guest", |f| {
+            watchdog_loss(f.root, f.driver, f.owner, true)
+        }),
+        ("deadline_after_launcher_death", |f| {
+            deadline(f.root, f.installation, f.driver, f.owner)
+        }),
+    ];
 
     pub fn main() {
         let args: Vec<_> = env::args_os().skip(1).collect();
@@ -773,25 +1024,23 @@ mod native {
             return;
         }
         if args.first().is_some_and(|value| value == "--list") {
-            for name in [
-                "engine_refuses_unverified_executable",
-                "jailed_lifecycle_and_network",
-                "rejects_untrusted_agent_socket",
-                "identities_are_isolated",
-                "isolation_positive_control",
-                "shared_supervised_driver_conformance",
-                "crash_cut_cleanup",
-                "directory_transaction_recovery",
-                "watchdog_kill_contains_guest",
-                "watchdog_error_contains_guest",
-                "deadline_after_launcher_death",
-            ] {
+            for (name, _) in CASES {
                 println!("{name}: test");
             }
             return;
         }
         if args.first().is_some_and(|value| value == "fixture-daemon") {
             daemon(
+                Path::new(&args[1]),
+                args[2].to_str().unwrap().parse().unwrap(),
+            );
+            return;
+        }
+        if args
+            .first()
+            .is_some_and(|value| value == "fixture-identity-policy")
+        {
+            identity_policy_in_child(
                 Path::new(&args[1]),
                 args[2].to_str().unwrap().parse().unwrap(),
             );
@@ -828,27 +1077,18 @@ mod native {
         let installation = Uuid::new_v4();
         let driver = driver(root.path(), installation);
         let owner = SupervisorToken::issue();
+        let fixture = Fixture {
+            root: root.path(),
+            installation,
+            driver: &driver,
+            owner: &owner,
+        };
         let result = std::panic::catch_unwind(|| {
-            engine_refusal(root.path(), installation, &owner);
-            println!("Firecracker: unverified engine refused");
-            rejects_untrusted_agent_socket(root.path(), &driver, &owner);
-            identities_are_isolated(root.path(), installation, &owner);
-            lifecycle(root.path(), &driver, &owner);
-            isolation_positive_control(root.path(), &driver, &owner);
-            println!("Firecracker: jailed microVM booted, echoed over vsock, passed the network isolation probe, paused, resumed, stopped and was destroyed");
-            let reopened = self::driver(root.path(), installation);
-            supervised_driver_conformance(&driver, &reopened, Uuid::new_v4(), &spec(), owner);
-            println!("Firecracker: shared supervisor ownership conformance passed");
-            crash_recovery(root.path(), installation, &driver, &owner);
-            println!("Firecracker: launch crash cuts cleaned up");
-            directory_recovery(root.path(), installation, &driver, &owner);
-            println!("Firecracker: interrupted preparation and destruction recovered");
-            watchdog_loss(root.path(), &driver, &owner, false);
-            println!("Firecracker: watchdog SIGKILL contained the workload");
-            watchdog_loss(root.path(), &driver, &owner, true);
-            println!("Firecracker: watchdog error contained the workload");
-            deadline(root.path(), installation, &driver, &owner);
-            println!("Firecracker: watchdog stopped the microVM after launcher death and deadline expiry");
+            for (name, run) in CASES {
+                println!("Firecracker: {name}");
+                run(&fixture);
+                println!("Firecracker: {name} passed");
+            }
         });
         if let Err(failure) = result {
             for entry in fs::read_dir(root.path()).unwrap().filter_map(Result::ok) {

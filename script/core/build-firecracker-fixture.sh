@@ -2,6 +2,18 @@
 # Run in the disposable hosted job or a nested Linux lab guest.
 set -euo pipefail
 
+if [[ ${CNV_FIXTURE_SOURCE_HEAD+x} && ${CNV_FIXTURE_SOURCE_DIRTY+x} ]]; then
+    # A lab snapshot has no Git metadata. Supply these from the source checkout.
+    source_head=$CNV_FIXTURE_SOURCE_HEAD
+    source_dirty=$CNV_FIXTURE_SOURCE_DIRTY
+else
+    source_head=$(git --no-optional-locks rev-parse HEAD)
+    source_dirty=false
+    if [[ -n $(git --no-optional-locks status --porcelain) ]]; then source_dirty=true; fi
+fi
+[[ $source_head =~ ^[0-9a-f]{40}$ && $source_dirty =~ ^(true|false)$ ]]
+printf 'Firecracker fixture source %s dirty=%s\n' "$source_head" "$source_dirty"
+
 sudo -n test -c /dev/kvm || { echo 'Required hosted /dev/kvm is absent' >&2; exit 1; }
 sudo -n test -c /dev/net/tun || { echo 'Required hosted /dev/net/tun is absent' >&2; exit 1; }
 sudo -n test -f /sys/fs/cgroup/cgroup.controllers

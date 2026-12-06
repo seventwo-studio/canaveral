@@ -318,9 +318,7 @@ impl QemuDriver {
     }
 
     pub(crate) fn firecracker(config: Config, pool: FirecrackerPool) -> Result<Self> {
-        if pool.ids.is_empty() || *pool.ids.start() == 0 || *pool.ids.end() == u32::MAX {
-            return Err(DriverError::Refused(ErrorCode::InvalidHostPath));
-        }
+        pool.validate()?;
         firecracker_adapter::validate_config(&pool.runtime(*pool.ids.start()))
             .map_err(|_| DriverError::Refused(ErrorCode::InvalidHostPath))?;
         crate::engine_store::verify_host_directory(&config.root)
@@ -583,7 +581,7 @@ impl QemuDriver {
                             VmState::Stopped if !launched => {
                                 if run.boot == self.boot {
                                     watchdog::remove_cgroup(handle.id, &run)?;
-                                    watchdog::remove_empty_watch_group(handle.id, &run);
+                                    watchdog::remove_watch_group(handle.id, &run)?;
                                 }
                                 clear_run(&dir)?;
                                 continue;
@@ -618,6 +616,7 @@ impl QemuDriver {
                 if launched {
                     return Err(DriverError::Failed(ErrorCode::LaunchWasCancelled));
                 }
+                crate::firecracker::reject_legacy_isolated_attachment(&record.spec)?;
                 if !self.software && !kvm_available() {
                     return Err(DriverError::Refused(ErrorCode::KvmIsUnavailable));
                 }
@@ -1037,6 +1036,7 @@ impl Driver for QemuDriver {
     }
 
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared> {
+        crate::firecracker::reject_legacy_isolated_attachment(spec)?;
         if self.firecracker.is_some() && self.supervisor.is_none() {
             return Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired));
         }
@@ -1110,11 +1110,27 @@ impl Driver for QemuDriver {
         base_stamp_check(stamp, &base)?;
         let (handle, runtime) = if let Some(pool) = &self.firecracker {
             let reserved = self.reserve_identity(id, pool)?;
+            #[cfg(feature = "testing")]
+            if self
+                .config
+                .root
+                .join("fixture-firecracker-reserve")
+                .exists()
+            {
+                std::process::exit(86);
+            }
             (reserved.handle, Some(pool.runtime(reserved.identity)))
         } else {
             (InstanceHandle::issue(self.config.installation, id), None)
         };
-        self.stage(&dir, spec, &handle, stamp, base, runtime)?;
+        if let Err(error) = self.stage(&dir, spec, &handle, stamp, base, runtime) {
+            if self.firecracker.is_some() && !self.reclaim_unpublished_identity(id)? {
+                return Err(DriverError::OutcomeUnknown(
+                    ErrorCode::CannotConfirmDurableInstanceDirectory,
+                ));
+            }
+            return Err(error);
+        }
         Ok(self
             .record(&dir)?
             .ok_or(DriverError::OutcomeUnknown(
@@ -1295,7 +1311,7 @@ impl Driver for QemuDriver {
             if run.boot == self.boot {
                 watchdog::verify_empty(handle.id, &run)?;
                 watchdog::remove_cgroup(handle.id, &run)?;
-                watchdog::remove_empty_watch_group(handle.id, &run);
+                watchdog::remove_watch_group(handle.id, &run)?;
             }
         }
         if self.firecracker.is_some() {

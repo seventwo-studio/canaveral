@@ -313,7 +313,7 @@ fn native_file(path: &Path) -> io::Result<File> {
     check_native_file(File::open(path)?)
 }
 
-fn check_native_file(mut file: File) -> io::Result<File> {
+pub(super) fn check_native_file(mut file: File) -> io::Result<File> {
     use std::io::Seek;
     file.rewind()?;
     let metadata = file.metadata()?;

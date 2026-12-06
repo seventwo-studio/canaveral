@@ -24,7 +24,7 @@ pub(super) const ENTRY: &str = "firecracker-adapter";
 const JAIL: &str = "j/firecracker/microvm/root";
 const API: &str = "j/firecracker/microvm/root/api";
 pub(super) const VSOCK: &str = "j/firecracker/microvm/root/vsock";
-const SYSTEM_IP: &str = "/usr/bin/ip";
+const SYSTEM_IP: &[&str] = &["/usr/bin/ip", "/usr/sbin/ip", "/bin/ip", "/sbin/ip"];
 const HTTP_MAX: usize = 64 * 1024;
 
 fn invalid() -> io::Error {
@@ -143,6 +143,14 @@ fn stage_jail(spec: &VmSpec, runtime: &Runtime) -> io::Result<()> {
     Ok(())
 }
 
+fn find_system_ip<T>(open: impl Fn(&Path) -> io::Result<T>) -> io::Result<(&'static Path, T)> {
+    SYSTEM_IP
+        .iter()
+        .map(|path| Path::new(*path))
+        .find_map(|path| open(path).ok().map(|file| (path, file)))
+        .ok_or_else(|| io::Error::other("no trusted system ip executable"))
+}
+
 fn isolated_network(spec: &VmSpec, runtime: &Runtime) -> io::Result<()> {
     // SAFETY: this adapter is single-threaded here. The kernel creates a
     // private namespace with no links to the host. It disappears on exit.
@@ -150,8 +158,10 @@ fn isolated_network(spec: &VmSpec, runtime: &Runtime) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if spec.network != Network::None {
-        let ip = Path::new(SYSTEM_IP);
-        crate::engine_store::verify_host_directory(ip.parent().ok_or_else(invalid)?)?;
+        let (ip, file) = find_system_ip(|path| {
+            crate::engine_store::verify_host_directory(path.parent().ok_or_else(invalid)?)?;
+            process::check_native_file(crate::engine_store::open_host_file(path)?)
+        })?;
         let uid = runtime.uid.to_string();
         for argv in [
             &["tuntap", "add", "dev", TAP, "mode", "tap", "user", &uid][..],
@@ -160,8 +170,7 @@ fn isolated_network(spec: &VmSpec, runtime: &Runtime) -> io::Result<()> {
         ] {
             let mut command = quiet_command(ip);
             command.args(argv);
-            let executable =
-                process::NativeExec::with_file(&command, crate::engine_store::open_host_file(ip)?)?;
+            let executable = process::NativeExec::with_file(&command, file.try_clone()?)?;
             let child = process::spawn_executable(&mut command, executable, None, false)?;
             super::wait_tool(child)?;
         }
@@ -472,4 +481,29 @@ fn api(
         }
     }
     Err(invalid())
+}
+
+#[cfg(test)]
+mod ip_tests {
+    use super::*;
+
+    #[test]
+    fn only_trusted_fixed_ip_locations_are_candidates() {
+        for expected in ["/usr/bin/ip", "/usr/sbin/ip", "/bin/ip", "/sbin/ip"] {
+            let (path, ()) = find_system_ip(|path| {
+                if path == Path::new(expected) {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            })
+            .unwrap();
+            assert_eq!(path, Path::new(expected));
+        }
+        assert!(find_system_ip(|path| {
+            assert!(SYSTEM_IP.contains(&path.to_str().unwrap()));
+            Err::<(), _>(io::ErrorKind::PermissionDenied.into())
+        })
+        .is_err());
+    }
 }

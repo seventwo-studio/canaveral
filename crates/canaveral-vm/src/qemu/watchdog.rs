@@ -382,6 +382,14 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
     drop(lock);
     if let Err(error) = supervise(dir, root, id, &run, &process, &mut child, &listener) {
         drop(kill_workload);
+        #[cfg(feature = "testing")]
+        if dir.join("fixture-watchdog-error").exists() {
+            let _ = fs::write(dir.join("fixture-watchdog-error-parked"), b"");
+            let limit = BootInstant::after(Duration::from_secs(20));
+            while dir.join("fixture-watchdog-error").exists() && !limit.expired() {
+                limit.sleep_slice();
+            }
+        }
         process.signal_group(Signal::KILL, true);
         let _ = child.wait();
         return Err(error);
@@ -439,6 +447,14 @@ fn supervise(
                         {
                             let _ = super::record_end(dir, run);
                         }
+                    }
+                }
+                #[cfg(feature = "testing")]
+                if dir.join("fixture-watchdog-exit").exists() {
+                    fs::write(dir.join("fixture-watchdog-exit-parked"), b"")?;
+                    let limit = BootInstant::after(Duration::from_secs(20));
+                    while dir.join("fixture-watchdog-exit").exists() && !limit.expired() {
+                        limit.sleep_slice();
                     }
                 }
                 let _ = child.wait();
@@ -614,10 +630,26 @@ fn require_separate_subtree(subtree: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn remove_empty_watch_group(id: Uuid, run: &super::Run) {
+pub(super) fn remove_watch_group(id: Uuid, run: &super::Run) -> Result<()> {
     if let Some(path) = run.watch_cgroup(id) {
-        let _ = fs::remove_dir(path);
+        // The launcher that would normally reap the watchdog may be gone.
+        // Wait for the watchdog to leave before forgetting this generation.
+        // The watchdog's post-exit instance lock attempt is nonblocking.
+        let deadline = BootInstant::after(super::STOP_BOUND);
+        loop {
+            match cgroup_empty(&path) {
+                Ok(true) => break,
+                Ok(false) if !deadline.expired() => deadline.sleep_slice(),
+                _ => {
+                    return Err(DriverError::OutcomeUnknown(
+                        ErrorCode::CannotVerifyEmptyInstanceCgroup,
+                    ))
+                }
+            }
+        }
+        remove_empty_cgroup(&path)?;
     }
+    Ok(())
 }
 
 pub(super) fn validate_cgroup(path: &Path) -> io::Result<()> {
@@ -683,17 +715,19 @@ pub(super) fn verify_empty(id: Uuid, run: &super::Run) -> Result<()> {
 
 pub(super) fn remove_cgroup(id: Uuid, run: &super::Run) -> Result<()> {
     if let Some(path) = run.cgroup(id) {
-        match fs::remove_dir(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(DriverError::Failed(
-                    ErrorCode::CannotRemoveEmptyInstanceCgroup,
-                ))
-            }
-        }
+        remove_empty_cgroup(&path)?;
     }
     Ok(())
+}
+
+fn remove_empty_cgroup(path: &Path) -> Result<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(DriverError::Failed(
+            ErrorCode::CannotRemoveEmptyInstanceCgroup,
+        )),
+    }
 }
 
 pub(super) fn stop(

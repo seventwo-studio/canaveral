@@ -38,6 +38,7 @@ fn validate_tap(name: &str) -> io::Result<()> {
 }
 
 pub(super) fn validate(spec: &VmSpec, directory: &Path) -> io::Result<()> {
+    crate::firecracker::reject_legacy_isolated_attachment(spec).map_err(io::Error::other)?;
     if spec.network == Network::Isolated || !spec.additional_devices.is_empty() {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -220,6 +221,8 @@ mod tests {
     fn rejects_isolated_network_and_unimplemented_devices() {
         let mut request = spec();
         request.network = Network::Isolated;
+        assert!(validate(&request, Path::new("/instance")).is_err());
+        request.network = Network::NamedAttachment("isolated".into());
         assert!(validate(&request, Path::new("/instance")).is_err());
         request.network = Network::None;
         request
