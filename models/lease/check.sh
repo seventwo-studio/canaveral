@@ -90,6 +90,33 @@ check() (
 )
 
 proofs() {
+    for mode_name in Base Induction Run; do
+        check "AdjacentApply${mode_name}" AdjacentApply none pass
+        check "PrefixMatch${mode_name}" PrefixMatch none pass
+    done
+    for mutation in forget-overwrite index-commit release-neighbor revoke-conflict; do
+        check AdjacentApplyRun AdjacentApply "$mutation" Inv
+    done
+    for mutation in stale-match unbound-checkpoint index-match; do
+        check PrefixMatchRun PrefixMatch "$mutation" Inv
+    done
+    for target in NoRetainedOverwrite NoConflictApplied NoAdjacentRetry; do
+        check AdjacentApplyRun AdjacentApply none "$target" "$target"
+    done
+    check PrefixMatchRun PrefixMatch none NoDelayedMatch NoDelayedMatch
+    check RepeatedCarry RepeatedCarry none pass
+    for mutation in unscaled pin-on-commit commit-unmatched volatile-reservation; do
+        check RepeatedCarry RepeatedCarry "$mutation" Guarantee
+    done
+    check RepeatedCarry RepeatedCarry none NoRepeatedCarryLoss NoRepeatedCarryLoss
+    check MaintenanceRaftTiming MaintenanceRaftTiming none pass
+    for mutation in forget-inherited-hold unscaled-maintenance; do
+        check MaintenanceRaftTiming MaintenanceRaftTiming "$mutation" Guarantee
+    done
+    check MaintenanceRaftTiming MaintenanceRaftTiming replay-ack ExactInstallation
+    for target in NoInheritedActivation NoReplayedOffer; do
+        check MaintenanceRaftTiming MaintenanceRaftTiming none "$target" "$target"
+    done
     check LossDrain LossDrain none pass
     check LossDrainTurnover LossDrain none pass
     for mutation in ignore-grant-cutoff skip-install-wait equal-rates omit-stop-tail \
@@ -270,6 +297,7 @@ dispatch() {
             check RaftProjectionPairSix RaftLease none pass
             ;;
         mutations|witnesses) run_suite "$mode" ;;
+        soak) check RepeatedCarrySoak RepeatedCarry none pass ;;
         one) shift; check "$@" ;;
     esac
 }
@@ -282,7 +310,7 @@ case "${1:-fast}" in
         dispatch mutations
         dispatch witnesses
         ;;
-    fast|full|mutations|witnesses)
+    fast|full|mutations|witnesses|soak)
         prepare
         dispatch "${1:-fast}"
         ;;
@@ -291,6 +319,6 @@ case "${1:-fast}" in
         prepare
         dispatch "$@"
         ;;
-    *) printf 'Usage: %s [fast|full|mutations|witnesses|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
+    *) printf 'Usage: %s [fast|full|mutations|witnesses|soak|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
        exit 2 ;;
 esac

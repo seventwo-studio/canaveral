@@ -1,5 +1,5 @@
 ------------------------------ MODULE LossDrain ------------------------------
-EXTENDS Naturals
+EXTENDS Naturals, LeaseClock
 CONSTANTS Mutation, TurnoverMark
 VARIABLE s
 
@@ -9,7 +9,7 @@ L == 1
 A == 1
 B == 2
 E == 2
-Wait == B * (D + S) + B * L + E
+Wait == DrainBound(D,S,L,A,B,E)
 WaitUsed ==
     CASE Mutation = "equal-rates" -> D + S + L + E
       [] Mutation = "omit-stop-tail" -> B * (D + L) + E

@@ -120,6 +120,11 @@ two ignored store measurements. The summary records each run's result and
 seed. A measurement is diagnostic and has no shared-runner throughput gate.
 Reproduce with `CANAVERAL_TEST_SEED=1729 bash script/core/repeat-tests.sh`.
 
+The scheduled Linux lease job checks repeated carry with all independent
+clock-rate choices. The required pull-request suite uses the slower host
+and faster controller and voter clock extremes for the same safety check.
+Run the scheduled check locally with `models/lease/check.sh soak`.
+
 Fix a flaky test by finding the missing synchronization or product defect.
 If a temporary quarantine is necessary, list the qualified test ID, owner,
 issue and expiry date in [quarantine.yaml](../../script/core/quarantine.yaml)

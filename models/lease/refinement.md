@@ -220,6 +220,20 @@ pinned roster at signing and checks the durable apply cut-off. A
 proof that an entry with this index was applied, or a proof supplied
 only by the proposer, lacks the required commit provenance.
 
+The store leader-command implementation uses an inert intent followed by
+a same-origin, same-term confirmation. The origin waits for the intent's
+commit and apply response before it submits the confirmation. The apply
+hook verifies the pending intent's exact position, request and roster
+in the domain transaction. A later leader cannot create a matching
+confirmation for an inherited intent. A confirmation already appended
+by the origin can itself be inherited. The apply comparison and
+`LeaderCommandReceipt` identify the entries' originating term. They
+carry no separate term for the commitment that advanced the prefix.
+The interface proves the origin observed its intent before confirmation.
+It does not on its own supply (c)'s direct-commit provenance for signing
+the confirmation. Keep that signing path disabled until the store
+supplies the provenance required above.
+
 At store revision `4d1ff783`, `leader_barrier()` returns an applied
 ReadIndex boundary and the leader identity and API address.
 `committed_trust_evidence(position)` returns evidence for an exact
@@ -229,12 +243,15 @@ renewal entry. Progress and contact reported by the store are diagnostics.
 
 ## Loss declaration and revocation
 
-This contract is the candidate for (d). The timed check assumes the
-exact-entry refinement below. Loss remains disabled pending that proof.
+The fixed-roster implementation in (d) is cleared to build within the
+authority below. Keep its entry point disabled until the store
+interfaces and implementation tests pass. The model uses Raft's
+leader uniqueness, log matching and leader completeness. It checks
+what evidence the lease path may take from that service.
 
 ### Restricted authority
 
-Once cleared, (d) may record a lost node incarnation and its mesh
+(d) may record a lost node incarnation and its mesh
 revocation in the committed state. It publishes only applied records.
 Every workload start, replacement, reattachment, new grant for the
 lost incarnation and readmission path remains fenced. Confirmed mesh
@@ -285,6 +302,34 @@ configuration, and unknown authority left by an earlier mode.
    authorizes nothing. Keep independent prefix probes available while
    a suffix is deferred.
 
+### Store requirements for the loss induction
+
+- Return effective configuration at the exact position for both the
+  intent and confirmation. Bind it to epoch, predecessor, entry
+  identity, membership revision, and all constituent voter lists.
+  At snapshots or compaction recover the same identity or refuse. In
+  (d) any disagreement with the pinned stable roster is a refusal.
+- Accept only durable authenticated matches from distinct voters for
+  the exact prefix in the committing leader's term. Never substitute
+  the current roster for a historical one or reuse a match at a
+  later index. An origin-term loss confirmation may be inherited if
+  it already passed fresh timed admission. Keep the separately
+  identified committing term for (c)'s signing check.
+- Bind the timed authorization to assigned-index admission and the
+  predecessor the leader used. The loss intent is inert. Refuse an
+  authoritative confirmation if the exact intent or protected target
+  state changed. Serialize renewal and loss through both phases.
+  Persist cutoff and identity with applied authority and floor on
+  every replica.
+- In the durable write of an authoritative loss confirmation, add
+  the historical pin for the exact position and subject before any
+  leader or follower storage credit. Keep pins across overwrite and
+  crash. Retire only pins at the actual position reaching committed
+  local application, including a committed conflict. Resolve those
+  pins and apply the domain outcome and index in the same writer
+  transaction. The conflict path needs this hook even when no
+  `apply_leader_command` callback runs.
+
 ### Required loss tests
 
 | Scenario | Required observation |
@@ -297,7 +342,7 @@ configuration, and unknown authority left by an earlier mode.
 | Pin and revocation boundaries | Crash before and after the durable append, match, apply and snapshot; keep only the correct historical pins and revoke only on committed apply. No replacement or new authority follows. |
 | Native clock and stop bound | Measure controller elapsed time and the host's last instruction under drift, suspend, daemon hang and process kill. Model ticks and configured limits are inputs to this test. |
 
-## Maintenance installation candidate
+## Maintenance installation
 
 `MaintenanceInstall` separates an inert committed offer from active
 authority. Each named supervisor durably prepares the prospective
@@ -308,18 +353,36 @@ execution is still live. The proposed deadline uses the original
 request time. A second confirmation from each supervisor establishes
 that it installed the activation before the planned shutdown. A crash
 before the offer commits or before all acknowledgments leaves every
-ordinary deadline intact. Delayed or missing activation can still
-prevent a planned outage. The controller retains the conservative
-hold through the maintenance deadline and stop tail even if it loses
-the confirmation.
+ordinary deadline intact. A missing installation confirmation blocks
+the planned shutdown. The controller retains the conservative hold
+through the maintenance deadline and stop tail if a confirmation is lost.
 
-The check uses one controller and two hosts with unit clocks, one
-offer, a durable acknowledgment set, and atomic commit inputs. The
-all-host acknowledgment barrier is a candidate for an operation
-targeting both hosts. Raft inheritance, real elapsed time, overlap
-with ordinary renewals and promises, repeated maintenance, and the
-activation wire contract remain open for (e). Permission to build an
-authority path still depends on those checks.
+The all-host acknowledgment rule follows
+[Leases and timing](../../docs/architecture.md#leases-and-timing) and
+[phase 1 proof item 10](../../docs/architecture.md#what-phase-1-must-prove).
+An acknowledgment for an overwritten offer cannot count for its
+successor even when the target roster is the same. An incoming leader
+restores its own applied activation cut-off or charges a fresh full
+maintenance wait on its local clock. An inherited activation
+can apply only with exact committed-prefix evidence for the original
+offer and the matching acknowledgment set.
+
+`MaintenanceInstall` checks the crash windows on unit clocks.
+`MaintenanceRaftTiming` checks exact-offer acknowledgment, inherited
+activation, and the stop bound for independently drifting hosts and
+the controller. It consumes verified Raft commit/apply inputs.
+Repeated maintenance and simultaneous ordinary renewals and promises
+with active maintenance, authenticated acknowledgment production,
+and the native outage remain open for (e).
+
+The combined loss gate must retain the maintenance hold alongside
+the latest ordinary cut-off and each voter reservation. A short
+renewal must leave a longer maintenance hold in force. Resolving a
+promise-sensitive loss slot cannot retire or activate unrelated
+maintenance authority. The timed checks exercise each side of that
+obligation through the same prefix interface. Checking both in one
+execution needs separate retained authority records and exact
+application transitions for all three kinds.
 
 ## Store adapter contract
 
