@@ -279,10 +279,10 @@ member that cannot reach a source for the chain keeps its existing pins.
 
 Membership transitions must use one policy hook so a later package can
 refuse a transition while a lease grant is unexpired. Loss-decision commits
-remain disabled. The store boundary still requires effective configuration
-at the decision index, atomic pin retirement with domain apply, and assigned
-index admission for membership changes before a lease integration can
-enable those decisions.
+remain disabled. The store now supplies the exact confirmation identity
+and roster revision in the same apply transaction as pin retirement.
+Recording still requires authenticated committed host contact and a
+complete protected-execution view with a cut-off for the target incarnation.
 
 Replicated clock commands use the store’s leader-proven command path. A
 confirmation in the intent’s originating term establishes that the leader
@@ -305,3 +305,26 @@ to 512 per epoch. A successful retirement frees that execution's slot in
 the same transaction as the domain change. At capacity, a new generation
 receives `receipt_quota_exceeded`. A superseded or retired confirmation
 cannot authorize a retry.
+
+### Inert loss recording and retention
+
+A loss record names one host-only incarnation. It preserves allocation,
+placement, permit, lease and revocation state. Failover will need independent
+physical stop evidence, mesh session exclusion and per-engine writer exclusion
+before placing work elsewhere. Control voters and learners being promoted
+remain outside recording authority. Fresh admission uses the deciding
+leader's suspend-counting clock. It waits from the later of leader
+installation and the target's applicable cut-offs. A heartbeat must be
+bound to the enrolled incarnation even when it runs no protected
+executions. Inventory fields reported during enrolment carry no evidence
+of a later heartbeat.
+
+Operator-only `GET /installation/diagnostics` reports `loss_retention_held`
+from the answering store. It shows the held span, byte thresholds and voters
+whose durable progress through the resolving slot remains unproved. The hold
+has no expiry. At 4,096 held entries the store refuses fresh loss intents.
+At the byte limit it also refuses ordinary writes with `loss_retention_full`.
+Resolution and release remain admissible. Restore connectivity to the
+original voter database so the store can prove every pinned voter's applied
+progress. Monitor disk use and preserve the database for operator recovery
+if the required history cannot be recovered.

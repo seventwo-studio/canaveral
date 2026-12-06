@@ -857,6 +857,14 @@ coverage:
         tests:
           - canaveral_store::replication::tests::held_loss_slot_survives_compaction_with_or_without_leader_change
   - capabilities:
+      - feature:operator-loss-retention-condition
+    checks:
+      - job: core/foundation
+        tests:
+          - http::loss_retention_condition_is_operator_only
+          - canaveral_store::replication::loss_retention::watermark_refuses_only_fresh_loss_intents
+          - canaveral_store::replication::tests::the_loss_byte_budget_blocks_local_and_forwarded_writes_but_preserves_recovery
+  - capabilities:
       - feature:loss-retention-byte-budget
     checks:
       - job: core/foundation
