@@ -29,6 +29,9 @@ schema. A newer schema is refused with its own error. On open, SQLite
 `quick_check` checks the database before Raft starts. Schema migration runs
 inside an exclusive SQLite transaction.
 
+The merged prototype uses SQLite schema 6, state format 6 and Raft format 3.
+It rejects earlier prototype stores at open. Use a fresh state directory.
+
 | Table | Contents |
 | --- | --- |
 | `identity` | Installation and node UUIDs as 16-byte blobs, plus the separate `raft_format` version |
@@ -40,12 +43,11 @@ inside an exclusive SQLite transaction.
 
 The log and vote use Openraft's serialization under the exact version pin.
 Changing that pin requires a checked migration of the persisted values and a
-bump to `raft_format`. Schema 2 adds that field. Format 2 adds the first-owner
-setup state to organisation records and their persisted outcomes and changes.
-The store refuses format 1 prototype databases.
-Unversioned phase 0 prototype stores are refused because they may carry old
-domain commands and voter shapes. Voter data carries the node ID and an
-optional address list.
+bump to `raft_format`. Schema 2 introduced that field. The foundation and
+cluster prototypes both used Raft format 2 with different persisted values.
+Raft format 3 identifies the combined format, which carries first-owner setup
+state, recorded outcomes and changes, and cluster commands and records. Voter
+data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
 queries match the complete encoded scope and page over UUID bytes. Retained

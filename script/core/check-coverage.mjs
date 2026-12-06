@@ -150,8 +150,21 @@ export function checkRegistry({ map, sources, inventories, validate, core }) {
       }
     }
   }
+  const uncovered = new Set();
+  for (const { capability, package: owner, reason } of map.uncovered ?? []) {
+    if (!capability?.startsWith('api:') || !known.has(capability)) {
+      issues.push(`Unknown or non-API uncovered capability ${capability}`);
+    }
+    if (typeof owner !== 'string' || !owner.trim() || typeof reason !== 'string' || !reason.trim()) {
+      issues.push(`Uncovered capability ${capability} needs a package and reason`);
+    }
+    if (seen.has(capability) || uncovered.has(capability)) {
+      issues.push(`Duplicate capability ${capability}`);
+    }
+    uncovered.add(capability);
+  }
   for (const capability of known) {
-    if (!seen.has(capability)) issues.push(`Missing capability ${capability}`);
+    if (!seen.has(capability) && !uncovered.has(capability)) issues.push(`Missing capability ${capability}`);
   }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
 }
@@ -268,7 +281,10 @@ async function main() {
   });
   const counts = Object.entries(sources).map(([name, ids]) => `${name}=${ids.length}`);
   const total = map.coverage.reduce((count, group) => count + group.capabilities.length, 0);
-  console.log(`Core coverage verified for ${total} capabilities (${counts.join(', ')})`);
+  console.log(`Core coverage verified for ${total} capabilities. Derived inventory: ${counts.join(', ')}`);
+  for (const { capability, package: owner, reason } of map.uncovered ?? []) {
+    console.log(`Core capability not covered: ${capability} | ${owner} | ${reason}`);
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -13,8 +13,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 2;
-const RAFT_FORMAT: u32 = 2;
+pub(crate) const SCHEMA_VERSION: u32 = 6;
+const RAFT_FORMAT: u32 = 3;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum OpenMode {
@@ -408,7 +408,7 @@ fn inspect_existing(db: &Connection, options: OpenOptions) -> Result<(u32, Ident
             )
             .map_err(open_sql)?,
     };
-    if raft_format != RAFT_FORMAT {
+    if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
         return Err(OpenError::UnsupportedRaftFormat {
             found: raft_format,
             supported: RAFT_FORMAT,
@@ -503,6 +503,11 @@ fn migrate(db: &mut Connection, version: u32, identity: Identity) -> Result<(), 
                     "ALTER TABLE identity ADD COLUMN raft_format INTEGER NOT NULL DEFAULT 0;",
                 )
                 .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET raft_format = 1", [])
+                    .map_err(open_sql)?;
+            }
+            3..=5 => {}
+            SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
             }

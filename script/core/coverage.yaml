@@ -569,3 +569,129 @@ coverage:
           - coverage-checker::test command removed from the workflow fails
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
+  - capabilities:
+      - command:ConfigureNode
+      - command:SetNodeDefaults
+      - command:CreateJoinToken
+      - command:RevokeJoinToken
+      - command:EnrolNode
+      - command:ActivateNode
+      - command:PublishControlCa
+      - command:RemoveNode
+      - command:RotateNodeIdentity
+      - command:Reserve
+      - command:Release
+      - query:NodeDefaults
+      - query:CapacityLedger
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
+          - canaveral_store::tests::domain_conformance
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - state:NodeState.joining
+      - state:NodeState.active
+      - state:NodeState.removed
+      - state:JoinTokenState.available
+      - state:JoinTokenState.used
+      - state:JoinTokenState.expired
+      - state:JoinTokenState.revoked
+      - error:last_control_node
+      - error:node_has_reservations
+      - error:stale_incarnation
+      - feature:node-incarnation-and-token-lifecycles
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - canaveral_domain::testing::tests::memory_store_conforms
+  - capabilities:
+      - feature:join-credential-receipts-and-rejection-shape
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::enrolment_replays_only_matching_receipts_and_bindings
+          - canaveral_domain::apply::cluster_tests::rejected_join_claims_use_equal_lookup_sequences
+  - capabilities:
+      - error:certificate_change_forbidden
+      - error:node_identity_in_use
+      - error:untrusted_certificate_issuer
+      - feature:replicated-public-ca-trust
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::identity_changes_require_issuance_authority_and_unique_material
+          - canaveral_domain::apply::cluster_tests::control_ca_follows_activation_and_control_membership
+          - canaveral_domain::apply::cluster_tests::public_ca_requires_a_single_x509_ca_and_matching_fingerprint
+  - capabilities:
+      - error:role_has_reservations
+      - error:assignment_already_reserved
+      - error:insufficient_cpu
+      - error:insufficient_memory
+      - error:insufficient_disk
+      - error:insufficient_gpu_memory
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::reservations_distinguish_dimensions_guard_roles_and_have_one_owner
+  - capabilities:
+      - error:node_not_active
+      - error:no_role
+      - error:architecture_mismatch
+      - error:insufficient_failover_reserve
+      - error:budget_cpu_exceeded
+      - error:budget_memory_exceeded
+      - error:budget_disk_exceeded
+      - error:budget_gpu_memory_exceeded
+      - error:invalid_failover_reserve
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::node_admission_rejections_leave_capacity_and_changes_unchanged
+          - http::edit_node_budget_refusal_matches_contract
+  - capabilities:
+      - feature:node-capacity-ledger-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
+  - capabilities:
+      - feature:cluster-store-format-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - durable::state_format_version_is_a_standalone_probe
+  - capabilities:
+      - feature:unserved-contract-route-accounting
+    checks:
+      - job: validate
+        tests:
+          - coverage-checker::unserved API route can be declared uncovered with an owner and reason
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+
+uncovered:
+  - capability: api:removeNode
+    package: Node enrolment
+    reason: Contract route has no daemon handler yet.
+  - capability: api:getNodeDefaults
+    package: Node enrolment
+    reason: Contract route has no daemon handler yet.
+  - capability: api:setNodeDefaults
+    package: Node enrolment
+    reason: Contract route has no daemon handler yet.
+  - capability: api:rotateNodeIdentity
+    package: Node enrolment
+    reason: Contract route has no daemon handler yet.
+  - capability: api:listJoinTokens
+    package: Node enrolment
+    reason: Contract route has no daemon handler yet.
+  - capability: api:createJoinToken
+    package: Node enrolment
+    reason: Contract route has no daemon handler yet.
+  - capability: api:revokeJoinToken
+    package: Node enrolment
+    reason: Contract route has no daemon handler yet.

@@ -43,7 +43,7 @@ fn operator_id() -> Uuid {
 }
 
 fn command(actor: Actor, seq: u64, if_match: Option<u64>, mutation: Mutation) -> Command {
-    Command::V1(canaveral_domain::CommandV1 {
+    Command::V2(canaveral_domain::CommandV2 {
         actor,
         at: AT,
         operation: Some(Operation {
@@ -70,6 +70,7 @@ fn initialise(identity: Identity) -> Command {
                 architecture: "aarch64".into(),
                 logical_cpus: 1,
                 memory_bytes: 4096,
+                gpu_memory_bytes: None,
                 reported_at: AT,
                 disk: None,
                 os_name: None,
@@ -390,19 +391,31 @@ async fn foreign_or_newer_store_refused() {
     );
     assert!(bytes == fs::read(&path).unwrap());
 
-    let db = Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", database::SCHEMA_VERSION)
-        .unwrap();
-    db.execute("UPDATE identity SET raft_format = 1", [])
-        .unwrap();
-    drop(db);
-    assert!(matches!(
-        SqliteStore::open(&path, OpenOptions::default()).await.err(),
-        Some(OpenError::UnsupportedRaftFormat {
-            found: 1,
-            supported: 2
-        })
-    ));
+    // Each prototype format must be refused before replay.
+    for (schema, found) in [
+        (2, 1),
+        (2, 2),
+        (5, 2),
+        (database::SCHEMA_VERSION, 1),
+        (database::SCHEMA_VERSION, 2),
+        (database::SCHEMA_VERSION, 99),
+    ] {
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", schema).unwrap();
+        db.execute("UPDATE identity SET raft_format = ?1", [found])
+            .unwrap();
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            SqliteStore::open(&path, OpenOptions::default()).await.err(),
+            Some(OpenError::UnsupportedRaftFormat {
+                found,
+                supported: 3
+            }),
+            "schema {schema}, Raft format {found}"
+        );
+        assert!(before == fs::read(&path).unwrap());
+    }
 
     let unrelated = directory.path().join("other.db");
     let db = Connection::open(&unrelated).unwrap();
@@ -725,10 +738,10 @@ async fn no_plaintext_credentials() {
         .iter()
         .all(|encoded| contains_bytes(&bytes, encoded)));
 
-    let Command::V1(mut advance) = initialise(store.identity());
+    let Command::V2(mut advance) = initialise(store.identity());
     advance.at += RECEIPT_REPLAY_WINDOW;
     assert_eq!(
-        store.propose(Command::V1(advance)).await,
+        store.propose(Command::V2(advance)).await,
         Ok(Applied::Empty.into())
     );
     store
@@ -1130,7 +1143,9 @@ async fn measure_quick_check() {
         .read(Query {
             actor: Actor::Internal,
             at: AT,
-            kind: QueryKind::LocalNode,
+            kind: QueryKind::LocalNode {
+                node_id: store.identity().node_id,
+            },
         })
         .await
         .unwrap()
@@ -1142,11 +1157,15 @@ async fn measure_quick_check() {
     for seq in 1..=COMMANDS {
         let outcome = store
             .propose(command(
-                Actor::Internal,
+                Actor::Node(canaveral_domain::NodeActor {
+                    node_id: node.id,
+                    incarnation: node.cluster.incarnation,
+                }),
                 seq,
                 None,
                 Mutation::ReportInventory {
                     node_id: node.id,
+                    incarnation: node.cluster.incarnation,
                     inventory: NodeInventory {
                         reported_at: AT + seq,
                         ..node.inventory.clone()

@@ -26,6 +26,23 @@ test('missing derived capability fails', () => {
   assert.throws(() => checkRegistry(data), /Missing capability api:list/);
 });
 
+test('unserved API route can be declared uncovered with an owner and reason', () => {
+  const data = fixture();
+  data.sources.api.push('api:future');
+  data.map.uncovered = [{ capability: 'api:future', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+
+  data.map.uncovered[0].reason = '';
+  assert.throws(() => checkRegistry(data), /needs a package and reason/);
+
+  data.map.uncovered = [{ capability: 'api:list', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.throws(() => checkRegistry(data), /Duplicate capability api:list/);
+
+  data.sources.error = ['error:missing'];
+  data.map.uncovered[0].capability = 'error:missing';
+  assert.throws(() => checkRegistry(data), /Unknown or non-API uncovered capability error:missing/);
+});
+
 test('missing or ignored test fails', () => {
   const data = fixture();
   data.map.coverage[0].checks[0].tests = ['http::unlisted'];

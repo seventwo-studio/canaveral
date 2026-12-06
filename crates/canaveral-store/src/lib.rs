@@ -232,7 +232,7 @@ impl Store for SqliteStore {
     }
 }
 
-fn matches_identity(Command::V1(command): &Command, identity: Identity) -> bool {
+fn matches_identity(Command::V2(command): &Command, identity: Identity) -> bool {
     match (command.actor, &command.mutation) {
         (
             Actor::Internal,
