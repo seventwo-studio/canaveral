@@ -42,7 +42,8 @@ The foundation group's fixture tests and license/advisory checks keep their
 `validate` job has 15 minutes, including compilation of test binaries to
 list their names. The jobs run in parallel.
 
-The lease protocol model job has a 15-minute bound. It verifies the
+The lease protocol model runs proofs, projections, mutations and witnesses
+in four required Linux jobs, each with a 15-minute bound. Each verifies the
 checksum of the cached TLC artifact before running the three suites.
 The coverage checker lists the model checks using the same shell
 dispatch as the hosted job, without starting TLC. It rejects missing

@@ -311,8 +311,9 @@ dispatch() {
     mode=$1
     case "$mode" in
         fast) run_suite positive; run_suite mutations; run_suite witnesses ;;
-        full)
-            run_suite positive
+        full) dispatch proofs; dispatch projection ;;
+        proofs) run_suite positive ;;
+        projection)
             check RaftProjectionFree RaftLease none pass
             check RaftProjectionPair RaftLease none pass
             check RaftProjectionPairSix RaftLease none pass
@@ -327,11 +328,12 @@ inventory=false
 case "${1:-fast}" in
     inventory)
         inventory=true
-        dispatch full
+        dispatch proofs
+        dispatch projection
         dispatch mutations
         dispatch witnesses
         ;;
-    fast|full|mutations|witnesses|soak)
+    fast|full|proofs|projection|mutations|witnesses|soak)
         prepare
         dispatch "${1:-fast}"
         ;;
