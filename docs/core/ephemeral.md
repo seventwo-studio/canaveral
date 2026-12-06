@@ -224,14 +224,10 @@ only the aggregate committed waiting count through `GET /ephemeral-queue`.
 Organisation and project owners read and write their respective
 `ephemeral-policy` resource.
 
-A lease key remains deferred. It needs a distinct credential bound to the
-lease ID with a non-reusable lease identity, its own verifier and target-capability grants, checked against
-the live lease on every use. The key must become invalid at the lease
-deadline or terminal transition, including fencing. The capability service
-must settle one-time secret delivery and recovery before issuing it.
-A project key may manage leases through its grant and cannot serve as the
-credential for an individual environment.
+The submitter can claim a lease key when its request is admitted. Capability
+access uses that key after the environment is ready. The key expires with
+the committed deadline or when the lease ends. [Lease capability routes](capabilities.md#lease-capability-routes)
 
-This package uses SQLite schema and state format 11 and Raft format 8.
-Earlier prototype stores are refused before replay. The command envelope
-stays at 2 and the outcome envelope at 1.
+The queue and lease-key packages use SQLite schema and state format 12 and
+Raft format 9. The command envelope is version 2 and the outcome envelope
+is version 1.

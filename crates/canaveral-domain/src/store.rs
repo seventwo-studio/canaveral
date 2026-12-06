@@ -118,6 +118,10 @@ pub enum QueryKind {
     },
     LocalCluster,
     Clock,
+    LeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
     EphemeralPolicy(crate::EphemeralScope),
     EphemeralCeiling {
         organisation_id: Uuid,
@@ -177,6 +181,7 @@ pub enum View {
     Me(Me),
     SetupUsable,
     Clock(Timestamp),
+    LeaseTarget(crate::LeaseTarget),
     LocalCluster {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,

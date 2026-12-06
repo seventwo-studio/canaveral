@@ -423,6 +423,8 @@ async fn foreign_or_newer_store_refused() {
         (8, 5),
         (9, 6),
         (10, 7),
+        (11, 8),
+        (database::SCHEMA_VERSION, 8),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
@@ -2034,7 +2036,10 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 11 is newer than supported schema 2"
+        format!(
+            "store schema {} is newer than supported schema 2",
+            database::SCHEMA_VERSION
+        )
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -2947,7 +2952,7 @@ async fn kill_on_both_sides_of_snapshot_install_commit() {
 }
 
 #[tokio::test]
-async fn format_eight_refuses_both_format_seven_layouts_before_replay() {
+async fn older_raft_layouts_are_refused_before_replay() {
     use rusqlite::params;
 
     for replicated in [false, true] {
@@ -2989,7 +2994,7 @@ async fn format_eight_refuses_both_format_seven_layouts_before_replay() {
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
             Some(OpenError::UnsupportedRaftFormat {
                 found: 7,
-                supported: 8
+                supported: database::RAFT_FORMAT
             })
         );
         assert!(fs::read(&path).unwrap() == before);

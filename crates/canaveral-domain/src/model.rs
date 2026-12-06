@@ -1,8 +1,8 @@
 use crate::{
     ControlCaIssuer, EphemeralAdmission, EphemeralPolicy, EphemeralPreemption, EphemeralRequest,
-    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster,
-    NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PlacementHold, PlacementRequest,
-    PublicControlCa, PublicNodeIdentity, Verifier,
+    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, LeaseScope, NodeActor, NodeBudgets,
+    NodeCluster, NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PlacementHold,
+    PlacementRequest, PublicControlCa, PublicNodeIdentity, Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -640,6 +640,10 @@ pub enum Mutation {
         project: ProjectScope,
         request_id: Uuid,
     },
+    IssueLeaseKey {
+        scope: LeaseScope,
+        verifier: Verifier,
+    },
     ExpireEphemeral {
         project: ProjectScope,
         request_id: Uuid,
@@ -792,6 +796,21 @@ errors! {
     EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
     EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
+    LeaseKeyAlreadyIssued => ("lease_key_already_issued", 409, "Lease key already issued"),
+    CapabilityUnsupported => ("capability_unsupported", 422, "Capability operation unsupported"),
+    CapabilityUnavailable => ("capability_unavailable", 503, "Target capability session unavailable"),
+    CapabilityRemote => ("capability_remote", 503, "Target is on another node"),
+    CapabilityBusy => ("capability_busy", 429, "Target capability session at capacity"),
+    CapabilityLeaseEnded => ("capability_lease_ended", 410, "Capability lease ended"),
+    CapabilityChannelLost => ("capability_channel_lost", 503, "Target capability channel lost"),
+    CapabilityInvalidPath => ("invalid_path", 400, "Invalid capability path"),
+    CapabilityPermissionDenied => ("permission_denied", 403, "Capability permission denied"),
+    CapabilityConflict => ("conflict", 409, "Capability state conflict"),
+    CapabilityLimitExceeded => ("limit_exceeded", 422, "Capability limit exceeded"),
+    CapabilityIntegrityMismatch => ("integrity_mismatch", 422, "Capability transfer integrity mismatch"),
+    CapabilityCancelled => ("cancelled", 409, "Capability operation cancelled"),
+    CapabilityDeadlineExceeded => ("deadline_exceeded", 504, "Capability deadline exceeded"),
+    CapabilityIo => ("io", 502, "Target capability I/O failed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
 }

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod ephemeral;
+mod lease_key;
+pub use lease_key::LeaseCredential;
 mod maintenance;
 mod mutation;
 pub use maintenance::{
@@ -18,6 +20,7 @@ pub enum RecordKey {
     CapacityLedger(Uuid),
     AssignmentNode(Uuid),
     EphemeralAssignment(Uuid),
+    LeaseCredential(Object),
     EphemeralPolicy(EphemeralScope),
     EphemeralCeiling(Uuid),
     EphemeralUsage(EphemeralScope),
@@ -92,6 +95,7 @@ pub enum Record {
     CapacityLedger(CapacityLedger),
     AssignmentNode(Uuid),
     EphemeralObject(Object),
+    LeaseCredential(LeaseCredential),
     EphemeralPolicy(EphemeralPolicy),
     EphemeralUsage(EphemeralUsage),
     EphemeralService(ephemeral::Service),
@@ -1115,6 +1119,12 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 Target::Organisation(organisation_id),
             )?;
             View::EphemeralPolicy(ephemeral::ceiling(reader, organisation_id)?)
+        }
+        QueryKind::LeaseTarget { scope, verifier } => {
+            if !matches!(identity, Identity::Internal) {
+                return Err(ErrorCode::NotFound.into());
+            }
+            View::LeaseTarget(lease_key::check_key(reader, at, scope, verifier)?)
         }
         QueryKind::EphemeralPolicy(scope) => ephemeral::read_policy(reader, identity, scope)?,
         QueryKind::EphemeralQueue => {

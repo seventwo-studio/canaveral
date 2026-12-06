@@ -144,6 +144,8 @@ function deriveCapabilities(contract, cli) {
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],
     [`${domain}/apply.rs`, 'Transaction'],
+    [`${daemon}/capability_host.rs`, 'TargetConnector'],
+    [`${daemon}/capability_host.rs`, 'CapabilityHop'],
     // Register the public driver and adapter traits as their packages land.
   ];
   const replicationSurface = replicationCapabilities();

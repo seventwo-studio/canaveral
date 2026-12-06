@@ -1037,8 +1037,9 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         seed_ephemeral_queue,
     };
     use canaveral_domain::{
-        Actor, Applied, Collection, EphemeralPolicy, EphemeralPreemption, EphemeralScope,
-        EphemeralState, Mutation, Outcome, Query, QueryKind, Store, View,
+        Actor, Applied, Collection, CredentialKind, EphemeralPolicy, EphemeralPreemption,
+        EphemeralScope, EphemeralState, LeaseScope, LeaseTarget, Mutation, Outcome, Query,
+        QueryKind, Store, View,
     };
 
     let directory = tempfile::tempdir().unwrap();
@@ -1061,6 +1062,13 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
     else {
         panic!("missing candidate")
     };
+    let scope = LeaseScope {
+        project,
+        request_id: expected.request_id,
+        lease_id,
+    };
+    let token = CredentialKind::LeaseKey.generate().unwrap();
+    let verifier = CredentialKind::LeaseKey.verifier(&token).unwrap();
     for (index, (actor, mutation)) in [
         (
             operator(),
@@ -1082,6 +1090,15 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         (
             Actor::Node(node),
             Mutation::AdmitEphemeral { expected, lease_id },
+        ),
+        (operator(), Mutation::IssueLeaseKey { scope, verifier }),
+        (
+            Actor::Node(node),
+            Mutation::ReadyEphemeral {
+                project,
+                request_id: scope.request_id,
+                lease_id,
+            },
         ),
         (
             operator(),
@@ -1148,6 +1165,11 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         |row| {
             if let Row::Record { ref key, ref value } = row {
                 let item = match (key, value) {
+                    (RecordKey::LeaseCredential(object), Record::LeaseCredential(_))
+                        if object.id == scope.request_id =>
+                    {
+                        Some("lease-key")
+                    }
                     (RecordKey::EphemeralQueue, _) => Some("queue"),
                     (RecordKey::EphemeralUsage(_), _) => Some("usage"),
                     (RecordKey::EphemeralShapeCount(_), Record::EphemeralShapeCount(1)) => {
@@ -1205,7 +1227,11 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
                 };
                 present.extend(item);
             }
-            entries.push(encode(&row).unwrap());
+            let encoded = encode(&row).unwrap();
+            assert!(!encoded
+                .windows(token.len())
+                .any(|window| window == token.as_bytes()));
+            entries.push(encoded);
             Ok(())
         },
     )
@@ -1234,6 +1260,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             "terminal-index",
             "hold-index",
             "lease",
+            "lease-key",
             "waiting",
             "refused",
         ]
@@ -1260,6 +1287,26 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
     .unwrap();
     let mut restored = build(&receiver.database).await.unwrap();
     assert_same_snapshot(&mut image.snapshot, &mut restored.snapshot);
+    let restored_target = receiver
+        .database
+        .snapshot(move |rows| {
+            canaveral_domain::read_view(
+                rows,
+                Query {
+                    actor: Actor::Internal,
+                    at: 0,
+                    kind: QueryKind::LeaseTarget { scope, verifier },
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(
+        restored_target,
+        View::LeaseTarget(LeaseTarget { scope, node })
+    );
 
     receiver
         .database
@@ -1275,7 +1322,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         })
         .await
         .unwrap();
-    header.raft_format = 7;
+    header.raft_format = crate::database::RAFT_FORMAT - 1;
     let mut wrong = tempfile::tempfile().unwrap();
     wrong.write_all(MAGIC).unwrap();
     write_frame(&mut wrong, &[&encode(&header).unwrap()]).unwrap();

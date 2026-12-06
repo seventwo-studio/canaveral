@@ -37,6 +37,7 @@ jobs:
       - run: cargo clippy -p canaveral-domain -p canaveral-store --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p canaverald --all-targets --locked -- -D warnings
       - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
+      - run: cargo build -p canaveral-agent --locked
       - run: cargo test -p canaverald --locked
       - name: Check the daemon with an embedded dashboard fixture
         env:

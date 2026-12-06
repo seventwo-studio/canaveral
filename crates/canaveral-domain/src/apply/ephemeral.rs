@@ -242,7 +242,11 @@ fn request(
 fn put_request(plan: &mut Plan, request: EphemeralRequest) -> Decision<()> {
     let mut request = request;
     request.version = request.version.checked_add(1).ok_or(StoreError::Corrupt)?;
-    let subject = Subject::Object(request_object(request.project, request.id));
+    let object = request_object(request.project, request.id);
+    if request.state != EphemeralState::Waiting && !request.state.running() {
+        lease_key::remove(plan, object);
+    }
+    let subject = Subject::Object(object);
     let resource = Resource::Ephemeral(Box::new(request));
     plan.outcome = Applied::Resource(resource.clone());
     if let Resource::Ephemeral(value) = &resource {
@@ -1146,6 +1150,7 @@ pub(super) fn prepare(
             };
             queue.sequence = queue.sequence.checked_add(1).ok_or(StoreError::Corrupt)?;
             if state == EphemeralState::Waiting {
+                lease_key::register(&mut plan, object, identity);
                 index_shape(&mut plan, reader, &value, true)?;
                 queue.waiting = queue.waiting.checked_add(1).ok_or(StoreError::Corrupt)?;
                 for (key, scope) in EphemeralScope::for_project(*project)

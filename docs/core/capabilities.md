@@ -234,7 +234,99 @@ forwarding resource IDs or replay requests.
 | Paths, program and arguments | 4,096 path bytes, 255 per segment, 128 arguments, 16 KiB for program plus arguments |
 | Process environment and stdin | 64 environment entries, 8 KiB total, 32 KiB stdin |
 
-The hosted suites exercise hostile byte streams and ordinary subprocesses.
-Hardware acceptance remains a separate trial. API forwarding through the
-node, lease-key authorization, the remaining six capability implementations,
-host-side adapters, SSH and VNC/RDP fallbacks are outside this package.
+## Lease capability routes
+
+The submitter can claim a lease key once admission assigns a lease ID. Use
+the same account or project key that submitted the request. The key is a
+random 32-byte secret encoded as unpadded base64url with the prefix
+`cnv_lease_`. The state machine stores a SHA-256 verifier. The API returns
+the secret in a single `201` response and disables caching. A retry or a
+different claim ID returns `lease_key_already_issued`. If the successful
+response was lost, release the lease and request a replacement.
+
+Set `Authorization: LeaseKey <key>` for every capability request and
+WebSocket upgrade. Access starts when the environment is ready. The claim
+binds the key to its organisation, project, request and lease ID. A new
+lease always gets a new ID. The host also checks the assigned node
+incarnation and fencing. Release, expiry and the end of preemption notice
+revoke access. Wrong scopes, wrong credentials and ended leases return the
+same concealed `not_found` on new calls. A call or socket that already
+entered the host receives `capability_lease_ended` if its lease ends during
+use. Project keys keep their existing management and inspection grants.
+
+The prefix for these routes is
+`/api/v1/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}`.
+
+| Method and suffix | Use |
+| --- | --- |
+| `PUT /key` | Claim the key. Send an `Operation-Id` UUID. |
+| `GET /capabilities` | Get `{ channel, advertisement }` for the live agent. |
+| `PUT /capabilities/{capabilityOperation}` | Invoke the named operation. Send `{ channel, request }` and receive the operation's JSON result or an RFC 9457 problem. Directory creation uses the `files.write` route and the `files.mkdir` request operation. |
+| `GET /capability-stream` | Upgrade with the `canaveral.capability.v1` WebSocket subprotocol. |
+
+Use the WebSocket for upload and download steps, command inspection, and
+terminal attach, reconnect and write. Send one `{ channel, request }` text
+frame at a time and wait for its result or problem frame. A result frame
+has `type: result` and `value`. A refusal has `type: problem` and an
+RFC 9457 `problem`. For uploads, resume at the offset returned by the
+transfer status call. For downloads and terminal output, resume at the
+last consumed byte. The channel stays open across API socket disconnects.
+Terminal reconnect restores the replay cursor, and command output can be
+inspected with independent stdout and stderr offsets.
+
+For a mutation, keep the same channel, ordered mutation number and request
+arguments when retrying. On `capability_channel_lost`, obtain a fresh
+advertisement before making new calls. The old channel's mutations may
+have taken effect. The node refuses to forward retries from the old
+channel to the new one. [OpenAPI route and schema definitions](../../api/openapi.yaml)
+
+## Host sessions
+
+The host opens one ordered connection lazily per lease generation via
+`TargetConnector::connect(LeaseTarget)`. The connector reports the agent
+incarnation along with the read and write halves. The host uses the
+existing node driver for framing, liveness, request validation and
+correlated replies. It closes the channel on lease revocation, daemon
+shutdown, idle timeout or peer failure. Admission, dispatch and reply
+delivery check live committed state. Sessions also follow committed change
+notifications and check once per second for background state changes.
+When the installation cannot advance its lease clock, new and active
+sessions fail closed.
+
+| Host bound | Default |
+| --- | --- |
+| Agent sessions and capability WebSockets per daemon | 32 each |
+| In-flight requests and queued calls per lease | 1 and 8 |
+| Host-to-agent terminal reconnect streams per lease | 1 at a time |
+| Request body, WebSocket message, and private protocol frame | 128 KiB each |
+| Buffered WebSocket writes | 256 KiB per socket |
+| Agent connection and handshake combined | 5 s |
+| Idle host channel and idle WebSocket receive | 5 min each |
+| WebSocket send | 5 s |
+
+The HTTP write timeout still applies to HTTP requests. Stream operation
+frames are paced by replies. An upload chunk reaches the guest only when
+the prior step has completed, and a download chunk requires an explicit
+read with its offset and byte limit. The current PTY reconnect handshake
+uses a private stream without granting data credit. Terminal output uses
+the existing bounded cursor operations. Session open, close and refusals
+are logged with identifiers and error codes where available.
+
+`CapabilityHop` is the control-to-host interface. The in-process hop
+carries the exact lease scope, assigned node incarnation, verifier and
+channel ID along with each bounded operation. The host checks lease
+authority independently. A future mesh hop must authenticate the sending
+control node before accepting that envelope. It must keep the same
+one-request/one-reply pacing and preserve per-stream credit if a later
+operation uses sustained data lanes. Losing the hop ends the call as
+`capability_channel_lost`. Replay across a new channel requires a new
+client decision. The in-process hop returns `capability_remote` for a
+target assigned elsewhere when a usable lease clock is available. The
+current multi-voter clock restriction can refuse admission earlier.
+
+The daemon's default connector refuses with `capability_unavailable`.
+Hosted tests supply a connector to an ordinary child-process agent. The
+real VM transport, mesh hop, host adapters and SSH and VNC/RDP fallbacks
+remain to be built. Display, Input, Accessibility, Apps, Network and
+Lifecycle return `capability_unsupported` through the same route family.
+Native VM acceptance is tracked separately from the hosted fixture.

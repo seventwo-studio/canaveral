@@ -1320,7 +1320,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaveral_store::tests::format_eight_refuses_both_format_seven_layouts_before_replay
+          - canaveral_store::tests::older_raft_layouts_are_refused_before_replay
           - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
   - capabilities:
       - command:RelativeTime
@@ -1338,6 +1338,76 @@ coverage:
         tests:
           - http::ephemeral_api_refuses_new_work_without_a_clock_driver
           - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
+
+  # Lease keys and the API-to-agent path
+  - capabilities:
+      - api:issueLeaseKey
+      - command:IssueLeaseKey
+      - query:LeaseTarget
+      - error:lease_key_already_issued
+      - error:capability_unavailable
+      - error:capability_remote
+      - feature:lease-key-scope
+      - feature:one-time-lease-key
+      - feature:lease-key-snapshot
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::lease_keys_are_one_time_and_conceal_other_scopes
+          - canaveral_store::snapshot::populated_ephemeral_snapshot_round_trips_and_refuses_older_format
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - api:getCapabilities
+      - api:invokeCapability
+      - api:streamCapabilities
+      - trait:TargetConnector.connect
+      - trait:CapabilityHop.advertisement
+      - trait:CapabilityHop.invoke
+      - error:capability_unsupported
+      - error:invalid_path
+      - error:conflict
+      - error:limit_exceeded
+      - error:integrity_mismatch
+      - feature:capabilities-through-the-api
+      - feature:command-cancel-reaps-process
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::api_conformance_against_child_agent
+  - capabilities:
+      - error:capability_busy
+      - error:capability_channel_lost
+      - feature:capability-host-admission
+      - feature:capability-host-peer-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::tests::one_channel_per_lease_and_session_admission_is_bounded
+          - http::capability_routes::hostile_peer_and_stalled_queue_are_isolated
+  - capabilities:
+      - error:capability_lease_ended
+      - feature:capability-inflight-lease-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+  - capabilities:
+      - feature:capability-session-restart
+      - feature:capability-transfer-resumption
+      - feature:capability-terminal-reconnect
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::interrupted_transfer_and_terminal_resume_and_restart
+  - capabilities:
+      - error:permission_denied
+      - error:cancelled
+      - error:deadline_exceeded
+      - error:io
+    checks:
+      - job: core/foundation
+        tests:
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
 
   # Target capability and guest channel contracts
   - capabilities:
@@ -1380,6 +1450,9 @@ coverage:
       - capability-operation:lifecycle.snapshot
       - capability-operation:lifecycle.restore
     checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::api_conformance_against_child_agent
       - job: core/capability-agent
         tests:
           - contracts::operation_and_error_goldens
