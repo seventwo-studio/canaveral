@@ -93,7 +93,10 @@ upserts, deletes, checkpoints and problems. Upserts carry the resource's
 version, and a delete carries the next version. The daemon completes a
 well-formed upgrade that offers the subprotocol and passes the Origin, Host
 and connection limit checks. It reports refusals with exactly one problem
-frame followed by a close frame.
+frame followed by a close frame. After any close frame it sends, the daemon
+frees the stream's slots at once and keeps the connection open for up to one
+second, so a peer that is still writing reads the close code instead of a
+reset.
 
 | Close code | Meaning | Client handling |
 | --- | --- | --- |
