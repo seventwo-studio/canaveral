@@ -8,9 +8,15 @@ expect_reconnect() {
   expect_ping "$rebuilt_ns" "$peer_address" && expect_ping "$peer_ns" "$rebuilt_address"
 }
 
+gate_applied() {
+  local node=$1 lifetime=$2 revision
+  revision=$(awk '/^OK apply [0-9]+$/ { applied=$3 } END { if (!applied) exit 1; print applied }' "$scratch/$node.log") || return
+  command_to "$node" "gate $revision $lifetime" '^OK gate '
+}
+
 # Let the portable regression exercise the ping order without creating a namespace.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return; fi
-set -euo pipefail
+set -Eeuo pipefail
 
 if [[ $# == 0 ]]; then
   artifacts=$(cargo test -p canaveral-mesh --lib --features linux-wire-tests --locked --no-run --message-format=json)
@@ -30,12 +36,12 @@ if [[ ${MESH_FIXTURE_SUITE_CHILD:-0} == 0 ]]; then
   trap 'rm -f "$mutation_log"' EXIT
   for mutation in egress revision deadline; do
     if MESH_FIXTURE_SUITE_CHILD=1 MESH_FIXTURE_MUTATION="$mutation" bash "$0" "$fixture" >"$mutation_log" 2>&1; then
-      echo "Wire assertion did not catch the $mutation mutation" >&2
+      echo "FAILED: $mutation mutation: expected its wire assertion to fail / fixture passed" >&2
       exit 1
     fi
     if ! grep -Fxq "WIRE_ASSERT_FAIL $mutation" "$mutation_log"; then
-      cat "$mutation_log" >&2
       echo "Wire suite failed before exercising the $mutation mutation" >&2
+      cat "$mutation_log" >&2
       exit 1
     fi
     echo "MUTATION caught $mutation"
@@ -60,9 +66,23 @@ pins="$scratch/bpffs"
 a="cnv-mesh-a-$$"
 b="cnv-mesh-b-$$"
 pida='' pidb='' capture='' far_capture='' inner_capture='' flow_a='' flow_b='' mounted=''
+assertion='preflight'
+failure=''
+stage() {
+  assertion=$1
+  echo "ASSERT $assertion"
+}
+
+record_failure() {
+  if [[ -z $failure ]]; then
+    failure="expected successful command / $2 exited $1"
+  fi
+}
+
+trap 'record_failure "$?" "$BASH_COMMAND"' ERR
 cleanup() {
   local result=$?
-  trap - EXIT
+  trap - EXIT ERR
   if [[ $result != 0 ]]; then
     echo "Mesh wire test failed. Fixture and capture logs:" >&2
     for log in "$scratch"/*.log; do
@@ -80,10 +100,17 @@ cleanup() {
   if [[ -n $mounted ]]; then
     if ! umount "$pins"; then
       echo "Could not unmount fixture bpffs at $pins" >&2
-      exit 1
+      result=1
+      failure="expected bpffs unmounted / umount failed at $pins"
     fi
   fi
-  rm -rf "$scratch"
+  if ! rm -rf "$scratch"; then
+    result=1
+    failure="expected fixture directory removed / cleanup failed at $scratch"
+  fi
+  if [[ $result != 0 ]]; then
+    echo "FAILED: $assertion: ${failure:-expected fixture success / exit $result}" >&2
+  fi
   exit "$result"
 }
 trap cleanup EXIT
@@ -234,14 +261,16 @@ expect_ping() {
   for ((attempt=0; attempt<15; attempt++)); do
     if ip netns exec "$ns" ping -n -c1 -W1 -w1 "$address" >/dev/null; then return 0; fi
   done
-  echo "Expected overlay delivery from $ns to $address" >&2
+  failure="expected overlay delivery from $ns to $address / no echo reply"
+  echo "$failure" >&2
   delivery_state >&2
   return 1
 }
 
 expect_drop() {
   if ip netns exec "$1" ping -n -c1 -W1 -w1 "$2" >/dev/null; then
-    echo "Unexpected overlay delivery from $1 to $2" >&2
+    failure="expected overlay drop from $1 to $2 / received an echo reply"
+    echo "$failure" >&2
     delivery_state >&2
     return 1
   fi
@@ -271,7 +300,8 @@ assert_no_wire() {
   after=$(wire_count 1 "$payload_size")
   if [[ $after != "$before" ]]; then
     echo "WIRE_ASSERT_FAIL $label" >&2
-    echo "Far uplink saw $((after-before)) unexpected A WireGuard datagrams (length ${payload_size:-any})" >&2
+    failure="expected zero new A datagrams (length ${payload_size:-any}) / saw $((after-before)) at the far uplink"
+    echo "$failure" >&2
     delivery_state >&2
     return 1
   fi
@@ -320,12 +350,12 @@ key_b=$(key_fixture 22)
 key_rotated=$(key_fixture 33)
 key_spare=$(key_fixture 44)
 
-echo "ASSERT capability probe refuses before creating lock and pins"
+stage "capability probe refuses before creating lock and pins"
 # An adapter that mutates state before checking privileges would leave the fixture's files.
 (invoke "$a" 1 11 MESH_EXPECT_PROBE_REFUSAL=1) >"$scratch/probe-refusal.log" 2>&1
 grep -q '^OK probe-refusal$' "$scratch/probe-refusal.log"
 
-echo "ASSERT foreign interface remains untouched"
+stage "foreign interface remains untouched"
 ip -n "$a" link add mesh-wg type wireguard
 (invoke "$a" 1 11 MESH_EXPECT_FOREIGN=1) >"$scratch/unmarked.log" 2>&1
 grep -q '^OK foreign$' "$scratch/unmarked.log"
@@ -342,7 +372,7 @@ ip -n "$a" link del mesh-wg
 ip -n "$a" link add other-wg type wireguard
 ip -n "$a" link set other-wg alias foreign-fixture
 
-echo "ASSERT crash intent adopts only an inert link"
+stage "crash intent adopts only an inert link"
 # An abandoned marked request may be retried, but an active unmarked VPN must stay untouched.
 intent="$scratch/1/$installation-00000000-0000-0000-0000-000000000001.create"
 printf '%s\nmesh-wg\n' "$(cat /proc/sys/kernel/random/boot_id)" >"$intent"
@@ -366,7 +396,7 @@ command_to 1 'path 2' '^OK path$'
 command_to 2 'path 1' '^OK path$'
 command_to 2 'gate 1 60000' '^OK gate '
 
-echo "ASSERT default drop and required revision ahead"
+stage "default drop and required revision ahead"
 # A leaked WireGuard handshake would reach B even if B cannot reply.
 before=$(wire_count 1)
 expect_drop "$a" 10.123.42.2
@@ -377,13 +407,13 @@ before=$(wire_count 1)
 ip netns exec "$a" ping -n -c1 -W1 -w1 10.123.42.2 >/dev/null || true
 assert_no_wire revision "$before"
 
-echo "ASSERT two peers exchange encrypted overlay traffic"
+stage "two peers exchange encrypted overlay traffic"
 command_to 1 'gate 1 60000' '^OK gate '
 expect_ping "$a" 10.123.42.2
 expect_ping "$b" 10.123.42.1
 
 if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
-  echo "ASSERT ten live 5-second gate renewals preserve sessions and bidirectional flows"
+  stage "ten live 5-second gate renewals preserve sessions and bidirectional flows"
   handshake_before=$(ip netns exec "$a" wg show mesh-wg latest-handshakes)
   # Recreating peers resets the handshake/counters and causes loss at heartbeat cadence.
   ip netns exec "$a" ping -n -i .2 -w 53 10.123.42.2 >"$scratch/flow-a.log" 2>&1 &
@@ -410,6 +440,7 @@ command_to 1 'stats 2' '^OK stats$'
 command_to 1 'capture' '^OK capture$'
 grep '^NETLINK_FIXTURE ' "$scratch/1.log"
 
+stage "positive controls for ciphertext length and inner capture"
 start_inner_capture
 # Positive controls prove the ciphertext length and both capture points before testing denials.
 wire_before=$(wire_count 2 672)
@@ -420,7 +451,7 @@ for _ in {1..20}; do
   sleep .05
 done
 [[ $(wire_count 2 672) -gt $wire_before && $(plain_count) -gt $plain_before ]]
-echo "ASSERT peer removal and fresh handshake after re-add"
+stage "peer removal and fresh handshake after re-add"
 command_to 1 "apply 2 3 $key_spare" '^OK apply 2$'
 # A kept the gate open under the new revision. Prove removal prevents decryption,
 # even when B is still sending under the old established session.
@@ -429,7 +460,7 @@ command_to 1 "apply 3 2 $key_b 3 $key_spare" '^OK apply 3$'
 command_to 1 'path 2' '^OK path$'
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 
-echo "ASSERT zero-overlap rotation"
+stage "zero-overlap rotation"
 command_to 1 "apply 4 2 $key_rotated 3 $key_spare" '^OK apply 4$'
 command_to 1 'path 2' '^OK path$'
 # An old key that retains a usable session would put plaintext on A's tunnel.
@@ -446,7 +477,7 @@ command_to 2 'path 1' '^OK path$'
 command_to 2 'gate 2 60000' '^OK gate '
 expect_reconnect "$b" 10.123.42.2 "$a" 10.123.42.1
 
-echo "ASSERT out-of-band widened native allowed prefix fails read-back"
+stage "out-of-band widened native allowed prefix fails read-back"
 rotated_base64=$(printf '%s' "$key_rotated" | xxd -r -p | base64 -w0)
 ip netns exec "$a" wg set mesh-wg peer "$rotated_base64" allowed-ips 10.123.42.0/24
 # Native drift must also prevent grant restoration, including the live update path.
@@ -456,11 +487,11 @@ expect_drop "$a" 10.123.42.2
 assert_no_wire drift "$before"
 command_to 1 "apply 5 2 $key_rotated 3 $key_spare" '^OK apply 5$'
 command_to 1 'path 2' '^OK path$'
-command_to 1 'gate 6 60000' '^OK gate '
+gate_applied 1 60000
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 
-echo "ASSERT expired grant drops A's egress while the daemon is stopped"
-command_to 1 'gate 6 5000' '^OK gate '
+stage "expired grant drops A's egress while the daemon is stopped"
+gate_applied 1 5000
 deadline=$(awk '/^OK gate / { deadline=$3 } END { print deadline }' "$scratch/1.log")
 kill -STOP "$pida"
 expect_ping "$a" 10.123.42.2
@@ -471,7 +502,7 @@ ip netns exec "$a" ping -n -c1 -W1 -w1 10.123.42.2 >/dev/null || true
 assert_no_wire egress "$before"
 kill -CONT "$pida"
 # A reopening after real expiry must discard its old WireGuard session.
-command_to 1 'gate 6 60000' '^OK gate '
+gate_applied 1 60000
 [[ $(ip netns exec "$a" wg show mesh-wg latest-handshakes | awk '{sum += $2} END {print sum+0}') == 0 ]]
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 wire_before=$(wire_count 1 672)
@@ -482,9 +513,9 @@ for _ in {1..20}; do
 done
 [[ $(wire_count 1 672) -gt $wire_before ]]
 
-echo "ASSERT ordinary WireGuard datagram queued before expiry is dropped without renewal"
+stage "ordinary WireGuard datagram queued before expiry is dropped without renewal"
 ip netns exec "$a" tc qdisc add dev g-in root netem delay 3000ms
-command_to 1 'gate 6 1500' '^OK gate '
+gate_applied 1 1500
 deadline=$(awk '/^OK gate / { deadline=$3 } END { print deadline }' "$scratch/1.log")
 before=$(wire_count 1 672)
 ip netns exec "$a" ping -n -c1 -W1 -w1 -s601 10.123.42.2 >/dev/null || true
@@ -495,22 +526,22 @@ sleep 2
 assert_no_wire deadline "$before" 672
 ip netns exec "$a" tc qdisc del dev g-in root
 
-echo "ASSERT normal WG queue from a closed generation stays excluded after fresh admission"
-command_to 1 'gate 6 60000' '^OK gate '
+stage "normal WG queue from a closed generation stays excluded after fresh admission"
+gate_applied 1 60000
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 ip netns exec "$a" tc qdisc add dev g-in root netem delay 3000ms
 before=$(wire_count 1 672)
 ip netns exec "$a" ping -n -c1 -W1 -w1 -s601 10.123.42.2 >/dev/null || true
 ip netns exec "$a" tc -s qdisc show dev g-in | grep -Eq 'backlog [1-9][0-9]*b [1-9][0-9]*p'
 command_to 1 'close' '^OK close$'
-command_to 1 'gate 6 60000' '^OK gate '
+gate_applied 1 60000
 ip netns exec "$a" tc -s qdisc show dev g-in | grep -Eq 'backlog [1-9][0-9]*b [1-9][0-9]*p'
 # This ordinary datagram has no relay permit. Only its old generation can stop it now.
 sleep 3
 assert_no_wire generation "$before" 672
 ip netns exec "$a" tc qdisc del dev g-in root
 
-echo "ASSERT downstream qdisc is refused before grant opens"
+stage "downstream qdisc is refused before grant opens"
 command_to 1 'close' '^OK close$'
 ip netns exec "$a" tc qdisc add dev uplink root netem delay 3000ms
 # A queued transmission after acceptance would make the release check insufficient.
@@ -526,8 +557,8 @@ wire_capture() {
   poll_log "$file" 0 'listening on uplink'
 }
 
-echo "ASSERT local UDP relay egress crosses the boundary"
-command_to 1 'gate 6 60000' '^OK gate '
+stage "local UDP relay egress crosses the boundary"
+gate_applied 1 60000
 command_to 1 'bind-relay' '^OK bind-relay$'
 ip netns exec "$b" bash -c 'printf "%s" "relay receive fixture" > /dev/udp/198.18.123.1/4505'
 command_to 1 'receive-relay' '^OK receive-relay$'
@@ -538,15 +569,15 @@ capture=
 grep -q '1 packet captured' "$scratch/relay.log"
 command_to 1 'revoke-relay' '^OK revoke-relay$'
 
-echo "ASSERT netem-queued relay packet cannot leave after the grant expires"
+stage "netem-queued relay packet cannot leave after the grant expires"
 ip netns exec "$a" tc qdisc add dev g-in root netem delay 3500ms
 wire_capture "$scratch/queued.log"
-command_to 1 'gate 6 1500' '^OK gate '
+gate_applied 1 1500
 deadline=$(awk '/^OK gate / { deadline=$3 } END { print deadline }' "$scratch/1.log")
 command_to 1 'relay 2 3 5000' '^OK relay$'
 ip netns exec "$a" tc -s qdisc show dev g-in | grep -Eq 'backlog [1-9][0-9]*b [1-9][0-9]*p'
 wait_deadline "$deadline"
-command_to 1 'gate 6 60000' '^OK gate '
+gate_applied 1 60000
 ip netns exec "$a" tc -s qdisc show dev g-in | grep -Eq 'backlog [1-9][0-9]*b [1-9][0-9]*p'
 set +e
 wait "$capture"
@@ -557,8 +588,8 @@ capture=
 grep -q '0 packets captured' "$scratch/queued.log"
 ip netns exec "$a" tc qdisc del dev g-in root
 
-echo "ASSERT SIGKILL drops immediately and restart begins closed"
-command_to 1 'gate 6 60000' '^OK gate '
+stage "SIGKILL drops immediately and restart begins closed"
+gate_applied 1 60000
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 kill -KILL "$pida"
 wait "$pida" 2>/dev/null || true
@@ -573,10 +604,10 @@ command_to 1 'path 2' '^OK path$'
 wait "$flow_a" || true
 flow_a=''
 assert_no_wire restart "$before"
-command_to 1 'gate 7 60000' '^OK gate '
+gate_applied 1 60000
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 
-echo "ASSERT missing TCX pins force the owned boundary down"
+stage "missing TCX pins force the owned boundary down"
 pin_dir="$pins/$installation-00000000-0000-0000-0000-000000000001"
 # With both pins missing even a surviving daemon must refuse renewal and bring the boundary down.
 rm "$pin_dir/overlay-in" "$pin_dir/overlay-out"
@@ -584,7 +615,7 @@ command_to 1 'reject-gate' '^OK reject-gate$'
 ip -n "$a" -o link show mesh-wg | awk '$0 ~ /<[^>]*[,<]UP[,>]/ {exit 1}'
 ip -n "$a" -o link show g-in | awk '$0 ~ /<[^>]*[,<]UP[,>]/ {exit 1}'
 
-echo "ASSERT interrupted uninstall is retryable after device removal"
+stage "interrupted uninstall is retryable after device removal"
 # An extra directory blocks final rmdir; a fresh process must finish cleanup without the veth.
 mkdir "$pin_dir/leftover"
 command_to 1 'deferred-uninstall' '^OK deferred-uninstall$'
