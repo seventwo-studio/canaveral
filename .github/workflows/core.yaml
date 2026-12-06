@@ -118,6 +118,7 @@ jobs:
         with:
           node-version: '24.11.0'
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: node --test script/core/linux-mesh-fixture.test.mjs
       - run: bash script/test_mesh_linux.sh
       - run: node script/core/check-coverage.mjs --job core/linux-mesh-wire
 

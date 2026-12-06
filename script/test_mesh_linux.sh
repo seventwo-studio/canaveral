@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 # Runs only in two disposable namespaces. The adapter itself invokes no tools.
+
+expect_reconnect() {
+  local rebuilt_ns=$1 rebuilt_address=$2 peer_ns=$3 peer_address=$4
+  # The rebuilt side has no session. The unchanged side can still send with
+  # its old session until WireGuard's retry timer starts a new handshake.
+  expect_ping "$rebuilt_ns" "$peer_address" && expect_ping "$peer_ns" "$rebuilt_address"
+}
+
+# Let the portable regression exercise the ping order without creating a namespace.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return; fi
 set -euo pipefail
 
 if [[ $# == 0 ]]; then
@@ -38,7 +48,10 @@ cleanup() {
   if [[ $result != 0 ]]; then
     echo "Mesh wire test failed. Fixture and capture logs:" >&2
     for log in "$scratch"/*.log; do
-      if [[ -f $log ]]; then cat "$log" >&2 || true; fi
+      if [[ -f $log ]]; then
+        echo "--- ${log##*/} ---" >&2
+        cat "$log" >&2 || true
+      fi
     done
   fi
   for pid in "$pida" "$pidb" "$capture"; do
@@ -174,18 +187,39 @@ command_to() {
   poll_log "$log" "$offset" "$pattern"
 }
 
+delivery_state() {
+  local node ns
+  awk 'NR == 1 { printf "Boot clock at delivery failure %.0f ms\n", 1000*$1 }' /proc/uptime || true
+  for node in 1 2; do
+    ns=$a
+    [[ $node == 1 ]] || ns=$b
+    echo "Fixture $node ($ns) revision and grant history"
+    awk '/^OK (apply|gate) |^GATE_STATE /' "$scratch/$node.log" || true
+    echo "Live link"
+    ip -n "$ns" -d link show dev mesh-wg || true
+    echo "Live overlay routes"
+    ip -n "$ns" route show dev mesh-wg || true
+    echo "Peer public keys and latest handshake (Unix seconds, 0 if none)"
+    ip netns exec "$ns" wg show mesh-wg latest-handshakes || true
+    echo "Peer endpoints"
+    ip netns exec "$ns" wg show mesh-wg endpoints || true
+  done
+}
+
 expect_ping() {
-  local ns=$1 address=$2
+  local ns=$1 address=$2 attempt
   for ((attempt=0; attempt<15; attempt++)); do
     if ip netns exec "$ns" ping -n -c1 -W1 -w1 "$address" >/dev/null; then return 0; fi
   done
-  echo "Expected overlay delivery to $address" >&2
+  echo "Expected overlay delivery from $ns to $address" >&2
+  delivery_state >&2
   return 1
 }
 
 expect_drop() {
   if ip netns exec "$1" ping -n -c1 -W1 -w1 "$2" >/dev/null; then
-    echo "Unexpected overlay delivery to $2" >&2
+    echo "Unexpected overlay delivery from $1 to $2" >&2
+    delivery_state >&2
     return 1
   fi
 }
@@ -252,14 +286,18 @@ command_to 1 'stats 2' '^OK stats$'
 command_to 1 'capture' '^OK capture$'
 grep '^NETLINK_FIXTURE ' "$scratch/1.log"
 
-echo "ASSERT removal and zero-overlap rotation"
+echo "ASSERT peer removal and fresh handshake after re-add"
 command_to 1 "apply 2 3 $key_spare" '^OK apply 2$'
 expect_drop "$b" 10.123.42.1
 command_to 1 "apply 3 2 $key_b 3 $key_spare" '^OK apply 3$'
 command_to 1 'path 2' '^OK path$'
-expect_ping "$b" 10.123.42.1
+expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+
+echo "ASSERT zero-overlap rotation"
 command_to 1 "apply 4 2 $key_rotated 3 $key_spare" '^OK apply 4$'
 command_to 1 'path 2' '^OK path$'
+# Force B's old key to attempt a new handshake instead of reusing its session.
+command_to 2 'gate 1 60000' '^OK gate '
 expect_drop "$b" 10.123.42.1
 printf 'quit\n' >&4
 wait "$pidb"
@@ -268,20 +306,20 @@ start "$b" 2 33
 command_to 2 "apply 2 1 $key_a" '^OK apply 2$'
 command_to 2 'path 1' '^OK path$'
 command_to 2 'gate 2 60000' '^OK gate '
-expect_ping "$b" 10.123.42.1
+expect_reconnect "$b" 10.123.42.2 "$a" 10.123.42.1
 
 echo "ASSERT out-of-band widened native allowed prefix fails read-back"
 rotated_base64=$(printf '%s' "$key_rotated" | xxd -r -p | base64 -w0)
 ip netns exec "$a" wg set mesh-wg peer "$rotated_base64" allowed-ips 10.123.42.0/24
 command_to 1 'mismatch' '^OK mismatch$'
 command_to 1 "apply 5 2 $key_rotated 3 $key_spare" '^OK apply 5$'
-expect_ping "$b" 10.123.42.1
+expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 
 echo "ASSERT kernel grant expires while daemon is stopped"
 command_to 1 'gate 5 5000' '^OK gate '
 deadline=$(awk '/^OK gate / { deadline=$3 } END { print deadline }' "$scratch/1.log")
 kill -STOP "$pida"
-expect_ping "$b" 10.123.42.1
+expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 wait_deadline "$deadline"
 expect_drop "$b" 10.123.42.1
 kill -CONT "$pida"
@@ -326,7 +364,7 @@ ip netns exec "$a" tc qdisc del dev g-in root
 
 echo "ASSERT SIGKILL drops immediately and restart begins closed"
 command_to 1 'gate 5 60000' '^OK gate '
-expect_ping "$b" 10.123.42.1
+expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 kill -KILL "$pida"
 wait "$pida" 2>/dev/null || true
 pida=
@@ -337,7 +375,7 @@ command_to 1 "apply 6 2 $key_rotated 3 $key_spare" '^OK apply 6$'
 command_to 1 'path 2' '^OK path$'
 expect_drop "$b" 10.123.42.1
 command_to 1 'gate 6 60000' '^OK gate '
-expect_ping "$b" 10.123.42.1
+expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 
 echo "ASSERT uninstall removes the owned interface and BPF pins"
 command_to 1 'uninstall' '^OK uninstall$'

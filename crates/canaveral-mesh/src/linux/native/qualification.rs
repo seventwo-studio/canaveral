@@ -182,6 +182,7 @@ fn linux_wire_fixture() {
                     );
                 }
                 mesh.apply(plan).unwrap();
+                print_gate_state(&mesh.adapter);
                 println!("OK apply {revision}");
             }
             ["path", remote] => {
@@ -209,6 +210,7 @@ fn linux_wire_fixture() {
                     epoch: scope.epoch,
                 }))
                 .unwrap();
+                print_gate_state(&mesh.adapter);
                 println!("OK gate {}", deadline.as_millis());
             }
             ["stats", remote] => {
@@ -323,6 +325,20 @@ fn linux_wire_fixture() {
             _ => panic!("unknown Linux mesh fixture command"),
         }
         io::stdout().flush().unwrap();
+    }
+}
+
+fn print_gate_state(adapter: &LinuxAdapter) {
+    match adapter.gate.state() {
+        Ok(state) => println!(
+            "GATE_STATE applied={:?} required={} grant_epoch={} deadline_boot_ms={} generation={}",
+            state.stamp,
+            state.required,
+            state.epoch,
+            Duration::from_nanos(state.deadline).as_millis(),
+            state.generation
+        ),
+        Err(error) => println!("GATE_STATE read failed: {error}"),
     }
 }
 

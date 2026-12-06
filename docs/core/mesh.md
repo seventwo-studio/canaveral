@@ -339,6 +339,12 @@ dump. An independent endpoint read reports each peer's one roaming endpoint.
 Path installation confirms the chosen endpoint; WireGuard can update it on
 authenticated traffic.
 
+After one side rebuilds its peers, the hosted fixture initiates traffic from
+that side to establish a fresh session before testing the reverse direction.
+The other side may still send with its previous session until WireGuard retries
+the handshake. The fixture checks that the old key cannot reconnect during
+rotation and tests delivery with the new key after the remote node switches.
+
 The required Ubuntu 24.04 `Linux mesh wire` job uses disposable namespaces
 and the same script available to operators. It checks WireGuard and TCX
 availability, first-grant and revision fencing, traffic exchange, removal

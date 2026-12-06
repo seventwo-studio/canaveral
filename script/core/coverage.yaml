@@ -838,6 +838,13 @@ coverage:
       - job: core/linux-mesh-wire
         tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
   - capabilities:
+      - feature:linux-mesh-reconnect-after-session-flush
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
+          - linux-mesh-fixture::a rebuilt WireGuard peer initiates before reverse delivery is tested
+  - capabilities:
       - mesh-linux-operation:LinuxAdapter.set_gate
       - mesh-linux-operation:LinuxClock.open
       - mesh-linux-operation:LinuxClock.now

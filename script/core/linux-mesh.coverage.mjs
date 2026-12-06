@@ -10,6 +10,14 @@ export const rustRuns = [{
   platformJob: true,
 }];
 
+export const nodeRuns = [{
+  job: 'core/linux-mesh-wire',
+  command: 'node --test script/core/linux-mesh-fixture.test.mjs',
+  files: ['script/core/linux-mesh-fixture.test.mjs'],
+  target: 'linux-mesh-fixture',
+  platformJob: true,
+}];
+
 export function derive(add, rustMembers) {
   const file = 'crates/canaveral-mesh/src/linux/native.rs';
   for (const name of ['LinuxAdapter', 'LinuxClock', 'LinuxConfig']) {
