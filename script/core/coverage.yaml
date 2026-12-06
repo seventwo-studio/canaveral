@@ -854,6 +854,12 @@ coverage:
         tests:
           - canaveral_store::replication::tests::renewal_roster_refusal_survives_suffix_overwrite_and_reopen
   - capabilities:
+      - feature:first-renewal-pin-after-snapshot-and-promotion
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::promoted_snapshot_learner_pins_its_latest_durably_applied_roster
+  - capabilities:
       - feature:leader-command-term-and-command-equality
     checks:
       - job: core/foundation

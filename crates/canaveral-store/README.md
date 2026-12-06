@@ -511,6 +511,10 @@ bound to the actual request. That belongs to the authentication layer.
 ### Signing renewals in a fixed epoch
 
 Pin the same stable revision on every replica with `pin_renewal_roster`.
+The first pin requires stable, equal effective and committed Raft membership,
+the exact durably applied roster and no pending membership intent. A learner
+that installed a snapshot before promotion can pin a later revision after
+applying it. Snapshot rosters observed after the pin must agree with it.
 The store preserves the full Raft membership and applied trust metadata.
 Learners count towards roster equality. Local and authenticated inbound
 membership entries are refused while pinned. A catch-up batch may repeat
