@@ -1959,6 +1959,7 @@ async fn local_campaign_can_defer_bootstrap() {
 #[tokio::test(start_paused = true)]
 async fn stale_voter_cannot_elect_with_a_wiped_incarnation() {
     let seed = 173;
+    eprintln!("seed {seed}: stale voter and wiped history");
     let mut group = Group::start(seed, 3).await;
     group.network.cut(group.id(0), group.id(2), true);
     let acknowledged = group
@@ -2031,12 +2032,33 @@ async fn stale_voter_cannot_elect_with_a_wiped_incarnation() {
     wiped.shutdown().await.unwrap();
     std::fs::remove_dir_all(old.parent().unwrap()).unwrap();
     std::fs::rename(durable, old.parent().unwrap()).unwrap();
+    // Both restored copies must be online before campaigning for the replay.
+    // The stale voter has already tried to obtain a vote from the wiped store.
+    for gate in &group.gates {
+        gate.postpone_campaign.store(true, Ordering::Release);
+    }
     group.restart(1).await;
     group.restart(0).await;
     group.network.cut(group.id(0), group.id(2), false);
+    group.gates[0]
+        .postpone_campaign
+        .store(false, Ordering::Release);
     let leader = group.leader(usize::MAX).await;
+    assert_eq!(leader, 0, "seed {seed}: recovery election");
+    let restored = group.node(leader);
+    let barrier = restored
+        .leader_barrier()
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: recovered leader quorum: {error:?}"));
+    assert_eq!(barrier.leader, group.identities[leader], "seed {seed}");
+    assert!(barrier.through.index >= index, "seed {seed}");
     assert_eq!(
-        group.node(leader).propose(edit(1)).await.unwrap(),
+        restored.propose(edit(1)).await.unwrap_or_else(|error| {
+            panic!(
+                "seed {seed}: replay after recovery: {error:?}, {:?}",
+                *restored.raft.metrics().borrow_watched()
+            )
+        }),
         acknowledged,
         "seed {seed}: lost committed receipt"
     );
