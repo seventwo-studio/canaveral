@@ -14,7 +14,7 @@ export const rustRuns = [
   },
   {
     job: 'core/vm-firecracker',
-    command: 'cargo test -p canaveral-vm --features testing --test firecracker_native --target x86_64-unknown-linux-gnu --locked',
+    command: 'cargo test -p canaveral-vm --features testing --test firecracker_native --locked',
     targets: ['firecracker_native'],
     customTargets: ['firecracker_native'],
     platformJob: true,

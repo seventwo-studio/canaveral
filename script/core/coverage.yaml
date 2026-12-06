@@ -1252,5 +1252,7 @@ unhosted:
     reason: Requires authorized hosts and measured pre-wake inhibition and watchdog stop deadlines under driver or daemon stalls
   - capability: supervisor-native-replacement-worker-containment
     reason: Requires daemon wiring and approved host trials proving lingering workers cannot mutate an instance after binding replacement
-  - capability: firecracker-native-arm-and-host-reboot
-    reason: Requires ARM KVM and an authorized physical host reboot with persistent state
+  - capability: firecracker-native-arm64
+    reason: The hosted job uses x86-64, and the same suite runs on ARM64 in the nested KVM lab
+  - capability: firecracker-physical-host-reboot
+    reason: Requires an authorized reboot with persistent state on a physical Linux host

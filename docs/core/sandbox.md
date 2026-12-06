@@ -95,12 +95,14 @@ methods. At agent connect time call
 can use the same `VmSpec` and `Driver` contract with its own
 transport-to-stream adapter.
 
-The required `core/vm-firecracker` job uses x86-64 KVM, a checksum-pinned
-Linux 6.12.63 kernel source archive and a static echo init that builds in
-the job. It exercises lifecycle, crash cleanup, the deadline after
-launcher death, and traffic through vsock with a TCP canary at the same
-port outside the guest's network namespace. It fails if KVM is absent.
-ARM KVM, a physical host reboot with persistent state, and physical
-suspend timing require additional native runs. The Apple backend,
+The required `core/vm-firecracker` job uses x86-64 KVM. The same fixture
+passed on ARM64 with nested KVM in the Linux lab. It downloads checksum-pinned Linux 6.18.62 binaries
+from a fixed Firecracker CI build and compiles only the static echo init. It installs the verified engine under
+`/var/lib/canaveral-firecracker` because Ubuntu may mount `/run` with `noexec`.
+It exercises lifecycle, crash cleanup, the deadline after launcher death,
+and traffic through vsock with a TCP canary at the same port outside the
+guest's network namespace. The job fails if KVM is absent. A physical
+host reboot with persistent state and physical suspend timing require
+additional native runs. The Apple backend,
 image-store lookups, routed attachments, snapshots, warm pools and the
 ephemeral API are separate work.

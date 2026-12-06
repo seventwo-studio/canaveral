@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run in the disposable hosted Linux job.
+# Run in the disposable hosted job or a nested Linux lab guest.
 set -euo pipefail
 
 sudo -n test -c /dev/kvm || { echo 'Required hosted /dev/kvm is absent' >&2; exit 1; }
@@ -8,15 +8,26 @@ sudo -n test -f /sys/fs/cgroup/cgroup.controllers
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 version=v1.18.0
-arch=x86_64
+arch=$(uname -m)
+case "$arch" in
+    x86_64)
+        archive_sha=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+        kernel_sha=2e818477d7d6a7af007af7c3617c18da3ba23d146cfe08aee1c2ee604ec02aa7
+        ;;
+    aarch64)
+        archive_sha=2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2
+        kernel_sha=ca8c4e93815bc02680665030779fb5c99da46e90bc5bce90a7e9a4f759f3b509
+        ;;
+    *) printf 'Unsupported Firecracker fixture architecture: %s\n' "$arch" >&2; exit 1 ;;
+esac
 release="release-${version}-${arch}"
 archive="firecracker-${version}-${arch}.tgz"
-store=/run/canaveral-firecracker
+store=/var/lib/canaveral-firecracker
 runner_group="/sys/fs/cgroup/canaveral-firecracker-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
 curl --fail --location --retry 3 -o "$work/$archive" \
     "https://github.com/firecracker-microvm/firecracker/releases/download/$version/$archive"
-printf '%s  %s\n' 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd "$work/$archive" | sha256sum --check
+printf '%s  %s\n' "$archive_sha" "$work/$archive" | sha256sum --check
 tar -xzf "$work/$archive" -C "$work" "$release/firecracker-$version-$arch" "$release/jailer-$version-$arch"
 sudo -n install -d -o root -g root -m 0755 "$store/$version/$arch"
 for tool in firecracker jailer; do
@@ -29,33 +40,20 @@ for tool in firecracker jailer; do
     sudo -n install -o root -g root -m 0555 /usr/bin/false "$store/refusal/$version/$arch/$tool"
 done
 
-kernel=linux-6.12.63
-curl --fail --location --retry 3 -o "$work/$kernel.tar.xz" \
-    "https://cdn.kernel.org/pub/linux/kernel/v6.x/$kernel.tar.xz"
-printf '%s  %s\n' 9502c5ffe4b894383c97abfccf74430a84732f04ee476b9c0d87635b29df7db3 "$work/$kernel.tar.xz" | sha256sum --check
-tar -xJf "$work/$kernel.tar.xz" -C "$work"
-(
-    cd "$work/$kernel"
-    make tinyconfig
-    for option in 64BIT SMP CC_OPTIMIZE_FOR_SIZE PRINTK TTY SERIAL_8250 SERIAL_8250_CONSOLE \
-        BINFMT_ELF BLOCK PCI NET INET NETDEVICES VIRTIO_MENU VIRTIO_MMIO VIRTIO_MMIO_CMDLINE_DEVICES \
-        VIRTIO_BLK VIRTIO_NET VSOCKETS VIRTIO_VSOCKETS EXT4_FS DEVTMPFS DEVTMPFS_MOUNT; do
-        scripts/config --enable "$option"
-    done
-    make olddefconfig
-    for option in VIRTIO_BLK VIRTIO_NET VIRTIO_MMIO_CMDLINE_DEVICES VIRTIO_VSOCKETS EXT4_FS; do
-        grep -qx "CONFIG_${option}=y" .config
-    done
-    make -j"${CARGO_BUILD_JOBS:-2}" vmlinux
-)
+# Firecracker CI publishes an ELF kernel on x86_64 and a bootable Image on
+# aarch64 under the same object name. Pin the build path and exact bytes.
+kernel="firecracker-ci/20261202-5d68cf7f7993-0/$arch/vmlinux-6.18.62"
+curl --fail --location --retry 3 -o "$work/kernel" "https://s3.amazonaws.com/spec.ccfc.min/$kernel"
+printf '%s  %s\n' "$kernel_sha" "$work/kernel" | sha256sum --check
 mkdir -p "$work/root/dev"
 cc -static -O2 -Wall -Wextra -Werror -o "$work/root/init" crates/canaveral-vm/tests/fixtures/firecracker-init.c
 truncate -s 16M "$work/root.ext4"
 mkfs.ext4 -q -F -d "$work/root" "$work/root.ext4"
-sudo -n install -o root -g root -m 0444 "$work/$kernel/vmlinux" "$store/kernel"
+sudo -n install -o root -g root -m 0444 "$work/kernel" "$store/kernel"
 sudo -n install -o root -g root -m 0444 "$work/root.ext4" "$store/root.ext4"
 sudo -n mkdir "$runner_group"
 {
     printf 'CNV_FC_STORE=%s\n' "$store"
     printf 'CNV_FC_CGROUP=%s\n' "$runner_group"
+    printf 'CARGO_TARGET_%s_UNKNOWN_LINUX_GNU_RUNNER=%s\n' "${arch^^}" "$PWD/script/core/run-firecracker-fixture.sh"
 } >> "$GITHUB_ENV"

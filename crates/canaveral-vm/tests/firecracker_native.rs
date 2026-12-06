@@ -1,7 +1,7 @@
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(target_os = "linux"))]
 fn main() {}
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 mod native {
     use canaveral_vm::{
         firecracker::{connect_agent, Config, FirecrackerDriver, ISOLATED_NETWORK},
@@ -16,7 +16,10 @@ mod native {
         env, fs,
         io::{self, BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
-        os::unix::{fs::PermissionsExt, net::UnixStream},
+        os::unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixStream,
+        },
         path::{Path, PathBuf},
         process::{self, Child, Command, Stdio},
         time::{Duration, Instant},
@@ -50,8 +53,16 @@ mod native {
     fn driver(root: &Path, installation: Uuid) -> FirecrackerDriver {
         let driver = FirecrackerDriver::new(config(root, installation)).unwrap();
         let probe = driver.probe().unwrap();
-        assert!(probe.accelerator_present && probe.architectures.contains(&Architecture::X86_64));
+        assert!(probe.accelerator_present && probe.architectures.contains(&architecture()));
         driver
+    }
+
+    fn architecture() -> Architecture {
+        match env::consts::ARCH {
+            "x86_64" => Architecture::X86_64,
+            "aarch64" => Architecture::Aarch64,
+            arch => panic!("unsupported Firecracker fixture architecture: {arch}"),
+        }
     }
 
     fn spec() -> VmSpec {
@@ -59,14 +70,19 @@ mod native {
         let base = store.join("root.ext4");
         let digest = Sha256::digest(fs::read(&base).unwrap()).into();
         VmSpec {
-            architecture: Architecture::X86_64,
+            architecture: architecture(),
             vcpus: 1,
             memory_mib: 256,
-            disk: BootDisk { base, sha256: digest },
+            disk: BootDisk {
+                base,
+                sha256: digest,
+            },
             boot: Boot::Kernel {
                 kernel: store.join("kernel"),
                 initrd: None,
-                command_line: "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init net.ifnames=0".into(),
+                command_line:
+                    "console=ttyS0 keep_bootcon panic=1 root=/dev/vda rw init=/init net.ifnames=0"
+                        .into(),
             },
             network: Network::NamedAttachment(ISOLATED_NETWORK.into()),
             serial_log: true,
@@ -147,14 +163,17 @@ mod native {
             );
         }
         assert!(status.lines().any(|line| line == "Seccomp:\t2"));
-        assert_eq!(
-            fs::read_link(format!("/proc/{engine}/root")).unwrap(),
-            directory.join("j/firecracker/microvm/root"),
-        );
-        assert_ne!(
-            fs::read_link(format!("/proc/{engine}/ns/net")).unwrap(),
-            fs::read_link("/proc/self/ns/net").unwrap(),
-        );
+        // The Jailer pivots into its own mount namespace, so the symlink
+        // can print "/" even though it refers to the instance's jail inode.
+        let root = fs::metadata(format!("/proc/{engine}/root")).unwrap();
+        let jail = fs::metadata(directory.join("j/firecracker/microvm/root")).unwrap();
+        assert_eq!((root.dev(), root.ino()), (jail.dev(), jail.ino()));
+        for namespace in ["mnt", "net"] {
+            assert_ne!(
+                fs::read_link(format!("/proc/{engine}/ns/{namespace}")).unwrap(),
+                fs::read_link(format!("/proc/self/ns/{namespace}")).unwrap(),
+            );
+        }
     }
 
     fn assert_removed(root: &Path, run: &RunRef) {
@@ -478,12 +497,18 @@ mod native {
         let owner = SupervisorToken::issue();
         let result = std::panic::catch_unwind(|| {
             engine_refusal(root.path(), installation, &owner);
+            println!("Firecracker: unverified engine refused");
             lifecycle(root.path(), &driver, &owner);
+            println!("Firecracker: jailed microVM booted, echoed over vsock, passed the network isolation probe, paused, resumed, stopped and was destroyed");
             let reopened = self::driver(root.path(), installation);
             supervised_driver_conformance(&driver, &reopened, Uuid::new_v4(), &spec(), owner);
+            println!("Firecracker: shared supervisor ownership conformance passed");
             crash_recovery(root.path(), installation, &driver, &owner);
+            println!("Firecracker: launch crash cuts cleaned up");
             directory_recovery(root.path(), installation, &driver, &owner);
+            println!("Firecracker: interrupted preparation and destruction recovered");
             deadline(root.path(), installation, &driver, &owner);
+            println!("Firecracker: watchdog stopped the microVM after launcher death and deadline expiry");
         });
         if let Err(failure) = result {
             for entry in fs::read_dir(root.path()).unwrap().filter_map(Result::ok) {
@@ -494,12 +519,26 @@ mod native {
                     }
                 }
             }
+            let scoped = driver.for_supervisor(&owner);
+            if let Ok(instances) = scoped.list() {
+                for prepared in instances {
+                    if let Ok(observed) = scoped.observe(&prepared.instance) {
+                        if let Some(generation) = observed.generation {
+                            let _ = scoped.force_stop(&RunRef {
+                                instance: prepared.instance.clone(),
+                                generation,
+                            });
+                        }
+                    }
+                    let _ = scoped.destroy(&prepared.instance);
+                }
+            }
             std::panic::resume_unwind(failure);
         }
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 fn main() {
     native::main();
 }

@@ -36,17 +36,22 @@ mod linux {
         Ok(file)
     }
 
-    /// The caller supplies file names from its compiled release pin.
-    pub(crate) fn verify_installation(
-        directory: &Path,
-        binaries: &[(&str, &str)],
-    ) -> io::Result<()> {
+    pub(crate) fn verify_host_directory(directory: &Path) -> io::Result<()> {
         for parent in directory.ancestors() {
             let info = fs::symlink_metadata(parent)?;
             if !info.is_dir() || info.uid() != 0 || info.mode() & 0o022 != 0 {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
         }
+        Ok(())
+    }
+
+    /// The caller supplies file names from its compiled release pin.
+    pub(crate) fn verify_installation(
+        directory: &Path,
+        binaries: &[(&str, &str)],
+    ) -> io::Result<()> {
+        verify_host_directory(directory)?;
         for (name, digest) in binaries {
             verify_digest(open_host_file(&directory.join(name))?, digest)?;
         }
@@ -55,4 +60,4 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{open_host_file, verify_installation};
+pub(crate) use linux::{open_host_file, verify_host_directory, verify_installation};

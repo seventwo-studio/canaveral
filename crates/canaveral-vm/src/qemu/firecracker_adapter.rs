@@ -147,13 +147,19 @@ fn isolated_network(spec: &VmSpec, runtime: &Runtime) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if spec.network != Network::None {
-        crate::engine_store::open_host_file(Path::new(SYSTEM_IP))?;
+        let entry = Path::new(SYSTEM_IP);
+        crate::engine_store::verify_host_directory(entry.parent().ok_or_else(invalid)?)?;
+        // Ubuntu ships this path as an alias. Verify the resolved tool and
+        // every parent before executing it as root.
+        let ip = entry.canonicalize()?;
+        crate::engine_store::verify_host_directory(ip.parent().ok_or_else(invalid)?)?;
+        crate::engine_store::open_host_file(&ip)?;
         let uid = runtime.uid.to_string();
         for argv in [
             &["tuntap", "add", "dev", TAP, "mode", "tap", "user", &uid][..],
             &["link", "set", "dev", TAP, "up"][..],
         ] {
-            let child = process::spawn_native(quiet_command(Path::new(SYSTEM_IP)).args(argv))?;
+            let child = process::spawn_native(quiet_command(&ip).args(argv))?;
             super::wait_tool(child)?;
         }
     }
