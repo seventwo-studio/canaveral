@@ -476,6 +476,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "canaveral-network"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "canaveral-runner-client"
 version = "0.1.0"
 dependencies = [

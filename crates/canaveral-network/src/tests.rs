@@ -1,0 +1,590 @@
+use super::*;
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+fn n(value: u64) -> NonZeroU64 {
+    NonZeroU64::new(value).unwrap()
+}
+
+fn network(value: u128) -> Network {
+    Network {
+        project: ProjectId::try_from(Uuid::from_u128(value)).unwrap(),
+        generation: n(1),
+    }
+}
+
+fn spec(network: Network, number: u128) -> AttachmentSpec {
+    AttachmentSpec {
+        network,
+        attachment: AttachmentId::try_from(Uuid::from_u128(number)).unwrap(),
+        assignment: AssignmentId::try_from(Uuid::from_u128(number + 100)).unwrap(),
+        service: "web".to_owned().try_into().unwrap(),
+        replica: format!("web-{number}").try_into().unwrap(),
+        egress: Egress::None,
+        deadline: None,
+    }
+}
+
+fn now(tick: u64) -> Deadline {
+    Deadline {
+        clock: Uuid::from_u128(192),
+        millis: n(tick),
+    }
+}
+
+#[derive(Default)]
+struct Fixture {
+    projects: BTreeMap<Network, Inventory>,
+    removed: BTreeSet<Network>,
+    calls: usize,
+    lose_reply: bool,
+    unavailable: bool,
+}
+
+#[derive(Default, Clone)]
+struct Fake(Arc<Mutex<Fixture>>);
+
+impl Engine for Fake {
+    type Target = u64;
+    fn target_identity(&self, value: &u64) -> Result<TargetIdentity, Error> {
+        Ok(TargetIdentity {
+            device: 1,
+            inode: *value,
+        })
+    }
+    fn now(&self) -> Result<Deadline, Error> {
+        Ok(now(1))
+    }
+    fn apply(
+        &mut self,
+        _: Uuid,
+        effect: &Effect,
+        before: Option<&Inventory>,
+        after: &Inventory,
+        _: Option<&u64>,
+    ) -> Result<Confirmation, Error> {
+        let mut engine = self.0.lock().unwrap();
+        if engine.unavailable || engine.projects.get(&after.network) != before {
+            return Ok(Confirmation::Unknown);
+        }
+        engine.calls += 1;
+        if matches!(effect, Effect::Remove(..)) {
+            engine.projects.remove(&after.network);
+            engine.removed.insert(after.network);
+        } else {
+            engine.projects.insert(after.network, after.clone());
+        }
+        let lost = std::mem::take(&mut engine.lose_reply);
+        Ok(if lost {
+            Confirmation::Unknown
+        } else {
+            Confirmation::Confirmed
+        })
+    }
+    fn confirm(
+        &mut self,
+        _: Uuid,
+        effect: &Effect,
+        after: &Inventory,
+    ) -> Result<Confirmation, Error> {
+        let engine = self.0.lock().unwrap();
+        let confirmed = if matches!(effect, Effect::Remove(..)) {
+            engine.removed.contains(&after.network)
+        } else {
+            engine.projects.get(&after.network) == Some(after)
+        };
+        Ok(if confirmed && !engine.unavailable {
+            Confirmation::Confirmed
+        } else {
+            Confirmation::Unknown
+        })
+    }
+    fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
+        self.confirm(
+            root,
+            &Effect::Ensure(inventory.network, inventory.subnet),
+            inventory,
+        )
+    }
+}
+
+const RANGE: Range = Range {
+    base: Ipv4Addr::new(10, 70, 0, 0),
+    prefix: 24,
+    project_prefix: 30,
+};
+
+fn directory() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
+fn opened(
+    dir: &tempfile::TempDir,
+    engine: &Fake,
+    floors: &AuthorityFloors,
+) -> ProjectNetworks<Fake> {
+    ProjectNetworks::open(
+        &dir.path().canonicalize().unwrap(),
+        RANGE,
+        floors,
+        engine.clone(),
+    )
+    .unwrap()
+}
+
+fn run(driver: &mut ProjectNetworks<Fake>, index: u64, command: Command) -> Outcome {
+    let floors = driver.floors.clone();
+    run_with(driver, index, command, &floors)
+}
+
+fn run_with(
+    driver: &mut ProjectNetworks<Fake>,
+    index: u64,
+    command: Command,
+    floors: &AuthorityFloors,
+) -> Outcome {
+    let target = match command {
+        Command::Attach(_) => Some(index),
+        _ => None,
+    };
+    driver
+        .execute(n(index), command, target.as_ref(), floors)
+        .unwrap()
+}
+
+fn attach(
+    driver: &mut ProjectNetworks<Fake>,
+    index: u64,
+    spec: AttachmentSpec,
+) -> (AttachmentHandle, Ipv4Addr) {
+    let Outcome::Attached(handle, address) = run(driver, index, Command::Attach(spec)) else {
+        panic!("attachment was not created")
+    };
+    (handle, address)
+}
+
+fn detach(driver: &mut ProjectNetworks<Fake>, index: u64, handle: AttachmentHandle) -> Outcome {
+    run(
+        driver,
+        index,
+        Command::Detach(
+            handle,
+            DetachProof {
+                retired: handle,
+                evidence: n(index),
+            },
+        ),
+    )
+}
+
+#[test]
+fn every_operation_replays_and_conflicts_are_bound() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    let planned = run(&mut driver, 1, Command::Ensure(network));
+    assert!(matches!(planned, Outcome::Ensured(_)));
+    let endpoint = spec(network, 11);
+    let (handle, address) = attach(&mut driver, 2, endpoint.clone());
+    let commands = [
+        (Command::Ensure(network), planned),
+        (
+            Command::Attach(endpoint.clone()),
+            Outcome::Attached(handle, address),
+        ),
+        (Command::Ready(handle, true), Outcome::Updated),
+        (
+            Command::Detach(
+                handle,
+                DetachProof {
+                    retired: handle,
+                    evidence: n(4),
+                },
+            ),
+            Outcome::Detached,
+        ),
+        (
+            Command::Fence(network, endpoint.assignment),
+            Outcome::Fenced,
+        ),
+        (Command::Remove(network), Outcome::Removed),
+        (Command::Observe(network), Outcome::Observed(Vec::new())),
+        (Command::Recover, Outcome::Observed(Vec::new())),
+        (Command::Seal(n(1)), Outcome::Sealed),
+    ];
+    for (offset, (command, expected)) in commands.into_iter().enumerate() {
+        let id = offset as u64 + 1;
+        let mut floors = AuthorityFloors::empty();
+        if let Command::Seal(through) = command {
+            floors.sealed_through = Some(through);
+        }
+        assert_eq!(
+            run_with(&mut driver, id, command.clone(), &floors),
+            expected
+        );
+        drop(driver);
+        driver = opened(&dir, &engine, &floors);
+        assert_eq!(run(&mut driver, id, command), expected);
+        assert_eq!(
+            run(&mut driver, id, Command::Seal(n(12))),
+            Outcome::Refused(Refusal::Conflict)
+        );
+    }
+    assert_eq!(
+        run(&mut driver, 1, Command::Ensure(network)),
+        Outcome::Refused(Refusal::Retired)
+    );
+    assert_eq!(engine.0.lock().unwrap().calls, 6);
+}
+
+#[test]
+fn journal_cuts_keep_intent_and_order_effects() {
+    use journal::Boundary::*;
+    let expected = [
+        StageCommitted,
+        WatermarkCommitted,
+        CheckpointCommitted,
+        Dispatch,
+        StageCommitted,
+        WatermarkCommitted,
+        CheckpointCommitted,
+    ];
+    for cut in 0..=expected.len() {
+        let dir = directory();
+        let engine = Fake::default();
+        let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+        driver.journal.trace.clear();
+        driver.journal.cut = (cut < expected.len()).then_some(cut);
+        let network = network(1);
+        let result = driver.execute(
+            n(1),
+            Command::Ensure(network),
+            None,
+            &AuthorityFloors::empty(),
+        );
+        assert_eq!(result.is_err(), cut < expected.len());
+        assert_eq!(
+            driver.journal.trace,
+            expected[..(cut + 1).min(expected.len())]
+        );
+        let calls = usize::from(cut >= 4);
+        assert_eq!(engine.0.lock().unwrap().calls, calls);
+        drop(driver);
+        let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+        run(&mut driver, 9, Command::Recover);
+        let replay = run(&mut driver, 1, Command::Ensure(network));
+        if (1..4).contains(&cut) {
+            assert_eq!(replay, Outcome::Refused(Refusal::Held));
+        } else {
+            assert!(matches!(replay, Outcome::Ensured(_)));
+        }
+        assert_eq!(
+            engine.0.lock().unwrap().calls,
+            if cut == 0 { 1 } else { calls }
+        );
+    }
+}
+
+#[test]
+fn address_reuse_requires_proven_detach() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    run(&mut driver, 1, Command::Ensure(network));
+    let (first, address) = attach(&mut driver, 2, spec(network, 11));
+    assert_eq!(
+        run(&mut driver, 3, Command::Remove(network)),
+        Outcome::Refused(Refusal::NotEmpty)
+    );
+    assert_eq!(
+        run(&mut driver, 4, Command::Attach(spec(network, 12))),
+        Outcome::Refused(Refusal::Capacity)
+    );
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        detach(&mut driver, 5, first),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert_eq!(
+        run(&mut driver, 6, Command::Attach(spec(network, 12))),
+        Outcome::Refused(Refusal::Held)
+    );
+    drop(driver);
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    run(&mut driver, 7, Command::Recover);
+    assert_eq!(detach(&mut driver, 5, first), Outcome::Detached);
+    assert_eq!(
+        run(&mut driver, 8, Command::Attach(spec(network, 11))),
+        Outcome::Refused(Refusal::Retired)
+    );
+    let (second, reused) = attach(&mut driver, 9, spec(network, 12));
+    assert_eq!(reused, address);
+    assert_ne!(second, first);
+    assert_eq!(
+        run(
+            &mut driver,
+            10,
+            Command::Detach(
+                second,
+                DetachProof {
+                    retired: first,
+                    evidence: n(10)
+                }
+            )
+        ),
+        Outcome::Refused(Refusal::InvalidProof)
+    );
+}
+
+#[test]
+fn scoped_ready_names_withdraw_at_deadline_and_fence() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    let b = network(2);
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let mut first = spec(a, 11);
+    first.deadline = Some(now(8));
+    let (x, ip_a) = attach(&mut driver, 3, first.clone());
+    let (y, ip_b) = attach(&mut driver, 4, spec(b, 12));
+    let name = "web".to_owned().try_into().unwrap();
+    assert!(driver.lookup(a, &name, now(2)).is_empty());
+    assert_eq!(
+        run(&mut driver, 5, Command::Ready(x, true)),
+        Outcome::Updated
+    );
+    assert_eq!(
+        run(&mut driver, 6, Command::Ready(y, true)),
+        Outcome::Updated
+    );
+    assert_eq!(driver.lookup(a, &name, now(2)), [ip_a]);
+    assert_eq!(driver.lookup(b, &name, now(2)), [ip_b]);
+    assert_ne!(ip_a, ip_b);
+    assert!(driver.lookup(a, &name, now(8)).is_empty());
+    assert_eq!(
+        run(&mut driver, 7, Command::Ready(y, false)),
+        Outcome::Updated
+    );
+    assert!(driver.lookup(b, &name, now(2)).is_empty());
+    assert_eq!(
+        run(&mut driver, 8, Command::Fence(a, first.assignment)),
+        Outcome::Fenced
+    );
+    assert!(driver.lookup(a, &name, now(2)).is_empty());
+    assert_eq!(
+        run(&mut driver, 9, Command::Ready(x, true)),
+        Outcome::Refused(Refusal::Expired)
+    );
+}
+
+#[test]
+fn committed_floors_survive_restoring_both_databases() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let own = network(1);
+    let paths = [".network.sqlite", ".network-watermark.sqlite"];
+    let predecessor = paths.map(|name| fs::read(dir.path().join(name)).unwrap());
+    let mut committed = AuthorityFloors::empty();
+    committed.sealed_through = Some(n(1));
+    assert_eq!(
+        run_with(&mut driver, 2, Command::Seal(n(1)), &committed),
+        Outcome::Sealed
+    );
+    drop(driver);
+    for (path, old) in paths.into_iter().zip(predecessor) {
+        fs::write(dir.path().join(path), old).unwrap();
+    }
+    let retired = spec(own, 11).attachment;
+    let floors = AuthorityFloors {
+        sealed_through: Some(n(1)),
+        generations: BTreeMap::from([(own.project, n(2))]),
+        retired_attachments: BTreeSet::from([retired]),
+        retired_networks: BTreeSet::from([own]),
+    };
+    let mut driver = opened(&dir, &engine, &floors);
+    assert_eq!(
+        run(&mut driver, 1, Command::Ensure(own)),
+        Outcome::Refused(Refusal::Retired)
+    );
+    assert_eq!(
+        run(&mut driver, 2, Command::Ensure(own)),
+        Outcome::Refused(Refusal::Stale)
+    );
+    let current = Network {
+        generation: n(2),
+        ..own
+    };
+    assert!(matches!(
+        run(&mut driver, 3, Command::Ensure(current)),
+        Outcome::Ensured(_)
+    ));
+    assert_eq!(
+        run(&mut driver, 4, Command::Attach(spec(current, 11))),
+        Outcome::Refused(Refusal::Retired)
+    );
+    drop(driver);
+    fs::remove_file(dir.path().join(crate::journal::CHECKPOINT)).unwrap();
+    assert!(matches!(
+        ProjectNetworks::open(&dir.path().canonicalize().unwrap(), RANGE, &floors, engine),
+        Err(Error::Journal)
+    ));
+}
+
+#[test]
+fn committed_prefix_precedes_seal_and_can_be_retried() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut floors = AuthorityFloors::empty();
+    floors.sealed_through = Some(n(1));
+    let mut driver = opened(&dir, &engine, &floors);
+    assert_eq!(
+        run(&mut driver, 3, Command::Seal(n(2))),
+        Outcome::Refused(Refusal::UncommittedSeal)
+    );
+    assert!(matches!(
+        run(&mut driver, 2, Command::Ensure(network(1))),
+        Outcome::Ensured(_)
+    ));
+    floors.sealed_through = Some(n(2));
+    assert_eq!(
+        run_with(&mut driver, 3, Command::Seal(n(2)), &floors),
+        Outcome::Sealed
+    );
+}
+
+#[test]
+fn missing_databases_cannot_initialize_an_owned_root() {
+    let dir = directory();
+    let engine = Fake::default();
+    let path = dir.path().canonicalize().unwrap();
+    drop(opened(&dir, &engine, &AuthorityFloors::empty()));
+    for name in [".network.sqlite", ".network-watermark.sqlite"] {
+        fs::remove_file(dir.path().join(name)).unwrap();
+    }
+    assert!(matches!(
+        ProjectNetworks::open(&path, RANGE, &AuthorityFloors::empty(), engine),
+        Err(Error::Journal)
+    ));
+}
+
+#[test]
+fn root_and_refusal_reserve_fail_closed() {
+    let dir = directory();
+    let engine = Fake::default();
+    let floors = AuthorityFloors::empty();
+    assert!(matches!(
+        ProjectNetworks::open(Path::new("relative"), RANGE, &floors, engine.clone()),
+        Err(Error::PrivateRoot)
+    ));
+    let mut driver = opened(&dir, &engine, &floors);
+    for id in 2..=(MAX_RECEIPTS + RESERVED_REFUSALS + 1) as u64 {
+        driver.state.receipts.insert(
+            n(id),
+            Receipt {
+                fingerprint: [0; 32],
+                outcome: Outcome::Refused(Refusal::Capacity),
+            },
+        );
+    }
+    let next = n((MAX_RECEIPTS + RESERVED_REFUSALS + 2) as u64);
+    assert!(matches!(
+        driver.execute(next, Command::Ensure(network(1)), None, &floors),
+        Err(Error::ReceiptCapacity)
+    ));
+    let mut committed = floors;
+    committed.sealed_through = Some(n(1));
+    assert!(matches!(
+        driver.execute(next, Command::Seal(n(1)), None, &committed),
+        Err(Error::ReceiptCapacity)
+    ));
+    assert_eq!(engine.0.lock().unwrap().calls, 0);
+}
+
+#[test]
+fn reopening_withholds_names_until_engine_inventory_agrees() {
+    let dir = directory();
+    let engine = Fake::default();
+    let floors = AuthorityFloors::empty();
+    let mut driver = opened(&dir, &engine, &floors);
+    let project = network(1);
+    run(&mut driver, 1, Command::Ensure(project));
+    let endpoint = spec(project, 11);
+    let name = endpoint.service.clone();
+    let (handle, address) = attach(&mut driver, 2, endpoint);
+    assert_eq!(
+        run(&mut driver, 3, Command::Ready(handle, true)),
+        Outcome::Updated
+    );
+    assert_eq!(driver.lookup(project, &name, now(2)), vec![address]);
+    drop(driver);
+    engine.0.lock().unwrap().unavailable = true;
+    let mut driver = opened(&dir, &engine, &floors);
+    assert!(driver.lookup(project, &name, now(2)).is_empty());
+    engine.0.lock().unwrap().unavailable = false;
+    assert!(matches!(
+        run(&mut driver, 4, Command::Recover),
+        Outcome::Observed(_)
+    ));
+    assert_eq!(driver.lookup(project, &name, now(2)), vec![address]);
+}
+
+#[test]
+fn inputs_and_limits_fail_closed() {
+    let dir = directory();
+    let fake = Fake::default();
+    let path = dir.path().canonicalize().unwrap();
+    assert!(ProjectId::try_from(Uuid::nil()).is_err());
+    for name in ["", "-edge", "A", "escaped.cnv", "with/slash", "trailing-"] {
+        assert!(EndpointName::try_from(name.to_owned()).is_err());
+    }
+    assert!(matches!(
+        ProjectNetworks::open(
+            &path,
+            Range {
+                base: Ipv4Addr::new(8, 8, 0, 0),
+                ..RANGE
+            },
+            &AuthorityFloors::empty(),
+            fake.clone()
+        ),
+        Err(Error::InvalidRange)
+    ));
+    let mut driver = opened(&dir, &fake, &AuthorityFloors::empty());
+    let a = network(1);
+    run(&mut driver, 1, Command::Ensure(a));
+    assert_eq!(
+        driver
+            .execute(
+                n(2),
+                Command::Attach(spec(a, 12)),
+                None,
+                &AuthorityFloors::empty()
+            )
+            .unwrap(),
+        Outcome::Refused(Refusal::InvalidTarget)
+    );
+    assert_eq!(
+        run(&mut driver, 3, Command::Ensure(a)),
+        Outcome::Refused(Refusal::Stale)
+    );
+    let floors = AuthorityFloors {
+        retired_networks: BTreeSet::from([a]),
+        ..AuthorityFloors::empty()
+    };
+    assert!(matches!(
+        driver.execute(n(4), Command::Observe(a), None, &floors),
+        Err(Error::AuthorityFloor)
+    ));
+    assert_eq!(fake.0.lock().unwrap().calls, 1);
+}

@@ -1,0 +1,807 @@
+use crate::policy::{self, Filter, Port};
+use crate::*;
+use serde::Deserialize;
+use std::ffi::{c_int, c_ulong};
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
+use std::time::{Duration, Instant};
+
+const TOOL_BUDGET: Duration = Duration::from_secs(2);
+const MAX_CAPTURES: u64 = 4 * 1024 * 1024;
+const NSFS_MAGIC: u32 = 0x6e73_6673;
+const NS_GET_NSTYPE: c_ulong = 0xb703;
+const CLONE_NEWNET: c_int = 0x4000_0000;
+
+extern "C" {
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+}
+
+/// Trusted root-owned executable verified against the installation receipt.
+pub struct Tool {
+    path: PathBuf,
+    sha256: [u8; 32],
+}
+
+impl Tool {
+    pub fn new(path: PathBuf, sha256: [u8; 32]) -> Result<Self, Error> {
+        let tool = Self { path, sha256 };
+        tool.verify()?;
+        Ok(tool)
+    }
+
+    fn verify(&self) -> Result<(), Error> {
+        if self.path.canonicalize()? != self.path {
+            return Err(Error::PrivateRoot);
+        }
+        let info = self.path.metadata()?;
+        if !info.is_file()
+            || info.uid() != 0
+            || info.mode() & 0o122 != 0o100
+            || self.path.ancestors().skip(1).any(|ancestor| {
+                ancestor.metadata().map_or(true, |info| {
+                    !info.is_dir() || info.uid() != 0 || info.mode() & 0o022 != 0
+                })
+            })
+        {
+            return Err(Error::PrivateRoot);
+        }
+        let mut hash = Sha256::new();
+        std::io::copy(&mut File::open(&self.path)?, &mut hash)?;
+        if <[u8; 32]>::from(hash.finalize()) != self.sha256 {
+            return Err(Error::Engine);
+        }
+        Ok(())
+    }
+
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+        let mut output = tempfile::tempfile()?;
+        let stdin = match input {
+            Some(bytes) => {
+                let mut file = tempfile::tempfile()?;
+                file.write_all(bytes)?;
+                file.rewind()?;
+                Stdio::from(file)
+            }
+            None => Stdio::null(),
+        };
+        let mut child = Process::new(&self.path)
+            .env_clear()
+            .args(args)
+            .stdin(stdin)
+            .stdout(Stdio::from(output.try_clone()?))
+            .stderr(
+                if cfg!(feature = "native-fixture")
+                    && std::env::var_os("CNV_NETWORK_FIXTURE").is_some()
+                {
+                    Stdio::inherit()
+                } else {
+                    Stdio::null()
+                },
+            )
+            .spawn()?;
+        let until = Instant::now() + TOOL_BUDGET;
+        let result = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Engine);
+                }
+            }
+        };
+        if !result || output.metadata()?.len() > MAX_CAPTURES {
+            return Err(Error::Engine);
+        }
+        output.rewind()?;
+        let mut bytes = Vec::new();
+        output.take(MAX_CAPTURES + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// A live file descriptor for a Linux network namespace. The adapter never
+/// takes a caller-supplied path into ip or nsenter.
+pub struct NetNamespace(File);
+
+impl NetNamespace {
+    pub fn new(descriptor: File) -> Result<Self, Error> {
+        let namespace = Self(descriptor);
+        namespace.identity()?;
+        Ok(namespace)
+    }
+
+    fn proc_path(&self) -> String {
+        format!("/proc/{}/fd/{}", std::process::id(), self.0.as_raw_fd())
+    }
+
+    fn identity(&self) -> Result<TargetIdentity, Error> {
+        let info = self.0.metadata()?;
+        let host = std::fs::metadata("/proc/self/ns/net")?;
+        if rustix::fs::fstatfs(&self.0)
+            .map_err(std::io::Error::from)?
+            .f_type as u32
+            != NSFS_MAGIC
+            || (info.dev(), info.ino()) == (host.dev(), host.ino())
+        {
+            return Err(Error::Engine);
+        }
+        // NS_GET_NSTYPE operates on nsfs descriptors and returns the clone
+        // type directly. The request has no argument or userspace buffer.
+        if unsafe { ioctl(self.0.as_raw_fd(), NS_GET_NSTYPE) } != CLONE_NEWNET {
+            return Err(Error::Engine);
+        }
+        Ok(TargetIdentity {
+            device: info.dev(),
+            inode: info.ino(),
+        })
+    }
+}
+
+/// The uplink is an operator-prepared WAN interface. Supply all additional
+/// host, mesh and control IPv4 addresses that must be excluded from that link.
+pub struct LinuxConfig {
+    pub ip: Tool,
+    pub nft: Tool,
+    pub nsenter: Tool,
+    pub uplink: Option<String>,
+    pub denied: Vec<Ipv4Addr>,
+    pub upstream: Option<SocketAddrV4>,
+    pub dns_port: u16,
+}
+
+pub struct Linux {
+    config: LinuxConfig,
+    boot: Uuid,
+    resolvers: BTreeMap<Network, Listener>,
+}
+
+struct Listener {
+    socket: UdpSocket,
+    window: Instant,
+    queries: u8,
+}
+
+#[derive(Deserialize)]
+struct Link {
+    ifname: String,
+    ifalias: Option<String>,
+    master: Option<String>,
+    flags: Vec<String>,
+    linkinfo: Option<LinkKind>,
+}
+
+#[derive(Deserialize)]
+struct LinkKind {
+    info_kind: String,
+}
+
+#[derive(Clone)]
+struct Names {
+    bridge: String,
+    label: String,
+    table_owner: String,
+}
+
+impl Names {
+    fn new(root: Uuid, network: Network) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(root.as_bytes());
+        hash.update(network.project.0.as_bytes());
+        hash.update(network.generation.get().to_be_bytes());
+        let hash = format!("{:x}", hash.finalize());
+        Self {
+            bridge: format!("cb{}", &hash[..12]),
+            label: format!("canaveral-network:{root}:{hash}"),
+            table_owner: format!("cnvn:{}", &hash[..32]),
+        }
+    }
+
+    fn port(&self, endpoint: &Endpoint) -> Port {
+        let hash = format!("{:x}", Sha256::digest(endpoint.handle.token.as_bytes()));
+        let mac = format!(
+            "02:{}:{}:{}:{}:{}",
+            &hash[..2],
+            &hash[2..4],
+            &hash[4..6],
+            &hash[6..8],
+            &hash[8..10]
+        );
+        Port {
+            endpoint: endpoint.clone(),
+            name: format!("cv{}", &hash[..12]),
+            mac,
+        }
+    }
+
+    fn port_label(&self, port: &Port) -> String {
+        format!("{}:{}", self.label, port.endpoint.handle.token)
+    }
+}
+
+fn name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+}
+
+impl Linux {
+    pub fn new(config: LinuxConfig) -> Result<Self, Error> {
+        if config.dns_port == 0
+            || config.denied.len() > 256
+            || config
+                .uplink
+                .as_ref()
+                .is_some_and(|name| !name_ok(name) || name.starts_with("cb") || name == "lo")
+            || config.upstream.is_some_and(|address| {
+                address.port() == 0
+                    || !policy::public(*address.ip())
+                    || config.denied.contains(address.ip())
+            })
+        {
+            return Err(Error::Engine);
+        }
+        if config.uplink.is_some()
+            && std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")?.trim() != "1"
+        {
+            return Err(Error::Engine);
+        }
+        let bridge_nf = Path::new("/proc/sys/net/bridge/bridge-nf-call-iptables");
+        if bridge_nf.exists() && std::fs::read_to_string(bridge_nf)?.trim() != "0" {
+            return Err(Error::Engine);
+        }
+        config.ip.verify()?;
+        config.nft.verify()?;
+        config.nsenter.verify()?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .parse()
+            .map_err(|_| Error::Engine)?;
+        Ok(Self {
+            config,
+            boot,
+            resolvers: BTreeMap::new(),
+        })
+    }
+
+    pub fn clock(&self) -> Result<Deadline, Error> {
+        self.now()
+    }
+
+    fn ip(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
+        self.config.ip.run(args, None)
+    }
+
+    fn guest(&self, target: &NetNamespace, args: &[&str]) -> Result<Vec<u8>, Error> {
+        target.identity()?;
+        let access = format!("--net={}", target.proc_path());
+        let executable = self.config.ip.path.to_str().ok_or(Error::Engine)?;
+        let mut command = vec![access.as_str(), "--", executable];
+        command.extend_from_slice(args);
+        self.config.nsenter.run(&command, None)
+    }
+
+    fn links(&self) -> Result<Vec<Link>, Error> {
+        serde_json::from_slice(&self.ip(&["-j", "-d", "link", "show"])?).map_err(|_| Error::Engine)
+    }
+
+    fn bridge(&self, names: &Names, links: &[Link]) -> Result<bool, Error> {
+        let Some(link) = links.iter().find(|link| link.ifname == names.bridge) else {
+            return Ok(false);
+        };
+        if link.ifalias.as_deref() != Some(&names.label)
+            || link
+                .linkinfo
+                .as_ref()
+                .is_none_or(|kind| kind.info_kind != "bridge")
+        {
+            return Err(Error::Engine);
+        }
+        Ok(true)
+    }
+
+    fn port(&self, names: &Names, port: &Port, links: &[Link]) -> Result<bool, Error> {
+        let Some(link) = links.iter().find(|link| link.ifname == port.name) else {
+            if links
+                .iter()
+                .any(|link| link.ifalias.as_deref() == Some(&names.port_label(port)))
+            {
+                return Err(Error::Engine);
+            }
+            return Ok(false);
+        };
+        if link.ifalias.as_deref() != Some(&names.port_label(port))
+            || link.master.as_deref() != Some(&names.bridge)
+            || link
+                .linkinfo
+                .as_ref()
+                .is_none_or(|kind| kind.info_kind != "veth")
+        {
+            return Err(Error::Engine);
+        }
+        Ok(true)
+    }
+
+    fn tables(&self, names: &Names) -> Result<BTreeMap<String, String>, Error> {
+        let data = self.config.nft.run(&["-j", "list", "ruleset"], None)?;
+        let json: serde_json::Value = serde_json::from_slice(&data).map_err(|_| Error::Engine)?;
+        let items = json["nftables"].as_array().ok_or(Error::Engine)?;
+        let mut tables = BTreeMap::new();
+        for table in items.iter().filter_map(|item| item.get("table")) {
+            if table["name"].as_str() == Some(&names.bridge) {
+                let family = table["family"].as_str().ok_or(Error::Engine)?;
+                let comment = table["comment"].as_str().ok_or(Error::Engine)?;
+                if !matches!(family, "bridge" | "inet")
+                    || !comment
+                        .strip_prefix(&names.table_owner)
+                        .is_some_and(|suffix| suffix.starts_with(':'))
+                {
+                    return Err(Error::Engine);
+                }
+                tables.insert(family.to_owned(), comment.to_owned());
+            }
+        }
+        Ok(tables)
+    }
+
+    fn signature(&self, names: &Names, inventory: &Inventory) -> Result<String, Error> {
+        let projection: Vec<_> = inventory
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                (
+                    endpoint.handle,
+                    endpoint.address,
+                    endpoint.spec.egress,
+                    endpoint.spec.deadline,
+                    endpoint.state == EndpointState::Fenced,
+                )
+            })
+            .collect();
+        let contents = serde_json::to_vec(&(
+            inventory.subnet,
+            projection,
+            &self.config.uplink,
+            &self.config.denied,
+            self.config.dns_port,
+        ))
+        .map_err(|_| Error::Engine)?;
+        Ok(format!(
+            "{}:{:x}",
+            names.table_owner,
+            Sha256::digest(contents)
+        ))
+    }
+
+    fn rules(&self, names: &Names, inventory: &Inventory) -> Result<(), Error> {
+        let tables = self.tables(names)?;
+        if tables.len() == 1 {
+            return Err(Error::Engine);
+        }
+        let ports: Vec<_> = inventory
+            .endpoints
+            .iter()
+            .map(|endpoint| names.port(endpoint))
+            .collect();
+        let signature = self.signature(names, inventory)?;
+        let content = Filter {
+            name: &names.bridge,
+            owner: &signature,
+            subnet: inventory.subnet,
+            uplink: self.config.uplink.as_deref().unwrap_or("cnv-no-uplink"),
+            denied: &self.config.denied,
+            dns_port: self.config.dns_port,
+            ports: &ports,
+            now: self.now()?,
+            wall: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::Engine)?
+                .as_secs(),
+        }
+        .render(!tables.is_empty());
+        self.config
+            .nft
+            .run(&["-f", "-"], Some(content.as_bytes()))?;
+        if !self.rules_match(names, inventory)? {
+            return Err(Error::Engine);
+        }
+        Ok(())
+    }
+
+    fn rules_match(&self, names: &Names, inventory: &Inventory) -> Result<bool, Error> {
+        let tables = self.tables(names)?;
+        let signature = self.signature(names, inventory)?;
+        Ok(tables.len() == 2 && tables.values().all(|actual| actual == &signature))
+    }
+
+    fn bind_resolver(&mut self, inventory: &Inventory) -> Result<(), Error> {
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            self.resolvers.entry(inventory.network)
+        {
+            let socket = UdpSocket::bind(SocketAddrV4::new(
+                inventory.subnet.gateway(),
+                self.config.dns_port,
+            ))?;
+            socket.set_nonblocking(true)?;
+            slot.insert(Listener {
+                socket,
+                window: Instant::now(),
+                queries: 0,
+            });
+        }
+        Ok(())
+    }
+
+    fn add_bridge(&mut self, names: &Names, after: &Inventory) -> Result<(), Error> {
+        let links = self.links()?;
+        if self.bridge(names, &links)? || !self.tables(names)?.is_empty() {
+            return Err(Error::Engine);
+        }
+        let bridge = &names.bridge;
+        self.ip(&[
+            "link",
+            "add",
+            "name",
+            bridge,
+            "type",
+            "bridge",
+            "stp_state",
+            "0",
+        ])?;
+        self.ip(&["link", "set", "dev", bridge, "alias", &names.label])?;
+        self.ip(&[
+            "-4",
+            "addr",
+            "add",
+            &format!("{}/{}", after.subnet.gateway(), after.subnet.prefix),
+            "dev",
+            bridge,
+        ])?;
+        self.bind_resolver(after)?;
+        self.rules(names, after)?;
+        self.ip(&["link", "set", "dev", bridge, "up"])?;
+        Ok(())
+    }
+
+    fn add_port(
+        &mut self,
+        names: &Names,
+        after: &Inventory,
+        endpoint: &Endpoint,
+        target: &NetNamespace,
+    ) -> Result<(), Error> {
+        if endpoint.spec.egress == Egress::Outbound && self.config.uplink.is_none() {
+            return Err(Error::Engine);
+        }
+        if endpoint.spec.deadline.is_some_and(|deadline| {
+            self.now().map_or(true, |now| {
+                !deadline.valid_at(now)
+                    || deadline.millis.get().saturating_sub(now.millis.get()) < 4_000
+            })
+        }) {
+            return Err(Error::Engine);
+        }
+        let port = names.port(endpoint);
+        let peer = format!("vp{}", &port.name[2..]);
+        let links = self.links()?;
+        let guest = self.guest(target, &["-j", "link", "show"])?;
+        let guest: Vec<Link> = serde_json::from_slice(&guest).map_err(|_| Error::Engine)?;
+        if links
+            .iter()
+            .any(|link| link.ifname == port.name || link.ifname == peer)
+            || guest.iter().any(|link| link.ifname != "lo")
+        {
+            return Err(Error::Engine);
+        }
+        self.ip(&[
+            "link", "add", "name", &port.name, "type", "veth", "peer", "name", &peer,
+        ])?;
+        self.ip(&[
+            "link",
+            "set",
+            "dev",
+            &port.name,
+            "alias",
+            &names.port_label(&port),
+        ])?;
+        self.ip(&[
+            "link",
+            "set",
+            "dev",
+            &peer,
+            "alias",
+            &names.port_label(&port),
+            "address",
+            &port.mac,
+        ])?;
+        self.ip(&["link", "set", "dev", &port.name, "master", &names.bridge])?;
+        self.ip(&["link", "set", "dev", &peer, "netns", &target.proc_path()])?;
+        let address = format!("{}/{}", endpoint.address, after.subnet.prefix);
+        self.guest(target, &["-4", "addr", "add", &address, "dev", &peer])?;
+        // The guest needs an up interface for its connected route. The
+        // host port stays down until the filtering transaction is installed.
+        self.guest(target, &["link", "set", "dev", &peer, "up"])?;
+        if endpoint.spec.egress == Egress::Outbound {
+            self.guest(
+                target,
+                &[
+                    "-4",
+                    "route",
+                    "add",
+                    "default",
+                    "via",
+                    &after.subnet.gateway().to_string(),
+                    "dev",
+                    &peer,
+                ],
+            )?;
+        }
+        self.rules(names, after)?;
+        self.ip(&["link", "set", "dev", &port.name, "up"])?;
+        Ok(())
+    }
+
+    fn verified(&self, names: &Names, inventory: &Inventory) -> Result<bool, Error> {
+        let links = self.links()?;
+        if !self.bridge(names, &links)?
+            || !links.iter().any(|link| {
+                link.ifname == names.bridge && link.flags.iter().any(|flag| flag == "UP")
+            })
+            || !self.rules_match(names, inventory)?
+            || links
+                .iter()
+                .filter(|link| link.master.as_deref() == Some(&names.bridge))
+                .count()
+                != inventory.endpoints.len()
+        {
+            return Ok(false);
+        }
+        for endpoint in &inventory.endpoints {
+            let port = names.port(endpoint);
+            if !self.port(names, &port, &links)?
+                || !links.iter().any(|link| {
+                    link.ifname == port.name && link.flags.iter().any(|flag| flag == "UP")
+                })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Engine for Linux {
+    type Target = NetNamespace;
+
+    fn target_identity(&self, target: &NetNamespace) -> Result<TargetIdentity, Error> {
+        target.identity()
+    }
+
+    fn now(&self) -> Result<Deadline, Error> {
+        let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        let millis = (now.tv_sec as u64)
+            .saturating_mul(1000)
+            .saturating_add(now.tv_nsec as u64 / 1_000_000);
+        Ok(Deadline {
+            clock: self.boot,
+            millis: NonZeroU64::new(millis.max(1)).ok_or(Error::Engine)?,
+        })
+    }
+
+    fn apply(
+        &mut self,
+        root: Uuid,
+        effect: &Effect,
+        before: Option<&Inventory>,
+        after: &Inventory,
+        target: Option<&NetNamespace>,
+    ) -> Result<Confirmation, Error> {
+        let names = Names::new(root, after.network);
+        if let Some(before) = before {
+            if !self.verified(&names, before)? {
+                return Ok(Confirmation::Unknown);
+            }
+        }
+        match effect {
+            Effect::Ensure(..) => self.add_bridge(&names, after)?,
+            Effect::Attach(endpoint, _, identity) => {
+                let target = target.ok_or(Error::Engine)?;
+                if target.identity()? != *identity {
+                    return Err(Error::Engine);
+                }
+                self.add_port(&names, after, endpoint, target)?;
+            }
+            Effect::Ready(..) => {}
+            Effect::Fence(..) => self.rules(&names, after)?,
+            Effect::Detach(endpoint) => {
+                let port = names.port(endpoint);
+                self.rules(&names, after)?;
+                if !self.port(&names, &port, &self.links()?)? {
+                    return Err(Error::Engine);
+                }
+                self.ip(&["link", "delete", "dev", &port.name])?;
+                if self.port(&names, &port, &self.links()?)? {
+                    return Err(Error::Engine);
+                }
+            }
+            Effect::Remove(..) => {
+                if !after.endpoints.is_empty() || !self.bridge(&names, &self.links()?)? {
+                    return Err(Error::Engine);
+                }
+                self.ip(&["link", "delete", "dev", &names.bridge])?;
+                if self.bridge(&names, &self.links()?)? || self.tables(&names)?.len() != 2 {
+                    return Err(Error::Engine);
+                }
+                self.config.nft.run(
+                    &["-f", "-"],
+                    Some(
+                        format!(
+                            "delete table bridge {}\ndelete table inet {}\n",
+                            names.bridge, names.bridge,
+                        )
+                        .as_bytes(),
+                    ),
+                )?;
+                if !self.tables(&names)?.is_empty() {
+                    return Err(Error::Engine);
+                }
+                self.resolvers.remove(&after.network);
+                return Ok(Confirmation::Confirmed);
+            }
+        }
+        self.confirm(root, effect, after)
+    }
+
+    fn confirm(
+        &mut self,
+        root: Uuid,
+        effect: &Effect,
+        after: &Inventory,
+    ) -> Result<Confirmation, Error> {
+        let names = Names::new(root, after.network);
+        if matches!(effect, Effect::Remove(..)) {
+            let links = self.links()?;
+            if self.bridge(&names, &links)?
+                || !self.tables(&names)?.is_empty()
+                || links
+                    .iter()
+                    .any(|link| link.master.as_deref() == Some(&names.bridge))
+            {
+                return Ok(Confirmation::Unknown);
+            }
+            self.resolvers.remove(&after.network);
+            return Ok(Confirmation::Confirmed);
+        }
+        if !self.verified(&names, after)? {
+            return Ok(Confirmation::Unknown);
+        }
+        if let Effect::Detach(endpoint) = effect {
+            if self.port(&names, &names.port(endpoint), &self.links()?)? {
+                return Ok(Confirmation::Unknown);
+            }
+        }
+        self.bind_resolver(after)?;
+        Ok(Confirmation::Confirmed)
+    }
+
+    fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
+        if !self.verified(&Names::new(root, inventory.network), inventory)? {
+            return Ok(Confirmation::Unknown);
+        }
+        self.bind_resolver(inventory)?;
+        Ok(Confirmation::Confirmed)
+    }
+}
+
+impl ProjectNetworks<Linux> {
+    pub fn clock(&self) -> Result<Deadline, Error> {
+        self.engine.now()
+    }
+
+    /// Service at most one DNS datagram per bound project. A host worker
+    /// should call this regularly. Kernel fencing does not depend on it.
+    pub fn poll_dns(&mut self, floors: &AuthorityFloors) -> Result<usize, Error> {
+        self.refresh(floors)?;
+        let now = self.engine.now()?;
+        let networks: Vec<_> = self.engine.resolvers.keys().copied().collect();
+        let mut served = 0;
+        for network in networks {
+            let listener = self
+                .engine
+                .resolvers
+                .get_mut(&network)
+                .ok_or(Error::Engine)?;
+            let mut query = [0; 513];
+            let (length, source) = match listener.socket.recv_from(&mut query) {
+                Ok(value) => value,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let SocketAddr::V4(source) = source else {
+                continue;
+            };
+            if listener.window.elapsed() >= Duration::from_secs(1) {
+                listener.window = Instant::now();
+                listener.queries = 0;
+            }
+            if listener.queries >= 32 {
+                continue;
+            }
+            listener.queries += 1;
+            let socket = listener.socket.try_clone()?;
+            if self.journal.healthy().is_err()
+                || self
+                    .state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.committed.network == network)
+            {
+                continue;
+            }
+            let Some(project) =
+                self.state.projects.get(&network.project).filter(|project| {
+                    !project.held && !project.removed && project.network == network
+                })
+            else {
+                continue;
+            };
+            let frame = project.inventory(now);
+            let Some(endpoint) = frame.endpoints.iter().find(|endpoint| {
+                endpoint.address == *source.ip()
+                    && matches!(
+                        endpoint.state,
+                        EndpointState::Ready | EndpointState::Attached
+                    )
+            }) else {
+                continue;
+            };
+            let outbound =
+                endpoint.spec.egress == Egress::Outbound && self.engine.config.upstream.is_some();
+            let query = &query[..length];
+            let reply = match resolve(query, outbound, |name| self.lookup(network, name, now)) {
+                DnsAction::Reply(reply) => Some(reply),
+                DnsAction::Forward => self
+                    .engine
+                    .config
+                    .upstream
+                    .and_then(|upstream| forward_dns(upstream, query).ok())
+                    .flatten(),
+                DnsAction::Drop => None,
+            };
+            if let Some(reply) = reply {
+                if endpoint.spec.deadline.is_none_or(|deadline| {
+                    self.engine
+                        .now()
+                        .is_ok_and(|clock| deadline.valid_at(clock))
+                }) {
+                    socket.send_to(&reply, source)?;
+                    served += 1;
+                }
+            }
+        }
+        Ok(served)
+    }
+}
+
+fn forward_dns(upstream: SocketAddrV4, query: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    socket.connect(upstream)?;
+    socket.set_read_timeout(Some(Duration::from_millis(150)))?;
+    socket.set_write_timeout(Some(Duration::from_millis(150)))?;
+    socket.send(query)?;
+    let mut reply = [0; 513];
+    let length = socket.recv(&mut reply)?;
+    let reply = &reply[..length];
+    Ok(crate::resolver::matching_response(query, reply).then(|| reply.to_vec()))
+}

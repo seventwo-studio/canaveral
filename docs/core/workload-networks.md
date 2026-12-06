@@ -1,0 +1,113 @@
+# Project networks
+
+Each project has one implicit private network. The Linux adapter gives members
+of that project a private IPv4 subnet and resolves ready services and replicas
+inside the project. Local operation needs a trusted caller on the node. Cluster
+placement and cross-node forwarding require separate wiring.
+
+| Operation | Local contract |
+| --- | --- |
+| Ensure | Install the project generation on a subnet selected deterministically from the configured private range. Probe other subnets in a deterministic order when a live project already holds the first choice. |
+| Attach | Reserve an address and return a handle bound to the project, assignment and attachment. The Linux consumer supplies an open descriptor for an otherwise empty network namespace. |
+| Ready | Add or withdraw the service and replica name from the project's `cnv` DNS zone. |
+| Fence | Withdraw all endpoints of the assignment and block their traffic. An optional deadline also fences the endpoints in the kernel. |
+| Detach | Require proof for the exact handle and verify removal in the engine before making its address available. |
+| Remove | Remove an empty network and retain the retired generation. |
+| Observe and recover | Report current inventory or hold uncertain effects. Recovery can resolve an interrupted operation from positive read-back. |
+| Seal | Retire an acknowledged prefix after the caller commits the prefix independently. |
+
+Use monotonic operation IDs within one journal. An exact replay returns its
+recorded result. An ID with a different command or namespace identity returns
+a conflict. Use a fresh observe ID for current inventory. A held operation
+keeps its address reserved. Reopening checks engine inventory before restoring
+names from a ready checkpoint.
+
+## Authority and recovery
+
+The controller persists intent before dispatch and records positive completion
+before acknowledging it. The `CNVNET01` checkpoint and its independent SQLite
+watermark use rollback journals with `synchronous=EXTRA` and full sync enabled.
+A save commits the candidate, commits its digest to the watermark, then
+promotes the candidate. A restart can promote only the candidate named by the
+watermark. An initialized lock file prevents reopening an empty pair of
+databases. Keep the root private and local to the node. An operator resetting a
+root must first remove or contain every workload and owned network object.
+
+Supply a current `AuthorityFloors` from trusted state independent of the runtime
+root on every call and at open. Commit a prefix of at least N before sealing N.
+Keep each project's generation floor until an older configuration can no longer
+be recovered. Keep exact retired networks and attachment IDs until their
+generation floor excludes them or the old assignments can no longer replay.
+Each call can supply up to 64 project floors and up to 4,096 entries in each
+retired-ID set. Restore of a matching old checkpoint and watermark is outside
+their local integrity boundary. Independently committed floors protect retired
+IDs on that path.
+
+The configured address range is RFC 1918 IPv4. The parent prefix is /16 through
+/28, the project prefix is /24 through /30, and the difference is at most 10.
+One root holds up to 64 projects and 64 active attachments in total. The first
+usable address of a project subnet is its gateway. A project can retain up to
+4,096 locally fenced assignments and 4,096 retired attachment IDs. The 256
+normal receipts have 32 additional refusal slots. The journal caps a checkpoint
+at 32 MiB.
+
+## Linux data path
+
+The adapter uses pinned `ip`, `nsenter`, and `nft` executables with absolute
+paths, explicit argument vectors, and an empty tool environment. The
+installation supplies digests from its trusted artifact inventory. The adapter
+checks ownership labels before changing a bridge, port, or table and reads
+back teardown. Use a dedicated managed network namespace and keep host-level
+network administration with trusted processes.
+
+| Traffic | Decision |
+| --- | --- |
+| Between members | Allow IPv4 and ARP between owned ports of the same bridge. The source must match the port's assigned IPv4 and MAC. ARP must carry the same sender IPv4 and MAC. Forwarded IPv4 must also match the destination port's IPv4 and MAC. |
+| To the node | Permit UDP DNS to the assigned project gateway port. Drop other local traffic, including control listeners. |
+| Between projects | Drop routed and bridged traffic across project boundaries. |
+| External egress | Default to `Egress::None`. `Egress::Outbound` can use the configured uplink with NAT. It excludes private, loopback, link-local, carrier NAT, benchmark, multicast and configured node, mesh and control addresses. Return traffic must be tracked and use the same uplink. The product default belongs to the owner. |
+| IPv6 and other Ethernet types | Drop at the bridge guard. This adapter assigns IPv4 addresses. |
+
+Configure the denied list with all additional node, mesh and control-plane
+destinations reachable through the uplink. The threat model includes malformed
+DNS and forged Ethernet, IPv4 and ARP source addresses from a workload.
+A privileged host process can change its kernel, firewall or persistent state
+and is part of the trusted host boundary.
+
+Each resolver listens on its project gateway and the firewall admits queries
+only through the matching project bridge. It serves ready service and
+replica names with TTL zero, including multi-replica A records. It handles one
+IN question per UDP packet, up to 512 bytes, and admits up to 32 queries per
+project per one-second window. With configured outbound access, A and AAAA
+questions outside the project zone can go to one configured public upstream.
+Each upstream send and receive has a 150 ms bound. The resolver worker calls
+`poll_dns` to service pending queries.
+
+A deadline uses the Linux boot identity and `CLOCK_BOOTTIME`. The bridge
+uses a kernel set timeout and an absolute wall-clock cutoff for both directions.
+Rule preparation reserves the two-second tool budget and rounds down to whole
+seconds. An attachment needs at least four seconds of remaining time at
+preflight. The controller withdraws expired DNS records independently of the
+resolver polling cadence. Installing or tightening a deadline requires an
+admitted local operation. The kernel applies installed deadlines with the
+controller idle.
+
+## Integration seams
+
+- `canaveral-container` supplies the owned replica's empty network namespace
+  descriptor before releasing tasks and keeps the returned attachment handle.
+  Feed readiness changes into the network controller and prove retirement of
+  that exact handle before detach.
+- `canaveral-vm` needs a driver-owned namespace or a future TAP adapter that
+  binds the virtual NIC to the attachment. Keep the identity with the VM
+  generation and drain the attachment before releasing the driver resource.
+- `canaveral-mesh` supplies the `MeshHop` implementation for authenticated
+  cross-node endpoint publication and assignment withdrawal. Remote routes
+  require placement and local lease fencing.
+
+This package covers the single-node contract and Linux IPv4 data path.
+Cross-node forwarding, ingress and route publication are separate packages.
+macOS needs an execution-VM or native attachment engine. Windows needs an
+equivalent host-owned attachment and filtering engine. The contract, journal
+and resolver tests run on all three platforms. The Ubuntu packet fixture
+uses separate network and mount namespaces and a synthetic uplink.

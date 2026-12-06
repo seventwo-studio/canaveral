@@ -1405,6 +1405,110 @@ coverage:
       - job: core/container-native
         tests: [containerd_native::pinned_containerd_replica_lifecycle]
 
+  - capabilities:
+      - network-command:Ensure
+      - network-command:Attach
+      - network-command:Ready
+      - network-command:Detach
+      - network-command:Remove
+      - network-command:Fence
+      - network-command:Observe
+      - network-command:Recover
+      - network-command:Seal
+      - network-effect:Ensure
+      - network-effect:Attach
+      - network-effect:Ready
+      - network-effect:Detach
+      - network-effect:Remove
+      - network-effect:Fence
+      - network-outcome:Ensured
+      - network-outcome:Attached
+      - network-outcome:Updated
+      - network-outcome:Detached
+      - network-outcome:Removed
+      - network-outcome:Fenced
+      - network-outcome:Observed
+      - network-outcome:Sealed
+      - network-outcome:Refused
+      - network-refusal:Conflict
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::every_operation_replays_and_conflicts_are_bound]
+  - capabilities:
+      - network-refusal:Capacity
+      - network-refusal:Held
+      - network-refusal:NotEmpty
+      - network-refusal:InvalidProof
+      - network-endpoint:Held
+      - feature:project-network-address-waits-for-proven-detach
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::address_reuse_requires_proven_detach
+          - canaveral_network::tests::journal_cuts_keep_intent_and_order_effects
+  - capabilities:
+      - network-error:Journal
+      - network-error:Io
+      - network-refusal:Retired
+      - network-refusal:UncommittedSeal
+      - feature:project-network-committed-floors-and-journal-freshness
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::committed_floors_survive_restoring_both_databases
+          - canaveral_network::tests::committed_prefix_precedes_seal_and_can_be_retried
+          - canaveral_network::tests::missing_databases_cannot_initialize_an_owned_root
+          - canaveral_network::tests::journal_cuts_keep_intent_and_order_effects
+          - canaveral_network::journal::sqlite_connections_require_durable_commits
+  - capabilities:
+      - network-refusal:InvalidTarget
+      - network-refusal:Stale
+      - network-error:AuthorityFloor
+      - network-error:InvalidRange
+      - network-error:InvalidIdentity
+      - feature:project-network-validates-range-and-identities
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::inputs_and_limits_fail_closed]
+  - capabilities:
+      - network-error:PrivateRoot
+      - network-error:ReceiptCapacity
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::root_and_refusal_reserve_fail_closed]
+  - capabilities:
+      - network-refusal:Expired
+      - network-endpoint:Attached
+      - network-endpoint:Ready
+      - network-endpoint:Fenced
+      - feature:project-network-ready-scoped-local-dns
+      - feature:project-network-bounded-dns-input
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::scoped_ready_names_withdraw_at_deadline_and_fence
+          - canaveral_network::tests::reopening_withholds_names_until_engine_inventory_agrees
+          - canaveral_network::resolver::tests::project_queries_are_scoped_authoritative_and_never_forwarded
+          - canaveral_network::resolver::tests::resolver_seeded_hostile_packets_are_bounded
+  - capabilities:
+      - network-egress:None
+      - network-egress:Outbound
+      - feature:project-network-bridge-and-routed-policy
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::policy::tests::bridge_guards_bind_ingress_source_and_forward_destination
+          - canaveral_network::policy::tests::routed_guards_allow_only_dns_and_explicit_public_egress
+          - canaveral_network::policy::tests::kernel_deadlines_reserve_dispatch_time_and_drop_fenced_ports
+  - capabilities:
+      - network-error:Engine
+      - feature:project-network-linux-packet-isolation
+      - feature:project-network-linux-verified-teardown
+      - feature:project-network-linux-kernel-deadline
+    checks:
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+
 unhosted:
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
