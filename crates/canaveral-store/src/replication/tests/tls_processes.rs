@@ -178,11 +178,15 @@ impl Process {
         .unwrap_or_else(|_| panic!("seed {SEED}: follower append fault was not reached"));
     }
 
-    async fn ask(&mut self, message: Value) -> Value {
-        let mut line = serde_json::to_vec(&message).unwrap();
+    async fn send(&mut self, message: &Value) {
+        let mut line = serde_json::to_vec(message).unwrap();
         line.push(b'\n');
         self.input.write_all(&line).await.unwrap();
         self.input.flush().await.unwrap();
+    }
+
+    async fn ask(&mut self, message: Value) -> Value {
+        self.send(&message).await;
         let value = next_response(&mut self.output).await;
         assert!(
             value["error"].is_null(),
@@ -255,6 +259,10 @@ async fn tls_child() {
     replication.advertised_addresses = vec![address];
     replication.seed_peers =
         serde_json::from_str(&std::env::var("CANAVERAL_TLS_TEST_SEEDS").unwrap()).unwrap();
+    let managed = directory.parent().unwrap().join("managed").is_file();
+    if managed {
+        replication.bootstrap_ca = Some(control_ca(0));
+    }
     let state_dir = directory.join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
     let db = state_dir.join("store.db");
@@ -312,15 +320,87 @@ async fn tls_child() {
             "add" => {
                 let peer: Peer = serde_json::from_value(request["peer"].clone()).unwrap();
                 let revision = store.view().await.unwrap().effective.revision.unwrap();
-                let joined = store.add_learner(peer, revision).await.unwrap();
-                json!({"index":joined.index})
+                let index = if managed {
+                    let index = request["ca"].as_u64().unwrap() as usize;
+                    let intent = MembershipIntent {
+                        operation_id: Uuid::from_u128(u128::from(revision.index) + 1000),
+                        expected_revision: revision,
+                        change: MembershipChange::AddLearner {
+                            peer,
+                            ca: control_ca(index),
+                            endpoints: vec![format!("127.0.0.1:87{index}").parse().unwrap()],
+                        },
+                    };
+                    store.prepare_membership(intent.clone()).await.unwrap();
+                    store
+                        .apply_membership(intent.operation_id, revision)
+                        .await
+                        .unwrap()
+                        .position
+                        .index
+                } else {
+                    store.add_learner(peer, revision).await.unwrap().index
+                };
+                json!({"index":index})
             }
             "promote" => {
                 let voters: BTreeSet<Uuid> =
                     serde_json::from_value(request["voters"].clone()).unwrap();
                 let revision = store.view().await.unwrap().effective.revision.unwrap();
-                let promoted = store.transition(vec![voters], revision).await.unwrap();
-                json!({"index":promoted.index})
+                let index = if managed {
+                    let intent = MembershipIntent {
+                        operation_id: Uuid::from_u128(u128::from(revision.index) + 1000),
+                        expected_revision: revision,
+                        change: MembershipChange::Transition { voters },
+                    };
+                    store.prepare_membership(intent.clone()).await.unwrap();
+                    store
+                        .apply_membership(intent.operation_id, revision)
+                        .await
+                        .unwrap()
+                        .position
+                        .index
+                } else {
+                    store
+                        .transition(vec![voters], revision)
+                        .await
+                        .unwrap()
+                        .index
+                };
+                json!({"index":index})
+            }
+            "prepareControl" => {
+                let intent = serde_json::from_value(request["intent"].clone()).unwrap();
+                json!({"position":store.prepare_membership(intent).await.unwrap()})
+            }
+            "applyControl" => {
+                let operation_id = serde_json::from_value(request["operation"].clone()).unwrap();
+                let revision = serde_json::from_value(request["revision"].clone()).unwrap();
+                match store.apply_membership(operation_id, revision).await {
+                    Ok(receipt) => json!({"receipt":receipt}),
+                    Err(error) => json!({"error":format!("{error:?}")}),
+                }
+            }
+            "revision" => {
+                json!({"revision":store.view().await.unwrap().committed.revision})
+            }
+            "parkControl" => {
+                let point = match request["point"].as_str().unwrap() {
+                    "joint-flush" => crate::tests::Point::AfterJointFlush,
+                    "joint-commit" => crate::tests::Point::AfterJointCommit,
+                    "before-final" => crate::tests::Point::BeforeFinalCommit,
+                    "after-final" => crate::tests::Point::AfterFinalCommit,
+                    _ => panic!("unknown membership crash point"),
+                };
+                store
+                    .database
+                    .run(move |handle| {
+                        handle.fault = Some(crate::tests::Fault::Park(point));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                json!({"ok":true})
             }
             "wait" => {
                 let position = request["index"].as_u64().unwrap();
@@ -691,7 +771,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/1".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/2".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -848,4 +928,132 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
         "seed {seed}"
     );
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn control_membership_sigkill_preserves_atomic_trust() {
+    for point in ["joint-flush", "joint-commit", "before-final", "after-final"] {
+        println!("seed {SEED}: control membership crash at {point}");
+        let fixture = Fixture::new();
+        std::fs::write(fixture.directory.path().join("managed"), []).unwrap();
+        let mut leader = fixture.start(0, "bootstrap", None, &[]).await;
+        leader.ask(json!({"action":"bootstrap"})).await;
+        let mut victim = fixture
+            .start(1, "empty", None, std::slice::from_ref(&leader.peer))
+            .await;
+        let mut third = fixture
+            .start(2, "empty", None, std::slice::from_ref(&leader.peer))
+            .await;
+        for (index, learner) in [&mut victim, &mut third].into_iter().enumerate() {
+            let joined = leader
+                .ask(json!({"action":"add", "peer":learner.peer, "ca":index + 1}))
+                .await;
+            learner
+                .ask(json!({"action":"wait","index":joined["index"]}))
+                .await;
+        }
+        let current = leader.ask(json!({"action":"status"})).await;
+        victim
+            .ask(json!({"action":"wait","index":current["applied"]}))
+            .await;
+        let promoted = leader
+            .ask(json!({"action":"promote","voters":fixture.identities.map(|id| id.node_id)}))
+            .await;
+        victim
+            .ask(json!({"action":"wait","index":promoted["index"]}))
+            .await;
+        third
+            .ask(json!({"action":"wait","index":promoted["index"]}))
+            .await;
+        let revision = leader.ask(json!({"action":"revision"})).await;
+        let intent = MembershipIntent {
+            operation_id: Uuid::from_u128(500),
+            expected_revision: serde_json::from_value(revision["revision"].clone()).unwrap(),
+            change: MembershipChange::Transition {
+                voters: BTreeSet::from([
+                    fixture.identities[0].node_id,
+                    fixture.identities[1].node_id,
+                ]),
+            },
+        };
+        leader
+            .ask(json!({"action":"prepareControl","intent":intent}))
+            .await;
+        victim
+            .ask(json!({"action":"parkControl","point":point}))
+            .await;
+        leader.send(&json!({"action":"applyControl","operation":intent.operation_id,"revision":intent.expected_revision})).await;
+        victim.await_parked_append().await;
+        victim.kill().await;
+        {
+            let path = fixture.path(1).join("state/store.db");
+            let db = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let config: crate::raft::Membership =
+                crate::database::raft_state(&db, crate::raft::MEMBERSHIP)
+                    .unwrap()
+                    .unwrap();
+            let applied = crate::raft::last_applied(&db).unwrap().unwrap();
+            let tail = crate::raft::durable_tail(&db).unwrap().unwrap();
+            let state = control_state(&db).unwrap();
+            let evidence = &state.evidence.last_key_value().unwrap().1;
+            assert_eq!(
+                evidence.position.index,
+                config.log_id().unwrap().index,
+                "{point}"
+            );
+            let removed = fixture.identities[2].node_id;
+            let finished = point == "after-final";
+            assert_eq!(config.get_node(&removed).is_none(), finished, "{point}");
+            assert_eq!(
+                !evidence.trust_bundle.contains_key(&removed),
+                finished,
+                "{point}"
+            );
+            assert_eq!(
+                state
+                    .receipts
+                    .values()
+                    .any(|(_, _, receipt)| receipt.operation_id == intent.operation_id),
+                finished,
+                "{point}"
+            );
+            assert_eq!(state.pending.is_none(), finished, "{point}");
+            if matches!(point, "joint-flush" | "before-final") {
+                assert!(applied.index < tail.index, "{point}");
+                assert!(!state.evidence.contains_key(&tail.index), "{point}");
+            }
+        }
+        let address = victim.peer.addresses[0];
+        let mut victim = fixture
+            .start(1, "open", Some(address), std::slice::from_ref(&leader.peer))
+            .await;
+        let result = next_response(&mut leader.output).await;
+        let receipt = if result["error"].is_null() {
+            result["receipt"].clone()
+        } else {
+            // The first caller can time out while the joint step is durable.
+            // Retrying on the same operation converges from the current revision.
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                loop {
+                    let now = leader.ask(json!({"action":"revision"})).await;
+                    leader.send(&json!({"action":"applyControl","operation":intent.operation_id,"revision":now["revision"]})).await;
+                    let retried = next_response(&mut leader.output).await;
+                    if retried["error"].is_null() {
+                        break retried["receipt"].clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("seed {SEED}: {point} did not resume"))
+        };
+        victim
+            .ask(json!({"action":"wait","index":receipt["position"]["index"]}))
+            .await;
+        leader.close().await;
+        victim.close().await;
+        third.close().await;
+    }
 }

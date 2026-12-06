@@ -401,6 +401,8 @@ async fn foreign_or_newer_store_refused() {
         (7, 4),
         (8, 5),
         (9, 6),
+        (10, 7),
+        (11, 8),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -539,6 +541,11 @@ pub(crate) enum Point {
     AfterAppend,
     MidApply,
     AfterApply,
+    BeforeMembershipAppend,
+    AfterJointFlush,
+    AfterJointCommit,
+    BeforeFinalCommit,
+    AfterFinalCommit,
     SnapshotBuild,
     SnapshotPublish,
     SnapshotInstall,
@@ -551,7 +558,8 @@ pub(crate) enum Point {
 pub(crate) enum Fault {
     Park(Point),
     SnapshotError(Point, Arc<std::sync::atomic::AtomicUsize>),
-    PauseSnapshot {
+    Pause {
+        point: Point,
         entered: Arc<tokio::sync::Notify>,
         release: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
     },
@@ -591,7 +599,11 @@ impl Fault {
             Self::ScanWal { directory, needles } if point == Point::MidApply => {
                 scan_credentials(directory, needles, true);
             }
-            Self::PauseSnapshot { entered, release } if point == Point::SnapshotBuild => {
+            Self::Pause {
+                point: target,
+                entered,
+                release,
+            } if point == *target => {
                 let receiver = release.lock().unwrap().take();
                 if let Some(receiver) = receiver {
                     entered.notify_one();
@@ -1828,7 +1840,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 10 is newer than supported schema 2"
+        "store schema 12 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -2499,7 +2511,8 @@ async fn log_byte_probe_does_not_take_writer() {
 async fn pause_snapshot_build(store: &SqliteStore) -> (Arc<tokio::sync::Notify>, mpsc::Sender<()>) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let (release, receiver) = mpsc::channel();
-    let fault = Fault::PauseSnapshot {
+    let fault = Fault::Pause {
+        point: Point::SnapshotBuild,
         entered: entered.clone(),
         release: Arc::new(std::sync::Mutex::new(Some(receiver))),
     };
