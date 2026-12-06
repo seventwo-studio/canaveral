@@ -79,10 +79,18 @@ private func restoreStamp(_ file: FileHandle) throws -> RestoreStamp {
     return RestoreStamp(info)
 }
 
-func copyRestore(_ media: Spec.RestoreBoot.Image, to url: URL) throws {
+typealias RestoreClone = @Sendable (Int32, Int32, String) -> Bool
+
+private let cloneRestore: RestoreClone = { source, directory, name in
+    fclonefileat(source, directory, name, 0) == 0
+}
+
+private func copyRestore(_ media: Spec.RestoreBoot.Image, in directory: Int32,
+                         name: String, clone: RestoreClone) throws -> FileHandle {
     let source = try openRestore(media)
-    if fclonefileat(source.fileDescriptor, AT_FDCWD, url.path, 0) != 0 {
-        let fd = open(url.path, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0o400)
+    if !clone(source.fileDescriptor, directory, name) {
+        guard media.stagingPolicy == .copyFallback else { throw ConfigurationError.restoreCloneUnavailable }
+        let fd = openat(directory, name, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0o400)
         guard fd >= 0 else { throw ConfigurationError.restoreUnverified }
         let copy = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         while let chunk = try source.read(upToCount: 1_048_576), !chunk.isEmpty {
@@ -90,9 +98,127 @@ func copyRestore(_ media: Spec.RestoreBoot.Image, to url: URL) throws {
         }
         try copy.synchronize()
     }
-    guard chmod(url.path, 0o400) == 0 else { throw ConfigurationError.restoreUnverified }
-    let local = Spec.RestoreBoot.Image(path: url.path, sha256: media.sha256)
-    try verifyRestore(openRestore(local), against: media)
+    let fd = openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { throw ConfigurationError.restoreUnverified }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    guard fchmod(fd, 0o400) == 0 else { throw ConfigurationError.restoreUnverified }
+    try verifyRestore(file, against: media)
+    return file
+}
+
+private func restrictACL(_ descriptor: Int32) throws {
+    guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
+        if errno == ENOENT { return }
+        throw ConfigurationError.restoreUnverified
+    }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    var item: acl_entry_t?
+    var next = ACL_FIRST_ENTRY
+    while acl_get_entry(acl, Int32(next.rawValue), &item) == 0, let item {
+        var tag = ACL_UNDEFINED_TAG
+        // Reject any additional grants on the trusted path. Darwin's default
+        // deny-delete entries do not give another user authority.
+        guard acl_get_tag_type(item, &tag) == 0, tag == ACL_EXTENDED_DENY
+        else { throw ConfigurationError.restoreUnverified }
+        next = ACL_NEXT_ENTRY
+    }
+}
+
+private func trustedRestoreDirectory(_ path: URL) throws -> FileHandle {
+    let parts = path.pathComponents
+    guard parts.first == "/" else { throw ConfigurationError.restoreUnverified }
+    let root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    guard root >= 0 else { throw ConfigurationError.restoreUnverified }
+    var directory = FileHandle(fileDescriptor: root, closeOnDealloc: true)
+    try restrictACL(root)
+    for (index, part) in parts.dropFirst().enumerated() {
+        let fd = openat(directory.fileDescriptor, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw ConfigurationError.restoreUnverified }
+        directory = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == 0 || info.st_uid == geteuid(),
+              info.st_mode & 0o022 == 0 || (index + 2 < parts.count && info.st_mode & S_ISVTX != 0)
+        else { throw ConfigurationError.restoreUnverified }
+        try restrictACL(fd)
+    }
+    return directory
+}
+
+struct StagedMacRestore: Sendable {
+    private static let name = "restore.ipsw"
+    let path: String
+    private let image: Spec.RestoreBoot.Image
+    private let directory: URL
+    private let parentDevice: Int32
+    private let parentInode: UInt64
+    private let fileStamp: RestoreStamp
+
+    init(_ media: Spec.RestoreBoot.Image, in base: URL, clone: RestoreClone) throws {
+        guard let parent = try? physicalPath(base) else { throw ConfigurationError.restoreUnverified }
+        let baseHandle = try trustedRestoreDirectory(parent)
+        let component = ".restore-\(UUID().uuidString)"
+        guard mkdirat(baseHandle.fileDescriptor, component, 0o700) == 0 else {
+            throw ConfigurationError.restoreUnverified
+        }
+        directory = parent.appendingPathComponent(component)
+        path = directory.appendingPathComponent(Self.name).path
+        image = .init(path: path, sha256: media.sha256, staging_policy: media.staging_policy)
+        let fd = openat(baseHandle.fileDescriptor, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            _ = unlinkat(baseHandle.fileDescriptor, component, AT_REMOVEDIR)
+            throw ConfigurationError.restoreUnverified
+        }
+        defer { close(fd) }
+        do {
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0
+            else { throw ConfigurationError.restoreUnverified }
+            try restrictACL(fd)
+            parentDevice = info.st_dev
+            parentInode = info.st_ino
+            let file = try copyRestore(media, in: fd, name: Self.name, clone: clone)
+            fileStamp = try restoreStamp(file)
+        } catch {
+            _ = unlinkat(fd, Self.name, 0)
+            _ = unlinkat(baseHandle.fileDescriptor, component, AT_REMOVEDIR)
+            throw error
+        }
+    }
+
+    private func checkedParent() throws -> FileHandle {
+        let parent = try trustedRestoreDirectory(directory)
+        var info = stat()
+        guard fstat(parent.fileDescriptor, &info) == 0, info.st_dev == parentDevice,
+              info.st_ino == parentInode, info.st_uid == geteuid(), info.st_mode & 0o077 == 0
+        else { throw ConfigurationError.restoreUnverified }
+        return parent
+    }
+
+    func withVerifiedURL<T>(_ use: (URL) throws -> T) throws -> T {
+        let parent = try checkedParent()
+        let fd = openat(parent.fileDescriptor, Self.name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw ConfigurationError.restoreUnverified }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_mode & 0o377 == 0, info.st_size == fileStamp.size
+        else { throw ConfigurationError.restoreUnverified }
+        try restrictACL(fd)
+        if RestoreStamp(info) != fileStamp {
+            try verifyRestore(file, against: image)
+            throw ConfigurationError.restoreUnverified
+        }
+        return try withExtendedLifetime((parent, file)) { try use(URL(fileURLWithPath: path)) }
+    }
+
+    func verifiedMedia() throws -> Spec.RestoreBoot.Image {
+        try withVerifiedURL { _ in image }
+    }
+
+    func remove() throws {
+        _ = try checkedParent()
+        try FileManager.default.removeItem(at: directory)
+    }
 }
 
 private struct RestoreRequirements: Sendable {
@@ -134,21 +260,16 @@ private func readRestoreRequirements(_ url: URL) async throws -> RestoreRequirem
     }
 }
 
-func stageRestore(_ image: Spec.RestoreBoot.Image, in directory: URL) throws -> Spec.RestoreBoot.Image {
-    let staging = directory.appendingPathComponent(".restore-\(UUID().uuidString)")
-    guard mkdir(staging.path, 0o700) == 0 else { throw ConfigurationError.restoreUnverified }
-    let path = staging.appendingPathComponent("restore.ipsw")
-    do { try copyRestore(image, to: path) }
-    catch { try? FileManager.default.removeItem(at: staging); throw error }
-    return Spec.RestoreBoot.Image(path: path.path, sha256: image.sha256)
-}
-
 @MainActor func inspectStagedRestore<T>(_ image: Spec.RestoreBoot.Image, in directory: URL,
-    inspect: (Spec.RestoreBoot.Image) async throws -> T) async throws -> (Spec.RestoreBoot.Image, T) {
-    let staged = try await Task.detached { try stageRestore(image, in: directory) }.value
-    do { return (staged, try await inspect(staged)) }
-    catch {
-        try? FileManager.default.removeItem(at: URL(fileURLWithPath: staged.path).deletingLastPathComponent())
+    clone: @escaping RestoreClone = cloneRestore,
+    inspect: (Spec.RestoreBoot.Image) async throws -> T) async throws -> (StagedMacRestore, T) {
+    let staged = try await Task.detached { try StagedMacRestore(image, in: directory, clone: clone) }.value
+    do {
+        let result = try await inspect(staged.verifiedMedia())
+        _ = try staged.verifiedMedia()
+        return (staged, result)
+    } catch {
+        try? staged.remove()
         throw error
     }
 }
@@ -191,14 +312,15 @@ private struct MacInstallOutcome: Codable {
 @MainActor struct MacGuestMaterial {
     let platform: VZMacPlatformConfiguration
     let disk: FileHandle
-    let image: URL?
+    let image: StagedMacRestore?
     let directory: URL
     let run: Reference
 
     private static let platformName = "mac-platform.json"
     private nonisolated static let auxiliaryName = "mac-auxiliary.bin"
 
-    static func prepare(_ spec: Spec, in directory: URL, run: Reference) async throws -> Self {
+    static func prepare(_ spec: Spec, in directory: URL, run: Reference,
+                        clone: @escaping RestoreClone = cloneRestore) async throws -> Self {
         guard let restore = spec.macOSRestore else { throw ConfigurationError.restoreRequired }
         let platformURL = directory.appendingPathComponent(platformName)
         let auxiliary = directory.appendingPathComponent(auxiliaryName)
@@ -225,12 +347,11 @@ private struct MacInstallOutcome: Codable {
                 try FileManager.default.removeItem(at: entry)
             }
         }.value
-        let (staged, hardware) = try await inspectStagedRestore(restore, in: directory) {
+        let (staged, hardware) = try await inspectStagedRestore(restore, in: directory, clone: clone) {
             try await restoreHardware($0, spec: spec)
         }
-        let image = URL(fileURLWithPath: staged.path)
         var ready = false
-        defer { if !ready { try? FileManager.default.removeItem(at: image.deletingLastPathComponent()) } }
+        defer { if !ready { try? staged.remove() } }
         let identity: VZMacMachineIdentifier
         let record: OwnedMacPlatform
         if let prior {
@@ -265,7 +386,7 @@ private struct MacInstallOutcome: Codable {
         platform.auxiliaryStorage = try VZMacAuxiliaryStorage(creatingStorageAt: auxiliary, hardwareModel: hardware)
         guard chmod(auxiliary.path, 0o600) == 0 else { throw ConfigurationError.invalidBase }
         ready = true
-        return Self(platform: platform, disk: disk, image: image, directory: directory, run: run)
+        return Self(platform: platform, disk: disk, image: staged, directory: directory, run: run)
     }
 
     private static func installedReceipt(_ platform: OwnedMacPlatform, in directory: URL) throws -> MacInstallReceipt? {
@@ -291,16 +412,17 @@ private struct MacInstallOutcome: Codable {
         }
         try persistVMReceipt(MacInstallOutcome(generation: run.generation, state: state, reason: reason, completion: completion),
                              named: "mac-install-\(run.generation.uuidString.lowercased()).json", in: directory)
-        if state == .installed, let image { try? FileManager.default.removeItem(at: image.deletingLastPathComponent()) }
+        if state == .installed, let image { try? image.remove() }
     }
 }
 
-@MainActor func preflightMacGuest(_ spec: Spec) async throws {
+@MainActor func preflightMacGuest(_ spec: Spec, in directory: URL = FileManager.default.temporaryDirectory,
+                                  clone: @escaping RestoreClone = cloneRestore) async throws {
     guard let image = spec.macOSRestore else { throw ConfigurationError.restoreRequired }
-    let (staged, _) = try await inspectStagedRestore(image, in: FileManager.default.temporaryDirectory) {
+    let (staged, _) = try await inspectStagedRestore(image, in: directory, clone: clone) {
         try await restoreHardware($0, spec: spec)
     }
-    try FileManager.default.removeItem(at: URL(fileURLWithPath: staged.path).deletingLastPathComponent())
+    try staged.remove()
 }
 #else
 struct MacGuestMaterial {}

@@ -31,8 +31,25 @@ pub struct BootDisk {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MacOsRestoreImage {
+    #[serde(default, skip_serializing_if = "MacOsRestoreStaging::is_default")]
+    pub staging_policy: MacOsRestoreStaging,
     pub path: PathBuf,
     pub sha256: [u8; 32],
+}
+
+/// Controls whether a restore stage may duplicate the source's disk usage.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MacOsRestoreStaging {
+    #[default]
+    CopyFallback,
+    CloneOnly,
+}
+
+impl MacOsRestoreStaging {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -401,6 +418,8 @@ pub enum ErrorCode {
     MacOsSlotJournalUnavailable,
     MacOsInstallRequired,
     MacOsInstallFailed,
+    MacOsInstallOutcomeUnavailable,
+    MacOsRestoreCloneUnavailable,
     MacOsRestoreRequired,
     MacOsRestoreUnverified,
     MacOsRestoreUnsupported,

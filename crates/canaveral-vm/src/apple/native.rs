@@ -113,6 +113,9 @@ impl NativeBackend {
 
 impl Backend for NativeBackend {
     fn validate_macos_restore(&self, spec: &VmSpec) -> Result<()> {
+        if let Boot::MacOsRestore { restore } = &spec.boot {
+            self.verify_restore_policy(restore)?;
+        }
         let refuse = |code| DriverError::Refused(code);
         let mut child = Command::new(&self.helper)
             .arg("--macos-preflight")
@@ -132,6 +135,7 @@ impl Backend for NativeBackend {
                         Some(0) => Ok(()),
                         Some(3) => Err(refuse(ErrorCode::WrongGuestOs)),
                         Some(4) => Err(refuse(ErrorCode::MacOsRestoreUnverified)),
+                        Some(6) => Err(refuse(ErrorCode::MacOsRestoreCloneUnavailable)),
                         _ => Err(refuse(ErrorCode::MacOsRestoreUnsupported)),
                     };
                 }
@@ -206,6 +210,8 @@ impl Backend for NativeBackend {
     }
 
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>> {
+        let boot = self.boot_session()?;
+        let host = self.record_macos_session(run, directory, boot)?;
         let mut fifos = Vec::new();
         for name in FIFO_NAMES {
             let path = directory.join(name);
@@ -223,12 +229,8 @@ impl Backend for NativeBackend {
             &directory.join("attach.json"),
             &Rendezvous {
                 generation: run.generation,
-                boot: self.boot_session()?,
-                host: if load_owner(directory)?.is_some_and(|owner| owner.spec.boot.is_macos()) {
-                    Some(self.host_identity()?)
-                } else {
-                    None
-                },
+                boot,
+                host,
                 ticket: Uuid::new_v4(),
                 grace_nanos: self.grace.as_nanos() as u64,
                 fifos,
@@ -363,13 +365,17 @@ impl Backend for NativeBackend {
 
     fn stopped_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
         if load::<Uuid>(&directory.join("framework-stopped.json"))? == Some(run.generation) {
+            sync_directory(directory)?;
             return Ok(true);
         }
-        let macos = load_owner(directory)?.is_some_and(|owner| owner.spec.boot.is_macos());
-        if macos {
+        if let Some(owner) = load_owner(directory)?.filter(|owner| owner.spec.boot.is_macos()) {
+            if owner.instance != run.instance || owner.macos_generation != Some(run.generation) {
+                return Ok(false);
+            }
             #[derive(Deserialize)]
             struct Session {
                 host: Uuid,
+                boot: Uuid,
             }
             #[derive(Deserialize)]
             struct Attestation {
@@ -381,21 +387,30 @@ impl Backend for NativeBackend {
                 |receipt| {
                     receipt.run == *run
                         && !receipt.reason.trim().is_empty()
+                        && receipt.reason.len() <= 4096
+                        && !receipt.session.boot.is_nil()
                         && self.host_identity().ok() == Some(receipt.session.host)
                 },
             ) {
+                sync_directory(directory)?;
                 return Ok(true);
             }
+            let Some(session) = owner.macos_session else {
+                return Ok(false);
+            };
+            let host = self.host_identity()?;
+            let boot = self.boot_session()?;
+            return Ok(!host.is_nil()
+                && !boot.is_nil()
+                && session.host == host
+                && !session.boot.is_nil()
+                && session.boot != boot);
         }
         let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
             return Ok(false);
         };
         Ok(record.generation == run.generation
             && !record.boot.is_nil()
-            && (!macos
-                || record
-                    .host
-                    .is_some_and(|host| self.host_identity().ok() == Some(host)))
             && record.boot != self.boot_session()?)
     }
 
@@ -409,6 +424,65 @@ impl Backend for NativeBackend {
 }
 
 impl NativeBackend {
+    fn record_macos_session(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        boot: Uuid,
+    ) -> Result<Option<Uuid>> {
+        let Some(mut owner) = load_owner(directory)?.filter(|owner| owner.spec.boot.is_macos())
+        else {
+            return Ok(None);
+        };
+        if owner.instance != run.instance
+            || owner.macos_generation != Some(run.generation)
+            || owner.macos_session.is_some()
+            || boot.is_nil()
+        {
+            return Err(unknown());
+        }
+        if let Boot::MacOsRestore { restore } = &owner.spec.boot {
+            self.verify_restore_policy(restore)?;
+        }
+        let session = MacOsBootSession {
+            host: self.host_identity()?,
+            boot,
+        };
+        owner.macos_session = Some(session);
+        save(&directory.join("owner.json"), &OwnerFile::new(&owner, true))?;
+        Ok(Some(session.host))
+    }
+
+    fn verify_restore_policy(&self, restore: &crate::MacOsRestoreImage) -> Result<()> {
+        if restore.staging_policy == crate::MacOsRestoreStaging::CloneOnly {
+            let mut child = Command::new(&self.helper)
+                .args(["--restore-staging-policy", "clone-only"])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| DriverError::Refused(ErrorCode::MacOsRestoreCloneUnavailable))?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) if status.success() => return Ok(()),
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(DriverError::Refused(
+                            ErrorCode::MacOsRestoreCloneUnavailable,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn run_slot_tool(&self, mode: &str, run: &RunRef, directory: &Path) -> Result<()> {
         let mut helper = Command::new(&self.helper)
             .arg(mode)
@@ -829,6 +903,7 @@ mod tests {
             spec: serde_json::from_str(include_str!("../../tests/macos-restore-spec.json"))
                 .unwrap(),
             macos_generation: Some(run.generation),
+            macos_session: None,
         };
         save(&path.join("owner.json"), &OwnerFile::new(&owner, true)).unwrap();
         let mut rendezvous = Rendezvous {
@@ -846,10 +921,33 @@ mod tests {
         assert!(!backend.stopped_proof(&run, path).unwrap());
         rendezvous.host = Some(host);
         save(&path.join("attach.json"), &rendezvous).unwrap();
-        assert!(backend.stopped_proof(&run, path).unwrap());
-        rendezvous.boot = Uuid::nil();
-        save(&path.join("attach.json"), &rendezvous).unwrap();
+        assert!(
+            !backend.stopped_proof(&run, path).unwrap(),
+            "replaceable rendezvous is never proof"
+        );
+
+        let original_boot = backend.boot_session().unwrap();
+        assert_eq!(
+            backend
+                .record_macos_session(&run, path, original_boot)
+                .unwrap(),
+            Some(host)
+        );
         assert!(!backend.stopped_proof(&run, path).unwrap());
+        backend.test_boot_session = Some(Uuid::new_v4());
+        assert!(backend.stopped_proof(&run, path).unwrap());
+        backend.test_host_identity = Some(Uuid::new_v4());
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        backend.test_host_identity = Some(host);
+        backend.test_boot_session = Some(Uuid::nil());
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        let stale = RunRef {
+            generation: Uuid::new_v4(),
+            ..run.clone()
+        };
+        backend.test_boot_session = Some(Uuid::new_v4());
+        assert!(!backend.stopped_proof(&stale, path).unwrap());
+        backend.test_boot_session = Some(original_boot);
         save(&path.join("framework-stopped.json"), &Uuid::new_v4()).unwrap();
         assert!(!backend.stopped_proof(&run, path).unwrap());
         save(&path.join("framework-stopped.json"), &run.generation).unwrap();

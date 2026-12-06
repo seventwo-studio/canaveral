@@ -88,6 +88,14 @@ struct Record {
     spec: VmSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     macos_generation: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    macos_session: Option<MacOsBootSession>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct MacOsBootSession {
+    host: Uuid,
+    boot: Uuid,
 }
 
 impl Record {
@@ -312,6 +320,37 @@ impl<B: Backend> AppleDriver<B> {
                 }
         }) {
             return Err(unknown());
+        }
+        if result
+            .as_ref()
+            .is_some_and(|value| value.state == VmState::Installing)
+        {
+            let unavailable =
+                || DriverError::OutcomeUnknown(ErrorCode::MacOsInstallOutcomeUnavailable);
+            let current = load_run(&directory, &owner)?.filter(|current| current.reference == *run);
+            let Some(current) = current else {
+                return Err(unavailable());
+            };
+            let mut scoped = self.clone();
+            scoped.supervisor = Some(*token);
+            let cache = scoped.instance_sessions(run.instance.id)?;
+            let mut sessions = cache.lock().map_err(|_| unknown())?;
+            if scoped.observe_run(&mut sessions, &directory, &current)? != VmState::Installing {
+                // A terminal receipt may have arrived while the IPC was in flight.
+                return load::<MacOsInstallation>(
+                    &directory.join(format!("mac-install-{}.json", run.generation)),
+                )?
+                .filter(|value| {
+                    value.generation == run.generation
+                        && matches!(
+                            (value.state, value.reason),
+                            (VmState::InstallFailed, Some(_))
+                                | (VmState::InstallCancelled | VmState::Installed, None)
+                        )
+                })
+                .map(Some)
+                .ok_or_else(unavailable);
+            }
         }
         Ok(result)
     }
@@ -600,10 +639,12 @@ impl<B: Backend> AppleDriver<B> {
         save(&directory.join("run.json"), &run)?;
         if run.macos {
             owner.macos_generation = Some(reference.generation);
+            owner.macos_session = None;
             save(&directory.join("owner.json"), &OwnerFile::new(&owner, true))?;
         }
         let channel = match self.backend.launch(&reference, &directory) {
-            Err(error @ DriverError::Failed(_)) => {
+            Err(error @ DriverError::Failed(_))
+            | Err(error @ DriverError::Refused(ErrorCode::MacOsRestoreCloneUnavailable)) => {
                 run.state = VmState::Stopped;
                 // This backend error guarantees no helper launch occurred.
                 run.framework_stop_confirmed = run.macos;
@@ -827,6 +868,7 @@ impl<B: Backend> Driver for AppleDriver<B> {
             instance: InstanceHandle::issue(self.installation, id),
             spec: spec.clone(),
             macos_generation: None,
+            macos_session: None,
         };
         save(
             &stage.path().join("owner.json"),

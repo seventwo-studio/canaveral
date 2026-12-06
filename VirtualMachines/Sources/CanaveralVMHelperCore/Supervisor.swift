@@ -18,6 +18,7 @@ public enum PolicyError: String, Error, Codable {
     case unproven = "cannot_verify_workload_stop"
     case installRequired = "mac_os_install_required"
     case installFailed = "mac_os_install_failed"
+    case installOutcomeUnavailable = "mac_os_install_outcome_unavailable"
     case guestLimit = "mac_os_guest_limit_reached"
 }
 
@@ -63,6 +64,8 @@ public func continuousNanoseconds() -> UInt64 {
     private var installing = false
     private var installFailure: PolicyError?
     private var installPhase: InstallPhase?
+    private var pendingInstallOutcome: (phase: InstallPhase, reason: PolicyError?)?
+    public var installOutcomeUnavailable: Bool { pendingInstallOutcome != nil }
     private let beforeExecution: () throws -> Void
 
     public init(guest: any Guest, supervised: Bool, now: @escaping @Sendable () -> UInt64 = continuousNanoseconds,
@@ -74,6 +77,7 @@ public func continuousNanoseconds() -> UInt64 {
     }
 
     public var state: GuestState {
+        if installOutcomeUnavailable { return .unknown }
         guard installing || guest.state == .configured else { return guest.state }
         guard let installPhase else { return guest.state }
         return GuestState(rawValue: installPhase.rawValue) ?? .unknown
@@ -97,6 +101,7 @@ public func continuousNanoseconds() -> UInt64 {
         if fenced || sleeping || disconnected || expired { throw PolicyError.expired }
         if supervised && deadline == nil { throw PolicyError.unarmed }
         if transition { throw PolicyError.transition }
+        if installOutcomeUnavailable { throw PolicyError.installOutcomeUnavailable }
         if let installFailure { throw installFailure }
         if guest.requiresInstallation { throw PolicyError.installRequired }
         transition = true
@@ -122,43 +127,46 @@ public func continuousNanoseconds() -> UInt64 {
         if fenced || sleeping || disconnected || expired { throw PolicyError.expired }
         if !supervised || deadline == nil { throw PolicyError.unarmed }
         if installing { return }
+        if installOutcomeUnavailable { throw PolicyError.installOutcomeUnavailable }
         if let installFailure { throw installFailure }
         guard guest.requiresInstallation else { return }
         guard !transition, guest.state == .configured else { throw PolicyError.transition }
-        try guest.recordInstallation(.installing, reason: nil)
+        do { try guest.recordInstallation(.installing, reason: nil) }
+        catch { throw PolicyError.installOutcomeUnavailable }
         installPhase = .installing
         transition = true
         installing = true
         Task {
             defer { installing = false; transition = false }
+            var failure: PolicyError?
             do {
                 if !fenced && !expired {
                     try beforeExecution()
                     try await guest.install()
                 }
-                if fenced || expired {
-                    try recordCancellation()
-                } else {
-                    try guest.recordInstallation(.installed, reason: nil)
-                    installPhase = .installed
-                }
             } catch {
-                if fenced || expired {
-                    try? recordCancellation()
-                } else {
-                    let reason = (error as? PolicyError) ?? .installFailed
-                    installFailure = reason
-                    try? guest.recordInstallation(.install_failed, reason: reason)
-                    installPhase = .install_failed
-                }
+                failure = (error as? PolicyError) ?? .installFailed
             }
+            if fenced || expired {
+                pendingInstallOutcome = (.install_cancelled, nil)
+            } else if let failure {
+                pendingInstallOutcome = (.install_failed, failure)
+            } else {
+                pendingInstallOutcome = (.installed, nil)
+            }
+            if !persistInstallOutcome() { fenced = true }
         }
     }
 
-    private func recordCancellation() throws {
-        guard installPhase != .install_cancelled else { return }
-        try guest.recordInstallation(.install_cancelled, reason: nil)
-        installPhase = .install_cancelled
+    private func persistInstallOutcome() -> Bool {
+        guard let pendingInstallOutcome else { return true }
+        do {
+            try guest.recordInstallation(pendingInstallOutcome.phase, reason: pendingInstallOutcome.reason)
+            installPhase = pendingInstallOutcome.phase
+            installFailure = pendingInstallOutcome.reason
+            self.pendingInstallOutcome = nil
+            return true
+        } catch { return false }
     }
 
     public func pause() async throws {
@@ -221,17 +229,17 @@ public func continuousNanoseconds() -> UInt64 {
     /// the completion handler is still pending. Never certify a start or
     /// pause that could still be changing the state.
     public var stopConfirmed: Bool {
-        (!transition || stopTask != nil) && (guest.state == .configured || guest.state == .stopped)
+        !installOutcomeUnavailable && (!transition || stopTask != nil) && (guest.state == .configured || guest.state == .stopped)
     }
 
     /// The caller can treat true as positive proof of halted vCPUs.
     public func forceStop() async -> Bool {
         fenced = true
         if installing {
-            try? recordCancellation()
             guest.cancelInstallation()
             return false
         }
+        guard persistInstallOutcome() else { return false }
         if stopConfirmed { return true }
         if let stopTask { return await stopTask.value }
         if transition { return false }

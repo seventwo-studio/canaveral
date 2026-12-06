@@ -208,7 +208,8 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             } catch let failure as ConfigurationError {
                 configuring = false
                 if !recordStopped() { requestTermination() }
-                return try failureReply(failure.rawValue, kind: [.guestLimit, .slotJournalUnavailable].contains(failure) ? "Refused" : "Failed")
+                let refusals: [ConfigurationError] = [.guestLimit, .slotJournalUnavailable, .restoreCloneUnavailable]
+                return try failureReply(failure.rawValue, kind: refusals.contains(failure) ? "Refused" : "Failed")
             } catch {
                 configuring = false
                 if !recordStopped() { requestTermination() }
@@ -228,6 +229,9 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         do {
             switch request.message.kind {
             case .observe:
+                if supervisor.installOutcomeUnavailable {
+                    return try failureReply(PolicyError.installOutcomeUnavailable.rawValue, kind: "OutcomeUnknown")
+                }
                 let current = supervisor.state
                 if current == .stopped && (!supervisor.stopConfirmed || !recordStopped()) {
                     return try failureReply("cannot_verify_workload_stop", kind: "OutcomeUnknown")
@@ -264,7 +268,9 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
                 fence.stopPending()
                 guard await supervisor.forceStop(), recordStopped() else {
                     requestTermination()
-                    return try failureReply("cannot_verify_workload_stop", kind: "OutcomeUnknown")
+                    let code = supervisor.installOutcomeUnavailable
+                        ? PolicyError.installOutcomeUnavailable.rawValue : "cannot_verify_workload_stop"
+                    return try failureReply(code, kind: "OutcomeUnknown")
                 }
                 return try Reply.frame(id: request.id, .stopped(.init(generation: generation, outcome: "stopped")))
             case .hello, .attach, .configure, .unknown:
@@ -273,7 +279,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         } catch let failure as ConfigurationError {
             return try failureReply(failure.rawValue)
         } catch let failure as PolicyError {
-            return try failureReply(failure.rawValue, kind: failure == .unproven ? "OutcomeUnknown" : "Refused")
+            return try failureReply(failure.rawValue, kind: [.unproven, .installOutcomeUnavailable].contains(failure) ? "OutcomeUnknown" : "Refused")
         } catch {
             return try failureReply("hypervisor_did_not_change_state", kind: "OutcomeUnknown")
         }
@@ -381,6 +387,21 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
 @main struct Helper {
     @MainActor static func main() async {
         umask(0o077)
+        if CommandLine.arguments.dropFirst().first == "--restore-staging-policy" {
+            let policies = Spec.RestoreBoot.Image.StagingPolicy.allCases
+            #if arch(arm64)
+            if CommandLine.arguments.count == 2 {
+                for policy in policies { print(policy.rawValue) }
+                return
+            }
+            if CommandLine.arguments.count == 3, policies.contains(where: { $0.rawValue == CommandLine.arguments[2] }) {
+                return
+            }
+            #else
+            _ = policies
+            #endif
+            exit(2)
+        }
         if CommandLine.arguments.count == 2 {
             let mode = CommandLine.arguments[1]
             if ["--macos-init-empty-slots", "--macos-recover-unstarted", "--macos-reconcile-slot", "--macos-attest-stopped"].contains(mode) {
@@ -388,7 +409,10 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
                     let slots = MacGuestSlots.host()
                     let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
                     switch mode {
-                    case "--macos-init-empty-slots": try slots.initializeEmpty()
+                    case "--macos-init-empty-slots":
+                        struct Inventory: Decodable { let roots: [String] }
+                        let inventory = try JSONDecoder().decode(Inventory.self, from: FileHandle.standardInput.readDataToEndOfFile())
+                        try slots.initializeEmpty(roots: inventory.roots)
                     case "--macos-recover-unstarted":
                         let run = try JSONDecoder().decode(Reference.self, from: FileHandle.standardInput.readDataToEndOfFile())
                         try slots.recoverUnstarted(run, in: directory)
@@ -401,6 +425,13 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
                         try slots.attestStopped(input.run, in: directory, reason: input.reason)
                     }
                     exit(0)
+                } catch let blocked as MacSlotProvisioningBlocked {
+                    for finding in blocked.evidence {
+                        // Escape control characters in local filesystem paths.
+                        let line = "macOS slot provisioning blocked: \(String(reflecting: finding))\n"
+                        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                    }
+                    exit(2)
                 } catch { exit(2) }
             }
         }
@@ -414,6 +445,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
                 switch error {
                 case .wrongOS: exit(3)
                 case .restoreUnverified: exit(4)
+                case .restoreCloneUnavailable: exit(6)
                 default: exit(5)
                 }
             } catch { exit(5) }

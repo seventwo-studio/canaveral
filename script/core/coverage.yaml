@@ -833,8 +833,10 @@ coverage:
       - state:VmState.InstallCancelled
       - apple-refusal:installRequired
       - apple-refusal:installFailed
+      - apple-refusal:installOutcomeUnavailable
       - error:VmErrorCode.MacOsInstallRequired
       - error:VmErrorCode.MacOsInstallFailed
+      - error:VmErrorCode.MacOsInstallOutcomeUnavailable
       - feature:vm-apple-macos-install-fencing
     checks:
       - job: core/vm-driver
@@ -847,6 +849,7 @@ coverage:
           - CanaveralVMHelperTests::SupervisorTests.testInterruptedInstallRetainsWriterUntilCallback
           - CanaveralVMHelperTests::SupervisorTests.testSuccessfulInstallReplaysBeforeExplicitBoot
           - CanaveralVMHelperTests::SupervisorTests.testFailedMacInstallDoesNotLookConfigured
+          - CanaveralVMHelperTests::SupervisorTests.testTerminalInstallWriteFailureHoldsProofUntilPersistenceRecovers
           - CanaveralVMHelperTests::ProtocolTests.testNativeInstallerCancellationCancelsProgress
           - canaveral_vm::apple::native::tests::macos_accepts_only_same_host_verified_boot_changes_or_generation_proof
   - capabilities:
@@ -860,6 +863,10 @@ coverage:
           - CanaveralVMHelperTests::ProtocolTests.testMacOSSlotsCountAcrossInstallationsAndRejectStaleRelease
           - CanaveralVMHelperTests::ProtocolTests.testMissingMacSlotJournalRefusesAnUnprovisionedHost
           - CanaveralVMHelperTests::ProtocolTests.testMacSlotRecoveryRequiresAnUnstartedLeaseOrSameHostReboot
+          - CanaveralVMHelperTests::ProtocolTests.testMacSlotsRequireMatchingDaemonBootRecord
+          - CanaveralVMHelperTests::ProtocolTests.testLostJournalCannotOpenEmptySlotsWithTwoWritersAfterRestart
+          - CanaveralVMHelperTests::ProtocolTests.testRestoredOlderJournalRefusesThirdWriterAfterRestart
+          - CanaveralVMHelperTests::ProtocolTests.testReconcileFinishesInterruptedAttestationPublication
   - capabilities:
       - feature:vm-apple-macos-install-receipt-binding
     checks:
@@ -873,6 +880,25 @@ coverage:
         tests:
           - CanaveralVMHelperTests::ProtocolTests.testRestoreInspectionUsesPinnedPrivateCopyAndRefusesWritableSource
           - CanaveralVMHelperTests::ProtocolTests.testRestoreMetadataTimeoutRejectsLateCallback
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerRefusesSwapOfInspectedStageParentOrFile
+  - capabilities:
+      - feature:vm-apple-macos-restore-staging-policy
+      - error:VmErrorCode.MacOsRestoreCloneUnavailable
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - contract::macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testCloneOnlyRefusalLeavesNoStageInPreflightOrConfigure
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreStagingPolicyProbeAdvertisesCloneOnly
+  - capabilities:
+      - feature:interpreter-scanner-swift-imports
+    checks:
+      - job: validate
+        tests:
+          - interpreter-scanner::dependency scanner distinguishes Swift imports from embedded interpreter source
   - capabilities:
       - apple-refusal:staleEpoch
       - apple-refusal:expired
