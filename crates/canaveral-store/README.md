@@ -189,8 +189,12 @@ original operation ID and forwards read authorization to the leader. It waits
 for the leader's ReadIndex boundary to apply locally before reading SQLite.
 Transport failures and missing leaders surface as retryable unavailability.
 
-The gate has three synchronous methods.
+The gate has four synchronous methods.
 
+- `requires_durable_admission(&self) -> bool` defaults to true. A gate
+  that returns false must have no durable policy, writes, or observations.
+  The built-in allow-all gate returns false. The store skips the SQLite
+  admission transaction and persistence hooks for that gate.
 - `check(&self, GateRequest<'_>) -> GateDecision` screens campaigns,
   local writes, and authenticated inbound requests. Local proposals and
   campaigns use this screen before Raft assigns an index or term.
@@ -198,28 +202,47 @@ The gate has three synchronous methods.
   checks the exact vote, append suffix, truncation, purge, snapshot or
   append acknowledgement. A vote includes the candidate's last position
   when known. An append supplies assigned entry positions and the durable
-  predecessor. Before inbound dispatch, the adapter evaluates this policy
+  predecessor. Before inbound dispatch or local command submission, the adapter evaluates this policy
   under the SQLite writer in a rollback transaction. This also covers
   duplicate votes, already-covered snapshots and matching-prefix replies.
-  At persistence it re-evaluates the policy in the write transaction.
+  At persistence it re-evaluates the policy in the write transaction. Local
+  command admission is conditional on the same leader term and exact log
+  predecessor at append time. A refused batch returns retryable store
+  unavailability. No command in the batch reaches the engine.
 - `persisted(&self, &DurableChange<'_>)` runs once after each guarded commit
   and before the writer is released. Rollback checks and repeats without
   a commit emit no observation. A process crash can skip an observation
   after commit, so recovery reads the durable ledger.
 
-Put durable holds in `GateState`. Outside the hooks, use
-`SqliteStore::update_gate_state`. It shares the inbound admission guard.
-The guard stays held through Raft's reply and synchronous commit checks,
-even if the session times out. Policy decisions in `authorize` must derive
-from the change and durable state. Keep effects inside the transaction
-and allow maintenance of an admitted prefix, including its purge.
-An error or inconsistent storage decision fails closed. Openraft 0.10.2
-treats a storage error as fatal.
+Put durable holds in `GateState` during an admitted change or through
+`SqliteStore::update_gate_state`. The latter shares the admission guard.
+Inbound admission holds that guard through the Raft reply and commit checks
+even if the session times out. Local command admission holds it through
+the durable append or engine rejection.
+
+For a fixed change and explicit holds, advancing the applied index, purging
+an admitted prefix, or persisting an autonomous vote or leader blank entry
+must preserve an earlier `Allow`. Applied progress may release a hold.
+It may never create or extend one. Autonomous votes, blank entries and
+purges must leave the set of permitted changes unchanged. Use the campaign
+screen to defer an election. Derive durable eligibility from the supplied
+change and the transactional ledger. Wall time, callback counts, metrics
+and transient process state cannot affect that decision. Keep authoritative
+effects inside the transaction. `persisted` is an observation hook.
+
+A persistence-time refusal aborts the transaction and stops local Raft.
+`SqliteStore::gate_faulted()` distinguishes this result from an I/O failure.
+It is a process-local diagnostic. Correct the gate before restarting. The
+durable ledger and acknowledged prefix survive the restart. This interface
+is available for lease development with loss decisions disabled. Failover
+integration with lease decisions remains unverified.
 
 A routine inbound refusal produces a retryable deferral before Raft sees the
-request. A vote deferral supplies no grant. A suffix deferral supplies no match
-or conflict. The sender retains a single bounded request and retries within
-the RPC deadline with 20, 40, 80 and at most 160 ms between attempts. Empty
+request. A stale authenticated candidate receives a denial with the higher
+durable vote and no log position. Other vote deferrals supply no grant.
+A suffix deferral supplies no match or conflict. Each call sends at most
+one suffix. The peer's cooldown survives calls and grows through 20, 40,
+80 and 160 ms. An append reply without a deferral clears the cooldown. Empty
 matching-prefix heartbeats run independently and still need authorization for
 the position they acknowledge. Snapshot transfers check admission before
 upload and again after validating the received image. A deferred finish
@@ -262,8 +285,10 @@ Ubuntu and macOS. It covers bounded seeded faults, history-loss recovery,
 gates, membership, TLS processes, trust replacement, crash tests and the
 authority lint. The same job runs the single-node daemon tests. The
 scheduled `core-soak.yaml` workflow runs the long seeded schedule on Ubuntu
-and macOS. The memory schedule restarts seeded nodes during fault injection
-and disables the close-time WAL checkpoint. Windows is outside the Foundation
+and macOS. The memory schedule counts only noise-driven faults and also
+restarts seeded nodes. Two seeds in the required TLS suite kill a voter
+at a parked append boundary and verify the receipt after recovery.
+Windows is outside the Foundation
 platform set and lacks the Unix process fixtures. Hosted tests cover SIGKILL
 and simulated loss of an apply checkpoint. Physical power cuts, hardware
 fsync verification and stable disk-throughput measurements require a

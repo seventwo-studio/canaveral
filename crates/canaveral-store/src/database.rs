@@ -44,6 +44,8 @@ struct Connections {
     )>,
     vote_context:
         Mutex<std::collections::VecDeque<(crate::raft::Vote, Option<crate::raft::LogId>)>>,
+    gate_fault: std::sync::atomic::AtomicBool,
+    append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
 }
@@ -276,6 +278,8 @@ impl Database {
                 snapshot_build: snapshot::BuildQueue::default(),
                 gate: Default::default(),
                 vote_context: Default::default(),
+                gate_fault: Default::default(),
+                append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
             }),
@@ -388,6 +392,32 @@ impl Database {
         gate: Arc<dyn crate::replication::ConsensusGate>,
     ) {
         let _ = self.connections.gate.set((local, gate));
+    }
+
+    pub(crate) fn gate_faulted(&self) -> bool {
+        self.connections
+            .gate_fault
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_gate_fault(&self) {
+        if !self
+            .connections
+            .gate_fault
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            eprintln!("consensus gate refused at persistence; Raft is stopping");
+        }
+    }
+
+    pub(crate) fn flushed_appends(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::raft::LogId>> {
+        self.connections.append_flushed.subscribe()
+    }
+
+    pub(crate) fn append_flushed(&self, id: crate::raft::LogId) {
+        self.connections.append_flushed.send_replace(Some(id));
     }
 
     pub(crate) fn gate(

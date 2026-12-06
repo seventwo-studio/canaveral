@@ -476,6 +476,11 @@ impl SqliteStore {
         self.database.set_snapshot_limits(limits);
     }
 
+    /// Indicates a gate refusal at a persistence boundary in this process.
+    pub fn gate_faulted(&self) -> bool {
+        self.database.gate_faulted()
+    }
+
     /// Reports local persistence state. This is diagnostic and takes no Raft barrier.
     pub async fn health(&self) -> StorageResult<StoreHealth> {
         let (last_applied, schema_version, size_bytes, snapshot_size_bytes, snapshot_last_index) =

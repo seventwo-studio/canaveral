@@ -216,6 +216,7 @@ pub(crate) fn authorize_storage(
             .authorize(change, &mut GateState::new(tx))
             .map_err(|_| StoreError::Unavailable)?;
         if decision != GateDecision::Allow {
+            db.mark_gate_fault();
             return Err(StoreError::Unavailable);
         }
     }
@@ -428,6 +429,9 @@ impl RaftLogStorage<Types> for Backend {
                 tx.commit().map_err(sql_error)?;
                 if let Some(change) = change {
                     notify_storage(&db, &change);
+                    if let Some(entry) = entries.last() {
+                        db.append_flushed(entry.log_id);
+                    }
                 }
                 #[cfg(test)]
                 if let Some(fault) = fault {

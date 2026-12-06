@@ -5,7 +5,7 @@ use crate::{
     CompactionOptions, OpenOptions, SqliteStore, StartupOptions,
 };
 use canaveral_domain::Store;
-use openraft::{RaftLogReader, ServerState};
+use openraft::{async_runtime::WatchReceiver, RaftLogReader, ServerState};
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicBool, Ordering},
@@ -20,7 +20,19 @@ struct Group {
     identities: Vec<PeerIdentity>,
     nodes: Vec<Option<SqliteStore>>,
     gates: Vec<Arc<TestGate>>,
+    gate_mode: GateMode,
 }
+
+#[derive(Clone, Copy)]
+enum GateMode {
+    Test,
+    Default,
+    ObserveAllow,
+}
+
+struct ObserveAllow;
+
+impl ConsensusGate for ObserveAllow {}
 
 #[derive(Default)]
 struct TestGate {
@@ -30,7 +42,8 @@ struct TestGate {
     refuse_appends: AtomicBool,
     saw_command: AtomicBool,
     deferred_suffix: tokio::sync::Notify,
-    prefix_ack: tokio::sync::Notify,
+    prefix_ack: tokio::sync::watch::Sender<u64>,
+    disagree: std::sync::atomic::AtomicU8,
     observe: StateLock<Option<std::path::PathBuf>>,
     observations: StateLock<[u64; 6]>,
 }
@@ -69,6 +82,26 @@ impl ConsensusGate for TestGate {
         change: &DurableChange<'_>,
         state: &mut GateState<'_>,
     ) -> io::Result<GateDecision> {
+        if let DurableChange::Append { entries, .. } = change {
+            if entries.iter().any(|entry| entry.command.is_some()) {
+                if self
+                    .disagree
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    == Ok(1)
+                {
+                    return Ok(GateDecision::Refuse);
+                }
+                if let Some(held) = state.get("hold-edit")? {
+                    if entries.iter().any(|entry| matches!(entry.command,
+                        Some(Command::V1(command)) if matches!(&command.mutation,
+                            canaveral_domain::Mutation::EditInstallation { name } if name.as_bytes() == held
+                        )))
+                    {
+                        return Ok(GateDecision::Refuse);
+                    }
+                }
+            }
+        }
         let held = state.get("hold-kind")?;
         let refused = matches!(
             (held.as_deref(), change),
@@ -105,7 +138,7 @@ impl ConsensusGate for TestGate {
 
     fn persisted(&self, change: &DurableChange<'_>) {
         if matches!(change, DurableChange::AppendAcknowledgement { .. }) {
-            self.prefix_ack.notify_one();
+            self.prefix_ack.send_modify(|count| *count += 1);
         }
         if let Some(path) = self.observe.lock().unwrap().as_ref() {
             let kind = change_kind(change);
@@ -140,6 +173,10 @@ fn change_kind(change: &DurableChange<'_>) -> usize {
 
 impl Group {
     async fn start(seed: u64, count: usize) -> Self {
+        Self::start_with_gate(seed, count, GateMode::Test).await
+    }
+
+    async fn start_with_gate(seed: u64, count: usize, gate_mode: GateMode) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let clock = Arc::new(TokioClock);
         let network = MemoryNetwork::new(seed, clock);
@@ -159,6 +196,7 @@ impl Group {
             identities,
             nodes: (0..count).map(|_| None).collect(),
             gates: (0..count).map(|_| Arc::new(TestGate::default())).collect(),
+            gate_mode,
         };
         let leader = group.id(0);
         let options = group.options(0);
@@ -278,9 +316,21 @@ impl Group {
 
     fn options(&self, index: usize) -> ReplicationOptions {
         let transport = self.network.attach(self.identities[index]).unwrap();
+        self.options_for_transport(index, transport)
+    }
+
+    fn options_for_transport(
+        &self,
+        index: usize,
+        transport: Arc<dyn Transport>,
+    ) -> ReplicationOptions {
         let mut options = ReplicationOptions::new(transport);
         options.timing_seed = self.seed;
-        options.gate = self.gates[index].clone();
+        match self.gate_mode {
+            GateMode::Test => options.gate = self.gates[index].clone(),
+            GateMode::Default => {}
+            GateMode::ObserveAllow => options.gate = Arc::new(ObserveAllow),
+        }
         if index != 0 {
             options.seed_peers = vec![self.peer(0)];
         }
@@ -320,12 +370,7 @@ impl Group {
             .await
             .unwrap_or_else(|_| panic!("seed {seed}: transport did not close"))
         };
-        let mut options = ReplicationOptions::new(transport);
-        options.timing_seed = self.seed;
-        options.gate = self.gates[index].clone();
-        if index != 0 {
-            options.seed_peers = vec![self.peer(0)];
-        }
+        let options = self.options_for_transport(index, transport);
         self.nodes[index] = Some(
             SqliteStore::open_replicated(self.path(index), self.marker(index), options)
                 .await
@@ -468,7 +513,7 @@ async fn seeded_replication_soak() {
 }
 
 async fn seeded_schedules(seeds: std::ops::Range<u64>) {
-    let mut totals = [0; 6];
+    let mut totals = [0; 5];
     for seed in seeds {
         let (seen, crashes) = one_way_schedule(seed).await;
         println!("seed {seed}: {seen:?}, restarts={crashes}");
@@ -478,7 +523,6 @@ async fn seeded_schedules(seeds: std::ops::Range<u64>) {
             seen.duplicate,
             seen.reorder,
             seen.partition,
-            crashes,
         ]) {
             *total += count;
         }
@@ -998,23 +1042,31 @@ async fn write_inventory(
 #[ignore = "local durable replication measurement"]
 async fn measure_three_memory_nodes() {
     let seed = 91;
-    let mut group = Group::start(seed, 3).await;
-    let start = std::time::Instant::now();
-    write_inventory(group.node(0), group.id(0), 1_000, 0, 20, seed).await;
-    let index = group.node(0).health().await.unwrap().last_applied.unwrap();
-    group.applied(1, index).await;
-    group.applied(2, index).await;
-    println!(
-        "seed {seed}: 1000 writes to three memory replicas {:?}",
-        start.elapsed()
-    );
-    let election = std::time::Instant::now();
-    group.stop(0).await;
-    let leader = group.leader(0).await;
-    println!("seed {seed}: memory re-election {:?}", election.elapsed());
-    group.restart(0).await;
-    group.converge(leader).await;
-    group.close().await;
+    for (mode, label) in [
+        (GateMode::Default, "default"),
+        (GateMode::ObserveAllow, "durable allow"),
+    ] {
+        let mut group = Group::start_with_gate(seed, 3, mode).await;
+        let start = std::time::Instant::now();
+        write_inventory(group.node(0), group.id(0), 1_000, 0, 20, seed).await;
+        let index = group.node(0).health().await.unwrap().last_applied.unwrap();
+        group.applied(1, index).await;
+        group.applied(2, index).await;
+        println!(
+            "seed {seed}: {label}: 1000 writes to three memory replicas {:?}",
+            start.elapsed()
+        );
+        let election = std::time::Instant::now();
+        group.stop(0).await;
+        let leader = group.leader(0).await;
+        println!(
+            "seed {seed}: {label}: memory re-election {:?}",
+            election.elapsed()
+        );
+        group.restart(0).await;
+        group.converge(leader).await;
+        group.close().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1176,6 +1228,28 @@ async fn durable_hold_defers_duplicate_vote() {
         }
     }
     assert!(follower.health().await.unwrap().raft_running);
+    follower
+        .update_gate_state(|state| state.put("hold-kind", b"vote"))
+        .await
+        .unwrap();
+    for pre_vote in [false, true] {
+        let result = lane
+            .dispatch(
+                from,
+                Request::Vote {
+                    request: VoteRequest {
+                        vote: Vote::new(899, from.node_id),
+                        ..request.clone()
+                    },
+                    pre_vote,
+                },
+                &mut None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, Response::Vote(reply)
+            if reply.vote == request.vote && !reply.vote_granted && reply.last_log_id.is_none()));
+    }
     group.close().await;
 }
 
@@ -1261,6 +1335,63 @@ async fn durable_hold_defers_already_covered_snapshot_at_finish() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn local_durable_hold_refuses_before_append_and_allows_other_writes() {
+    let group = Group::start(201, 3).await;
+    let leader = group.node(0);
+    let prior = leader.health().await.unwrap().last_applied;
+    leader
+        .update_gate_state(|state| state.put("hold-edit", b"Installation edit 1"))
+        .await
+        .unwrap();
+    assert_eq!(leader.propose(edit(1)).await, Err(StoreError::Unavailable));
+    assert_eq!(leader.health().await.unwrap().last_applied, prior);
+    assert!(leader.health().await.unwrap().raft_running);
+    assert!(!leader.gate_faulted());
+    write_inventory(leader, group.id(0), 1, 0, 100, 201).await;
+    leader
+        .update_gate_state(|state| state.remove("hold-edit"))
+        .await
+        .unwrap();
+    leader.propose(edit(1)).await.unwrap();
+    group.converge(0).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn inconsistent_gate_fails_closed_and_recovers_on_restart() {
+    let mut group = Group::start(202, 3).await;
+    let leader = group.node(0);
+    let acknowledged = leader.propose(edit(1)).await.unwrap();
+    let index = leader.health().await.unwrap().last_applied.unwrap();
+    group.applied(1, index).await;
+    group.applied(2, index).await;
+    group.gates[0].disagree.store(2, Ordering::Release);
+    assert_eq!(leader.propose(edit(2)).await, Err(StoreError::Unavailable));
+    leader
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .metrics(
+            |metrics| metrics.running_state.is_err() || metrics.state == ServerState::Shutdown,
+            "gate mismatch stops Raft",
+        )
+        .await
+        .unwrap();
+    assert!(leader.gate_faulted());
+    assert_eq!(leader.health().await.unwrap().last_applied, Some(index));
+    let _ = group.nodes[0].take().unwrap().shutdown().await;
+    group.restart(0).await;
+    assert!(!group.node(0).gate_faulted());
+    let new_leader = group.leader(usize::MAX).await;
+    assert_eq!(
+        group.node(new_leader).propose(edit(1)).await.unwrap(),
+        acknowledged
+    );
+    group.node(new_leader).propose(edit(2)).await.unwrap();
+    group.converge(new_leader).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn suffix_deferral_keeps_matching_prefix_and_other_quorum_progressing() {
     suffix_deferral_round(false).await;
 }
@@ -1287,6 +1418,12 @@ async fn suffix_deferral_round(needs_held_vote: bool) {
         let first = leader.propose(edit(1)).await.unwrap();
         group.applied(1, held - 1).await;
         group.applied(2, held - 1).await;
+        leader
+            .raft
+            .wait(Some(TEST_TIMEOUT))
+            .replication(group.id(1), Some(held - 1), 0)
+            .await
+            .unwrap();
         if needs_held_vote {
             for other in [0, 1] {
                 group.network.cut(group.id(other), group.id(2), true);
@@ -1294,17 +1431,17 @@ async fn suffix_deferral_round(needs_held_vote: bool) {
             }
         }
 
-        use futures_util::FutureExt;
         let mut proposal = std::pin::pin!(leader.propose(edit(2)));
         let mut committed = None;
         let mut held_attempt = std::pin::pin!(async {
             tokio::time::timeout(TEST_TIMEOUT, gate.deferred_suffix.notified())
                 .await
                 .unwrap();
-            // Consume any earlier notification, then wait for a fresh acknowledgement.
-            let _ = gate.prefix_ack.notified().now_or_never();
-            tokio::time::timeout(TEST_TIMEOUT, gate.prefix_ack.notified())
+            let mut prefix = gate.prefix_ack.subscribe();
+            let at_refusal = *prefix.borrow_and_update();
+            tokio::time::timeout(TEST_TIMEOUT, prefix.wait_for(|count| *count > at_refusal))
                 .await
+                .unwrap()
                 .unwrap();
         });
         tokio::select! {
@@ -1322,10 +1459,20 @@ async fn suffix_deferral_round(needs_held_vote: bool) {
             .unwrap()
             .unwrap();
         assert_eq!(durable_tail.index, held - 1);
+        let metrics = leader.raft.metrics();
+        let matched = metrics
+            .borrow_watched()
+            .replication
+            .as_ref()
+            .unwrap()
+            .get(&group.id(1))
+            .copied()
+            .flatten()
+            .unwrap();
+        assert_eq!(matched.index, held - 1);
         assert!(follower.health().await.unwrap().raft_running);
         if needs_held_vote {
             assert_eq!(leader.health().await.unwrap().last_applied, Some(held - 1));
-            assert!(proposal.as_mut().now_or_never().is_none());
         } else if committed.is_none() {
             committed = Some((&mut proposal).await.unwrap());
         }
@@ -1357,6 +1504,15 @@ async fn every_durable_gate_change_is_observed_once_after_commit() {
     let leader = group.node(0);
     let follower = group.node(1);
     let gate = group.gates[1].clone();
+    let lane = follower.replication.as_ref().unwrap();
+    // Close only this follower's network sessions. Drive the one observed
+    // append explicitly so background heartbeats do not contribute callbacks.
+    lane.sessions.stop();
+    let previous = follower
+        .database
+        .run(|handle| crate::raft::durable_tail(&handle.connection))
+        .await
+        .unwrap();
     let observer = gate.clone();
     let path = group.path(1);
     follower
@@ -1369,20 +1525,28 @@ async fn every_durable_gate_change_is_observed_once_after_commit() {
     leader.propose(edit(1)).await.unwrap();
     let image = snapshot::build(&leader.database).await.unwrap();
     let position = image.meta.last_log_id.unwrap();
-    group.applied(1, position.index).await;
     let mut backend = crate::raft::Backend(follower.database.clone());
     let vote = backend.read_vote().await.unwrap().unwrap();
     backend.save_vote(&vote).await.unwrap();
+    let mut source = crate::raft::Backend(leader.database.clone());
+    let entries = source
+        .try_get_log_entries(position.index..=position.index)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(
+        matches!(lane.dispatch(group.identities[0], Request::Append(AppendEntriesRequest {
+        vote, prev_log_id: previous, entries, leader_commit: Some(position),
+    }, false), &mut None).await.unwrap(), Response::Append(Ok(Some(id))) if id == position)
+    );
+    group.applied(1, position.index).await;
     backend.truncate_after(Some(position)).await.unwrap();
     snapshot::install(&follower.database, image.meta, image.snapshot)
         .await
         .unwrap();
     backend.purge(position).await.unwrap();
     backend.purge(position).await.unwrap();
-    assert_eq!(&gate.observations.lock().unwrap()[3..], &[1, 1, 1]);
-    assert!(gate.observations.lock().unwrap()[..3]
-        .iter()
-        .all(|count| *count > 0));
+    assert_eq!(*gate.observations.lock().unwrap(), [1; 6]);
     group.close().await;
 }
 

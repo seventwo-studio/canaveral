@@ -139,6 +139,12 @@ pub enum GateDecision {
 }
 
 pub trait ConsensusGate: Send + Sync {
+    /// False opts out of durable admission and all persistence hooks. Only
+    /// declare it when those hooks carry no policy, writes or observations.
+    fn requires_durable_admission(&self) -> bool {
+        true
+    }
+
     /// Fast policy screen for campaigns, local proposals and inbound requests.
     fn check(&self, _request: GateRequest<'_>) -> GateDecision {
         GateDecision::Allow
@@ -161,7 +167,11 @@ pub trait ConsensusGate: Send + Sync {
 #[derive(Default)]
 pub struct AllowConsensus;
 
-impl ConsensusGate for AllowConsensus {}
+impl ConsensusGate for AllowConsensus {
+    fn requires_durable_admission(&self) -> bool {
+        false
+    }
+}
 
 /// Empty members trust only these explicitly provisioned peers until their
 /// first Raft configuration is known. A seed is required on a wiped learner.
@@ -192,6 +202,8 @@ impl ReplicationOptions {
 const WRITE_QUEUE: usize = 64;
 const WRITE_BATCH: usize = 32;
 type QueuedWrite = (Prepared, oneshot::Sender<Outcome>);
+type WriteReply = Result<openraft::raft::WriteResult<Types>, openraft::errors::Fatal<Types>>;
+type WriteStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = WriteReply> + Send>>;
 
 pub(crate) struct Replication {
     local: PeerIdentity,
@@ -226,7 +238,9 @@ impl Replication {
             return Err(refused());
         }
         database.set_snapshot_limits(options.snapshot_limits);
-        database.set_gate(local, options.gate.clone());
+        if options.gate.requires_durable_admission() {
+            database.set_gate(local, options.gate.clone());
+        }
         database.snapshot_build().set_clock(options.clock.clone());
         let started = options.clock.now();
         Ok(Arc::new(Self {
@@ -511,14 +525,15 @@ impl Replication {
                 batch.push(next);
             }
             let (commands, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            let Ok((mut responses, mut first)) = self.submit_batch(commands).await else {
+                continue;
+            };
             let _ = deadline(self.clock(), RPC_TIMEOUT, async {
-                let mut responses = self
-                    .node()?
-                    .client_write_many(commands, openraft::raft::WriteOption::default())
-                    .await
-                    .map_err(|_| unavailable())?;
                 for reply in replies {
-                    if let Some(Ok(Ok(result))) = responses.next().await {
+                    if let Some(Ok(Ok(result))) = match first.take() {
+                        Some(first) => first,
+                        None => responses.next().await,
+                    } {
                         if let Some(outcome) = result.response {
                             let _ = reply.send(outcome);
                         }
@@ -528,6 +543,56 @@ impl Replication {
             })
             .await;
         }
+    }
+
+    async fn submit_batch(
+        &self,
+        commands: Vec<Prepared>,
+    ) -> io::Result<(WriteStream, Option<Option<WriteReply>>)> {
+        use futures_util::StreamExt;
+        use openraft::raft::WriteOption;
+        let node = self.node()?;
+        let guard = if self.database.gate().is_some() {
+            Some(self.authority.lock().await)
+        } else {
+            None
+        };
+        let (expected, mut flushed, options) = if guard.is_some() {
+            let vote = node
+                .with_raft_state(|state| *state.vote_ref())
+                .await
+                .map_err(|_| unavailable())?;
+            if !vote.is_committed() || *vote.leader_id().node_id() != self.local.node_id {
+                return Err(unavailable());
+            }
+            let mut flushed = self.database.flushed_appends();
+            flushed.borrow_and_update();
+            let Some((tail, expected)) =
+                persistence::admit_local(&self.database, self.local, vote, commands.clone())
+                    .await?
+            else {
+                return Err(io::ErrorKind::WouldBlock.into());
+            };
+            let options =
+                WriteOption::expect_leader(vote.leader_id().to_committed()).with_last_log_id(tail);
+            (Some(expected), Some(flushed), options)
+        } else {
+            (None, None, WriteOption::default())
+        };
+        let mut responses = node
+            .client_write_many(commands, options)
+            .await
+            .map_err(|_| unavailable())?;
+        let first = if let (Some(expected), Some(flushed)) = (expected, &mut flushed) {
+            tokio::select! {
+                result = responses.next() => Some(result),
+                _ = flushed.wait_for(|id| id.is_some_and(|id| id >= expected)) => None,
+            }
+        } else {
+            None
+        };
+        drop(guard);
+        Ok((responses, first))
     }
 
     async fn has_history(&self) -> io::Result<bool> {
@@ -627,16 +692,17 @@ impl Replication {
                     pre_vote,
                 }) == GateDecision::Refuse
                 {
-                    return Ok(Response::Deferred);
+                    return self.deferred_vote(term).await;
                 }
                 let change =
                     persistence::vote_change(local, request.vote, Some(request.last_log_id));
-                if !persistence::admit(&self.database, move |tx, gate| {
-                    persistence::permits(tx, gate, &change)
-                })
-                .await?
+                if self.database.gate().is_some()
+                    && !persistence::admit(&self.database, move |tx, gate| {
+                        persistence::permits(tx, gate, &change)
+                    })
+                    .await?
                 {
-                    return Ok(Response::Deferred);
+                    return self.deferred_vote(term).await;
                 }
                 let node = node.clone();
                 let database = self.database.clone();
@@ -675,18 +741,20 @@ impl Replication {
                 {
                     return Ok(Response::Deferred);
                 }
-                let committed = node
-                    .with_raft_state(|state| state.local_committed().copied())
-                    .await
-                    .map_err(|_| unavailable())?;
-                let planned = request.clone();
-                let local = self.local;
-                if !persistence::admit(&self.database, move |tx, gate| {
-                    persistence::admits_append(tx, gate, local, from, &planned, committed)
-                })
-                .await?
-                {
-                    return Ok(Response::Deferred);
+                if self.database.gate().is_some() {
+                    let committed = node
+                        .with_raft_state(|state| state.local_committed().copied())
+                        .await
+                        .map_err(|_| unavailable())?;
+                    let planned = request.clone();
+                    let local = self.local;
+                    if !persistence::admit(&self.database, move |tx, gate| {
+                        persistence::admits_append(tx, gate, local, from, &planned, committed)
+                    })
+                    .await?
+                    {
+                        return Ok(Response::Deferred);
+                    }
                 }
                 let lane = self.clone();
                 let node = node.clone();
@@ -696,26 +764,35 @@ impl Replication {
                         .await
                         .map_err(|_| unavailable())?;
                     if let Ok(through) = result {
-                        let database = lane.database.clone();
-                        database
-                            .clone()
-                            .run(move |handle| {
-                                let tx = handle
-                                    .connection
-                                    .transaction()
-                                    .map_err(crate::database::sql_error)?;
-                                let acknowledgement = DurableChange::AppendAcknowledgement {
-                                    leader: from,
-                                    term,
-                                    through: through.as_ref().map(LogPosition::from_log_id),
-                                };
-                                crate::raft::authorize_storage(&database, &tx, &acknowledgement)?;
-                                tx.commit().map_err(crate::database::sql_error)?;
-                                crate::raft::notify_storage(&database, &acknowledgement);
-                                Ok(())
-                            })
-                            .await
-                            .map_err(|_| unavailable())?;
+                        if lane.database.gate().is_some() {
+                            let database = lane.database.clone();
+                            let acknowledged = database
+                                .clone()
+                                .run(move |handle| {
+                                    let tx = handle
+                                        .connection
+                                        .transaction()
+                                        .map_err(crate::database::sql_error)?;
+                                    let acknowledgement = DurableChange::AppendAcknowledgement {
+                                        leader: from,
+                                        term,
+                                        through: through.as_ref().map(LogPosition::from_log_id),
+                                    };
+                                    crate::raft::authorize_storage(
+                                        &database,
+                                        &tx,
+                                        &acknowledgement,
+                                    )?;
+                                    tx.commit().map_err(crate::database::sql_error)?;
+                                    crate::raft::notify_storage(&database, &acknowledgement);
+                                    Ok(())
+                                })
+                                .await;
+                            if acknowledged.is_err() && lane.database.gate_faulted() {
+                                let _ = node.try_shutdown().await;
+                            }
+                            acknowledged.map_err(|_| unavailable())?;
+                        }
                         *lane.last_contact.lock().unwrap() = lane.clock().now();
                     }
                     Ok(Response::Append(result.map_err(Into::into)))
@@ -854,6 +931,9 @@ impl Replication {
         {
             return Ok(false);
         }
+        if self.database.gate().is_none() {
+            return Ok(true);
+        }
         let local = self.local;
         let committed = self
             .node()?
@@ -864,6 +944,20 @@ impl Replication {
             persistence::admits_snapshot(tx, gate, local, vote, position, committed)
         })
         .await
+    }
+
+    async fn deferred_vote(&self, candidate_term: u64) -> io::Result<Response> {
+        let current: Option<Vote> = self
+            .database
+            .run(|handle| crate::database::raft_state(&handle.connection, crate::raft::VOTE))
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(match current {
+            Some(vote) if vote.leader_id().term() > candidate_term => {
+                Response::Vote(VoteResponse::new(vote, None, false))
+            }
+            _ => Response::Deferred,
+        })
     }
 
     async fn known_leader(&self) -> io::Result<Peer> {
@@ -1027,51 +1121,46 @@ impl RaftNetworkV2<Types> for Client {
             .as_ref()
             .ok_or_else(|| Unreachable::from_string("Raft peer unavailable"))?;
         let peer = self.member.peer(lane.local);
-        let admit_learner = deadline(
-            lane.clock(),
-            option.hard_ttl().min(RPC_TIMEOUT),
-            lane.admits_learner(peer.identity),
-        )
-        .await
-        .map_err(|_| Unreachable::from_string("Raft peer unavailable"))?;
         let clock = lane.clock();
-        let expires = clock.now() + option.hard_ttl().min(RPC_TIMEOUT);
-        let mut backoff = DEFER_MIN;
-        let mut was_deferred = false;
-        let response = loop {
-            let remaining = expires.saturating_duration_since(clock.now());
+        let ttl = option.hard_ttl().min(RPC_TIMEOUT);
+        let expires = clock.now() + ttl;
+        let admit_learner = deadline(clock, ttl, lane.admits_learner(peer.identity))
+            .await
+            .map_err(|_| Unreachable::from_string("Raft peer unavailable"))?;
+        let suffix = !request.entries.is_empty();
+        let remaining = loop {
+            let now = clock.now();
+            let remaining = expires.saturating_duration_since(now);
             if remaining.is_zero() {
                 return Err(deferred());
             }
-            let reply = lane
-                .rpc(
-                    &peer,
-                    Request::Append(request.clone(), admit_learner),
-                    remaining,
-                )
-                .await
-                .map_err(|error| {
-                    if was_deferred && error.kind() == io::ErrorKind::TimedOut {
-                        deferred()
-                    } else {
-                        Unreachable::from_string("Raft peer unavailable").into()
-                    }
-                })?;
-            if !matches!(reply, Response::Deferred) {
-                break reply;
+            let cooldown = if suffix {
+                lane.sessions
+                    .suffix_cooldown(peer.identity.node_id, now)
+                    .map_err(|_| deferred())?
+            } else {
+                Duration::ZERO
+            };
+            if cooldown.is_zero() {
+                break remaining;
             }
-            was_deferred = true;
-            // Openraft sends empty matching-prefix heartbeats independently.
-            // Retain a single suffix here, without reporting a conflict or match.
-            if request.entries.is_empty()
-                || backoff >= expires.saturating_duration_since(clock.now())
-            {
-                return Err(deferred());
-            }
-            clock.sleep(backoff).await;
-            backoff = (backoff * 2).min(DEFER_MAX);
+            clock.sleep(cooldown.min(remaining)).await;
         };
+        let response = lane
+            .rpc(&peer, Request::Append(request, admit_learner), remaining)
+            .await
+            .map_err(|_| Unreachable::from_string("Raft peer unavailable"))?;
+        if suffix && matches!(response, Response::Append(_) | Response::Deferred) {
+            lane.sessions
+                .suffix_result(
+                    peer.identity.node_id,
+                    clock.now(),
+                    matches!(response, Response::Deferred),
+                )
+                .map_err(|_| deferred())?;
+        }
         match response {
+            Response::Deferred => Err(deferred()),
             Response::MissingHistory => {
                 Err(Unreachable::from_string("replication peer lost durable history").into())
             }

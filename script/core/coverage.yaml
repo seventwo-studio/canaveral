@@ -679,6 +679,12 @@ coverage:
           - canaveral_store::replication::tests::authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote
           - canaveral_store::replication::tests::local_campaign_can_defer_bootstrap
   - capabilities:
+      - trait:ConsensusGate.requires_durable_admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::session::pending_requests_are_bounded_and_cancel_releases_capacity
+  - capabilities:
       - trait:ConsensusGate.authorize
     checks:
       - job: core/foundation
@@ -813,6 +819,19 @@ coverage:
         tests:
           - canaveral_store::replication::tests::suffix_deferral_keeps_matching_prefix_and_other_quorum_progressing
           - canaveral_store::replication::tests::suffix_deferral_stalls_quorum_until_released
+          - canaveral_store::replication::session::suffix_backoff_survives_calls_and_caps
+  - capabilities:
+      - feature:replication-local-durable-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::local_durable_hold_refuses_before_append_and_allows_other_writes
+  - capabilities:
+      - feature:replication-gate-disagreement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::inconsistent_gate_fails_closed_and_recovers_on_restart
   - capabilities:
       - feature:replication-higher-vote-propagation
     checks:

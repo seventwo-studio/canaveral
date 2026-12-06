@@ -202,10 +202,6 @@ impl SendMemory {
         let mut links = self.network.0.network.lock().unwrap();
         self.ordinal += 1;
         if links.cuts.contains(&self.direction) {
-            #[cfg(test)]
-            {
-                links.observed.partition += 1;
-            }
             return Some(FaultAction::Drop);
         }
         if let Some(rules) = links.rules.get_mut(&self.direction) {
@@ -217,17 +213,23 @@ impl SendMemory {
                     _ => true,
                 };
                 if matches {
-                    let action = rules.pop_front();
-                    #[cfg(test)]
-                    links.observed.record(action);
-                    return action;
+                    return rules.pop_front();
                 }
             }
         }
-        let seed = self.network.0.seed
-            ^ self.ordinal
+        let link_seed = self.network.0.seed
             ^ self.direction.0.as_u128() as u64
             ^ (self.direction.1.as_u128() as u64).rotate_left(17);
+        // A seeded directional burst drops a whole run of frames, separately
+        // from the occasional one-frame drop and manually scripted cuts.
+        if links.noisy && mix(link_seed ^ (self.ordinal / 6).rotate_left(31)).is_multiple_of(47) {
+            #[cfg(test)]
+            {
+                links.observed.partition += 1;
+            }
+            return Some(FaultAction::Drop);
+        }
+        let seed = link_seed ^ self.ordinal;
         let action = if links.noisy {
             match mix(seed) % 53 {
                 0 => Some(FaultAction::Drop),
@@ -255,9 +257,7 @@ impl SendMemory {
 impl FaultCounts {
     fn record(&mut self, action: Option<FaultAction>) {
         match action {
-            Some(
-                FaultAction::Drop | FaultAction::DropAppendReply | FaultAction::DropProposalReply,
-            ) => self.drop += 1,
+            Some(FaultAction::Drop) => self.drop += 1,
             Some(FaultAction::Delay(_)) => self.delay += 1,
             Some(FaultAction::Duplicate) => self.duplicate += 1,
             Some(FaultAction::Reorder) => self.reorder += 1,

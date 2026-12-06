@@ -31,6 +31,25 @@ struct Links {
 struct Link {
     dial: tokio::sync::Mutex<Dial>,
     session: Mutex<Option<Arc<Session>>>,
+    append_backoff: Mutex<AppendBackoff>,
+}
+
+#[derive(Default)]
+struct AppendBackoff {
+    retry: Option<Instant>,
+    delay: Duration,
+}
+
+impl AppendBackoff {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.retry
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
+    }
+
+    fn record_deferral(&mut self, now: Instant) {
+        self.delay = (self.delay * 2).clamp(super::DEFER_MIN, super::DEFER_MAX);
+        self.retry = Some(now + self.delay);
+    }
 }
 
 #[derive(Default)]
@@ -40,6 +59,26 @@ struct Dial {
 }
 
 impl Sessions {
+    pub fn suffix_cooldown(&self, peer: Uuid, now: Instant) -> io::Result<Duration> {
+        Ok(self
+            .link(peer)?
+            .append_backoff
+            .lock()
+            .unwrap()
+            .remaining(now))
+    }
+
+    pub fn suffix_result(&self, peer: Uuid, now: Instant, deferred: bool) -> io::Result<()> {
+        let link = self.link(peer)?;
+        let mut backoff = link.append_backoff.lock().unwrap();
+        if deferred {
+            backoff.record_deferral(now);
+        } else {
+            *backoff = AppendBackoff::default();
+        }
+        Ok(())
+    }
+
     fn link(&self, id: Uuid) -> io::Result<Arc<Link>> {
         let mut links = self.0.lock().unwrap();
         if links.stopped {
@@ -149,6 +188,29 @@ impl Sessions {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn suffix_backoff_survives_calls_and_caps() {
+    let sessions = Sessions::default();
+    let peer = Uuid::from_u128(201);
+    let other = Uuid::from_u128(202);
+    let mut now = Instant::now();
+    for millis in [20, 40, 80, 160, 160, 160] {
+        sessions.suffix_result(peer, now, true).unwrap();
+        let delay = Duration::from_millis(millis);
+        assert_eq!(sessions.suffix_cooldown(peer, now).unwrap(), delay);
+        assert!(sessions.suffix_cooldown(other, now).unwrap().is_zero());
+        now += delay;
+        assert!(sessions.suffix_cooldown(peer, now).unwrap().is_zero());
+    }
+    sessions.suffix_result(peer, now, false).unwrap();
+    sessions.suffix_result(peer, now, true).unwrap();
+    assert_eq!(
+        sessions.suffix_cooldown(peer, now).unwrap(),
+        super::DEFER_MIN
+    );
 }
 
 type Reply = oneshot::Sender<io::Result<Response>>;
@@ -393,6 +455,10 @@ async fn pending_requests_are_bounded_and_cancel_releases_capacity() {
     .await
     .unwrap();
     let lane = store.replication.as_ref().unwrap();
+    assert!(
+        store.database.gate().is_none(),
+        "the default gate must skip durable admission"
+    );
     let (tx, mut outgoing) = mpsc::channel(MAX_IN_FLIGHT);
     let (closed, _) = watch::channel(false);
     let session = Session {

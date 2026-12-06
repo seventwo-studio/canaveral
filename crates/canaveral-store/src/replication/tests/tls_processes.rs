@@ -381,11 +381,15 @@ async fn tls_child() {
                 json!({"ok":true})
             }
             "parkAppend" => {
+                let point = if request["before"] == true {
+                    crate::tests::Point::BeforeAppend
+                } else {
+                    crate::tests::Point::AfterAppend
+                };
                 store
                     .database
-                    .run(|handle| {
-                        handle.fault =
-                            Some(crate::tests::Fault::Park(crate::tests::Point::AfterAppend));
+                    .run(move |handle| {
+                        handle.fault = Some(crate::tests::Fault::Park(point));
                         Ok(())
                     })
                     .await
@@ -449,16 +453,18 @@ async fn tls_child() {
 
 #[tokio::test]
 async fn three_tls_processes_fail_over_and_restore_wiped_member() {
-    tls_trial(false).await;
+    for seed in [11, 12] {
+        tls_trial(false, seed).await;
+    }
 }
 
 #[tokio::test]
 #[ignore = "loopback TLS durability and 64 MiB snapshot measurement"]
 async fn measure_three_tls_processes() {
-    tls_trial(true).await;
+    tls_trial(true, SEED).await;
 }
 
-async fn tls_trial(measure: bool) {
+async fn tls_trial(measure: bool, crash_seed: u64) {
     let mut fixture = Fixture::new();
     let mut first = fixture.start(0, "bootstrap", None, &[]).await;
     first.ask(json!({"action":"bootstrap"})).await;
@@ -508,20 +514,30 @@ async fn tls_trial(measure: bool) {
         start.elapsed()
     );
 
-    second.ask(json!({"action":"parkAppend"})).await;
-    let mid_append = first.ask(json!({"action":"edit","sequence":2})).await;
-    second.await_parked_append().await;
-    let second_addr = second.peer.addresses[0];
-    second.kill().await;
-    second = fixture
+    let before_append = crash_seed.is_multiple_of(2);
+    let (crash_index, victim) = if before_append {
+        (2, &mut third)
+    } else {
+        (1, &mut second)
+    };
+    println!("seed {crash_seed}: SIGKILL voter {crash_index}, before append={before_append}");
+    victim
+        .ask(json!({"action":"parkAppend","before":before_append}))
+        .await;
+    let (mid_append, ()) = tokio::join!(first.ask(json!({"action":"edit","sequence":2})), async {
+        victim.await_parked_append().await;
+        victim.kill().await;
+    },);
+    let address = victim.peer.addresses[0];
+    *victim = fixture
         .start(
-            1,
+            crash_index,
             "open",
-            Some(second_addr),
+            Some(address),
             std::slice::from_ref(&first.peer),
         )
         .await;
-    second
+    victim
         .ask(json!({"action":"wait","index":mid_append["index"]}))
         .await;
 
@@ -553,6 +569,11 @@ async fn tls_trial(measure: bool) {
     assert_eq!(
         initial["outcome"], replay["outcome"],
         "seed {SEED}: TLS receipt"
+    );
+    let replay = leader.ask(json!({"action":"edit","sequence":2})).await;
+    assert_eq!(
+        mid_append["outcome"], replay["outcome"],
+        "seed {crash_seed}: killed write receipt"
     );
     if measure {
         // These real mutations build a retained change window over 64 MiB.

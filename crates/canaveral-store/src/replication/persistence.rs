@@ -169,12 +169,10 @@ fn log_at(tx: &Connection, index: u64) -> StorageResult<Option<LogId>> {
 
 /// Evaluate the same policy that will run in storage, with gate writes visible
 /// to subsequent checks in this admission and rolled back before dispatch.
-pub(super) async fn admit(
+pub(super) async fn admit<T: Send + 'static>(
     db: &Database,
-    evaluate: impl FnOnce(&Connection, &dyn super::ConsensusGate) -> StorageResult<bool>
-        + Send
-        + 'static,
-) -> io::Result<bool> {
+    evaluate: impl FnOnce(&Connection, &dyn super::ConsensusGate) -> StorageResult<T> + Send + 'static,
+) -> io::Result<T> {
     let gate = db.gate().expect("replicated store gate").1.clone();
     db.run(move |handle| {
         let tx = handle
@@ -187,6 +185,41 @@ pub(super) async fn admit(
     })
     .await
     .map_err(raft::io_error)
+}
+
+pub(super) async fn admit_local(
+    db: &Database,
+    local: PeerIdentity,
+    vote: Vote,
+    commands: Vec<raft::Prepared>,
+) -> io::Result<Option<(LogId, LogId)>> {
+    use openraft::vote::RaftLeaderId;
+    admit(db, move |tx, gate| {
+        let Some(tail) = raft::durable_tail(tx)? else {
+            return Ok(None);
+        };
+        let next = tail.index + 1;
+        let leader = vote.leader_id().to_committed();
+        let entries = commands
+            .into_iter()
+            .enumerate()
+            .map(|(offset, command)| Entry {
+                log_id: LogId::new(leader, next + offset as u64),
+                payload: EntryPayload::Normal(command),
+            })
+            .collect::<Vec<_>>();
+        let allowed = permits(
+            tx,
+            gate,
+            &DurableChange::Append {
+                local,
+                previous: Some(LogPosition::from_log_id(&tail)),
+                entries: &gate_entries(&entries),
+            },
+        )?;
+        Ok(allowed.then(|| (tail, entries.last().expect("nonempty write batch").log_id)))
+    })
+    .await
 }
 
 pub(super) fn permits(
