@@ -102,16 +102,24 @@ function validFingerprints(value) {
     && Object.entries(value).every(([id, hash]) => jobId(id) && typeof hash === 'string' && /^[\da-f]{64}$/.test(hash));
 }
 
-export function fingerprintJobs(cwd, base, plan) {
-  // Use the entire tested merge tree until narrower input sets are proven.
+export function fingerprintJobs(cwd, base, plan, inputJobs, revision = 'HEAD') {
   const rev = ref => execFileSync('git', ['rev-parse', '--verify', ref], { cwd, encoding: 'utf8' }).trim();
-  const tree = rev('HEAD^{tree}'), workflows = rev('HEAD:.github/workflows');
+  const tree = rev(revision + '^{tree}'), workflows = rev(revision + ':.github/workflows');
   const entries = execFileSync('git', ['ls-tree', '-r', '-z', tree], { cwd, encoding: 'utf8' }).split('\0');
   if (entries.some(entry => /^(?:120000|160000) /.test(entry))) throw Error('Merge tree contains links without an input proof');
   const ids = [...Object.keys(plan.validate).filter(id => !['core', 'remote-tls-acceptance'].includes(id)),
     ...Object.keys(plan.core).map(id => 'core/' + id)];
+  const policy = new Set(['ci-plan.mjs', 'ci-inputs.mjs', 'ci-discovery.mjs', 'ci-history.mjs', 'ci-gate.mjs', 'ci-areas.json', 'coverage.yaml']
+    .map(file => 'script/core/' + file));
+  const inputs = new Map(ids.map(id => [id, []]));
+  const common = [];
+  for (const entry of entries.filter(Boolean)) {
+    const path = entry.slice(entry.indexOf('\t') + 1);
+    if (policy.has(path)) common.push(entry);
+    if (inputJobs) for (const id of inputJobs(path)) inputs.get(id)?.push(entry);
+  }
   return Object.fromEntries(ids.map(id => [id, createHash('sha256')
-    .update(JSON.stringify([id, base, tree, workflows])).digest('hex')]));
+    .update(JSON.stringify([id, base, workflows, common, inputJobs ? inputs.get(id) : tree])).digest('hex')]));
 }
 
 export function carryJobs(plan, prior, uncertain = false, fingerprints) {
@@ -121,13 +129,19 @@ export function carryJobs(plan, prior, uncertain = false, fingerprints) {
     ...Object.keys(plan.core).map(id => `core/${id}`),
   ] : prior?.pending ?? []);
   const reused = {};
+  const unaffected = [];
+  const always = new Set(plan.always ?? ['validate', 'workflow-lint']);
   if (fingerprints) {
     for (const [id, digest] of Object.entries(fingerprints)) {
-      if (uncertain || prior?.passed?.[id] !== digest) carry.add(id);
-      else if (!carry.has(id)) {
-        const selected = id.startsWith('core/') ? plan.core[id.slice(5)] : plan.validate[id];
-        if (!selected) reused[id] = digest;
-      }
+      const nested = id.startsWith('core/');
+      const group = nested ? plan.core : plan.validate;
+      const key = nested ? id.slice(5) : id;
+      const previous = prior?.passed?.[id];
+      if (uncertain || (previous !== undefined && previous !== digest)) carry.add(id);
+      else if (!carry.has(id) && previous === digest && !always.has(id)) {
+        group[key] = false;
+        reused[id] = digest;
+      } else if (!carry.has(id) && !group[key]) unaffected.push(id);
     }
   }
   const carried = [];
@@ -140,5 +154,5 @@ export function carryJobs(plan, prior, uncertain = false, fingerprints) {
     carried.push(id);
   }
   plan.validate.core = Object.values(plan.core).some(Boolean);
-  return { ...plan, ...(fingerprints && { fingerprints, reused }), carried: carried.sort() };
+  return { ...plan, ...(fingerprints && { fingerprints, reused, unaffected: unaffected.sort() }), carried: carried.sort() };
 }

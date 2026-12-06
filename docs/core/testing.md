@@ -144,22 +144,28 @@ satisfy `ci-required`. Adding `ci:full` widens draft validation. Removing the
 label does not schedule another check. Marking a PR ready triggers full CI.
 The same check on an older base cannot authorize merging against a newer one.
 
-Draft detection reads run and checkpoint artifacts with `actions: read`.
-Only a successful job proof with the same fingerprint can justify skipping
-that job. The fingerprint includes the job ID, the base commit, the entire
-tested synthetic merge tree, and the workflow subtree. This deliberately
-treats every path as a possible input to every job. A content change therefore
-reruns work even if the area map predicts a narrower set. A changed base,
-uncertain history, cancelled work or a missing proof also requires execution.
-A tree containing a symlink or submodule does not qualify for reuse.
+Draft detection compares the tested synthetic merge tree with the current PR
+base. The area map and Cargo graph select jobs affected by that comparison.
+The draft check lists the jobs that ran, the earlier successes it reused,
+and the jobs it skipped as unaffected by the PR. Unclassified changes
+select the full set.
+
+The detector reads prior run and checkpoint artifacts with `actions: read`.
+For each job, the fingerprint includes its ID and base, Git object hashes
+for its declared input paths, the workflow subtree, and the planner and
+coverage maps. Affected jobs need a matching successful proof to skip.
+An earlier job that failed, was cancelled, or now has different inputs
+must run again. A history API error, malformed receipt, or unverified merge
+checkout runs every job. Symlinks and submodules cannot supply input proof.
 
 The tooling suite discovers cross-area literal Rust includes, path attributes,
 build-script inputs, and repository file references in scripts and workflows.
-Btscript/core/ci-areas.json` records discovered shared paths. An undeclared
-literal edge fails the tooling suite and widens draft selection. Dynamic reads,
-generated inputs and dependencies the scanner cannot resolve are covered by
-the full-tree fingerprint. Do not treat the scanner as a complete dependency
-graph. Cargo metadata still contributes draft selection and diagnostics.
+`script/core/ci-areas.json` records discovered shared paths. An undeclared
+literal edge fails the tooling suite and widens draft selection. Shared
+inputs reach their declared area and the jobs of any discovered readers.
+Unclassified inputs in the merge tree contribute to every draft fingerprint.
+The scanner cannot establish complete coverage of dynamic reads or generated
+inputs. Full merge validation continues to run independently of it.
 
 When adding a top-level required job, update `ci-required.needs` and
 `requiredJobs` in `script/core/ci-gate.mjs`. A scoped job must use the
@@ -202,16 +208,25 @@ available. Sort by run ID and keep the last record for each consecutive
 (head, base) pair. Use the same single-commit fallback for #202. That yields
 141 observed revisions plus one fallback.
 
-Compute each base/head merge tree with `git merge-tree --write-tree`.
-A missing or conflicting tree is a proof miss. Only a draft synchronize
-with unchanged base, valid ancestry and matching previous merge tree can
-reuse results. There were no such pairs and 17 unavailable trees. Each of the
-142 revisions therefore selects 23 runner jobs, including the detector and
-gate, the browser image builder, all matrix runners and all jobs due from
-missing or failed proofs. The on-demand TLS job is excluded. Both modes
-total **3,266 runner jobs**. The earlier unscoped baseline of 2,840 used
-20 runner jobs per revision, with no detector, separate legacy validation
-job or required browser image builder.
+Compute each base/head merge tree with `git merge-tree --write-tree` and
+run the draft planner against that tree and base. Use the Cargo graphs and
+discovered readers from those revisions. Count both the detector and gate,
+each matrix runner and jobs carried forward. The on-demand TLS job is excluded.
+Treat the 17 unavailable snapshots as full runs. Historical job conclusions
+stand in for matching workflow job proofs. Cancelled or unobserved work adds
+no success proof. Browser image success is never inferred from an older green
+run because that job was optional. This replay models draft pushes and adds
+one ready event per PR as a separate projection.
+
+| Mode | Runner jobs |
+| --- | ---: |
+| Unscoped across 142 revisions | 3,266 |
+| Scoped drafts across the same revisions | 2,457 |
+| Full validation added if all 30 PRs are marked ready once | 690 |
+
+Draft scoping saves 809 jobs. The replay reused one successful job proof.
+Most of the saving comes from skipping jobs unaffected by the PR.
+A ready event adds 23 runner jobs and uses no draft proof.
 
 ### Hosted checklist
 

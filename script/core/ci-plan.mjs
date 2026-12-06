@@ -3,7 +3,7 @@ import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { repositoryInputs, undeclaredInputs } from './ci-discovery.mjs';
+import { mergeInputReaders, repositoryInputs, treeInputs, undeclaredInputs } from './ci-discovery.mjs';
 import { jobCheckpoint } from './ci-gate.mjs';
 import { carryJobs, chooseMode, fingerprintJobs, readDraftHistory } from './ci-history.mjs';
 import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMembers, coverageCheckerInput, inventoryJobs, packageKey, workflowJobs, workflowPinsChanged } from './ci-inputs.mjs';
@@ -128,20 +128,61 @@ export function diffPaths(cwd, base, head, incremental = false) {
   return run(cwd, 'git', ['diff', '--no-renames', '--name-only', '-z', mergeBase, head, '--']).split('\0').filter(Boolean);
 }
 
-export function classifyCheckout(cwd, base, head, graphRoot = cwd, { incremental = false, validate, core, oldGraph, newGraph } = {}) {
+const readMetadata = dir => JSON.parse(run(dir, 'cargo', ['metadata', '--locked', '--all-features', '--format-version', '1']));
+
+function readersOf(path, discovery) {
+  const paths = new Set([path]);
+  for (const input of paths) for (const reader of discovery.get(input) ?? []) paths.add(reader);
+  return [...paths];
+}
+
+function readerJobs(path, paths, validate, core) {
+  const jobs = new Set();
+  for (const reader of paths.filter(workflowFile)) {
+    const target = reader === '.github/workflows/validate.yaml' ? validate : reader === '.github/workflows/core.yaml' ? core : undefined;
+    if (!target) {
+      for (const id of workflowJobs(reader, validate, core)) jobs.add(id);
+      continue;
+    }
+    const prefix = target === core ? 'core/' : '';
+    for (const [id, job] of Object.entries(target.jobs)) if (JSON.stringify(job).includes(path)) jobs.add(prefix + id);
+  }
+  return jobs;
+}
+
+export function declaredInputJobs(validate, core, cargo, discovery, documentReaders = new Map()) {
+  const all = planJobs(classify(null, cargo), validate, core);
+  const selected = plan => [...Object.keys(plan.validate).filter(id => id !== 'core' && plan.validate[id]),
+    ...Object.keys(plan.core).filter(id => plan.core[id]).map(id => 'core/' + id)];
+  const every = selected(all);
+  return path => {
+    if (workflowFile(path)) return []; // The entire workflow subtree is hashed separately.
+    if (['Cargo.lock', 'Cargo.toml'].includes(path)) {
+      const scope = classify([], cargo);
+      for (const area of Object.keys(config.cargo)) scope.areas[area] = true;
+      return selected(planJobs(scope, validate, core));
+    }
+    const paths = readersOf(path, discovery);
+    const docs = new Map([[path, [...paths.slice(1), ...(documentReaders.get(path) ?? [])]]]);
+    const scope = classify(paths.filter(input => !workflowFile(input)), cargo, docs);
+    scope.jobs = [...readerJobs(path, paths, validate, core)];
+    return scope.full ? every : selected(planJobs(scope, validate, core));
+  };
+}
+
+export function classifyCheckout(cwd, base, head, graphRoot = cwd, {
+  incremental = false, validate, core, oldGraph, newGraph, discovery,
+} = {}) {
   try {
     const graphDirectory = newGraph?.directory ?? realpathSync(graphRoot);
     const paths = diffPaths(cwd, base, head, incremental);
-    const missing = undeclaredInputs(repositoryInputs(cwd), config.sharedInputs);
+    discovery ??= repositoryInputs(cwd);
+    const missing = undeclaredInputs(discovery, config.sharedInputs);
     if (missing.length) throw Error(missing.join('\n'));
-    if (paths.some(path => !refined(path) && config.sharedInputs.includes(path))) {
-      return { ...classify(null, new Map()), reason: 'shared job input changed' };
-    }
     const global = paths.find(globalPath);
     if (global) return classify([global], new Map());
     const start = incremental ? base : run(cwd, 'git', ['merge-base', base, head]).trim();
     const readAt = (revision, path) => run(cwd, 'git', ['show', `${revision}:${path}`]);
-    const readMetadata = dir => JSON.parse(run(dir, 'cargo', ['metadata', '--locked', '--all-features', '--format-version', '1']));
     const workflows = revision => new Map(run(cwd, 'git', ['ls-tree', '-r', '--name-only', revision, '.github/workflows'])
       .split('\n').filter(workflowFile).map(path => [path, readAt(revision, path)]));
     if (paths.some(workflowFile)) {
@@ -168,14 +209,17 @@ export function classifyCheckout(cwd, base, head, graphRoot = cwd, { incremental
         throw error;
       }
     }));
-    const inputs = paths.flatMap(path => markdown(path) ? inputDocs.get(path) : [path]);
+    const inputs = paths.flatMap(path => (markdown(path) ? inputDocs.get(path) : [path]).flatMap(input => readersOf(input, discovery)));
     const cargoSource = inputs.some(path => path.startsWith('crates/'));
     let metadata = newGraph?.metadata;
     const graph = () => metadata ??= readMetadata(graphDirectory);
     const cargo = cargoSource ? rustAreas(graph(), graphDirectory) : new Map();
-    const scope = classify(paths.filter(path => !refined(path)), cargo, inputDocs);
+    const scope = classify(inputs.filter(path => !refined(path)), cargo, inputDocs);
     if (scope.full) return scope;
     const jobs = new Set();
+    if (validate && core) for (const path of paths) {
+      for (const id of readerJobs(path, readersOf(path, discovery), validate, core)) jobs.add(id);
+    }
     if (paths.includes('script/core/coverage.yaml')) {
       for (const job of changedCoverageJobs(readAt(start, 'script/core/coverage.yaml'), readAt(head, 'script/core/coverage.yaml'))) jobs.add(job);
     }
@@ -214,7 +258,7 @@ export function classifyCheckout(cwd, base, head, graphRoot = cwd, { incremental
         scope.reason = 'Cargo graph unavailable, all Rust jobs selected';
       }
     }
-    return { ...scope, jobs: [...jobs] };
+    return { ...scope, jobs: [...jobs], documentReaders: inputDocs };
   } catch (error) {
     console.error(`Scope unavailable, running the full required suite: ${error.message}`);
     return classify(null, new Map());
@@ -238,6 +282,29 @@ export function comparisonAncestry(cwd, base) {
   return { ancestor, advancedBase };
 }
 
+export function planDraft(cwd, base, tree, validate, core, options = {}) {
+  const { prior, uncertain = false, full = false, oldGraph } = options;
+  const all = () => carryJobs(planJobs(classify(null, new Map()), validate, core), undefined, true);
+  try {
+    const discovery = options.discovery ?? mergeInputReaders(treeInputs(cwd, base), treeInputs(cwd, tree));
+    const newGraph = options.newGraph ?? { directory: realpathSync(cwd), metadata: readMetadata(cwd) };
+    const cargo = rustAreas(newGraph.metadata, newGraph.directory);
+    const scope = full ? classify(null, cargo) : classifyCheckout(cwd, base, tree, cwd, {
+      incremental: true, validate, core, oldGraph, newGraph, discovery,
+    });
+    const selected = planJobs(scope, validate, core);
+    selected.always = ['validate', 'workflow-lint', ...Object.entries(core.jobs)
+      .filter(([, job]) => !job.if).map(([id]) => 'core/' + id)];
+    const inputs = declaredInputJobs(validate, core, cargo, discovery, scope.documentReaders);
+    const fingerprints = fingerprintJobs(cwd, base, selected, inputs, tree);
+    delete selected.documentReaders;
+    return carryJobs(selected, prior, uncertain || scope.full, fingerprints);
+  } catch (error) {
+    console.error('Draft input proofs unavailable, running every job:', error.message);
+    return all();
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const readWorkflow = name => parse(readFileSync(resolve(root, '.github/workflows', name), 'utf8'));
   const [base, head] = process.argv.slice(2);
@@ -248,31 +315,34 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const { prior, uncertain: historyUncertain } = pr?.draft === true && !base && !head
     ? await readDraftHistory({ pr, repository, run: runId, token: process.env.CI_HISTORY_TOKEN, api: process.env.GITHUB_API_URL }, event)
     : { uncertain: false };
-  let uncertain = historyUncertain;
   const { ancestor, advancedBase } = comparisonAncestry(root, pr?.base?.sha);
   const selection = base || head ? { mode: 'whole PR', why: 'explicit comparison' }
     : chooseMode(process.env.GITHUB_EVENT_NAME, event, prior, ancestor, attempt, advancedBase);
-  const incremental = selection.mode === 'incremental';
-  const scope = selection.mode === 'full' ? classify(null, new Map()) : classifyCheckout(root,
-    base ?? (incremental ? event.before : pr?.base?.sha), head ?? pr?.head?.sha, root, { incremental, validate, core });
-  const selected = planJobs(scope, validate, core, {
-    browser: process.env.BROWSER_REQUESTED === 'true',
-    tls: process.env.TLS_REQUESTED === 'true',
-  });
   const isDraftRun = pr?.draft === true && !base && !head;
-  let fingerprints;
+  let plan;
   if (isDraftRun) {
+    let commit = 'HEAD';
+    let matchesEvent = false;
     try {
-      const [commit, parentBase, parentHead] = run(root, 'git', ['rev-list', '--parents', '-n', '1', 'HEAD']).trim().split(' ');
-      if (commit !== process.env.GITHUB_SHA || parentBase !== pr.base.sha || parentHead !== pr.head.sha) throw Error('Unexpected checkout');
-      fingerprints = fingerprintJobs(root, pr.base.sha, selected);
+      const [sha, parentBase, parentHead] = run(root, 'git', ['rev-list', '--parents', '-n', '1', 'HEAD']).trim().split(' ');
+      commit = sha;
+      matchesEvent = sha === process.env.GITHUB_SHA && parentBase === pr.base.sha && parentHead === pr.head.sha;
     } catch {
-      console.error('Merge-tree fingerprints unavailable, running every job.');
-      uncertain = true;
+      console.error('Cannot verify the draft merge checkout, running every job.');
     }
+    const compatible = selection.mode === 'incremental';
+    plan = matchesEvent ? planDraft(root, pr.base.sha, commit, validate, core, {
+      prior: compatible ? prior : undefined,
+      uncertain: historyUncertain || (!!prior && !compatible),
+      full: selection.mode === 'full',
+    }) : carryJobs(planJobs(classify(null, new Map()), validate, core), undefined, true);
+  } else {
+    plan = planJobs(selection.mode === 'full' ? classify(null, new Map())
+      : classifyCheckout(root, base, head, root, { validate, core }), validate, core, {
+      browser: process.env.BROWSER_REQUESTED === 'true', tls: process.env.TLS_REQUESTED === 'true',
+    });
   }
-  const reuse = selection.mode === 'incremental' && !uncertain && !scope.full;
-  const plan = carryJobs(selected, reuse ? prior : undefined, isDraftRun && !reuse || uncertain, fingerprints);
+  delete plan.documentReaders;
   Object.assign(plan, selection);
   if (isDraftRun) plan.checkpoint = { repository, pr: pr.number, run: runId, attempt, base: pr.base.sha, branch: pr.base.ref, head: pr.head.sha };
   const result = JSON.stringify(plan);
@@ -284,16 +354,16 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (process.env.GITHUB_STEP_SUMMARY) {
     const jobs = (flags, prefix = '') => Object.entries(flags).filter(([, ready]) => ready).map(([id]) => prefix + id);
     const selected = [...jobs(plan.validate).filter(id => id !== 'core'), ...jobs(plan.core, 'core/')];
-    const reason = scope.reason.replace(/[\r\n`<>]/g, ' ');
+    const reason = plan.reason.replace(/[\r\n`<>]/g, ' ');
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
       '## CI selection', '',
       `- Mode: **${selection.mode}** (${selection.why})`,
-      `- Scope: ${scope.full ? 'full suite; ' : ''}${reason}`,
+      `- Scope: ${plan.full ? 'full suite; ' : ''}${reason}`,
       `- Reused matching job proofs: ${Object.keys(plan.reused ?? {}).length}`,
-      `- Changed areas: ${Object.keys(scope.areas).filter(area => scope.areas[area]).join(', ') || 'none'}`,
+      `- Changed areas: ${Object.keys(plan.areas).filter(area => plan.areas[area]).join(', ') || 'none'}`,
       `- Workflow or coverage jobs: ${plan.jobs?.join(', ') || 'none'}`,
       `- Selected: detect, ${selected.join(', ')}, ${isDraftRun ? 'ci-draft' : 'ci-required'}`,
-      `- Carried forward: ${plan.carried.join(', ') || 'none'}${uncertain ? ' (history could not establish prior results)' : ''}`, '',
+      `- Carried forward: ${plan.carried?.join(', ') || 'none'}${historyUncertain ? ' (history could not establish prior results)' : ''}`, '',
     ].join('\n'));
   }
   console.log(result);

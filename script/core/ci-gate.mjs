@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -68,7 +68,9 @@ export function gateErrors(results, cancelled = false, { full = false, tls = fal
       if (job?.result === 'skipped' && expected[id] === false) {
         const name = prefix + id;
         if (!plan.checkpoint || name === 'core' || name === 'remote-tls-acceptance'
-            || plan.reused?.[name] && plan.reused[name] === plan.fingerprints?.[name]) continue;
+                || plan.reused?.[name] && plan.reused[name] === plan.fingerprints?.[name]
+            || Array.isArray(plan.unaffected) && plan.unaffected.includes(name)
+              && /^[a-f0-9]{64}$/.test(plan.fingerprints?.[name] ?? '')) continue;
         errors.push(name + ' skipped without a matching input proof.');
         continue;
       }
@@ -93,6 +95,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const errors = gateErrors(results, process.env.RUN_CANCELLED === 'true', {
     full, tls: process.env.TLS_REQUESTED === 'true', requireCheckpoint: !full,
   });
+  if (!full && process.env.GITHUB_STEP_SUMMARY) {
+    const plan = decode(results?.detect?.outputs?.plan);
+    const nested = decode(results?.core?.outputs?.results) ?? {};
+    const outcomes = [...Object.entries(results ?? {}).filter(([id]) => id !== 'core' || !Object.keys(nested).length),
+      ...Object.entries(nested).map(([id, job]) => ['core/' + id, job])];
+    const ran = outcomes.filter(([, job]) => job?.result && job.result !== 'skipped')
+      .map(([id, job]) => id + ' (' + job.result + ')');
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+      '## Draft validation',
+      '- Ran: ' + (ran.join(', ') || 'none'),
+      '- Reused success: ' + (Object.keys(plan?.reused ?? {}).join(', ') || 'none'),
+      '- Skipped as unaffected: ' + (plan?.unaffected?.join(', ') || 'none'),
+      '',
+    ].join('\n'));
+  }
   const checkpoint = full ? undefined : jobCheckpoint(results);
   if (checkpoint && process.env.GITHUB_EVENT_NAME === 'pull_request') {
     writeFileSync('ci-state.json', JSON.stringify(checkpoint));

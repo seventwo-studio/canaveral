@@ -51,3 +51,42 @@ export function undeclaredInputs(edges, declared) {
     .filter(source => !declared.includes(target))
     .map(source => source + ' reads undeclared input ' + target)).sort();
 }
+
+export function mergeInputReaders(...graphs) {
+  const edges = new Map();
+  for (const graph of graphs) for (const [target, sources] of graph) {
+    if (!edges.has(target)) edges.set(target, new Set());
+    for (const source of sources) edges.get(target).add(source);
+  }
+  return edges;
+}
+
+export function treeInputs(cwd, tree) {
+  const git = (args, options = {}) => execFileSync('git', args, { cwd, maxBuffer: 128 * 1024 * 1024, ...options });
+  if (!/^[\da-f]{40}$/i.test(tree)) throw Error('Expected an input tree or commit SHA');
+  const files = new Map(), blobs = new Map();
+  const lines = git(['ls-tree', '-r', '-z', tree], { encoding: 'utf8' }).split('\0').filter(Boolean);
+  for (const line of lines) {
+    const tab = line.indexOf('\t');
+    const path = line.slice(tab + 1);
+    files.set(path, '');
+    if (!sourceFile.test(path) || path.startsWith('script/core/')) continue;
+    const match = /^100(?:644|755) blob ([a-f0-9]{40})$/.exec(line.slice(0, tab));
+    if (!match) throw Error('Cannot inspect input reader ' + path);
+    if (!blobs.has(match[1])) blobs.set(match[1], []);
+    blobs.get(match[1]).push(path);
+  }
+  if (!blobs.size) return new Map();
+  const batch = git(['cat-file', '--batch'], { input: [...blobs.keys()].join('\n') + '\n' });
+  let offset = 0;
+  for (const [hash, paths] of blobs) {
+    const end = batch.indexOf(10, offset);
+    const [oid, type, length] = batch.subarray(offset, end).toString().split(' ');
+    const size = Number(length);
+    if (end < 0 || oid !== hash || type !== 'blob' || !Number.isSafeInteger(size) || size < 0) throw Error('Invalid input blob inventory');
+    const content = batch.subarray(end + 1, end + 1 + size).toString();
+    for (const path of paths) files.set(path, content);
+    offset = end + 2 + size;
+  }
+  return discoverInputs(files);
+}

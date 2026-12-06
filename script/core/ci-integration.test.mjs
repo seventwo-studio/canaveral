@@ -10,7 +10,7 @@ import { checkScopes } from './check-coverage.mjs';
 import { discoverInputs, repositoryInputs, undeclaredInputs } from './ci-discovery.mjs';
 import { requiredJobs, shards } from './ci-gate.mjs';
 import { carryJobs, chooseMode, fingerprintJobs } from './ci-history.mjs';
-import { classify, classifyCheckout, comparisonAncestry, condition, config, coreJobsInput, diffPaths, draftFeedback, rustAreas } from './ci-plan.mjs';
+import { classify, classifyCheckout, comparisonAncestry, condition, config, coreJobsInput, diffPaths, draftFeedback, planDraft, rustAreas } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const workflow = file => parse(readFileSync(join(root, '.github/workflows', file + '.yaml'), 'utf8'));
@@ -252,4 +252,91 @@ test('draft gate requires a separate fingerprint proof for each skipped core job
   assert.equal(result(), 1);
   delete plan.checkpoint;
   assert.equal(result(), 1);
+});
+
+test('draft scope compares the tested tree against the current base and reuses only matching job inputs', t => {
+  const { cwd, commit } = repo(t);
+  const files = {
+    '.github/workflows/validate.yaml': 'jobs: {}',
+    'tools/browser-image/feature.txt': 'old',
+    'dashboard/src/feature.txt': 'old',
+  };
+  const ancestor = commit(files);
+  const baseFiles = { ...files, 'dashboard/src/base-only.ts': 'present on the current base' };
+  const base = commit(baseFiles, ancestor);
+  const rawHead = commit({ ...files, 'tools/browser-image/feature.txt': 'new' }, ancestor);
+  const change = { ...baseFiles, 'tools/browser-image/feature.txt': 'new' };
+  const first = commit(change, base, rawHead);
+  const next = commit({ ...change, 'dashboard/src/feature.txt': 'new' }, first);
+  const options = { newGraph: { directory: cwd, metadata: metadata(cwd) } };
+  const draft = (tree, extra) => planDraft(cwd, base, tree, workflows.validate, workflows.core, { ...options, ...extra });
+  const selected = ({ validate }) => Object.keys(validate).filter(id => validate[id]).sort();
+  const firstPlan = draft(first);
+  assert.deepEqual(selected(firstPlan), ['browser-vm-image', 'validate', 'workflow-lint']);
+  assert.ok(firstPlan.unaffected.includes('rust'));
+  assert.ok(!firstPlan.reused.rust);
+  const report = join(cwd, 'summary');
+  const gate = plan => {
+    const results = Object.fromEntries(Object.entries(plan.validate).map(([id, selected]) =>
+      [id, { result: selected ? 'success' : 'skipped', outputs: { completed: 'true', 'core-coverage': 'true' } }]));
+    results.detect = { result: 'success', outputs: { plan: JSON.stringify({ ...plan, checkpoint: { pr: 1 } }) } };
+    return spawnSync(process.execPath, [join(root, 'script/core/ci-gate.mjs')], { cwd, env: {
+      ...process.env, GITHUB_EVENT_NAME: 'fixture', DRAFT_FEEDBACK: 'true', RESULTS: JSON.stringify(results), GITHUB_STEP_SUMMARY: report,
+    } }).status;
+  };
+  assert.equal(gate(firstPlan), 0);
+  assert.match(readFileSync(report, 'utf8'), /Ran: .*browser-vm-image \(success\)/);
+  assert.match(readFileSync(report, 'utf8'), /Skipped as unaffected: .*rust/);
+  assert.equal(gate({ ...firstPlan, unaffected: firstPlan.unaffected.filter(id => id !== 'rust') }), 1);
+  const prior = { passed: { 'browser-vm-image': firstPlan.fingerprints['browser-vm-image'] }, pending: [] };
+  const second = draft(next, { prior });
+  assert.equal(second.validate['browser-vm-image'], false);
+  assert.equal(second.reused['browser-vm-image'], prior.passed['browser-vm-image']);
+  assert.equal(gate(second), 0);
+  assert.match(readFileSync(report, 'utf8'), /Reused success: .*browser-vm-image/);
+  assert.equal(second.validate.dashboard, true);
+  assert.notEqual(second.fingerprints.dashboard, firstPlan.fingerprints.dashboard);
+  assert.equal(second.fingerprints.rust, firstPlan.fingerprints.rust);
+  const third = commit({ ...change, 'tools/browser-image/feature.txt': 'third' }, next);
+  assert.equal(draft(third, { prior }).validate['browser-vm-image'], true);
+  assert.equal(draft(first, { prior: { pending: ['rust'], passed: {} } }).validate.rust, true);
+  assert.equal(draft(first, { prior, uncertain: true }).validate.rust, true);
+  const policy = commit({ ...change, 'script/core/ci-areas.json': '{}' }, first);
+  assert.equal(draft(policy, { prior }).validate['browser-vm-image'], true);
+});
+
+test('a shared include changes the scope and proof for both consuming areas', t => {
+  const { cwd, commit } = repo(t);
+  const files = {
+    '.github/workflows/validate.yaml': 'jobs: {}',
+    'api/openapi.yaml': 'old',
+    'crates/canaveral-model-execution/src/lib.rs': 'include_str!("../../../api/openapi.yaml");',
+  };
+  const base = commit(files);
+  const changed = { ...files, 'api/openapi.yaml': 'new' };
+  const head = commit(changed, base);
+  const graph = { directory: cwd, metadata: metadata(cwd) };
+  const draft = tree => planDraft(cwd, base, tree, workflows.validate, workflows.core, { newGraph: graph });
+  const previous = draft(base), current = draft(head);
+  assert.equal(current.full, false);
+  assert.equal(current.validate.rust, true);
+  assert.equal(current.core.foundation, true);
+  assert.equal(current.validate.dashboard, false);
+  assert.notEqual(current.fingerprints.rust, previous.fingerprints.rust);
+  assert.notEqual(current.fingerprints['core/foundation'], previous.fingerprints['core/foundation']);
+  const removed = draft(commit({ ...files, 'crates/canaveral-model-execution/src/lib.rs': '' }, head));
+  assert.equal(removed.validate.rust, true);
+  assert.notEqual(removed.fingerprints.rust, current.fingerprints.rust);
+});
+
+test('ready and merge-group events select full validation regardless of a draft proof', () => {
+  const before = 'a'.repeat(40), after = 'b'.repeat(40);
+  const pr = { draft: false, base: { sha: before, ref: 'main' }, head: { sha: after } };
+  const prior = { head: before, base: before, branch: 'main', passed: { rust: 'a'.repeat(64) } };
+  for (const [type, event] of [['pull_request', { action: 'ready_for_review', pull_request: pr }],
+    ['merge_group', { action: 'checks_requested' }]]) {
+    assert.equal(chooseMode(type, event, prior, () => true).mode, 'full');
+  }
+  assert.equal(workflows.validate.jobs.detect.steps.find(step => step.id === 'scope').if,
+    draftFeedback + " && github.event.action != 'ready_for_review'");
 });

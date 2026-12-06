@@ -615,6 +615,9 @@ coverage:
       - job: validate
         tests:
           - ci-scoping::ordinary draft push
+          - ci-scoping::draft scope compares the tested tree against the current base and reuses only matching job inputs
+          - ci-scoping::a shared include changes the scope and proof for both consuming areas
+          - ci-scoping::ready and merge-group events select full validation regardless of a draft proof
           - ci-scoping::draft gate requires a separate fingerprint proof for each skipped core job
           - ci-scoping::unavailable Actions history and capped inventories are cache misses
           - ci-scoping::Git ancestry and merge-tree proofs reject rewrites, base advances and changed inputs

@@ -51,11 +51,13 @@
       ".dockerignore",
       "deploy/",
       "compose.yaml",
-      "qualification/promotions.json"
+      "qualification/promotions.json",
+      "script/qualification.mjs"
     ],
     "models": [
       "fixtures/model-execution/",
-      "qualification/promotions.json"
+      "qualification/promotions.json",
+      "script/qualification.mjs"
     ],
     "runner": [],
     "satellite": [
@@ -93,6 +95,15 @@
     ],
     "lab": [
       "script/lab/"
+    ],
+    "tooling": [
+      "script/publish_release.mjs",
+      "script/publish_release.test.mjs",
+      "script/qualification.mjs",
+      "script/qualification.test.mjs",
+      "script/tooling.test.mjs",
+      "script/verify_linux_boot_inputs.mjs",
+      "script/verify_linux_boot_inputs.test.mjs"
     ]
   },
   "cargo": {
@@ -192,7 +203,8 @@
       "sdk",
       "dashboard",
       "deployment",
-      "swift"
+      "swift",
+      "tooling"
     ],
     "dashboard": [
       "dashboard",
@@ -258,10 +270,12 @@
     ".github/workflows/model-acceptance.yaml",
     ".github/workflows/release.yaml",
     ".github/workflows/validate.yaml",
+    ".gitignore",
     "Cargo.toml",
     "VirtualMachines/GuestHelpers/linux_desktop.test.ts",
     "VirtualMachines/Tests/CanaveralMachineTests/GuestBootstrapTests.swift",
     "VirtualMachines/Tests/CanaveralMachineTests/GuestTLSTests.swift",
+    "api/fixtures/join-string-v1.json",
     "api/openapi.yaml",
     "canaveral/native/android_transfer.c",
     "canaveral/schemas/accessibility-snapshot.schema.json",
@@ -269,6 +283,8 @@
     "coordination/package-lock.json",
     "coordination/package.json",
     "coordination/src/accounts.ts",
+    "coordination/src/browser-playwright.ts",
+    "coordination/src/browser-runtime.ts",
     "coordination/src/canaverald.ts",
     "coordination/src/cli.ts",
     "coordination/src/control/account-routes.ts",
@@ -295,6 +311,10 @@
     "coordination/src/runtime-process.ts",
     "coordination/src/sdk/browser-core.ts",
     "coordination/src/sqlite.ts",
+    "crates/canaveral-domain/tests/command_v2.json",
+    "crates/canaveral-domain/tests/fixtures/control-ca-1.b64",
+    "crates/canaveral-domain/tests/fixtures/control-ca-2.b64",
+    "crates/canaveral-supervisor/tests/supervision/goldens/heartbeat.json",
     "crates/guest-agent/worker.test.ts",
     "crates/guest-protocol/fixtures/canonical.json",
     "crates/guest-protocol/fixtures/launch-v2.json",
@@ -307,6 +327,7 @@
     "crates/model-execution/src/socket_owner.rs",
     "crates/runner-client/tests/tls-conformance.mjs",
     "dashboard/e2e/serve_accounts.ts",
+    "dashboard/foundation/package-lock.json",
     "dashboard/package-lock.json",
     "dashboard/package.json",
     "deploy/kubernetes/canaverald/base/configmap.json",
@@ -316,6 +337,7 @@
     "deploy/orchestrator/deployment.json",
     "deploy/systemd/canaverald.service",
     "deploy/systemd/canaverald.service.d/libvirt-leases.conf",
+    "docs/architecture.md",
     "docs/cluster-hosts.md",
     "docs/cold-storage.md",
     "docs/dashboard.md",
@@ -344,6 +366,7 @@
     "fixtures/model-execution/public-api.mjs",
     "fixtures/model-execution/real-engine.mjs",
     "fixtures/model-execution/real-model.json",
+    "models/lease/check.sh",
     "package.json",
     "qualification/promotions.json",
     "qualification/schema/promotions.schema.json",
@@ -352,6 +375,7 @@
     "script/build_guest_bundle.mjs",
     "script/check_guest_bootstrap.mjs",
     "script/check_remote_tls.mjs",
+    "script/core/build-firecracker-fixture.sh",
     "script/core/check-coverage.mjs",
     "script/core/check-coverage.test.mjs",
     "script/core/check-linux.sh",
@@ -361,8 +385,12 @@
     "script/core/ci-integration.test.mjs",
     "script/core/ci-plan.mjs",
     "script/core/ci-plan.test.mjs",
+    "script/core/coverage.yaml",
+    "script/core/linux-mesh-fixture.test.mjs",
     "script/core/repeat-tests.sh",
+    "script/core/run-firecracker-fixture.sh",
     "script/core/workflow-startup.test.mjs",
+    "script/lab/lab.test.mjs",
     "script/package_checks.mjs",
     "script/prepare_native.mjs",
     "script/provision_cluster_node.sh",
@@ -370,6 +398,9 @@
     "script/publish_release.test.mjs",
     "script/qualification.mjs",
     "script/qualification.test.mjs",
+    "script/test_mesh_linux.sh",
+    "script/test_mesh_macos.sh",
+    "sdk/typescript/package-lock.json",
     "tools/browser-image/build.sh",
     "tools/browser-image/ci/acceptance.sh",
     "tools/browser-image/provision.sh",
