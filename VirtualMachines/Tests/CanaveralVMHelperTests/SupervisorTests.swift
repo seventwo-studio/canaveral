@@ -14,6 +14,8 @@ private final class Clock: @unchecked Sendable {
     var state: GuestState = .configured
     var events: [String] = []
     var proveStop = true
+    var provePause = true
+    var unprovedStop: GuestState = .stopping
     var pauseGate: CheckedContinuation<Void, Never>?
     var delayPause = false
     var onPause: (() -> Void)?
@@ -26,12 +28,12 @@ private final class Clock: @unchecked Sendable {
                 onPause?()
             }
         }
-        state = .paused
+        if provePause { state = .paused }
     }
     func resume() async throws { events.append("resume"); state = .running }
     func stop() async throws {
         events.append("stop")
-        state = proveStop ? .stopped : .stopping
+        state = proveStop ? .stopped : unprovedStop
     }
 }
 
@@ -112,6 +114,34 @@ final class SupervisorTests: XCTestCase {
 }
 
 extension SupervisorTests {
+    @MainActor func testRefusesConcurrentTransitionAndUnprovedPause() async throws {
+        let guest = FakeGuest()
+        let supervisor = Supervisor(guest: guest, supervised: false)
+        try await supervisor.resume()
+        guest.delayPause = true
+        guest.provePause = false
+        let pausing = expectation(description: "guest pause started")
+        guest.onPause = { pausing.fulfill() }
+        let pause = Task { @MainActor in try await supervisor.pause() }
+        await fulfillment(of: [pausing], timeout: 2)
+        do { try await supervisor.pause(); XCTFail("concurrent pause succeeded") }
+        catch { XCTAssertEqual(error as? PolicyError, .transition) }
+        guest.pauseGate?.resume()
+        do { try await pause.value; XCTFail("unproved pause succeeded") }
+        catch { XCTAssertEqual(error as? PolicyError, .unproven) }
+    }
+
+    @MainActor func testUnknownGuestStateDoesNotProveStop() async throws {
+        let guest = FakeGuest()
+        let supervisor = Supervisor(guest: guest, supervised: false)
+        try await supervisor.resume()
+        guest.proveStop = false
+        guest.unprovedStop = .unknown
+        let result = await supervisor.forceStop()
+        XCTAssertFalse(result)
+        XCTAssertEqual(supervisor.state, .unknown)
+    }
+
     @MainActor func testUnacknowledgedWakeFencesRunningGuest() async throws {
         let guest = FakeGuest()
         let supervisor = Supervisor(guest: guest, supervised: false)

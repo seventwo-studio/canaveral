@@ -435,3 +435,81 @@ fn parent_loss_recovery_follows_the_helpers_proof() {
         }
     }
 }
+
+#[test]
+fn destroy_reclaims_lock_and_old_handle_cannot_touch_recreated_instance() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let id = Uuid::new_v4();
+    let spec = fixture.spec(id);
+    let mut previous = None;
+    for _ in 0..8 {
+        let instance = driver.prepare(id, &spec).unwrap().instance;
+        assert_eq!(driver.observe(&instance).unwrap().state, VmState::Stopped);
+        if let Some(old) = previous.as_ref() {
+            assert_eq!(
+                driver.destroy(old),
+                Err(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            );
+        }
+        driver.destroy(&instance).unwrap();
+        assert_eq!(fs::read_dir(fixture.root.path()).unwrap().count(), 0);
+        previous = Some(instance);
+    }
+}
+
+#[test]
+fn held_instance_lock_reports_uncertainty() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let id = Uuid::new_v4();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    driver.observe(&instance).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            fixture
+                .root
+                .path()
+                .join(id.to_string())
+                .join("instance.lock"),
+        )
+        .unwrap();
+    lock.lock().unwrap();
+    assert_eq!(
+        fixture.reopen().observe(&instance),
+        Err(DriverError::OutcomeUnknown(
+            ErrorCode::InstanceLockUnavailable
+        ))
+    );
+    drop(lock);
+    assert_eq!(driver.observe(&instance).unwrap().state, VmState::Stopped);
+}
+
+#[test]
+fn prepare_refuses_unsupported_boot_specs_and_conflicting_owners() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let id = Uuid::new_v4();
+    let mut spec = fixture.spec(id);
+    spec.boot = Boot::MacOs;
+    assert_eq!(
+        driver.prepare(id, &spec),
+        Err(DriverError::Refused(ErrorCode::UnsupportedBoot))
+    );
+    spec.boot = Boot::Efi;
+    spec.vcpus = 0;
+    assert_eq!(
+        driver.prepare(id, &spec),
+        Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec))
+    );
+    spec.vcpus = 1;
+    driver.prepare(id, &spec).unwrap();
+    assert_eq!(
+        fixture.foreign().prepare(id, &spec),
+        Err(DriverError::Refused(
+            ErrorCode::InstanceOwnershipOrSpecDiffers
+        ))
+    );
+}

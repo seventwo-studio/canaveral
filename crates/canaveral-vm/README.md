@@ -135,11 +135,12 @@ ticket, write or interleave frames, pass another process's PID, and tamper
 with private state. A multi-tenant Mac requires a socket that authenticates
 the peer's audit token and code signature or a dedicated service UID.
 
-The helper checks the continuous clock off the VM actor. It requests a
-framework stop at expiry and calls `_exit` if still alive one second after
-the deadline. It watches parent exit off the actor, with a one-second
-fallback for stop or a verified pause before reconnect grace. The helper
-acknowledges IOKit sleep after a verified pause or stop. On wake it fences
+The helper polls the continuous clock off the VM actor every 5 ms. It requests
+a framework stop at expiry and calls `_exit` if still alive one second after
+the deadline. The poll and one-second margin depend on host scheduling.
+The native trial measures the resulting latency. It watches parent exit off
+the actor, with a one-second fallback for stop or a verified pause before
+reconnect grace. The helper acknowledges IOKit sleep after a verified pause or stop. On wake it fences
 an expired guest or one whose sleep was never acknowledged. Resuming a
 guest after an acknowledged sleep requires an explicit request.
 
@@ -147,13 +148,14 @@ The Virtualization framework's XPC service runs outside the helper
 process. Even a reaped helper leaves the guest and its disk writer
 indeterminate. The driver reports `OutcomeUnknown` in that case, and the
 supervisor must withhold failover and storage reuse. Recovery checks the
-helper PID and process start time. It can terminate a directly owned child,
-and does not signal a reattached process by PID. Positive stop evidence is
+helper PID and process start time again immediately before signalling a
+reattached helper. Darwin's PID-based signal leaves a scheduling window
+between the identity check and the signal. Positive stop evidence is
 a generation-matched framework stop or a recorded prior host boot. A
 missing rendezvous record provides no boot evidence. A legacy stopped
 state without corroboration may have come from acknowledging helper exit.
-Native qualification
-must establish service lifetime and stop latency before failover.
+Native qualification must establish service lifetime and stop latency before
+failover.
 
 Off the VM actor, the helper hashes an APFS clone of the base descriptor or the bytes
 it copies from that descriptor when cloning is unavailable. It never uses the

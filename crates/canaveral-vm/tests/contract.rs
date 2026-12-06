@@ -117,3 +117,22 @@ fn apple_protocol_v1_frames() {
     let oversize = ((MAX_FRAME + 1) as u32).to_be_bytes();
     assert!(apple_protocol::read::<_, Request>(&oversize[..]).is_err());
 }
+
+#[test]
+fn complete_wire_vocabulary_roundtrips() {
+    fn check<T: DeserializeOwned + Serialize>(golden: &Value, key: &str) {
+        for value in golden[key].as_array().unwrap() {
+            let item: T = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(item).unwrap(),
+                *value,
+                "{key}: {value}"
+            );
+        }
+    }
+
+    let golden = serde_json::from_str(include_str!("contract-v1.json")).unwrap();
+    check::<VmState>(&golden, "vm_states");
+    check::<StopOutcome>(&golden, "stop_outcomes");
+    check::<ErrorCode>(&golden, "error_codes");
+}

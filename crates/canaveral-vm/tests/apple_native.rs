@@ -100,7 +100,7 @@ mod native {
         let _owned = unsafe { File::from_raw_fd(inherited) };
         let baseline = fd_count();
 
-        for _ in 0..4 {
+        for hang in [false, false, false, false, true] {
             let run = RunRef {
                 instance: InstanceHandle::issue(instance.installation, Uuid::new_v4()),
                 generation: Uuid::new_v4(),
@@ -123,6 +123,9 @@ mod native {
             assert!(!successor.stopped_proof(&run, path).unwrap());
             assert!(!rebooted.stopped_proof(&run, path).unwrap());
             fs::write(path.join("fd-to-check"), inherited.to_string()).unwrap();
+            if hang {
+                fs::write(path.join("hang-stop"), []).unwrap();
+            }
             let mut original = backend.launch(&run, path).unwrap();
             let _fixture = OwnedFixture(&backend, &run);
             hello(&mut *original);
@@ -136,10 +139,20 @@ mod native {
                 recovered.observe(&run.instance),
                 Err(DriverError::OutcomeUnknown(_))
             ));
-            assert_eq!(recovered.force_stop(&run).unwrap(), StopOutcome::Stopped);
-            assert!(successor.stopped_proof(&run, path).unwrap());
-            recovered.destroy(&run.instance).unwrap();
-            assert!(!path.exists());
+            if hang {
+                assert_eq!(
+                    recovered.force_stop(&run),
+                    Err(DriverError::OutcomeUnknown(
+                        canaveral_vm::ErrorCode::RunContainmentUnverified
+                    ))
+                );
+                assert!(!successor.stopped_proof(&run, path).unwrap());
+            } else {
+                assert_eq!(recovered.force_stop(&run).unwrap(), StopOutcome::Stopped);
+                assert!(successor.stopped_proof(&run, path).unwrap());
+                recovered.destroy(&run.instance).unwrap();
+                assert!(!path.exists());
+            }
             let ceiling = Instant::now() + BOUND;
             while !original.reaped().unwrap() {
                 assert!(Instant::now() < ceiling, "fake child did not exit");
@@ -236,6 +249,10 @@ mod native {
         }
         let stop = next(&mut input);
         assert_eq!(stop.message, Request::Stop { run: run.clone() });
+        if Path::new("hang-stop").exists() {
+            let _ = next(&mut input);
+            return;
+        }
         fs::write(
             Path::new("framework-stopped.json"),
             serde_json::to_vec(&run.generation).unwrap(),

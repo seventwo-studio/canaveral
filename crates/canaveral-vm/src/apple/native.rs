@@ -350,6 +350,9 @@ struct HelperIdentity {
 
 fn helper_identity(pid: u32) -> io::Result<Option<HelperIdentity>> {
     let pid_native = i32::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
+    if pid_native <= 1 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut buffer = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: proc_pidinfo writes at most size bytes into our aligned storage.
@@ -372,11 +375,40 @@ fn helper_identity(pid: u32) -> io::Result<Option<HelperIdentity>> {
     }
     // SAFETY: a full record was delivered by proc_pidinfo above.
     let record = unsafe { buffer.assume_init() };
+    // Darwin sys/proc.h defines SZOMB as 5. A zombie can no longer execute.
+    if record.pbi_status == 5 {
+        return Ok(None);
+    }
     Ok(Some(HelperIdentity {
         pid,
         start_seconds: record.pbi_start_tvsec,
         start_micros: record.pbi_start_tvusec,
     }))
+}
+
+fn terminate_helper(helper: HelperIdentity, limit: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + limit;
+    if helper_identity(helper.pid)? != Some(helper) {
+        return Ok(true);
+    }
+    // SAFETY: the PID is the positive PID just checked against the recorded
+    // start time. Darwin's kill still has a check-to-signal scheduling window.
+    if unsafe { libc::kill(helper.pid as i32, libc::SIGKILL) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    loop {
+        if helper_identity(helper.pid)? != Some(helper) {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
 }
 
 fn boot_session() -> Result<Uuid> {
@@ -429,8 +461,8 @@ impl Channel for SharedFifo {
     fn reaped(&mut self) -> io::Result<bool> {
         helper_identity(self.helper.pid).map(|current| current != Some(self.helper))
     }
-    fn terminate(&mut self, _: Duration) -> io::Result<bool> {
-        Ok(false)
+    fn terminate(&mut self, limit: Duration) -> io::Result<bool> {
+        terminate_helper(self.helper, limit)
     }
 }
 
@@ -618,5 +650,51 @@ impl NativeBackend {
             }
             _ => Ok(Recovery::Unknown),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn recovered_termination_does_not_signal_a_reused_pid() {
+        const CHILD: &str = "CANAVERAL_APPLE_IDENTITY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let _ = io::stdin().read(&mut [0]);
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "apple::native::tests::recovered_termination_does_not_signal_a_reused_pid",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let actual = helper_identity(child.id());
+        let result = actual
+            .as_ref()
+            .ok()
+            .and_then(|identity| *identity)
+            .map(|mut older| {
+                older.start_micros ^= 1;
+                terminate_helper(older, Duration::from_secs(1))
+            });
+        let still_running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(
+            matches!(result, Some(Ok(true))),
+            "{actual:?}",
+            actual = actual.map(|id| id.is_some())
+        );
+        assert!(
+            still_running,
+            "the current process with the reused PID was signalled"
+        );
     }
 }

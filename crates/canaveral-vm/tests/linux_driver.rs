@@ -873,10 +873,39 @@ mod linux {
         Ok(false)
     }
 
-    fn run_case(name: &str, run: impl FnOnce()) {
-        eprintln!("Linux VM fixture {name}");
-        run();
-    }
+    const CASES: &[(&str, fn())] = &[
+        ("driver conformance", || {
+            driver_conformance(&FixtureState::new())
+        }),
+        ("stop escalation", force_cases),
+        ("script refusal", rejects_script_executable),
+        ("owned process identity", wrong_process_token),
+        ("launcher death", parent_death),
+        ("independent deadline", daemon_deadline),
+        ("held instance lock", proof_without_owner_lock),
+        ("bounded caller stop with stalled proof", stalled_proof),
+        ("watchdog with stalled proof", watchdog_stalled_proof),
+        ("interrupted stop proof persistence", lost_halt_proof),
+        ("process group cleanup", descendants),
+        ("base validation on launch", validates_base_again),
+        (
+            "verified descriptor after pathname swap",
+            descriptor_survives_path_swap,
+        ),
+        ("digest cache across reopen", does_not_rehash_unchanged_base),
+        ("observation during hashing", observe_during_hash),
+        (
+            "PID namespace mismatch",
+            a_different_pid_namespace_is_unknown,
+        ),
+        ("durable startup failures", reports_startup_errors),
+        ("inherited FD cleanup", closes_inherited_fd),
+        (
+            "invalid cgroup configuration",
+            cgroup_config_requires_cgroupfs,
+        ),
+        ("QMP transport faults and S3", qmp_faults),
+    ];
 
     pub fn main() {
         let arguments: Vec<_> = std::env::args_os().skip(1).collect();
@@ -884,43 +913,21 @@ mod linux {
             std::process::exit(i32::from(result.is_err()));
         }
         match arguments.first().and_then(|arg| arg.to_str()) {
+            Some("--list") => {
+                for (name, _) in CASES {
+                    println!("{name}: test");
+                }
+            }
             Some("create") => image(&arguments),
             Some("-nodefaults") => std::process::exit(i32::from(qemu(&arguments).is_err())),
             Some("fixture-daemon") => daemon(&arguments[1..]),
             Some("fixture-descendant") => thread::sleep(Duration::from_secs(20)),
             _ if arguments.iter().any(|arg| arg == "--ignored") => {}
             _ => {
-                run_case("driver conformance", || {
-                    driver_conformance(&FixtureState::new())
-                });
-                run_case("stop escalation", force_cases);
-                run_case("script refusal", rejects_script_executable);
-                run_case("owned process identity", wrong_process_token);
-                run_case("launcher death", parent_death);
-                run_case("independent deadline", daemon_deadline);
-                run_case("held instance lock", proof_without_owner_lock);
-                run_case("bounded caller stop with stalled proof", stalled_proof);
-                run_case("watchdog with stalled proof", watchdog_stalled_proof);
-                run_case("interrupted stop proof persistence", lost_halt_proof);
-                run_case("process group cleanup", descendants);
-                run_case("base validation on launch", validates_base_again);
-                run_case(
-                    "verified descriptor after pathname swap",
-                    descriptor_survives_path_swap,
-                );
-                run_case("digest cache across reopen", does_not_rehash_unchanged_base);
-                run_case("observation during hashing", observe_during_hash);
-                run_case(
-                    "PID namespace mismatch",
-                    a_different_pid_namespace_is_unknown,
-                );
-                run_case("durable startup failures", reports_startup_errors);
-                run_case("inherited FD cleanup", closes_inherited_fd);
-                run_case(
-                    "invalid cgroup configuration",
-                    cgroup_config_requires_cgroupfs,
-                );
-                run_case("QMP transport faults and S3", qmp_faults);
+                for (name, run) in CASES {
+                    eprintln!("Linux VM fixture {name}");
+                    run();
+                }
                 println!("Linux VM lifecycle fixtures passed");
             }
         }

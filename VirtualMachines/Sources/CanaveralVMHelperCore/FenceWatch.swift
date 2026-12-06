@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Continuous-clock checks on a private dispatch queue. The VM actor may
@@ -21,7 +22,7 @@ public final class FenceWatch: @unchecked Sendable {
     private var exited = false
 
     public init(now: @escaping @Sendable () -> UInt64 = continuousNanoseconds,
-                notice: @escaping @Sendable () -> Void, hardExit: @escaping @Sendable () -> Void) {
+                notice: @escaping @Sendable () -> Void, hardExit: @escaping @Sendable () -> Void = { _exit(1) }) {
         self.now = now
         self.notice = notice
         self.hardExit = hardExit
@@ -49,6 +50,24 @@ public final class FenceWatch: @unchecked Sendable {
             parentToken = token
             parentGone = false
         }
+    }
+
+    public func observeParent(_ pid: Int32, token: UUID, onExit: @escaping @Sendable () -> Void) -> DispatchSourceProcess? {
+        guard pid > 1, kill(pid, 0) == 0 else { return nil }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit,
+                                                     queue: .global(qos: .userInitiated))
+        watchParent(token)
+        source.setEventHandler { [weak self] in
+            self?.parentLost(token)
+            onExit()
+        }
+        source.resume()
+        guard kill(pid, 0) == 0 else {
+            parentLost(token)
+            source.cancel()
+            return nil
+        }
+        return source
     }
 
     public func parentLost(_ token: UUID? = nil) {

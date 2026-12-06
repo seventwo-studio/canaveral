@@ -42,7 +42,7 @@ struct Rendezvous: Codable, Sendable {
     private var rendezvous: Rendezvous
     lazy var fence = FenceWatch(notice: { [weak self] in
         Task { @MainActor in await self?.tick() }
-    }, hardExit: { _exit(1) })
+    })
     private var detachUntil: UInt64?
     private var fifoStarted = false
     private(set) var terminal = false
@@ -50,23 +50,13 @@ struct Rendezvous: Codable, Sendable {
     init(rendezvous: Rendezvous) { self.rendezvous = rendezvous }
 
     func watchParent(_ pid: Int32) -> Bool {
-        guard pid > 1, kill(pid, 0) == 0 else { return false }
-        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global(qos: .userInitiated))
-        let fence = self.fence
         let token = UUID()
-        fence.watchParent(token)
-        source.setEventHandler {
-            fence.parentLost(token)
+        let source = fence.observeParent(pid, token: token) {
             Task { @MainActor in
                 if self.parentToken == token { await self.parentDied(pid) }
             }
         }
-        source.resume()
-        guard kill(pid, 0) == 0 else {
-            fence.parentLost(token)
-            source.cancel()
-            return false
-        }
+        guard let source else { return false }
         watch?.cancel()
         watch = source
         watchedPID = pid
