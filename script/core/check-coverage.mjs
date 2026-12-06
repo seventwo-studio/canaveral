@@ -11,6 +11,8 @@ const readYaml = path => parse(read(path));
 
 const caller = 'core';
 const foundation = 'core/foundation';
+const leaseModel = 'core/lease-protocol-model';
+const leaseCommands = ['full', 'mutations', 'witnesses'].map(mode => `models/lease/check.sh ${mode}`);
 const domain = 'crates/canaveral-domain/src';
 const daemon = 'crates/canaverald/src';
 const rustRuns = [
@@ -128,6 +130,7 @@ export function checkRegistry({ map, sources, inventories, validate, core }) {
 
   const known = new Set(Object.values(sources).flat());
   const seen = new Set();
+  const mappedLeaseTests = new Set();
   for (const group of map.coverage) {
     if (!group.capabilities?.length || !group.checks?.length) {
       issues.push('Coverage groups require at least one capability and check');
@@ -147,13 +150,38 @@ export function checkRegistry({ map, sources, inventories, validate, core }) {
         if (!inventories[job]?.tests.has(test)) {
           issues.push(`Unknown or ignored test ${test} in hosted job ${job}`);
         }
+        if (job === leaseModel) mappedLeaseTests.add(test);
       }
     }
   }
   for (const capability of known) {
     if (!seen.has(capability)) issues.push(`Missing capability ${capability}`);
   }
+  for (const test of inventories[leaseModel]?.tests ?? []) {
+    if (!mappedLeaseTests.has(test)) issues.push(`Missing coverage mapping for ${test}`);
+  }
+  for (const { capability, reason } of map.uncovered ?? []) {
+    if (!capability?.startsWith('feature:') || typeof reason !== 'string' || !reason.trim()) {
+      issues.push('Uncovered entries require a feature capability and a reason');
+    }
+    if (seen.has(capability)) issues.push(`Duplicate capability ${capability}`);
+    seen.add(capability);
+  }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
+}
+
+export function parseLeaseInventory(output) {
+  const names = output.trim().split('\n');
+  const modes = new Set();
+  for (const name of names) {
+    const match = /^lease-model::(full|mutations|witnesses)\/\w+\/[\w-]+\/\w+(?:\/\w+)?$/.exec(name);
+    if (!match) throw new Error(`Invalid lease inventory entry ${name}`);
+    modes.add(match[1]);
+  }
+  if (new Set(names).size !== names.length || modes.size !== leaseCommands.length) {
+    throw new Error('Duplicate or incomplete lease inventory');
+  }
+  return new Set(names);
 }
 
 function invoke(executable, args, env = {}) {
@@ -256,6 +284,10 @@ async function main() {
   };
   for (const run of rustRuns) add(run, rustInventory(run, cli));
   for (const run of nodeRuns) add(run, await nodeInventory(run));
+  inventories[leaseModel] = {
+    commands: leaseCommands,
+    tests: parseLeaseInventory(invoke('models/lease/check.sh', ['inventory'])),
+  };
   checkSkippedTests(readYaml('script/core/quarantine.yaml'), skipped, new Date().toISOString().slice(0, 10));
   const sources = deriveCapabilities(readYaml('api/openapi.yaml'), [...cli]);
   const map = readYaml(process.argv[2] ?? 'script/core/coverage.yaml');
@@ -268,7 +300,9 @@ async function main() {
   });
   const counts = Object.entries(sources).map(([name, ids]) => `${name}=${ids.length}`);
   const total = map.coverage.reduce((count, group) => count + group.capabilities.length, 0);
+  const uncovered = map.uncovered ?? [];
   console.log(`Core coverage verified for ${total} capabilities (${counts.join(', ')})`);
+  for (const { capability, reason } of uncovered) console.log(`Uncovered: ${capability} | ${reason}`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
