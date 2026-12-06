@@ -23,6 +23,10 @@ impl<'db> Rows<'db> {
             fault,
         }
     }
+
+    pub(crate) fn connection(&self) -> &Connection {
+        self.connection
+    }
 }
 
 impl Reader for Rows<'_> {

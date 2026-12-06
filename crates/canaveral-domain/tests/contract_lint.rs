@@ -232,6 +232,8 @@ fn contract_lint() {
                 || matches!(
                     id,
                     "listGrantCandidates"
+                        | "getNodeUsage"
+                        | "getJoinMaterial"
                         | "getNodeDefaults"
                         | "setNodeDefaults"
                         | "rotateNodeIdentity"

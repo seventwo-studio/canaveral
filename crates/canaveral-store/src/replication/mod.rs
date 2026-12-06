@@ -11,11 +11,11 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use membership::{Configuration, MembershipError, MembershipView, Revision};
+pub use membership::{Configuration, ControlSnapshot, MembershipError, MembershipView, Revision};
 pub use memory::{FaultAction, MemoryNetwork};
 pub(crate) use persistence::{gate_entries, vote_change};
 pub use persistence::{DurableChange, GateState, LogPosition};
-pub use tls::TlsTransport;
+pub use tls::{EnrolledPeers, TlsTransport};
 pub use transport::{Channel, Clock, ReceiveFrames, SendFrames, Task, TokioClock, Transport};
 
 use crate::{

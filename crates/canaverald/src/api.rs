@@ -109,6 +109,8 @@ enum Endpoint {
     Nodes,
     Placement,
     Node,
+    NodeUsage,
+    JoinMaterial,
     RemoveNode,
     NodeIdentity,
     NodeDefaults,
@@ -164,6 +166,8 @@ routes! {
     GET "/nodes" => Nodes,
     GET "/placement" => Placement,
     GET "/nodes/{nodeId}" => Node,
+    GET "/nodes/{nodeId}/usage" => NodeUsage,
+    GET "/installation/join-material" => JoinMaterial,
     PATCH "/nodes/{nodeId}" => Node,
     DELETE "/nodes/{nodeId}" => RemoveNode,
     PATCH "/nodes/{nodeId}/identity" => NodeIdentity,
@@ -331,6 +335,8 @@ impl Endpoint {
         matches!(
             self,
             Self::NodeIdentity
+                | Self::NodeUsage
+                | Self::JoinMaterial
                 | Self::NodeDefaults
                 | Self::JoinTokens
                 | Self::JoinToken
@@ -578,6 +584,10 @@ async fn get<S: Store>(
         Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
         Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
+        Endpoint::NodeUsage => QueryKind::NodeUsage {
+            node_id: required(ids.node_id)?,
+        },
+        Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
@@ -596,6 +606,8 @@ async fn get<S: Store>(
         View::Resource(resource) => resource_response(StatusCode::OK, resource),
         View::Me(me) => Ok(Json(me).into_response()),
         View::Placement(explanation) => Ok(Json(explanation).into_response()),
+        View::NodeUsage(usage) => Ok(Json(usage).into_response()),
+        View::JoinMaterial(material) => Ok(Json(material).into_response()),
         _ => Err(ErrorCode::Internal.into()),
     }
 }

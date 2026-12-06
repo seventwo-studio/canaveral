@@ -844,6 +844,45 @@ fn verbose_version_reports_dashboard_embedding() {
 }
 
 #[tokio::test]
+async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    let state = work.path().join("state");
+    let marker = state.join("identity.json");
+    let original = std::fs::read(&marker).unwrap();
+    let provision: Value =
+        serde_json::from_slice(&std::fs::read(state.join("replica-bootstrap.json")).unwrap())
+            .unwrap();
+    assert_eq!(provision["ready"], true);
+    assert!(daemon.setup_path().await.is_file());
+    daemon.stop("-TERM").await;
+
+    let provision_file = state.join("replica-bootstrap.json");
+    let held = work.path().join("held-provision");
+    std::fs::rename(&provision_file, &held).unwrap();
+    let missing_provision = timeout(TIMEOUT, Daemon::command(&work, 0).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!missing_provision.status.success());
+    assert!(String::from_utf8_lossy(&missing_provision.stderr)
+        .contains("replicated store provisioning is missing"));
+    std::fs::rename(&held, &provision_file).unwrap();
+
+    let database = state.join("store/state.sqlite3");
+    std::fs::remove_file(&database).unwrap();
+    let result = timeout(TIMEOUT, Daemon::command(&work, 0).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("missing"));
+    assert!(!database.exists());
+    assert_eq!(std::fs::read(marker).unwrap(), original);
+}
+
+#[tokio::test]
 async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     let control = WorkingDirectory::new();
     let member = WorkingDirectory::new();
@@ -901,6 +940,18 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
         identity["cluster"]["identity"]["endpoints"],
         json!([endpoint])
     );
+    let usage = daemon.cli(&control, &["node", "usage", local_id]).await;
+    assert_eq!(
+        usage["ledgerRevision"],
+        identity["cluster"]["ledgerRevision"]
+    );
+    assert_eq!(usage["permanent"]["free"], usage["permanent"]["configured"]);
+    let material = daemon.cli(&control, &["join-token", "material"]).await;
+    assert_eq!(material["endpoints"], json!([endpoint]));
+    assert_eq!(
+        material["authorities"],
+        json!([identity["cluster"]["controlCa"]])
+    );
 
     let defaults = daemon.cli(&control, &["node-defaults", "show"]).await;
     let roles = control.path().join("roles.json");
@@ -942,9 +993,7 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
         .await;
     let revoked_list = daemon.cli(&control, &["join-token", "list"]).await;
     assert_eq!(revoked_list["items"][0]["state"], "revoked");
-    let offer = daemon
-        .cli(&control, &["join-token", "create", "--endpoint", &endpoint])
-        .await;
+    let offer = daemon.cli(&control, &["join-token", "create"]).await;
     let state = member.path().join("state");
     let offer_path = member.path().join("offer");
     use base64::{

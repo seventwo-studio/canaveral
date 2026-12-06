@@ -13,6 +13,12 @@ pub struct NodeIdentity(NodeActor);
 impl NodeIdentity {
     /// The in-memory bootstrap uses an installation-local node ID.
     pub const TRANSIENT_NODE_ID: Uuid = Uuid::nil();
+
+    /// The caller loads this identity from a validated, durable local
+    /// replica marker and its enrolled signing identity.
+    pub fn from_local_replica(actor: NodeActor) -> Self {
+        Self(actor)
+    }
 }
 
 pub struct Bootstrap {

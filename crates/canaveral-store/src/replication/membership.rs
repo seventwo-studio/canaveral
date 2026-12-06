@@ -2,14 +2,19 @@ use super::{
     transport::deadline, valid_peer, GateEntry, Peer, Replication, MAX_PEERS, RPC_TIMEOUT,
 };
 use crate::{
-    raft::{LogId, Member, Membership},
+    database::raft_state,
+    raft::{last_applied, LogId, Member, Membership, MEMBERSHIP},
     SqliteStore,
 };
+use canaveral_domain::{
+    read_view, Actor, Cursor, Query, QueryKind, StorageResult, StoreError, View,
+};
 use openraft::{raft::Precondition, vote::RaftLeaderId, EntryPayload};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Revision {
     pub term: u64,
     pub leader: Uuid,
@@ -24,6 +29,20 @@ impl Revision {
             index: log.index,
         }
     }
+}
+
+/// Locally applied membership and domain nodes from the same SQLite view.
+/// This makes no claim that the replica has seen the latest committed entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControlSnapshot {
+    pub applied: Revision,
+    pub membership: Revision,
+    pub voters: Vec<BTreeSet<Uuid>>,
+    pub peers: BTreeMap<Uuid, Peer>,
+    pub installation_id: Uuid,
+    pub epoch: u64,
+    pub cursor: Cursor,
+    pub nodes: Vec<canaveral_domain::Node>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -138,6 +157,70 @@ impl Replication {
 }
 
 impl SqliteStore {
+    /// Local applied trust view for network admission and restart. An empty
+    /// learner has no view until it applies the installation command.
+    pub async fn applied_control_snapshot(&self) -> StorageResult<Option<ControlSnapshot>> {
+        let lane = self.replication.as_ref().ok_or(StoreError::Unavailable)?;
+        let local = lane.local;
+        self.database
+            .snapshot(move |rows| {
+                let Some(applied) = last_applied(rows.connection())? else {
+                    return Ok(None);
+                };
+                let Some(membership) = raft_state::<Membership>(rows.connection(), MEMBERSHIP)?
+                else {
+                    return Err(StoreError::Corrupt);
+                };
+                let position = membership
+                    .log_id()
+                    .map(Revision::from_log_id)
+                    .ok_or(StoreError::Corrupt)?;
+                let observation = read_view(
+                    rows,
+                    Query {
+                        actor: Actor::Internal,
+                        at: 0,
+                        kind: QueryKind::LocalCluster,
+                    },
+                )?;
+                let observation = match observation {
+                    Ok(observation) => observation,
+                    Err(canaveral_domain::ErrorCode::NotFound) => return Ok(None),
+                    Err(_) => return Err(StoreError::Corrupt),
+                };
+                let View::LocalCluster {
+                    installation_id,
+                    nodes,
+                } = observation.value
+                else {
+                    return Err(StoreError::Corrupt);
+                };
+                if installation_id != local.installation_id || position.index > applied.index {
+                    return Err(StoreError::Corrupt);
+                }
+                Ok(Some(ControlSnapshot {
+                    applied: Revision::from_log_id(applied),
+                    membership: position,
+                    voters: membership.get_joint_config().clone(),
+                    peers: membership
+                        .nodes()
+                        .map(|(id, member)| (*id, member.peer(local)))
+                        .collect(),
+                    installation_id,
+                    epoch: local.epoch,
+                    cursor: observation.cursor,
+                    nodes,
+                }))
+            })
+            .await
+    }
+
+    /// A ReadIndex-backed observation for control API and trust proof signing.
+    pub async fn read_control_snapshot(&self) -> StorageResult<Option<ControlSnapshot>> {
+        self.barrier().await?;
+        self.applied_control_snapshot().await
+    }
+
     pub async fn view(&self) -> Result<MembershipView, MembershipError> {
         let cluster = self
             .replication
