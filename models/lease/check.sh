@@ -117,13 +117,21 @@ check() (
 proofs() {
     check CommittedClockTwo CommittedClock none pass
     check CommittedClockThree CommittedClock none pass
+    check CommittedClockInterval CommittedClock none pass
+    check CommittedClockFractional CommittedClock none pass
     for mutation in reuse-baseline early-baseline undiscounted bare-applies charge-wake; do
         check CommittedClockTwo CommittedClock "$mutation" NeverAhead
     done
     check CommittedClockTwo CommittedClock skip-expected AtMostOnce
+    check CommittedClockInterval CommittedClock one-cap-margin PerInterval
+    check CommittedClockFractional CommittedClock round-up NeverAhead
+    for mutation in no-barrier barrier-before-inherited straddle; do
+        check CommittedClockThree CommittedClock "$mutation" pass
+    done
     check CommittedClockThree CommittedClock none NoInheritedThenFresh NoInheritedThenFresh
     check CommittedClockTwo CommittedClock none NoLostThenFresh NoLostThenFresh
     check CommittedClockThree CommittedClock none NoCap NoCap
+    check CommittedClockCapFive CommittedClock none NoTightMargin NoTightMargin
     for mutation in send-undurable stale-store; do
         check PrefixMatchRun PrefixMatch "$mutation" Inv
     done

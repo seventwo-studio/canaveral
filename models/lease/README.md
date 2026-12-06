@@ -738,6 +738,11 @@ Quorum counting is an input. Three positions exercise the same local
 induction with a wider batch, including independent pin identities
 and the committed apply frontier.
 
+`stale-store` and `unbound-learn` check admission obligations. The
+former fails the explicit durable term-floor clause of `PrefixMatchRun/Inv`.
+The latter fails the checkpoint clause of `AdjacentApplyRun/Inv`.
+Both checks stop at admission guard conformance.
+
 The load-bearing checks for timed loss are send-based host deadlines,
 refusal to extend expired execution, signing only after leader-local
 apply advances its cut-off, and the installation wait.
@@ -770,6 +775,10 @@ on usable time at confirmation and ages it on the controller
 clock. It uses an exact confirmation input. Delivery latency and
 provenance remain implementation obligations. Renewal during
 maintenance is checked separately in `MixedAuthority`.
+`missing-shutdown-ack` and `expired-shutdown-ack` fail the
+`SafePlannedShutdown` planning and availability obligation.
+`Guarantee`, `LeaseUnchanged` and `ExactInstallation` pass the shutdown
+mutations in their respective models.
 
 The runner validates the declared properties against
 `expected-properties.txt` before inventory and before every
@@ -820,56 +829,91 @@ counts can vary with search order.
 
 ## Committed logical clock
 
-`CommittedClock` checks committed time against real elapsed time since
-initialization, monotonicity on every transition, and at most one
-increment for an `expected_at` value. The two-voter configuration has
-four real ticks and up to three terms. The three-voter configuration
-has six real ticks and up to two terms. Each voter can advance at rate
-1 or 2 on each tick. The model retains only the current leader's
-elapsed counter because another voter's absolute clock reading
-cancels against its new baseline. A forward jump of two clock units
-represents a detected uncertain discontinuity. A tick consumes the
-sample before submission and charges at most five units.
-Initialization starts at the first applied barrier with zero elapsed
-time. Later terms must apply a fresh barrier before sampling.
+`NeverAhead` bounds committed time by physical time since initialization.
+`PerInterval` records the applied clock and physical time at an arbitrary
+issuance and checks
+`clock - issuedClock <= elapsedSinceIssuance + 2 * cap`. At issuance
+one consumed sample may still await application and a second interval
+may already be accumulating. Each can contribute up to one cap of
+pre-issuance time. All subsequent portions of chargeable intervals are
+disjoint and discounted to at most their physical duration.
 
-The inherited confirmation witness copies the term-1 confirmation to
-voter 2 before its election. Voter 2 gathers its term-2 majority and
-commits and applies that confirmation, taking the clock from 0 to 1.
-It then applies the new-term barrier, samples a disjoint interval, and
-commits a tick from 1 to 2. Replicas can apply the inherited
-confirmation. Safety needs a fresh applied barrier and disjoint
-samples, plus exact `expected_at`, rather than the committing term at
-each application. The early-baseline mutation instead carries a
-standby interval that began before the new term. It can count time
-the predecessor already charged.
+Set every committed-clock expiry to
+`committed_now + duration + 2 * cap`, using the applied clock as of
+issuance and checked arithmetic. The five-second cap adds ten seconds to
+the threshold. This preserves the physical lower bound of issuance plus
+the requested duration. The clock can lag without a finite bound.
 
-The model assumes exact durable Raft matches, election safety and
-prefix inheritance. It checks fixed rosters and leaves joint quorum
-integration and native clock calibration to the
-[implementation contract](refinement.md#committed-clock). It does not
-check liveness or a finite lag bound. Leaderless and unconfirmed
-intervals, application delay, rate discount, rounding, the per-step
-cap and discarded discontinuities can all contribute to lag.
+The driver waits for a whole discounted second, floors the result and
+caps it. It consumes the entire sample before submitting, even if the
+receipt is lost or the final leadership recheck returns an error.
+`AtMostOnce` compares the number of actual advances to the number of
+distinct applied `expected_at` values. Exact application rejects stale
+or duplicate confirmations, including after an inherited confirmation.
+`Monotonic` checks every step.
 
-The required proof, mutation and witness jobs run these eleven checks.
-They added 5.70 s locally with two workers and a 1 GiB heap.
-For example, replay the inheritance witness with
-`models/lease/check.sh one CommittedClockThree CommittedClock none NoInheritedThenFresh NoInheritedThenFresh`.
+The incoming driver discards pre-election elapsed time on term
+acquisition. Exact applied-prefix inheritance and serialization leave
+at most one unresolved confirmation that can advance the clock. The
+model keeps one such slot and the current driver's elapsed counter.
+It assumes exact durable Raft matches and election safety. The protocol
+also requires a fresh leader-local applied barrier before sampling as
+defence in depth. `no-barrier`, `barrier-before-inherited` and `straddle`
+pass in this abstraction. In `straddle`, the interval starts at the
+election and can include post-election time before the barrier. In
+`early-baseline`, it includes pre-election time the predecessor may
+have charged and violates `NeverAhead`. The model omits concurrently
+sampling deposed drivers and follower-only barrier application.
+
+Clock rate is 1 or 2 counts per real tick. The fractional configuration
+uses half-second ticks and detects rounding a partial second up.
+The model uses scale 1. The driver must reject scale above 1 and
+deduct measurable forward error or discard an uncertain interval.
+`charge-wake` detects charging the jump. `undiscounted` is checked
+against `NeverAhead`. The interval property with cap 1 in the small
+review bound does not expose that mutation.
+
+| Configuration | Voters | Physical horizon | Max term | Cap | Bounds and purpose |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `CommittedClockTwo` | 2 | 4 s | 3 | 5 s | Whole-second time, global safety and failed receipts |
+| `CommittedClockThree` | 3 | 6 s | 2 | 5 s | Whole-second time, inheritance, cap and barrier diagnostics |
+| `CommittedClockInterval` | 2 | 4 s | 2 | 2 s | Whole-second time, arbitrary issuance, two-cap proof and one-cap mutation |
+| `CommittedClockFractional` | 2 | 2 s | 2 | 5 s | Half-second time, global safety and rounding mutation |
+| `CommittedClockCapFive` | 2 | 10 s | 1 | 5 s | Whole-second time, fastest rate and fixed live quorum, from ordinary initialization. Reachability only. |
+
+`NoTightMargin` produces a trace that samples after five seconds, issues
+at physical time ten with the first sample pending, then applies
+two five-second increments without advancing physical time. The remaining
+joint quorum and native clock obligations are in the
+[implementation contract](refinement.md#committed-clock).
+
+Hosted `proofs`, `mutations` and `witnesses` runs assert these outcomes.
+To reproduce the issuance witness with its trace, run
+`LEASE_TRACE=1 models/lease/check.sh one CommittedClockCapFive CommittedClock none NoTightMargin NoTightMargin`.
+Local measurements use two TLC workers and a 1 GiB heap. TLC reports
+durations to whole seconds and parallel search can vary trace counts.
 
 | Configuration | Mutation or target | Distinct states | Wall time | Trace states |
 | --- | --- | ---: | ---: | ---: |
-| `CommittedClockThree` | `pass` | 141,884 | 1.00 s | — |
-| `CommittedClockTwo` | `pass` | 12,594 | 0.37 s | — |
-| `CommittedClockTwo` | `reuse-baseline → NeverAhead` | 7,068 | 0.44 s | 21 |
-| `CommittedClockTwo` | `early-baseline → NeverAhead` | 9,929 | 0.80 s | 22 |
-| `CommittedClockTwo` | `undiscounted → NeverAhead` | 1,695 | 0.47 s | 11 |
-| `CommittedClockTwo` | `bare-applies → NeverAhead` | 24 | 0.30 s | 2 |
-| `CommittedClockTwo` | `charge-wake → NeverAhead` | 5,713 | 0.52 s | 11 |
-| `CommittedClockTwo` | `skip-expected → AtMostOnce` | 1,490 | 0.40 s | 12 |
-| `CommittedClockThree` | `NoInheritedThenFresh` | 36,399 | 0.62 s | 25 |
-| `CommittedClockTwo` | `NoLostThenFresh` | 5,765 | 0.36 s | 22 |
-| `CommittedClockThree` | `NoCap` | 12,569 | 0.42 s | 16 |
+| `CommittedClockThree` | `pass` | 141,884 | 1 s | — |
+| `CommittedClockTwo` | `pass` | 12,594 | <1 s | — |
+| `CommittedClockInterval` | `pass` | 47,165 | 1 s | — |
+| `CommittedClockFractional` | `pass` | 924 | <1 s | — |
+| `CommittedClockTwo` | `reuse-baseline → NeverAhead` | 7,017 | <1 s | 21 |
+| `CommittedClockTwo` | `early-baseline → NeverAhead` | 10,001 | <1 s | 22 |
+| `CommittedClockTwo` | `undiscounted → NeverAhead` | 1,743 | <1 s | 11 |
+| `CommittedClockTwo` | `bare-applies → NeverAhead` | 24 | <1 s | 2 |
+| `CommittedClockTwo` | `charge-wake → NeverAhead` | 6,755 | <1 s | 11 |
+| `CommittedClockTwo` | `skip-expected → AtMostOnce` | 1,479 | <1 s | 12 |
+| `CommittedClockInterval` | `one-cap-margin → PerInterval` | 21,789 | <1 s | 24 |
+| `CommittedClockFractional` | `round-up → NeverAhead` | 1,056 | <1 s | 11 |
+| `CommittedClockThree` | `no-barrier → pass` | 161,274 | 1 s | — |
+| `CommittedClockThree` | `barrier-before-inherited → pass` | 188,186 | 1 s | — |
+| `CommittedClockThree` | `straddle → pass` | 141,884 | 1 s | — |
+| `CommittedClockThree` | `NoInheritedThenFresh` | 35,200 | <1 s | 24 |
+| `CommittedClockTwo` | `NoLostThenFresh` | 5,827 | <1 s | 22 |
+| `CommittedClockThree` | `NoCap` | 15,024 | <1 s | 16 |
+| `CommittedClockCapFive` | `NoTightMargin` | 44,903 | <1 s | 31 |
 
 ## Acceptance table
 
@@ -887,7 +931,7 @@ distinct TLC states unless the entry is marked native or contract-only.
 | Criterion | Module / configuration and bounds | Result and measured evidence | Broader work still gated |
 | --- | --- | --- | --- |
 | Phase 1 gate | Layer checks below | **Open.** Whole-wire refinement and native criteria remain open. | failover, recovery, return |
-| Committed logical clock | CommittedClockTwo, CommittedClockThree | Never ahead, monotonicity, exact expected-time deduplication and inherited confirmation checked for fixed rosters. Real clock rates, replicated store integration, joint quorums and availability still need the required implementation tests. | Enabling multivoter ephemeral expiry |
+| Committed logical clock | CommittedClockTwo, CommittedClockThree, CommittedClockInterval, CommittedClockFractional, CommittedClockCapFive | Fixed-roster bounds check global time, monotonicity, exact expected-time deduplication, inheritance and two caps of issuance slack. The five-second cap reaches ten seconds of slack. Issuer margin, native clock rates, replicated store integration and joint quorums still need the required implementation tests. | Enabling multivoter ephemeral expiry |
 | P1. Three controllers, powered-off host, time to replacement | RaftLease / ThreeBlocking; three voters, eight ticks, exact clocks | Safety schedule 23 distinct / 00s. **Open** for native power-off and measured time to replacement. | failover |
 | P2. Cut-off host, delayed stop, stalled or killed daemon | HostTiming / TimingWide4Induction; five ticks, two rate endpoints | Induction 247,824 distinct / 08s. **Open** for native cut-off and physical stop with killed daemon. | failover execution (g) |
 | P3. Expired sleep, overdue wake, mesh closed | HostTiming / TimingWide4; one grant, five ticks | Timing 95,040 distinct / 03s. **Open** for driver wake and mesh native tests. | failover execution and return (g, h) |

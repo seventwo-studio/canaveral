@@ -1,12 +1,16 @@
 AdapterAdmission invariant:Exclusion invariant:FenceReplies invariant:IndependentProgress
 AdjacentApplyBase invariant:Inv
 AdjacentApplyInduction invariant:Inv
+# AdjacentApplyRun / unbound-learn: checkpoint admission.
 AdjacentApplyRun invariant:Inv
 AdjacentApplyThreeBase invariant:Inv
 AdjacentApplyThreeInduction invariant:Inv
 AdjacentApplyThreeRun invariant:Inv
 BoundRealistic invariant:SafeRelease
 BoundWide invariant:SafeRelease
+CommittedClockCapFive invariant:NeverAhead invariant:AtMostOnce invariant:PerInterval property:Monotonic
+CommittedClockFractional invariant:NeverAhead invariant:AtMostOnce property:Monotonic
+CommittedClockInterval invariant:NeverAhead invariant:AtMostOnce invariant:PerInterval property:Monotonic
 CommittedClockThree invariant:NeverAhead invariant:AtMostOnce property:Monotonic
 CommittedClockTwo invariant:NeverAhead invariant:AtMostOnce property:Monotonic
 DecisionRefinement invariant:Inv invariant:Guarantee property:Simulation property:Persistence
@@ -42,6 +46,7 @@ LossDrain invariant:Guarantee
 LossDrainTurnover invariant:Guarantee
 LossDrainTurnoverWake invariant:Guarantee
 LossDrainWake invariant:Guarantee
+# SafePlannedShutdown is a shutdown planning and availability obligation.
 MaintenanceInstall invariant:LeaseUnchanged invariant:Guarantee invariant:SafePlannedShutdown
 MaintenanceRaftTiming invariant:Guarantee invariant:ExactInstallation invariant:SafePlannedShutdown
 MajorityDrain invariant:Guarantee
@@ -54,6 +59,7 @@ PinBase invariant:Inv property:Retention
 PinInduction invariant:Inv property:Retention
 PrefixMatchBase invariant:Inv
 PrefixMatchInduction invariant:Inv
+# PrefixMatchRun / stale-store: durable term-floor admission.
 PrefixMatchRun invariant:Inv
 PromiseTimingBase invariant:Inv invariant:Guarantee
 PromiseTimingInduction invariant:Inv invariant:Guarantee

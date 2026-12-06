@@ -639,6 +639,19 @@ coverage:
         tests:
           - lease-model::proofs/CommittedClockTwo/none/pass
           - lease-model::proofs/CommittedClockThree/none/pass
+          - lease-model::proofs/CommittedClockFractional/none/pass
+  - capabilities:
+      - feature:committed-clock-expiry-from-issuance
+    checks:
+      - job: core/lease-proofs
+        tests:
+          - lease-model::proofs/CommittedClockInterval/none/pass
+      - job: core/lease-mutations
+        tests:
+          - lease-model::mutations/CommittedClockInterval/one-cap-margin/PerInterval
+      - job: core/lease-witnesses
+        tests:
+          - lease-model::witnesses/CommittedClockCapFive/none/NoTightMargin/NoTightMargin
   - capabilities:
       - feature:committed-clock-timing-and-admission-mutations
     checks:
@@ -650,6 +663,15 @@ coverage:
           - lease-model::mutations/CommittedClockTwo/bare-applies/NeverAhead
           - lease-model::mutations/CommittedClockTwo/charge-wake/NeverAhead
           - lease-model::mutations/CommittedClockTwo/skip-expected/AtMostOnce
+          - lease-model::mutations/CommittedClockFractional/round-up/NeverAhead
+  - capabilities:
+      - feature:committed-clock-barrier-diagnostics
+    checks:
+      - job: core/lease-mutations
+        tests:
+          - lease-model::mutations/CommittedClockThree/no-barrier/pass
+          - lease-model::mutations/CommittedClockThree/barrier-before-inherited/pass
+          - lease-model::mutations/CommittedClockThree/straddle/pass
   - capabilities:
       - feature:committed-clock-inheritance-reply-loss-and-cap
     checks:

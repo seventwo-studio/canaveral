@@ -253,23 +253,32 @@ own elapsed clocks and bounds.
    The driver needs a conservative bound on how fast it can advance
    relative to physical time, including suspend. Reject an interval
    with an uncertain origin or discontinuity and take a fresh
-   baseline. A forward jump that the platform cannot distinguish
-   from elapsed time must fit an explicitly charged error bound or
-   disable ticking. Model rates 1 and 2 are illustrative.
+   baseline. Deduct a conservative bound on cumulative forward error
+   over the interval before rate discount and rounding. Disable ticking
+   until a trustworthy baseline and error bound are available. Model
+   rates 1 and 2 are illustrative.
 2. Obtain the local leader authority and wait for application of a
    fresh current-term barrier in that exact epoch and configuration.
    The barrier includes every inherited committed confirmation in its
-   preceding prefix. Take a new baseline only after that application.
-   On reset, restart, term loss, or a changing authority revision,
-   discard old baselines. Recheck authority before submitting and
-   before returning a successful leader receipt.
-3. Use one outstanding tick per driver. Charge the integer floor of
-   elapsed time divided by the maximum fast-clock rate. Apply the
-   installation's configured scale with checked arithmetic and cap
-   the increment at five seconds. A tick charges at least one second.
+   preceding prefix. Discard elapsed samples from before acquiring
+   the term. Take a fresh baseline after the local barrier applies as
+   defence in depth and wait for a complete new interval. On reset,
+   restart, term loss, or a changing authority revision, discard old
+   baselines. Recheck authority before submitting and before returning
+   a successful leader receipt.
+3. Keep at most one outstanding tick that can advance the clock.
+   Resolve an earlier term's pending confirmation by committed apply
+   or overwrite before submitting a fresh tick. An inherited inert
+   intent cannot advance the clock. Charge the integer floor of
+   elapsed time divided by the maximum fast-clock rate, after
+   applying the installation's scale with checked arithmetic. Reject
+   a scale above 1 because it can overcharge elapsed time. Wait until
+   the discounted interval contains a whole second. Cap the increment
+   at five seconds.
    Consume the entire sampled interval before handing off the
    proposal, including its rounding and cap remainder. Consume it
-   even after timeout or a lost response. Retry the immutable command
+   even after timeout, a lost response or a receipt that turns into
+   an error at the final leadership recheck. Retry the immutable command
    under its exact original authority if the store supports that
    retry. A fresh `expected_at` requires a fresh interval from the
    advanced cursor.
@@ -287,14 +296,25 @@ own elapsed clocks and bounds.
    had the original term's authority. The term that later commits the
    prefix can differ from that originating term. A replica need not
    reject the inherited confirmation or know the later committing term.
-   The fresh applied barrier and disjoint intervals prevent double
-   charging. A mismatched or unconfirmed intent supplies no tick.
+   The term-acquisition reset, consumed sample cursor and exact applied
+   `expected_at` prevent double charging. The fresh applied barrier
+   also ensures the proposer knows its applied prefix. A mismatched or
+   unconfirmed intent supplies no tick.
+6. When issuing any expiry based on the committed clock, use
+   `committed_now + duration + 2 * cap` with checked arithmetic. Read
+   `committed_now` at issuance from the applied state that sets the
+   expiry. With the five-second cap, add ten seconds to the expiry
+   threshold. Keep the requested duration as the physical lower bound
+   measured from issuance. Apply this rule to every resource listed
+   above that uses the committed clock.
 
 The bounded fixed-roster model checks never ahead, monotonicity and
-at most one application per expected clock value. Commit notification
-and reply may be delayed or lost. Real-clock time, Raft election and
-log safety, and exact matching prefix evidence are inputs. It does
-not check a liveness or finite lag bound. Leaderless periods, an
+at most one application per expected clock value. Its interval check
+bounds committed-clock advance after an arbitrary issuance by physical
+elapsed time since issuance plus two caps. Commit notification and reply
+may be delayed or lost. Real-clock time, Raft election and log safety,
+and exact matching prefix evidence are inputs. It does not check a
+liveness or finite lag bound. Leaderless periods, an
 unconfirmed or rejected tick, a discarded discontinuity interval,
 the delay before apply, the fast-rate discount, integer rounding
 and discarding excess over five seconds all contribute to lag.
@@ -308,9 +328,10 @@ and rounding.
 | Replicated clock with stable two- and three-voter rosters | Commit and apply proven ticks. Read clock and expiration decisions through replicated reads. A minority supplies no applied increment. |
 | Joint quorum | Commit with both required majorities. Block when either list lacks its majority. Reject a stale authority revision, including a learner-only membership change. |
 | Inherited confirmation | Elect a successor with an already appended matching confirmation. Apply that tick before the successor takes its new baseline. Check that the successor's first tick covers only new time. An inherited intent alone has no effect. |
-| Lost response and restart | Lose the reply after apply, read the newer expected clock, and reject any attempt to charge the same interval again. Replay the original command and restart the driver with unresolved work. A new baseline follows a barrier. |
+| Failed receipt and restart | Lose an applied reply and separately turn it into an error at the leadership recheck. Verify both leave the interval consumed. Replay the original command and restart the driver with unresolved work. A new baseline follows a barrier. |
 | Invalid authority or payload | Refuse a follower, stale leader, noninternal actor, bare path and forwarded path. Reject stale `expected_at`, mismatched proof entries and deltas outside 1–5. Verify the standalone local path remains isolated. |
-| Fast clock, suspend and discontinuity | Inject a bounded fast rate and measure against independent elapsed time. Exercise a long suspend, a forward jump, a reboot, a rounded interval and an interval over the cap. No resource expires before its physical lower bound. |
+| Fast clock, suspend and discontinuity | Inject a bounded fast rate and measure against independent elapsed time. Exercise a long suspend, deduction of bounded forward error, a reboot, a subsecond discounted interval and an interval over the cap. Reject a scale above 1. |
+| Issuance during pending apply | Issue while one capped increment is pending and the next interval already contains a cap of elapsed time. Check every committed-clock expiry path adds ten seconds to the threshold. No resource expires before issuance plus its requested duration in physical time. |
 
 ## Loss declaration and revocation
 
