@@ -1,0 +1,437 @@
+#![allow(unsafe_code)]
+
+use super::{program, wire};
+use crate::{AppliedRevision, Gate, MAX_REGISTRATIONS};
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+const MAP_CREATE: u32 = 0;
+const MAP_LOOKUP: u32 = 1;
+const MAP_UPDATE: u32 = 2;
+const MAP_DELETE: u32 = 3;
+const MAP_NEXT: u32 = 4;
+const PROG_LOAD: u32 = 5;
+const OBJ_PIN: u32 = 6;
+const OBJ_GET: u32 = 7;
+const OBJ_INFO: u32 = 15;
+const PROG_QUERY: u32 = 16;
+const LINK_CREATE: u32 = 28;
+const TCX_LINK: u32 = 11;
+const STATE_LEN: usize = 48;
+const RELAY_LEN: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+pub struct State {
+    pub deadline: u64,
+    pub required: u64,
+    pub epoch: u64,
+    pub stamp: Option<AppliedRevision>,
+    pub generation: u32,
+}
+
+impl State {
+    fn encode(self) -> [u8; STATE_LEN] {
+        let mut bytes = [0; STATE_LEN];
+        put64(&mut bytes, 0, self.deadline);
+        put64(&mut bytes, 8, self.epoch);
+        if let Some(stamp) = self.stamp {
+            put64(&mut bytes, 16, stamp.epoch);
+            put64(&mut bytes, 24, stamp.revision);
+            put32(&mut bytes, 44, 1);
+        }
+        put64(&mut bytes, 32, self.required);
+        put32(&mut bytes, 40, self.generation);
+        bytes
+    }
+
+    fn decode(bytes: &[u8; STATE_LEN]) -> io::Result<Self> {
+        Ok(Self {
+            deadline: wire::u64_at(bytes, 0)?,
+            epoch: wire::u64_at(bytes, 8)?,
+            stamp: match wire::u32_at(bytes, 44)? {
+                0 => None,
+                1 => Some(AppliedRevision {
+                    epoch: wire::u64_at(bytes, 16)?,
+                    revision: wire::u64_at(bytes, 24)?,
+                }),
+                _ => return Err(wire::malformed()),
+            },
+            required: wire::u64_at(bytes, 32)?,
+            generation: wire::u32_at(bytes, 40)?,
+        })
+    }
+}
+
+pub struct KernelGate {
+    directory: PathBuf,
+    state_map: OwnedFd,
+    relay_map: OwnedFd,
+    hooks: Vec<Hook>,
+}
+
+struct Hook {
+    path: PathBuf,
+    index: u32,
+    attach_type: u32,
+    mode: Option<program::Mode>,
+    deny: OwnedFd,
+    // These are never pinned or inherited. Death detaches the permit programs.
+    permit: Option<OwnedFd>,
+}
+
+impl KernelGate {
+    pub fn open(directory: &Path) -> io::Result<Self> {
+        match fs::create_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(directory)?.file_type().is_dir() {
+                    return Err(io::Error::other(
+                        "mesh BPF pin directory is not a directory",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        let state_map = open_map(&directory.join("state"), STATE_LEN, 1)?;
+        let relay_map = open_map(&directory.join("relay"), RELAY_LEN, MAX_REGISTRATIONS)?;
+        let this = Self {
+            directory: directory.to_owned(),
+            state_map,
+            relay_map,
+            hooks: Vec::new(),
+        };
+        match this.state() {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                this.set_state(State::default())?
+            }
+            Err(error) => return Err(error),
+        }
+        this.clear_relay()?;
+        Ok(this)
+    }
+
+    pub fn protect(
+        &mut self,
+        label: &str,
+        index: u32,
+        attach_type: u32,
+        mode: program::Mode,
+    ) -> io::Result<()> {
+        self.add_hook(label, index, attach_type, Some(mode))
+    }
+
+    pub fn deny_host_ingress(&mut self, index: u32) -> io::Result<()> {
+        self.add_hook("outside-host", index, program::INGRESS, None)
+    }
+
+    fn add_hook(
+        &mut self,
+        label: &str,
+        index: u32,
+        attach_type: u32,
+        mode: Option<program::Mode>,
+    ) -> io::Result<()> {
+        let path = self.directory.join(label);
+        let deny = match object(&path, None) {
+            Ok(fd) => fd,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !query(index, attach_type)?.is_empty() {
+                    return Err(io::Error::other("foreign TCX program on mesh boundary"));
+                }
+                let prog = load(&program::deny(), attach_type)?;
+                let link = attach(&prog, index, attach_type, None)?;
+                object(&path, Some(&link))?;
+                link
+            }
+            Err(error) => return Err(error),
+        };
+        let info = info::<64>(&deny)?;
+        let id = wire::u32_at(&info, 4)?;
+        if wire::u32_at(&info, 0)? != TCX_LINK
+            || wire::u32_at(&info, 16)? != index
+            || wire::u32_at(&info, 20)? != attach_type
+            || query(index, attach_type)? != [id]
+        {
+            return Err(io::Error::other("unexpected TCX links on mesh boundary"));
+        }
+        self.hooks.push(Hook {
+            path,
+            index,
+            attach_type,
+            mode,
+            deny,
+            permit: None,
+        });
+        Ok(())
+    }
+
+    pub fn state(&self) -> io::Result<State> {
+        let mut bytes = [0; STATE_LEN];
+        map_bytes(MAP_LOOKUP, &self.state_map, 0, bytes.as_mut_ptr())?;
+        State::decode(&bytes)
+    }
+
+    fn set_state(&self, state: State) -> io::Result<()> {
+        let mut bytes = state.encode();
+        map_bytes(MAP_UPDATE, &self.state_map, 0, bytes.as_mut_ptr())
+    }
+
+    pub fn close(&mut self) -> io::Result<()> {
+        self.detach_permits();
+        let mut state = self.state()?;
+        state.deadline = 0;
+        state.generation = advance(state.generation)?;
+        self.set_state(state)
+    }
+
+    pub fn stamp(&mut self, stamp: Option<AppliedRevision>) -> io::Result<()> {
+        let mut state = self.state()?;
+        if state.deadline != 0 {
+            return Err(io::Error::other("mesh admission is open"));
+        }
+        state.stamp = stamp;
+        self.set_state(state)
+    }
+
+    pub fn open_grant(&mut self, gate: Gate) -> io::Result<()> {
+        let mut state = self.state()?;
+        if state.stamp.is_none() || state.deadline != 0 {
+            return Err(io::Error::other(
+                "mesh gate is not closed with an enforced stamp",
+            ));
+        }
+        state.deadline =
+            u64::try_from(gate.deadline.as_nanos()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        state.epoch = gate.epoch;
+        state.required = gate.required_revision;
+        let result = self.attach_permits().and_then(|()| self.set_state(state));
+        if result.is_err() {
+            self.detach_permits();
+        }
+        result
+    }
+
+    fn attach_permits(&mut self) -> io::Result<()> {
+        for hook in &mut self.hooks {
+            let id = wire::u32_at(&info::<64>(&hook.deny)?, 4)?;
+            if query(hook.index, hook.attach_type)? != [id] {
+                return Err(io::Error::other("mesh TCX deny link is not exclusive"));
+            }
+            let Some(mode) = hook.mode else {
+                continue;
+            };
+            let instructions =
+                program::admit(mode, self.state_map.as_raw_fd(), self.relay_map.as_raw_fd());
+            let prog = load(&instructions, hook.attach_type)?;
+            let permit = attach(&prog, hook.index, hook.attach_type, Some(&hook.deny))?;
+            let permit_id = wire::u32_at(&info::<64>(&permit)?, 4)?;
+            if query(hook.index, hook.attach_type)? != [permit_id, id] {
+                return Err(io::Error::other("invalid mesh TCX execution order"));
+            }
+            hook.permit = Some(permit);
+        }
+        Ok(())
+    }
+
+    fn detach_permits(&mut self) {
+        for hook in &mut self.hooks {
+            hook.permit = None;
+        }
+    }
+
+    pub fn relay_permit(&self, mark: u32, generation: u32, deadline: u64) -> io::Result<()> {
+        let mut bytes = [0; RELAY_LEN];
+        put64(&mut bytes, 0, deadline);
+        put32(&mut bytes, 8, generation);
+        map_bytes(MAP_UPDATE, &self.relay_map, mark, bytes.as_mut_ptr())
+    }
+
+    pub fn revoke_relay(&self, mark: u32) -> io::Result<()> {
+        match map_bytes(MAP_DELETE, &self.relay_map, mark, std::ptr::null_mut()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    fn clear_relay(&self) -> io::Result<()> {
+        for _ in 0..=MAX_REGISTRATIONS {
+            let mut first = 0u32;
+            let mut attributes = [0; 32];
+            put32(&mut attributes, 0, self.relay_map.as_raw_fd() as u32);
+            put64(&mut attributes, 16, &raw mut first as u64);
+            match syscall(MAP_NEXT, &mut attributes) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+                Ok(_) => self.revoke_relay(first)?,
+            }
+        }
+        Err(io::Error::other("mesh relay map changed while opening"))
+    }
+
+    pub fn remove(&mut self) -> io::Result<()> {
+        self.close()?;
+        for hook in self.hooks.drain(..) {
+            fs::remove_file(hook.path)?;
+        }
+        fs::remove_file(self.directory.join("state"))?;
+        fs::remove_file(self.directory.join("relay"))?;
+        fs::remove_dir(&self.directory)
+    }
+}
+
+fn advance(generation: u32) -> io::Result<u32> {
+    let next = generation.checked_add(1).ok_or_else(wire::malformed)?;
+    if next & program::RELAY_MARK != 0 {
+        return Err(io::Error::other("mesh gate generation exhausted"));
+    }
+    Ok(next)
+}
+
+fn open_map(path: &Path, size: usize, entries: usize) -> io::Result<OwnedFd> {
+    let fd = match object(path, None) {
+        Ok(fd) => fd,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut attributes = [0; 72];
+            put32(&mut attributes, 0, 1); // BPF_MAP_TYPE_HASH, atomic whole-value replacement
+            put32(&mut attributes, 4, 4);
+            put32(&mut attributes, 8, size as u32);
+            put32(&mut attributes, 12, entries as u32);
+            let fd = descriptor(MAP_CREATE, &mut attributes)?;
+            object(path, Some(&fd))?;
+            fd
+        }
+        Err(error) => return Err(error),
+    };
+    let info = info::<64>(&fd)?;
+    if [
+        wire::u32_at(&info, 0)?,
+        wire::u32_at(&info, 8)?,
+        wire::u32_at(&info, 12)?,
+        wire::u32_at(&info, 16)?,
+    ] != [1, 4, size as u32, entries as u32]
+    {
+        return Err(io::Error::other("unexpected pinned mesh BPF map"));
+    }
+    Ok(fd)
+}
+
+fn object(path: &Path, pin: Option<&OwnedFd>) -> io::Result<OwnedFd> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut attributes = [0; 16];
+    put64(&mut attributes, 0, path.as_ptr() as u64);
+    if let Some(fd) = pin {
+        put32(&mut attributes, 8, fd.as_raw_fd() as u32);
+        syscall(OBJ_PIN, &mut attributes)?;
+        return fd.try_clone();
+    }
+    descriptor(OBJ_GET, &mut attributes)
+}
+
+fn map_bytes(command: u32, fd: &OwnedFd, key: u32, value: *mut u8) -> io::Result<()> {
+    let mut attributes = [0; 32];
+    put32(&mut attributes, 0, fd.as_raw_fd() as u32);
+    put64(&mut attributes, 8, &raw const key as u64);
+    put64(&mut attributes, 16, value as u64);
+    syscall(command, &mut attributes).map(|_| ())
+}
+
+fn info<const N: usize>(fd: &OwnedFd) -> io::Result<[u8; N]> {
+    let mut output = [0u8; N];
+    let mut attributes = [0; 16];
+    put32(&mut attributes, 0, fd.as_raw_fd() as u32);
+    put32(&mut attributes, 4, N as u32);
+    put64(&mut attributes, 8, output.as_mut_ptr() as u64);
+    syscall(OBJ_INFO, &mut attributes)?;
+    Ok(output)
+}
+
+fn query(index: u32, attach_type: u32) -> io::Result<Vec<u32>> {
+    let mut programs = [0u32; 4];
+    let mut ids = [0u32; 4];
+    let mut attributes = [0; 64];
+    put32(&mut attributes, 0, index);
+    put32(&mut attributes, 4, attach_type);
+    // The UAPI only emits link IDs when a program-ID array is supplied.
+    put64(&mut attributes, 16, programs.as_mut_ptr() as u64);
+    put32(&mut attributes, 24, ids.len() as u32);
+    put64(&mut attributes, 40, ids.as_mut_ptr() as u64);
+    syscall(PROG_QUERY, &mut attributes)?;
+    let count = wire::u32_at(&attributes, 24)? as usize;
+    ids.get(..count)
+        .map(|ids| ids.to_vec())
+        .ok_or_else(wire::malformed)
+}
+
+fn load(instructions: &[program::Instruction], attach_type: u32) -> io::Result<OwnedFd> {
+    let mut log = vec![0u8; 16 * 1024];
+    let mut attributes = [0; 72];
+    put32(&mut attributes, 0, 3); // BPF_PROG_TYPE_SCHED_CLS
+    put32(&mut attributes, 4, instructions.len() as u32);
+    put64(&mut attributes, 8, instructions.as_ptr() as u64);
+    put64(&mut attributes, 16, c"MIT".as_ptr() as u64);
+    put32(&mut attributes, 24, 1);
+    put32(&mut attributes, 28, log.len() as u32);
+    put64(&mut attributes, 32, log.as_mut_ptr() as u64);
+    put32(&mut attributes, 68, attach_type);
+    descriptor(PROG_LOAD, &mut attributes).map_err(|error| {
+        let end = log.iter().position(|byte| *byte == 0).unwrap_or(log.len());
+        io::Error::other(format!(
+            "load mesh TCX program: {error}: {}",
+            String::from_utf8_lossy(&log[..end])
+        ))
+    })
+}
+
+fn attach(
+    program: &OwnedFd,
+    index: u32,
+    attach_type: u32,
+    before: Option<&OwnedFd>,
+) -> io::Result<OwnedFd> {
+    let mut attributes = [0; 32];
+    put32(&mut attributes, 0, program.as_raw_fd() as u32);
+    put32(&mut attributes, 4, index);
+    put32(&mut attributes, 8, attach_type);
+    if let Some(before) = before {
+        put32(&mut attributes, 12, (1 << 3) | (1 << 13)); // BPF_F_BEFORE | BPF_F_LINK
+        put32(&mut attributes, 16, before.as_raw_fd() as u32);
+    }
+    descriptor(LINK_CREATE, &mut attributes)
+}
+
+fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn syscall(command: u32, attributes: &mut [u8]) -> io::Result<libc::c_long> {
+    // SAFETY: the command-specific UAPI buffer and all pointed-to data remain
+    // valid for the duration of this synchronous syscall.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            command,
+            attributes.as_mut_ptr(),
+            attributes.len(),
+        )
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+fn descriptor(command: u32, attributes: &mut [u8]) -> io::Result<OwnedFd> {
+    let fd = syscall(command, attributes)? as i32;
+    // SAFETY: these commands return a newly owned descriptor on success.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}

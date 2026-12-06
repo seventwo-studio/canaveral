@@ -267,3 +267,87 @@ machines must establish all of the following before claiming native enforcement.
   UDP forwarding, queue revocation and no amplification on the physical link.
 - Full trials 3, 5 and 9 with the lease, authority lane and VM supervisor
   wired together, and journal durability on the supported filesystems.
+
+## Linux adapter
+
+Linux requires kernel 6.6 or later with WireGuard, TCX, BPF syscall support,
+network namespaces, bridges and veth. Provision a private bpffs directory and
+a separate private directory for the adapter lock. The installer service
+must grant `CAP_NET_ADMIN` for rtnetlink, generic netlink, TCX and marked UDP
+sockets, and `CAP_BPF` for program and map creation. In a systemd unit grant
+both with `AmbientCapabilities=CAP_NET_ADMIN CAP_BPF` and include them in
+`CapabilityBoundingSet`. Provisioning the network namespace and mounting
+bpffs are privileged setup operations. The running adapter enters an
+already-provisioned namespace at service launch and needs neither
+`CAP_SYS_ADMIN` nor the capability to load modules. The service sandbox must
+allow the `bpf` syscall, netlink sockets and access to both private directories.
+
+The adapter opens in a dedicated data-plane namespace. An addressed inside
+bridge has exactly one port, the inside end of the owned veth pair. The outside
+end of that pair connects to a separate, unaddressed bridge with the uplink.
+Both ends of the gate pair are in the same namespace so the skb mark survives
+the veth hop. Provision routes so WireGuard and bound relay sockets can use
+only the inside bridge for external destinations. The outside segment carries
+no routes or local sockets for the mesh. The namespace must contain no alternate
+mesh egress or downstream software queue that can buffer these packets past
+the release check. Other workloads and the TLS authority lane use separate
+paths. A permanent deny hook at the outside bridge's local ingress prevents
+the host stack from accepting packets directly on that segment. Only the
+network administrator may change the managed topology, qdiscs or programs.
+[Linux veth implementation](https://github.com/torvalds/linux/blob/v6.12/drivers/net/veth.c)
+
+This placement uses TCX at egress before the veth qdisc and at peer ingress
+after that queue. Egress records the active grant generation. Peer ingress
+checks it again against the kernel map and checks the boot-time deadline.
+Changing grants invalidates old generations. Overlay WireGuard ingress and
+egress have additional local checks. Relay sockets issue a distinct kernel
+permit bound to the applied stamp and active generation, limited by the
+registration and grant deadlines. Revocation deletes that permit. The tag is
+local skb metadata and is cleared at release. Closing a grant and replacing
+WireGuard peers and relay receive sockets on renewal also flushes queues
+inside those endpoints. That conservative flush can cause a new handshake on
+renewal. Packets already released past the boundary, including those accepted
+by a downstream NIC, are outside this guarantee.
+
+The kernel reads `bpf_ktime_get_boot_ns`. A suspended or stopped process is
+unnecessary for expiry. Each hook has a pinned deny link. The preceding
+permit link is held only by a close-on-exec daemon descriptor, so process
+death removes permission and leaves deny installed. Restart verifies the
+owned interface, reciprocal veth and TCX links, closes the gate, then opens the
+journal. Uninstall deletes the owned WireGuard link and veth pair before
+removing the pins. The installer owns cleanup of the surrounding bridges and
+namespace.
+
+An nftables set timeout would sit before the transmit qdisc and its jiffies
+timeout does not express a suspend-aware absolute deadline. TCX on the
+physical transmit interface alone also runs before its qdisc. The paired
+software boundary places a check after the managed queue and supports
+drop-on-death using independent link lifetimes. The short eBPF program is
+assembled from the Linux UAPI in Rust and loaded directly with `BPF_PROG_LOAD`.
+There is no prebuilt object or extra compiler. It uses MIT-compatible helpers
+and links no WireGuard implementation. The Linux-only `libc` dependency
+provides socket, clock and syscall bindings.
+[Linux BPF UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/bpf.h)
+
+The Linux adapter accepts **zero receive-only key overlap**. WireGuard has one
+peer owner for an exact allowed prefix. Installing the old and new key on
+the same device would move that prefix between them. The controller must
+supply zero overlap for Linux nodes. Installation closes the gate while
+removing native peers and their sessions, rebuilding the complete key and
+host-prefix set, and publishing its stamp. Read-back parses the kernel
+dump. An independent endpoint read reports each peer's one roaming endpoint.
+Path installation confirms the chosen endpoint; WireGuard can update it on
+authenticated traffic.
+
+The required Ubuntu 24.04 `Linux mesh wire` job uses disposable namespaces
+and the same script available to operators. It checks WireGuard and TCX
+availability, first-grant and revision fencing, traffic exchange, removal
+and rotation, native prefix mismatch, a stopped and killed daemon, restart,
+relayed UDP, a delayed packet held with netem, foreign-interface ownership
+and uninstall. The ordinary Rust matrix also runs the pure netlink codec
+and instruction tests on Ubuntu, macOS and Windows. The hosted runner
+cannot establish physical suspend behavior or downstream NIC buffering.
+For trial 3, put an authorized physical Linux test node to sleep with
+nonexpired queued traffic, wake it after the boot-clock deadline, and
+capture beyond the release boundary before and after fresh admission.
+Trials 5 and 9 still need the integrated control lane and VM supervisor.

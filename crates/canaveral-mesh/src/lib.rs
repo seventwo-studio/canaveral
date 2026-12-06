@@ -1,7 +1,11 @@
 //! Platform-neutral peer admission, path selection and opaque relay forwarding.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod journal;
+#[cfg(any(target_os = "linux", test))]
+pub mod linux;
+#[cfg(not(any(target_os = "linux", test)))]
+pub mod linux {}
 pub mod memory;
 mod path;
 mod relay;

@@ -11,3 +11,6 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -91,6 +91,27 @@ jobs:
       # that can host a node, and are not built on Windows.
       - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --locked
+  linux-mesh-wire:
+    name: Linux mesh wire
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install namespace test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 tcpdump wireguard-tools xxd
+      - name: Build and exercise WireGuard and TCX
+        env:
+          CARGO_BUILD_JOBS: "6"
+        run: |
+          cargo test -p canaveral-mesh --lib --locked --no-run --message-format=json > "$RUNNER_TEMP/mesh-artifacts.json"
+          fixture=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "canaveral_mesh" and .profile.test) | .executable' "$RUNNER_TEMP/mesh-artifacts.json")
+          sudo -n bash script/test_mesh_linux.sh "$fixture"
   foundation:
     name: Foundation (${{ matrix.os }})
     permissions:
@@ -402,7 +423,7 @@ jobs:
           done
   ci-required:
     if: ${{ always() }}
-    needs: ["typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2","rust","foundation","validate","dashboard","container-images","native-compile","workflow-lint","runner-conformance","model-conformance","apple-satellite-conformance","remote-tls-acceptance","browser-vm-image"]
+    needs: ["typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2","rust","linux-mesh-wire","foundation","validate","dashboard","container-images","native-compile","workflow-lint","runner-conformance","model-conformance","apple-satellite-conformance","remote-tls-acceptance","browser-vm-image"]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
