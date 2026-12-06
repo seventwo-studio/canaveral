@@ -15,6 +15,7 @@ use std::{
 use uuid::Uuid;
 
 mod cluster;
+mod permanent;
 mod resources;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -144,6 +145,16 @@ enum Operation {
         organisation: Uuid,
         #[command(subcommand)]
         command: resources::Project,
+    },
+    Permanent {
+        #[arg(long)]
+        organisation: Uuid,
+        #[arg(long)]
+        project: Uuid,
+        #[arg(value_enum)]
+        kind: permanent::Kind,
+        #[command(subcommand)]
+        command: permanent::Command,
     },
     Key {
         #[arg(long)]
@@ -501,6 +512,12 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             organisation,
             command,
         } => command.run(&api, organisation).await?,
+        Operation::Permanent {
+            organisation,
+            project,
+            kind,
+            command,
+        } => command.run(&api, organisation, project, kind).await?,
         Operation::Key {
             organisation,
             project,

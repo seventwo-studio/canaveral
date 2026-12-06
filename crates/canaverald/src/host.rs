@@ -240,6 +240,8 @@ fn diagnostics() -> (u64, Option<String>, Option<String>, VirtualisationInventor
             kvm: None,
             apple_virtualization: sysctl("kern.hv_support").map(|value| value == "1"),
             nested: None,
+            windows_uefi: None,
+            windows_vtpm: None,
         },
     )
 }
@@ -283,6 +285,8 @@ fn diagnostics() -> (u64, Option<String>, Option<String>, VirtualisationInventor
             kvm: Some(Path::new("/dev/kvm").exists()),
             apple_virtualization: None,
             nested,
+            windows_uefi: None,
+            windows_vtpm: None,
         },
     )
 }

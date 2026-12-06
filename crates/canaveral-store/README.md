@@ -25,7 +25,7 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 11, state format 11 and Raft format 8. Open checks the database and
+schema 12, state format 12 and Raft format 9. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schema 9 and replication-only stores require a fresh
 state directory. Creating that directory initializes the epoch and snapshot
@@ -36,7 +36,7 @@ Two prototypes used schema 10 and Raft format 7. The replication prototype
 has an epoch and a bootstrap flag in `identity` and a `snapshot_chunks` table.
 The standalone ephemeral prototype lacks those replication fields and table.
 The format gate refuses both before replay. Use a fresh state directory for
-format 8.
+format 9.
 
 The log and vote use the pinned Openraft serialization. A format change
 requires a checked migration or an explicit refusal of earlier state.

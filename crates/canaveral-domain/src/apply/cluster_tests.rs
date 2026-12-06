@@ -1150,6 +1150,13 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::AcceptSetup { .. }
         | Mutation::SignIn { .. }
         | Mutation::SignOut
+        | Mutation::CreatePermanent { .. }
+        | Mutation::EditPermanent { .. }
+        | Mutation::DeletePermanent { .. }
+        | Mutation::ManagePermanent { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::ReportPermanent { .. }
+        | Mutation::ConfirmPermanentRemoval { .. }
         | Mutation::RelativeTime { .. }
         | Mutation::AdvanceClock { .. }
         | Mutation::SetEphemeralCeiling { .. }
@@ -3054,3 +3061,6 @@ fn reservation_limit_bounds_fencing_cleanup() {
 
 #[path = "ephemeral_tests.rs"]
 mod ephemeral_tests;
+
+#[path = "permanent_tests.rs"]
+mod permanent_tests;

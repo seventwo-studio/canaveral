@@ -21,6 +21,750 @@ info:
 servers:
   - url: /api/v1
 paths:
+  /organisations/{organisationId}/projects/{projectId}/vms:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: listVms
+      x-domain-binding: "QueryKind::List(Permanent)"
+      summary: List VM resources
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/ListCursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VmPage"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/vms/{resourceId}:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getVm
+      x-domain-binding: "QueryKind::Get(Permanent)"
+      summary: Read VM resource
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VmResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    put:
+      operationId: createVm
+      x-domain-binding: "Mutation::CreatePermanent"
+      summary: Create VM resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VmWrite"}
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VmResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    patch:
+      operationId: editVm
+      x-domain-binding: "Mutation::EditPermanent"
+      summary: Replace desired state for VM resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VmWrite"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VmResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    delete:
+      operationId: deleteVm
+      x-domain-binding: "Mutation::DeletePermanent"
+      summary: Mark for deletion VM resource
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "200":
+          description: Deletion recorded. The resource remains visible until removal is confirmed.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VmResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/vms/{resourceId}/management:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: manageVm
+      x-domain-binding: "Mutation::ManagePermanent"
+      summary: Set management for VM resource
+      x-authorization:
+        - action: manage_permanent
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PermanentManagement"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VmResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/services:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: listServices
+      x-domain-binding: "QueryKind::List(Permanent)"
+      summary: List service resources
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/ListCursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ServicePage"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/services/{resourceId}:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getService
+      x-domain-binding: "QueryKind::Get(Permanent)"
+      summary: Read service resource
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ServiceResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    put:
+      operationId: createService
+      x-domain-binding: "Mutation::CreatePermanent"
+      summary: Create service resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ServiceWrite"}
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ServiceResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    patch:
+      operationId: editService
+      x-domain-binding: "Mutation::EditPermanent"
+      summary: Replace desired state for service resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ServiceWrite"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ServiceResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    delete:
+      operationId: deleteService
+      x-domain-binding: "Mutation::DeletePermanent"
+      summary: Mark for deletion service resource
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "200":
+          description: Deletion recorded. The resource remains visible until removal is confirmed.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ServiceResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/services/{resourceId}/management:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: manageService
+      x-domain-binding: "Mutation::ManagePermanent"
+      summary: Set management for service resource
+      x-authorization:
+        - action: manage_permanent
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PermanentManagement"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ServiceResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/routes:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: listRoutes
+      x-domain-binding: "QueryKind::List(Permanent)"
+      summary: List route resources
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/ListCursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RoutePage"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/routes/{resourceId}:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getRoute
+      x-domain-binding: "QueryKind::Get(Permanent)"
+      summary: Read route resource
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RouteResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    put:
+      operationId: createRoute
+      x-domain-binding: "Mutation::CreatePermanent"
+      summary: Create route resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RouteWrite"}
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RouteResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    patch:
+      operationId: editRoute
+      x-domain-binding: "Mutation::EditPermanent"
+      summary: Replace desired state for route resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RouteWrite"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RouteResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    delete:
+      operationId: deleteRoute
+      x-domain-binding: "Mutation::DeletePermanent"
+      summary: Mark for deletion route resource
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "200":
+          description: Deletion recorded. The resource remains visible until removal is confirmed.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RouteResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/management:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: manageRoute
+      x-domain-binding: "Mutation::ManagePermanent"
+      summary: Set management for route resource
+      x-authorization:
+        - action: manage_permanent
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PermanentManagement"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RouteResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
   /organisations/{organisationId}/projects/{projectId}/ephemeral-requests:
     get:
       operationId: listEphemeral
@@ -389,7 +1133,7 @@ paths:
             schema: {$ref: '#/components/schemas/EphemeralPolicy'}
       responses:
         "200":
-          description: Policy stored. Counts report current requests subject to over-limit waiting or held usage.
+          description: Policy stored. Counts report over-limit waiting requests and held slots. Held slots include permanent resources.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/EphemeralPolicyImpact'}
@@ -462,7 +1206,7 @@ paths:
             schema: {$ref: '#/components/schemas/EphemeralPolicy'}
       responses:
         "200":
-          description: Policy stored. Counts report current requests subject to over-limit waiting or held usage.
+          description: Policy stored. Counts report over-limit waiting requests and held slots. Held slots include permanent resources.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/EphemeralPolicyImpact'}
@@ -533,7 +1277,7 @@ paths:
             schema: {$ref: '#/components/schemas/EphemeralPolicy'}
       responses:
         "200":
-          description: Policy stored. Counts report current requests subject to over-limit waiting or held usage.
+          description: Policy stored. Counts report over-limit waiting requests and held slots. Held slots include permanent resources.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/EphemeralPolicyImpact'}
@@ -707,7 +1451,7 @@ paths:
         - {in: query, name: diskBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
         - {in: query, name: gpuMemoryBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
         - {in: query, name: organisationId, schema: {$ref: "#/components/schemas/Id"}}
-        - {in: query, name: workloadKind, schema: {enum: [general, macos_guest, ios_simulator], default: general}}
+        - {in: query, name: workloadKind, schema: {enum: [general, macos_guest, ios_simulator, windows_guest, isolated_service], default: general}}
         - {in: query, name: preemptible, schema: {type: boolean, default: false}}
         - {in: query, name: failover, schema: {type: boolean, default: false}, description: Simulate an eligible permanent failover.}
         - {in: query, name: requiredNode, schema: {$ref: '#/components/schemas/Id'}}
@@ -2610,7 +3354,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
+                    enum: [permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
     Problem410:
       description: Cursor expired
       content:
@@ -2738,6 +3482,424 @@ components:
                   code:
                     enum: [unavailable, ephemeral_clock_unavailable]
   schemas:
+    ImageRef:
+      type: object
+      additionalProperties: false
+      required: [ id ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+    VolumeRef:
+      type: object
+      additionalProperties: false
+      required: [ id ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+    SecretRef:
+      type: object
+      additionalProperties: false
+      required: [ id ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+    PermanentManager:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [ kind ]
+          properties:
+            kind: { const: direct }
+        - type: object
+          additionalProperties: false
+          required: [ kind, id ]
+          properties:
+            kind: { const: stack }
+            id: { $ref: "#/components/schemas/Id" }
+        - type: object
+          additionalProperties: false
+          required: [ kind, id ]
+          properties:
+            kind: { const: gitops }
+            id: { $ref: "#/components/schemas/Id" }
+        - type: object
+          additionalProperties: false
+          required: [ kind, id ]
+          properties:
+            kind: { const: terraform }
+            id: { $ref: "#/components/schemas/Id" }
+    PermanentWriteManager:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [ kind ]
+          properties:
+            kind: { const: direct }
+        - type: object
+          additionalProperties: false
+          required: [ kind, id ]
+          properties:
+            kind: { const: stack }
+            id: { $ref: "#/components/schemas/Id" }
+    PermanentVmBoot:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [ platform, image ]
+          properties:
+            platform: { const: linux }
+            image: { $ref: "#/components/schemas/ImageRef" }
+        - type: object
+          additionalProperties: false
+          required: [ platform, image ]
+          properties:
+            platform: { const: macos }
+            image: { $ref: "#/components/schemas/ImageRef" }
+        - type: object
+          additionalProperties: false
+          required: [ platform, installMedia, uefi, vtpm ]
+          properties:
+            platform: { const: windows }
+            installMedia: { $ref: "#/components/schemas/ImageRef" }
+            uefi: { const: true }
+            vtpm: { const: true }
+    PermanentVmConfig:
+      type: object
+      additionalProperties: false
+      required: [ architecture, resources, boot, volumes, secrets ]
+      properties:
+        architecture:
+          enum: [ aarch64, x86_64 ]
+        resources: { $ref: "#/components/schemas/ResourceAmounts" }
+        boot: { $ref: "#/components/schemas/PermanentVmBoot" }
+        volumes:
+          type: array
+          items: { $ref: "#/components/schemas/VolumeRef" }
+          minItems: 0
+          maxItems: 8
+        secrets:
+          type: array
+          items: { $ref: "#/components/schemas/SecretRef" }
+          minItems: 0
+          maxItems: 8
+    PermanentRestartPolicy:
+      enum: [ always, on_failure, never ]
+    PermanentHealthCheck:
+      type: object
+      additionalProperties: false
+      required: [ port, intervalSeconds, timeoutSeconds, failureThreshold ]
+      properties:
+        port: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        intervalSeconds: { type: integer, minimum: 1, maximum: 3600 }
+        timeoutSeconds: { type: integer, minimum: 1, maximum: 3600 }
+        failureThreshold: { type: integer, minimum: 1, maximum: 20 }
+    PermanentServicePort:
+      type: object
+      additionalProperties: false
+      required: [ name, port ]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+    PermanentContainer:
+      type: object
+      additionalProperties: false
+      required: [ name, image, resources, ports, restartPolicy, volumes, secrets ]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        image: { $ref: "#/components/schemas/ImageRef" }
+        resources: { $ref: "#/components/schemas/ResourceAmounts" }
+        ports:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentServicePort" }
+          minItems: 0
+          maxItems: 8
+        healthCheck:
+          anyOf:
+            - { $ref: "#/components/schemas/PermanentHealthCheck" }
+            - { type: "null" }
+        restartPolicy: { $ref: "#/components/schemas/PermanentRestartPolicy" }
+        volumes:
+          type: array
+          items: { $ref: "#/components/schemas/VolumeRef" }
+          minItems: 0
+          maxItems: 8
+        secrets:
+          type: array
+          items: { $ref: "#/components/schemas/SecretRef" }
+          minItems: 0
+          maxItems: 8
+    PermanentServiceConfig:
+      type: object
+      additionalProperties: false
+      required: [ architecture, containers, replicas ]
+      properties:
+        architecture:
+          enum: [ aarch64, x86_64 ]
+        containers:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentContainer" }
+          minItems: 1
+          maxItems: 8
+        replicas: { type: integer, minimum: 1, maximum: 32 }
+    PermanentRouteConfig:
+      type: object
+      additionalProperties: false
+      required: [ listener, backend, audience ]
+      properties:
+        listener:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [ kind, hostname ]
+              properties:
+                kind: { const: https }
+                hostname: { type: string, minLength: 3, maxLength: 253 }
+            - type: object
+              additionalProperties: false
+              required: [ kind, port ]
+              properties:
+                kind: { const: tcp }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+        backend:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [ kind, serviceId, port ]
+              properties:
+                kind: { const: service }
+                serviceId: { $ref: "#/components/schemas/Id" }
+                port: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+            - type: object
+              additionalProperties: false
+              required: [ kind, requestId, port ]
+              properties:
+                kind: { const: environment }
+                requestId: { $ref: "#/components/schemas/Id" }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+        audience:
+          enum: [ public, project_members, mesh_only ]
+    PermanentState:
+      enum: [ desired, deleting ]
+    PermanentReplicaState:
+      enum: [ starting, ready, not_ready, stopped, uncertain ]
+    PermanentCondition:
+      enum:
+        [
+          reference_unresolved,
+          publication_pending,
+          readiness_pending,
+          not_ready,
+          host_uncertain,
+          management_drift,
+          deletion_pending
+        ]
+    PermanentReplicaReport:
+      type: object
+      additionalProperties: false
+      required: [ replica, generation, sequence, state, exits, restarts, stopEvidence ]
+      properties:
+        replica: { type: integer, minimum: 0, maximum: 31 }
+        generation: { $ref: "#/components/schemas/Version" }
+        sequence: { $ref: "#/components/schemas/Version" }
+        state: { $ref: "#/components/schemas/PermanentReplicaState" }
+        exits: { type: integer, minimum: 0, maximum: 4294967295 }
+        restarts: { type: integer, minimum: 0, maximum: 4294967295 }
+        stopEvidence:
+          anyOf:
+            - enum: [ exit_confirmed, absence_confirmed ]
+            - { type: "null" }
+    PermanentManagement:
+      type: object
+      additionalProperties: false
+      required: [ manager ]
+      properties:
+        manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    VmSpec:
+      type: object
+      additionalProperties: false
+      required: [ schemaVersion, name, workload ]
+      properties:
+        schemaVersion: { const: 1 }
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        workload:
+          type: object
+          additionalProperties: false
+          required: [ kind, config ]
+          properties:
+            kind: { const: vm }
+            config: { $ref: "#/components/schemas/PermanentVmConfig" }
+    VmWrite:
+      type: object
+      additionalProperties: false
+      required: [ spec ]
+      properties:
+        spec: { $ref: "#/components/schemas/VmSpec" }
+        manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    VmResource:
+      type: object
+      additionalProperties: false
+      required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        project: { $ref: "#/components/schemas/ProjectScope" }
+        spec: { $ref: "#/components/schemas/VmSpec" }
+        version: { $ref: "#/components/schemas/Version" }
+        generation: { $ref: "#/components/schemas/Version" }
+        state: { $ref: "#/components/schemas/PermanentState" }
+        managedBy: { $ref: "#/components/schemas/PermanentManager" }
+        drift:
+          anyOf:
+            - { $ref: "#/components/schemas/PermanentManager" }
+            - { type: "null" }
+        observed:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentReplicaReport" }
+          minItems: 0
+          maxItems: 32
+        conditions:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentCondition" }
+          minItems: 0
+          maxItems: 7
+          uniqueItems: true
+    VmPage:
+      type: object
+      additionalProperties: false
+      required: [ items, nextCursor, watchCursor ]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/VmResource" }
+          minItems: 0
+          maxItems: 200
+        nextCursor:
+          anyOf:
+            - { $ref: "#/components/schemas/Cursor" }
+            - { type: "null" }
+        watchCursor: { $ref: "#/components/schemas/Cursor" }
+    ServiceSpec:
+      type: object
+      additionalProperties: false
+      required: [ schemaVersion, name, workload ]
+      properties:
+        schemaVersion: { const: 1 }
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        workload:
+          type: object
+          additionalProperties: false
+          required: [ kind, config ]
+          properties:
+            kind: { const: service }
+            config: { $ref: "#/components/schemas/PermanentServiceConfig" }
+    ServiceWrite:
+      type: object
+      additionalProperties: false
+      required: [ spec ]
+      properties:
+        spec: { $ref: "#/components/schemas/ServiceSpec" }
+        manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    ServiceResource:
+      type: object
+      additionalProperties: false
+      required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        project: { $ref: "#/components/schemas/ProjectScope" }
+        spec: { $ref: "#/components/schemas/ServiceSpec" }
+        version: { $ref: "#/components/schemas/Version" }
+        generation: { $ref: "#/components/schemas/Version" }
+        state: { $ref: "#/components/schemas/PermanentState" }
+        managedBy: { $ref: "#/components/schemas/PermanentManager" }
+        drift:
+          anyOf:
+            - { $ref: "#/components/schemas/PermanentManager" }
+            - { type: "null" }
+        observed:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentReplicaReport" }
+          minItems: 0
+          maxItems: 32
+        conditions:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentCondition" }
+          minItems: 0
+          maxItems: 7
+          uniqueItems: true
+    ServicePage:
+      type: object
+      additionalProperties: false
+      required: [ items, nextCursor, watchCursor ]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ServiceResource" }
+          minItems: 0
+          maxItems: 200
+        nextCursor:
+          anyOf:
+            - { $ref: "#/components/schemas/Cursor" }
+            - { type: "null" }
+        watchCursor: { $ref: "#/components/schemas/Cursor" }
+    RouteSpec:
+      type: object
+      additionalProperties: false
+      required: [ schemaVersion, name, workload ]
+      properties:
+        schemaVersion: { const: 1 }
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        workload:
+          type: object
+          additionalProperties: false
+          required: [ kind, config ]
+          properties:
+            kind: { const: route }
+            config: { $ref: "#/components/schemas/PermanentRouteConfig" }
+    RouteWrite:
+      type: object
+      additionalProperties: false
+      required: [ spec ]
+      properties:
+        spec: { $ref: "#/components/schemas/RouteSpec" }
+        manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    RouteResource:
+      type: object
+      additionalProperties: false
+      required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        project: { $ref: "#/components/schemas/ProjectScope" }
+        spec: { $ref: "#/components/schemas/RouteSpec" }
+        version: { $ref: "#/components/schemas/Version" }
+        generation: { $ref: "#/components/schemas/Version" }
+        state: { $ref: "#/components/schemas/PermanentState" }
+        managedBy: { $ref: "#/components/schemas/PermanentManager" }
+        drift:
+          anyOf:
+            - { $ref: "#/components/schemas/PermanentManager" }
+            - { type: "null" }
+        observed:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentReplicaReport" }
+          minItems: 0
+          maxItems: 32
+        conditions:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentCondition" }
+          minItems: 0
+          maxItems: 7
+          uniqueItems: true
+    RoutePage:
+      type: object
+      additionalProperties: false
+      required: [ items, nextCursor, watchCursor ]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/RouteResource" }
+          minItems: 0
+          maxItems: 200
+        nextCursor:
+          anyOf:
+            - { $ref: "#/components/schemas/Cursor" }
+            - { type: "null" }
+        watchCursor: { $ref: "#/components/schemas/Cursor" }
     EphemeralKind:
       enum: [linux_sandbox, desktop, mobile_device, browser_session]
     EphemeralState:
@@ -2808,7 +3970,7 @@ components:
       required: [waitingOverLimit, heldOverLimit]
       properties:
         waitingOverLimit: {type: integer, minimum: 0}
-        heldOverLimit: {type: integer, minimum: 0}
+        heldOverLimit: {type: integer, minimum: 0, description: Permanent slots and admitted ephemeral leases when combined held usage exceeds policy.}
     EphemeralRequest:
       description: Durable request. A refused submission returns this resource with a refusal reason.
       type: object
@@ -3184,6 +4346,11 @@ components:
         - budget_disk_exceeded
         - budget_gpu_memory_exceeded
         - invalid_failover_reserve
+        - permanent_quota
+        - permanent_busy
+        - permanent_management_conflict
+        - permanent_report_authority
+        - permanent_report_stale
         - ephemeral_intent_conflict
         - ephemeral_transition
         - ephemeral_quota
@@ -3306,6 +4473,7 @@ components:
       enum:
         - project:read
         - ephemeral:use
+        - permanent:write
     Installation:
       type: object
       additionalProperties: false
@@ -3387,6 +4555,8 @@ components:
             kvm: {type: boolean}
             appleVirtualization: {type: boolean}
             nested: {type: boolean}
+            windowsUefi: {type: boolean}
+            windowsVtpm: {type: boolean}
         health:
           type: object
           additionalProperties: false
@@ -3549,7 +4719,7 @@ components:
         actions:
           type: array
           uniqueItems: true
-          maxItems: 2
+          maxItems: 3
           items: {$ref: '#/components/schemas/KeyAction'}
     SetupAudit:
       type: object
@@ -3729,7 +4899,7 @@ components:
         actions:
           type: array
           uniqueItems: true
-          maxItems: 2
+          maxItems: 3
           items: {$ref: '#/components/schemas/KeyAction'}
         token: {$ref: '#/components/schemas/ProjectKeyToken'}
     SetupIssuePut:
@@ -3855,6 +5025,9 @@ components:
             - project_key
             - setup_audit
             - ephemeral
+            - vm
+            - service
+            - route
         id: {$ref: '#/components/schemas/Id'}
         organisationId: {$ref: '#/components/schemas/Id'}
         projectId: {$ref: '#/components/schemas/Id'}
@@ -4039,6 +5212,9 @@ components:
             - {$ref: '#/components/schemas/ProjectKey'}
             - {$ref: '#/components/schemas/SetupAudit'}
             - {$ref: '#/components/schemas/EphemeralRequest'}
+            - {$ref: '#/components/schemas/VmResource'}
+            - {$ref: '#/components/schemas/ServiceResource'}
+            - {$ref: '#/components/schemas/RouteResource'}
         resourceVersion:
           $ref: '#/components/schemas/Version'
     WatchDelete:

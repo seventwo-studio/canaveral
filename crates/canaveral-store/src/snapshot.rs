@@ -1275,7 +1275,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         })
         .await
         .unwrap();
-    header.raft_format = 7;
+    header.raft_format = 8;
     let mut wrong = tempfile::tempfile().unwrap();
     wrong.write_all(MAGIC).unwrap();
     write_frame(&mut wrong, &[&encode(&header).unwrap()]).unwrap();
@@ -1294,6 +1294,214 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
     assert_same_snapshot(&mut image.snapshot, &mut unchanged.snapshot);
     let mut rebuilt = build(&receiver.database).await.unwrap();
     assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
+    receiver.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
+    use crate::tests::{
+        assert_same_snapshot, bootstrap, command, copy_snapshot, create, operator,
+        seed_ephemeral_queue,
+    };
+    use canaveral_domain::{
+        Actor, Applied, Collection, HostRole, Mutation, NodeRoles, Object, Outcome, PermanentKind,
+        PermanentManager, PermanentSpec, Query, QueryKind, ReplicaReport, ReplicaState, Store,
+        View,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = create(&directory.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let (node, project, _, _) = seed_ephemeral_queue(&source).await;
+    let View::Resource(Resource::Node(host)) = source
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::LocalNode {
+                node_id: node.node_id,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        unreachable!()
+    };
+    let route = |id| Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Route,
+        },
+        id: Uuid::from_u128(id),
+    };
+    let active = route(120);
+    let tombstone = route(121);
+    let spec: PermanentSpec = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "name": "fixture",
+        "workload": {"kind": "route", "config": {
+            "listener": {"kind": "tcp", "port": 8080},
+            "backend": {"kind": "service", "serviceId": Uuid::from_u128(119), "port": "http"},
+            "audience": "mesh_only"
+        }}
+    }))
+    .unwrap();
+    for (index, (actor, version, mutation)) in [
+        (
+            operator(),
+            Some(host.version),
+            Mutation::ConfigureNode {
+                node,
+                name: None,
+                tenancy: None,
+                roles: Some(NodeRoles {
+                    control: true,
+                    host: [HostRole::Vm, HostRole::Ingress].into_iter().collect(),
+                }),
+                budgets: None,
+            },
+        ),
+        (
+            operator(),
+            None,
+            Mutation::CreatePermanent {
+                object: active,
+                spec: Box::new(spec.clone()),
+                manager: PermanentManager::Direct,
+            },
+        ),
+        (
+            Actor::Node(node),
+            None,
+            Mutation::PermitPermanentReport {
+                object: active,
+                replica: 0,
+                generation: 1,
+                node,
+            },
+        ),
+        (
+            Actor::Node(node),
+            None,
+            Mutation::ReportPermanent {
+                object: active,
+                report: ReplicaReport {
+                    replica: 0,
+                    generation: 1,
+                    sequence: 1,
+                    state: ReplicaState::Uncertain,
+                    exits: 0,
+                    restarts: 0,
+                    stop_evidence: None,
+                },
+            },
+        ),
+        (
+            operator(),
+            None,
+            Mutation::CreatePermanent {
+                object: tombstone,
+                spec: Box::new(spec),
+                manager: PermanentManager::Direct,
+            },
+        ),
+        (
+            operator(),
+            Some(1),
+            Mutation::DeletePermanent { object: tombstone },
+        ),
+        (
+            Actor::Node(node),
+            None,
+            Mutation::ConfirmPermanentRemoval { object: tombstone },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Outcome::V1(outcome) = source
+            .propose(command(actor, 1_000 + index as u64, version, mutation))
+            .await
+            .unwrap();
+        assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+    }
+    let mut image = build(&source.database).await.unwrap();
+    let limits = crate::SnapshotLimits::default();
+    let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
+    assert_eq!(header.raft_format, 9);
+    let mut present = std::collections::BTreeSet::new();
+    visit(
+        &header,
+        &mut image.snapshot,
+        bytes,
+        limits.frame_bytes,
+        |row| {
+            if let Row::Record { key, value } = row {
+                match (key, value) {
+                    (RecordKey::PermanentUsage(_), Record::PermanentUsage(value))
+                        if value.count == 1 =>
+                    {
+                        present.insert("quota");
+                    }
+                    (RecordKey::PermanentPermit(object, 0), Record::PermanentPermit(permit))
+                        if object == active && permit.node == node =>
+                    {
+                        present.insert("permit");
+                    }
+                    (
+                        RecordKey::Subject(Subject::Object(object)),
+                        Record::Resource(Resource::Permanent(value)),
+                    ) if object.id == active.id
+                        && value
+                            .observed
+                            .first()
+                            .is_some_and(|report| report.state == ReplicaState::Uncertain) =>
+                    {
+                        let label = if object == active {
+                            "resource"
+                        } else {
+                            "live-index"
+                        };
+                        present.insert(label);
+                    }
+                    (RecordKey::Subject(Subject::Object(object)), Record::Tombstone)
+                        if object == tombstone =>
+                    {
+                        present.insert("tombstone");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        present,
+        ["quota", "permit", "resource", "live-index", "tombstone"]
+            .into_iter()
+            .collect()
+    );
+    let destination = tempfile::tempdir().unwrap();
+    let receiver = crate::SqliteStore::create_empty_member(
+        destination.path().join("receiver.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+    install(
+        &receiver.database,
+        image.meta.clone(),
+        copy_snapshot(&mut image.snapshot),
+    )
+    .await
+    .unwrap();
+    let mut restored = build(&receiver.database).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut restored.snapshot);
     receiver.shutdown().await.unwrap();
     source.shutdown().await.unwrap();
 }

@@ -5,6 +5,7 @@ use uuid::Uuid;
 mod ephemeral;
 mod maintenance;
 mod mutation;
+mod permanent;
 pub use maintenance::{
     Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
@@ -20,6 +21,8 @@ pub enum RecordKey {
     EphemeralAssignment(Uuid),
     EphemeralPolicy(EphemeralScope),
     EphemeralCeiling(Uuid),
+    PermanentUsage(EphemeralScope),
+    PermanentPermit(Object, u16),
     EphemeralUsage(EphemeralScope),
     EphemeralService(EphemeralScope),
     EphemeralQueue,
@@ -93,6 +96,8 @@ pub enum Record {
     AssignmentNode(Uuid),
     EphemeralObject(Object),
     EphemeralPolicy(EphemeralPolicy),
+    PermanentUsage(EphemeralCapacity),
+    PermanentPermit(ReportPermit),
     EphemeralUsage(EphemeralUsage),
     EphemeralService(ephemeral::Service),
     EphemeralQueue(ephemeral::Queue),
@@ -228,6 +233,7 @@ enum Identity {
         object: Object,
         read: bool,
         ephemeral_use: bool,
+        permanent_write: bool,
     },
 }
 
@@ -262,6 +268,8 @@ impl Collection {
             | Self::SetupCredentials { organisation_id } => Some(organisation_id),
             Self::ProjectMembers { project }
             | Self::ProjectKeys { project }
+            | Self::Permanent { project, .. }
+            | Self::PermanentLive { project, .. }
             | Self::Ephemeral { project } => Some(project.organisation_id),
         }
     }
@@ -270,6 +278,8 @@ impl Collection {
         match self {
             Self::ProjectMembers { project }
             | Self::ProjectKeys { project }
+            | Self::Permanent { project, .. }
+            | Self::PermanentLive { project, .. }
             | Self::Ephemeral { project } => Some(project),
             _ => None,
         }
@@ -287,6 +297,8 @@ impl Collection {
 
     fn read_action(self) -> Action {
         match self {
+            Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::PermanentLive { .. } => return Action::Internal,
             Self::Ephemeral { .. } => GET_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -309,6 +321,8 @@ impl Collection {
 
     fn list_action(self) -> Action {
         match self {
+            Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::PermanentLive { .. } => return Action::Internal,
             Self::Ephemeral { .. } => LIST_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -458,6 +472,7 @@ fn identify(reader: &impl Reader, actor: Actor, at: Timestamp) -> StorageResult<
                             object,
                             read: key.actions.contains(&KeyAction::ProjectRead),
                             ephemeral_use: key.actions.contains(&KeyAction::EphemeralUse),
+                            permanent_write: key.actions.contains(&KeyAction::PermanentWrite),
                         }
                     }
                 }
@@ -556,6 +571,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
             object,
             read,
             ephemeral_use,
+            permanent_write,
         } => {
             let in_project = project.is_some() && project == object.collection.project();
             visible |= in_project
@@ -572,6 +588,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                 in_project,
                 project_read: read,
                 ephemeral_use,
+                permanent_write,
             }
         }
         Identity::Person { account, operator } => {
@@ -628,7 +645,10 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::ProjectKeys { .. } => {
                                     project_role == Some(ProjectRole::Owner)
                                 }
-                                Collection::Ephemeral { .. } => project_role.is_some(),
+                                Collection::Permanent { .. } | Collection::Ephemeral { .. } => {
+                                    project_role.is_some()
+                                }
+                                Collection::PermanentLive { .. } => false,
                                 Collection::Nodes
                                 | Collection::JoinTokens
                                 | Collection::EphemeralWaiting
@@ -1326,17 +1346,28 @@ fn list(
         | Collection::SetupCredentials { organisation_id } => {
             Some(WatchScope::Organisation { organisation_id })
         }
-        Collection::ProjectMembers { project } | Collection::ProjectKeys { project } => {
-            Some(WatchScope::Project { project })
-        }
+        Collection::PermanentLive { .. } => None,
+        Collection::Permanent { project, .. }
+        | Collection::ProjectMembers { project }
+        | Collection::ProjectKeys { project } => Some(WatchScope::Project { project }),
     }
     .map(|scope| check_watch(reader, identity, scope).map(|grant| (scope, grant)))
     .transpose()?;
     let mut items = Vec::new();
     let mut last = None;
+    let scan_collection = match collection {
+        Collection::Permanent {
+            project,
+            resource_kind: kind,
+        } => Collection::PermanentLive {
+            project,
+            resource_kind: kind,
+        },
+        _ => collection,
+    };
     let mut scan_after = after;
     loop {
-        let rows = reader.objects(collection, scan_after, MAX_PAGE_SIZE.into())?;
+        let rows = reader.objects(scan_collection, scan_after, MAX_PAGE_SIZE.into())?;
         let done = rows.len() < MAX_PAGE_SIZE.into();
         for (object, row) in rows {
             scan_after = Some(object.id);
