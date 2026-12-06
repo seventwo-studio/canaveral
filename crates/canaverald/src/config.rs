@@ -48,10 +48,16 @@ pub struct Settings {
     pub node_name: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_MAX_CONNECTIONS")]
     pub max_connections: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_MAX_CONNECTIONS_PER_PREFIX")]
+    pub max_connections_per_prefix: Option<usize>,
     #[arg(long, env = "CANAVERAL_CORE_MAX_WATCH_STREAMS")]
     pub max_watch_streams: Option<usize>,
     #[arg(long, env = "CANAVERAL_CORE_MAX_WATCHES_PER_PRINCIPAL")]
     pub max_watches_per_principal: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_WATCH_PING_SECONDS")]
+    pub watch_ping_seconds: Option<u64>,
+    #[arg(long, env = "CANAVERAL_CORE_WATCH_MISSED_PONGS")]
+    pub watch_missed_pongs: Option<u32>,
 }
 
 #[derive(Args)]
@@ -173,6 +179,18 @@ impl Serve {
                     .max_watches_per_principal
                     .or(file.max_watches_per_principal)
                     .unwrap_or(defaults.watches_per_principal),
+                connections_per_prefix: flags
+                    .max_connections_per_prefix
+                    .or(file.max_connections_per_prefix)
+                    .unwrap_or(defaults.connections_per_prefix),
+                watch_ping_interval: flags
+                    .watch_ping_seconds
+                    .or(file.watch_ping_seconds)
+                    .map_or(defaults.watch_ping_interval, std::time::Duration::from_secs),
+                watch_missed_pongs: flags
+                    .watch_missed_pongs
+                    .or(file.watch_missed_pongs)
+                    .unwrap_or(defaults.watch_missed_pongs),
                 ..defaults
             },
         };

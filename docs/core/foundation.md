@@ -20,7 +20,7 @@ docs.
 | Creation | Use PUT with a client-chosen UUID. Setup redemption uses the singleton `PUT /auth/setup`. Session creation uses an account-scoped session UUID. |
 | Edits and deletions | Send a strong, quoted version in `If-Match` on PATCH and resource DELETE. Missing is 428 and stale is 412. Sign-out revokes the current credential and takes no version. |
 | Retries | Send a client-chosen UUID in `Operation-Id` on each mutation. Keep the same ID and request on retry. |
-| Request timeout | Every operation can return HTTP 408 `request_timeout` when headers or the body do not arrive in time. Clients may retry the same request with the same operation ID. |
+| Request timeout | The listener closes the connection without a response when headers do not arrive in time. Once the headers are complete, a late body or an operation that exceeds its deadline can return HTTP 408 `request_timeout`. Clients may retry the same request with the same operation ID. |
 | Time | UTC Unix seconds. A credential is expired at its expiry time. |
 | Errors | `application/problem+json`. The stable codes are in `components.schemas.ErrorCode` and the domain's `ErrorCode`. A missing resource and an inaccessible resource return the same 404 body. A 403 can describe a forbidden action on a resource the caller can see. |
 
@@ -90,9 +90,14 @@ frame followed by a close frame.
 | 1013 | The store is unavailable. | Retry with backoff. |
 
 Problem frames never reset client backoff. An invalid upgrade or failed
-handshake check receives an ordinary HTTP error. Before upgrading, the daemon
-returns HTTP 429 `rate_limited` with `Retry-After` in seconds if the per-principal
-stream limit or total stream or connection limit is reached. The daemon checks access during each change
+handshake check receives an ordinary HTTP error. Before upgrading, the daemon returns HTTP 429 `rate_limited` with
+`Retry-After` in seconds if the per-principal, total stream or pending
+authentication limit is reached. At the connection limit a plaintext
+listener sends a rate-limited 429 refusal when it can write one promptly.
+A TLS listener, or a plaintext listener that has exhausted its refusal
+budget, closes an excess connection without a response. The daemon pings
+streams every 30 seconds and closes a stream after two unanswered pings by
+default. The daemon checks access during each change
 poll, including empty polls, and closes the stream when access expires or its
 relevant grant changes. Membership removal invalidates only that organisation's
 streams for that account. The installation stream and streams in other
@@ -186,9 +191,13 @@ mutations and WebSocket upgrades. Require it for cookie authentication and
 reject a supplied foreign Origin even when a bearer or project key is used.
 Keep tokens, passwords and verifiers out of access logs and problem responses.
 Setup credentials last at most 24 hours. Sessions last at most 12 hours.
-The daemon allows at most five sign-in attempts per account and 30 per source
-in a minute, returns 429 with `Retry-After` on exhaustion, and checks a dummy
-Argon2id hash for an unknown account.
+Sign-in allows up to 30 attempts per minute per source prefix (IPv4 /24 or
+IPv6 /64) and up to five failed verifications per account and prefix in that
+window. Successful password verifications do not consume the failure budget.
+After 50 failures for one account across prefixes in a minute, the daemon
+paces that account's verifications at one every 1.2 seconds. It returns 429
+with `Retry-After` when a source or account-and-prefix budget is exhausted and
+checks a dummy Argon2id hash for an unknown account.
 
 The login ID is the account's UUID. Setup derives it from the SHA-256 digest
 of the full setup token, then hashes that digest prefixed with the UTF-8 bytes

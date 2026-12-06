@@ -23,7 +23,12 @@ pub enum Output {
 }
 
 #[derive(Parser)]
-#[command(version, about, arg_required_else_help = true)]
+#[command(
+    version,
+    about,
+    arg_required_else_help = true,
+    after_help = "Run --version --verbose to inspect the embedded dashboard."
+)]
 pub struct Args {
     #[arg(long, global = true, value_enum, default_value = "text")]
     pub output: Output,
@@ -68,6 +73,10 @@ impl Args {
 #[derive(Subcommand)]
 enum Operation {
     Serve(Box<Serve>),
+    #[cfg(feature = "installer")]
+    Install(crate::install_cli::Install),
+    #[cfg(feature = "installer")]
+    Uninstall(crate::install_cli::Uninstall),
     Setup {
         #[arg(long)]
         credential_file: Option<PathBuf>,
@@ -362,6 +371,12 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     let command = args
         .command
         .expect("subcommand validated before starting the runtime");
+    #[cfg(feature = "installer")]
+    match &command {
+        Operation::Install(options) => return crate::install_cli::install(options),
+        Operation::Uninstall(options) => return crate::install_cli::uninstall(options),
+        _ => {}
+    }
     if let Operation::Serve(serve) = command {
         serve.run(args.output).await?;
         return Ok(None);
@@ -387,6 +402,8 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     let api = Api::open(args.api, file, args.operation_id, args.ca_cert.as_deref())?;
     let result = match command {
         Operation::Serve(_) | Operation::SetupCredential { .. } => unreachable!(),
+        #[cfg(feature = "installer")]
+        Operation::Install(_) | Operation::Uninstall(_) => unreachable!(),
         Operation::Setup {
             credential_file,
             password_file,
