@@ -178,4 +178,105 @@ PromiseWire ==
 PromiseWindow ==
     Times2 \o Window(7,PromiseWire \cup S("tick",0,0) \cup S("crash",2,0) \cup S("restart",2,0)) \o
     A("drain",0,0) \o A("loss",1,3) \o VoteFor(1,1) \o OptionalVote(1,2) \o Choose("commit",1,0)
+ExpiryGuard ==
+    Renew(1,3,<<1,2>>,"maintenance") \o InstallGrant(1,3) \o
+    A("loss",1,3) \o Votes(1,<<1,2>>) \o Times4 \o T \o
+    PromiseFrom(3,2) \o Times2 \o Choose("commit",1,0)
+
+OldBlockingSet ==
+    Times2 \o PromiseFrom(4,1) \o A("minority",2,0) \o A("retry",4,2) \o
+    Choose("promise-vote",4,2) \o Choose("promise-reply",2,4) \o
+    Times2 \o Loss(1,4,<<2,3>>)
+
+SealGuard ==
+    JointPrefix \o Round(1,"final",4,<<2,3>>) \o Releases(1,<<2,3>>) \o OldBlockingSet
+
+DirectGuard ==
+    Round(1,"direct",4,<<1,2>>) \o Releases(1,<<1,2>>) \o OldBlockingSet
+
+VoteUnderPromise ==
+    Times2 \o PromiseFrom(3,2) \o Times2 \o
+    A("loss",1,3) \o VoteFor(1,1) \o OptionalVote(1,2) \o Choose("commit",1,0)
+
+ReleaseKey ==
+    Renew(1,3,<<1,2>>,"heartbeat") \o InstallGrant(1,3) \o Times2 \o
+    A("loss",1,3) \o Votes(1,<<1,2>>) \o A("release",1,2) \o
+    A("minority",2,0) \o A("promise",3,2) \o Choose("promise-vote",3,2) \o
+    Choose("promise-reply",2,3) \o Times2 \o Choose("commit",1,0)
+
+MinorityLoss ==
+    Times2 \o PromiseFrom(3,2) \o Times2 \o
+    A("loss",1,3) \o VoteFor(1,1) \o Choose("commit",1,0)
+
+NoAssignment ==
+    Renew(1,3,<<1>>,"heartbeat") \o InstallGrant(1,3) \o Choose("start",3,0)
+
+ReleaseBoundary ==
+    Times3 \o A("loss",1,2) \o Votes(1,<<1>>) \o Choose("commit",1,0) \o
+    T \o Choose("commit",1,0)
+DeposedCommit ==
+    Times4 \o A("loss",1,4) \o Votes(1,<<1,2>>) \o
+    Election(2,2,<<2,3>>) \o Renew(2,4,<<2,3>>,"heartbeat") \o InstallGrant(2,4) \o
+    A("start",4,0) \o Choose("commit",1,0)
+
+OldPromiseInc ==
+    T \o A("minority",2,0) \o A("promise",3,2) \o T \o A("reboot",3,0) \o
+    Renew(1,3,<<1,2>>,"heartbeat") \o InstallGrant(1,3) \o A("start",3,0) \o
+    Releases(1,<<1,2>>) \o A("promise-vote",3,2) \o A("promise-reply",2,3) \o
+    Times4 \o Loss(1,3,<<1,2>>)
+
+OldPromiseExpiry ==
+    Times2 \o PromiseFrom(3,2) \o Times4 \o Loss(1,3,<<1,2>>)
+
+PowerFence(c) == A("crash",c,0) \o A("fence-off",c,0)
+ReturnFeed(c,h) == A("offer-join",c,h) \o A("join",c,h) \o
+                  Feed(c,h) \o A("cleanup",h,0)
+RecoveryTwo ==
+    Send(3,1,"heartbeat") \o A("send-command",1,3) \o
+    T \o PromiseFrom(3,1) \o PowerFence(2) \o A("approve",1,0) \o
+    Times2 \o Choose("recover",1,0) \o Times4 \o T \o A("recover",1,0) \o
+    A("restart",2,0) \o Send(3,1,"heartbeat") \o
+    ReturnFeed(1,3) \o A("command",1,3) \o
+    ReturnFeed(1,4) \o Renew(1,4,<<1>>,"heartbeat") \o InstallGrant(1,4) \o
+    A("send-command",1,4) \o A("command",1,4) \o A("start",4,0)
+
+RecoveryCommandReuse ==
+    T \o PowerFence(2) \o A("approve",1,0) \o Times4 \o Times3 \o A("recover",1,0) \o
+    ReturnFeed(1,4) \o Renew(1,4,<<1>>,"heartbeat") \o InstallGrant(1,4) \o
+    A("send-command",1,4) \o A("duplicate",1,4) \o A("command",1,4) \o
+    A("start",4,0) \o A("reboot",4,0) \o A("command",1,4)
+
+RecoveryHighest ==
+    Renew(1,5,<<1,2,3>>,"maintenance") \o InstallGrant(1,5) \o
+    A("campaign",4,2) \o PowerFence(1) \o PowerFence(3) \o A("approve",4,0) \o
+    A("surrender",4,2) \o A("hear-surrender",2,4) \o CrashRestart(2) \o
+    Choose("ballot",4,2) \o
+    Times4 \o Times3 \o A("recover",4,0)
+
+RecoveryCompete ==
+    PowerFence(3) \o PowerFence(4) \o A("approve",1,0) \o A("approve",2,0) \o
+    Choose("surrender",1,2) \o Choose("hear-surrender",2,1) \o
+    Choose("surrender",2,1) \o Choose("hear-surrender",1,2) \o
+    Times4 \o Times3 \o Choose("recover",1,0) \o Choose("recover",2,0)
+
+HangReturn ==
+    A("hang",2,0) \o Times4 \o A("recover-daemon",2,0) \o
+    Renew(1,2,<<1>>,"heartbeat") \o InstallGrant(1,2) \o A("start",2,0)
+FreeSeed ==
+    Renew(1,4,<<1,2>>,"heartbeat") \o InstallGrant(1,4) \o Releases(1,<<1,2>>) \o
+    Times4 \o Renew(1,5,<<1,3>>,"heartbeat") \o InstallGrant(1,5) \o Releases(1,<<1,3>>) \o
+    A("loss",1,4) \o Votes(1,<<1,3>>) \o
+    A("campaign",2,2) \o A("ballot",2,2) \o A("hear",2,2)
+
+FreePlacement == FreeSeed \o CommitAt(1) \o Feed(1,5)
+AckId ==
+    Send(2,1,"heartbeat") \o A("renew",1,2) \o A("propose",1,1) \o A("vote",1,1) \o
+    A("duplicate",1,1) \o A("ack",1,1) \o CommitAt(1) \o Send(2,1,"heartbeat") \o
+    A("renew",1,2) \o Choose("ack",1,1)
+
+AckEpoch ==
+    Send(3,1,"heartbeat") \o A("renew",1,3) \o A("propose",1,1) \o A("vote",1,1) \o
+    A("duplicate",1,1) \o A("ack",1,1) \o VoteFor(1,2) \o CommitAt(1) \o
+    PowerFence(2) \o A("approve",1,0) \o Times4 \o Times3 \o A("recover",1,0) \o
+    ReturnFeed(1,4) \o Send(4,1,"heartbeat") \o A("renew",1,4) \o Choose("ack",1,1)
 =============================================================================

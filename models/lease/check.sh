@@ -5,6 +5,10 @@ cd "$(dirname "$0")"
 version=1.8.0
 sha=05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e
 jar=".cache/tla2tools-$version.jar"
+workers=${LEASE_WORKERS:-2}
+heap=${LEASE_HEAP_GB:-1}
+case "$workers" in 1|2|3|4|5|6) ;; *) exit 2 ;; esac
+case "$heap" in 1|2|3|4|5|6|7|8) ;; *) exit 2 ;; esac
 
 verify() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -43,7 +47,7 @@ check() {
     status=0
     set --
     if [ "${LEASE_CONTINUE:-0}" = 1 ]; then set -- -continue; fi
-    java -Djava.io.tmpdir="$run" -Xmx1g -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 2 \
+    java -Djava.io.tmpdir="$run" "-Xmx${heap}g" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "$workers" \
         -metadir "$run/states" -config "$cfg" -noGenerateSpecTE "$@" "$module" \
         > "$log" 2>&1 || status=$?
     if [ "$expected" = pass ] && [ "$status" -eq 0 ] &&
@@ -51,9 +55,13 @@ check() {
         grep -E 'states generated|Finished in' "$log" | tail -n 2
     elif { [ "$status" -eq 12 ] ||
            { [ "$status" -eq 0 ] && [ "${LEASE_CONTINUE:-0}" = 1 ]; }; } &&
-        grep -Fq "Invariant $expected is violated." "$log"; then
+        grep -Eq "Invariant $expected is violated(\.| by the initial state:)" "$log"; then
         grep -E 'is violated|states generated|Finished in' "$log"
-        printf "Trace states: %s\n" "$(grep -c '^State [0-9]' "$log")"
+        if grep -q 'violated by the initial state:' "$log"; then
+            printf 'Trace states: 1\n'
+        else
+            printf 'Trace states: %s\n' "$(grep -c '^State [0-9]' "$log")"
+        fi
         if [ "${LEASE_TRACE:-0}" = 1 ]; then cat "$log"; fi
     else
         cat "$log" >&2
@@ -62,11 +70,43 @@ check() {
     fi
 }
 
+simulate() {
+    name=$1
+    traces=$2
+    depth=$3
+    seed=$4
+    java -Djava.io.tmpdir="$run" "-Xmx${heap}g" -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+        -workers "$workers" -metadir "$run/states" -config "$name.cfg" -noGenerateSpecTE \
+        -simulate "num=$traces" -depth "$depth" -seed "$seed" -coverage 1 Lease
+}
+
+coverage() {
+    name=$1
+    traces=$2
+    depth=$3
+    seed=$4
+    probe="$(pwd)/$run/probe"
+    tools_jar="$(pwd)/$jar"
+    node coverage.mjs prepare "$probe" "$name"
+    (
+        cd "$probe"
+        java -Djava.io.tmpdir="$probe" "-Xmx${heap}g" -XX:+UseParallelGC -cp "$tools_jar" tlc2.TLC \
+            -workers "$workers" -metadir states -config "$name.cfg" -noGenerateSpecTE \
+            -simulate "num=$traces" -depth "$depth" -seed "$seed" -coverage 1 Lease
+    ) > "$run/probe.log" 2>&1 || { cat "$run/probe.log" >&2; return 1; }
+    grep -E '^Progress:|^Finished in' "$run/probe.log" | tail -n 2
+    if [ "${LEASE_TRACE:-0}" = 1 ]; then cat "$run/probe.log"; fi
+    node coverage.mjs report "$probe" "$run/probe.log"
+}
+
 fast() {
     for name in Free Core Margins StopTail WaitAfterElection OldTerm PreOpen ReleaseAck \
         PromiseTail Volatile OnePromise JointLoss Untagged Removed Delayed OldIncarnation \
         Readmission MaintenanceHold MaintenanceCrash Planned Stagger Expired Replay Repeat \
-        RepeatedCarry Reordered Placement SleepLoss Skew Expand; do
+        RepeatedCarry Reordered Placement SleepLoss Skew Expand ExpiryGuard SealGuard \
+        DirectGuard VoteUnderPromise ReleaseKey MinorityLoss NoAssignment ReleaseBoundary AckId AckEpoch \
+        Realistic DeposedCommit OldPromiseExpiry OldPromiseInc HangReturn RecoveryTwo RecoveryHighest \
+        RecoveryCompete RecoveryCommandReuse; do
         check "$name" Lease none pass
     done
 
@@ -88,7 +128,33 @@ Untagged untagged
 MaintenanceHold forget-maintenance
 Readmission skip-revocations
 OnePromise one-promise
+ExpiryGuard no-expiry
+SealGuard unsealed
+DirectGuard unsealed
+VoteUnderPromise vote-over-promise
+ReleaseKey no-release-key
+MinorityLoss no-quorum
+NoAssignment no-assignment
+SleepLoss late-start
+SleepLoss unsafe-wake
+ReleaseBoundary short-wait
+Realistic short-wait
+ReleaseBoundary no-watch
+DeposedCommit no-service-term
+OldPromiseExpiry expired-promise
+OldPromiseInc promise-inc
+RecoveryTwo no-recovery-wait
 MUTATIONS
+
+    check AckId Lease no-ack-id ReceivedEvidence
+    check AckEpoch Lease no-ack-epoch ReceivedEvidence
+    check RecoveryHighest Lease forget-surrender NoSurrenderedBallot
+    check RecoveryCompete Lease repeat-surrender AtMostOneRecovery
+    check RecoveryCommandReuse Lease stale-command CommandIdentity
+    for name in BoundWide BoundRealistic; do
+        check "$name" TimingBound none pass
+        check "$name" TimingBound one-unit-short SafeRelease
+    done
 
     while read -r name witness; do
         check "$name" Lease none "$witness" "$witness"
@@ -110,6 +176,8 @@ Reordered NoReordered
 Placement NoPlacement
 SleepLoss NoSafeWake
 Expand NoGrowth
+RecoveryTwo NoRecoveredPlacement
+RecoveryHighest NoAdvancedSnapshot
 WITNESSES
 }
 
@@ -117,15 +185,33 @@ case "${1:-fast}" in
     fast) fast ;;
     full)
         fast
-        check FreeThree Lease none pass
-        check PromiseWindow Lease none pass
-        check CoreWide12 Lease none pass
+        check FreeAdversary Lease none pass
+        check FreeSeed Lease none pass
+        check FreePlacement Lease none pass
+        for witness in NoFreeLoss NoFreeElection NoFreeRenewLoss; do
+            check FreeSeed Lease none "$witness" "$witness"
+        done
+        check FreePlacement Lease none NoFreeSecond NoFreeSecond
+        check FreeSeed Lease no-assignment Guarantee
+        check FreeSeed Lease no-watch Guarantee
+        simulate AdversarySimulation 500 150 457
+        simulate SeededSimulation 20 150 918
+        ;;
+    simulate)
+        [ "$#" -eq 5 ] || exit 2
+        shift
+        simulate "$@"
+        ;;
+    coverage)
+        [ "$#" -eq 5 ] || exit 2
+        shift
+        coverage "$@"
         ;;
     one)
         [ "$#" -ge 5 ] && [ "$#" -le 6 ] || exit 2
         shift
         check "$@"
         ;;
-    *) printf 'Usage: %s [fast|full|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
+    *) printf 'Usage: %s [fast|full|one NAME MODULE MUTATION EXPECTED [INVARIANT]|simulate NAME TRACES DEPTH SEED|coverage NAME TRACES DEPTH SEED]\n' "$0" >&2
        exit 2 ;;
 esac
