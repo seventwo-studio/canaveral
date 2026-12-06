@@ -206,6 +206,286 @@ recovery. The supervisor rejects every non-ordinary authority envelope.
 | Supervisor restart, reboot, and suspend | A pending grant cannot resume an execution fenced by supervisor restart. Reject an old-origin grant after reboot. Sleep past expiry and verify no guest instruction executes on wake. |
 | Alternate start and envelope paths | Exercise each reconciler or driver path that can start a workload and each unsupported envelope kind. Protected workloads stay down and the supervisor consumes only ordinary grants. |
 
+### Store evidence for grant signing
+
+The planned leader-proven internal command serves (c) if its proof binds
+the exact immutable command and log position, installation and epoch,
+effective voter configuration, originating leader and term, and the
+leader and term that actually established commitment. It must say
+whether commitment was established by a current-term quorum for the
+originating leader or inherited through a later-term barrier. It must
+be available only after durable commitment and local application.
+The issuer still revalidates its own local term, leadership, and exact
+pinned roster at signing and checks the durable apply cut-off. A
+proof that an entry with this index was applied, or a proof supplied
+only by the proposer, lacks the required commit provenance.
+
+The store leader-command implementation uses an inert intent followed by
+a same-origin, same-term confirmation. The origin waits for the intent's
+commit and apply response before it submits the confirmation. The apply
+hook verifies the pending intent's exact position, request and roster
+in the domain transaction. A later leader cannot create a matching
+confirmation for an inherited intent. A confirmation already appended
+by the origin can itself be inherited. The apply comparison and
+`LeaderCommandReceipt` identify the entries' originating term. They
+carry no separate term for the commitment that advanced the prefix.
+The interface proves the origin observed its intent before confirmation.
+It does not on its own supply (c)'s direct-commit provenance for signing
+the confirmation. Keep that signing path disabled until the store
+supplies the provenance required above.
+
+At store revision `4d1ff783`, `leader_barrier()` returns an applied
+ReadIndex boundary and the leader identity and API address.
+`committed_trust_evidence(position)` returns evidence for an exact
+applied membership entry. These interfaces serve discovery and trust.
+Use the planned command proof for the commit provenance of the exact
+renewal entry. Progress and contact reported by the store are diagnostics.
+
+## Loss declaration and revocation
+
+### Restricted authority
+
+**Cleared to build.** Record an inert loss for a host-only incarnation
+in a fixed roster and epoch. Refuse a target that holds a control vote
+or is acquiring one, including a learner being promoted. Commit and
+apply the record using the timing rules below. Recheck target eligibility
+at apply. A refusal advances the applied index without a loss record.
+Treat the committed record as a decision
+record with its own status. A record supplies no observation of a
+physical stop. Unprotected workloads may continue to run.
+
+**Gated.** The record has no consumer. It changes no mesh or storage
+permissions, leaves ordinary renewal policy in force, and supplies no
+start, reattachment or readmission
+authority. Package (g) owns later enforcement of committed mesh and
+storage revocations. Before enforcement, require (h) readmission or
+an explicit operator restoration path and a rule that keeps Raft
+transport reachable or durably removes the vote first. Targeting a
+voter or a node acquiring a vote and packages (e)–(h) remain gated.
+
+### Admission, timing and application
+
+The timed check relies on four obligations. A host cannot extend
+expired execution. Its original local send stamp anchors the
+deadline. Only the leader signs and only after its own local
+application resets its cut-off. Each leader waits from installation.
+The exact applied predecessor and current-term barrier are defence
+in depth for the timed abstraction and required interface checks
+for the real store. The prefix checks do not prove their composition
+with the timed model.
+
+1. Authenticate the installation, epoch, target node and incarnation.
+   Bind the operation to the exact applied placement/authority and
+   revocation positions. A retry of the same committed loss has the
+   same result. A conflicting identity requires a fresh decision.
+2. Obtain and apply a current-term leadership barrier and recover the
+   committed predecessor prefix. Propose a fresh loss only at the
+   next position after the applied prefix. Serialize grant, loss, and
+   membership admission. Bind the timed authorization to the exact
+   leader, term, predecessor, subject, and pinned configuration that
+   were checked, including the durable controller clock origin and
+   cut-off revision. Invalidate admission if elapsed time becomes
+   uncertain between sampling and append, even when term and
+   predecessor still agree. If any input changes, repeat
+   authorization. `admit_local` binds the predecessor and leader it
+   preflights. The caller must connect that predecessor to the timed
+   check. A timestamp sampled from an older read supplies no admission.
+3. Measure on the controller's suspend-counting clock, with a durable
+   origin identifier. For the target, take the later of the leader's
+   installation sample and that replica's latest applied ordinary grant
+   cut-off. A node-wide record uses the maximum conservative bound
+   for every protected execution on that incarnation, with its own
+   last applied grant and applicable stop parameters. Refuse if
+   coverage of any protected execution is uncertain. Refuse until at
+   least `W = ceil((b/a)(D+S) + bL + E)`
+   local units have elapsed, including any clock-loss and quantization
+   allowances. A clock-origin change or an uncertain elapsed interval
+   requires a fresh durable anchor and a full wait. Use the host
+   send stamp only for the host's own lease deadline. A clock that
+   stops in suspend, a contact age, an uncommitted roster and a
+   cross-machine timestamp comparison cannot authorize loss.
+4. Admission couples the historical pin and append in the same durable
+   write on each voter. A pin identifies epoch, index, and target
+   incarnation, and the historical entry/configuration under which
+   that voter accepted it. Deferral emits no storage match. Keep the
+   pin through crash and suffix overwrite. A local application
+   transaction releases pins at its exact resolved position, including
+   committed conflicts. Later retries take a fresh position and do
+   not inherit evidence from the original slot.
+5. Commit through Raft using durable exact-prefix majority evidence for
+   the configuration effective at the decision index. Local apply
+   couples the inert loss record and pin retirement. An
+   inherited loss applies as part of the exact committed prefix using
+   its original admission. Its new leader does not rerun the fresh
+   loss timer on application. A locally stored or overwritten suffix
+   authorizes nothing. Keep independent prefix probes available while
+   a suffix is deferred.
+
+### Store requirements for the loss induction
+
+- Return effective configuration at the exact position for both the
+  intent and confirmation. Bind it to epoch, predecessor, entry
+  identity, membership revision, and all constituent voter lists.
+  At snapshots or compaction recover the same identity or refuse. In
+  (d) any disagreement with the pinned stable roster is a refusal.
+- Accept only durable authenticated matches from distinct voters for
+  the exact prefix in the committing leader's term. Never substitute
+  the current roster for a historical one or reuse a match at a
+  later index. An origin-term loss confirmation may be inherited if
+  it already passed fresh timed admission. Keep the separately
+  identified committing term for (c)'s signing check.
+- Bind the timed authorization to assigned-index admission and the
+  predecessor the leader used. The loss intent is inert. Refuse an
+  authoritative confirmation if the exact intent or protected target
+  state changed. Serialize renewal and loss through both phases.
+  Persist cutoff and identity with applied authority and floor on
+  every replica.
+- In the durable write of an authoritative loss confirmation, add
+  the historical pin for the exact position and subject before any
+  leader or follower storage credit. Keep pins across overwrite and
+  crash. Retire only pins at the actual position reaching committed
+  local application, including a committed conflict. Resolve those
+  pins and apply the domain outcome and index in the same writer
+  transaction. The conflict path needs this hook even when no
+  `apply_leader_command` callback runs.
+
+### Required loss tests
+
+| Scenario | Required observation |
+| --- | --- |
+| Two or more successive renewals, including delayed replies | Fresh loss waits through the last applied grant's cut-off and physical tail. Apply a follower grant later than on the leader and verify its local cut-off if it takes leadership. |
+| Two successive elections with a directed partition | The final leader drains from its own installation and applicable cut-off. A fresh request sent only to a deposed leader cannot get a new grant. Captured legitimate replies keep their original deadlines. |
+| Grant/cut-off durability and clock change | Crash across grant application, leader install and loss admission. Apply state and its cut-off recover together. Reboot or inject uncertain elapsed time and require a full fresh wait. |
+| Matching-prefix race | Delay a follower success, overwrite an uncommitted loss, commit a conflict at that index, and retry loss at a later index. An earlier match never authorizes or retires the retry. Add an inherited committed loss case with a current-term barrier and no second timer. |
+| Clock admission race | Pause between sampling and append. Change the clock origin, inject uncertain elapsed time, and separately advance only the cut-off revision with term and predecessor constant. In each case reject the sampled authorization and require a durable fresh wait. |
+| Node-wide coverage | Run two protected executions on one incarnation with different latest grant cut-offs or stop bounds and one unprotected execution. Admit only after the later protected bound. Omit a protected execution from the known inventory and require refusal. The inert record changes none of their physical states. |
+| Voter target refusal | Reject a voter and a promoting learner at both proposal and committed apply before any loss record or consumer effect. Partition a dual-role host while Raft is healthy and verify mesh and Raft access remain. |
+| Configuration and authority refusal | Change effective membership, including an uncommitted entry or a learner. Reject local and inbound loss in the restricted mode. Exercise a stale epoch, incarnation and placement generation, and loss retries with changed bytes. |
+| Pin and revocation boundaries | Crash before and after the durable append, match, apply and snapshot; keep only the correct historical pins and record loss only on committed apply. No mesh or storage changes and no replacement follow. |
+| Native clock and stop bound | Measure controller elapsed time and the host's last instruction under drift, suspend, daemon hang and process kill. Model ticks and configured limits are inputs to this test. |
+
+## Maintenance installation
+
+`MaintenanceInstall` separates an inert committed offer from active
+authority. Each named supervisor durably prepares the prospective
+deadline and acknowledges the same authenticated offer. The controller
+commits activation only after collecting every named acknowledgment.
+Each supervisor installs an activation only while its ordinary
+execution is still live. The proposed deadline uses the original
+request time. A second confirmation from each supervisor establishes
+that it installed the activation before the planned shutdown. A crash
+before the offer commits or before all acknowledgments leaves every
+ordinary deadline intact. A missing installation confirmation blocks
+the planned shutdown. Check each confirmation against the exact
+installation while the host still has a conservative usable interval
+covering the planned outage. Charge time since the confirmation's
+local freshness sample, delivery delay, and clock uncertainty.
+A cached confirmation whose usable interval has expired cannot
+authorize shutdown. The controller retains the conservative hold
+through the maintenance deadline and stop tail if a confirmation is lost.
+
+The all-host acknowledgment rule follows
+[Leases and timing](../../docs/architecture.md#leases-and-timing) and
+[phase 1 proof item 10](../../docs/architecture.md#what-phase-1-must-prove).
+An acknowledgment for an overwritten offer cannot count for its
+successor even when the target roster is the same. An incoming leader
+restores its own applied activation cut-off or charges a fresh full
+maintenance wait on its local clock. An inherited activation
+can apply only with exact committed-prefix evidence for the original
+offer and the matching acknowledgment set.
+
+`MaintenanceInstall` checks the crash windows on unit clocks.
+`MaintenanceRaftTiming` checks exact-offer acknowledgment, inherited
+activation, and the stop bound for independently drifting hosts and
+the controller. It consumes verified Raft commit/apply inputs.
+The mixed check below covers ordinary renewals and promises during
+active maintenance. Actual wire production of the activation and
+acknowledgments, repeated activation across real Raft terms, and the
+native outage remain open for (e).
+
+The combined loss gate must retain the maintenance hold alongside
+the latest ordinary cut-off and each voter reservation. A short
+renewal must leave a longer maintenance hold in force. Resolving a
+promise-sensitive loss slot cannot retire or activate unrelated
+maintenance authority. Keep these records separate even when their
+physical deadlines happen to coincide. `MixedAuthority` checks the
+three in the same execution at the fixed-roster exact-prefix interface.
+A fresh loss and a maintenance activation serialize at the applied
+prefix. An unresolved loss blocks new activation. A subsequently
+applied committed conflict releases the loss slot, so a new activation
+can bind a later prefix. Do not retroactively revoke a valid activation
+already in that committed prefix.
+
+## Fresh majority contact and retry
+
+1. A voter seeking fresh contact records a unique nonce and its own
+   suspend-counting send sample. Bind both to its clock origin,
+   identity, incarnation, installation, epoch, current term, and
+   eligible voter list. Keep one current probe identity. A restart
+   or authority change invalidates volatile contact evidence.
+2. The leader opens a new matching-prefix round after receiving this
+   exact request. It returns authenticated evidence for that round's
+   exact prefix and distinct voter matches in the bound term and
+   configuration. Verify the initiating nonce and the exact proof.
+   The voter expires contact from its original local send sample.
+   Receipt, retry, and replay cannot move that boundary. The model
+   uses a fixed two-voter quorum, so both identities are necessary.
+3. Keep prefix probes independent of deferred lease-sensitive
+   suffixes. A prefix response only credits the prefix whose matches
+   were verified. A voter deferring a suffix supplies no match or
+   conflict for it. A known fresh quorum suppresses new promises.
+   Existing durable holds drain on their original voter clock,
+   including their forced-stop bound.
+4. Retry a queued suffix before Raft consumes it, against its exact
+   current request, term, roster, predecessor and destination. Recheck
+   the reservation at actual durable admission. Drop an obsolete
+   candidate, including one overwritten by a committed conflict.
+   A retry can emit a match only after its own durable write.
+5. Progress requires a stable matching quorum, a clock that advances,
+   bounded local dispatch and two-way delivery, plus fair retry and
+   acknowledgement. Start renewal early enough that another complete
+   proof fits before the previous proof expires. Under those conditions
+   the outstanding holds drain and the suffix can commit. A long
+   partition, asymmetric delivery, or late probes can keep a suffix
+   deferred. Preserve promise eligibility without fresh contact
+   unless that voter has a durable pin for the target.
+
+The progress claim begins with an eligible suffix outside Raft. It
+has already passed the ordinary and maintenance waits. Renewed
+workload authority can keep a new loss ineligible indefinitely. That
+is different from a durable reservation delaying admission of an
+already eligible suffix.
+
+The actual follower-solicited proof is a store and transport interface
+obligation. A generic last-contact metric or a prefix acknowledgement
+unbound to the request cannot serve it. Exercise one-way loss of each
+hop, a stale valid proof after election or reboot, held suffixes
+with prefix progress, and retries across overwrite. In a bounded
+two-way test, verify that the final reservation drains and that the
+exact blocked suffix commits without reissuing a promise.
+
+## First dependency for lease-aware membership
+
+Establish the producer and consumer of a durable old-list seal at the
+exact configuration cut. Derive the old and new lists at that Raft
+position, with their full identities, and authorize new-only operation
+only after an old-list majority has durably stopped issuing old-scope
+promises. A voter can seal only after its old-scope reservations have
+drained through their physical stop tails. Bind seals and joint quorum
+evidence to the exact transition and preserve their meaning through
+overwrite, restart, and snapshot installation. Gate admission of the
+final configuration entry before Raft can make its new-only list
+effective. Store trust evidence supplies membership identity. It
+does not itself stop old promise authority.
+
+Start the model from the fixed-roster prefix and timed authority
+checks. Prove that activation without both historical evidence and
+the seal cannot succeed, and witness stale old replies, blocked
+minority storage, inherited joint entries and final activation. When
+a seal survives an abandoned transition, safety requires retaining
+it. Progress needs a specified resumption path before membership can
+be enabled. Joint recovery remains refused.
+
 ## Store adapter contract
 
 ### Firm now
@@ -223,8 +503,10 @@ recovery. The supervisor rejects every non-ordinary authority envelope.
   indexes under the shared authority lock. The Raft submission binds
   the expected leader and last log ID. The lock is held through the
   durable append or engine rejection. Storage rechecks the admitted
-  change and fails stop on refusal. Membership proposals still pass
-  through the coarse `check` path without assigned-index preflight.
+  change and fails stop on refusal. At `4d1ff783` the store also has
+  assigned-index preflight for learner, joint, and final membership
+  entries with leader, predecessor, and membership revision
+  preconditions. Lease-aware sealing is a separate obligation.
 - Both evaluations must return the same decision for the same change
   and guarded state. Do not read a live clock, network status, queues or
   other mutable state inside `authorize`. Represent any eligibility
@@ -277,9 +559,9 @@ recovery. The supervisor rejects every non-ordinary authority envelope.
 
 - `GateEntry.voter_sets` is populated only for membership entries.
   Neither `DurableChange` nor `GateState` supplies the effective
-  configuration at an arbitrary index. Membership proposals still
-  need a demonstrated assigned-index admission path and the
-  membership-at-index evidence used by lease-sensitive writes.
+  configuration at an arbitrary index at `4d1ff783`. Lease-sensitive
+  writes need membership-at-index evidence in addition to the
+  existing assigned-index admission.
 - Retiring a pin when the applied index reaches it could share the local
   domain apply transaction. At `3907d144`, apply never calls the gate
   and no test demonstrates atomic retirement. Verify the release on a

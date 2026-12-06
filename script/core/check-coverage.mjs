@@ -11,8 +11,8 @@ const readYaml = path => parse(read(path));
 
 const caller = 'core';
 const foundation = 'core/foundation';
-const leaseModel = 'core/lease-protocol-model';
-const leaseCommands = ['full', 'mutations', 'witnesses'].map(mode => `models/lease/check.sh ${mode}`);
+const leaseModes = ['proofs', 'projection', 'mutations', 'witnesses'];
+const leaseJobs = leaseModes.map(mode => `core/lease-${mode}`);
 const domain = 'crates/canaveral-domain/src';
 const daemon = 'crates/canaverald/src';
 const rustRuns = [
@@ -150,14 +150,14 @@ export function checkRegistry({ map, sources, inventories, validate, core }) {
         if (!inventories[job]?.tests.has(test)) {
           issues.push(`Unknown or ignored test ${test} in hosted job ${job}`);
         }
-        if (job === leaseModel) mappedLeaseTests.add(test);
+        if (leaseJobs.includes(job)) mappedLeaseTests.add(test);
       }
     }
   }
   for (const capability of known) {
     if (!seen.has(capability)) issues.push(`Missing capability ${capability}`);
   }
-  for (const test of inventories[leaseModel]?.tests ?? []) {
+  for (const test of leaseJobs.flatMap(job => [...(inventories[job]?.tests ?? [])])) {
     if (!mappedLeaseTests.has(test)) issues.push(`Missing coverage mapping for ${test}`);
   }
   for (const { capability, reason } of map.uncovered ?? []) {
@@ -174,14 +174,25 @@ export function parseLeaseInventory(output) {
   const names = output.trim().split('\n');
   const modes = new Set();
   for (const name of names) {
-    const match = /^lease-model::(full|mutations|witnesses)\/\w+\/[\w-]+\/\w+(?:\/\w+)?$/.exec(name);
+    const match = /^lease-model::(proofs|projection|mutations|witnesses)\/\w+\/[\w-]+\/\w+(?:\/\w+)?$/.exec(name);
     if (!match) throw new Error(`Invalid lease inventory entry ${name}`);
     modes.add(match[1]);
   }
-  if (new Set(names).size !== names.length || modes.size !== leaseCommands.length) {
+  if (new Set(names).size !== names.length || modes.size !== leaseModes.length) {
     throw new Error('Duplicate or incomplete lease inventory');
   }
   return new Set(names);
+}
+
+export function leaseInventories(output) {
+  const tests = parseLeaseInventory(output);
+  return Object.fromEntries(leaseModes.map(mode => [
+    `core/lease-${mode}`,
+    {
+      commands: [`models/lease/check.sh ${mode}`],
+      tests: new Set([...tests].filter(name => name.startsWith(`lease-model::${mode}/`))),
+    },
+  ]));
 }
 
 function invoke(executable, args, env = {}) {
@@ -284,10 +295,7 @@ async function main() {
   };
   for (const run of rustRuns) add(run, rustInventory(run, cli));
   for (const run of nodeRuns) add(run, await nodeInventory(run));
-  inventories[leaseModel] = {
-    commands: leaseCommands,
-    tests: parseLeaseInventory(invoke('models/lease/check.sh', ['inventory'])),
-  };
+  Object.assign(inventories, leaseInventories(invoke('models/lease/check.sh', ['inventory'])));
   checkSkippedTests(readYaml('script/core/quarantine.yaml'), skipped, new Date().toISOString().slice(0, 10));
   const sources = deriveCapabilities(readYaml('api/openapi.yaml'), [...cli]);
   const map = readYaml(process.argv[2] ?? 'script/core/coverage.yaml');

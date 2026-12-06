@@ -34,6 +34,28 @@ prepare() {
     verify "$jar"
 }
 
+check_properties() {
+    awk -v name="$1" '
+        FNR == NR {
+            if ($1 == name) for (i = 2; i <= NF; i++) required[$i] = 1
+            next
+        }
+        $1 ~ /^INVARIANTS?$/ { for (i = 2; i <= NF; i++) declared["invariant:" $i] = 1 }
+        $1 ~ /^(PROPERTY|PROPERTIES)$/ { for (i = 2; i <= NF; i++) declared["property:" $i] = 1 }
+        END {
+            for (p in required) {
+                count++
+                if (!(p in declared)) {
+                    print name ": missing expected " p
+                    missing++
+                }
+            }
+            if (!count) print name ": no expected properties registered"
+            exit (!count || missing)
+        }
+    ' expected-properties.txt "$1.cfg"
+}
+
 check() (
     name=$1
     module=$2
@@ -48,6 +70,9 @@ check() (
     if [ ! -f "$name.cfg" ] || [ ! -f "$module.tla" ]; then
         printf 'Missing TLC configuration or module: %s.cfg / %s.tla\n' "$name" "$module" >&2
         return 1
+    fi
+    if [ "$expected" = pass ]; then
+        check_properties "$name" >&2 || return 1
     fi
     if [ "${inventory:-false}" = true ]; then
         printf 'lease-model::%s/%s/%s/%s%s\n' "$mode" "$name" "$mutation" "$expected" "${extra:+/$extra}"
@@ -73,9 +98,9 @@ check() (
         grep -E 'states generated|Finished in' "$log" | tail -n 2
     elif { [ "$status" -eq 12 ] || [ "$status" -eq 13 ] ||
            { [ "$status" -eq 0 ] && [ "${LEASE_CONTINUE:-0}" = 1 ]; }; } &&
-        grep -Eq "(Invariant|Action property) $expected is violated(\.| by the initial state:)" "$log" &&
+        grep -Eq "((Invariant|Action property) $expected is violated(\.| by the initial state:)|Temporal property $expected was violated\.)" "$log" &&
         ! grep -q "TLC threw an unexpected exception" "$log"; then
-        grep -E 'is violated|states generated|Finished in' "$log"
+        grep -E 'is violated|was violated|states generated|Finished in' "$log"
         if grep -q 'violated by the initial state:' "$log"; then
             printf 'Trace states: 1\n'
         else
@@ -90,6 +115,96 @@ check() (
 )
 
 proofs() {
+    for mutation in send-undurable stale-store; do
+        check PrefixMatchRun PrefixMatch "$mutation" Inv
+    done
+    check AdjacentApplyRun AdjacentApply unbound-learn Inv
+    for mode_name in Base Induction Run; do
+        check "AdjacentApplyThree${mode_name}" AdjacentApply none pass
+    done
+    check LossDrainWake LossDrain none pass
+    check LossDrainTurnoverWake LossDrain none pass
+    for mutation in host-stamp follower-sign; do
+        check LossDrain LossDrain "$mutation" Guarantee
+    done
+    for mutation in late-predecessor propose-before-apply no-barrier; do
+        check LossDrain LossDrain "$mutation" pass
+    done
+    check LossDrainTurnover LossDrain none NoImmediateInheritedLoss NoImmediateInheritedLoss
+    check LossDrainTurnover LossDrain rewait-inherited pass NoImmediateInheritedLoss
+    for name in MaintenanceInstall MaintenanceRaftTiming; do
+        for mutation in missing-shutdown-ack expired-shutdown-ack; do
+            check "$name" "$name" "$mutation" SafePlannedShutdown
+        done
+    done
+    check MaintenanceRaftTiming MaintenanceRaftTiming none NoPlannedShutdown NoPlannedShutdown
+    check MixedAuthority RepeatedCarry none pass
+    for mutation in renew-clears-maintenance omit-maintenance-check activation-crosses-loss; do
+        check MixedAuthority RepeatedCarry "$mutation" Guarantee
+    done
+    for target in NoMixedAuthority NoMixedLoss; do
+        check MixedAuthority RepeatedCarry none "$target" "$target"
+    done
+    check FreshContactSafety FreshContact none pass
+    check FreshContactProgress FreshContact none pass
+    for mutation in receipt-clock replay-contact reuse-round; do
+        check FreshContactSafety FreshContact "$mutation" FreshBound
+    done
+    for mutation in probe-acks-loss stale-retry; do
+        check FreshContactSafety FreshContact "$mutation" ExactMatch
+    done
+    for mutation in serialize-probe ignore-fresh; do
+        check FreshContactProgress FreshContact "$mutation" Progress
+    done
+    for target in NoPrefixWhileDeferred NoContactExpires NoHealedRetry; do
+        check FreshContactSafety FreshContact none "$target" "$target"
+    done
+    for mode_name in Base Induction Run; do
+        check "AdjacentApply${mode_name}" AdjacentApply none pass
+        check "PrefixMatch${mode_name}" PrefixMatch none pass
+    done
+    for mutation in forget-overwrite index-commit release-neighbor revoke-conflict; do
+        check AdjacentApplyRun AdjacentApply "$mutation" Inv
+    done
+    for mutation in stale-match unbound-checkpoint index-match; do
+        check PrefixMatchRun PrefixMatch "$mutation" Inv
+    done
+    for target in NoRetainedOverwrite NoConflictApplied NoAdjacentRetry; do
+        check AdjacentApplyRun AdjacentApply none "$target" "$target"
+    done
+    check PrefixMatchRun PrefixMatch none NoDelayedMatch NoDelayedMatch
+    check RepeatedCarry RepeatedCarry none pass
+    for mutation in unscaled pin-on-commit commit-unmatched volatile-reservation; do
+        check RepeatedCarry RepeatedCarry "$mutation" Guarantee
+    done
+    check RepeatedCarry RepeatedCarry none NoRepeatedCarryLoss NoRepeatedCarryLoss
+    check MaintenanceRaftTiming MaintenanceRaftTiming none pass
+    for mutation in forget-inherited-hold unscaled-maintenance; do
+        check MaintenanceRaftTiming MaintenanceRaftTiming "$mutation" Guarantee
+    done
+    check MaintenanceRaftTiming MaintenanceRaftTiming replay-ack ExactInstallation
+    for target in NoInheritedActivation NoReplayedOffer; do
+        check MaintenanceRaftTiming MaintenanceRaftTiming none "$target" "$target"
+    done
+    check LossDrain LossDrain none pass
+    check LossDrainTurnover LossDrain none pass
+    for mutation in ignore-grant-cutoff skip-install-wait equal-rates omit-stop-tail \
+        omit-wake-error reuse-clock-origin stale-sign; do
+        check LossDrain LossDrain "$mutation" Guarantee
+    done
+    for target in NoTurnoverRace NoInheritedLoss; do
+        check LossDrainTurnover LossDrain none "$target" "$target"
+    done
+    for target in NoRenewalTail NoGrantAfterCutoff; do
+        check LossDrain LossDrain none "$target" "$target"
+    done
+    check MaintenanceInstall MaintenanceInstall none pass
+    check MaintenanceInstall MaintenanceInstall commit-arms LeaseUnchanged
+    check MaintenanceInstall MaintenanceInstall partial-ack LeaseUnchanged
+    check MaintenanceInstall MaintenanceInstall ignore-tail Guarantee
+    for target in NoCrashBeforeCommit NoCrashBeforeAck NoMaintenanceOutage NoMaintenanceTail; do
+        check MaintenanceInstall MaintenanceInstall none "$target" "$target"
+    done
     check OrdinaryRenewal OrdinaryRenewal none pass
     check OrdinaryRenewal OrdinaryRenewal receipt-clock Deadline
     check OrdinaryRenewal OrdinaryRenewal ignore-effective Certified
@@ -244,13 +359,15 @@ dispatch() {
     mode=$1
     case "$mode" in
         fast) run_suite positive; run_suite mutations; run_suite witnesses ;;
-        full)
-            run_suite positive
+        full) dispatch proofs; dispatch projection ;;
+        proofs) run_suite positive ;;
+        projection)
             check RaftProjectionFree RaftLease none pass
             check RaftProjectionPair RaftLease none pass
             check RaftProjectionPairSix RaftLease none pass
             ;;
         mutations|witnesses) run_suite "$mode" ;;
+        soak) check RepeatedCarrySoak RepeatedCarry none pass ;;
         one) shift; check "$@" ;;
     esac
 }
@@ -259,11 +376,12 @@ inventory=false
 case "${1:-fast}" in
     inventory)
         inventory=true
-        dispatch full
+        dispatch proofs
+        dispatch projection
         dispatch mutations
         dispatch witnesses
         ;;
-    fast|full|mutations|witnesses)
+    fast|full|proofs|projection|mutations|witnesses|soak)
         prepare
         dispatch "${1:-fast}"
         ;;
@@ -272,6 +390,6 @@ case "${1:-fast}" in
         prepare
         dispatch "$@"
         ;;
-    *) printf 'Usage: %s [fast|full|mutations|witnesses|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
+    *) printf 'Usage: %s [fast|full|mutations|witnesses|soak|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
        exit 2 ;;
 esac

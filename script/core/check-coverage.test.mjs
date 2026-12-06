@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, parseLeaseInventory } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, leaseInventories, parseLeaseInventory } from './check-coverage.mjs';
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -61,20 +61,22 @@ test('test command removed from the workflow fails', () => {
 });
 
 const leaseChecks = [
-  'lease-model::full/PinInduction/none/pass',
+  'lease-model::proofs/PinInduction/none/pass',
+  'lease-model::projection/RaftProjectionPairSix/none/pass',
   'lease-model::mutations/PinInduction/volatile-pin/Retention',
   'lease-model::witnesses/TargetPin/none/NoUnrelatedCarry/NoUnrelatedCarry',
 ];
 
 function leaseFixture() {
   const data = fixture();
-  const target = 'core/lease-protocol-model';
-  const commands = ['full', 'mutations', 'witnesses'].map(mode => `models/lease/check.sh ${mode}`);
-  data.inventories[target] = { commands, tests: parseLeaseInventory(leaseChecks.join('\n')) };
-  data.core.jobs['lease-protocol-model'] = { steps: commands.map(run => ({ run })) };
+  const suites = leaseInventories(leaseChecks.join('\n'));
+  Object.assign(data.inventories, suites);
+  for (const [job, suite] of Object.entries(suites)) {
+    data.core.jobs[job.slice(5)] = { steps: suite.commands.map(run => ({ run })) };
+  }
   data.map.coverage.push({
     capabilities: ['feature:lease-fixture'],
-    checks: [{ job: target, tests: leaseChecks }],
+    checks: Object.entries(suites).map(([job, suite]) => ({ job, tests: [...suite.tests] })),
   });
   return data;
 }
@@ -99,14 +101,34 @@ test('lease inventory rejects a missing configuration before starting TLC', () =
 
 test('removing a mapped lease mutation fails coverage', () => {
   const data = leaseFixture();
-  data.inventories['core/lease-protocol-model'].tests.delete(leaseChecks[1]);
+  data.inventories['core/lease-mutations'].tests.delete(leaseChecks[2]);
   assert.throws(() => checkRegistry(data), /Unknown or ignored test .*volatile-pin/);
+});
+
+test('lease inventory rejects a positive check with a deleted property', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lease-properties-'));
+  try {
+    const source = new URL('../../models/lease/', import.meta.url);
+    const runner = join(directory, 'check.sh');
+    copyFileSync(new URL('check.sh', source), runner);
+    const empty = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
+    const [, first, module] = /^Missing TLC configuration or module: (\w+)\.cfg \/ (\w+)\.tla/m.exec(empty.stderr);
+    copyFileSync(new URL('expected-properties.txt', source), join(directory, 'expected-properties.txt'));
+    writeFileSync(join(directory, `${module}.tla`), '');
+    writeFileSync(join(directory, `${first}.cfg`),
+      readFileSync(new URL(`${first}.cfg`, source), 'utf8').replace(/^(?:INVARIANTS?|PROPERT(?:Y|IES)) .*$/gm, ''));
+    const result = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /missing expected (?:invariant|property):/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('a hosted lease check without a capability mapping fails coverage', () => {
   const data = leaseFixture();
   assert.doesNotThrow(() => checkRegistry(data));
-  data.map.coverage.at(-1).checks[0].tests = leaseChecks.slice(0, 2);
+  data.map.coverage.at(-1).checks.pop();
   assert.throws(() => checkRegistry(data), /Missing coverage mapping .*NoUnrelatedCarry/);
 });
 
