@@ -25,10 +25,10 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 21, state format 21 and Raft format 18. Open checks the database and
+schema 22, state format 22 and Raft format 19. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schemas 9 and 10, the schema 11 queue prototype,
-schemas 12 through 20, and replication-only stores require a fresh
+schemas 12 through 21, and replication-only stores require a fresh
 state directory. Open inspects checkpointed formats before SQLite can
 recover their journals. A store with recovery sidecars and a missing
 ownership lock is refused. Creating a fresh directory initializes the epoch and snapshot
@@ -47,6 +47,7 @@ and effects.
 | `raft_log` | Encoded Raft entries by log position |
 | `loss_positions` | Exact append evidence, origin-local timing and local leader commit attribution for retained loss entries |
 | `loss_pins` | Replica-local historical voter pins by index and entry digest |
+| `renewal_confirmations` | Latest exact renewal confirmation by active execution ID |
 | `raft_state` | Vote, applied log ID and membership, snapshot and purge metadata, committed control state, replicated `renewal_history`, local `renewal` cutoff and commit attribution, and local loss anchor and committed frontier |
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
@@ -62,7 +63,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP13`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP14`. Each JSON frame has an eight-byte
 big-endian length. The header holds the Raft format, installation ID, epoch,
 last applied log ID, committed membership with its log ID, retained change
 floor, latest cursor, record count, committed control state and retained
@@ -154,7 +155,7 @@ The daemon can pass an already-bound Tokio TCP listener to
 and uses the socket's existing address with the enrolled TLS checks.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/11`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/12`. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -170,7 +171,7 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors.
 
-On TLS, a four-byte network-order length prefixes each wire v11 `CNVB` frame. The
+On TLS, a four-byte network-order length prefixes each wire v12 `CNVC` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -466,9 +467,14 @@ equality, originating leader and term, and applied roster. Applying an intent
 inherited from a deposed leader has no domain effect. A valid same-term
 confirmation can itself be inherited. It witnesses that its originating leader
 already observed the intent committed and applied. It gives the successor
-no signing authority for the old term. The store serializes these operations
-on the local leader. A timeout may leave an intent or a committed result, so
-retry with the consumer's original operation identity. The returning leader
+no signing authority for the old term. The store admits up to eight local
+leader commands, including the one running. Waiting calls take turns and
+leave the queue if their caller is dropped. A full queue returns
+`Unavailable`. Once running, the writer keeps the operation guard through
+both phases even if its caller is dropped. A live caller awaits the
+writer's completion, and each phase has its own commit response deadline.
+A dropped call or timed-out commit may leave an intent or a committed result,
+so retry with the consumer's original operation identity. The returning leader
 rechecks its committed vote, term and effective revision after the confirmation
 applies. A committed roster change or a new-term entry discards an outstanding intent. One bounded
 pending intent survives compaction and snapshot transfer.
@@ -594,19 +600,29 @@ effective suffix is nevertheless stored, the append transaction durably records
 preserve the local refusal. The pin has no reset within its epoch.
 
 Classify renewal commands in `ConsensusGate::is_renewal` and use the durable,
-local-only leader-command path. `validate_renewal_signing` checks the exact
-applied request against placement and authority through the domain reader.
-`lookup_renewal_confirmation(term, command)` takes the original full command
-envelope including its heartbeat stamp. A retry in the originating term
-uses this lookup and returns a refusal for missing or pruned history.
-Submit a fresh proposal with the original heartbeat stamp after a term
-change. The store retains the first successful confirmation per originating
-term and exact command while that key is in the window. It retains up to 64
-confirmations per installation epoch across all hosts and terms, with a
-16 KiB encoded limit per record. Applying a retained key reuses its outcome
-and confirmation. Inserting a new retained key evicts the oldest position
-when the window fills. A record above the size limit leaves no signable
-receipt.
+local-only leader-command path. Return the admission ledger's immutable
+execution generation UUID from `renewal_execution_key`. Return that UUID
+from `retired_renewal_execution_key` for the domain's retirement command.
+Keep both classifications identical across replicas, including when
+signing is disabled. The domain validates active admission on renewal.
+`validate_renewal_signing` rechecks the applied request through the domain
+reader before signing.
+
+The store keeps one successful confirmation per active execution across
+restart and snapshot install. A later successful renewal for that execution
+replaces its prior confirmation. Successful retirement removes the receipt
+and its local quorum attribution in the same apply transaction as the
+domain changes. Other executions leave it intact. The store supports up to
+`MAX_ACTIVE_RENEWAL_CONFIRMATIONS` (512) such records per epoch, at 16 KiB
+per encoded record. At capacity a new key returns `ReceiptQuotaExceeded`
+before the domain writes its grant. Unkeyed renewal commands use a separate
+64-entry window.
+
+`lookup_renewal_confirmation(term, command)` requires the full original
+envelope and heartbeat stamp. A same-term retry reuses the exact retained
+confirmation and outcome. Missing, superseded or retired confirmations are
+refused. After a term change, submit a fresh proposal with the original
+heartbeat stamp.
 
 Before apply, OpenRaft 0.10.2 supplies the committed frontier. The originating
 leader durably records its same-term quorum attribution for the exact
@@ -615,7 +631,10 @@ on the originating replica and survives reopening and snapshot install for
 retained positions. `sign_renewal` requires both the exact retained receipt
 and its local attribution, obtains a fresh ReadIndex, and rechecks leadership,
 roster, applied boundary and clock before calling the local signer with the
-original command. An inherited confirmation may apply and be found in
+original command. The sample immediately before signing must advance past
+both the sample before ReadIndex and the durable cutoff in the same origin.
+An equal sample refuses signing and preserves the cutoff. Recovery accepts
+nondecreasing samples. An inherited confirmation may apply and be found in
 history. Signing requires a confirmation committed in the current term.
 
 Supply a suspend-counting `renewal_clock` with a local origin identity.

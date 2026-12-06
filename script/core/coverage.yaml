@@ -887,6 +887,7 @@ coverage:
       - feature:renewal-quorum-commit-provenance
       - feature:renewal-snapshot-clock-recovery
       - feature:renewal-cutoff-apply-atomicity
+      - feature:renewal-signing-clock-progress
     checks:
       - job: core/foundation
         tests:
@@ -894,6 +895,15 @@ coverage:
           - canaveral_store::replication::tests::renewal_lookup_keeps_interleaved_confirmations_and_refuses_after_prune
           - canaveral_store::replication::tests::renewal_confirmation_survives_sigkill_before_signing_and_retries_in_new_term
           - canaveral_store::replication::tests::renewal_apply_failure_preserves_the_previous_cutoff
+  - capabilities:
+      - trait:ConsensusGate.renewal_execution_key
+      - trait:ConsensusGate.retired_renewal_execution_key
+      - feature:active-execution-renewal-retention
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::active_renewal_receipts_survive_churn_snapshot_and_restart_until_retired
+          - canaveral_store::replication::renewal::active_renewal_retention_refuses_new_keys_at_bound
   - capabilities:
       - renewal-op:pin_renewal_roster
       - renewal-error:RenewalMembershipChanged
@@ -940,6 +950,14 @@ coverage:
           - canaveral_store::replication::tests::inherited_intent_cannot_authorize_a_leader_command
           - canaveral_store::replication::tests::leader_command_apply_rolls_back_local_cutoff
           - canaveral_store::replication::tests::leader_command_can_confirm_after_an_intent_snapshot
+  - capabilities:
+      - feature:bounded-leader-command-queue
+      - feature:leader-command-per-phase-deadlines
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::cancelled_leader_command_allows_the_next_queued_renewal_to_complete
+          - canaveral_store::replication::tests::leader_command_awaits_both_phases_past_one_rpc_deadline
   - capabilities:
       - feature:replication-protocol-version-refusal
     checks:

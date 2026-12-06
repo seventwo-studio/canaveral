@@ -32,7 +32,10 @@ pub use control::{
 mod memory;
 mod persistence;
 pub(crate) mod renewal;
-pub use renewal::{RenewalCommitEvidence, RenewalCutoff, RenewalError, RenewalInstant};
+pub use renewal::{
+    RenewalCommitEvidence, RenewalCutoff, RenewalError, RenewalInstant,
+    MAX_ACTIVE_RENEWAL_CONFIRMATIONS,
+};
 mod session;
 mod tls;
 mod transport;
@@ -75,7 +78,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot, Mutex},
+    sync::{mpsc, oneshot, Mutex, Semaphore},
     task::JoinHandle,
 };
 use transport::deadline;
@@ -271,6 +274,18 @@ pub trait ConsensusGate: Send + Sync {
         false
     }
 
+    /// Return the immutable admission-ledger execution key for a renewal.
+    /// Use the same classification on every replica, even with signing off.
+    fn renewal_execution_key(&self, _command: &Command) -> Option<Uuid> {
+        None
+    }
+
+    /// Identify commands that retire a ledger execution. The store removes
+    /// its confirmation only in the transaction applying a successful outcome.
+    fn retired_renewal_execution_key(&self, _command: &Command) -> Option<Uuid> {
+        None
+    }
+
     /// Read this replica's suspend-counting clock. Return None if continuity
     /// is uncertain. This callback must be fast, local and safe to call in apply.
     fn renewal_clock(&self) -> Option<RenewalInstant> {
@@ -357,6 +372,7 @@ impl ReplicationOptions {
 
 const WRITE_QUEUE: usize = 64;
 const WRITE_BATCH: usize = 32;
+const LEADER_COMMAND_CAPACITY: usize = 8;
 type QueuedWrite = (Prepared, oneshot::Sender<Outcome>);
 type WriteReply = Result<openraft::raft::WriteResult<Types>, openraft::errors::Fatal<Types>>;
 type WriteStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = WriteReply> + Send>>;
@@ -371,7 +387,8 @@ pub(crate) struct Replication {
     sessions: session::Sessions,
     authority: Arc<Mutex<()>>,
     membership_operation: Arc<Mutex<()>>,
-    leader_command_operation: Mutex<()>,
+    leader_command_operation: Arc<Mutex<()>>,
+    leader_command_slots: Arc<Semaphore>,
     last_contact: StateLock<Instant>,
     contacts: StateLock<std::collections::BTreeMap<Uuid, PeerContact>>,
     has_history: AtomicBool,
@@ -437,7 +454,8 @@ impl Replication {
             sessions: session::Sessions::default(),
             authority: Arc::new(Mutex::new(())),
             membership_operation: Arc::new(Mutex::new(())),
-            leader_command_operation: Mutex::new(()),
+            leader_command_operation: Arc::new(Mutex::new(())),
+            leader_command_slots: Arc::new(Semaphore::new(LEADER_COMMAND_CAPACITY)),
             last_contact: StateLock::new(started),
             contacts: StateLock::default(),
             has_history: AtomicBool::new(false),

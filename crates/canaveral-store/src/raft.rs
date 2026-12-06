@@ -724,6 +724,9 @@ fn apply_domain_command(
         return apply(&mut rows, command);
     }
     let effect = database.membership_domain_effect();
+    let retirement = database
+        .gate()
+        .and_then(|(_, gate)| gate.retired_renewal_execution_key(&command));
     tx.execute_batch("SAVEPOINT control_command")
         .map_err(sql_error)?;
     rows.track_node_writes();
@@ -737,6 +740,10 @@ fn apply_domain_command(
     }
     tx.execute_batch("RELEASE control_command")
         .map_err(sql_error)?;
+    if let Some(key) = retirement.filter(|_| !matches!(outcome, Outcome::V1(Applied::Rejected(_))))
+    {
+        crate::replication::renewal::retire(tx, key)?;
+    }
     Ok(outcome)
 }
 
@@ -784,10 +791,12 @@ impl RaftStateMachine<Types> for Backend {
             )
         });
         let marker = self.0.marker();
-        let replayable = self.0.gate().is_some()
-            && entries
-                .iter()
-                .all(|(entry, _)| matches!(entry.payload, Payload::Normal(Prepared::Command(_))));
+        let replayable = self.0.gate().is_some_and(|(_, gate)| {
+            entries.iter().all(|(entry, _)| {
+                matches!(&entry.payload, Payload::Normal(Prepared::Command(command))
+                    if gate.retired_renewal_execution_key(command).is_none())
+            })
+        });
         let responses = self
             .0
             .run(move |handle| {
@@ -843,7 +852,11 @@ impl RaftStateMachine<Types> for Backend {
                         }
                         Payload::Normal(Prepared::LeaderConfirmation { intent, request }) => {
                             let matches = crate::replication::confirmed(&tx, entry.log_id, marker, intent, &request, pending.as_ref())?;
+                            let position = crate::replication::LogPosition::from_log_id(&entry.log_id);
                             if !matches {
+                                if database.gate().is_some_and(|(_, gate)| gate.is_renewal(&request.command)) {
+                                    crate::replication::renewal::discard_evidence(&tx, position)?;
+                                }
                                 Some(crate::replication::rejected_leader_command())
                             } else {
                                 let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
@@ -862,13 +875,15 @@ impl RaftStateMachine<Types> for Backend {
                                 }
                                 let rows = Rows::new(&tx, #[cfg(test)] handle.fault.as_ref());
                                 let loss_operation = crate::replication::loss_history::has_operation(&request.command);
+                                let renewal_key = renewal.then(|| gate.renewal_execution_key(&request.command)).flatten();
                                 let replay = if loss.is_some() && loss_operation {
                                     gate.lookup_loss_outcome(&request.command, &rows)?
                                 } else if renewal {
-                                    crate::replication::renewal::replay(&tx, &request)?
+                                    crate::replication::renewal::replay(&tx, renewal_key, &request)?
                                 } else {
                                     None
                                 };
+                                let mut retained = false;
                                 let outcome = if let Some(outcome) = replay {
                                     outcome
                                 } else if let Some(subject) = loss {
@@ -881,14 +896,16 @@ impl RaftStateMachine<Types> for Backend {
                                     } else {
                                         apply_domain_command(&database, &tx, rows, request.command.clone())?
                                     }
+                                } else if let Some(code) = crate::replication::renewal::retention_refusal(&tx, renewal_key)? {
+                                    Applied::Rejected(code).into()
                                 } else {
                                     let outcome = apply_domain_command(&database, &tx, rows, request.command.clone())?;
                                     if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
                                         crate::replication::renewal::applied(
                                             &tx, &database, intent,
-                                            crate::replication::LogPosition::from_log_id(&entry.log_id),
-                                            &request, &outcome,
+                                            position, &request, &outcome, renewal_key,
                                         )?;
+                                        retained = true;
                                     }
                                     gate.apply_leader_command(
                                         request.authority,
@@ -899,6 +916,9 @@ impl RaftStateMachine<Types> for Backend {
                                     ).map_err(|_| StoreError::Unavailable)?;
                                     outcome
                                 };
+                                if renewal && !retained {
+                                    crate::replication::renewal::discard_evidence(&tx, position)?;
+                                }
                                 pending = None;
                                 changed_pending = true;
                                 Some(outcome)

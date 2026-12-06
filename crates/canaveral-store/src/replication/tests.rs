@@ -167,6 +167,7 @@ struct TestGate {
     loss_bounds: StateLock<Option<[Option<u64>; 3]>>,
     loss_clock_after_preflight: StateLock<Option<RenewalInstant>>,
     renewal_instant: StateLock<Option<RenewalInstant>>,
+    renewal_clock_step: std::sync::atomic::AtomicU64,
     refuse_renewal_signing: AtomicBool,
     relay_node: StateLock<Option<(PeerIdentity, canaveral_domain::NodeActor)>>,
     deferred_suffix: tokio::sync::Notify,
@@ -214,6 +215,22 @@ impl ConsensusGate for TestGate {
                 .is_some_and(|operation| (9_500..=9_699).contains(&operation.id.as_u128())),
             _ => false,
         }
+    }
+
+    fn renewal_execution_key(&self, command: &Command) -> Option<Uuid> {
+        let Command::V2(body) = command;
+        if let canaveral_domain::Mutation::Initialise { node_name, .. } = &body.mutation {
+            return node_name.strip_prefix("execution ")?.parse().ok();
+        }
+        None
+    }
+
+    fn retired_renewal_execution_key(&self, command: &Command) -> Option<Uuid> {
+        let Command::V2(body) = command;
+        if let canaveral_domain::Mutation::Initialise { node_name, .. } = &body.mutation {
+            return node_name.strip_prefix("retire ")?.parse().ok();
+        }
+        None
     }
 
     fn loss_subject(&self, command: &Command) -> Option<LossSubject> {
@@ -320,7 +337,11 @@ impl ConsensusGate for TestGate {
     }
 
     fn renewal_clock(&self) -> Option<RenewalInstant> {
-        *self.renewal_instant.lock().unwrap()
+        let mut sample = self.renewal_instant.lock().unwrap();
+        let now = (*sample)?;
+        let step = self.renewal_clock_step.load(Ordering::Acquire);
+        sample.as_mut().unwrap().elapsed_nanos = now.elapsed_nanos.saturating_add(step);
+        Some(now)
     }
 
     fn validate_renewal_signing(&self, _: &Command, _: &dyn canaveral_domain::Reader) -> bool {
@@ -4964,6 +4985,23 @@ async fn renewal_signing_uses_durable_same_term_prefix_and_receiver_clock() {
     group.gates[0]
         .refuse_renewal_signing
         .store(false, Ordering::Release);
+    for now in [10, 15] {
+        *group.gates[0].renewal_instant.lock().unwrap() = Some(instant(0, now));
+        assert_eq!(
+            source.sign_renewal(&receipt, |_, _| unreachable!()).await,
+            Err::<(), _>(RenewalError::ClockUnavailable)
+        );
+        assert_eq!(
+            source.renewal_cutoff().await.unwrap(),
+            Some(RenewalCutoff {
+                through: receipt.applied,
+                at: instant(0, 10)
+            })
+        );
+    }
+    group.gates[0]
+        .renewal_clock_step
+        .store(1, Ordering::Release);
     let evidence = source
         .sign_renewal(&receipt, move |proof, applied| {
             assert_eq!(applied, &command);
@@ -4971,6 +5009,9 @@ async fn renewal_signing_uses_durable_same_term_prefix_and_receiver_clock() {
         })
         .await
         .unwrap();
+    group.gates[0]
+        .renewal_clock_step
+        .store(0, Ordering::Release);
     assert_eq!(evidence, before_signing);
     assert_eq!(evidence.confirmation, receipt.applied);
     assert_eq!(evidence.committing_term, authority.term);
@@ -5159,6 +5200,9 @@ async fn renewal_roster_refusal_survives_suffix_overwrite_and_reopen() {
         .add_learner(peer, authority.membership)
         .await
         .is_err());
+    group.gates[0]
+        .renewal_clock_step
+        .store(1, Ordering::Release);
     source.sign_renewal(&receipt, |_, _| ()).await.unwrap();
 
     let mut flushed = source.database.flushed_appends();
@@ -6005,6 +6049,252 @@ fn heartbeat_fixture(store: &SqliteStore, sequence: u128, host: &str) -> Command
 }
 
 #[tokio::test(start_paused = true)]
+async fn cancelled_leader_command_allows_the_next_queued_renewal_to_complete() {
+    let seed = review_seed(307);
+    eprintln!("seed {seed}: drop a running renewal with other calls queued");
+    let group = Group::start(seed, 1).await;
+    let store = group.node(0);
+    let authority = store.leader_command_authority().await.unwrap();
+    store
+        .pin_renewal_roster(authority.membership)
+        .await
+        .unwrap();
+    let lane = store.replication.as_ref().unwrap();
+    let pause = Pause::default();
+    *lane.pause_leader_confirmation.lock().unwrap() = Some(pause.clone());
+    let first = heartbeat_fixture(store, 9_550, "Cancelled renewal");
+    let mut caller = Box::pin(store.propose_leader_command(authority, first.clone()));
+    tokio::select! {
+        result = &mut caller => panic!("seed {seed}: first renewal finished before its pause: {result:?}"),
+        result = tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified()) => result.unwrap(),
+    }
+    drop(caller);
+
+    let mut waiting = Vec::new();
+    for index in 1..LEADER_COMMAND_CAPACITY {
+        let command = heartbeat_fixture(store, 9_550 + index as u128, "Queued renewal");
+        let mut caller = Box::pin(store.propose_leader_command(authority, command));
+        assert!(futures_util::poll!(&mut caller).is_pending());
+        waiting.push(caller);
+    }
+    assert_eq!(lane.leader_command_slots.available_permits(), 0);
+    let overflow = heartbeat_fixture(store, 9_570, "Overflow renewal");
+    assert!(matches!(
+        futures_util::poll!(Box::pin(store.propose_leader_command(authority, overflow))),
+        std::task::Poll::Ready(Err(canaveral_domain::StoreError::Unavailable))
+    ));
+
+    let next = waiting.remove(0);
+    drop(waiting);
+    assert_eq!(
+        lane.leader_command_slots.available_permits(),
+        LEADER_COMMAND_CAPACITY - 2
+    );
+    pause.resume.notify_one();
+    let second = next.await.unwrap();
+    let original = store
+        .lookup_renewal_confirmation(authority.term, &first)
+        .await
+        .unwrap();
+    assert!(original.applied.index < second.intent.index);
+    assert_eq!(
+        lane.leader_command_slots.available_permits(),
+        LEADER_COMMAND_CAPACITY
+    );
+    let withdrawn = heartbeat_fixture(store, 9_552, "Queued renewal");
+    assert!(matches!(
+        store
+            .lookup_renewal_confirmation(authority.term, &withdrawn)
+            .await,
+        Err(RenewalError::ConfirmationUnavailable)
+    ));
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_command_awaits_both_phases_past_one_rpc_deadline() {
+    let seed = review_seed(308);
+    eprintln!("seed {seed}: both leader command phases keep the receipt pending");
+    let group = Group::start(seed, 1).await;
+    let store = group.node(0);
+    let authority = store.leader_command_authority().await.unwrap();
+    store
+        .pin_renewal_roster(authority.membership)
+        .await
+        .unwrap();
+    let lane = store.replication.as_ref().unwrap();
+    let pause = Pause::default();
+    *lane.pause_leader_confirmation.lock().unwrap() = Some(pause.clone());
+    let command = heartbeat_fixture(store, 9_580, "Two phases");
+    let mut caller = Box::pin(store.propose_leader_command(authority, command));
+    tokio::select! {
+        result = &mut caller => panic!("seed {seed}: renewal finished before its pause: {result:?}"),
+        result = tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified()) => result.unwrap(),
+    }
+    tokio::time::advance(RPC_TIMEOUT + Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(&mut caller).is_pending());
+    pause.resume.notify_one();
+    let receipt = caller.await.unwrap();
+    assert!(receipt.intent.index < receipt.applied.index);
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_renewal_receipts_survive_churn_snapshot_and_restart_until_retired() {
+    let seed = review_seed(306);
+    eprintln!("seed {seed}: active execution confirmation retention");
+    let mut group = Group::start_group(seed, 1, GateMode::Test, false).await;
+    let store = group.node(0);
+    let authority = store.leader_command_authority().await.unwrap();
+    loss_clock(&group.gates[0], 306, 10);
+    store
+        .pin_renewal_roster(authority.membership)
+        .await
+        .unwrap();
+    let key = Uuid::from_u128(60_000);
+    let first = heartbeat_fixture(store, 9_500, &format!("execution {key}"));
+    let original = store
+        .propose_leader_command(authority, first.clone())
+        .await
+        .unwrap();
+    for index in 1..=65 {
+        let other = Uuid::from_u128(60_000 + index);
+        let request = heartbeat_fixture(store, 9_500 + index, &format!("execution {other}"));
+        store
+            .propose_leader_command(authority, request)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .lookup_renewal_confirmation(authority.term, &first)
+            .await
+            .unwrap()
+            .applied,
+        original.applied
+    );
+    assert!(store
+        .renewal_commit_evidence(original.applied)
+        .await
+        .unwrap()
+        .is_some());
+
+    let directory = tempfile::tempdir().unwrap();
+    let marker = StoreMarker {
+        node_id: Uuid::from_u128(306),
+        ..store.marker()
+    };
+    let peer = PeerIdentity::from_marker(marker, 1);
+    let mut options = ReplicationOptions::new(group.network.attach(peer).unwrap());
+    options.seed_peers.push(group.peer(0));
+    options.gate = Arc::new(TestGate::default());
+    let receiver =
+        SqliteStore::create_replicated_learner(directory.path().join("store.db"), marker, options)
+            .await
+            .unwrap();
+    let image = snapshot::build(&store.database).await.unwrap();
+    snapshot::install(&receiver.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(
+        receiver
+            .lookup_renewal_confirmation(authority.term, &first)
+            .await
+            .unwrap()
+            .applied,
+        original.applied
+    );
+    assert_eq!(
+        receiver
+            .renewal_commit_evidence(original.applied)
+            .await
+            .unwrap(),
+        None
+    );
+
+    group.stop(0).await;
+    group.restart(0).await;
+    let store = group.node(0);
+    assert_eq!(
+        store
+            .lookup_renewal_confirmation(authority.term, &first)
+            .await
+            .unwrap()
+            .applied,
+        original.applied
+    );
+    let next = store.leader_command_authority().await.unwrap();
+    let replacement = store
+        .propose_leader_command(next, first.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .lookup_renewal_confirmation(authority.term, &first)
+            .await,
+        Err(RenewalError::ConfirmationUnavailable)
+    ));
+    assert_eq!(
+        store
+            .renewal_commit_evidence(original.applied)
+            .await
+            .unwrap(),
+        None
+    );
+    let retirement = heartbeat_fixture(store, 9_700, &format!("retire {key}"));
+    let Command::V2(mut rejected) = retirement.clone();
+    rejected.actor = canaveral_domain::Actor::Anonymous;
+    assert!(matches!(
+        store.propose(Command::V2(rejected)).await.unwrap(),
+        Outcome::V1(canaveral_domain::Applied::Rejected(_))
+    ));
+    assert_eq!(
+        store
+            .lookup_renewal_confirmation(next.term, &first)
+            .await
+            .unwrap()
+            .applied,
+        replacement.applied
+    );
+    assert_eq!(
+        store.propose(retirement).await.unwrap(),
+        canaveral_domain::Applied::Empty.into()
+    );
+    assert!(matches!(
+        store.lookup_renewal_confirmation(next.term, &first).await,
+        Err(RenewalError::ConfirmationUnavailable)
+    ));
+    assert_eq!(
+        store
+            .renewal_commit_evidence(replacement.applied)
+            .await
+            .unwrap(),
+        None
+    );
+    let image = snapshot::build(&store.database).await.unwrap();
+    snapshot::install(&receiver.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    assert!(matches!(
+        receiver
+            .lookup_renewal_confirmation(authority.term, &first)
+            .await,
+        Err(RenewalError::ConfirmationUnavailable)
+    ));
+    receiver.shutdown().await.unwrap();
+    group.stop(0).await;
+    group.restart(0).await;
+    assert!(matches!(
+        group
+            .node(0)
+            .lookup_renewal_confirmation(next.term, &first)
+            .await,
+        Err(RenewalError::ConfirmationUnavailable)
+    ));
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn renewal_lookup_keeps_interleaved_confirmations_and_refuses_after_prune() {
     let group = Group::start_group(review_seed(291), 1, GateMode::Test, false).await;
     let store = group.node(0);
@@ -6041,6 +6331,9 @@ async fn renewal_lookup_keeps_interleaved_confirmations_and_refuses_after_prune(
             .unwrap()
             .unwrap();
         assert_eq!(proof.confirmation, expected);
+        group.gates[0]
+            .renewal_clock_step
+            .store(1, Ordering::Release);
         store
             .sign_renewal(&found, move |signed, applied| {
                 assert_eq!(signed, proof);
@@ -6138,6 +6431,7 @@ fn renewal_crash_options() -> (PeerIdentity, ReplicationOptions) {
     let network = MemoryNetwork::new(292, Arc::new(TokioClock));
     let mut options = ReplicationOptions::new(network.attach(local).unwrap());
     let gate = TestGate::default();
+    gate.renewal_clock_step.store(1, Ordering::Release);
     *gate.renewal_instant.lock().unwrap() = Some(RenewalInstant {
         origin: Uuid::from_u128(8_602),
         elapsed_nanos: 10,
