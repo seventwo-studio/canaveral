@@ -1,5 +1,6 @@
 //! Linux QEMU/KVM driver. The caller supplies host-owned paths and a private
 //! per-installation state directory on a local filesystem.
+use crate::{authorize_supervisor, OwnerFile, SupervisorToken};
 use crate::{ContinuousInstant, ErrorCode, Prepared, RunRef, StopOutcome, VmState};
 
 mod args;
@@ -79,6 +80,7 @@ pub struct Config {
 
 #[derive(Clone)]
 pub struct QemuDriver {
+    supervisor: Option<SupervisorToken>,
     config: Config,
     boot: Uuid,
     software: bool,
@@ -88,11 +90,25 @@ pub struct QemuDriver {
 
 #[derive(Deserialize, Serialize)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supervisor_verifier: Option<[u8; 32]>,
     handle: InstanceHandle,
     spec: VmSpec,
     firmware_code: Option<PathBuf>,
     #[serde(default)]
     base_stamp: Option<disk::BaseStamp>,
+}
+
+fn read_owner(path: &Path) -> io::Result<Record> {
+    disk::read::<OwnerFile<Record>>(path)?
+        .into_record(|record| record.supervisor_verifier.is_some())
+}
+
+fn write_owner(path: &Path, record: &Record) -> io::Result<()> {
+    disk::write(
+        path,
+        &OwnerFile::new(record, record.supervisor_verifier.is_some()),
+    )
 }
 
 impl Record {
@@ -288,6 +304,7 @@ impl QemuDriver {
             config,
             boot,
             software: false,
+            supervisor: None,
             #[cfg(feature = "testing")]
             cut: Default::default(),
         })
@@ -331,13 +348,14 @@ impl QemuDriver {
                 ))
             }
         }
-        disk::read(&dir.join(RECORD))
+        read_owner(&dir.join(RECORD))
             .map(Some)
             .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord))
     }
 
     fn command(&self, reference: &RunRef, name: &'static str) -> Result<()> {
-        let (_lock, dir, _) = self.lock_owned(&reference.instance)?;
+        let (_lock, dir, owner) = self.lock_owned(&reference.instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let run = matching_run(&dir, reference)?;
         let process = process_for(&run, self.boot)?
             .ok_or(DriverError::Refused(ErrorCode::InstanceIsStopped))?;
@@ -445,6 +463,10 @@ impl QemuDriver {
         let mut launched = false;
         while !deadline.expired() {
             let (lock, dir, record) = self.lock_owned(handle)?;
+            authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
+            if self.supervisor.is_some() && !paused {
+                return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+            }
             if let Some(run) = read_run(&dir)? {
                 validate_namespace(&run)?;
                 if launched {
@@ -557,13 +579,14 @@ impl QemuDriver {
                 )
                 .map_err(|_| DriverError::Refused(ErrorCode::BaseImageVerificationFailed))?;
                 let (_lock, dir, mut current) = self.lock_owned(handle)?;
+                authorize_supervisor(current.supervisor_verifier, self.supervisor)?;
                 if read_run(&dir)?.is_some() {
                     continue;
                 }
                 base_stamp_check(stamp, &base)?;
                 if current.base_stamp != Some(stamp) {
                     current.base_stamp = Some(stamp);
-                    disk::write(&dir.join(RECORD), &current).map_err(|_| {
+                    write_owner(&dir.join(RECORD), &current).map_err(|_| {
                         DriverError::OutcomeUnknown(
                             ErrorCode::CannotConfirmDurableInstanceDirectory,
                         )
@@ -583,7 +606,8 @@ impl QemuDriver {
     }
 
     fn stop_inner(&self, reference: &RunRef, deadline: BootInstant) -> Result<StopOutcome> {
-        let (_lock, dir, _) = self.lock_owned(&reference.instance)?;
+        let (_lock, dir, owner) = self.lock_owned(&reference.instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let run = matching_run(&dir, reference)?;
         let id = reference.instance.id;
         let process = process_for(&run, self.boot)?;
@@ -655,13 +679,14 @@ impl QemuDriver {
                     .open(dir.join(SERIAL_LOG))?
                     .sync_all()?;
             }
-            disk::write(
+            write_owner(
                 &dir.join(RECORD),
                 &Record {
                     spec: spec.clone(),
                     handle: handle.clone(),
                     firmware_code: firmware.map(|fw| fw.code.clone()),
                     base_stamp: Some(base_stamp),
+                    supervisor_verifier: self.supervisor.as_ref().map(SupervisorToken::verifier),
                 },
             )?;
             fs::rename(dir, directory)
@@ -787,6 +812,12 @@ fn status_change(qmp: &mut Qmp, command: &str, running: bool, deadline: BootInst
 }
 
 impl Driver for QemuDriver {
+    fn for_supervisor(&self, owner: &SupervisorToken) -> Box<dyn Driver + '_> {
+        Box::new(Self {
+            supervisor: Some(*owner),
+            ..self.clone()
+        })
+    }
     fn probe(&self) -> Result<Probe> {
         let accelerator_present = kvm_available();
         let available = (accelerator_present || self.software)
@@ -815,6 +846,7 @@ impl Driver for QemuDriver {
                     ErrorCode::InstanceOwnershipOrSpecDiffers,
                 ));
             }
+            authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
             // Retry also completes a lost directory fsync reply.
             disk::sync(&self.config.root).map_err(|_| {
                 DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDirectory)
@@ -847,6 +879,7 @@ impl Driver for QemuDriver {
                     ErrorCode::InstanceOwnershipOrSpecDiffers,
                 ));
             }
+            authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
             disk::sync(&self.config.root).map_err(|_| {
                 DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDirectory)
             })?;
@@ -904,7 +937,8 @@ impl Driver for QemuDriver {
         instant: ContinuousInstant,
         epoch: u64,
     ) -> Result<()> {
-        let (_lock, dir, _) = self.lock_owned(&reference.instance)?;
+        let (_lock, dir, owner) = self.lock_owned(&reference.instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let run = matching_run(&dir, reference)?;
         if process_for(&run, self.boot)?.is_none() {
             return Err(DriverError::Refused(ErrorCode::NoLiveInstanceToArm));
@@ -980,7 +1014,8 @@ impl Driver for QemuDriver {
     }
 
     fn acknowledge_exit(&self, reference: &RunRef) -> Result<()> {
-        let (_lock, dir, _) = self.lock_owned(&reference.instance)?;
+        let (_lock, dir, owner) = self.lock_owned(&reference.instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let run = matching_run(&dir, reference)?;
         if process_for(&run, self.boot)?.is_some() {
             return Err(DriverError::Refused(ErrorCode::ExitNotAcknowledgeable));
@@ -993,7 +1028,8 @@ impl Driver for QemuDriver {
     }
 
     fn destroy(&self, handle: &InstanceHandle) -> Result<()> {
-        let (_lock, dir, _) = self.lock_owned(handle)?;
+        let (_lock, dir, owner) = self.lock_owned(handle)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         if let Some(run) = read_run(&dir)? {
             if process_for(&run, self.boot)?.is_some() {
                 return Err(DriverError::Refused(
@@ -1026,5 +1062,15 @@ impl Driver for QemuDriver {
 
     fn stop_bound(&self) -> Duration {
         STOP_BOUND
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn qemu_owner_record_roundtrips_with_legacy_compatibility() {
+        crate::testing::assert_owner_golden::<super::Record>("qemu", |record| {
+            record.supervisor_verifier.is_some()
+        });
     }
 }

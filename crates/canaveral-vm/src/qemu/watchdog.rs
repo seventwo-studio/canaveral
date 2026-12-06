@@ -190,7 +190,7 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
     disk::private_directory(root)?;
     let lock = disk::lock(root, id, BootInstant::after(super::START_TIMEOUT))?;
     disk::private_directory(dir)?;
-    let owner: super::Record = disk::read(&dir.join(RECORD))?;
+    let owner = super::read_owner(&dir.join(RECORD))?;
     let mut run: super::Run = disk::read(&dir.join(RUN))?;
     let boot = current_boot()?;
     super::validate_namespace(&run).map_err(io::Error::other)?;
@@ -198,6 +198,7 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         || owner.handle.id != id
         || run.boot != boot
         || run.identity.is_some()
+        || (owner.supervisor_verifier.is_some() && !run.supervised)
         || super::halt_recorded(dir, &run).map_err(io::Error::other)?
         || BootInstant::from_nanos(run.startup_deadline_ns).expired()
     {

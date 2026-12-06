@@ -63,6 +63,8 @@
     "unknown"
   ],
   "error_codes": [
+    "supervisor_token_required",
+    "supervisor_token_mismatch",
     "base_image_verification_failed",
     "cgroup_delegation_unavailable",
     "cgroup_kill_unavailable",

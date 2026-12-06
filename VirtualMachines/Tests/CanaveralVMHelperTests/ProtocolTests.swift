@@ -1,13 +1,14 @@
 @testable import CanaveralVMHelper
+import CanaveralVMHelperCore
 import Darwin
 import Foundation
 import XCTest
 
 final class ProtocolTests: XCTestCase {
-    private func fixture() throws -> [String: [[String: Any]]] {
+    private func fixture(version: Int = 1) throws -> [String: [[String: Any]]] {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let url = root.appendingPathComponent("crates/canaveral-vm/tests/apple-protocol-v1.json")
+        let url = root.appendingPathComponent("crates/canaveral-vm/tests/apple-protocol-v\(version).json")
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [[String: Any]]])
     }
 
@@ -16,7 +17,12 @@ final class ProtocolTests: XCTestCase {
     }
 
     @MainActor func testSharedWireFixtures() throws {
-        let cases = try fixture()
+        try checkWireFixtures(version: 1)
+        try checkWireFixtures(version: 2)
+    }
+
+    private func checkWireFixtures(version: Int) throws {
+        let cases = try fixture(version: version)
         let decoder = JSONDecoder()
         let requests = try XCTUnwrap(cases["requests"])
         var requestKinds = [Request.Kind]()
@@ -38,6 +44,51 @@ final class ProtocolTests: XCTestCase {
         }
         XCTAssertEqual(Set(replyKinds), Set(Reply.Message.Kind.allCases))
         XCTAssertEqual(replyKinds.count, Reply.Message.Kind.allCases.count)
+    }
+
+    @MainActor func testProtectedFramesRequireNegotiatedOwnership() async throws {
+        let requests = try XCTUnwrap(fixture(version: 2)["requests"])
+        let decoder = JSONDecoder()
+        let configure = try decoder.decode(Request.self, from: json(requests[2]))
+        let reference = try XCTUnwrap(configure.message.body?.run)
+        let guest = ProtocolGuest()
+        let service = Service(rendezvous: Rendezvous(generation: reference.generation, ticket: UUID(),
+                                                     boot: UUID(), grace_nanos: 0, fifos: []),
+                              makeGuest: { _, _ in guest })
+        func check(_ input: [String: Any], _ expected: Reply.Message.Body) async throws {
+            let actual = try await service.handle(json(input))
+            let encoded = try Reply.frame(id: try XCTUnwrap(input["id"] as? UInt64), expected)
+            XCTAssertEqual(try json(JSONSerialization.jsonObject(with: actual)),
+                           try json(JSONSerialization.jsonObject(with: encoded)))
+        }
+        let oldHello = try XCTUnwrap(fixture()["requests"])[0]
+        try await check(oldHello, .hello(.init(version: 1)))
+        try await check(requests[2], .error(["Refused": "deadline_unsupported"]))
+        try await check(requests[0], .hello(.init(version: 2)))
+        var noOwner = requests[2]
+        noOwner.removeValue(forKey: "owner")
+        try await check(noOwner, .error(["Refused": "supervisor_token_required"]))
+        try await check(requests[2], .ack)
+        try await check(oldHello, .unknown)
+        var arm = requests[3]
+        var armMessage = try XCTUnwrap(arm["message"] as? [String: Any])
+        var armBody = try XCTUnwrap(armMessage["body"] as? [String: Any])
+        let due = continuousNanoseconds() + 60_000_000_000
+        armBody["instant"] = ["secs": due / 1_000_000_000, "nanos": due % 1_000_000_000]
+        armMessage["body"] = armBody
+        arm["message"] = armMessage
+        try await check(arm, .ack)
+        arm["owner"] = [UUID().uuidString, UUID().uuidString]
+        try await check(arm, .error(["Refused": "supervisor_token_mismatch"]))
+        for index in 4...7 {
+            var absent = requests[index]
+            absent.removeValue(forKey: "owner")
+            try await check(absent, .error(["Refused": "supervisor_token_required"]))
+        }
+        try await check(requests[4], .error(["Refused": "deadline_required"]))
+        try await check(requests[6], .ack)
+        XCTAssertEqual(guest.state, .running)
+        try await check(requests[8], .observed(.init(state: "running", generation: reference.generation.uuidString.lowercased())))
     }
 
     @MainActor func testFutureRequestAndSpecAreUnknownWithoutClosingTheChannel() async throws {
@@ -135,4 +186,12 @@ final class ProtocolTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: overlay.path)
         XCTAssertThrowsError(try diskHandle(disk, directory: root))
     }
+}
+
+@MainActor private final class ProtocolGuest: Guest {
+    var state: GuestState = .configured
+    func start() async throws { state = .running }
+    func pause() async throws { state = .paused }
+    func resume() async throws { state = .running }
+    func stop() async throws { state = .stopped }
 }

@@ -1,4 +1,5 @@
 use crate::{AppliedPlacement, Deadline, Placement, Report, Request, Target};
+use canaveral_vm::SupervisorToken;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,12 +9,15 @@ use std::{
 };
 
 const MAGIC: &[u8; 4] = b"CNVS";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
+const LEGACY_VERSION: u8 = 2;
 const HEADER: usize = MAGIC.len() + 1 + 32;
 const MAX_SIZE: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_token: Option<SupervisorToken>,
     pub target: Target,
     pub placement: Placement,
     pub admitted: bool,
@@ -47,7 +51,11 @@ impl Record {
         let payload = serde_json::to_vec(self).map_err(|_| RecordError::Malformed)?;
         let mut bytes = Vec::with_capacity(HEADER + payload.len());
         bytes.extend_from_slice(MAGIC);
-        bytes.push(VERSION);
+        bytes.push(if self.supervisor_token.is_some() {
+            VERSION
+        } else {
+            LEGACY_VERSION
+        });
         bytes.extend_from_slice(&Sha256::digest(&payload));
         bytes.extend_from_slice(&payload);
         Ok(bytes)
@@ -58,7 +66,7 @@ impl Record {
             return Err(RecordError::Malformed);
         }
         let version = bytes[MAGIC.len()];
-        if version != VERSION {
+        if !matches!(version, VERSION | LEGACY_VERSION) {
             return Err(RecordError::UnsupportedVersion(version));
         }
         let (header, payload) = bytes.split_at(HEADER);
@@ -66,9 +74,10 @@ impl Record {
             return Err(RecordError::Checksum);
         }
         let record: Self = serde_json::from_slice(payload).map_err(|_| RecordError::Malformed)?;
-        if record
-            .last_report
-            .is_some_and(|report| report.target != record.target)
+        if (version == VERSION) != record.supervisor_token.is_some()
+            || record
+                .last_report
+                .is_some_and(|report| report.target != record.target)
             || record.deadline.is_some_and(|deadline| {
                 record
                     .request
@@ -91,15 +100,19 @@ pub trait Store {
 
 /// One-use capability issued by the placement path for a newly placed workload.
 /// Recreating it for an existing placement requires operator reprovisioning.
-pub struct FirstPlacement(AppliedPlacement);
+pub struct FirstPlacement(AppliedPlacement, SupervisorToken);
 
 impl FirstPlacement {
-    pub fn from_verified_new_placement(placement: AppliedPlacement) -> Self {
-        Self(placement)
+    pub fn from_verified_new_placement(
+        placement: AppliedPlacement,
+        owner: SupervisorToken,
+    ) -> Self {
+        Self(placement, owner)
     }
 
     pub fn initial_record(self) -> Record {
         Record {
+            supervisor_token: Some(self.1),
             target: self.0.target,
             placement: self.0.placement,
             admitted: true,

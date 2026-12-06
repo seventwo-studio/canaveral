@@ -422,7 +422,7 @@ fn promises_membership_recovery_and_maintenance_leave_the_deadline_unchanged() {
 #[test]
 fn unprotected_and_single_machine_workloads_are_not_armed_or_stopped() {
     for (protected, has_other_node) in [(true, false), (false, true)] {
-        let vm = TestVm::new();
+        let vm = TestVm::ordinary();
         vm.memory.start(&vm.handle).unwrap();
         let mut store = MemoryStore::default();
         for process in [1, 2] {
@@ -551,6 +551,8 @@ fn record_roundtrip_detects_torn_older_and_corrupt_state() {
         Recovery::Unavailable,
     );
     supervisor.dispatch(Event::Tick);
+    assert_eq!(vm.physical().state, VmState::Running);
+    vm.advance(6 * SECOND + PAD);
     assert_eq!(vm.physical().state, VmState::Stopped);
     assert_eq!(
         supervisor.record_request(),
@@ -860,10 +862,13 @@ fn placement_change_fences_the_old_run_before_new_admission() {
 mod sequences;
 
 fn first_placement(target: Target) -> FirstPlacement {
-    FirstPlacement::from_verified_new_placement(AppliedPlacement {
-        target,
-        placement: PLACEMENT,
-    })
+    FirstPlacement::from_verified_new_placement(
+        AppliedPlacement {
+            target,
+            placement: PLACEMENT,
+        },
+        fixture_owner(),
+    )
 }
 
 #[test]
@@ -929,7 +934,13 @@ fn file_recovery_fences_on_every_load_failure() {
         }
         let vm = TestVm::new();
         // Simulate recovery of a previously running workload.
-        vm.memory.start(&vm.handle).unwrap();
+        let scoped = vm.memory.scoped(&fixture_owner());
+        let run = scoped.start_paused(&vm.handle).unwrap();
+        let due = canaveral_vm::ContinuousInstant::from_elapsed(std::time::Duration::from_nanos(
+            5 * SECOND,
+        ));
+        scoped.arm_deadline(&run, due, 1).unwrap();
+        scoped.resume(&run).unwrap();
         let mut supervisor = open(
             &vm,
             &mut store,
@@ -939,7 +950,7 @@ fn file_recovery_fences_on_every_load_failure() {
             true,
             timeout,
         );
-        assert_eq!(vm.physical().state, VmState::Stopped);
+        assert_eq!(vm.physical().state, VmState::Running);
         assert_eq!(
             supervisor.record_request(),
             Err(Outcome::DurableStateUnavailable)
@@ -948,6 +959,8 @@ fn file_recovery_fences_on_every_load_failure() {
             supervisor.dispatch(Event::Start).outcome,
             Some(Outcome::StartRefused)
         );
+        vm.advance(6 * SECOND + PAD);
+        assert_eq!(vm.physical().state, VmState::Stopped);
     }
     assert!(matches!(store.provision(first_placement(TARGET)),
         Err(RecordError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists));
@@ -1284,4 +1297,53 @@ fn emergency_reports_driver_error_unknown_generation_and_timeout() {
         Some(EmergencyStopResult::GenerationUnknown)
     );
     assert_eq!(unresolved.stop_completed, None);
+}
+
+#[test]
+fn durable_owner_round_trips_and_legacy_record_cannot_admit() {
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("record-v3-owner.json")).unwrap();
+    let record: Record = serde_json::from_value(golden.clone()).unwrap();
+    let encoded = record.encode().unwrap();
+    assert_eq!(encoded[4], 3);
+    let restored = Record::decode(&encoded).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), golden);
+    assert!(!format!("{restored:?}").contains("00000000-0000-4000-8000-000000000001"));
+
+    let legacy = Record {
+        supervisor_token: None,
+        target: TARGET,
+        placement: PLACEMENT,
+        ..record
+    };
+    let mut legacy_bytes = legacy.encode().unwrap();
+    assert_eq!(legacy_bytes[4], 2);
+    assert!(Record::decode(&legacy_bytes)
+        .unwrap()
+        .supervisor_token
+        .is_none());
+    legacy_bytes[4] = 3;
+    assert!(matches!(
+        Record::decode(&legacy_bytes),
+        Err(RecordError::Malformed)
+    ));
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    let mut binding = binding(
+        &vm,
+        &mut store,
+        origin(8, 1),
+        true,
+        true,
+        Recovery::Restored(&legacy),
+    );
+    assert_eq!(
+        binding.record_request(),
+        Err(Outcome::DurableStateUnavailable)
+    );
+    assert_eq!(
+        binding.dispatch(Event::Start).outcome,
+        Some(Outcome::StartRefused)
+    );
+    assert_eq!(vm.physical().state, VmState::Stopped);
 }

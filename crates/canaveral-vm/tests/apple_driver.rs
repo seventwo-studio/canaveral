@@ -26,6 +26,8 @@ enum Fault {
 }
 
 struct Guest {
+    protocol_version: u16,
+    supervisor: Option<canaveral_vm::SupervisorToken>,
     run: RunRef,
     state: VmState,
     exited: bool,
@@ -52,11 +54,30 @@ impl Channel for FakeChannel {
         apple_protocol::write(&mut bytes, &frame)?;
         let frame = apple_protocol::read::<_, Request>(&bytes[..])?;
         let guest = &mut *self.0.lock().unwrap();
+        if matches!(
+            frame.message,
+            Request::Arm { .. }
+                | Request::Start { .. }
+                | Request::Pause { .. }
+                | Request::Resume { .. }
+                | Request::Stop { .. }
+        ) {
+            assert_eq!(frame.owner, guest.supervisor);
+        }
         let reply = match frame.message {
-            Request::Hello { versions } if versions.contains(&1) => Reply::Hello { version: 1 },
+            Request::Hello { versions } if versions.contains(&guest.protocol_version) => {
+                Reply::Hello {
+                    version: guest.protocol_version,
+                }
+            }
             Request::Configure {
-                run, supervised, ..
+                run,
+                supervised,
+                supervisor_verifier,
+                ..
             } if run == guest.run => {
+                assert_eq!(supervisor_verifier.is_some(), frame.owner.is_some());
+                guest.supervisor = frame.owner;
                 if let Some(gate) = guest.configure_gate.take() {
                     gate.entered.send(()).unwrap();
                     gate.resume.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -129,6 +150,7 @@ impl Channel for FakeChannel {
             &mut bytes,
             &Frame {
                 id: frame.id,
+                owner: None,
                 message: reply,
             },
         )?;
@@ -156,6 +178,7 @@ struct FakeBackend {
     cut: Arc<Mutex<Option<LaunchCut>>>,
     configure_gate: Arc<Mutex<Option<ConfigureGate>>>,
     helper_exit_unknown: bool,
+    legacy_protocol: bool,
 }
 
 impl Backend for FakeBackend {
@@ -182,6 +205,8 @@ impl Backend for FakeBackend {
     fn launch(&self, run: &RunRef, _: &Path) -> Result<Box<dyn Channel>> {
         let cut = self.cut.lock().unwrap().take();
         let guest = Guest {
+            protocol_version: if self.legacy_protocol { 1 } else { 2 },
+            supervisor: None,
             run: run.clone(),
             state: VmState::LaunchUnknown,
             exited: cut == Some(LaunchCut::AfterIdentityBeforeExec),
@@ -516,4 +541,23 @@ fn prepare_refuses_unsupported_boot_specs_and_conflicting_owners() {
             ErrorCode::InstanceOwnershipOrSpecDiffers
         ))
     );
+}
+
+#[test]
+fn protected_start_never_configures_a_legacy_helper() {
+    let mut fixture = TestFixture::new();
+    fixture.backend.legacy_protocol = true;
+    let driver = fixture.reopen();
+    let owner = canaveral_vm::SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&owner);
+    let id = Uuid::new_v4();
+    let instance = scoped.prepare(id, &fixture.spec(id)).unwrap().instance;
+    assert_eq!(
+        scoped.start_paused(&instance),
+        Err(DriverError::Refused(ErrorCode::DeadlineUnsupported))
+    );
+    let live = fixture.backend.live.lock().unwrap();
+    let guest = live.values().next().unwrap().0.lock().unwrap();
+    assert_eq!(guest.state, VmState::LaunchUnknown);
+    assert!(guest.supervisor.is_none());
 }

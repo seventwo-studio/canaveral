@@ -14,6 +14,7 @@ struct Reference: Codable, Equatable {
 
 struct Request: Codable {
     let id: UInt64
+    let owner: [UUID]?
     let message: Message
     struct Message: Codable {
         let kind: Kind
@@ -40,6 +41,7 @@ struct Request: Codable {
         let run: Reference?
         let spec: Spec?
         let supervised: Bool?
+        let supervisor_verifier: [UInt8]?
         let instant: Instant?
         let epoch: UInt64?
         let ticket: UUID?

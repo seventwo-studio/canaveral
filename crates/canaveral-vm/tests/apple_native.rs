@@ -41,7 +41,14 @@ mod native {
 
     fn call(channel: &mut dyn Channel, message: Request) -> Reply {
         let reply = channel
-            .exchange(Frame { id: 8, message }, BOUND)
+            .exchange(
+                Frame {
+                    id: 8,
+                    owner: None,
+                    message,
+                },
+                BOUND,
+            )
             .expect("fake helper reply");
         assert_eq!(reply.id, 8);
         reply.message
@@ -196,7 +203,15 @@ mod native {
     }
 
     fn respond(output: impl Write, id: u64, message: Reply) {
-        apple_protocol::write(output, &Frame { id, message }).unwrap();
+        apple_protocol::write(
+            output,
+            &Frame {
+                id,
+                owner: None,
+                message,
+            },
+        )
+        .unwrap();
     }
 
     fn next(input: impl Read) -> Frame<Request> {

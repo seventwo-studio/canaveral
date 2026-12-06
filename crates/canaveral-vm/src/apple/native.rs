@@ -630,12 +630,14 @@ impl NativeBackend {
             Frame {
                 id,
                 message: request,
+                owner: None,
             },
             RPC_BOUND,
         ) {
             Ok(Frame {
                 id: reply_id,
                 message: Reply::Ack,
+                ..
             }) if reply_id == id => {
                 let shared = SharedFifo {
                     wire: Arc::new(Mutex::new(channel)),

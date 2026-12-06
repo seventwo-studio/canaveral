@@ -196,6 +196,9 @@ pub type Result<T> = std::result::Result<T, DriverError>;
 /// fencing epoch may extend the deadline, while a lower epoch never does.
 /// Use the same host clock origin for the entire run.
 pub trait Driver: Send + Sync {
+    /// Scope a new handle to this supervisor. Preparing through it creates
+    /// a protected instance. Observation and inventory remain unrestricted.
+    fn for_supervisor(&self, owner: &SupervisorToken) -> Box<dyn Driver + '_>;
     fn probe(&self) -> Result<Probe>;
     fn list(&self) -> Result<Vec<Prepared>>;
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared>;
@@ -220,10 +223,82 @@ pub trait Driver: Send + Sync {
     fn stop_bound(&self) -> Duration;
 }
 
+/// Secret capability issued and durably held by the supervisor. Serialize
+/// only into the supervisor's private record or its private helper channel.
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SupervisorToken([Uuid; 2]);
+
+impl SupervisorToken {
+    pub fn issue() -> Self {
+        Self([Uuid::new_v4(), Uuid::new_v4()])
+    }
+
+    fn verifier(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.0[0].as_bytes());
+        hash.update(self.0[1].as_bytes());
+        hash.finalize().into()
+    }
+}
+
+impl std::fmt::Debug for SupervisorToken {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("SupervisorToken([redacted])")
+    }
+}
+
+fn authorize_supervisor(expected: Option<[u8; 32]>, owner: Option<SupervisorToken>) -> Result<()> {
+    use subtle::ConstantTimeEq;
+    match (expected, owner) {
+        (None, None) => Ok(()),
+        (Some(expected), Some(owner)) if bool::from(expected.ct_eq(&owner.verifier())) => Ok(()),
+        (Some(_), None) => Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired)),
+        _ => Err(DriverError::Refused(ErrorCode::SupervisorTokenMismatch)),
+    }
+}
+
+// Protected records use a distinct shape so a pre-ownership driver cannot
+// silently interpret them as ordinary records after a downgrade.
+#[cfg(any(target_os = "linux", target_os = "macos", feature = "testing"))]
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum OwnerFile<T> {
+    Protected { protected_owner_v1: T },
+    Ordinary(T),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", feature = "testing"))]
+impl<T> OwnerFile<T> {
+    fn new(record: T, protected: bool) -> Self {
+        if protected {
+            Self::Protected {
+                protected_owner_v1: record,
+            }
+        } else {
+            Self::Ordinary(record)
+        }
+    }
+
+    fn into_record(self, has_verifier: impl FnOnce(&T) -> bool) -> std::io::Result<T> {
+        let (record, protected) = match self {
+            Self::Protected { protected_owner_v1 } => (protected_owner_v1, true),
+            Self::Ordinary(record) => (record, false),
+        };
+        if has_verifier(&record) == protected {
+            Ok(record)
+        } else {
+            Err(std::io::ErrorKind::InvalidData.into())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ErrorCode {
+    SupervisorTokenRequired,
+    SupervisorTokenMismatch,
     BaseImageVerificationFailed,
     CgroupDelegationUnavailable,
     CgroupKillUnavailable,

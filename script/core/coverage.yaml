@@ -1088,6 +1088,40 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [supervision::sequences::generated_histories_validate_physical_runs_and_commands_without_interlocks]
+  - capabilities:
+      - trait:Driver.for_supervisor
+      - error:VmErrorCode.SupervisorTokenRequired
+      - error:VmErrorCode.SupervisorTokenMismatch
+      - feature:vm-supervised-instance-ownership
+      - feature:vm-supervised-instance-recovery
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::apple::tests::apple_owner_record_roundtrips_with_legacy_compatibility
+          - apple_driver::apple_driver_conforms
+          - contract::complete_wire_vocabulary_roundtrips
+      - job: core/vm-linux
+        tests:
+          - linux_driver::driver conformance
+          - canaveral_vm::qemu::tests::qemu_owner_record_roundtrips_with_legacy_compatibility
+  - capabilities:
+      - feature:vm-apple-supervised-protocol-v2
+    checks:
+      - job: core/vm-driver
+        tests: [contract::apple_protocol_v2_frames, apple_driver::protected_start_never_configures_a_legacy_helper]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testSharedWireFixtures
+          - CanaveralVMHelperTests::ProtocolTests.testProtectedFramesRequireNegotiatedOwnership
+  - capabilities:
+      - feature:supervisor-durable-owner-recovery
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::durable_owner_round_trips_and_legacy_record_cannot_admit
+          - supervision::file_recovery_fences_on_every_load_failure
+          - supervision::durable_request_precedes_arming_and_survives_write_then_crash
 
 unhosted:
   - capability: vm-native-kvm-boot

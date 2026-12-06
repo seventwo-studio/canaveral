@@ -2,7 +2,10 @@ use crate::{
     Command, Completion, Config, Decision, EmergencyStopResult, Event, Instant, Machine, Outcome,
     Report, Request, Store,
 };
-use canaveral_vm::{ContinuousInstant, Driver, InstanceHandle, RunRef, StopOutcome};
+use canaveral_vm::{
+    ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, RunRef, StopOutcome,
+    SupervisorToken,
+};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use uuid::Uuid;
@@ -21,6 +24,7 @@ pub struct DriverBinding<'a, D, S> {
     driver: Arc<D>,
     store: &'a mut S,
     instance: InstanceHandle,
+    owner: Option<SupervisorToken>,
     machine: Machine,
     timeout: Duration,
     offline: Option<Outcome>,
@@ -43,13 +47,16 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             return Err(Outcome::WrongTarget);
         }
         let record = if config.protected && config.has_other_node {
-            store.load().ok()
+            store.load().ok().filter(|record| {
+                record.target == config.target && record.supervisor_token.is_some()
+            })
         } else {
             None
         };
         let machine = Machine::recover(config, Instant(0), record.as_ref());
         let mut binding = Self {
             driver,
+            owner: record.as_ref().and_then(|record| record.supervisor_token),
             store,
             instance,
             machine,
@@ -235,6 +242,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             return;
         }
         if self.escalation.is_none() {
+            let owner = self.owner;
             self.escalation = self.worker(move |driver, instance| {
                 let generation = generation.or_else(|| {
                     driver
@@ -243,10 +251,14 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                         .and_then(|obs| obs.generation)
                 });
                 let stop = match generation {
-                    Some(generation) => match driver.force_stop(&RunRef {
-                        instance,
-                        generation,
-                    }) {
+                    Some(generation) => match owner
+                        .ok_or(DriverError::Refused(ErrorCode::SupervisorTokenRequired))
+                        .and_then(|owner| {
+                            driver.for_supervisor(&owner).force_stop(&RunRef {
+                                instance,
+                                generation,
+                            })
+                        }) {
                         Ok(stop) => EmergencyStopResult::Driver(stop),
                         Err(error) => EmergencyStopResult::DriverError(error),
                     },
@@ -331,16 +343,23 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         } else {
             self.timeout
         };
+        let owner = self.owner;
         self.call(timeout, move |driver, instance| {
             let run = |generation| RunRef {
                 instance: instance.clone(),
                 generation,
             };
-            match command {
-                Command::Observe => driver
+            if matches!(command, Command::Observe) {
+                return driver
                     .observe(&instance)
                     .map(Completion::Observed)
-                    .unwrap_or(Completion::Failed),
+                    .unwrap_or(Completion::Failed);
+            }
+            let Some(owner) = owner else {
+                return Completion::Failed;
+            };
+            let driver = driver.for_supervisor(&owner);
+            match command {
                 Command::StartPaused => driver
                     .start_paused(&instance)
                     .map(|run| Completion::Started(run.generation))
@@ -361,7 +380,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                     .force_stop(&run(generation))
                     .map(Completion::Stopped)
                     .unwrap_or(Completion::Failed),
-                Command::Persist | Command::EmergencyStop(_) => {
+                Command::Observe | Command::Persist | Command::EmergencyStop(_) => {
                     unreachable!("command is handled outside the driver worker")
                 }
             }
