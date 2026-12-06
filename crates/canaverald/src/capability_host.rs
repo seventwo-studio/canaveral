@@ -21,8 +21,13 @@ use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 mod lifecycle;
 mod network;
 mod rfb;
+mod ssh;
 pub(crate) use rfb::MAX_FRAME_BYTES as DISPLAY_FRAME_BYTES;
 pub use rfb::{DisplayStream, Frame as DisplayImage, RfbEndpoint, RfbProvider, RfbSocket};
+pub use ssh::{
+    SshBinding, SshCredential, SshEndpoint, SshHostKey, SshKey, SshProjectSecret, SshProvider,
+    SshSecretResolver, SshSocket,
+};
 mod providers;
 pub use lifecycle::{
     LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,

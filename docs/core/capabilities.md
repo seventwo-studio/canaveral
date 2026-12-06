@@ -407,7 +407,7 @@ mutation returns its receipt. A changed request using that number returns
 The daemon's default connector refuses with `capability_unavailable`.
 Hosted fixtures exercise the guest and host routes with child processes.
 The real VM transport, power and framebuffer bindings, mesh hop, agent-side
-display, gestures, Accessibility, Apps, SSH and RDP fallbacks, clipboard
+display, gestures, Accessibility, Apps, RDP fallback, clipboard
 and audio remain to be built. Native VM acceptance is tracked separately
 from the hosted fixtures.
 
@@ -627,3 +627,93 @@ channel rediscovery and supplies the replacement execution's path after
 Lifecycle restart. Remove the old path only after the old execution has
 ended. The SDK and dashboard must adopt the authenticated subprotocol,
 frame credit and manifest check, and input mappings above.
+
+## SSH fallback
+
+A supervisor can bind the node's SSH adapter to a lease execution running a
+standard SSH service. The API continues to use the ordinary lease capability
+routes and ordered mutation numbers. The client receives neither an SSH
+credential nor an address it can dial. An SSH binding can coexist with
+Display and Input over RFB and with the Lifecycle provider.
+
+| Capability | Operations supplied |
+| --- | --- |
+| Commands | Run, inspect stdout and stderr by byte cursor, cancel by requesting KILL and waiting for an exit report |
+| Terminal | Open an SSH PTY, read or write it, request a resize, reconnect to the same live PTY, and close |
+| Files | List, stat, read, write, upload, download, and delete over SFTP v3 when the supervisor supplies a confined workspace |
+| Other operations | Return `capability_unsupported`, including Files mkdir and all forwarding |
+
+The supervisor binds an `SshBinding` and implements `SshEndpoint::connect`
+on the lease's private attachment. The endpoint must fence the binding's
+execution ID before returning a stream. The binding supplies the destination,
+account and credential reference. Supply a new binding and execution ID
+after a restart that replaces the SSH endpoint.
+
+Credentials are Ed25519 keys. For injection the node creates an `SshKey`
+and retains its private half in memory. The supervisor receives the public
+half for first boot. For a supplied key the supervisor binds an
+`SshProjectSecret`, and the node checks that its project matches the lease
+before invoking `SshSecretResolver`. The resolver reads and decodes the
+secret from the project store. Credential material is excluded from capability
+receipts, events, problems and logs. Actual secret storage and first-boot
+injection belong to their respective packages.
+
+The driver can supply the expected Ed25519 host key from a trusted image
+manifest or supervisor observation. That key is checked during key exchange,
+before user authentication. Otherwise the first authenticated connection
+establishes a trust-on-first-use pin. Before that connection the node knows
+the lease attachment and execution identity, and has no independent proof of
+the server's host key. Later connections compare the host key to the
+execution-scoped SHA-256 pin in the supervisor's private directory. A change
+returns `ssh_host_key_changed` before authentication. Keep the pin with the
+execution record through daemon restarts.
+
+The node uses `russh` with the workspace's `ring` backend and `russh-sftp`.
+The client requires strict key exchange and offers Curve25519, Ed25519,
+AES-GCM, and no compression. The client closes the transport at rekey because
+the library exposes the server key only during the initial exchange. Reopen
+the capability channel to authenticate against the existing pin. SSH messages
+advertise a 32 KiB maximum channel packet and window, with a four-message
+channel queue. The library bounds identification lines at 255 bytes and
+accepts at most 20 preceding lines. It rejects transport packet lengths above
+256 KiB plus 33 bytes of framing and padding before allocation. SFTP permits
+one outstanding request, 64 KiB packets and handles up to 256 bytes.
+
+Secret resolution, attachment, identification and key exchange, authentication,
+channel and session requests, and each SFTP request have five-second phase
+deadlines. SSH keepalive probes run at ten-second intervals with a limit of
+two unanswered probes and a five-minute inactivity timeout. The node rechecks
+the lease before dispatch and drops the transport on lease end, revocation
+or Lifecycle transition. The SSH service and the supervisor remain responsible
+for reaping remote processes that survive a channel close.
+
+Commands and Terminal require a POSIX login shell and pass literal arguments.
+The adapter quotes the arguments and supplies only `TERM`, `LANG`, `LC_ALL`,
+and `LC_CTYPE` from the caller's environment. There are two command and two
+PTY slots. Stdout, stderr and PTY replay are bounded to 128 KiB each.
+A PTY reconnect uses a saved byte cursor on the same live capability
+channel within 30 seconds of its previous read. Command requests use
+the same scoped mutation receipts as the agent. A lost exec reply retires the
+channel and holds new command execution on that SSH provider generation.
+An uncertain command must be resolved at the execution boundary before a
+replacement command is submitted.
+
+The node validates relative SFTP paths, checks every component with `lstat`,
+and rejects visible symlinks and special files for reads and mutations. SFTP
+v3 cannot pin remote directory handles across path requests or prove a file
+has one hard link. Bind Files only for a supervisor-confined workspace
+whose account and filesystem prevent those alias and race escapes.
+Listing scans at most 1,024 entries. Two transfers can hold up to 4 MiB each.
+Uploads are staged and verified in the node, written to an exclusive sibling in
+the target, checked over the remote handle, and renamed into place. Replacement
+requires `posix-rename@openssh.com`. Downloads advertise a manifest for the
+bounded copy held by the node. Applications that edit the remote file in place
+must coordinate with the reader if they require a point-in-time copy. Staged
+remote names left by a severed connection belong to supervisor cleanup of that
+workspace.
+
+The SDK and dashboard use the existing capability advertisements, WebSocket
+requests and cursor handling. They must handle an SSH host-key refusal and
+rediscover capabilities after channel loss. The fixtures cover POSIX
+behavior. Windows OpenSSH path and process behavior is outside this adapter's
+verified scope.

@@ -1,0 +1,327 @@
+use super::{
+    contract_error, CapabilityFuture, CapabilityProvider, CapabilityResult, HostCapabilityProvider,
+    ProviderBindings,
+};
+use canaveral_capability::{
+    Advertisement, CommandId, Empty, Inspect, Limits, Operation, Reply, Request, TerminalId,
+    TerminalRead, Written,
+};
+use canaveral_domain::{ErrorCode, LeaseTarget};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::Path,
+    sync::{atomic::AtomicUsize, Arc},
+    time::Duration,
+};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+mod files;
+mod process;
+mod transport;
+
+use transport::{Connection, Pin};
+pub use transport::{
+    SshCredential, SshEndpoint, SshHostKey, SshKey, SshProjectSecret, SshSecretResolver, SshSocket,
+};
+
+const MAX_SSH_TRANSFER_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SSH_TRANSFERS: u32 = 2;
+const MAX_SSH_JOBS: u32 = 2;
+
+const PROCESS_OPERATIONS: &[Operation] = &[
+    Operation::CommandsRun,
+    Operation::CommandsInspect,
+    Operation::CommandsCancel,
+    Operation::TerminalOpen,
+    Operation::TerminalAttach,
+    Operation::TerminalResize,
+    Operation::TerminalWrite,
+    Operation::TerminalReconnect,
+    Operation::TerminalClose,
+];
+const FILE_OPERATIONS: &[Operation] = &[
+    Operation::FilesList,
+    Operation::FilesStat,
+    Operation::FilesRead,
+    Operation::FilesWrite,
+    Operation::FilesUpload,
+    Operation::FilesDownload,
+    Operation::FilesDelete,
+];
+
+/// Supervisor-supplied identity and account for a single execution.
+pub struct SshBinding {
+    pub target: LeaseTarget,
+    pub execution: Uuid,
+    pub account: String,
+    pub host_key: Option<SshHostKey>,
+    /// Enable SFTP only for a supervisor-confined workspace. The remote
+    /// filesystem must enforce the confinement independently of SFTP checks.
+    pub confined_files: bool,
+}
+
+struct Session {
+    channel: Uuid,
+    connection: Connection,
+    commands: BTreeMap<u64, process::Job>,
+    terminals: BTreeMap<u64, process::Job>,
+    files: files::Files,
+}
+
+pub struct SshProvider {
+    binding: SshBinding,
+    endpoint: Arc<dyn SshEndpoint>,
+    credential: SshCredential,
+    pin: Pin,
+    uncertainty: Arc<AtomicUsize>,
+    limits: Limits,
+    session: Mutex<Option<Session>>,
+}
+
+impl SshProvider {
+    pub fn new(
+        private_directory: &Path,
+        binding: SshBinding,
+        endpoint: Arc<dyn SshEndpoint>,
+        credential: SshCredential,
+    ) -> io::Result<Arc<Self>> {
+        if binding.execution.is_nil()
+            || binding.account.is_empty()
+            || binding.account.len() > 64
+            || !binding
+                .account
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let pin = Pin::new(private_directory, binding.execution, binding.host_key)?;
+        Ok(Arc::new(Self {
+            binding,
+            endpoint,
+            credential,
+            pin,
+            uncertainty: Arc::default(),
+            limits: Limits {
+                file_bytes: MAX_SSH_TRANSFER_BYTES,
+                transfer_bytes: MAX_SSH_TRANSFER_BYTES,
+                directory_scan_entries: 1024,
+                concurrent_transfers: MAX_SSH_TRANSFERS,
+                concurrent_commands: MAX_SSH_JOBS,
+                concurrent_terminals: MAX_SSH_JOBS,
+                env_entries: 4,
+                ..Limits::default()
+            },
+            session: Mutex::new(None),
+        }))
+    }
+
+    fn operations(&self) -> impl Iterator<Item = Operation> + '_ {
+        let files = if self.binding.confined_files {
+            FILE_OPERATIONS
+        } else {
+            &[]
+        };
+        PROCESS_OPERATIONS.iter().chain(files).copied()
+    }
+
+    pub fn bind(self: &Arc<Self>, bindings: &mut ProviderBindings) {
+        for operation in self.operations() {
+            bindings.bind(operation, Some(CapabilityProvider::Host(self.clone())));
+        }
+    }
+
+    async fn dispatch(&self, session: &mut Session, request: Request) -> CapabilityResult<Reply> {
+        use Operation::*;
+        let reply = match request.operation {
+            CommandsRun => {
+                if session.commands.len() >= self.limits.concurrent_commands as usize {
+                    let finished = session
+                        .commands
+                        .iter()
+                        .find(|(_, job)| job.finished())
+                        .map(|(&id, _)| id);
+                    session
+                        .commands
+                        .remove(&finished.ok_or(ErrorCode::CapabilityLimitExceeded)?);
+                }
+                let id = mutation(&request)?;
+                let spec = request.args().map_err(contract_error)?;
+                let job = process::Job::open(
+                    &session.connection,
+                    spec,
+                    None,
+                    &self.limits,
+                    Some(self.uncertainty.clone()),
+                )
+                .await?;
+                session.commands.insert(id, job);
+                Reply::from_result(Ok(CommandId { command: id }))
+            }
+            CommandsInspect => {
+                let args: Inspect = request.args().map_err(contract_error)?;
+                let job = session
+                    .commands
+                    .get(&args.command)
+                    .ok_or(ErrorCode::CapabilityNotFound)?;
+                Reply::from_result(Ok(job.inspect(
+                    args.stdout,
+                    args.stderr,
+                    self.limits.chunk_bytes,
+                )?))
+            }
+            CommandsCancel => {
+                let args: CommandId = request.args().map_err(contract_error)?;
+                let job = session
+                    .commands
+                    .get(&args.command)
+                    .ok_or(ErrorCode::CapabilityNotFound)?;
+                job.cancel().await?;
+                Reply::from_result(Ok(Empty {}))
+            }
+            TerminalOpen => {
+                if session.terminals.len() >= self.limits.concurrent_terminals as usize {
+                    return Err(ErrorCode::CapabilityLimitExceeded);
+                }
+                let id = mutation(&request)?;
+                let args: canaveral_capability::TerminalOpen =
+                    request.args().map_err(contract_error)?;
+                let job = process::Job::open(
+                    &session.connection,
+                    args.process,
+                    Some((args.rows, args.cols)),
+                    &self.limits,
+                    None,
+                )
+                .await?;
+                session.terminals.insert(id, job);
+                Reply::from_result(Ok(TerminalId { session: id }))
+            }
+            TerminalAttach | TerminalReconnect => {
+                let args: TerminalRead = request.args().map_err(contract_error)?;
+                let job = session
+                    .terminals
+                    .get_mut(&args.session)
+                    .ok_or(ErrorCode::CapabilityNotFound)?;
+                let reconnect = (request.operation == TerminalReconnect)
+                    .then(|| Duration::from_millis(self.limits.reconnect_ms.into()));
+                Reply::from_result(Ok(job.attach(
+                    args.cursor,
+                    self.limits.chunk_bytes,
+                    reconnect,
+                )?))
+            }
+            TerminalResize => {
+                let args: canaveral_capability::TerminalResize =
+                    request.args().map_err(contract_error)?;
+                let job = session
+                    .terminals
+                    .get(&args.session)
+                    .ok_or(ErrorCode::CapabilityNotFound)?;
+                job.resize(args.rows, args.cols).await?;
+                Reply::from_result(Ok(Empty {}))
+            }
+            TerminalWrite => {
+                let args: canaveral_capability::TerminalWrite =
+                    request.args().map_err(contract_error)?;
+                let job = session
+                    .terminals
+                    .get(&args.session)
+                    .ok_or(ErrorCode::CapabilityNotFound)?;
+                let data = args.data.into_vec();
+                let bytes = data.len() as u32;
+                job.write(data).await?;
+                Reply::from_result(Ok(Written { bytes }))
+            }
+            TerminalClose => {
+                let args: TerminalId = request.args().map_err(contract_error)?;
+                let job = session
+                    .terminals
+                    .remove(&args.session)
+                    .ok_or(ErrorCode::CapabilityNotFound)?;
+                job.close().await?;
+                Reply::from_result(Ok(Empty {}))
+            }
+            _ => {
+                session
+                    .files
+                    .invoke(&session.connection, request, &self.limits)
+                    .await?
+            }
+        };
+        Ok(reply)
+    }
+}
+
+fn mutation(request: &Request) -> CapabilityResult<u64> {
+    request
+        .mutation
+        .filter(|id| *id != 0)
+        .ok_or(ErrorCode::InvalidRequest)
+}
+
+impl HostCapabilityProvider for SshProvider {
+    fn advertisement(&self, target: LeaseTarget) -> Advertisement {
+        Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: self
+                .operations()
+                .filter(|_| target == self.binding.target)
+                .collect(),
+            limits: self.limits.clone(),
+        }
+    }
+
+    fn invoke(
+        &self,
+        target: LeaseTarget,
+        channel: Uuid,
+        request: Request,
+    ) -> CapabilityFuture<'_, Reply> {
+        Box::pin(async move {
+            if target != self.binding.target || !self.operations().any(|op| op == request.operation)
+            {
+                return Err(ErrorCode::CapabilityUnsupported);
+            }
+            let mut slot = self.session.lock().await;
+            if slot.is_none() {
+                let key = self.credential.key(target).await?;
+                let connection = Connection::connect(
+                    &*self.endpoint,
+                    target,
+                    self.binding.execution,
+                    &self.pin,
+                    &self.binding.account,
+                    key,
+                )
+                .await?;
+                *slot = Some(Session {
+                    channel,
+                    connection,
+                    commands: BTreeMap::new(),
+                    terminals: BTreeMap::new(),
+                    files: files::Files::default(),
+                });
+            }
+            let session = slot.as_mut().ok_or(ErrorCode::Internal)?;
+            if session.channel != channel || session.connection.handle.is_closed() {
+                return Err(ErrorCode::CapabilityChannelLost);
+            }
+            self.dispatch(session, request).await
+        })
+    }
+
+    fn disconnected(&self, target: LeaseTarget, channel: Uuid) -> CapabilityFuture<'_, ()> {
+        Box::pin(async move {
+            if target == self.binding.target {
+                self.session
+                    .lock()
+                    .await
+                    .take_if(|session| session.channel == channel);
+            }
+            Ok(())
+        })
+    }
+}

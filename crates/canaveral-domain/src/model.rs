@@ -815,6 +815,7 @@ errors! {
     CapabilityCancelled => ("cancelled", 409, "Capability operation cancelled"),
     CapabilityDeadlineExceeded => ("deadline_exceeded", 504, "Capability deadline exceeded"),
     CapabilityIo => ("io", 502, "Target capability I/O failed"),
+    CapabilitySshHostKeyChanged => ("ssh_host_key_changed", 502, "SSH host key changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
 }

@@ -1474,6 +1474,55 @@ coverage:
           - canaverald::capability_host::rfb::tests::input_budget_refuses_excess_and_refills_once_per_second
           - http::capability_routes::rfb::display_credit_controls_reads_and_input_reaches_only_the_bound_endpoint
   - capabilities:
+      - trait:SshEndpoint.connect
+      - error:ssh_host_key_changed
+      - feature:ssh-execution-host-key-and-private-attachment
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_is_held
+          - http::capability_routes::ssh::ssh_rekey_closes_the_unverified_transport
+          - http::capability_routes::ssh::ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin
+          - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
+  - capabilities:
+      - trait:SshSecretResolver.resolve
+      - feature:ssh-scoped-ed25519-credentials
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::ssh::transport::tests::injected_keys_are_fresh_and_expose_only_the_public_half
+          - http::capability_routes::ssh::ssh_project_secret_stays_out_of_captured_logs_and_responses
+          - http::capability_routes::ssh::ssh_and_rfb_share_lifecycle_binding_and_restart_fences_old_channels
+  - capabilities:
+      - feature:ssh-command-and-terminal-replay
+      - feature:ssh-command-uncertainty
+      - feature:ssh-live-lease-and-lifecycle-teardown
+      - feature:ssh-output-backpressure
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_commands_terminal_replay_exit_and_cancel_over_loopback
+          - http::capability_routes::ssh::ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_is_held
+          - http::capability_routes::ssh::ssh_output_flood_is_bounded_and_lease_end_closes_the_transport
+          - http::capability_routes::ssh::ssh_revocation_interrupts_a_command_waiting_for_its_exec_reply
+          - http::capability_routes::ssh::ssh_and_rfb_share_lifecycle_binding_and_restart_fences_old_channels
+          - canaverald::capability_host::heartbeat_tests::host_call_queued_before_revocation_never_reaches_the_provider
+          - canaverald::capability_host::ssh::process::tests::command_output_exhaustion_caps_memory_and_terminal_replay_keeps_the_tail
+  - capabilities:
+      - feature:ssh-bounded-phases-and-parsing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::ssh::transport::tests::oversized_ssh_banner_and_packet_are_refused_without_waiting_for_more_bytes
+          - canaverald::capability_host::ssh::transport::tests::attachment_identification_and_key_exchange_stalls_time_out
+          - http::capability_routes::ssh::ssh_auth_channel_open_and_subsystem_phases_have_deadlines
+  - capabilities:
+      - feature:ssh-confined-sftp-integrity
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_sftp_pages_files_transfers_and_symlink_refusals_over_unix
+  - capabilities:
       - trait:TargetConnector.lifecycle
       - trait:CapabilityHop.invoke_lifecycle
       - trait:LifecycleDriver.status

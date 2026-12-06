@@ -53,6 +53,8 @@ jobs:
         env:
           CANAVERAL_RFB_QEMU_REQUIRED: '1'
         run: cargo test -p canaverald --locked --test http display_qemu_software_smoke -- --nocapture
+      - name: Probe unprivileged OpenSSH
+        run: cargo test -p canaverald --locked --test http ssh_openssh_unprivileged_smoke -- --nocapture
       - name: Check the daemon with an embedded dashboard fixture
         env:
           CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard

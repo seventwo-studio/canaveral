@@ -2989,7 +2989,7 @@ components:
               - {$ref: '#/components/schemas/Problem'}
               - properties:
                   status: {const: 502}
-                  code: {enum: [io]}
+                  code: {enum: [io, ssh_host_key_changed]}
     Problem504:
       description: Capability deadline exceeded
       content:
@@ -3623,6 +3623,7 @@ components:
         - capability_busy
         - capability_lease_ended
         - capability_channel_lost
+        - ssh_host_key_changed
         - invalid_path
         - permission_denied
         - conflict

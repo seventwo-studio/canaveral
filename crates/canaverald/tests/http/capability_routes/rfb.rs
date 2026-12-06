@@ -134,16 +134,16 @@ async fn run_screen(
     }
 }
 
-struct Scripted {
+pub(super) struct Scripted {
     screen: watch::Sender<Screen>,
     events: mpsc::UnboundedReceiver<Received>,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     task: JoinHandle<()>,
     _root: tempfile::TempDir,
 }
 
 impl Scripted {
-    fn new(width: u16, height: u16) -> Self {
+    pub(super) fn new(width: u16, height: u16) -> Self {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o700)).unwrap();
         let path = root.path().join("rfb");
@@ -369,7 +369,7 @@ impl Desktop {
     }
 }
 
-async fn open_view(h: &Harness<'_>, mutation: u64) -> cap::ViewId {
+pub(super) async fn open_view(h: &Harness<'_>, mutation: u64) -> cap::ViewId {
     let request = cap::Request::new(
         cap::Operation::DisplayOpen,
         Some(mutation),
@@ -401,7 +401,7 @@ async fn open_view(h: &Harness<'_>, mutation: u64) -> cap::ViewId {
     serde_json::from_slice(&reply.bytes).unwrap()
 }
 
-async fn open_stream(h: &Harness<'_>, view: u64, cursor: u64) -> Socket {
+pub(super) async fn open_stream(h: &Harness<'_>, view: u64, cursor: u64) -> Socket {
     let mut socket = ws_protocol(h.server, &h.base, &h.key, SUBPROTOCOL)
         .await
         .unwrap();
@@ -428,7 +428,7 @@ async fn open_stream(h: &Harness<'_>, view: u64, cursor: u64) -> Socket {
     socket
 }
 
-async fn event(socket: &mut Socket) -> Value {
+pub(super) async fn event(socket: &mut Socket) -> Value {
     let Message::Text(text) = next_network(socket).await else {
         panic!("expected Display event")
     };
@@ -446,11 +446,11 @@ async fn event(socket: &mut Socket) -> Value {
     value
 }
 
-async fn credit(socket: &mut Socket) {
+pub(super) async fn credit(socket: &mut Socket) {
     send_network(socket, json!({"type":"credit", "bytes": FRAME_WINDOW})).await;
 }
 
-async fn frame(socket: &mut Socket) -> cap::DisplayFrame {
+pub(super) async fn frame(socket: &mut Socket) -> cap::DisplayFrame {
     let meta = event(socket).await;
     assert_eq!(meta["type"], "frame");
     let descriptor: cap::DisplayFrame = serde_json::from_value(meta["frame"].clone()).unwrap();
