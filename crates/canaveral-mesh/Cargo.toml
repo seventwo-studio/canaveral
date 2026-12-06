@@ -7,6 +7,7 @@ publish = false
 
 [features]
 linux-wire-tests = []
+macos-wire-tests = []
 
 [dependencies]
 crc32fast = "1"
@@ -15,5 +16,8 @@ serde_json.workspace = true
 tempfile = "3"
 uuid.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 libc = "0.2"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+gotatun = { version = "=0.10.3", default-features = false, features = ["ring"] }

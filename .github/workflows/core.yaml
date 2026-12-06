@@ -122,5 +122,30 @@ jobs:
       - run: bash script/test_mesh_linux.sh
       - run: node script/core/check-coverage.mjs --job core/linux-mesh-wire
 
+  macos-mesh-wire:
+    name: macOS mesh wire
+    runs-on: macos-15
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-mesh-wire-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo test -p canaveral-mesh --lib --locked
+      - run: bash script/test_mesh_macos.sh
+      - run: node script/core/check-coverage.mjs --job core/macos-mesh-wire
+
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.

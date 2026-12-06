@@ -1,0 +1,783 @@
+#![allow(unsafe_code)]
+
+use super::{invalid, wire::MTU, OverlayPrefix};
+use crate::Tick;
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::mem::{offset_of, size_of};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
+use uuid::Uuid;
+
+// Darwin sys/sockio.h and net/route.h.
+const fn write_ioctl<T>(number: u8) -> libc::c_ulong {
+    0x8000_0000
+        | ((size_of::<T>() as libc::c_ulong) << 16)
+        | (b'i' as libc::c_ulong) << 8
+        | number as libc::c_ulong
+}
+const SIOCGIFFLAGS: libc::c_ulong = 0xc020_6911;
+const RTM_ADD: u8 = 1;
+const RTM_DELETE: u8 = 2;
+const RTM_GET: u8 = 4;
+const RTF_UP: i32 = 1;
+const RTF_GATEWAY: i32 = 2;
+const RTF_HOST: i32 = 4;
+const RTF_REJECT: i32 = 8;
+const RTF_STATIC: i32 = 0x800;
+const RTF_BLACKHOLE: i32 = 0x1000;
+const RTF_IFSCOPE: i32 = 0x100_0000;
+const RTA_DST: i32 = 1;
+const RTA_GATEWAY: i32 = 2;
+const RTA_NETMASK: i32 = 4;
+const RTA_IFP: i32 = 16;
+const RTA_IFA: i32 = 32;
+
+// Darwin broadcasts ordinary routing replies. PID and sequence must identify
+// one request across all routing sockets in the process.
+static ROUTE_SEQUENCE: AtomicI32 = AtomicI32::new(0);
+
+#[repr(C)]
+struct Timebase {
+    numer: u32,
+    denom: u32,
+}
+
+unsafe extern "C" {
+    fn mach_continuous_time() -> u64;
+    fn mach_timebase_info(info: *mut Timebase) -> i32;
+}
+
+pub(super) fn clock_parameters() -> io::Result<(Uuid, u32, u32)> {
+    let mut timebase = Timebase { numer: 0, denom: 0 };
+    // SAFETY: Mach writes to the initialized timebase struct.
+    if unsafe { mach_timebase_info(&mut timebase) } != 0
+        || timebase.numer == 0
+        || timebase.denom == 0
+    {
+        return Err(io::Error::other("read mach continuous clock timebase"));
+    }
+    let mut bytes = [0u8; 64];
+    let mut len = bytes.len();
+    // SAFETY: This reads the boot UUID into the bounded writable buffer.
+    result(unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    })?;
+    let uuid = CStr::from_bytes_until_nul(&bytes[..len.min(bytes.len())])
+        .ok()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Uuid>().ok())
+        .filter(|value| !value.is_nil())
+        .ok_or_else(|| invalid("invalid macOS boot session UUID"))?;
+    Ok((uuid, timebase.numer, timebase.denom))
+}
+
+pub(super) fn continuous(numer: u32, denom: u32) -> Tick {
+    // SAFETY: This clock has no pointers or mutable state.
+    let now = u128::from(unsafe { mach_continuous_time() });
+    u64::try_from(now * u128::from(numer) / u128::from(denom)).map_or(Tick::MAX, Tick::from_nanos)
+}
+
+fn result(value: libc::c_int) -> io::Result<libc::c_int> {
+    if value < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(value)
+    }
+}
+
+fn socket(domain: libc::c_int, kind: libc::c_int, protocol: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: The newly allocated descriptor is owned here, even on a later error.
+    let fd = unsafe { OwnedFd::from_raw_fd(result(libc::socket(domain, kind, protocol))?) };
+    result(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    Ok(fd)
+}
+
+fn ioctl<T>(fd: &impl AsRawFd, cmd: libc::c_ulong, object: &mut T) -> io::Result<()> {
+    // SAFETY: Each private caller pairs the Darwin request with its ABI struct.
+    result(unsafe { libc::ioctl(fd.as_raw_fd(), cmd, ptr::from_mut(object)) }).map(|_| ())
+}
+
+fn sockopt<T>(fd: &impl AsRawFd, level: i32, name: i32, value: &T) -> io::Result<()> {
+    // SAFETY: The option receives the bytes of its ABI value during this call.
+    result(unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            level,
+            name,
+            ptr::from_ref(value).cast(),
+            size_of::<T>() as _,
+        )
+    })
+    .map(|_| ())
+}
+
+fn name_field<const N: usize>(name: &CStr) -> io::Result<[libc::c_char; N]> {
+    let bytes = name.to_bytes_with_nul();
+    if bytes.len() > N {
+        return Err(invalid("macOS interface or control name is too long"));
+    }
+    let mut field = [0; N];
+    for (out, byte) in field.iter_mut().zip(bytes) {
+        *out = *byte as libc::c_char;
+    }
+    Ok(field)
+}
+
+pub(super) fn interface_index(name: &CStr) -> io::Result<u16> {
+    // SAFETY: CStr is nul-terminated.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u16::try_from(index).map_err(|_| invalid("macOS interface index is out of range"))
+}
+
+pub(super) fn network_step<T>(
+    operation: &str,
+    interface: &str,
+    destination: impl std::fmt::Display,
+    run: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let result = run();
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    if std::env::var_os("MESH_MACOS_HOSTED").is_some() {
+        match &result {
+            Ok(_) => eprintln!("STEP {operation} interface={interface} destination={destination} errno=0"),
+            Err(error) => eprintln!("STEP {operation} interface={interface} destination={destination} errno={:?} error={error}", error.raw_os_error()),
+        }
+    }
+    result.map_err(|error| {
+        let errno = error
+            .raw_os_error()
+            .map_or_else(|| "-".to_owned(), |value| value.to_string());
+        let detail = format!(
+            "{operation} interface={interface} destination={destination} errno={errno}: {error}"
+        );
+        io::Error::new(error.kind(), detail)
+    })
+}
+
+pub(super) fn bind_udp(address: SocketAddr, index: u16) -> io::Result<UdpSocket> {
+    let interface = format!("ifindex {index}");
+    let socket = network_step("UDP bind", &interface, address, || UdpSocket::bind(address))?;
+    let (level, option) = if address.is_ipv4() {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    };
+    network_step("UDP bind to interface", &interface, address, || {
+        sockopt(&socket, level, option, &u32::from(index))
+    })?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+pub(super) struct Tunnel {
+    file: File,
+    name: CString,
+    index: u16,
+    local: Vec<IpAddr>,
+}
+
+impl Tunnel {
+    pub fn open() -> io::Result<Self> {
+        let fd = socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL)?;
+        // SAFETY: Zero initializes these C request structs, including reserved fields.
+        let mut ctl = unsafe { std::mem::zeroed::<libc::ctl_info>() };
+        ctl.ctl_name = name_field(c"com.apple.net.utun_control")?;
+        ioctl(&fd, libc::CTLIOCGINFO, &mut ctl)?;
+        let mut address = unsafe { std::mem::zeroed::<libc::sockaddr_ctl>() };
+        address.sc_len = size_of::<libc::sockaddr_ctl>() as u8;
+        address.sc_family = libc::AF_SYSTEM as u8;
+        address.ss_sysaddr = libc::AF_SYS_CONTROL as u16;
+        address.sc_id = ctl.ctl_id;
+        // A zero unit lets the kernel allocate a new device. Never reopen by name.
+        result(unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                ptr::from_ref(&address).cast(),
+                u32::from(address.sc_len),
+            )
+        })?;
+        let mut name = [0u8; libc::IFNAMSIZ];
+        let mut len = name.len() as libc::socklen_t;
+        result(unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SYSPROTO_CONTROL,
+                libc::UTUN_OPT_IFNAME,
+                name.as_mut_ptr().cast(),
+                &mut len,
+            )
+        })?;
+        let name = CStr::from_bytes_until_nul(&name[..(len as usize).min(name.len())])
+            .ok()
+            .filter(|name| {
+                name.to_bytes().strip_prefix(b"utun").is_some_and(|number| {
+                    !number.is_empty() && number.iter().all(u8::is_ascii_digit)
+                })
+            })
+            .ok_or_else(|| invalid("kernel returned an invalid utun name"))?
+            .to_owned();
+        let index = interface_index(&name)?;
+        result(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) })?;
+        let tunnel = Self {
+            file: fd.into(),
+            name,
+            index,
+            local: Vec::new(),
+        };
+        let control = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
+        let mut request = tunnel.ifreq()?;
+        request.ifr_ifru.ifru_mtu = MTU as libc::c_int;
+        ioctl(&control, write_ioctl::<libc::ifreq>(52), &mut request)?;
+        Ok(tunnel)
+    }
+
+    fn ifreq(&self) -> io::Result<libc::ifreq> {
+        if interface_index(&self.name)? != self.index {
+            return Err(invalid("owned utun interface changed"));
+        }
+        let mut request = unsafe { std::mem::zeroed::<libc::ifreq>() };
+        request.ifr_name = name_field(&self.name)?;
+        Ok(request)
+    }
+
+    pub fn add_address(&mut self, address: IpAddr) -> io::Result<()> {
+        network_step("SIOCAIFADDR", &self.name.to_string_lossy(), address, || {
+            self.assign_address(address)
+        })?;
+        self.local.push(address);
+        Ok(())
+    }
+
+    fn assign_address(&self, address: IpAddr) -> io::Result<()> {
+        self.ifreq()?;
+        match address {
+            IpAddr::V4(address) => {
+                let control = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
+                let mut request = unsafe { std::mem::zeroed::<libc::ifaliasreq>() };
+                request.ifra_name = name_field(&self.name)?;
+                for (field, ip) in [
+                    (&mut request.ifra_addr, address),
+                    (&mut request.ifra_broadaddr, address),
+                    (&mut request.ifra_mask, Ipv4Addr::BROADCAST),
+                ] {
+                    // SAFETY: Darwin sockaddr and sockaddr_in are both 16 bytes.
+                    *field =
+                        unsafe { std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(v4(ip)) };
+                }
+                ioctl(&control, write_ioctl::<libc::ifaliasreq>(26), &mut request)
+            }
+            IpAddr::V6(address) => {
+                let control = socket(libc::AF_INET6, libc::SOCK_DGRAM, 0)?;
+                let mut request = unsafe { std::mem::zeroed::<In6AliasReq>() };
+                request.name = name_field(&self.name)?;
+                request.address = v6(address);
+                request.destination = v6(address);
+                request.mask = v6(Ipv6Addr::from(u128::MAX));
+                request.flags = 0x20; // IN6_IFF_NODAD for assigned point-to-point hosts.
+                request.valid = u32::MAX;
+                request.preferred = u32::MAX;
+                ioctl(&control, write_ioctl::<In6AliasReq>(26), &mut request)
+            }
+        }
+    }
+
+    pub fn up(&self) -> io::Result<()> {
+        network_step("SIOCSIFFLAGS up", &self.name.to_string_lossy(), "-", || {
+            self.set_up()
+        })
+    }
+
+    fn set_up(&self) -> io::Result<()> {
+        let control = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
+        let mut request = self.ifreq()?;
+        ioctl(&control, SIOCGIFFLAGS, &mut request)?;
+        // SAFETY: SIOCGIFFLAGS returns the flags field of the union.
+        request.ifr_ifru.ifru_flags = unsafe { request.ifr_ifru.ifru_flags } | libc::IFF_UP as i16;
+        ioctl(&control, write_ioctl::<libc::ifreq>(16), &mut request)
+    }
+
+    pub fn name(&self) -> &CStr {
+        &self.name
+    }
+
+    pub fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.file.read(bytes)
+    }
+
+    pub fn write(&mut self, packet: &[u8]) -> io::Result<usize> {
+        let version = packet.first().map(|byte| byte >> 4);
+        let family = match version {
+            Some(4) => libc::AF_INET,
+            Some(6) => libc::AF_INET6,
+            _ => return Err(invalid("invalid IP packet passed to utun")),
+        };
+        let mut frame = [0u8; MTU + 4];
+        frame[..4].copy_from_slice(&family.to_be_bytes());
+        frame[4..4 + packet.len()].copy_from_slice(packet);
+        self.file.write(&frame[..4 + packet.len()])
+    }
+}
+
+#[repr(C)]
+struct In6AliasReq {
+    name: [libc::c_char; libc::IFNAMSIZ],
+    address: libc::sockaddr_in6,
+    destination: libc::sockaddr_in6,
+    mask: libc::sockaddr_in6,
+    flags: i32,
+    expire: libc::time_t,
+    preferred_until: libc::time_t,
+    valid: u32,
+    preferred: u32,
+}
+
+fn v4(address: Ipv4Addr) -> libc::sockaddr_in {
+    libc::sockaddr_in {
+        sin_len: size_of::<libc::sockaddr_in>() as u8,
+        sin_family: libc::AF_INET as u8,
+        sin_port: 0,
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(address.octets()),
+        },
+        sin_zero: [0; 8],
+    }
+}
+
+fn v6(address: Ipv6Addr) -> libc::sockaddr_in6 {
+    libc::sockaddr_in6 {
+        sin6_len: size_of::<libc::sockaddr_in6>() as u8,
+        sin6_family: libc::AF_INET6 as u8,
+        sin6_port: 0,
+        sin6_flowinfo: 0,
+        sin6_addr: libc::in6_addr {
+            s6_addr: address.octets(),
+        },
+        sin6_scope_id: 0,
+    }
+}
+
+fn sockaddr(address: IpAddr) -> Vec<u8> {
+    match address {
+        IpAddr::V4(address) => {
+            let mut out = vec![0; size_of::<libc::sockaddr_in>()];
+            out[0] = out.len() as u8;
+            out[1] = libc::AF_INET as u8;
+            out[4..8].copy_from_slice(&address.octets());
+            out
+        }
+        IpAddr::V6(address) => {
+            let mut out = vec![0; size_of::<libc::sockaddr_in6>()];
+            out[0] = out.len() as u8;
+            out[1] = libc::AF_INET6 as u8;
+            out[8..24].copy_from_slice(&address.octets());
+            out
+        }
+    }
+}
+
+fn link_address(tunnel: &Tunnel) -> Vec<u8> {
+    let name = tunnel.name.to_bytes();
+    let mut address = vec![0; (8 + name.len()).max(size_of::<libc::sockaddr_dl>())];
+    address[0] = address.len() as u8;
+    address[1] = libc::AF_LINK as u8;
+    address[2..4].copy_from_slice(&tunnel.index.to_ne_bytes());
+    address[5] = name.len() as u8;
+    address[8..8 + name.len()].copy_from_slice(name);
+    address
+}
+
+const HEADER: usize = size_of::<libc::rt_msghdr>();
+const VERSION: usize = offset_of!(libc::rt_msghdr, rtm_version);
+const TYPE: usize = offset_of!(libc::rt_msghdr, rtm_type);
+const INDEX: usize = offset_of!(libc::rt_msghdr, rtm_index);
+const FLAGS: usize = offset_of!(libc::rt_msghdr, rtm_flags);
+const ADDRS: usize = offset_of!(libc::rt_msghdr, rtm_addrs);
+const PID: usize = offset_of!(libc::rt_msghdr, rtm_pid);
+const SEQ: usize = offset_of!(libc::rt_msghdr, rtm_seq);
+const ERRNO: usize = offset_of!(libc::rt_msghdr, rtm_errno);
+const EXPIRE: usize =
+    offset_of!(libc::rt_msghdr, rtm_rmx) + offset_of!(libc::rt_metrics, rmx_expire);
+
+fn i32_at(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn aligned(length: usize) -> usize {
+    // Darwin rounds routing sockaddrs to 32-bit boundaries, even on LP64.
+    length.max(1).next_multiple_of(4)
+}
+
+#[derive(Debug)]
+struct Route {
+    flags: i32,
+    index: u16,
+    destination: IpAddr,
+    mask: Option<u8>,
+    expires: i32,
+}
+
+impl Route {
+    fn reject_covers(&self, prefix: OverlayPrefix, loopback: u16) -> bool {
+        self.flags & (RTF_REJECT | RTF_BLACKHOLE) != 0
+            && self.flags & (RTF_UP | RTF_STATIC) == (RTF_UP | RTF_STATIC)
+            && self.expires == 0
+            && self.flags & (RTF_HOST | RTF_IFSCOPE) == 0
+            && self.index == loopback
+            && self.destination == prefix.network
+            && self.mask == Some(prefix.length)
+    }
+
+    fn host_on(&self, address: IpAddr, tunnel: &Tunnel) -> bool {
+        self.flags & RTF_HOST != 0
+            && self.flags & (RTF_REJECT | RTF_BLACKHOLE | RTF_GATEWAY) == 0
+            && self.index == tunnel.index
+            && self.destination == address
+    }
+}
+
+fn parse_route(bytes: &[u8]) -> io::Result<Route> {
+    let mut addresses = bytes
+        .get(HEADER..)
+        .ok_or_else(|| invalid("short PF_ROUTE message"))?;
+    let bits = i32_at(bytes, ADDRS);
+    let mut destination = None;
+    let mut mask = None;
+    for slot in 0..libc::RTAX_MAX {
+        let bit = 1 << slot;
+        if bits & bit == 0 {
+            continue;
+        }
+        let len = usize::from(
+            *addresses
+                .first()
+                .ok_or_else(|| invalid("missing route sockaddr"))?,
+        );
+        let field = addresses
+            .get(..len)
+            .ok_or_else(|| invalid("short route sockaddr"))?;
+        match bit {
+            RTA_DST => {
+                destination = match field.get(1).copied().map(i32::from) {
+                    Some(libc::AF_INET) => field
+                        .get(4..8)
+                        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+                        .map(IpAddr::from),
+                    Some(libc::AF_INET6) => field
+                        .get(8..24)
+                        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+                        .map(IpAddr::from),
+                    _ => None,
+                }
+            }
+            RTA_NETMASK => {
+                let (offset, width) = if destination.is_some_and(|ip| ip.is_ipv4()) {
+                    (4, 4)
+                } else {
+                    (8, 16)
+                };
+                let mut value = [0u8; 16];
+                for (input, output) in field.iter().skip(offset).zip(&mut value[..width]) {
+                    *output = *input;
+                }
+                let value = u128::from_be_bytes(value);
+                let length = value.leading_ones();
+                if value.count_ones() != length {
+                    return Err(invalid("noncontiguous native route mask"));
+                }
+                mask = Some(length as u8);
+            }
+            _ => {}
+        }
+        // XNU pads between addresses but may omit padding on the last one.
+        if bits >> (slot + 1) != 0 {
+            addresses = addresses
+                .get(aligned(len)..)
+                .ok_or_else(|| invalid("short route alignment"))?;
+        }
+    }
+    Ok(Route {
+        flags: i32_at(bytes, FLAGS),
+        index: u16::from_ne_bytes(bytes[INDEX..INDEX + 2].try_into().unwrap()),
+        destination: destination
+            .ok_or_else(|| invalid("missing IPv4 or IPv6 route destination"))?,
+        mask,
+        expires: i32_at(bytes, EXPIRE),
+    })
+}
+
+fn append_host_route_addresses(bytes: &mut Vec<u8>, link: &[u8], local: Option<IpAddr>) -> i32 {
+    // XNU first resolves an ifaddr from the destination and gateway. It
+    // applies RTA_IFP only after the scoped lookup has succeeded. An AF_LINK
+    // gateway can resolve to the unscoped reject route instead of this utun.
+    let local_address = local.map(sockaddr);
+    let gateway = local_address.as_deref().unwrap_or(link);
+    for address in [Some(gateway), Some(link), local_address.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        bytes.extend(address);
+        bytes.resize(bytes.len() + aligned(address.len()) - address.len(), 0);
+    }
+    RTA_GATEWAY | RTA_IFP | if local.is_some() { RTA_IFA } else { 0 }
+}
+
+pub(super) struct RoutingSocket {
+    file: File,
+    scoped: bool,
+}
+
+impl RoutingSocket {
+    pub fn open() -> io::Result<Self> {
+        let fd = socket(libc::PF_ROUTE, libc::SOCK_RAW, 0)?;
+        let timeout = libc::timeval {
+            tv_sec: 1,
+            tv_usec: 0,
+        };
+        sockopt(&fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &timeout)?;
+        sockopt(&fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, &timeout)?;
+        Ok(Self {
+            file: fd.into(),
+            scoped: false,
+        })
+    }
+
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    pub fn scope_for_fixture(&mut self) {
+        self.scoped = true;
+    }
+
+    pub fn verify_guard(&mut self, address: IpAddr, prefix: OverlayPrefix) -> io::Result<()> {
+        // On the shared runner another fixture instance can hold the address
+        // locally. Its interface scope keeps the host routes separate.
+        let target = if self.scoped { prefix.network } else { address };
+        let response = self.request(RTM_GET, target, None)?;
+        let route = parse_route(&response)?;
+        network_step(
+            "verify persistent overlay reject route",
+            "lo0",
+            target,
+            || {
+                let loopback = interface_index(c"lo0")?;
+                if !route.reject_covers(prefix, loopback) {
+                    return Err(io::Error::other(format!(
+                    "expected unscoped static reject or blackhole on lo0 (index {loopback}) for {prefix:?}; got {route:?}"
+                )));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub fn verify_host(&mut self, tunnel: &Tunnel, address: IpAddr) -> io::Result<()> {
+        tunnel.ifreq()?;
+        let route = self.request(RTM_GET, address, self.scoped.then_some(tunnel))?;
+        network_step(
+            "verify host route",
+            &tunnel.name.to_string_lossy(),
+            address,
+            || {
+                let route = parse_route(&route)?;
+                if !route.host_on(address, tunnel)
+                    || self.scoped != (route.flags & RTF_IFSCOPE != 0)
+                {
+                    return Err(io::Error::other(format!(
+                        "owned overlay host route differs at read-back: {route:?}"
+                    )));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub fn add(&mut self, tunnel: &Tunnel, address: IpAddr) -> io::Result<()> {
+        tunnel.ifreq()?;
+        self.request(RTM_ADD, address, Some(tunnel)).map(|_| ())
+    }
+
+    pub fn delete(&mut self, tunnel: &Tunnel, address: IpAddr) -> io::Result<()> {
+        self.verify_host(tunnel, address)?;
+        self.request(RTM_DELETE, address, Some(tunnel)).map(|_| ())
+    }
+
+    fn request(
+        &mut self,
+        kind: u8,
+        address: IpAddr,
+        tunnel: Option<&Tunnel>,
+    ) -> io::Result<Vec<u8>> {
+        let operation = match (kind, self.scoped && tunnel.is_some()) {
+            (RTM_ADD, true) => "PF_ROUTE RTM_ADD scoped",
+            (RTM_DELETE, true) => "PF_ROUTE RTM_DELETE scoped",
+            (RTM_GET, true) => "PF_ROUTE RTM_GET scoped",
+            (RTM_ADD, false) => "PF_ROUTE RTM_ADD",
+            (RTM_DELETE, false) => "PF_ROUTE RTM_DELETE",
+            _ => "PF_ROUTE RTM_GET",
+        };
+        let interface = tunnel
+            .map(|tunnel| tunnel.name.to_string_lossy())
+            .unwrap_or_else(|| "(unscoped lookup)".into());
+        network_step(operation, &interface, address, || {
+            self.exchange(kind, address, tunnel)
+        })
+    }
+
+    fn exchange(
+        &mut self,
+        kind: u8,
+        address: IpAddr,
+        tunnel: Option<&Tunnel>,
+    ) -> io::Result<Vec<u8>> {
+        let sequence = ROUTE_SEQUENCE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                last.checked_add(1)
+            })
+            .map_err(|_| io::Error::other("PF_ROUTE sequence exhausted"))?
+            + 1;
+        let pid = std::process::id() as i32;
+        let mut bytes = vec![0; HEADER];
+        bytes[VERSION] = libc::RTM_VERSION as u8;
+        bytes[TYPE] = kind;
+        bytes[SEQ..SEQ + 4].copy_from_slice(&sequence.to_ne_bytes());
+        bytes[PID..PID + 4].copy_from_slice(&pid.to_ne_bytes());
+        let destination = sockaddr(address);
+        bytes.extend(&destination);
+        bytes.resize(HEADER + aligned(destination.len()), 0);
+        let mut address_bits = RTA_DST;
+        if let Some(tunnel) = tunnel {
+            let mut flags = if self.scoped { RTF_IFSCOPE } else { 0 };
+            if kind != RTM_GET {
+                let local = if self.scoped {
+                    Some(
+                        tunnel
+                            .local
+                            .iter()
+                            .copied()
+                            .find(|local| local.is_ipv4() == address.is_ipv4())
+                            .ok_or_else(|| {
+                                invalid(
+                                    "scoped route has no local address of its destination family",
+                                )
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                address_bits |=
+                    append_host_route_addresses(&mut bytes, &link_address(tunnel), local);
+                flags |= RTF_UP | RTF_HOST | RTF_STATIC;
+            }
+            bytes[INDEX..INDEX + 2].copy_from_slice(&tunnel.index.to_ne_bytes());
+            bytes[FLAGS..FLAGS + 4].copy_from_slice(&flags.to_ne_bytes());
+        }
+        bytes[ADDRS..ADDRS + 4].copy_from_slice(&address_bits.to_ne_bytes());
+        let length = bytes.len() as u16;
+        bytes[..2].copy_from_slice(&length.to_ne_bytes());
+        let mut response = [0u8; 2048];
+        // An idle observer can accumulate unrelated broadcasts. Empty its
+        // receive queue before asking the kernel to enqueue our reply.
+        for attempt in 0..=256 {
+            // SAFETY: The buffer is writable, and MSG_DONTWAIT applies only to this receive.
+            let size = unsafe {
+                libc::recv(
+                    self.file.as_raw_fd(),
+                    response.as_mut_ptr().cast(),
+                    response.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if size < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                return Err(error);
+            }
+            if attempt == 256 {
+                return Err(io::Error::other("PF_ROUTE broadcast queue did not drain"));
+            }
+        }
+        if self.file.write(&bytes)? != bytes.len() {
+            return Err(io::Error::other("truncated PF_ROUTE write"));
+        }
+        for _ in 0..64 {
+            let size = self.file.read(&mut response)?;
+            if size < HEADER
+                || response[VERSION] != libc::RTM_VERSION as u8
+                || response[TYPE] != kind
+                || i32_at(&response, PID) != pid
+                || i32_at(&response, SEQ) != sequence
+            {
+                continue;
+            }
+            let length = usize::from(u16::from_ne_bytes(response[..2].try_into().unwrap()));
+            if length != size {
+                return Err(invalid("truncated macOS routing acknowledgement"));
+            }
+            let error = i32_at(&response, ERRNO);
+            if error != 0 {
+                return Err(io::Error::from_raw_os_error(error));
+            }
+            return Ok(response[..size].to_vec());
+        }
+        Err(io::Error::other(
+            "no matching macOS routing acknowledgement",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_guard_requires_an_unscoped_loopback_prefix() {
+        let network = IpAddr::from([198, 18, 221, 0]);
+        let prefix = OverlayPrefix::new(network, 24).unwrap();
+        let mut route = Route {
+            flags: RTF_UP | RTF_STATIC | RTF_REJECT | RTF_GATEWAY,
+            index: 1,
+            destination: network,
+            mask: Some(24),
+            expires: 0,
+        };
+        assert!(route.reject_covers(prefix, 1));
+        assert!(!route.reject_covers(prefix, 14));
+        route.flags |= RTF_IFSCOPE;
+        assert!(!route.reject_covers(prefix, 1));
+        route.flags &= !RTF_IFSCOPE;
+        route.mask = Some(25);
+        assert!(!route.reject_covers(prefix, 1));
+        route.mask = Some(24);
+        route.expires = 1;
+        assert!(!route.reject_covers(prefix, 1));
+    }
+
+    #[test]
+    fn scoped_host_route_uses_a_local_ip_gateway_and_explicit_interface_address() {
+        let link = [8, libc::AF_LINK as u8, 6, 0, 0, 0, 0, 0];
+        for local in [IpAddr::from([198, 18, 221, 1]), "fd42::1".parse().unwrap()] {
+            let mut fields = Vec::new();
+            let bits = append_host_route_addresses(&mut fields, &link, Some(local));
+            let address = sockaddr(local);
+            assert_eq!(bits, RTA_GATEWAY | RTA_IFP | RTA_IFA);
+            assert_eq!(fields, [&address[..], &link, &address].concat());
+        }
+        let mut fields = Vec::new();
+        let bits = append_host_route_addresses(&mut fields, &link, None);
+        assert_eq!(bits, RTA_GATEWAY | RTA_IFP);
+        assert_eq!(fields, [&link[..], &link].concat());
+    }
+}
