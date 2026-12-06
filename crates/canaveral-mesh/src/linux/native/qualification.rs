@@ -256,7 +256,7 @@ fn linux_wire_fixture() {
                     println!("GATE_UPDATE live_us={}", started.elapsed().as_micros());
                 }
                 print_gate_state(&mesh.adapter);
-                println!("OK gate {}", deadline.as_millis());
+                println!("OK gate {} {minimum} {lifetime}", deadline.as_millis());
             }
             ["stats", remote] => {
                 let stats = mesh

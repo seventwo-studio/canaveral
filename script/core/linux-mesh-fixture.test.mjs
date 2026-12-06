@@ -101,3 +101,29 @@ test('the drift probe uses a fresh capture only after the fence acknowledgement'
     ].join('\n'));
   }
 });
+
+test('failure footer identifies the assertion command status and stderr', () => {
+  const result = spawnSync('bash', ['-c', String.raw`
+    set -euo pipefail
+    source script/test_mesh_linux.sh
+    assertion='grant requiring a newer revision blocks egress'
+    failure=''
+    failure_command='fixture node 1: gate 2 60000'
+    failure_status=101
+    report_failure 1 'load mesh TCX program: unreachable insn 22'
+  `], {
+    cwd: fileURLToPath(new URL('../..', import.meta.url)),
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0);
+  assert.equal(result.stderr, [
+    'FAILED: grant requiring a newer revision blocks egress: expected fixture success / exit 1',
+    'Command: fixture node 1: gate 2 60000',
+    'Exit status: 101',
+    'Stderr or capture output (last 14 lines):',
+    'load mesh TCX program: unreachable insn 22',
+    '',
+  ].join('\n'));
+});

@@ -46,6 +46,10 @@ pub fn deny() -> Vec<Instruction> {
 }
 
 pub fn admit(mode: Mode, state: i32, relay: i32) -> Vec<Instruction> {
+    admission_program(mode, state, relay, true)
+}
+
+fn admission_program(mode: Mode, state: i32, relay: i32, check_relay: bool) -> Vec<Instruction> {
     let mut code = vec![
         Instruction::new(0xbf, 6, 1, 0, 0),   // r6 = packet
         Instruction::new(0x85, 0, 0, 0, 125), // ktime_get_boot_ns()
@@ -72,7 +76,12 @@ pub fn admit(mode: Mode, state: i32, relay: i32) -> Vec<Instruction> {
         code.push(Instruction::new(0x61, 9, 6, MARK, 0)); // incoming mark
         let mut to_plain = None;
         let mut to_pass = None;
-        if !matches!(
+        if !check_relay {
+            // Fixture mutation: relay marks jump to release. Ordinary marks
+            // still fall through to the generation check.
+            to_pass = Some(code.len());
+            code.push(Instruction::new(0x45, 9, 0, 0, RELAY_MARK as i32));
+        } else if !matches!(
             mode,
             Mode::Tag {
                 accepts_relay: false
@@ -123,28 +132,30 @@ pub fn admit(mode: Mode, state: i32, relay: i32) -> Vec<Instruction> {
 }
 
 #[cfg(all(test, target_os = "linux", feature = "linux-wire-tests"))]
-pub(super) fn fixture_mutation(code: &mut [Instruction], hook: &str) {
-    let opcode = match std::env::var("MESH_FIXTURE_MUTATION").as_deref() {
-        Ok("revision") => 0xad,
-        Ok("deadline") if hook == "to-outside" => 0x3d,
-        Ok("egress") if matches!(hook, "overlay-out" | "from-inside" | "to-outside") => 0x3d,
-        Ok("generation") if hook == "to-outside" => {
+pub(super) fn fixture_admit(mode: Mode, state: i32, relay: i32, hook: &str) -> Vec<Instruction> {
+    let mutation = std::env::var("MESH_FIXTURE_MUTATION");
+    if mutation.as_deref() == Ok("relay-deadline") && hook == "to-outside" {
+        assert!(matches!(mode, Mode::Release));
+        return admission_program(mode, state, relay, false);
+    }
+    let mut code = admit(mode, state, relay);
+    fixture_mutation(&mut code, hook, mutation.as_deref().unwrap_or_default());
+    code
+}
+
+#[cfg(all(test, target_os = "linux", feature = "linux-wire-tests"))]
+fn fixture_mutation(code: &mut [Instruction], hook: &str, mutation: &str) {
+    let opcode = match mutation {
+        "revision" => 0xad,
+        "deadline" if hook == "to-outside" => 0x3d,
+        "egress" if matches!(hook, "overlay-out" | "from-inside" | "to-outside") => 0x3d,
+        "generation" if hook == "to-outside" => {
             let compare = Instruction::new(0x5d, 8, 9, 0, 0);
             let guard = code
                 .iter_mut()
                 .find(|insn| insn.code == compare.code && insn.registers == compare.registers)
                 .unwrap();
             *guard = Instruction::new(0x05, 0, 0, 0, 0);
-            return;
-        }
-        Ok("relay-deadline") if hook == "to-outside" => {
-            let clear = code
-                .iter()
-                .position(|insn| insn.code == 0x62 && insn.offset == MARK)
-                .unwrap();
-            let relay = code.iter().position(|insn| insn.code == 0x45).unwrap();
-            // Release relay-tagged frames even when their old permit is gone.
-            jump_to(code, relay, clear);
             return;
         }
         _ => return,
@@ -220,6 +231,35 @@ mod tests {
     }
 
     #[test]
+    fn relay_expiry_mutation_has_no_unreachable_instructions() {
+        let code = admission_program(Mode::Release, 11, 12, false);
+        let mut reached = vec![false; code.len()];
+        reached[0] = true;
+        for (index, instruction) in code.iter().enumerate() {
+            assert!(reached[index], "unreachable instruction {index}");
+            if instruction.code == 0x95 {
+                continue;
+            }
+            if instruction.code & 7 == 5 && instruction.code != 0x85 {
+                reached[index + 1 + instruction.offset as usize] = true;
+            }
+            if instruction.code != 0x05 {
+                reached[index + 1] = true;
+                if instruction.code == 0x18 {
+                    reached[index + 2] = true;
+                }
+            }
+        }
+        let valid = [100, 8, 8, 4, 4, 17];
+        assert_eq!(
+            interpret_code(&code, 99, valid, RELAY_MARK | 1, None),
+            (0, 0)
+        );
+        assert_eq!(interpret_code(&code, 100, valid, RELAY_MARK | 1, None).0, 2);
+        assert_eq!(interpret_code(&code, 99, valid, 16, None).0, 2);
+    }
+
+    #[test]
     fn gate_program_checks_deadline_revision_epoch_generation_and_relay_permit() {
         let valid = [100, 8, 8, 4, 4, 17];
         let tag = Mode::Tag {
@@ -251,13 +291,22 @@ mod tests {
         mode: Mode,
         now: u64,
         gate: [u64; 6],
+        mark: u32,
+        relay: Option<(u64, u64)>,
+    ) -> (u64, u32) {
+        interpret_code(&admit(mode, 11, 12), now, gate, mark, relay)
+    }
+
+    fn interpret_code(
+        code: &[Instruction],
+        now: u64,
+        gate: [u64; 6],
         mut mark: u32,
         relay: Option<(u64, u64)>,
     ) -> (u64, u32) {
         let packet = 1;
         let gate_value = 2;
         let relay_value = 3;
-        let code = admit(mode, 11, 12);
         let mut registers = [0; 11];
         registers[1] = packet;
         let mut pc = 0;
