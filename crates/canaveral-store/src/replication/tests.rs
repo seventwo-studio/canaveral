@@ -4419,7 +4419,7 @@ async fn learner_eligibility_and_control_node_writes_share_the_membership_order(
 
     assert_eq!(
         leader.propose(remove(4_806, local.node_id)).await.unwrap(),
-        Applied::Rejected(ErrorCode::Forbidden).into()
+        Applied::Rejected(ErrorCode::ControlMembershipRequired).into()
     );
 
     // Model an invalid domain row already present at the admission boundary.
@@ -4463,7 +4463,7 @@ async fn learner_eligibility_and_control_node_writes_share_the_membership_order(
         .unwrap();
     assert_eq!(
         leader.propose(remove(4_803, learner_id)).await.unwrap(),
-        Applied::Rejected(ErrorCode::Forbidden).into()
+        Applied::Rejected(ErrorCode::ControlMembershipRequired).into()
     );
     let committed = leader
         .committed_trust_evidence(receipt.position)
@@ -5459,6 +5459,36 @@ async fn revoked_raft_learner_fences_domain_removal_and_reenrolment_until_depart
     }
 
     let store = group.node(0);
+    let voter = store
+        .database
+        .snapshot(move |rows| rows.node(id))
+        .await
+        .unwrap()
+        .unwrap();
+    let Command::V2(mut strip_control) = edit(9_329);
+    strip_control.if_match = Some(voter.version);
+    strip_control.mutation = Mutation::ConfigureNode {
+        node: NodeActor {
+            node_id: id,
+            incarnation: learner.incarnation,
+        },
+        name: None,
+        roles: Some(canaveral_domain::NodeRoles::default()),
+        budgets: None,
+        tenancy: None,
+    };
+    assert_eq!(
+        store.propose(Command::V2(strip_control)).await.unwrap(),
+        Applied::Rejected(ErrorCode::ControlMembershipRequired).into()
+    );
+    assert_eq!(
+        store
+            .database
+            .snapshot(move |rows| rows.node(id))
+            .await
+            .unwrap(),
+        Some(voter)
+    );
     let revision = store.view().await.unwrap().committed.revision.unwrap();
     let demotion = MembershipIntent {
         operation_id: Uuid::from_u128(9_330),
@@ -5501,7 +5531,7 @@ async fn revoked_raft_learner_fences_domain_removal_and_reenrolment_until_depart
     };
     assert_eq!(
         store.propose(remove(9_331, &before)).await.unwrap(),
-        Applied::Rejected(ErrorCode::Forbidden).into()
+        Applied::Rejected(ErrorCode::ControlMembershipRequired).into()
     );
     let through = store.health().await.unwrap().last_applied.unwrap();
     group.applied(1, through).await;
@@ -5558,7 +5588,7 @@ async fn revoked_raft_learner_fences_domain_removal_and_reenrolment_until_depart
     let enrol = Command::V2(enrol);
     assert_eq!(
         store.propose(enrol.clone()).await.unwrap(),
-        Applied::Rejected(ErrorCode::Forbidden).into()
+        Applied::Rejected(ErrorCode::ControlMembershipRequired).into()
     );
     let through = store.health().await.unwrap().last_applied.unwrap();
     group.applied(1, through).await;

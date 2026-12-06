@@ -675,6 +675,7 @@ errors! {
     AssignmentAlreadyReserved => ("assignment_already_reserved", 409, "Assignment is reserved on another node"),
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
+    ControlMembershipRequired => ("control_membership_required", 409, "Change the node through control membership"),
     NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),
     NodeNotActive => ("node_not_active", 409, "Node is not active"),
     NoRole => ("no_role", 409, "Node lacks the requested role"),

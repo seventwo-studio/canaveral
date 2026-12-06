@@ -13,7 +13,7 @@ pub(crate) use leader_command::{
 pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
 mod membership;
 pub(crate) use control::{
-    applied_trust, apply_control_membership, commit_control_intent, permits_node_writes,
+    applied_trust, apply_control_membership, commit_control_intent, node_write_rejection,
     withdraw_control_intent, MembershipEffect,
 };
 pub(crate) use control::{

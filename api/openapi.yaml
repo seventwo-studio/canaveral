@@ -2080,7 +2080,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
+                    enum: [operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, control_membership_required, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
     Problem410:
       description: Cursor expired
       content:
@@ -2606,6 +2606,7 @@ components:
         - reservation_limit_exceeded
         - stale_incarnation
         - last_control_node
+        - control_membership_required
         - node_has_reservations
         - node_not_active
         - no_eligible_node

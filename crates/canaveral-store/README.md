@@ -319,6 +319,8 @@ eligibility of a pending admission or remove the role or CA of a voter
 or trusted learner. Every Raft member keeps its domain incarnation and
 cannot be marked removed while it remains in the configuration. This
 includes learners whose control role and CA have already been revoked.
+These membership conflicts return `control_membership_required`. A write
+that invalidates a pending candidate still returns `forbidden`.
 Rejected commands roll back domain writes, receipts and
 change records together on refusal. Membership removal can project the loss
 of authority directly in the same transaction. The daemon supplies active

@@ -4,7 +4,7 @@ use crate::{
     raft::{LogId, Member, Membership, Voters, MEMBERSHIP},
     StoreMarker,
 };
-use canaveral_domain::{Node, NodeState, PublicControlCa, StorageResult, StoreError};
+use canaveral_domain::{ErrorCode, Node, NodeState, PublicControlCa, StorageResult, StoreError};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -780,17 +780,17 @@ pub(super) fn eligible_admission(
     }
 }
 
-pub(crate) fn permits_node_writes(
+pub(crate) fn node_write_rejection(
     tx: &Connection,
     marker: StoreMarker,
     rows: &crate::records::Rows<'_>,
     effect: Option<&dyn MembershipDomainEffect>,
-) -> StorageResult<bool> {
+) -> StorageResult<Option<ErrorCode>> {
     let Some(writes) = rows.node_writes().filter(|writes| !writes.is_empty()) else {
-        return Ok(true);
+        return Ok(None);
     };
     let Some(membership): Option<Membership> = raft_state(tx, MEMBERSHIP)? else {
-        return Ok(true);
+        return Ok(None);
     };
     let state = control_state(tx)?;
     let voters: BTreeSet<_> = membership.voter_ids().collect();
@@ -799,7 +799,7 @@ pub(crate) fn permits_node_writes(
             continue;
         };
         let Some(after) = rows.node(*id)? else {
-            return Ok(false);
+            return Ok(Some(ErrorCode::ControlMembershipRequired));
         };
         if after.cluster.incarnation != member.incarnation()
             || before.as_ref().is_some_and(|before| {
@@ -808,7 +808,7 @@ pub(crate) fn permits_node_writes(
                         && after.cluster.state == NodeState::Removed)
             })
         {
-            return Ok(false);
+            return Ok(Some(ErrorCode::ControlMembershipRequired));
         }
         let protects_authority = effect.is_some()
             && (voters.contains(id)
@@ -822,7 +822,7 @@ pub(crate) fn permits_node_writes(
                         && before.cluster.control_ca != after.cluster.control_ca)
             })
         {
-            return Ok(false);
+            return Ok(Some(ErrorCode::ControlMembershipRequired));
         }
     }
     if let Some(pending) = state
@@ -840,10 +840,11 @@ pub(crate) fn permits_node_writes(
             _ => false,
         };
         if touches_admission {
-            return eligible_admission(tx, marker, &pending.intent, effect);
+            let eligible = eligible_admission(tx, marker, &pending.intent, effect)?;
+            return Ok((!eligible).then_some(ErrorCode::Forbidden));
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 pub(crate) fn commit_control_intent(

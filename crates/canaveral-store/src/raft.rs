@@ -639,10 +639,12 @@ fn apply_domain_command(
         .map_err(sql_error)?;
     rows.track_node_writes();
     let outcome = apply(&mut rows, command)?;
-    if !crate::replication::permits_node_writes(tx, database.marker(), &rows, effect)? {
+    if let Some(code) =
+        crate::replication::node_write_rejection(tx, database.marker(), &rows, effect)?
+    {
         tx.execute_batch("ROLLBACK TO control_command; RELEASE control_command")
             .map_err(sql_error)?;
-        return Ok(Applied::Rejected(ErrorCode::Forbidden).into());
+        return Ok(Applied::Rejected(code).into());
     }
     tx.execute_batch("RELEASE control_command")
         .map_err(sql_error)?;

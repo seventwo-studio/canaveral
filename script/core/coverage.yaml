@@ -766,6 +766,7 @@ coverage:
           - canaveral_store::replication::tests::single_voter_command_requires_the_exact_effective_stable_revision
   - capabilities:
       - feature:raft-learner-domain-incarnation-fence
+      - error:control_membership_required
     checks:
       - job: core/foundation
         tests:

@@ -82,6 +82,7 @@
     {"version":"1","outcome":{"kind":"rejected","value":"assignment_already_reserved"}},
     {"version":"1","outcome":{"kind":"rejected","value":"stale_incarnation"}},
     {"version":"1","outcome":{"kind":"rejected","value":"last_control_node"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"control_membership_required"}},
     {"version":"1","outcome":{"kind":"rejected","value":"node_has_reservations"}},
     {"version":"1","outcome":{"kind":"rejected","value":"node_not_active"}},
     {"version":"1","outcome":{"kind":"rejected","value":"no_role"}},
