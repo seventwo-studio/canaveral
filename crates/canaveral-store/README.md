@@ -25,22 +25,24 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 10, state format 10 and Raft format 7. Open checks the database and
+schema 12, state format 12 and Raft format 9. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
-enrolment, integration schema 9 and replication-only stores require a fresh
-state directory. Creating that directory initializes the epoch and snapshot
+enrolment, integration schemas 9 and 10, the schema 11 queue prototype,
+and replication-only stores require a fresh state directory. Creating that directory initializes the epoch and snapshot
 tables in schema step 3 and the bootstrap flag in step 4, then stamps the
 combined format. These steps do not migrate prototype data.
 
 The log and vote use the pinned Openraft serialization. A format change
 requires a checked migration or an explicit refusal of earlier state.
-Voter data carries the node ID, incarnation and optional addresses.
+Voter and learner data carry the node ID, incarnation, addresses and an
+optional public CA. The new Raft format adds typed membership intents and
+effects.
 
 | Table | Contents |
 | --- | --- |
 | `identity` | Installation UUID, node UUID, epoch, Raft format and bootstrap flag |
 | `raft_log` | Encoded Raft entries by log position |
-| `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and size, and purge boundary |
+| `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and size, purge boundary, and committed control state |
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
 | `changes`, `change_bounds` | Retained change records, floor and latest cursor |
@@ -55,11 +57,11 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP03`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP04`. Each JSON frame has an eight-byte
 big-endian length. The header holds the Raft format, installation ID, epoch,
 last applied log ID, committed membership with its log ID, retained change
-floor, latest cursor and number of record frames. Records follow in encoded-key order and
-changes in cursor order. The footer holds the total file length and the
+floor, latest cursor, record count and committed control state. Records
+follow in encoded-key order and changes in cursor order. The footer holds the total file length and the
 CRC-64/ECMA-182 of the preceding bytes as eight-byte big-endian integers.
 The store checks the snapshot encoding and its Raft format before install.
 Files are staged privately and copied in chunks of at most 64 KiB.
@@ -143,7 +145,7 @@ After an interruption, supply the committed joint revision and the same final
 set to resume. Removed voters are removed from the peer list.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/1`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/2`. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -159,7 +161,7 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors.
 
-On TLS, a four-byte network-order length prefixes each `CNV1` frame. The
+On TLS, a four-byte network-order length prefixes each `CNV2` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -234,7 +236,7 @@ It is a process-local diagnostic. Correct the gate before restarting. The
 durable ledger and acknowledged prefix survive the restart.
 
 Keep loss-decision commits disabled until the lease integration satisfies
-these three requirements.
+these two requirements.
 
 - Expose the effective Raft configuration at the decision index. Today,
   `GateEntry.voter_sets` is populated only for membership entries, and
@@ -244,10 +246,10 @@ these three requirements.
   commits in the same transaction as domain apply, so a pin whose release
   is derived from that index can retire at the same commit. Apply currently
   invokes no gate hook and no test proves atomic pin retirement.
-- Admit membership proposals with assigned indexes. Local membership
-  proposals use the fast `check` before dispatch and the durable storage
-  check at persistence. They lack the indexed pre-dispatch admission
-  provided by `admit_local` for local command batches.
+
+Assigned-index admission for local membership proposals is implemented.
+It applies independently to learner, joint and final entries, with leader,
+last log and membership revision preconditions.
 
 Lease failover integration remains unverified.
 
@@ -263,6 +265,51 @@ matching-prefix heartbeats run independently and still need authorization for
 the position they acknowledge. Snapshot transfers check admission before
 upload and again after validating the received image. A deferred finish
 discards the staged file. The sender waits 160 ms before asking Raft to retry.
+
+### Replicated control operations
+
+Supply `ReplicationOptions::bootstrap_ca` and `bootstrap_control_endpoints`
+when creating the first managed voter. Control service endpoints are separate
+from the replication addresses in `Peer`. Keep the same bootstrap inputs
+when resuming a creation interrupted before the first membership commit.
+An installation without a bootstrap CA can use the plain membership API.
+
+Authorize the operator at the daemon before calling
+`prepare_membership(MembershipIntent { operation_id, expected_revision, change })`.
+This commits one outstanding intent and returns its log position. Call
+`apply_membership(operation_id, expected_revision)` to stage a learner,
+remove a learner, or transition the voter set. For an interrupted voter
+transition, find the intent and committed joint revision in `view().pending`
+and retry with that revision. Only the exact intent
+can finish that joint configuration. The final applied membership, public
+CA removal, control endpoints, receipt and applied position commit together
+at full durability. Use the same operation ID on retries. The store retains
+the latest 128 completed membership receipts. An unfinished intent remains
+pending and can be retried after catch-up or restored quorum.
+
+Set `ReplicationOptions::membership_policy` to screen bootstrap, intent
+preparation, and each individual local configuration proposal. The default
+allows. The store also runs assigned-index gate admission before Raft accepts
+each membership payload. A detached admission guard survives caller timeout
+until durable append or engine rejection. Separate operation serialization
+lets inbound traffic proceed during the wait for commitment.
+
+`committed_trust_evidence(position)` returns evidence for an exact, locally
+applied membership position. It includes the predecessor and resulting
+configurations with voter sets and authenticated member identities, the
+resulting public CA bundle, and the control endpoints. Use the predecessor
+revision to link to an already trusted configuration. A verifier must check
+distinct signers from the pinned authorities and each constituent majority
+whenever the trusted step requires a joint quorum. The store does not sign
+or distribute attestations. It retains the latest 16 membership evidence
+records across compaction and snapshot install. Missing or conflicting
+positions return `EvidenceUnavailable`.
+
+`view().progress` and `health().peer_progress` expose diagnostic matched and
+applied positions, last authenticated contact age and promotion blockers.
+Remote applied positions come from authenticated responses. Unobserved values
+remain unknown. Promotion always queries the learner again.
+
 
 ### Enrolment contract
 

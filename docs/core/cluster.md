@@ -226,8 +226,8 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 10. Raft format 7 identifies
-the combined scheduler, enrolment and replication state. The store rejects
+version 1. SQLite schema and state format are both 12. Raft format 9 adds
+replicated control membership intents, effects and trust evidence. The store rejects
 the parent formats and older prototypes at open.
 For development, use a fresh state directory.
 
