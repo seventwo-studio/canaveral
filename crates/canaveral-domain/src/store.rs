@@ -124,6 +124,10 @@ pub enum QueryKind {
     PermanentRunScan {
         after: Option<Uuid>,
     },
+    PermanentScanAfter {
+        after: Option<Uuid>,
+        runs: bool,
+    },
     PermanentExecution {
         object: Object,
         replica: u16,
@@ -192,6 +196,7 @@ pub enum View {
         next_after: Option<Uuid>,
     },
     PermanentExecution(Box<crate::PermanentExecution>),
+    PermanentScanAfter(Option<Uuid>),
     PermanentRunScan {
         work: Option<crate::PermanentWork>,
         next_after: Option<Uuid>,

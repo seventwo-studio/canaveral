@@ -164,7 +164,9 @@ stack ID today. Project keys default to direct management.
 
 Control scans a bounded page of committed intent and handles one replica per
 turn. It advances across every replica even when a read or a report fails.
-A failed replica slot or superseded execution gets its own retry delay.
+Failed slots, superseded executions and unreadable index pages get a retry
+delay. An unreadable page can advance by its index key so later entries still
+run. If the key lookup also fails, that scan retries on a later pass.
 The scan cursor carries no execution state and can start over after a
 restart. Local placement uses the scheduler and the same node ledger as
 other work. `AssignPermanent` checks the desired generation and slot inside
@@ -178,13 +180,20 @@ stop those slots before retrying the edit.
 
 The host journals its pending operation and commits the first dispatch ID
 before calling the driver. A fresh permit can create when the engine reports
-unknown only if committed state and the journal show that no effect could
-have been dispatched. After dispatch is recorded, an unknown result holds
-until further evidence arrives. Operation IDs survive daemon restarts. The
+unknown and committed state shows no effect could have been dispatched.
+That recovery also covers a crash after the journal write and before the
+dispatch marker. If the first Create ID is already committed and the driver
+still reports unknown with no committed sample, the host replays that exact
+ID while the grant is runnable. The engine deduplicates the replay across
+process restarts. On retirement the driver can seal an undelivered Create ID
+and attest absence through observation. Other unknown operations remain held
+until the engine supplies evidence. Operation IDs survive daemon restarts. The
 driver labels its owned objects with the execution identity and must
 observe the effect of pending operations. An ambiguous operation remains held with its step and original
 ID. The local host integration can read and clear that hold through
-the `WorkloadHolds` handle while the daemon runs. Clearing resumes observation
+the in-process `WorkloadHolds` handle while the daemon runs. The committed
+clear records the node actor. An authenticated operator route and individual
+operator attribution remain to be implemented. Clearing resumes observation
 of the same operation. It grants no fence or stop proof. Deleting intent
 remains charged until the driver proves its owned objects are absent, the
 host reports stop evidence, and control removes the reservation and confirms
@@ -255,7 +264,11 @@ It preserves its cursor when waiting for a change or the next periodic tick.
 
 Absent means the engine can authoritatively account for the execution and
 confirm that none of its owned objects remains. An engine that has forgotten
-an execution reports unknown. Process absence, a missing PID, loss of a
+an execution reports unknown. Confirmed absence without matching exit
+evidence keeps the restart decision pending and exposes `exit_evidence_missing`.
+An operator can observe again, and a project writer can delete the workload.
+Deletion uses the
+engine's absence proof without choosing a restart policy. Process absence, a missing PID, loss of a
 connection and an uncertain helper exit are insufficient. Positive,
 generation-matched absence after an observed exit confirms a stop. The
 domain retires the permit and preserves the restart deadline from the first

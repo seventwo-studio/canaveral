@@ -1652,3 +1652,24 @@ coverage:
           - http::reconcile_cases::stale_observation_and_exit_proof_cannot_discharge_owned_cleanup
           - canaveral_domain::apply::cluster_tests::permanent_tests::runnable_grant_requires_the_exact_declarative_reservation_revision
           - canaveral_domain::apply::cluster_tests::permanent_tests::granting_refuses_wrong_reservation_generation_or_incarnation
+
+  - capabilities:
+      - feature:local-reconcile-first-create-replay
+      - trait:WorkloadDriver.seal_create
+      - feature:local-reconcile-missing-exit-evidence
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::kill_after_dispatch_marker_holds_the_original_create
+          - http::reconcile_cases::retired_marked_create_is_sealed_without_calling_create
+          - http::reconcile_cases::driver_fixtures_refuse_unseen_permits_and_sealed_ids
+          - http::reconcile_cases::absence_without_exit_evidence_names_the_hold_and_allows_deletion
+  - capabilities:
+      - query:PermanentScanAfter
+      - trait:Reader.next_object_id
+      - feature:local-reconcile-page-backoff
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::bad_scan_page_backs_off_and_later_intent_still_runs
+          - canaveral_store::records::tests::scan_cursor_reads_keys_without_decoding_a_failed_record

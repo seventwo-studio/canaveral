@@ -95,6 +95,9 @@ impl Fake {
             engine.refused_sealed.push(operation.id);
             return Err(DriverFault);
         }
+        if operation.step == DriverStep::Create && engine.calls.contains(&operation) {
+            return Ok(());
+        }
         assert!(
             !engine.calls.contains(&operation),
             "duplicated engine effect"
@@ -147,6 +150,28 @@ impl Fake {
         } else {
             Ok(())
         }
+    }
+
+    fn seal(&self, operation: DriverOperation) -> Result<(), DriverFault> {
+        if operation.step != DriverStep::Create {
+            return Err(DriverFault);
+        }
+        let mut engines = self.0.lock().unwrap();
+        let engine = engines
+            .entry(operation.execution.permit.id)
+            .or_insert_with(|| Engine {
+                work: Some(operation.execution),
+                ..Engine::default()
+            });
+        if engine.work != Some(operation.execution)
+            || engine.state != DriverState::Absent
+            || engine.unknown.is_some()
+            || engine.calls.contains(&operation)
+        {
+            return Err(DriverFault);
+        }
+        engine.sealed.insert(operation.id);
+        Ok(())
     }
 
     async fn operation(&self, operation: DriverOperation) -> Result<(), DriverFault> {
@@ -240,6 +265,10 @@ impl WorkloadDriver for Fake {
         _: &PermanentSpec,
     ) -> Result<(), DriverFault> {
         self.operation(operation).await
+    }
+
+    async fn seal_create(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        self.seal(operation)
     }
 
     async fn start(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
@@ -1065,11 +1094,22 @@ impl ProcessDriver {
 }
 
 impl WorkloadDriver for ProcessDriver {
+    async fn seal_create(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        let fake = self.load(operation.execution);
+        let result = fake.seal(operation);
+        self.persist(operation.execution, &fake);
+        result
+    }
+
     async fn observe(
         &mut self,
         execution: Execution,
         pending: Option<DriverOperation>,
     ) -> Result<DriverObservation, DriverFault> {
+        if self.checkpoint == "dispatch_marked_after_error" {
+            self.checkpoint.clear();
+            return Err(DriverFault);
+        }
         let mut fake = self.load(execution);
         let result = fake.observe(execution, pending).await;
         if self.file.exists() {
@@ -1170,6 +1210,9 @@ impl Store for ChildStore<'_> {
                 ..
             }
         );
+        if self.checkpoint == "dispatch_journalled" && dispatch_marked {
+            child_checkpoint().await;
+        }
         let hold_committed = matches!(
             body.mutation,
             Mutation::UpdatePermanentRun {
@@ -1191,7 +1234,10 @@ impl Store for ChildStore<'_> {
             }
         );
         let result = self.store.propose(command).await?;
-        if (self.checkpoint == "dispatch_marked" && dispatch_marked
+        if (matches!(
+            self.checkpoint,
+            "dispatch_marked" | "dispatch_marked_after_error"
+        ) && dispatch_marked
             || self.checkpoint == "hold_committed" && hold_committed)
             && !matches!(result, Outcome::V1(Applied::Rejected(_)))
         {
@@ -1278,23 +1324,6 @@ async fn reconcile_process_child() {
                 .observed
                 .iter()
                 .any(|report| report.state == ReplicaState::Ready),
-            ("fresh_dispatch_held", Ok(view)) => {
-                if let Some(run) = view
-                    .runs
-                    .iter()
-                    .find(|run| run.hold == Some(PermanentHold::Create))
-                {
-                    let pending = reconciler.hold(&store, run.work).await.unwrap().unwrap();
-                    assert_eq!(run.first_dispatch, Some(pending.id));
-                    let data = std::fs::read(directory.join("engine.json")).unwrap();
-                    assert!(serde_json::from_slice::<ProcessEngines>(&data)
-                        .unwrap()
-                        .is_empty());
-                    true
-                } else {
-                    false
-                }
-            }
             ("held", Ok(view)) => view
                 .resource
                 .conditions
@@ -2587,6 +2616,10 @@ impl Store for WideStore {
 struct WideDriver(Arc<WideEngine>);
 
 impl WorkloadDriver for WideDriver {
+    async fn seal_create(&mut self, _: DriverOperation) -> Result<(), DriverFault> {
+        panic!("scan unexpectedly sealed create")
+    }
+
     async fn observe(
         &mut self,
         work: Execution,
@@ -2691,6 +2724,10 @@ impl AuditedDriver {
 }
 
 impl WorkloadDriver for AuditedDriver {
+    async fn seal_create(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        self.fake.seal_create(operation).await
+    }
+
     async fn observe(
         &mut self,
         work: Execution,
@@ -3173,6 +3210,23 @@ async fn driver_fixtures_refuse_unseen_permits_and_sealed_ids() {
         failures.push("process accepted sealed ID");
     }
     assert!(failures.is_empty(), "{failures:?}");
+    let fresh = DriverOperation {
+        execution: unseen,
+        id: id(5001),
+        ..operation
+    };
+    fake.create(fresh, &spec).await.unwrap();
+    fake.create(fresh, &spec).await.unwrap();
+    fake.change(unseen, |engine| assert_eq!(engine.calls, [fresh]));
+    process.create(fresh, &spec).await.unwrap();
+    let mut restarted = ProcessDriver {
+        file: process.file,
+        checkpoint: String::new(),
+    };
+    restarted.create(fresh, &spec).await.unwrap();
+    let engines: ProcessEngines =
+        serde_json::from_slice(&std::fs::read(restarted.file).unwrap()).unwrap();
+    assert_eq!(engines[&unseen.permit.id].calls, [fresh]);
 }
 
 struct ReplicaScan {
@@ -3580,23 +3634,6 @@ async fn confirmed_service_absence_honours_the_exited_containers_policy() {
             f.view().await.unwrap().runs[0].hold,
             Some(PermanentHold::Observe)
         );
-        if policy == RestartPolicy::OnFailure && failed {
-            f.fake.change(old, |engine| {
-                engine.exits = 1;
-                engine.state = DriverState::Absent;
-            });
-            f.passes(&mut controller, 12).await;
-            let absent_first = f.view().await.unwrap();
-            assert!(absent_first.runs[0].exit.is_none());
-            assert!(absent_first.reservation.is_some());
-            assert_eq!(
-                absent_first.resource.observed[0].state,
-                ReplicaState::Uncertain
-            );
-            f.fake
-                .change(old, |engine| engine.state = DriverState::Indeterminate);
-            f.passes(&mut controller, 8).await;
-        }
         f.fake.change(old, |engine| {
             engine.state = DriverState::Exited {
                 container: Some(name),
@@ -3864,9 +3901,51 @@ async fn kill_after_dispatch_marker_holds_the_original_create() {
     store.shutdown().await.unwrap();
 
     kill_at(root, "permit").await;
+    kill_at(root, "dispatch_journalled").await;
     assert_eq!(std::fs::read(root.join("engine.json")).unwrap(), b"{}");
-    kill_at(root, "dispatch_marked").await;
-    kill_at(root, "fresh_dispatch_held").await;
+
+    // Reopening first commits the journalled operation, then dies before it
+    // calls an engine that has never heard of this execution. A transient
+    // observer failure before this commit carries no dispatch evidence.
+    kill_at(root, "dispatch_marked_after_error").await;
+    assert_eq!(std::fs::read(root.join("engine.json")).unwrap(), b"{}");
+    let store = canaveral_store::SqliteStore::open(root.join("store.db"), durable_identity())
+        .await
+        .unwrap();
+    let node = NodeActor {
+        node_id: id(101),
+        incarnation: 1,
+    };
+    let run = inspect_execution(&store, node, object).await.unwrap().runs[0];
+    let create = DriverOperation {
+        execution: run.work,
+        step: DriverStep::Create,
+        id: run.first_dispatch.unwrap(),
+        restart_container: None,
+    };
+    commit(
+        &store,
+        Actor::Node(node),
+        Mutation::UpdatePermanentRun {
+            work: run.work,
+            update: PermanentRunUpdate::Hold(PermanentHold::Create),
+        },
+        None,
+    )
+    .await;
+    store.shutdown().await.unwrap();
+
+    kill_at(root, "operator_cleared").await;
+    kill_at(root, "ready").await;
+    let driver = ProcessDriver {
+        file: root.join("engine.json"),
+        checkpoint: String::new(),
+    };
+    assert!(driver.operation(create).await.is_ok());
+    let engines: ProcessEngines =
+        serde_json::from_slice(&std::fs::read(driver.file).unwrap()).unwrap();
+    assert_eq!(engines[&run.work.permit.id].calls[0], create);
+    assert_eq!(engines[&run.work.permit.id].calls.len(), 2);
 }
 
 #[tokio::test]
@@ -3908,4 +3987,189 @@ async fn held_vm_exit_records_evidence_while_start_is_indeterminate() {
     let stopped = f.view().await.unwrap();
     assert!(stopped.restart_blocked);
     assert!(stopped.reservation.is_none());
+}
+
+#[tokio::test]
+async fn retired_marked_create_is_sealed_without_calling_create() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let engine_file = root.join("engine.json");
+    let store = canaveral_store::SqliteStore::create(root.join("store.db"), durable_identity())
+        .await
+        .unwrap();
+    std::fs::write(&engine_file, b"{}").unwrap();
+    let (node, owner, object) = seed_local(&store, id(100), id(101), true, 100).await;
+    commit(
+        &store,
+        owner,
+        Mutation::CreatePermanent {
+            object,
+            spec: Box::new(permanent_spec(PermanentKind::Vm)),
+            manager: PermanentManager::Direct,
+        },
+        None,
+    )
+    .await;
+    store.shutdown().await.unwrap();
+
+    kill_at(root, "dispatch_marked").await;
+    let store = canaveral_store::SqliteStore::open(root.join("store.db"), durable_identity())
+        .await
+        .unwrap();
+    let view = inspect_execution(&store, node, object).await.unwrap();
+    let run = view.runs[0];
+    commit(
+        &store,
+        owner,
+        Mutation::DeletePermanent { object },
+        Some(view.resource.version),
+    )
+    .await;
+    store.shutdown().await.unwrap();
+
+    kill_at(root, "removed").await;
+    let engine: ProcessEngines =
+        serde_json::from_slice(&std::fs::read(&engine_file).unwrap()).unwrap();
+    assert!(engine[&run.work.permit.id].calls.is_empty());
+    let operation = DriverOperation {
+        execution: run.work,
+        id: run.first_dispatch.unwrap(),
+        step: DriverStep::Create,
+        restart_container: None,
+    };
+    let driver = ProcessDriver {
+        file: engine_file,
+        checkpoint: String::new(),
+    };
+    assert!(
+        driver.operation(operation).await.is_err(),
+        "late create revived a retired permit"
+    );
+}
+
+#[tokio::test]
+async fn absence_without_exit_evidence_names_the_hold_and_allows_deletion() {
+    let mut f = ReconcileFixture::build(true, 200).await;
+    let project = f.object.collection.project().unwrap();
+    f.object.collection = Collection::Permanent {
+        project,
+        resource_kind: PermanentKind::Service,
+    };
+    let mut spec = permanent_spec(PermanentKind::Service);
+    let PermanentConfig::Service(service) = &mut spec.workload else {
+        unreachable!()
+    };
+    service.containers[0].restart_policy = RestartPolicy::OnFailure;
+    f.create(spec).await;
+    let mut controller = f.reconciler();
+    let work = f.grant(&mut controller).await;
+    f.passes(&mut controller, 16).await;
+    f.fake.change(work, |engine| {
+        engine.state = DriverState::Absent;
+        engine.exits = 1;
+    });
+    let mut controller = f.reconciler();
+    f.passes(&mut controller, 24).await;
+    let view = f.view().await.unwrap();
+    assert!(view.runs[0].exit.is_none());
+    assert!(view.reservation.is_some());
+    let condition = view
+        .resource
+        .conditions
+        .iter()
+        .find(|condition| condition.reason == "exit_evidence_missing")
+        .unwrap();
+    assert_eq!(condition.choices, ["observe_again", "delete_workload"]);
+    f.fake
+        .change(work, |engine| assert_eq!(engine.calls.len(), 2));
+
+    f.delete().await;
+    f.passes(&mut controller, 24).await;
+    assert!(matches!(
+        inspect_execution(&f.store, f.node, f.object).await,
+        Err(ErrorCode::NotFound)
+    ));
+    f.fake
+        .change(work, |engine| assert_eq!(engine.calls.len(), 2));
+}
+
+struct FailedScanPage<'a> {
+    inner: &'a MemoryStore,
+    failures: std::sync::atomic::AtomicUsize,
+    keys: std::sync::atomic::AtomicUsize,
+}
+
+impl Store for FailedScanPage<'_> {
+    async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        self.inner.propose(command).await
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if matches!(
+            query.kind,
+            QueryKind::PermanentReconcile { after: None, .. }
+        ) {
+            self.failures.fetch_add(1, Relaxed);
+            return Err(StoreError::Corrupt);
+        }
+        if matches!(
+            query.kind,
+            QueryKind::PermanentScanAfter {
+                after: None,
+                runs: false
+            }
+        ) {
+            self.keys.fetch_add(1, Relaxed);
+        }
+        self.inner.read(query).await
+    }
+
+    async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
+        self.inner.changes(scope, cursor).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bad_scan_page_backs_off_and_later_intent_still_runs() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut f = ReconcileFixture::build(true, 100).await;
+    let mut objects = [
+        f.object,
+        Object {
+            id: id(4010),
+            ..f.object
+        },
+    ];
+    objects.sort_by_key(|object| permanent_assignment(*object, 0));
+    for object in objects {
+        f.object = object;
+        f.create(permanent_spec(PermanentKind::Vm)).await;
+    }
+    let store = FailedScanPage {
+        inner: &f.store,
+        failures: 0.into(),
+        keys: 0.into(),
+    };
+    let mut controller = f.reconciler();
+    for _ in 0..24 {
+        controller.step(&store).await.unwrap();
+    }
+    assert_eq!(store.failures.load(Relaxed), 1);
+    assert_eq!(store.keys.load(Relaxed), 1);
+    assert_eq!(
+        f.view().await.unwrap().resource.observed[0].state,
+        ReplicaState::Ready
+    );
+    let unread = inspect_execution(&f.store, f.node, objects[0])
+        .await
+        .unwrap();
+    assert!(unread.permit.is_none());
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..8 {
+        controller.step(&store).await.unwrap();
+    }
+    assert_eq!(store.failures.load(Relaxed), 2);
+    assert_eq!(store.keys.load(Relaxed), 2);
 }

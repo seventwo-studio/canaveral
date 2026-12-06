@@ -131,6 +131,7 @@ impl WorkloadHolds {
 }
 
 type RetrySlot = (Object, u16, Option<Version>);
+type RetryPage = (bool, Option<Uuid>);
 
 /// One serial local dispatch loop. The exclusive store owner must only run
 /// one reconciler with this journal directory and driver.
@@ -147,6 +148,7 @@ pub struct Reconciler<D> {
     issue: Option<ReconcileIssue>,
     next_issue_log: Option<tokio::time::Instant>,
     issue_retries: std::collections::BTreeMap<RetrySlot, tokio::time::Instant>,
+    page_retries: std::collections::BTreeMap<RetryPage, (tokio::time::Instant, Option<Uuid>)>,
     observe_skips: std::collections::BTreeMap<Version, (u8, u8)>,
     current: Option<(Object, u16, u16)>,
     holds: WorkloadHolds,
@@ -169,6 +171,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
             issue: None,
             next_issue_log: None,
             issue_retries: Default::default(),
+            page_retries: Default::default(),
             observe_skips: Default::default(),
             current: None,
             holds: WorkloadHolds(requests),
@@ -225,6 +228,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
         loop {
             let now = tokio::time::Instant::now();
             self.issue_retries.retain(|_, until| *until > now);
+            self.page_retries.retain(|_, (until, _)| *until > now);
             let mut progress = false;
             for step in 0..MAX_RECONCILE_STEPS_PER_WAKE {
                 if let Ok(request) = self.hold_requests.try_recv() {
@@ -295,20 +299,18 @@ impl<D: WorkloadDriver> Reconciler<D> {
             return self.cleanup_step(store).await;
         }
         if self.current.is_none() {
-            let View::PermanentReconcile { items, next_after } = self
-                .read(
-                    store,
-                    QueryKind::PermanentReconcile {
-                        after: self.after,
-                        limit: 1,
-                    },
-                )
-                .await?
-            else {
-                return Err(StoreError::Corrupt.into());
-            };
-            self.after = next_after;
-            self.current = items.first().map(|item| (item.object, 0, item.replicas));
+            match self.scan_page(store, (false, self.after)).await {
+                Ok(View::PermanentReconcile { items, next_after }) => {
+                    self.after = next_after;
+                    self.current = items.first().map(|item| (item.object, 0, item.replicas));
+                }
+                Err(next) => {
+                    self.after = next;
+                    self.scanning_runs = next.is_none();
+                    return Ok(ReconcileStep::Idle);
+                }
+                Ok(_) => unreachable!("scan_page validates the response"),
+            }
         }
         let Some((object, replica, replicas)) = self.current else {
             self.scanning_runs = true;
@@ -333,18 +335,21 @@ impl<D: WorkloadDriver> Reconciler<D> {
     }
 
     async fn cleanup_step(&mut self, store: &impl Store) -> Result<ReconcileStep> {
-        let View::PermanentRunScan { work, next_after } = self
-            .read(
-                store,
-                QueryKind::PermanentRunScan {
-                    after: self.runs_after,
-                },
-            )
-            .await?
-        else {
-            return Err(StoreError::Corrupt.into());
+        let work = match self.scan_page(store, (true, self.runs_after)).await {
+            Ok(View::PermanentRunScan { work, next_after }) => {
+                self.runs_after = next_after;
+                work
+            }
+            Err(next) => {
+                self.runs_after = next;
+                if next.is_none() {
+                    self.scanning_runs = false;
+                    self.completed_scan = true;
+                }
+                return Ok(ReconcileStep::Idle);
+            }
+            Ok(_) => unreachable!("scan_page validates the response"),
         };
-        self.runs_after = next_after;
         let Some(work) = work else {
             self.scanning_runs = false;
             self.completed_scan = true;
@@ -360,6 +365,44 @@ impl<D: WorkloadDriver> Reconciler<D> {
             return Ok(ReconcileStep::Idle);
         }
         self.drive(store, work, view).await
+    }
+
+    async fn scan_page(
+        &mut self,
+        store: &impl Store,
+        page: RetryPage,
+    ) -> std::result::Result<View, Option<Uuid>> {
+        if let Some((until, next)) = self.page_retries.get(&page) {
+            if *until > tokio::time::Instant::now() {
+                return Err(*next);
+            }
+        }
+        self.page_retries.remove(&page);
+        let (runs, after) = page;
+        let query = if runs {
+            QueryKind::PermanentRunScan { after }
+        } else {
+            QueryKind::PermanentReconcile { after, limit: 1 }
+        };
+        let error = match (runs, self.read(store, query).await) {
+            (true, Ok(view @ View::PermanentRunScan { .. }))
+            | (false, Ok(view @ View::PermanentReconcile { .. })) => return Ok(view),
+            (_, Err(error)) => error,
+            _ => StoreError::Corrupt.into(),
+        };
+        self.report_issue(&error);
+        let next = match self
+            .read(store, QueryKind::PermanentScanAfter { after, runs })
+            .await
+        {
+            Ok(View::PermanentScanAfter(next)) if next > after => next,
+            _ => None,
+        };
+        self.page_retries.insert(
+            page,
+            (tokio::time::Instant::now() + Duration::from_secs(1), next),
+        );
+        Err(next)
     }
 
     fn defer_issue_retry(&mut self, slot: RetrySlot) -> bool {
@@ -835,7 +878,10 @@ impl<D: WorkloadDriver> Reconciler<D> {
         .await;
         let Ok(Ok(observed)) = observed else {
             self.defer_observation(execution);
-            if current && runnable {
+            if current
+                && runnable
+                && tracked.is_some_and(|run| run.first_dispatch.is_some() || run.sample.is_some())
+            {
                 self.report_uncertain(store, execution, &view.resource)
                     .await?;
             }
@@ -847,28 +893,60 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 .indeterminate(store, execution, &view, &mut journal, held, 0)
                 .await;
         }
-        let unstarted = journal.pending.is_none()
-            && !journal.created
-            && !journal.started
-            && held.is_none()
-            && tracked.is_none_or(|run| run.first_dispatch.is_none() && run.sample.is_none())
-            && !view
-                .resource
-                .observed
-                .iter()
-                .any(|report| report.permit_id == execution.permit.id);
-        if observed.state == DriverState::Unknown && unstarted {
-            if runnable {
-                let operation =
-                    journal_operation(execution, DriverStep::Create, None, 0, journal.attempt);
-                return self
-                    .dispatch_effect(store, operation, &mut journal, version, Some(true))
-                    .await;
+        if observed.state == DriverState::Unknown {
+            let initial_create =
+                journal_operation(execution, DriverStep::Create, None, 0, journal.attempt);
+            let fresh_intent = !journal.created
+                && !journal.started
+                && held.is_none()
+                && tracked.is_none_or(|run| run.first_dispatch.is_none() && run.sample.is_none())
+                && !view
+                    .resource
+                    .observed
+                    .iter()
+                    .any(|report| report.permit_id == execution.permit.id);
+            if fresh_intent
+                && journal
+                    .pending
+                    .is_none_or(|pending| pending == initial_create)
+            {
+                if runnable {
+                    return self
+                        .dispatch_effect(store, initial_create, &mut journal, version, Some(true))
+                        .await;
+                }
+                self.update_run(store, execution, PermanentRunUpdate::Cleaned, version)
+                    .await?;
+                self.remove_journal(execution)?;
+                return Ok(ReconcileStep::Progress);
             }
-            self.update_run(store, execution, PermanentRunUpdate::Cleaned, version)
-                .await?;
-            self.remove_journal(execution)?;
-            return Ok(ReconcileStep::Progress);
+            if journal.pending == Some(initial_create)
+                && !journal.created
+                && !journal.started
+                && observed.pending == OperationStatus::Indeterminate
+                && tracked.is_some_and(|run| {
+                    run.first_dispatch == Some(initial_create.id)
+                        && run.sample.is_none()
+                        && (run.hold.is_none() || run.hold == Some(PermanentHold::Create))
+                })
+            {
+                self.defer_observation(execution);
+                let pending = self
+                    .indeterminate(store, execution, &view, &mut journal, held, 0)
+                    .await?;
+                if runnable {
+                    self.effect(store, initial_create, true).await?;
+                } else {
+                    // Recording retirement does not prove that create never arrived.
+                    // Seal the ID at the engine and wait for its absence sample.
+                    let _ = tokio::time::timeout(
+                        self.driver_timeout,
+                        self.driver.seal_create(initial_create),
+                    )
+                    .await;
+                }
+                return Ok(pending);
+            }
         }
         // A pending operation may still apply. A known exit is retained
         // even in that case, but it does not authorize an effect.
@@ -1058,7 +1136,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
             )
             .await?;
         }
-        self.effect(store, operation).await
+        self.effect(store, operation, false).await
     }
 
     async fn next_running_effect(
@@ -1096,6 +1174,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
         &mut self,
         store: &impl Store,
         operation: DriverOperation,
+        retry_first_create: bool,
     ) -> Result<ReconcileStep> {
         let view = self
             .execution(
@@ -1106,13 +1185,17 @@ impl<D: WorkloadDriver> Reconciler<D> {
             .await?;
         let starting = matches!(operation.step, DriverStep::Create | DriverStep::Start);
         let current = view.permit == Some(operation.execution.permit);
-        let held = view
-            .runs
-            .iter()
-            .any(|run| run.work == operation.execution && run.hold.is_some());
         let run = view.runs.iter().find(|run| run.work == operation.execution);
         let tracked_retiring = run.is_some_and(|run| run.retiring);
-        if held
+        let held = run.and_then(|run| run.hold);
+        let replay_allowed = operation.step == DriverStep::Create
+            && run.is_some_and(|run| {
+                run.first_dispatch == Some(operation.id)
+                    && run.sample.is_none()
+                    && (held.is_none() || held == Some(PermanentHold::Create))
+            });
+        if (retry_first_create && !replay_allowed)
+            || (held.is_some() && !retry_first_create)
             || run.is_none_or(|run| run.first_dispatch.is_none())
             || (starting && (!current || !can_start(&view, operation.execution)))
             || (!starting && !tracked_retiring)

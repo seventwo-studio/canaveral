@@ -70,7 +70,11 @@ pub struct DriverFault;
 
 /// Bind every effect and observation to the full execution identity. The
 /// engine must deduplicate repeated operation IDs across daemon restarts.
-/// The driver observes a pending ID before any retry. Once it reports
+/// The driver observes a pending ID before any retry. Create must be
+/// idempotent on same-ID replay, including after an unknown observation.
+/// If the engine cannot preserve deduplication after losing its ownership
+/// history, it refuses the replay.
+/// Once the driver reports
 /// `NotApplied`, it refuses that ID permanently, including delayed calls.
 /// The reconciler can then issue a new attempt if intent still requires it.
 /// Assign the sequence at sampling time and retain it across adapter restarts.
@@ -89,6 +93,15 @@ pub trait WorkloadDriver: Send + Sync {
         &mut self,
         operation: DriverOperation,
         spec: &PermanentSpec,
+    ) -> impl Future<Output = Result<(), DriverFault>> + Send;
+
+    /// Permanently refuse this create ID if no effect applied or can arrive.
+    /// On success, subsequent observation can prove absence and report the
+    /// pending ID as not applied. An owned object or in-flight effect must
+    /// cause refusal instead of an absence attestation.
+    fn seal_create(
+        &mut self,
+        operation: DriverOperation,
     ) -> impl Future<Output = Result<(), DriverFault>> + Send;
 
     fn start(

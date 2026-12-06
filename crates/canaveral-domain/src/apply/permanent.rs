@@ -796,11 +796,12 @@ fn update_run(
     } else {
         runs.remove(&work.permit.id);
     }
-    let hold_changed = before.and_then(|run| run.hold) != after.and_then(|run| run.hold);
-    if hold_changed {
+    let condition_changed = before.and_then(|run| run.hold) != after.and_then(|run| run.hold)
+        || before.is_some_and(missing_exit_evidence) != after.is_some_and(missing_exit_evidence);
+    if condition_changed {
         value
             .conditions
-            .retain(|condition| !is_hold_condition(condition));
+            .retain(|condition| !is_run_condition(condition));
         value.conditions.extend(runs.values().filter_map(|run| {
             let hold = run.hold?;
             Some(PermanentCondition {
@@ -813,6 +814,19 @@ fn update_run(
                 choices: vec!["observe_again".into(), "clear_hold".into()],
             })
         }));
+        value.conditions.extend(
+            runs.values()
+                .filter(|run| missing_exit_evidence(**run))
+                .map(|run| PermanentCondition {
+                    kind: PermanentConditionType::HostUncertain,
+                    reason: "exit_evidence_missing".into(),
+                    message: Some(format!(
+                        "Replica {}, permit {} is absent without matching exit evidence",
+                        run.work.replica, run.work.permit.id
+                    )),
+                    choices: vec!["observe_again".into(), "delete_workload".into()],
+                }),
+        );
     }
     plan.put(
         key,
@@ -822,7 +836,16 @@ fn update_run(
             Record::PermanentRuns(runs.into_values().collect())
         },
     );
-    Ok(hold_changed || report_changed)
+    Ok(condition_changed || report_changed)
+}
+
+fn missing_exit_evidence(run: PermanentRun) -> bool {
+    !run.retiring
+        && run.sample.is_some_and(|sample| {
+            sample.state == PermanentObservationState::Absent
+                && sample.uncertain_if_live
+                && run.exit.is_none_or(|exit| exit.count != sample.exits)
+        })
 }
 
 pub(super) fn execution(
@@ -913,22 +936,23 @@ pub(super) fn execution(
     })
 }
 
-fn is_hold_condition(condition: &PermanentCondition) -> bool {
-    [
-        PermanentHold::Create,
-        PermanentHold::Start,
-        PermanentHold::Stop,
-        PermanentHold::Destroy,
-        PermanentHold::Observe,
-    ]
-    .iter()
-    .any(|hold| condition.reason == hold.reason())
+fn is_run_condition(condition: &PermanentCondition) -> bool {
+    condition.reason == "exit_evidence_missing"
+        || [
+            PermanentHold::Create,
+            PermanentHold::Start,
+            PermanentHold::Stop,
+            PermanentHold::Destroy,
+            PermanentHold::Observe,
+        ]
+        .iter()
+        .any(|hold| condition.reason == hold.reason())
 }
 
 fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Decision<()> {
     value.version = value.version.checked_add(1).ok_or(StoreError::Corrupt)?;
     let mut projected = conditions(&value);
-    projected.extend(value.conditions.into_iter().filter(is_hold_condition));
+    projected.extend(value.conditions.into_iter().filter(is_run_condition));
     value.conditions = projected;
     let list_key = RecordKey::Subject(Subject::Object(obj(
         Collection::PermanentLive {
