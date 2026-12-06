@@ -25,10 +25,13 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 12, state format 12 and Raft format 9. Open checks the database and
+schema 13, state format 13 and Raft format 10. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schemas 9 and 10, the schema 11 queue prototype,
-and replication-only stores require a fresh state directory. Creating that directory initializes the epoch and snapshot
+the schema 12 control prototype, and replication-only stores require a fresh
+state directory. Open inspects checkpointed formats before SQLite can
+recover their journals. A store with recovery sidecars and a missing
+ownership lock is refused. Creating a fresh directory initializes the epoch and snapshot
 tables in schema step 3 and the bootstrap flag in step 4, then stamps the
 combined format. These steps do not migrate prototype data.
 
@@ -57,7 +60,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP04`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP05`. Each JSON frame has an eight-byte
 big-endian length. The header holds the Raft format, installation ID, epoch,
 last applied log ID, committed membership with its log ID, retained change
 floor, latest cursor, record count and committed control state. Records
@@ -145,7 +148,7 @@ After an interruption, supply the committed joint revision and the same final
 set to resume. Removed voters are removed from the peer list.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/2`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/3`. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -161,7 +164,7 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors.
 
-On TLS, a four-byte network-order length prefixes each `CNV2` frame. The
+On TLS, a four-byte network-order length prefixes each `CNV3` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -284,12 +287,41 @@ and retry with that revision. Only the exact intent
 can finish that joint configuration. The final applied membership, public
 CA removal, control endpoints, receipt and applied position commit together
 at full durability. Use the same operation ID on retries. The store retains
-the latest 128 completed membership receipts. An unfinished intent remains
-pending and can be retried after catch-up or restored quorum.
+the latest 128 completed membership receipts. Before joint membership, an authorized caller can withdraw an unfinished
+intent with `withdraw_membership(operation_id, intent_position)`. The store
+commits a withdrawal receipt and frees the slot. After joint membership,
+retry with its revision. The joint step authorizes finalization, so the
+membership-policy hook cannot veto it.
+
+A transition names the disposition of every departing voter. A retained
+learner can keep its CA or remain in the roster without TLS authority.
+Promotion checks the learner's applied position against the same tail
+used for admission. Existing voters must have applied the learner's
+admission before promotion. Before removing voters, resolve any retained
+learners by promoting or removing them. The store reports `StaleLearner`
+rather than rotating away their known leaders. A single transition cannot
+both promote new voters and retain a departing voter as a trusted learner.
+
+Provision the same versioned `MembershipDomainEffect` on each daemon.
+The apply transaction invokes it when control authority leaves the bundle.
+It receives the exact peer identity, log position and transactional domain
+rows. Implement it as a deterministic projection with no network, clock
+or authorization checks. Snapshot install restores its resulting rows.
+An absent or mismatched implementation fails application of an entry that
+requires it.
+
+Use `MembershipChange::UpdateEndpoints` to commit replication, enrolment
+and HTTP API addresses separately. It may also rotate the enrolled leaf
+SPKI. The store applies the update as control metadata without changing
+Openraft's immutable member data. `leader_barrier()` returns the quorum
+boundary, producing leader and committed HTTP address. The daemon owns
+HTTP forwarding and should retry if either quorum or the address is absent.
 
 Set `ReplicationOptions::membership_policy` to screen bootstrap, intent
-preparation, and each individual local configuration proposal. The default
-allows. The store also runs assigned-index gate admission before Raft accepts
+preparation, withdrawal, and the initial local configuration proposal. It
+runs on the proposing leader and also screens first-voter bootstrap. Inbound
+appends, snapshot install and empty learner startup do not run the hook.
+The default allows. The store also runs assigned-index gate admission before Raft accepts
 each membership payload. A detached admission guard survives caller timeout
 until durable append or engine rejection. Separate operation serialization
 lets inbound traffic proceed during the wait for commitment.
@@ -297,12 +329,27 @@ lets inbound traffic proceed during the wait for commitment.
 `committed_trust_evidence(position)` returns evidence for an exact, locally
 applied membership position. It includes the predecessor and resulting
 configurations with voter sets and authenticated member identities, the
-resulting public CA bundle, and the control endpoints. Use the predecessor
+resulting public CA bundle, and the control endpoints. Keep `snapshot_frame_bytes` at 32 MiB for a
+managed cluster. Its certificate and receipt history occupies one header
+frame. Checkpoint signing bytes are the ASCII context
+`canaveral/committed-control-checkpoint/1` and a NUL byte, followed by compact
+UTF-8 JSON. Fields appear as `installationId`, `epoch`, `position` (index,
+term, leader), `predecessor`, `voterSets`, `authorities`, `endpoints` and
+`peers`, followed by `leafPins` when present and `finalDisposition` on
+the joint step. UUID maps and voter sets use ascending order. The predecessor digest
+is SHA-256 over those bytes with that predecessor set to JSON null. Use the predecessor
 revision to link to an already trusted configuration. A verifier must check
-distinct signers from the pinned authorities and each constituent majority
-whenever the trusted step requires a joint quorum. The store does not sign
+distinct signers from the pinned authorities and the majority of each
+constituent set in the anchor. A final step is the exception: the verified
+joint step already authorized the exact target set. A target majority can
+attest that projection. The final cannot introduce peers, keys or endpoint
+changes, and only departing voters may lose their peer, CA or endpoints.
+Beyond the retained chain, an operator needs to enrol from a separately
+authenticated pin. The store does not sign
 or distribute attestations. It retains the latest 16 membership evidence
-records across compaction and snapshot install. Missing or conflicting
+records and the oldest record’s immediate predecessor material across
+compaction and snapshot install. This preserves a bounded snapshot header
+alongside the latest 128 receipts. Missing or conflicting
 positions return `EvidenceUnavailable`.
 
 `view().progress` and `health().peer_progress` expose diagnostic matched and
@@ -320,8 +367,16 @@ remain unknown. Promotion always queries the learner again.
 - Keep each control node's CA private key on that node. Replicate the public
   CA certificates as a trust bundle.
 - Remove a departed control node's CA in the same membership commit.
-  Enrolment must install the committed bundle on each transport. The
-  transport exposes replacement independently of certificate issuance.
+  Local certificate renewal uses the applied trust bundle.
+
+The store reconciles enrolled transports on reopen, membership apply and
+snapshot install. Each authenticated leaf must chain to its own issuer and
+match its enrolled public key. An admitted pending learner's CA permits
+the TLS handshake and leaves Raft role checks in force. Observe the applied
+bundle through `applied_trust()`. Provision an empty learner using
+`pin_seed_issuers` with the admission configuration and CA bundle after the daemon has
+verified the checkpoint chain. The voter pins are then bound to that
+admission rather than inferred from the learner's empty domain state.
 
 The lane uses a 100 ms heartbeat and checks for election after 500–849 ms
 without contact. Dial attempts have a 750 ms timeout and reconnect backoff
@@ -329,6 +384,9 @@ of 60–960 ms plus up to 79 ms of seeded jitter. The normal call deadline is
 5 seconds, further limited by Openraft for vote and append calls. A partial frame
 has a 15-second deadline. Idle sessions send a keepalive every five seconds.
 Snapshots have a 180-second deadline.
+Apply receives the log ID of a command. It cannot prove the originating
+term committed that entry. A successor can commit an inherited suffix.
+
 The lane clock drives these timings and compaction retries. Openraft's
 leader lease, last-quorum-acknowledged time and metrics use Tokio's monotonic
 clock, which stops during suspend on the target platforms. They carry no

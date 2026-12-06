@@ -78,8 +78,9 @@ export function replicationCapabilities() {
           .map(method => `${name}.${method}`)),
       ...rustMembers(`${replication}/mod.rs`, 'pub trait ConsensusGate', methods)
         .map(method => `ConsensusGate.${method}`),
-      ...rustMembers(`${replication}/control.rs`, 'pub trait MembershipPolicy', methods)
-        .map(method => `MembershipPolicy.${method}`),
+      ...['MembershipPolicy', 'MembershipDomainEffect'].flatMap(name =>
+        rustMembers(`${replication}/control.rs`, `pub trait ${name}`, methods)
+          .map(method => `${name}.${method}`)),
     ],
     'membership-op': rustMembers(`${replication}/membership.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
     'membership-error': rustMembers(`${replication}/membership.rs`, 'pub enum MembershipError', variants),

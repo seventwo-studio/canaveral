@@ -738,6 +738,8 @@ mod tests {
                 .into_iter()
                 .collect(),
             peers: Default::default(),
+            leaf_pins: Default::default(),
+            final_disposition: None,
         };
         let mut state = MemberState {
             installation_id: Uuid::nil(),

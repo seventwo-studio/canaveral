@@ -3,13 +3,17 @@
 mod control;
 mod diagnostics;
 mod membership;
-pub(crate) use control::{apply_control_membership, commit_control_intent, MembershipEffect};
 pub(crate) use control::{
-    control_state, save_control_state, valid_control_endpoints, ControlState,
+    applied_trust, apply_control_membership, commit_control_intent, withdraw_control_intent,
+    MembershipEffect,
+};
+pub(crate) use control::{
+    control_state, save_control_state, valid_control_endpoints, valid_pin, ControlState,
 };
 pub use control::{
-    CommittedTrustEvidence, MembershipChange, MembershipIntent, MembershipPolicy,
-    MembershipReceipt, MembershipStep, PendingMembership,
+    AppliedTrust, CommittedTrustEvidence, ControlEndpoints, DepartingVoter, MembershipChange,
+    MembershipDomainEffect, MembershipIntent, MembershipPolicy, MembershipReceipt, MembershipStep,
+    PendingMembership,
 };
 mod memory;
 mod persistence;
@@ -22,8 +26,8 @@ mod wire;
 mod tests;
 
 pub use membership::{
-    Configuration, ControlSnapshot, MembershipError, MembershipView, PeerProgress,
-    PromotionBlocker, Revision,
+    Configuration, ControlSnapshot, LeaderBarrier, LeaderBarrierError, MembershipError,
+    MembershipView, PeerProgress, PromotionBlocker, Revision,
 };
 pub use memory::{FaultAction, MemoryNetwork};
 pub(crate) use persistence::{gate_entries, vote_change};
@@ -195,7 +199,10 @@ pub struct ReplicationOptions {
     pub seed_peers: Vec<Peer>,
     pub bootstrap_ca: Option<canaveral_domain::PublicControlCa>,
     pub bootstrap_control_endpoints: Vec<SocketAddr>,
+    pub bootstrap_api_address: Option<SocketAddr>,
+    pub bootstrap_leaf_spki: Option<Vec<u8>>,
     pub membership_policy: Arc<dyn MembershipPolicy>,
+    pub membership_domain_effect: Option<Arc<dyn MembershipDomainEffect>>,
     pub advertised_addresses: Vec<SocketAddr>,
     pub snapshot_limits: SnapshotLimits,
     pub timing_seed: u64,
@@ -210,7 +217,10 @@ impl ReplicationOptions {
             seed_peers: Vec::new(),
             bootstrap_ca: None,
             bootstrap_control_endpoints: Vec::new(),
+            bootstrap_api_address: None,
+            bootstrap_leaf_spki: None,
             membership_policy: Arc::new(control::AllowMembership),
+            membership_domain_effect: None,
             advertised_addresses: Vec::new(),
             snapshot_limits: SnapshotLimits::default(),
             timing_seed: 0,
@@ -261,6 +271,11 @@ impl Replication {
             || options.seed_peers.len() >= MAX_PEERS
             || options.advertised_addresses.len() > 4
             || !valid_control_endpoints(&options.bootstrap_control_endpoints)
+            || !valid_control_endpoints(options.bootstrap_api_address.as_slice())
+            || options
+                .bootstrap_leaf_spki
+                .as_deref()
+                .is_some_and(|pin| !valid_pin(pin))
             || options
                 .seed_peers
                 .iter()
@@ -319,6 +334,10 @@ impl Replication {
             addresses: self.options.advertised_addresses.clone(),
         });
         member.ca.clone_from(&self.options.bootstrap_ca);
+        member.api_address = self.options.bootstrap_api_address;
+        member
+            .leaf_spki
+            .clone_from(&self.options.bootstrap_leaf_spki);
         member
             .control_endpoints
             .clone_from(&self.options.bootstrap_control_endpoints);
@@ -1081,21 +1100,47 @@ impl Replication {
     }
 
     pub(crate) async fn forward_read(self: &Arc<Self>) -> Result<(), StoreError> {
+        self.forward_read_boundary().await.map(|_| ())
+    }
+
+    pub(super) async fn forward_read_boundary(
+        self: &Arc<Self>,
+    ) -> Result<(PeerIdentity, LogPosition), StoreError> {
         deadline(self.clock(), RPC_TIMEOUT, async {
             let leader = self.known_leader().await?;
             let response = self.rpc(&leader, Request::Barrier, RPC_TIMEOUT).await?;
             let Response::Boundary(boundary) = response else {
                 return Err(invalid());
             };
-            let node = self.node()?;
-            node.wait(None)
+            let through = LogPosition::from_log_id(&boundary);
+            if through.leader != leader.identity.node_id {
+                return Err(invalid());
+            }
+            self.node()?
+                .wait(None)
                 .applied_index_at_least(Some(boundary.index), "forwarded read boundary")
                 .await
                 .map_err(|_| unavailable())?;
-            Ok(())
+            Ok((leader.identity, through))
         })
         .await
         .map_err(|_| StoreError::Unavailable)
+    }
+
+    pub(super) fn routed_peer(&self, peer: &Peer) -> Peer {
+        let trust = self.database.applied_trust();
+        let trust = trust.borrow();
+        let mut peer = peer.clone();
+        if trust
+            .issuers
+            .get(&peer.identity.node_id)
+            .is_some_and(|(id, _)| *id == peer.identity)
+        {
+            if let Some(endpoints) = trust.endpoints.get(&peer.identity.node_id) {
+                peer.addresses.clone_from(&endpoints.replication);
+            }
+        }
+        peer
     }
 
     async fn rpc(

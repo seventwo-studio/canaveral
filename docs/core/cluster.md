@@ -226,8 +226,12 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 12. Raft format 9 adds
-replicated control membership intents, effects and trust evidence. The store rejects
+version 1. SQLite schema and state format are both 13. Raft format 10 adds membership withdrawal, versioned domain effects,
+endpoint and SPKI updates, and signed joint disposition metadata.
+Managed snapshots need a 32 MiB frame limit for the control header.
+The membership policy screens local proposals and first-voter bootstrap.
+Inbound appends, snapshot install and empty learner startup follow the
+committed intent without running that policy. The store rejects
 the parent formats and older prototypes at open.
 For development, use a fresh state directory.
 
@@ -261,3 +265,7 @@ remain disabled. The store boundary still requires effective configuration
 at the decision index, atomic pin retirement with domain apply, and assigned
 index admission for membership changes before a lease integration can
 enable those decisions.
+
+Replicated clock commands need evidence that the originating term committed
+the entry. The applied log ID alone cannot distinguish an entry committed
+in its term from one inherited by a successor.
