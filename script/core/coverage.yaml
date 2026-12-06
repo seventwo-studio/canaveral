@@ -1328,7 +1328,129 @@ coverage:
       - job: core/vm-firecracker
         tests: [firecracker_native::deadline_after_launcher_death]
 
+  - capabilities:
+      - volume-operation:provision
+      - volume-operation:observe
+      - volume-operation:compact
+      - volume-operation:delete
+      - volume-outcome:Provisioned
+      - volume-outcome:Deleted
+      - volume-outcome:Observed
+      - volume-outcome:Compacted
+      - volume-state:Ready
+      - volume-refusal:OperationConflict
+      - volume-refusal:OperationRetired
+      - volume-refusal:InvalidCompaction
+      - volume-refusal:Stale
+      - feature:local-volume-replay-and-compaction
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::operation_replay_and_compaction_are_durable]
+  - capabilities:
+      - volume-operation:attach
+      - volume-operation:detach
+      - volume-operation:resolve_detach
+      - volume-attachment:disk
+      - volume-outcome:Attached
+      - volume-outcome:Detached
+      - volume-outcome:Resolved
+      - volume-refusal:InvalidProof
+      - volume-refusal:NotDetached
+      - volume-refusal:Busy
+      - feature:local-volume-writer-handoff
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::writer_handoff_preserves_data_and_requires_stop_proof]
+  - capabilities:
+      - volume-operation:open
+      - volume-operation:recover
+      - volume-state:AttachedLive
+      - volume-state:AttachedUncertain
+      - feature:local-volume-cross-process-lock
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::recovery_observes_another_process_and_holds_after_exit]
+  - capabilities:
+      - volume-operation:grow
+      - volume-outcome:Grown
+      - volume-refusal:Shrink
+      - feature:local-volume-sparse-charge
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::sparse_usage_tracks_physical_blocks_and_grow_preserves_bytes]
+  - capabilities:
+      - volume-state:Deleted
+      - volume-refusal:Interrupted
+      - volume-error:Io
+      - feature:local-volume-journal-ordering
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::crash_at_each_publication_boundary]
+  - capabilities:
+      - volume-state:OwnershipMismatch
+      - volume-refusal:Ownership
+      - feature:local-volume-marker
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::ownership_substitutions_are_refused]
+  - capabilities:
+      - volume-state:Unowned
+      - volume-state:Missing
+      - volume-refusal:Missing
+      - volume-outcome:Refused
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::unowned_and_missing_are_distinct_and_never_adopted]
+  - capabilities:
+      - volume-error:InvalidLimits
+      - volume-error:InvalidId
+      - volume-error:PrivateRoot
+      - volume-error:ReceiptLimit
+      - volume-limit:max_volumes
+      - volume-limit:max_receipts
+      - volume-limit:max_logical_bytes
+      - volume-refusal:InvalidSize
+      - volume-refusal:Capacity
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::limits_and_private_root_are_enforced]
+  - capabilities:
+      - volume-error:Journal
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::corrupt_journal_is_never_reinitialized]
+  - capabilities:
+      - volume-error:DirectoryLimit
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::directory_scan_is_bounded]
+  - capabilities:
+      - volume-error:Busy
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::transaction_contention_refuses_without_changing_the_journal]
+  - capabilities:
+      - volume-refusal:Existing
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::durable_provision_binding_reports_a_missing_file]
+  - capabilities:
+      - feature:local-volume-delete-intent
+    checks:
+      - job: core/storage-local
+        tests:
+          - canaveral_storage::local::tests::published_delete_rechecks_marker_and_identity_after_a_crash
+          - canaveral_storage::local::tests::delete_requires_the_owner_marker
+  - capabilities:
+      - volume-refusal:AttachmentRequired
+      - volume-attachment:identity
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::detach_requires_the_original_capability]
+
 unhosted:
+  - capability: local-volume-native-writer-handoff
+    reason: Requires production VM disk wiring and approved Linux and Apple guest I/O trials
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
   - capability: vm-native-firmware-tap-cgroup

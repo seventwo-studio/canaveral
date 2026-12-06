@@ -198,3 +198,17 @@ test('Firecracker setup records its commit and dirty state', {
     rmSync(root, { recursive: true });
   }
 });
+
+test('storage registration requires proofs for its operations and recovery states', async () => {
+  const { derive } = await import('./storage.coverage.mjs');
+  const sources = {};
+  derive((kind, names) => {
+    sources[kind] = names.map(name => `${kind}:${name}`);
+  }, rustMembers);
+  assert.ok(sources['volume-state'].includes('volume-state:AttachedUncertain'));
+  assert.ok(sources['volume-operation'].includes('volume-operation:resolve_detach'));
+  assert.ok(sources['volume-refusal'].includes('volume-refusal:Ownership'));
+  const data = fixture();
+  data.sources = { ...data.sources, ...sources };
+  assert.throws(() => checkRegistry(data), /Missing capability volume-state:Ready/);
+});

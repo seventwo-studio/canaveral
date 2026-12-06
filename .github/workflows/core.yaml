@@ -185,6 +185,34 @@ jobs:
       - run: cargo test -p canaveral-supervisor --locked
       - run: node script/core/check-coverage.mjs --job core/host-supervisor
 
+  storage-local:
+    name: Storage local (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: storage-local-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo fmt -p canaveral-storage --check
+      - run: cargo clippy -p canaveral-storage --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-storage --locked
+      - run: node script/core/check-coverage.mjs --job core/storage-local
+
   # Add package-group jobs here.
   # The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
