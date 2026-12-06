@@ -226,16 +226,16 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 24, and Raft format is 21.
-Snapshots start with `CNVSNP16`. The replication frame magic is `CNVE` and
-the TLS ALPN is `canaveral-store/14`.
+version 1. SQLite schema and state format are both 28, and Raft format is 25.
+Snapshots start with `CNVSNP20`. The replication frame magic is `CNVI` and
+the TLS ALPN is `canaveral-store/18`.
 
 Two incompatible predecessor layouts use schema and state 23, Raft 20,
 `CNVSNP15`, `CNVD` and `canaveral-store/13`. The renewal line adds protected
 execution ledger rows and admission, renewal and retirement commands. The
 store line adds the durable loss-prefix hold and release entry and includes
-the boundary entry identity in snapshots. The combined format carries both
-sets of records. Either predecessor requires fresh state and a uniform
+the boundary entry identity in snapshots. The new format also stores
+committed host contact. All previous formats require fresh state and a uniform
 replication protocol across the cluster.
 Managed snapshots need a 32 MiB frame limit for the control header.
 The membership policy screens local proposals and first-voter bootstrap.

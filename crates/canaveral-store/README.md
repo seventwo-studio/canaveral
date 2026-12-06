@@ -25,7 +25,7 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 24, state format 24 and Raft format 21. Open checks the database and
+schema 28, state format 28 and Raft format 25. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schemas 9 and 10, the schema 11 queue prototype,
 schemas 12 through 23, and replication-only stores require a fresh
@@ -65,7 +65,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP16`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP20`. Each JSON frame has an eight-byte
 big-endian length. The header holds the Raft format, installation ID, epoch,
 last applied log ID and entry digest, committed membership with its log ID, retained change
 floor, latest cursor, record count, committed control state and retained
@@ -157,7 +157,7 @@ The daemon can pass an already-bound Tokio TCP listener to
 and uses the socket's existing address with the enrolled TLS checks.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/14`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/18`. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -173,7 +173,7 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors.
 
-On TLS, a four-byte network-order length prefixes each wire v14 `CNVE` frame. The
+On TLS, a four-byte network-order length prefixes each wire v18 `CNVI` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.

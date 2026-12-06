@@ -16,7 +16,7 @@ use std::{io, time::Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const MAGIC: &[u8; 4] = b"CNVE";
+use crate::format::FRAME_MAGIC as MAGIC;
 const HEADER_BYTES: usize = 4 + 1 + 8 + 48 * 2;
 const REQUEST: u8 = 0;
 const RESPONSE: u8 = 1;
@@ -423,10 +423,11 @@ fn frame_parser_refuses_predecessor_magic_with_valid_header() {
         ..local
     };
     let current = Envelope::keepalive(local, peer);
-    assert_eq!(&current[..4], b"CNVE");
+    assert_eq!(&current[..4], crate::format::FRAME_MAGIC);
     assert!(Envelope::parse(&current).unwrap().is_keepalive());
     for magic in [
-        b"CNV4", b"CNV6", b"CNV7", b"CNV8", b"CNV9", b"CNVA", b"CNVB", b"CNVC", b"CNVD",
+        b"CNV4", b"CNV6", b"CNV7", b"CNV8", b"CNV9", b"CNVA", b"CNVB", b"CNVC", b"CNVD", b"CNVE",
+        b"CNVF", b"CNVG", b"CNVH",
     ] {
         let mut obsolete = current.clone();
         obsolete[..4].copy_from_slice(magic);

@@ -2888,6 +2888,16 @@ coverage:
       - job: core/host-supervisor
         tests: [canaveral_supervisor::record::tests::renewal_crash_cuts_keep_the_term_floor_without_restoring_an_arm]
   - capabilities:
+      - command:ObserveHost
+      - query:HostContact
+      - feature:authenticated-committed-host-contact
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::host_contact_is_incarnation_bound_and_replay_safe
+          - command_roundtrip::command_roundtrip
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
       - command:AdmitProtectedExecution
       - command:RenewProtectedExecution
       - command:RetireProtectedExecution

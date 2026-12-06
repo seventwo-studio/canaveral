@@ -40,6 +40,7 @@ pub enum RecordKey {
     PruneQueue(u64),
     SchedulerMaintenance,
     SchedulerPruneQueue(u64),
+    HostContact(Uuid),
     LeaseAdmission(Uuid),
     LeasePermit(Version),
 }
@@ -104,6 +105,7 @@ pub enum Record {
         fingerprint: Fingerprint,
         outcome: Outcome,
     },
+    HostContact(HostContact),
     LeaseLedger(LeaseLedger),
     LeaseExecution(Uuid),
 }
@@ -599,7 +601,9 @@ pub fn apply(
     tx: &mut impl Transaction,
     Command::V2(mut command): Command,
 ) -> StorageResult<Outcome> {
-    command.at = maintenance::advance(tx, command.at)?;
+    if !matches!(command.mutation, Mutation::ObserveHost { .. }) {
+        command.at = maintenance::advance(tx, command.at)?;
+    }
     let decision = apply_command(tx, &command);
     match decision {
         Ok(outcome) => Ok(outcome),
@@ -631,7 +635,9 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     if access.method != Some("INTERNAL")
         && !matches!(
             command.mutation,
-            Mutation::ReportInventory { .. } | Mutation::ConfirmControlSet { .. }
+            Mutation::ReportInventory { .. }
+                | Mutation::ConfirmControlSet { .. }
+                | Mutation::ObserveHost { .. }
         )
         && !matches!(
             (&command.mutation, identity),
@@ -867,6 +873,10 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         QueryKind::LocalNode { node_id } => {
             check(reader, identity, Action::Internal, Target::Public)?;
             View::Resource(required(reader, obj(Collection::Nodes, node_id))?)
+        }
+        QueryKind::HostContact { node } => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            View::HostContact(crate::host_contact::read(reader, node)?)
         }
         QueryKind::LeaseAdmission {
             execution_generation,

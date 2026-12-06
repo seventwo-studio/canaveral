@@ -68,7 +68,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             });
         }
-        ReportInventory { .. } | ConfirmControlSet { .. } => {
+        ObserveHost { .. } | ReportInventory { .. } | ConfirmControlSet { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -283,6 +283,12 @@ pub(super) fn prepare(
             plan.put(
                 RecordKey::LeaseAdmission(id),
                 Record::LeaseLedger(ledger.record(renewal, *committing_term)??),
+            );
+            let node = renewal.execution.node;
+            let contact = crate::host_contact::observe(reader, node, None)??;
+            plan.put(
+                RecordKey::HostContact(node.node_id),
+                Record::HostContact(contact),
             );
             Ok(plan)
         }

@@ -417,6 +417,11 @@ pub enum Mutation {
     RefreshOperatorSetup {
         setup: SetupGrant,
     },
+    ObserveHost {
+        node: NodeActor,
+        previous_revision: Version,
+        inventory: NodeInventory,
+    },
     ReportInventory {
         node_id: Uuid,
         incarnation: u64,

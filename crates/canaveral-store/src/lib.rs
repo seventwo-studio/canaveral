@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 mod database;
+mod format;
 mod raft;
 mod records;
 pub mod replication;

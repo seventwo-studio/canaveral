@@ -436,6 +436,10 @@ async fn foreign_or_newer_store_refused() {
         (21, 18),
         (22, 19),
         (23, 20),
+        (24, 21),
+        (25, 22),
+        (26, 23),
+        (27, 24),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -465,7 +469,7 @@ async fn foreign_or_newer_store_refused() {
             }),
             "schema {schema}, Raft format {found}"
         );
-        if [(22, 19), (23, 20)].contains(&(schema, found)) {
+        if [(22, 19), (23, 20), (24, 21), (25, 22), (26, 23), (27, 24)].contains(&(schema, found)) {
             use crate::replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock};
             let marker = StoreMarker {
                 installation_id: identity.installation_id,

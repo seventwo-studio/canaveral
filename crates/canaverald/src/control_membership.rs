@@ -307,7 +307,9 @@ impl ConsensusGate for ControlRelayGate {
                 incarnation,
                 ..
             } => *node_id == actor.node_id && *incarnation == actor.incarnation,
-            Mutation::ConfirmControlSet { node, .. } => *node == actor,
+            Mutation::ObserveHost { node, .. } | Mutation::ConfirmControlSet { node, .. } => {
+                *node == actor
+            }
             _ => false,
         }
     }

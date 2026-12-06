@@ -1565,7 +1565,8 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::Unassign { .. } => Unassign,
         Mutation::SetPlacementHold { .. } => Hold,
         Mutation::EditNode { .. } => EditNode,
-        Mutation::AdmitProtectedExecution { .. }
+        Mutation::ObserveHost { .. }
+        | Mutation::AdmitProtectedExecution { .. }
         | Mutation::RenewProtectedExecution { .. }
         | Mutation::RetireProtectedExecution { .. }
         | Mutation::Initialise { .. }
@@ -3490,4 +3491,77 @@ fn reservation_limit_bounds_fencing_cleanup() {
             None
         );
     }
+}
+
+#[test]
+fn host_contact_is_incarnation_bound_and_replay_safe() {
+    let (mut tx, operator) = fixture();
+    let query = QueryKind::HostContact { node: HOST };
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query.clone()),
+        Ok(View::HostContact(None))
+    );
+    let contact = |actor, seq, revision| {
+        command(
+            Actor::Node(actor),
+            seq,
+            None,
+            Mutation::ObserveHost {
+                node: HOST,
+                previous_revision: revision,
+                inventory: inventory([4, 4096, 4096, 0], 1),
+            },
+        )
+    };
+    assert!(matches!(
+        run(&mut tx, contact(SECOND, 10, 0)),
+        Applied::Rejected(_)
+    ));
+    assert_eq!(run(&mut tx, contact(HOST, 10, 0)), Applied::Empty);
+    assert_eq!(
+        run(&mut tx, contact(HOST, 15, 0)),
+        Applied::Rejected(ErrorCode::VersionConflict)
+    );
+    assert_eq!(
+        run(&mut tx, contact(HOST, 11, 1)),
+        Applied::Rejected(ErrorCode::RateLimited)
+    );
+    assert_eq!(run(&mut tx, contact(HOST, 15, 1)), Applied::Empty);
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query.clone()),
+        Ok(View::HostContact(Some(HostContact {
+            node: HOST,
+            revision: 2,
+            last_report_at: Some(25),
+        })))
+    );
+    assert!(read_as(&tx, operator, query).is_err());
+    let mut node = fixture_node(&tx, HOST);
+    node.cluster.placement.fenced = true;
+    put_node(&mut tx, node.clone());
+    assert_eq!(
+        run(&mut tx, contact(HOST, 20, 2)),
+        Applied::Rejected(ErrorCode::Forbidden)
+    );
+    node.cluster.placement.fenced = false;
+    node.cluster.placement.draining = true;
+    put_node(&mut tx, node.clone());
+    assert_eq!(
+        run(&mut tx, contact(HOST, 20, 2)),
+        Applied::Rejected(ErrorCode::Forbidden)
+    );
+    node.cluster.placement.draining = false;
+    node.cluster.state = NodeState::Removed;
+    put_node(&mut tx, node.clone());
+    assert!(matches!(
+        run(&mut tx, contact(HOST, 20, 2)),
+        Applied::Rejected(_)
+    ));
+    node.cluster.state = NodeState::Active;
+    node.cluster.incarnation += 1;
+    put_node(&mut tx, node);
+    assert!(matches!(
+        run(&mut tx, contact(HOST, 20, 2)),
+        Applied::Rejected(_)
+    ));
 }

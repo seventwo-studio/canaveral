@@ -155,6 +155,9 @@ pub(in crate::apply) fn cluster_guard(
     command: &CommandV2,
 ) -> Decision<Option<Outcome>> {
     match &command.mutation {
+        Mutation::ObserveHost { node, .. } => {
+            guard_node(reader, identity, *node, false)?;
+        }
         Mutation::ReportInventory {
             node_id,
             incarnation,
@@ -345,6 +348,32 @@ fn wire_budget_limit() -> Resources {
     }
 }
 
+fn report_inventory(
+    reader: &impl Reader,
+    node_id: Uuid,
+    inventory: &NodeInventory,
+    at: Timestamp,
+) -> Decision<Plan> {
+    let mut node = read_node(reader, node_id)?;
+    if inventory.reported_at <= node.inventory.reported_at {
+        return Ok(Plan::new(Applied::Empty));
+    }
+    if node.inventory.architecture != inventory.architecture
+        || node.inventory.platform != inventory.platform
+    {
+        return Err(ErrorCode::ArchitectureMismatch.into());
+    }
+    let capacity_changed = node.inventory.capacity() != inventory.capacity();
+    node.inventory = inventory.clone();
+    if capacity_changed {
+        let mut ledger = node_ledger(reader, node_id)?;
+        ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+        write_ledger(node, ledger, at)
+    } else {
+        write_node(node, at)
+    }
+}
+
 pub(super) fn prepare(
     reader: &impl Reader,
     identity: Identity,
@@ -354,28 +383,23 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match mutation {
+        Mutation::ObserveHost {
+            node,
+            previous_revision,
+            inventory,
+        } => {
+            let contact =
+                crate::host_contact::observe(reader, *node, Some((*previous_revision, at)))??;
+            let mut plan = report_inventory(reader, node.node_id, inventory, at)?;
+            plan.put(
+                RecordKey::HostContact(node.node_id),
+                Record::HostContact(contact),
+            );
+            Ok(plan)
+        }
         Mutation::ReportInventory {
             node_id, inventory, ..
-        } => {
-            let mut node = read_node(reader, *node_id)?;
-            if inventory.reported_at <= node.inventory.reported_at {
-                return Ok(Plan::new(Applied::Empty));
-            }
-            if node.inventory.architecture != inventory.architecture
-                || node.inventory.platform != inventory.platform
-            {
-                return Err(ErrorCode::ArchitectureMismatch.into());
-            }
-            let capacity_changed = node.inventory.capacity() != inventory.capacity();
-            node.inventory = inventory.clone();
-            if capacity_changed {
-                let mut ledger = node_ledger(reader, *node_id)?;
-                ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
-                write_ledger(node, ledger, at)
-            } else {
-                write_node(node, at)
-            }
-        }
+        } => report_inventory(reader, *node_id, inventory, at),
         Mutation::ConfigureNode {
             node,
             name: new_name,

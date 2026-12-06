@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP16";
+use crate::format::SNAPSHOT_MAGIC as MAGIC;
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -915,6 +915,10 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP13",
         b"CNVSNP14",
         b"CNVSNP15",
+        b"CNVSNP16",
+        b"CNVSNP17",
+        b"CNVSNP18",
+        b"CNVSNP19",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(magic).unwrap();

@@ -142,6 +142,9 @@ pub enum QueryKind {
     },
     Session,
     WatchCheckpoint(WatchScope),
+    HostContact {
+        node: crate::NodeActor,
+    },
     LeaseAdmission {
         execution_generation: Uuid,
     },
@@ -195,6 +198,7 @@ pub enum View {
     },
     Session(Session),
     WatchCheckpoint(WatchGrant),
+    HostContact(Option<crate::HostContact>),
     LeaseAdmission(Option<crate::LeaseAdmission>),
 }
 

@@ -1000,6 +1000,10 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
         b"canaveral-store/11",
         b"canaveral-store/12",
         b"canaveral-store/13",
+        b"canaveral-store/14",
+        b"canaveral-store/15",
+        b"canaveral-store/16",
+        b"canaveral-store/17",
     ] {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
         let mut old =
