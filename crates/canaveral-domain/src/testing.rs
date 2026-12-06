@@ -801,7 +801,119 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         Applied::Rejected(ErrorCode::Unauthenticated)
     );
     verify_retention(store, at, operator).await;
+    verify_first_owner_setup(store, at, operator, peer).await;
     verify_scoped_memberships(store, at, operator, a, owner_a, peer).await;
+}
+
+async fn verify_first_owner_setup(
+    store: &impl Store,
+    at: Timestamp,
+    operator: Actor,
+    owner: Actor,
+) {
+    let organisation_id = id(8300);
+    let organisation = read_object(Collection::Organisations, organisation_id);
+    let initial = setup(at, 8300);
+    let original_actor = Actor::Setup(initial.verifier);
+    let create = Mutation::CreateOrganisation {
+        organisation_id,
+        name: "Pending first owner".into(),
+        first_owner_id: id(1),
+        setup: Some(initial),
+    };
+    assert!(matches!(
+        send(store, at, operator, 8300, None, create).await,
+        Applied::Resource(Resource::Organisation(Organisation {
+            owner_setup: OwnerSetup::Pending,
+            version: 1,
+            ..
+        }))
+    ));
+    assert!(read(store, at, original_actor, QueryKind::CheckSetup)
+        .await
+        .is_ok());
+    let (installation, cursor) = watch(store, at, operator, WatchScope::Installation, 20).await;
+    let replacement = setup(at, 8301);
+    let replace = Mutation::IssueFirstOwnerSetup {
+        organisation_id,
+        setup: replacement.clone(),
+        note: None,
+    };
+    let operation = command(at, operator, 8301, None, replace.clone());
+    assert_eq!(propose(store, operation.clone()).await, Applied::Empty);
+    assert_eq!(
+        read(store, at, original_actor, QueryKind::CheckSetup).await,
+        Err(ErrorCode::InvalidCredentials)
+    );
+    let after_replace = get_changes(store, installation, cursor).await.unwrap();
+    assert!(after_replace.records.is_empty());
+    assert!(matches!(
+        read(store, at, operator, organisation.clone())
+            .await
+            .unwrap()
+            .value,
+        View::Resource(Resource::Organisation(Organisation { version: 1, .. }))
+    ));
+
+    let accept = Mutation::AcceptSetup {
+        verifier: replacement.verifier,
+    };
+    assert!(matches!(
+        send(store, at, owner, 8302, None, accept.clone()).await,
+        Applied::Resource(Resource::Account(_))
+    ));
+    assert_eq!(
+        send(store, at, owner, 8302, None, accept).await,
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    assert_eq!(propose(store, operation).await, Applied::Empty);
+    assert_eq!(
+        send(store, at, operator, 8303, None, replace).await,
+        Applied::Rejected(ErrorCode::FirstOwnerSetupComplete)
+    );
+
+    let View::Resource(
+        resource @ Resource::Organisation(Organisation {
+            owner_setup: OwnerSetup::Complete,
+            version: 2,
+            ..
+        }),
+    ) = read(store, at, operator, organisation).await.unwrap().value
+    else {
+        panic!("first-owner setup did not complete");
+    };
+    let projection = resource.api_body().unwrap();
+    let fields = projection.as_object().unwrap();
+    assert_eq!(fields.len(), 7);
+    assert!(OPERATOR_ORGANISATION_FIELDS
+        .iter()
+        .all(|field| fields.contains_key(*field)));
+    let result = get_changes(store, installation, after_replace.cursor)
+        .await
+        .unwrap();
+    assert_eq!(result.records.len(), 1);
+    assert_eq!(result.records[0].change, Change::Upsert { resource });
+
+    // The new owner can read the usual member and audit upserts, but the
+    // organisation metadata upsert is only on the installation scope.
+    let (tenant, _) = watch(
+        store,
+        at,
+        owner,
+        WatchScope::Organisation { organisation_id },
+        20,
+    )
+    .await;
+    let tenant = get_changes(store, tenant, after_replace.cursor)
+        .await
+        .unwrap();
+    assert_eq!(tenant.records.len(), 2);
+    assert!(tenant.records.iter().all(|row| matches!(
+        row.change,
+        Change::Upsert {
+            resource: Resource::OrganisationMember(_) | Resource::SetupAudit(_)
+        }
+    )));
 }
 
 async fn verify_member_names(
@@ -921,11 +1033,35 @@ async fn verify_member_names(
         send(store, at, owner, 114, Some(2), edit.clone()).await,
         Applied::Rejected(ErrorCode::VersionConflict)
     );
+    let edit = command(at, owner, 115, Some(3), edit);
+    let recorded = propose(store, edit.clone()).await;
+    assert!(
+        matches!(&recorded, Applied::Resource(Resource::OrganisationMember(member))
+        if member.version == 4 && member.display_name.as_deref() == Some("Renamed account"))
+    );
+
     assert!(matches!(
-        send(store, at, owner, 115, Some(3), edit).await,
-        Applied::Resource(Resource::OrganisationMember(member))
-            if member.version == 4 && member.display_name.as_deref() == Some("Renamed account")
+        send(
+            store,
+            at,
+            owner,
+            116,
+            Some(2),
+            Mutation::EditMe {
+                display_name: "Later account name".into(),
+            },
+        )
+        .await,
+        Applied::Resource(Resource::Account(_))
     ));
+    let current = read(store, at, owner, read_object(org_members, id(1)))
+        .await
+        .unwrap();
+    assert!(
+        matches!(current.value, View::Resource(Resource::OrganisationMember(member))
+        if member.version == 5 && member.display_name.as_deref() == Some("Later account name"))
+    );
+    assert_eq!(propose(store, edit).await, recorded);
 }
 
 async fn verify_scoped_memberships(
@@ -952,7 +1088,11 @@ async fn verify_scoped_memberships(
             }
         )
         .await,
-        Applied::Resource(Resource::Organisation(_))
+        Applied::Resource(Resource::Organisation(Organisation {
+            owner_setup: OwnerSetup::Complete,
+            version: 1,
+            ..
+        }))
     ));
     let invitation = setup(at, 8001);
     let open = Mutation::CreateOrganisationMember {

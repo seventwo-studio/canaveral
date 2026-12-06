@@ -180,6 +180,14 @@ route!(
     [IssueSetup]
 );
 route!(
+    ISSUE_FIRST_OWNER_SETUP,
+    "PUT",
+    "/organisations/{organisationId}/first-owner-setup",
+    "issueFirstOwnerSetup",
+    "Mutation::IssueFirstOwnerSetup",
+    [IssueFirstOwnerSetup]
+);
+route!(
     LIST_PROJECTS,
     "GET",
     "/organisations/{organisationId}/projects",
@@ -375,6 +383,7 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     LIST_SETUP_AUDIT,
     GET_SETUP_AUDIT,
     ISSUE_SETUP_CREDENTIAL,
+    ISSUE_FIRST_OWNER_SETUP,
     LIST_PROJECTS,
     GET_PROJECT,
     CREATE_PROJECT,

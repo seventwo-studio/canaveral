@@ -841,6 +841,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::CreateOrganisationMember { .. }
         | Mutation::EditOrganisationMember { .. }
         | Mutation::IssueSetup { .. }
+        | Mutation::IssueFirstOwnerSetup { .. }
         | Mutation::CreateProject { .. }
         | Mutation::EditProject { .. }
         | Mutation::CreateProjectMember { .. }
@@ -885,6 +886,7 @@ fn put_tenant(
             id: project.organisation_id,
             name: "Fixture organisation".into(),
             state: OrganisationState::Active,
+            owner_setup: OwnerSetup::Complete,
             created_at: AT,
             version: 1,
             member_count: people.len() as u64,

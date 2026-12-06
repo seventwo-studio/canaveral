@@ -145,6 +145,13 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
             )),
             &[organisation_id, setup.id],
         ),
+        IssueFirstOwnerSetup {
+            organisation_id, ..
+        } => (
+            ISSUE_FIRST_OWNER_SETUP,
+            Target::Organisation(organisation_id),
+            &[organisation_id],
+        ),
         CreateProject { project, .. } => (
             CREATE_PROJECT,
             Target::Organisation(project.organisation_id),
@@ -341,6 +348,11 @@ pub(super) fn prepare(
                     version: 1,
                     member_count: 1,
                     project_count: 0,
+                    owner_setup: if setup.is_some() {
+                        OwnerSetup::Pending
+                    } else {
+                        OwnerSetup::Complete
+                    },
                 }),
             );
             let mut member = new_org_member(
@@ -471,32 +483,38 @@ pub(super) fn prepare(
             setup,
             note,
         } => {
-            if let Some(note) = note {
-                validate_setup_note(note)?;
-            }
             let object = obj(
                 Collection::OrganisationMembers {
                     organisation_id: *organisation_id,
                 },
                 *member_id,
             );
-            let Resource::OrganisationMember(member) = required(reader, object)? else {
+            issue_setup(reader, identity, object, setup, note.as_deref(), at)
+        }
+        Mutation::IssueFirstOwnerSetup {
+            organisation_id,
+            setup,
+            note,
+        } => {
+            let org = live_organisation(reader, *organisation_id)?;
+            if org.owner_setup == OwnerSetup::Complete {
+                return Err(ErrorCode::FirstOwnerSetupComplete.into());
+            }
+            // Until the first owner redeems, there is no active owner who
+            // could add another seat or remove the initial one.
+            let collection = Collection::OrganisationMembers {
+                organisation_id: *organisation_id,
+            };
+            let members = reader.objects(collection, None, 2)?;
+            let [(object, Record::Resource(Resource::OrganisationMember(member)))] =
+                members.as_slice()
+            else {
                 return Err(StoreError::Corrupt.into());
             };
-            if member.account_id.is_some() {
-                return Err(ErrorCode::AlreadyExists.into());
+            if member.role != OrganisationRole::Owner || member.account_id.is_some() {
+                return Err(StoreError::Corrupt.into());
             }
-            let mut plan = Plan::new(Applied::Empty);
-            add_setup(
-                reader,
-                &mut plan,
-                object,
-                setup,
-                person(identity)?,
-                at,
-                note.clone(),
-            )?;
-            Ok(plan)
+            issue_setup(reader, identity, *object, setup, note.as_deref(), at)
         }
         Mutation::CreateProject {
             project,
@@ -903,6 +921,36 @@ fn put_project_member(plan: &mut Plan, value: ProjectMember) {
     plan.upsert(Subject::Object(object), Resource::ProjectMember(value));
 }
 
+fn issue_setup(
+    reader: &impl Reader,
+    identity: Identity,
+    object: Object,
+    setup: &SetupGrant,
+    note: Option<&str>,
+    at: Timestamp,
+) -> Decision<Plan> {
+    if let Some(note) = note {
+        validate_setup_note(note)?;
+    }
+    let Resource::OrganisationMember(member) = required(reader, object)? else {
+        return Err(StoreError::Corrupt.into());
+    };
+    if member.account_id.is_some() {
+        return Err(ErrorCode::AlreadyExists.into());
+    }
+    let mut plan = Plan::new(Applied::Empty);
+    add_setup(
+        reader,
+        &mut plan,
+        object,
+        setup,
+        person(identity)?,
+        at,
+        note.map(str::to_owned),
+    )?;
+    Ok(plan)
+}
+
 fn add_setup(
     reader: &impl Reader,
     plan: &mut Plan,
@@ -1011,6 +1059,18 @@ fn redeem(
         let Resource::OrganisationMember(mut membership) = required(reader, member)? else {
             return Err(StoreError::Corrupt.into());
         };
+        let mut org = live_organisation(reader, membership.organisation_id)?;
+        if org.owner_setup == OwnerSetup::Pending {
+            org.owner_setup = OwnerSetup::Complete;
+            org.version = org.version.checked_add(1).ok_or(StoreError::Corrupt)?;
+            let subject = Subject::Object(obj(Collection::Organisations, org.id));
+            plan.put(
+                RecordKey::Subject(subject),
+                Record::Resource(Resource::Organisation(org.clone())),
+            );
+            plan.events
+                .push((subject, Change::OwnerSetupCompleted { organisation: org }));
+        }
         link_membership(reader, &mut plan, member, &mut membership, id)?;
         plan.put(RecordKey::PendingSetup(member), Record::Pruned);
         plan.upsert(

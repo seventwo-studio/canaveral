@@ -1,6 +1,7 @@
 use crate::{
     apply, read_view, scan_changes, Actor, Applied, Collection, Command, ErrorCode, Object,
-    Outcome, PasswordHash, ProjectScope, Reader, Record, RecordKey, Resource, Session, Timestamp,
+    Organisation, Outcome, PasswordHash, ProjectScope, Reader, Record, RecordKey, Resource,
+    Session, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,8 +63,16 @@ pub enum Subject {
     reason = "Keep the public change payload inline and avoid allocating for every upsert"
 )]
 pub enum Change {
-    Upsert { resource: Resource },
-    Delete { version: u64 },
+    Upsert {
+        resource: Resource,
+    },
+    /// Persisted as installation-only, delivered as an ordinary upsert.
+    OwnerSetupCompleted {
+        organisation: Organisation,
+    },
+    Delete {
+        version: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

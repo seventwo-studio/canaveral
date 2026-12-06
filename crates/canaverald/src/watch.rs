@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 const PROTOCOL: &str = "canaveral.watch.v1";
 const SEND_LIMIT: Duration = Duration::from_millis(250);
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 const READ_LIMIT: Duration = Duration::from_secs(2);
 
 /// Coalesces committed changes and wakes idle streams. A writer outside the
@@ -253,19 +254,25 @@ pub(crate) async fn upgrade<S: Store + 'static>(
         .write_buffer_size(0)
         .max_write_buffer_size(32 * 1024)
         .on_upgrade(move |mut socket| async move {
-            let _admission = admission;
-            let _refused = refused;
             let _connection = connection;
             let result = tokio::select! {
                 result = serve_watch(&mut socket, &state, access, changes) => result,
-                () = stopped(state.shutdown.clone()) => {
-                    close(&mut socket, 1001).await;
-                    return;
-                }
+                () = stopped(state.shutdown.clone()) => Ok(Some(1001)),
             };
-            if let Err(refusal) = result {
-                if send(&mut socket, WatchMessage::problem(refusal)).await {
-                    close(&mut socket, refusal.close_code()).await;
+            let code = match result {
+                Ok(code) => code,
+                Err(refusal) => send(&mut socket, WatchMessage::problem(refusal))
+                    .await
+                    .then(|| refusal.close_code()),
+            };
+            if let Some(code) = code {
+                if close(&mut socket, code).await {
+                    // The stream's slots are free as soon as the close frame
+                    // is written. The connection then stays open for a bounded
+                    // time so a peer that is still writing receives the close
+                    // frame instead of a reset.
+                    drop((admission, refused));
+                    drain(&mut socket).await;
                 }
             }
         }))
@@ -293,12 +300,25 @@ async fn stopped(stop: Option<watch::Receiver<()>>) {
     }
 }
 
-async fn close(socket: &mut WebSocket, code: u16) {
+async fn close(socket: &mut WebSocket, code: u16) -> bool {
     let frame = CloseFrame {
         code,
         reason: "".into(),
     };
-    let _ = timeout(SEND_LIMIT, socket.send(Message::Close(Some(frame)))).await;
+    bounded_send(socket.send(Message::Close(Some(frame)))).await
+}
+
+/// Reads and discards frames until the peer answers the close frame, ends the
+/// connection or `CLOSE_LIMIT` passes.
+async fn drain(socket: &mut WebSocket) {
+    let _ = timeout(CLOSE_LIMIT, async {
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 struct Access {
@@ -351,7 +371,7 @@ async fn serve_watch<S: Store>(
     state: &State<S>,
     access: Result<Access, WatchRefusal>,
     mut changes: watch::Receiver<()>,
-) -> Result<(), WatchRefusal> {
+) -> Result<Option<u16>, WatchRefusal> {
     let Access {
         viewer,
         mut scope,
@@ -378,12 +398,11 @@ async fn serve_watch<S: Store>(
             () = &mut remain => return Err(WatchRefusal::NoAccess),
             _ = ping.tick() => {
                 if sequence - answered >= u64::from(state.config.limits.watch_missed_pongs) {
-                    close(socket, 1001).await;
-                    return Ok(());
+                    return Ok(Some(1001));
                 }
                 sequence += 1;
                 if !bounded_send(socket.send(Message::Ping(sequence.to_be_bytes().to_vec().into()))).await {
-                    return Ok(());
+                    return Ok(None);
                 }
                 continue;
             }
@@ -399,10 +418,9 @@ async fn serve_watch<S: Store>(
                         }
                     }
                     Some(Ok(Message::Text(_) | Message::Binary(_))) => {
-                        close(socket, 1008).await;
-                        return Ok(());
+                        return Ok(Some(1008));
                     }
-                    _ => return Ok(()),
+                    _ => return Ok(None),
                 }
                 continue;
             }
@@ -430,7 +448,7 @@ async fn serve_watch<S: Store>(
                 continue;
             }
             if !send(socket, frame).await {
-                return Ok(());
+                return Ok(None);
             }
             sent = true;
         }

@@ -127,10 +127,11 @@ package must settle how shared physical memory is reported on unified-memory
 hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
-Phase 0 command logs cannot be replayed. Phase 1 writes command version 2 and
-leaves the outcome envelope at version 1. The store uses schema marker 5 and
-Raft format 2, and rejects old stores at open. Phase 0 was unreleased. For
-development, use a fresh state directory.
+The merged prototype writes command envelope version 2 and outcome envelope
+version 1. SQLite schema and state format are both 6. Raft format 3 identifies
+the merged persisted values. The foundation and cluster prototypes both used
+Raft format 2 for different data. The store rejects those prototypes and older
+stores at open. For development, use a fresh state directory.
 
 The scheduler needs a throughput and retention policy before using the
 internal receipt principal. The foundation quota of 256 receipts cannot

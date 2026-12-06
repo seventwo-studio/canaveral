@@ -335,29 +335,31 @@ async fn foreign_or_newer_store_refused() {
     );
     assert!(bytes == fs::read(&path).unwrap());
 
-    let db = Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", database::SCHEMA_VERSION)
-        .unwrap();
-    db.execute("UPDATE identity SET raft_format = 99", [])
-        .unwrap();
-    drop(db);
-    assert!(matches!(
-        SqliteStore::open(&path, OpenOptions::default()).await.err(),
-        Some(OpenError::UnsupportedRaftFormat { found: 99, .. })
-    ));
-
-    let db = Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", 2).unwrap();
-    db.execute("UPDATE identity SET raft_format = 1", [])
-        .unwrap();
-    drop(db);
-    assert_eq!(
-        SqliteStore::open(&path, OpenOptions::default()).await.err(),
-        Some(OpenError::UnsupportedRaftFormat {
-            found: 1,
-            supported: 2
-        })
-    );
+    // Each prototype format must be refused before replay.
+    for (schema, found) in [
+        (2, 1),
+        (2, 2),
+        (5, 2),
+        (database::SCHEMA_VERSION, 1),
+        (database::SCHEMA_VERSION, 2),
+        (database::SCHEMA_VERSION, 99),
+    ] {
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", schema).unwrap();
+        db.execute("UPDATE identity SET raft_format = ?1", [found])
+            .unwrap();
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            SqliteStore::open(&path, OpenOptions::default()).await.err(),
+            Some(OpenError::UnsupportedRaftFormat {
+                found,
+                supported: 3
+            }),
+            "schema {schema}, Raft format {found}"
+        );
+        assert!(before == fs::read(&path).unwrap());
+    }
 
     let unrelated = directory.path().join("other.db");
     let db = Connection::open(&unrelated).unwrap();

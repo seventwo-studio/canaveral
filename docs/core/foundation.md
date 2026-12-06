@@ -63,10 +63,11 @@ state already represented by a page or a later event.
 
 Every listed resource that accepts a conditional edit or deletion includes
 its version in the list item. Use that version in the quoted `If-Match` header.
-Organisation list items include `version` alongside the six visible fields.
+Organisation list items include `version` alongside the seven visible fields.
 The same stored version supplies the ETag and watch metadata. It advances
-only when a visible field changes. Redeeming or replacing an invitation,
-editing a member role or changing a project key does not advance it.
+only when a visible field changes, including when first-owner setup completes.
+Replacing an invitation, redeeming a later invitation, editing a member role
+or changing a project key leaves the organisation version unchanged.
 
 Organisation and project member rows include a read-only `displayName` from
 the linked account. Pending organisation seats return null. The name is
@@ -95,7 +96,10 @@ upserts, deletes, checkpoints and problems. Upserts carry the resource's
 version, and a delete carries the next version. The daemon completes a
 well-formed upgrade that offers the subprotocol and passes the Origin, Host
 and connection limit checks. It reports refusals with exactly one problem
-frame followed by a close frame.
+frame followed by a close frame. After any close frame it sends, the daemon
+frees the stream's slots at once and keeps the connection open for up to one
+second, so a peer that is still writing reads the close code instead of a
+reset.
 
 | Close code | Meaning | Client handling |
 | --- | --- | --- |
@@ -122,7 +126,9 @@ creator's open streams running. Disable followed by re-enable invalidates old
 tenant watches even if both changes happened between polls. Stream processing checks the current authorization of each subject.
 The installation watch carries node, installation and projected organisation
 metadata. An organisation watch carries only the tenant subjects the caller
-can read. A project watch carries readable subjects in that project. Account,
+can read. The organisation upsert produced when first-owner setup completes
+goes only to installation watches. A project watch carries readable subjects
+in that project. Account,
 session and credential material never appear in change rows.
 
 The daemon seals the internal list and watch cursors into distinct opaque,
@@ -143,7 +149,7 @@ installation name and confirms whether the first-run credential remains usable.
 
 | Actor | Access |
 | --- | --- |
-| Operator | Read and rename the installation and node. Create, disable and re-enable organisations. Read an organisation's **id, name, state, createdAt, memberCount and projectCount**. The ETag and watch metadata also expose the organisation version. It advances only when a visible field changes, so it reveals no hidden member, project or credential updates. Pending initial-owner setup can be replaced using the member UUID chosen at organisation creation. The response is empty. |
+| Operator | Read and rename the installation and node. Create, disable and re-enable organisations. Read an organisation's **id, name, state, createdAt, memberCount, projectCount and ownerSetup**. The ETag and watch metadata also expose the organisation version. It advances only when a visible field changes, so it reveals no hidden member, project or credential updates. Replace pending first-owner setup using the organisation ID alone. |
 | Organisation owner | Read organisation metadata, manage organisation members, read setup audit and manage project lifecycle. Project membership grants project-level authority separately. The project creator becomes its first project owner. |
 | Project owner | Read and use the project and manage its project members and keys. |
 | Project member | Read and use the project. |
@@ -192,6 +198,16 @@ When reissuing setup for a pending seat, the issuer can supply an optional
 only to callers who can read the audit. It follows `Name` validation and
 rejects Canaveral credential prefixes. Omit the label or send null to leave
 the audit item without a note.
+
+`ownerSetup` is `pending` until the first owner redeems, then `complete`.
+When the operator takes ownership directly, it starts as `complete`.
+An operator replaces lost or expired first-owner setup with
+`PUT /organisations/{organisationId}/first-owner-setup`. Supply a new audit
+record ID, token and expiry with the usual operation ID. The response is 204
+and the previous credential stops working. A new replacement operation after
+completion returns 409 `first_owner_setup_complete`. Authorised replays still
+return the recorded result. Organisation owners replace their members' pending
+credentials through `PUT /organisations/{organisationId}/setup-credentials/{setupId}`.
 
 The API isolates organisations from each other and from the operator role.
 Someone with root on the node can access its state and bypass that isolation.

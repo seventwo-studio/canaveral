@@ -29,9 +29,8 @@ schema. A newer schema is refused with its own error. On open, SQLite
 `quick_check` checks the database before Raft starts. Schema migration runs
 inside an exclusive SQLite transaction.
 
-Phase 1 uses schema marker 5 and Raft format 2. Phase 0 state is unreleased
-and fails at open with an incompatible-format error before Raft can replay
-its version 1 commands. Use a fresh state directory for phase 1.
+The merged prototype uses SQLite schema 6, state format 6 and Raft format 3.
+It rejects earlier prototype stores at open. Use a fresh state directory.
 
 | Table | Contents |
 | --- | --- |
@@ -44,10 +43,11 @@ its version 1 commands. Use a fresh state directory for phase 1.
 
 The log and vote use Openraft's serialization under the exact version pin.
 Changing that pin requires a checked migration of the persisted values and a
-bump to `raft_format`. Schema 2 adds that field.
-Unversioned phase 0 prototype stores are refused because they may carry old
-domain commands and voter shapes. Voter data carries the node ID and an
-optional address list.
+bump to `raft_format`. Schema 2 introduced that field. The foundation and
+cluster prototypes both used Raft format 2 with different persisted values.
+Raft format 3 identifies the combined format, which carries first-owner setup
+state, recorded outcomes and changes, and cluster commands and records. Voter
+data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
 queries match the complete encoded scope and page over UUID bytes. Retained

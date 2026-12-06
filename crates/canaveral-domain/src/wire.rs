@@ -140,6 +140,8 @@ impl WatchMessage {
             Subject::Object(object) => WireSubject::from(object),
         };
         let frame = match record.change {
+            // The store filters and projects this internal change before delivery.
+            Change::OwnerSetupCompleted { .. } => return Ok(None),
             Change::Upsert { resource } => Frame::Upsert {
                 cursor: sealed_cursor,
                 subject,

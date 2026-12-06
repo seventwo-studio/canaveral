@@ -16,7 +16,6 @@ pub enum Principal {
         operator: bool,
         organisation: Option<OrganisationRole>,
         project: Option<ProjectRole>,
-        pending_first_owner: bool,
     },
     ProjectKey {
         in_project: bool,
@@ -46,6 +45,7 @@ pub enum Action {
     ManageOrganisationMembers,
     ReadSetupAudit,
     IssueSetup,
+    IssueFirstOwnerSetup,
     ListProjects,
     ReadProject,
     UseProject,
@@ -76,6 +76,7 @@ pub const OPERATOR_ORGANISATION_FIELDS: &[&str] = &[
     "createdAt",
     "memberCount",
     "projectCount",
+    "ownerSetup",
 ];
 
 pub fn authorise(
@@ -123,19 +124,13 @@ pub fn authorise(
         (Anonymous | RevokedSession | Setup { .. } | Node, _) => {
             return Err(ErrorCode::Unauthenticated)
         }
+        (Session { operator: true, .. }, IssueFirstOwnerSetup) => true,
+        (_, IssueFirstOwnerSetup) => return Err(ErrorCode::NotFound),
         (Session { .. }, ReadMe | EditMe | SignOut | ListOrganisations) => true,
         (
             Session { operator: true, .. },
             ReadInstallation | EditInstallation | ReadNode | EditNode | ReadOrganisation
             | CreateOrganisation | EditOrganisation | WatchInstallation,
-        ) => true,
-        (
-            Session {
-                operator: true,
-                pending_first_owner: true,
-                ..
-            },
-            IssueSetup,
         ) => true,
         (
             Session {

@@ -679,12 +679,11 @@ paths:
       operationId: issueSetupCredential
       x-domain-binding: "Mutation::IssueSetup"
       summary: Replace a pending member setup credential
-      description: Replaces any unredeemed credential for the member. An operator can act only for a pending first owner and receives an empty response.
+      description: Replaces any unredeemed credential for the member.
       x-authorization:
         - action: issue_setup
           actors:
             - organisation_owner
-            - operator_pending_first_owner
           scope: organisation
       security:
         - sessionCookie: []
@@ -709,6 +708,44 @@ paths:
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
         "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/first-owner-setup:
+    parameters:
+      - {$ref: '#/components/parameters/organisationId'}
+    put:
+      operationId: issueFirstOwnerSetup
+      x-domain-binding: "Mutation::IssueFirstOwnerSetup"
+      summary: Replace the pending first owner's setup credential
+      description: The operator supplies a fresh credential, replacing any unredeemed credential for the pending first owner. Once setup is complete, a new operation returns 409 with code first_owner_setup_complete.
+      x-authorization:
+        - action: issue_first_owner_setup
+          actors:
+            - operator
+          scope: organisation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FirstOwnerSetupPut'}
+      responses:
+        "204":
+          description: Operation completed
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /organisations/{organisationId}/projects:
@@ -1919,7 +1956,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, already_exists, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
+                    enum: [operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
     Problem410:
       description: Cursor expired
       content:
@@ -2287,6 +2324,7 @@ components:
         - request_timeout
         - operation_conflict
         - already_exists
+        - first_owner_setup_complete
         - parent_not_empty
         - membership_fanout_exceeded
         - last_owner
@@ -2381,6 +2419,12 @@ components:
       enum:
         - active
         - disabled
+    OwnerSetup:
+      type: string
+      description: Pending until the organisation's first owner redeems setup. Complete from creation if the operator takes ownership directly.
+      enum:
+        - pending
+        - complete
     KeyAction:
       type: string
       enum:
@@ -2491,7 +2535,7 @@ components:
         cluster: {$ref: "#/components/schemas/NodeCluster"}
         inventory: {$ref: '#/components/schemas/NodeInventory'}
     Organisation:
-      description: The operator sees only these six fields plus the version via ETag and watch metadata. The version changes only when one of the visible fields changes.
+      description: The operator sees seven fields (id, name, state, createdAt, memberCount, projectCount and ownerSetup) plus the version via ETag and watch metadata. The version changes only when one of the visible fields changes.
       type: object
       additionalProperties: false
       required:
@@ -2501,7 +2545,9 @@ components:
         - createdAt
         - memberCount
         - projectCount
+        - ownerSetup
       properties:
+        ownerSetup: {$ref: '#/components/schemas/OwnerSetup'}
         id: {$ref: '#/components/schemas/Id'}
         name: {$ref: '#/components/schemas/Name'}
         state: {$ref: '#/components/schemas/OrganisationState'}
@@ -2525,8 +2571,10 @@ components:
         - createdAt
         - memberCount
         - projectCount
+        - ownerSetup
         - version
       properties:
+        ownerSetup: {$ref: '#/components/schemas/OwnerSetup'}
         version: {$ref: '#/components/schemas/Version'}
         id: {$ref: '#/components/schemas/Id'}
         name: {$ref: '#/components/schemas/Name'}
@@ -2817,6 +2865,19 @@ components:
         - expiresAt
       properties:
         memberId: {$ref: '#/components/schemas/Id'}
+        token: {$ref: '#/components/schemas/SetupToken'}
+        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        note:
+          description: Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved.
+          anyOf:
+            - {$ref: '#/components/schemas/Name'}
+            - type: "null"
+    FirstOwnerSetupPut:
+      type: object
+      additionalProperties: false
+      required: [id, token, expiresAt]
+      properties:
+        id: {$ref: '#/components/schemas/Id', description: Client-chosen ID for the new setup audit record.}
         token: {$ref: '#/components/schemas/SetupToken'}
         expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
         note:

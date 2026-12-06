@@ -370,6 +370,16 @@ impl Server {
     }
 
     async fn watch(&self, path: &str, auth: &Auth) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+        self.try_watch(path, auth)
+            .await
+            .unwrap_or_else(|| panic!("watch handshake failed"))
+    }
+
+    async fn try_watch(
+        &self,
+        path: &str,
+        auth: &Auth,
+    ) -> Option<WebSocketStream<MaybeTlsStream<TcpStream>>> {
         let mut request = format!("ws{}/api/v1{path}", &self.base[4..])
             .into_client_request()
             .unwrap();
@@ -381,16 +391,14 @@ impl Server {
                 .headers_mut()
                 .insert("authorization", auth.parse().unwrap());
         }
-        let (ws, response) = connect_async(request)
-            .await
-            .unwrap_or_else(|_| panic!("watch handshake failed"));
+        let (ws, response) = connect_async(request).await.ok()?;
         Reply {
             status: 101,
             headers: response.headers().clone(),
             bytes: Vec::new(),
         }
         .validate(&Method::GET, path);
-        ws
+        Some(ws)
     }
 }
 impl Drop for Server {
@@ -698,7 +706,6 @@ impl Fixture {
         let other = project(&s, foreign.actor, foreign_org, 30).await;
         let mut auth = HashMap::from([
             ("operator", operator.auth),
-            ("operator_pending_first_owner", Auth::default()),
             ("organisation_owner", owner.auth),
             ("foreign_organisation_owner", foreign.auth),
             ("unauthenticated", Auth::default()),
@@ -777,7 +784,6 @@ impl Fixture {
             time(),
         )
         .await;
-        auth.insert("operator_pending_first_owner", auth["operator"].clone());
         proposal(
             &s,
             actors[0],
@@ -893,23 +899,20 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
             (operation == "editOrganisationMember").then(|| json!({"role": "member"}))
         }
         "issueSetupCredential" => {
-            ids.insert(
-                "setupId",
-                if actor == "operator_pending_first_owner" {
-                    id(905)
-                } else {
-                    id(904)
-                },
-            );
-            let member = if actor == "operator_pending_first_owner" {
-                ids.insert("organisationId", id(11));
-                id(1)
-            } else {
-                id(8)
-            };
+            ids.insert("setupId", id(904));
             Some(
-                json!({"memberId": member, "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800}),
+                json!({"memberId": id(8), "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800}),
             )
+        }
+        "issueFirstOwnerSetup" => {
+            if matches!(actor, "operator" | "operator_member") {
+                ids.insert("organisationId", id(11));
+            }
+            Some(json!({
+                "id": if actor == "operator_member" { id(905) } else { id(906) },
+                "token": credential(CredentialKind::Setup),
+                "expiresAt": time() + 1800
+            }))
         }
         "createProject" => {
             ids.insert("projectId", id(906));
@@ -1024,6 +1027,64 @@ async fn openapi_conformance() {
 }
 
 #[tokio::test]
+async fn first_owner_setup_receipt_replays_after_redemption() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let org = id(11);
+    let path = format!("/organisations/{org}/first-owner-setup");
+    let operator = f.auth("operator");
+    let token = credential(CredentialKind::Setup);
+    let body = json!({
+        "id": id(905), "token": token, "expiresAt": time() + 1800, "note": "Replacement",
+    });
+    let operation = Uuid::new_v4();
+
+    server
+        .send_id(
+            Method::PUT,
+            &path,
+            operator,
+            Some(body.clone()),
+            None,
+            operation,
+        )
+        .await
+        .assert_status(204);
+    server
+        .send(
+            Method::PUT,
+            "/auth/setup",
+            &Auth::default(),
+            Some(setup_body(&token)),
+            None,
+        )
+        .await
+        .assert_status(201);
+    server
+        .send_id(
+            Method::PUT,
+            &path,
+            operator,
+            Some(body.clone()),
+            None,
+            operation,
+        )
+        .await
+        .assert_status(204);
+    server
+        .send(Method::PUT, &path, operator, Some(body.clone()), None)
+        .await
+        .code(ErrorCode::FirstOwnerSetupComplete);
+    let mut changed = body;
+    changed["note"] = json!("Another note");
+    server
+        .send_id(Method::PUT, &path, operator, Some(changed), None, operation)
+        .await
+        .code(ErrorCode::OperationConflict);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn tenant_matrix() {
     for (method, template, operation) in operations() {
         if CONTRACT_ROUTES_NOT_YET_SERVED
@@ -1055,15 +1116,7 @@ async fn tenant_matrix() {
                 };
                 accepted.iter().any(|entry| entry.as_str() == Some(role))
             };
-            let mut actors = f
-                .auth
-                .keys()
-                .copied()
-                .filter(|actor| match *actor {
-                    "operator_pending_first_owner" => name == "issueSetupCredential",
-                    _ => true,
-                })
-                .collect::<Vec<_>>();
+            let mut actors = f.auth.keys().copied().collect::<Vec<_>>();
             // Failures must see the state before any allowed edit or deletion.
             actors.sort_by_key(|actor| (is_allowed(*actor), *actor));
             for (index, actor) in actors.into_iter().enumerate() {
@@ -1179,6 +1232,22 @@ async fn tenant_matrix() {
                     && !is_allowed(actor)
                 {
                     reply.code(ErrorCode::NotFound);
+                }
+                if name == "issueFirstOwnerSetup" {
+                    if is_allowed(actor) {
+                        reply.assert_status(204);
+                    } else if matches!(
+                        actor,
+                        "unauthenticated"
+                            | "revoked_session"
+                            | "expired_setup"
+                            | "used_setup"
+                            | "usable_setup"
+                    ) {
+                        reply.code(ErrorCode::Unauthenticated);
+                    } else {
+                        reply.code(ErrorCode::NotFound);
+                    }
                 }
                 if !is_allowed(actor) {
                     assert!(
@@ -2091,13 +2160,19 @@ async fn cli_end_to_end() {
     )
     .await;
     let org = organisation["organisation"]["id"].as_str().unwrap();
+    assert_eq!(organisation["organisation"]["ownerSetup"], "pending");
+    let replaced = cli(&server, &operator_session, &["org", "replace-setup", org]).await;
     private_test_file(
         &owner_setup_path,
-        organisation["setupCredential"].as_str().unwrap(),
+        replaced["setupCredential"].as_str().unwrap(),
     );
     let mut args = vec!["setup"];
     args.extend(file(owner_setup_path.to_str().unwrap()));
     let owner = cli(&server, &owner_session, &args).await;
+    assert_eq!(
+        cli(&server, &operator_session, &["org", "show", org]).await["ownerSetup"],
+        "complete"
+    );
     cli(
         &server,
         &owner_session,
@@ -2331,7 +2406,9 @@ async fn existing_account_accepts_invitation() {
         )
         .await;
     response.assert_status(200);
-    assert_eq!(response.json().as_object().unwrap().len(), 6);
+    let organisation = response.json();
+    assert_eq!(organisation.as_object().unwrap().len(), 7);
+    assert_eq!(organisation["ownerSetup"], "complete");
     server
         .send(
             Method::GET,
@@ -2609,9 +2686,20 @@ async fn unanswered_watch_pings_release_the_stream_without_store_reads() {
         .await
         .code(ErrorCode::RateLimited);
     // Keep the original socket open but do not read it, so it cannot pong.
-    tokio::time::sleep(interval * 5).await;
-    assert_eq!(store.polls.load(Ordering::Relaxed), polls);
-    let mut replacement = server.watch(path, actor).await;
+    // Wait for the daemon to release its slot instead of sleeping a fixed
+    // time, so a slow machine cannot fail the test.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut replacement = loop {
+        assert_eq!(store.polls.load(Ordering::Relaxed), polls);
+        if let Some(replacement) = server.try_watch(path, actor).await {
+            break replacement;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the idle watch kept its slot"
+        );
+        tokio::time::sleep(interval / 2).await;
+    };
     assert_eq!(frame(&mut replacement).await["type"], "checkpoint");
     for sequence in [1u64, 2] {
         let next = tokio::time::timeout(interval * 5, idle.next())

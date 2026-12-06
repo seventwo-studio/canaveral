@@ -59,6 +59,12 @@ input!(SetupPut {
     expires_at: u64,
     note: Option<String>
 });
+input!(FirstOwnerSetupPut {
+    id: Uuid,
+    token: String,
+    expires_at: u64,
+    note: Option<String>
+});
 input!(ProjectPut {
     name: String,
     first_owner_id: Uuid
@@ -239,6 +245,27 @@ pub(super) async fn mutation(
                 organisation_id: ids.organisation()?,
                 member_id,
                 setup,
+                note,
+            }
+        }
+        (FirstOwnerSetup, &Method::PUT) => {
+            let FirstOwnerSetupPut {
+                id,
+                token,
+                expires_at,
+                note,
+            } = body(request).await?;
+            if let Some(note) = note.as_deref() {
+                validate_setup_note(note)?;
+            }
+            Mutation::IssueFirstOwnerSetup {
+                organisation_id: ids.organisation()?,
+                setup: Grant {
+                    id,
+                    token,
+                    expires_at,
+                }
+                .prepare()?,
                 note,
             }
         }
