@@ -306,12 +306,12 @@ cases, each of which a review raised:
 [lease model](../models/lease/README.md) checks the following under its stated
 finite bounds. D30 and D31 remain the timing and cut-off decisions.
 
-- **Checked in the model.** Renewals and loss consume a current-term round.
+- **Pending.** Renewals and loss consume a current-term round.
   Voters durably record the term and their acceptance. A renewal round binds
   the heartbeat already received when it opens. The runtime deadline uses
   the heartbeat's original send time and rejects replies for a previous
   incarnation or consumed request.
-- **Checked in the model.** A voter tags each promise with the challenge and
+- **Pending.** A voter tags each promise with the challenge and
   membership list. It excludes acknowledgements for that list until the
   promise and forced-stop tail are over. A voted round excludes promises
   until expiry or a committed release. The holds survive controller process
@@ -319,12 +319,13 @@ finite bounds. D30 and D31 remain the timing and cut-off decisions.
   already running workload. One promise suffices with two voters and is
   insufficient with three. Promises cannot start a stopped workload (D31,
   A11).
-- **Checked in the model.** Joint decisions require separate majorities of
-  both lists. A host may learn the new list before finalisation. An old-list
+- **Proven by finite induction in the reservation abstraction.** Joint
+  decisions require separate majorities of both lists. A host may learn the
+  new list before finalisation. An old-list
   promise cannot count towards its new-list threshold. Finalisation seals
   the old promise authority of an old majority. An unsealed removed voter
   can still answer a stale host.
-- **Checked in the model.** Loss waits from the leader's local round cutoff
+- **Pending.** Loss waits from the leader's local round cutoff
   and from installation of a new leader, with a bound for drift and forced
   stop. A fresh round is still required after a split. The model preserves
   the maintenance hold across leader changes, extends the host deadline

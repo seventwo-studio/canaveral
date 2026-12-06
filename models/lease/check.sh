@@ -30,7 +30,7 @@ if [ ! -f "$jar" ]; then
 fi
 verify "$jar"
 
-check() {
+check() (
     name=$1
     module=$2
     mutation=$3
@@ -53,9 +53,10 @@ check() {
     if [ "$expected" = pass ] && [ "$status" -eq 0 ] &&
         grep -q 'Model checking completed. No error has been found.' "$log"; then
         grep -E 'states generated|Finished in' "$log" | tail -n 2
-    elif { [ "$status" -eq 12 ] ||
+    elif { [ "$status" -eq 12 ] || [ "$status" -eq 13 ] ||
            { [ "$status" -eq 0 ] && [ "${LEASE_CONTINUE:-0}" = 1 ]; }; } &&
-        grep -Eq "Invariant $expected is violated(\.| by the initial state:)" "$log"; then
+        grep -Eq "(Invariant|Action property) $expected is violated(\.| by the initial state:)" "$log" &&
+        ! grep -q "TLC threw an unexpected exception" "$log"; then
         grep -E 'is violated|states generated|Finished in' "$log"
         if grep -q 'violated by the initial state:' "$log"; then
             printf 'Trace states: 1\n'
@@ -68,150 +69,98 @@ check() {
         printf 'Unexpected TLC result (exit %s)\n' "$status" >&2
         return 1
     fi
-}
+)
 
-simulate() {
-    name=$1
-    traces=$2
-    depth=$3
-    seed=$4
-    java -Djava.io.tmpdir="$run" "-Xmx${heap}g" -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
-        -workers "$workers" -metadir "$run/states" -config "$name.cfg" -noGenerateSpecTE \
-        -simulate "num=$traces" -depth "$depth" -seed "$seed" -coverage 1 Lease
-}
-
-coverage() {
-    name=$1
-    traces=$2
-    depth=$3
-    seed=$4
-    probe="$(pwd)/$run/probe"
-    tools_jar="$(pwd)/$jar"
-    node coverage.mjs prepare "$probe" "$name"
-    (
-        cd "$probe"
-        java -Djava.io.tmpdir="$probe" "-Xmx${heap}g" -XX:+UseParallelGC -cp "$tools_jar" tlc2.TLC \
-            -workers "$workers" -metadir states -config "$name.cfg" -noGenerateSpecTE \
-            -simulate "num=$traces" -depth "$depth" -seed "$seed" -coverage 1 Lease
-    ) > "$run/probe.log" 2>&1 || { cat "$run/probe.log" >&2; return 1; }
-    grep -E '^Progress:|^Finished in' "$run/probe.log" | tail -n 2
-    if [ "${LEASE_TRACE:-0}" = 1 ]; then cat "$run/probe.log"; fi
-    node coverage.mjs report "$probe" "$run/probe.log"
-}
-
-fast() {
-    for name in Free Core Margins StopTail WaitAfterElection OldTerm PreOpen ReleaseAck \
-        PromiseTail Volatile OnePromise JointLoss Untagged Removed Delayed OldIncarnation \
-        Readmission MaintenanceHold MaintenanceCrash Planned Stagger Expired Replay Repeat \
-        RepeatedCarry Reordered Placement SleepLoss Skew Expand ExpiryGuard SealGuard \
-        DirectGuard VoteUnderPromise ReleaseKey MinorityLoss NoAssignment ReleaseBoundary AckId AckEpoch \
-        Realistic DeposedCommit OldPromiseExpiry OldPromiseInc HangReturn RecoveryTwo RecoveryHighest \
-        RecoveryCompete RecoveryCommandReuse; do
-        check "$name" Lease none pass
+proofs() {
+    for name in KernelBase KernelInduction KernelRun KernelPairBase KernelPairInduction; do
+        check "$name" ReservationKernel none pass
+    done
+    for mutation in reserve-over-pin timed-pin store-over-reserve unsealed insufficient-blockers \
+        no-seal early-append expire-support old-only untagged carry-starts; do
+        check KernelInduction ReservationKernel "$mutation" Inv
+        check KernelSafety ReservationKernel "$mutation" Guarantee
     done
 
-    while read -r name mutation; do
-        check "$name" Lease "$mutation" Guarantee
-    done <<'MUTATIONS'
-ReleaseAck release-ack
-PromiseTail promise-no-tail
-Volatile volatile-lock
-OldTerm old-term
-WaitAfterElection no-wait
-Margins no-drift
-StopTail no-stop-tail
-Delayed receipt-clock
-OldIncarnation ignore-inc
-PreOpen pre-open
-JointLoss old-only
-Untagged untagged
-MaintenanceHold forget-maintenance
-Readmission skip-revocations
-OnePromise one-promise
-ExpiryGuard no-expiry
-SealGuard unsealed
-DirectGuard unsealed
-VoteUnderPromise vote-over-promise
-ReleaseKey no-release-key
-MinorityLoss no-quorum
-NoAssignment no-assignment
-SleepLoss late-start
-SleepLoss unsafe-wake
-ReleaseBoundary short-wait
-Realistic short-wait
-ReleaseBoundary no-watch
-DeposedCommit no-service-term
-OldPromiseExpiry expired-promise
-OldPromiseInc promise-inc
-RecoveryTwo no-recovery-wait
-MUTATIONS
+    for name in PinBase PinInduction; do
+        check "$name" PinProof none pass
+    done
+    for mutation in volatile-pin forget-on-overwrite; do
+        check PinInduction PinProof "$mutation" Retention
+    done
+    for mutation in reserve-over-pin store-over-reserve; do
+        check PinInduction PinProof "$mutation" Inv
+    done
 
-    check AckId Lease no-ack-id ReceivedEvidence
-    check AckEpoch Lease no-ack-epoch ReceivedEvidence
-    check RecoveryHighest Lease forget-surrender NoSurrenderedBallot
-    check RecoveryCompete Lease repeat-surrender AtMostOneRecovery
-    check RecoveryCommandReuse Lease stale-command CommandIdentity
+    for name in RecoveryProofBase RecoveryProofInduction RecoveryProofRun RecoveryPairBase RecoveryPairInduction; do
+        check "$name" RecoveryProof none pass
+    done
+    for mutation in repeat-surrender forget-surrender missing-reply skip-recovery-wait; do
+        check RecoveryProofInduction RecoveryProof "$mutation" Inv
+        check RecoveryProofSafety RecoveryProof "$mutation" Guarantee
+    done
+
+    for name in TimingWide4 TimingReal4; do
+        check "$name" HostTiming none pass TimingPermit
+        check "${name}Base" HostTiming none pass
+        check "${name}Induction" HostTiming none pass
+        for mutation in short-wait no-latency late-watch unsafe-wake; do
+            check "$name" HostTiming "$mutation" Guarantee
+        done
+    done
+    for mutation in no-step sleep-stalls-watch resume-expired; do
+        check TimingWide4 HostTiming "$mutation" Guarantee
+    done
+    for mutation in short-wait no-latency late-watch unsafe-wake no-step sleep-stalls-watch resume-expired; do
+        check TimingWide4Induction HostTiming "$mutation" Inv
+    done
     for name in BoundWide BoundRealistic; do
         check "$name" TimingBound none pass
         check "$name" TimingBound one-unit-short SafeRelease
     done
+}
 
-    while read -r name witness; do
-        check "$name" Lease none "$witness" "$witness"
-    done <<'WITNESSES'
-Stagger NoStagger
-Skew NoSlowStop
-JointLoss NoJoint
-Removed NoRemoved
-Replay NoRenewalReplay
-OldTerm NoDeposed
-MaintenanceCrash NoMaintenanceCrash
-Planned NoPlannedStop
-Readmission NoMissed
-Expired NoExpired
-Repeat NoOneWay
-Repeat NoRepeated
-RepeatedCarry NoCarriedAgain
-Reordered NoReordered
-Placement NoPlacement
-SleepLoss NoSafeWake
-Expand NoGrowth
-RecoveryTwo NoRecoveredPlacement
-RecoveryHighest NoAdvancedSnapshot
-WITNESSES
+regressions() {
+    for name in RaftProjection GrantRace InheritedGrant RebootedMinority LeaderStorage FollowerStorage \
+        MinorityCommit DeposedHeartbeat DelayedGrant; do
+        check "$name" RaftLease none pass
+    done
+    check InheritedMinority RaftLease none NoInherited NoInherited
+    check InheritedGrant RaftLease none NoReplaced NoReplaced
+    check DeposedHeartbeat RaftLease none NoDeposedAttempt NoDeposedAttempt
+    while read -r name mutation; do
+        check "$name" RaftLease "$mutation" Guarantee
+    done <<'MUTATIONS'
+InheritedMinority timed-pin
+EarlyMajority legacy-gates
+RebootedMinority volatile-pin
+LeaderStorage leader-over-promise
+FollowerStorage follower-over-promise
+MinorityCommit commit-minority
+GrantRaceSafety ignore-grant-cutoff
+DeposedHeartbeat stale-append
+DelayedGrant receipt-clock
+MUTATIONS
+    for name in ReturnVoter RecoveryCrash DelayedSurrender TwoSplit JointRecovery; do
+        check "$name" RecoveryEpoch none pass
+    done
+    check ReturnVoter RecoveryEpoch none NoReturnedVoter NoReturnedVoter
+    check RecoveryCrash RecoveryEpoch none NoRecoveredSnapshot NoRecoveredSnapshot
+    check DelayedSurrender RecoveryEpoch none NoRecoveredSnapshot NoRecoveredSnapshot
+    check TwoSplit RecoveryEpoch none NoContinuedSplit NoContinuedSplit
+    check RecoveryCrash RecoveryEpoch missing-reply Guarantee
+    check FalseList RecoveryEpoch false-list Guarantee
+    check ExceptionTwo RecoveryEpoch false-list NoDuplicatePhysical
+    check JointRecovery RecoveryEpoch joint-recovery Guarantee
+    check TimingWide4 HostTiming none NoAwakeReplacement NoAwakeReplacement
 }
 
 case "${1:-fast}" in
-    fast) fast ;;
-    full)
-        fast
-        check FreeAdversary Lease none pass
-        check FreeSeed Lease none pass
-        check FreePlacement Lease none pass
-        for witness in NoFreeLoss NoFreeElection NoFreeRenewLoss; do
-            check FreeSeed Lease none "$witness" "$witness"
-        done
-        check FreePlacement Lease none NoFreeSecond NoFreeSecond
-        check FreeSeed Lease no-assignment Guarantee
-        check FreeSeed Lease no-watch Guarantee
-        simulate AdversarySimulation 500 150 457
-        simulate SeededSimulation 20 150 918
-        ;;
-    simulate)
-        [ "$#" -eq 5 ] || exit 2
-        shift
-        simulate "$@"
-        ;;
-    coverage)
-        [ "$#" -eq 5 ] || exit 2
-        shift
-        coverage "$@"
-        ;;
+    fast|full) proofs; regressions ;;
     one)
         [ "$#" -ge 5 ] && [ "$#" -le 6 ] || exit 2
         shift
         check "$@"
         ;;
-    *) printf 'Usage: %s [fast|full|one NAME MODULE MUTATION EXPECTED [INVARIANT]|simulate NAME TRACES DEPTH SEED|coverage NAME TRACES DEPTH SEED]\n' "$0" >&2
+    *) printf 'Usage: %s [fast|full|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
        exit 2 ;;
 esac

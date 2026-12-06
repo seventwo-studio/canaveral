@@ -1,340 +1,398 @@
-# Lease protocol model
+# Lease proof layers
 
-[Lease.tla](Lease.tla) models one protected workload, per-controller volatile
-state and durable votes, per-host clocks, a supervisor separate from the
-daemon, a packet network, and a serialized commit service. The real-time
-counter belongs to the environment. Processes use their own clocks and
-received messages.
+Phase 1 acceptance is pending. The old commit service read live peer
+terms and rejected inherited entries at commit time. That service has
+been removed. The current model separates the protocol obligations by
+the evidence each participant can actually obtain.
 
-```tla
-Physical == {h \in Hosts: supervisor[h].mode \in {"run","stopping"}}
-Guarantee == Cardinality(Physical) <= 1 /\ Physical \subseteq {log.owner}
+| Layer | Evidence |
+| --- | --- |
+| [RaftLease](RaftLease.tla) | **Scripted witnesses.** A proposal is an immutable log entry. A replica durably stores an AppendEntries suffix after matching the predecessor. An elected successor appends a barrier in its own term and commits the prefix through that barrier using its locally received replication matches. Application walks that prefix unconditionally. |
+| [ReservationKernel](ReservationKernel.tla) | **Proven by finite induction** for the three-to-two voter change and checked base and step for the stable two-voter case. The contract projects any authentic Raft loss certificate into scoped durable storage evidence for the same unresolved slot. It overapproximates the attainable quorums by allowing any quorum of that historical evidence to choose the loss. |
+| [PinProof](PinProof.tla) and [LossPins](LossPins.tla) | **Proven by finite induction** for logs of length at most three with three term values. Local overwrite cannot release a pin. The exact merge, fresh-loss detection, and storage/application pin functions are used by the executable Raft layer. |
+| [HostTiming](HostTiming.tla) | **Proven by finite induction** at both checked clock ratios, for one grant and the finite clock domains below. The composed controller, host, pause and watchdog check establishes a proposal-time stop permit. The continuous timing formula has a separate arithmetic check. |
+| [RecoveryProof](RecoveryProof.tla) | **Proven by finite induction** for the fixed, genuinely fenced roster in the two- and four-voter configurations. The drain event is an assumed timing interface. It follows durable surrender evidence and covers physical execution until stop. |
+| [RecoveryEpoch](RecoveryEpoch.tla) | **Scripted witnesses.** These exercise waiting, the race, snapshot selection, old-epoch refusal and the return to a recovered voter set. Promotion represents an authenticated committed membership update in the new group. No joint Raft recovery refinement is proved. |
+
+These files contain no failover runtime code. The assumptions between layers
+are part of the proof statement. Neither the inductive checks nor the
+scripted Raft projection prove the entire runtime implementation. File
+links in this README refer to the model sources beside it.
+
+`Guarantee` counts physical execution through the stop tail. Only one
+host may execute, and only the committed placement may retain physical
+execution once replacement is authorised. In the fixed-slot kernel this
+is equivalent to excluding old execution once the loss is chosen, even
+before application. In recovery, competing seeded groups and their starts
+must respect the old physical execution window and the one-survivor-set
+authority contract.
+
+## Raft boundary and inherited entries
+
+A fresh lease-sensitive entry is appended only after the leader applies
+its complete local prefix. A grant carries the original authenticated
+host timestamp and its application records a local conservative cutoff.
+A fresh loss waits at append time from the later of its installation
+anchor and that applied grant cutoff. A successor may append a no-op
+over an inherited suffix before applying it. It commits that current-term
+index and inherits the preceding granted or loss entries. It does not
+recompute a lease wait or look at another voter's term before committing
+or applying the inherited entry.
+
+A loss pin is durably attached to the logical index before the append
+acknowledgement. Self-storage at the leader has the same promise gate
+as follower storage. It is the authenticated, **committed application
+at that index** that clears the pin. A local conflicting splice, a new
+term, a round timeout and a crash do not. This permits an inherited
+loss to be applied safely without assuming that Raft can veto it at
+commit time. Losing future quorum after replicating it is irrelevant
+to that application.
+
+`EarlyMajority / legacy-gates` reproduces the old early-storage and
+expiring-hold mechanism. A successor inherits the loss and overrides
+a still-running workload. `InheritedMinority / timed-pin` is stronger.
+An old controller has correctly waited before storing a minority
+loss. The physical holder pivots between promises while the old
+entry is unresolved. A successor commits the inherited loss after
+the second voter is able to store it. The lost pin permits actual
+overlap. With durable pins the second promise is rejected and the
+inherited loss is still able to apply safely once the old execution
+has stopped. `GrantRace` and `InheritedGrant` cover an applied grant
+cutoff and a grant inherited under a barrier. Removing the applied
+grant cutoff permits a loss while that grant remains physically live.
+
+There is an availability consequence for D31. If a durable minority
+pin is unresolved and the host can only reach its signer, that voter
+cannot promise even if it reports no majority. An existing lease or
+promise can then expire and stop the host. The checked safety rules do
+not justify unconditional continuation in that split. The owner needs
+to decide whether to qualify D31 or require another mechanism for
+resolving old authority.
+
+The prefix projection in `RaftProjection`, `GrantRace` and
+`InheritedGrant` checks the reservation invariant on each state of
+those **bounded scheduled** executions. It is not a machine-checked
+trace refinement for all Raft schedules. In particular it fixes one
+workload generation and does not refine dynamic Raft membership or
+multi-group recovery. [Refinement obligations](refinement.md) gives
+the remaining boundary the Rust implementation must satisfy.
+
+The missing refinement should be checked per unresolved index. Project
+an authenticated successful store to a scoped pin for that index.
+Project normal Raft commit to historical storage evidence, and project
+only committed application to retirement of that evidence. Elections,
+retries and message loss need not appear in the kernel. A complete
+reduction still needs a proof that these omitted transitions preserve
+the projection, notably during a majority change or snapshot install,
+and that advancing the index preserves grant and revocation authority
+for the next workload generation.
+
+## Induction
+
+TLC checks a base configuration with only stuttering after Init.
+Each induction configuration instead initializes an arbitrary member
+of its finite invariant domain, enables precisely one unrestricted
+protocol step, then stutters. It checks `Inv` and `Guarantee` across
+that edge. The generator is written with dependent domains rather than
+filtering an enormous Cartesian product. The domains are the same
+conjuncts as `Inv`, with one field chosen at a time. The projection
+contracts are explicit:
+
+- **Reservation.** A promise reservation includes the physical tail.
+  Pins never intersect such reservations in the same scope. Historical
+  stored votes are backed by pins while their slot is unresolved. A
+  live carry has a tagged blocking set of reserved voters. An old
+  majority seals before the new view acts alone. An ordinary grant
+  cannot still be physically live when a loss is appended behind its
+  applied prefix, and ordinary authority cannot be renewed in that
+  unresolved slot. A chosen loss has scoped quorums of stored votes.
+  Application is unconditional. A conflicting committed entry may
+  resolve the slot instead.
+- **Replica pins.** Every locally stored, unapplied loss has its pin.
+  No pin overlaps an active promise. A local splice need not retain the
+  loss contents to retain its pin. The action property permits pin
+  removal only as the covered local applied index advances.
+- **Host and controller time.** The host clock is monotonic. Its first
+  due instant is bounded by the slow rate, and the controller stays
+  inside its rate and cumulative wake-error envelope. A running
+  workload cannot remain untriggered past the latency budget. A stop
+  records the host-clock origin and real initiation point, then
+  completes by its host-clock target. Sleep may remain physically
+  active until pause completes. Loss authority at the controller
+  threshold implies the old workload is physically stopped. Owner
+  and destination placement are chosen nondeterministically.
+- **Recovery.** Each authenticated reply is backed by the voter's
+  durable pledge to one candidate on a fixed, correctly fenced roster.
+  A candidate may drain only after the complete roster has surrendered
+  and its outer timing bound has elapsed. A seeded epoch is backed by
+  that drain. The nonempty survivor set cannot pledge in full to two
+  candidates. A lost voter cannot seed or start a replacement. An old
+  workload cannot still run when a seeded epoch authorises replacement.
+
+[guards.md](guards.md) maps mutations to both the inductive step and the
+actual `Guarantee` counterexamples where available. Not every
+implementation guard has an independent workload-safety mutation. The
+clock and recovery proofs do not establish native timer liveness,
+packet delivery, Raft safety, or a full composition theorem crossing
+concurrent renewal, joint membership, and recovery.
+
+## Timing
+
+For slow and fast rates `a` and `b`, a lease `D` and stop `S` in host
+clock units, real supervisor initiation latency `L`, and cumulative
+wake error `E` already expressed in controller-clock units:
+
+```text
+W = ceil((b/a)(D + S) + bL + E)
 ```
 
-The invariant treats an in-progress forced stop as physical execution. It
-requires the old workload to finish stopping before the log authorises a
-replacement, even when the replacement has yet to start. The
-[guard ledger](guards.md) identifies which mechanisms have counterexamples
-and which remain unchecked or assumed.
+This treats the host clock as counting through sleep without losing
+elapsed time. If the host can lose a bounded `Ehost` local units across
+wake, include `(b/a)Ehost` in `E` as well. The model tests a forward
+controller wake error and includes host sleep and a pause delayed up
+to the latency budget. It does not model a lost host clock interval.
+Physical initiation and stop completion have explicit deadlines,
+without giving every watchdog step priority over other actions.
 
-## Status of the protocol
+The checked clock-lattice durations are multiples of `a`; other
+resolutions need to charge each quantisation boundary. The one-real-tick
+shorter threshold fails against the executable clocks. The separate
+centisecond arithmetic query tests one control-clock unit below the
+computed ceiling. It supplements the composed `TimingPermit` check,
+rather than being presented as a proof of the composed protocol.
 
-| Area | Model and evidence |
+For `D=90 s`, `S=1 s`, `a/b=100/101`, and **illustrative native-trial
+budgets** of `E=100 ms` and `L=250 ms`, the result is 92.263 s rounded
+up to a millisecond (92.27 s at centisecond resolution). Up to 5 s
+of polling gives about 97.263 s before fencing and startup. At
+ratio 2/1 with the same illustrative budgets the corresponding
+figures are 182.60 s and 187.60 s. The owner has not adopted the
+illustrative budgets; native trials must measure both.
+
+## Recovery and return
+
+Correct-list safety assumes a stable, authenticated physical fence
+covering every listed control node, including restart until new
+enrolment. Every survivor freezes its old authority before sending
+its durable response. An old promise already delivered to a remote
+host remains valid until its own elapsed bound; surrender cannot
+retroactively recall it. The new group requires every reply and waits out
+the maximum grant, promise and physical stop window. The wait starts
+when approval durably surrenders the candidate's old authority. With a
+fixed roster of size `n` and at least `ceil(n/2)` genuinely fenced voters,
+the remaining unpledged survivors number less than `ceil(n/2)` after that
+surrender. They cannot sign a new blocking set or commit a new grant
+behind a fresh heartbeat. Authorities signed earlier have a send-time
+deadline bounded by the wait. Under these assumptions the last-reply
+time adds no safety margin. `DelayedSurrender` checks the case where the
+last reply arrives at the end of the drain and seeding can proceed.
+Snapshot choice uses the highest committed position in the replies;
+the new group starts at a fresh epoch and its own index origin.
+
+`RecoveryCrash` includes competing approvals, a durable surrender
+followed by crash and restart, and a successful recovery from the
+higher survivor snapshot on the noncompeting branch. A timed mutation
+allowing a missing reply boots competing groups and reaches a
+`Guarantee` violation. `ReturnVoter` raises the incarnation, rejects
+a command for the old epoch, requires cleanup, and records the
+new-group promotion. That promotion is not itself a model of
+Raft membership commit. `TwoSplit` shows a representative protected
+workload carrying on with no recovery authorised. It does not prove
+availability of every workload in a real split.
+
+Recovery requires a stable roster. `JointRecovery` is safe by refusal;
+removing the gate lets an omitted new-list voter sustain old execution.
+`FalseList` requires the deliberately false fence mutation and shows
+the documented exception with both old and replacement workloads
+running. It is not evidence that no other exception can exist outside
+the model assumptions.
+
+## Architecture cases
+
+| Case in Leases and timing | Evidence and scope |
 | --- | --- |
-| Local authority | A leader constructs evidence from received round IDs, terms, epochs and voter scopes. It never uses another process's term as a local observation. The assumed consensus service performs the atomic committed-write decision. `ReceivedEvidence` checks the message association. `ServiceRefinement` checks that the projected journal advances as one serialized commit or one fresh group seed. This is a bounded refinement check to the service interface, not a proof of Raft. `DeposedCommit` fails if the service's current-term verification is removed. |
-| Renewal and self-stop | The host's expiry is based on the original send timestamp and incarnation. The control cutoff is the opening of a round that captures the already received request. An exact replay does not extend the fixed send deadline. The sequence high-water still suppresses duplicate maintenance installation replies. The supervisor can fire while the daemon hangs. `HangReturn` permits daemon recovery. `SleepLoss` reaches a wake with a live replacement and falsifies the model if wake blindly resumes the paused workload. |
-| Promises | The local timeout may be wrong. Authority comes from the durable reservation and the blocking-set intersection. One voter cannot promise in a singleton view. One of two is sufficient to continue an existing workload. One of three is insufficient. Every host can obtain promises, which count only for one challenge, incarnation, epoch and view. An expired or stale-incarnation reply can be stored, but cannot carry the workload. `OldPromiseExpiry` and `OldPromiseInc` test the use-time gates. |
-| View change | Joint commits require both scoped majorities. Finalisation seals an old majority before the new list acts alone. The model also has an atomic direct transition using an old-scope quorum that seals durably before acknowledging. `DirectGuard` passes with sealing in its bounded schedule. Removing the seal allows an actual unsafe loss. This does not certify a library's direct transition, which must supply the same sealing and publication ordering. |
-| Time | Per-tick clock rates are parameterised as integers with a rational ratio. `ReleaseBoundary` and `Realistic` check ratios 2/1 and 101/100, including a one-real-tick-short counterexample. `TimingBound.tla` checks the integer ceiling independently and fails the one-local-unit-short variant at each ratio. The clock and physical supervisor bounds still require native evidence. |
-| Recovery | The approval service supplies a stable roster and lost-voter fences for that roster. Every remaining voter records irreversible surrender for exactly one candidate and lost list. The candidate waits from its latest new surrender reply or its own approval, whichever is later, for the longest possible grant/promise plus forced stop. Then it seeds epoch 2 as a new group at position zero from the highest returned committed snapshot. There is no global “first recovery wins” guard. `RecoveryCompete` detects double recovery if surrender can be repeated to a different candidate. Recovery during a membership change is outside the checked scope. |
-| Return | An old-epoch host request is refused by the new group. A join advances the host incarnation and clears execution authority. The host applies the recovered revision, confirms cleanup and obtains a matching command and renewed lease. `RecoveryCommandReuse` actually delivers a same-epoch command after another reboot. Removing the incarnation check violates `CommandIdentity`. `RecoveryHighest` shows that a restarted surrenderer cannot vote in the old group and that a higher survivor snapshot is chosen. |
+| 1. Staggered acknowledgements and promises | The arbitrary kernel states include historical partial storage and concurrent reservations on other voters. `InheritedMinority` witnesses the pivot while an old loss is unresolved. |
+| 2. Clock skew and forced stop | Both `HostTiming` clock ratios include a physical stop tail. The fast clock and wake/latency mutations reach `Guarantee`. |
+| 3. Old, joint and removed voter lists | The kernel inducts over all three phases. Removing the seal, list tags, or one scoped majority reaches `Guarantee` in the unrestricted kernel. Raft membership refinement is pending. |
+| 4. Delayed or replayed renewal | `DelayedGrant` delivers an old grant after replacement. Using receipt time fails `Guarantee`. `InheritedGrant` covers the original send stamp under inheritance. Cross-incarnation renewal and message replay in the executable Raft layer remain pending. |
+| 5. Deposed leader still receives heartbeats | `DeposedHeartbeat` elects a successor through a third voter. The former leader opens a renewal using a heartbeat it still receives. Accepting its stale-term append fails `Guarantee`. |
+| 6. Maintenance request, installation and stop | Pending. The clock proof starts with an ordinary grant. |
+| 7. Expiry, missed revocation and readmission | `ReturnVoter` witnesses clean admission in a new recovery epoch. Ordinary renewal after expiry with a missed revocation remains pending. |
 
-## Timing calculation
+## Safe to build now
 
-Let the slowest local clock run at rate `a` and the fastest at `b`, in local
-units per real second. A grant of `D` host clock units plus a stop bound of
-`S` host clock units can take `(D + S) / a` real seconds. At that instant the
-fastest controller can have advanced by `(b/a)(D + S)`. Wait at least that
-many control clock units from the conservative cutoff, rounded up to the
-timer resolution. If the forced-stop bound is given in real seconds
-`S_real`, use `b(D/a + S_real)` instead. Round holds and promise
-reservations apply the same conversion. The host's clock must count
-through sleep.
+Host-side send-time deadlines, incarnation and epoch validation,
+local revocation catch-up, and gating resume on current admission
+can be built as local mechanisms with explicit authority inputs.
+Native clock, pause and termination trials are still required.
+Those components must not manufacture authority locally. Loss
+commit, promise carrying, membership activation and recovery remain
+gated on the cross-layer Raft and fencing refinements.
 
-The heartbeat interval `H` is separate from the exclusion margin.
-Relative to the last successful heartbeat, a failure can occur up to
-`H/a` later. A loss decision checked on a periodic timer of that cadence
-can add up to `H/a` after eligibility. Receipt, election, commit, fencing
-and process startup can add time beyond that. A fresh leader starts a
-new full wait from installation. The same leader retains its cutoff
-through a partition and still needs a fresh quorum for loss.
-
-For the architecture's `D = 90 s` and `H = 5 s`, using a normalized slow
-clock of 1 and **illustrative** `S = 1 s`, the minimum local control waits
-are 91.91 s for 101/100 and 182 s for 2/1. With an otherwise instantaneous
-path and 5 s polling, the slow-controller ceilings from the cutoff are
-96.91 s and 187 s respectively, before fencing and startup. A 105 s local
-loss threshold allows `S <= 105 / 1.01 - 90 ≈ 13.96 s` at 101/100 and
-cannot cover 2/1 even with zero stop time. A measured `S`, deployed timer
-resolution and a bound on the other delays are required before promising
-a time to replacement.
-
-## Reproduce
-
-From the repository root, with Java 21 and POSIX shell:
+## Run
 
 ```sh
 models/lease/check.sh fast
 models/lease/check.sh full
-models/lease/check.sh one FreeAdversary Lease none pass
-models/lease/check.sh one FreeSeed Lease none NoFreeElection NoFreeElection
-models/lease/check.sh one FreePlacement Lease none NoFreeSecond NoFreeSecond
-models/lease/check.sh one BoundRealistic TimingBound one-unit-short SafeRelease
-LEASE_TRACE=1 models/lease/check.sh one ExpiryGuard Lease no-expiry Guarantee
-LEASE_TRACE=1 LEASE_CONTINUE=1 models/lease/check.sh one JointLoss Lease old-only Guarantee
-models/lease/check.sh simulate AdversarySimulation 500 150 457
-models/lease/check.sh simulate SeededSimulation 20 150 918
-models/lease/check.sh coverage AdversarySimulation 60 120 457
-models/lease/check.sh coverage SeededSimulation 20 150 918
+models/lease/check.sh one KernelInduction ReservationKernel none pass
+models/lease/check.sh one PinInduction PinProof forget-on-overwrite Retention
+models/lease/check.sh one TimingReal4Induction HostTiming none pass
+LEASE_TRACE=1 models/lease/check.sh one InheritedMinority RaftLease timed-pin Guarantee
 ```
 
-For each successful configuration use `one NAME Lease none pass`, or
-`TimingBound` for arithmetic checks. For each mutation in the guard
-ledger use `one NAME Lease MUTATION INVARIANT`. A witness uses
-`one NAME Lease none WITNESS WITNESS`. The two-worker default can be
-changed with `LEASE_WORKERS=1..6` and `LEASE_HEAP_GB=1..8`.
-The runner pins and verifies the official v1.8.0 JAR and removes its
-state directories. A mutation must produce the named counterexample.
-Set `LEASE_TRACE=1` to print its trace.
+The runner pins official TLA+ v1.8.0 with SHA-256
+`05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e`.
+The release JAR's `License.txt` identifies the TLA+ tools license as MIT.
+Bundled dependencies include their own license files. The runner defaults
+to two TLC workers and a 1 GiB Java heap. It accepts up to six workers
+and 8 GiB. Fast and full run the same proof checks and regressions.
 
-## Bounds and coverage
+| Configuration family | Bounds |
+| --- | --- |
+| `KernelBase`, `KernelInduction`, `KernelRun`, `KernelSafety` | One unresolved decision slot, old voters `{1,2,3}`, new voters `{2,3}`. Reservation clocks and stop tails are represented by live authority envelopes. Pair variants use `{1,2}` for both lists. |
+| `PinBase`, `PinInduction` | One replica, log positions 1–3, terms 1–3, symbolic held reservation. |
+| `TimingWide4*`, `TimingReal4*` | Three host identities including arbitrary original and destination, one controller, one grant, five real ticks. Wide parameters `(D,S,a,b,E,L)=(2,1,1,2,2,1)`, realistic ratio `(200,100,100,101,1,1)`. The short grants keep the time lattice tractable. |
+| `BoundWide`, `BoundRealistic` | Arithmetic rate limits respectively 1–2 and 100–101. Lease and stop are 9,000 and 100 centiseconds, with 25 centiseconds of latency at the slow rate and 10 centiseconds of wake error in controller units. |
+| Raft schedules | Two voters (three in `DeposedHeartbeat`), three host identities, one fixed initial host, three log entries, terms 1–3, at most eight ticks and 35 scheduled transitions. Exact clocks, grant 2, promise 4, stop tail 1. |
+| `RecoveryProof*`, `RecoveryPair*` | Four voters with two genuinely fenced, or two with one fenced. Three host identities, one old and one possible new generation, symbolic drain, no time horizon. |
+| Recovery schedules | Three hosts, at most eight ticks, grant 2, promise 3, stop 1. Either two voters with one listed, four voters with two listed, or joint lists `{1,2}` to `{2,3}` with voter 2 listed. |
 
-- **From initial state.** `FreeAdversary` uses three voters, two hosts,
-  all actions, four process steps, four real ticks and a four-packet
-  budget. Follower permutation preserves all roles, routes and guards.
-  Its safety fingerprint omits only `reached`, which is written by
-  observations and read by witness predicates, never by a protocol
-  guard or checked invariant in this configuration. For any states
-  with the same projection, the same protocol successors project to the
-  same set. The packet budget is a separate test bound and has no such
-  equivalence claim. Depth four remains too short to finish a loss or
-  an election from the initial state.
-- **Free tails.** `FreeSeed` reaches a state with two renewals, a pending
-  loss certificate and an unfinished election. All actions are then
-  available for three steps, with a five-packet budget and independent
-  drift in the tail. `FreePlacement` additionally reaches the committed
-  loss and delivers its assignment, then leaves two actions to the free
-  scheduler. These prefixes are reachable protocol histories. They do
-  not exhaust all histories leading to the same race. The original
-  four-step tail was stopped after TLC reported 3,108,540 distinct
-  states and 2,968,978 queued. This is a smaller bound, not an equivalent search of
-  that fourth step.
-- **Regression and recovery schedules.** A passing scheduled
-  configuration exhausts only its stated order and choices. The two
-  recovery memberships are one survivor of two and two survivors of
-  four. The four-voter path deliberately puts the higher snapshot on
-  the surrendering survivor and restarts it. The model tracks one
-  representative protected workload at a time, so it does not verify
-  the concurrent liveness of two different workloads in a partition.
-- **Simulation.** The unseeded run starts at the initial state. The seeded
-  run uses the same reachable prefix as `FreeSeed` and then runs free.
-  Simulation reports TLC coverage by source expression plus the
-  actual trace count. It does not prove safety or ensure every branch
-  is taken. `coverage.mjs` can instrument standalone guard clauses
-  without changing their Boolean results, and report true/false
-  evaluation frequencies and action state-write evaluation counts.
-  Multiline and inner predicates still require the raw TLC report.
+## Measured results
 
-The instrumented coverage commands print a row for each of the 39 action
-names and each of the 109 standalone clauses, including zero counts.
-The action number is the maximum evaluation count at any state-write
-expression in that action. It counts generated candidates as well as
-chosen simulation steps. The clause numbers are the two evaluation
-counts of a semantically equivalent conditional. Zero coverage is
-reported rather than inferred to be unreachable.
+On the local arm64 Mac with OpenJDK 21.0.13.1 and TLC v1.8.0, fast took
+179.36 s wall time and full took 155.90 s. Each completed
+109 checks. All 34 positive checks exhausted their configured
+graphs. The other 75 runs found the expected invariant or action-property
+violation. No simulation was used.
 
-| Probe | Traces | States checked | TLC time | Action writes seen | Both clause outcomes | True only | False only | Neither |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| AdversarySimulation | 120 | 1,356,209 | 07s | 28 | 56 | 24 | 2 | 27 |
-| SeededSimulation | 40 | 189,650 | 01min 00s | 29 | 57 | 27 | 3 | 22 |
-| RecoveryTwo | 4 | 201 | 02s | 26 | 18 | 60 | 8 | 23 |
-| RecoveryHighest | 4 | 153 | 02s | 18 | 13 | 42 | 14 | 40 |
-| Planned | 4 | 69 | <1 s | 11 | 6 | 27 | 13 | 63 |
-| Stagger | 4 | 89 | <1 s | 12 | 8 | 30 | 10 | 61 |
+Run any table entry as `models/lease/check.sh one CONFIG MODULE MUTATION EXPECTED`.
+For a `No*` reachability target, repeat the target after
+`EXPECTED` so it is added as an invariant. To reproduce the main suite's
+one-grant `TimingPermit` checks, append `TimingPermit` to the positive
+`TimingWide4` and `TimingReal4` commands. Set `LEASE_TRACE=1` to print
+the complete trace. Configuration names map to modules as follows.
 
-Use the same coverage command with the last four configuration names,
-2 traces per worker, depth 100 and seed 311. Those scheduled probes
-complement the two random searches. Together they reached writes for 38 of
-the 39 action names. Both outcomes occurred for 70 of the 109
-clauses, with neither outcome observed for 0. The excluded drain is a scripted packet
-reduction and is deliberately disabled in free tails. Independent
-true/false coverage of all nested guard branches is still pending.
+- `ReservationKernel` uses `KernelBase`, `KernelInduction`, `KernelRun`, `KernelPairBase`, `KernelPairInduction`, `KernelSafety`.
+- `PinProof` uses `PinBase`, `PinInduction`.
+- `RecoveryProof` uses `RecoveryProofBase`, `RecoveryProofInduction`, `RecoveryProofRun`, `RecoveryPairBase`, `RecoveryPairInduction`, `RecoveryProofSafety`.
+- `HostTiming` uses `TimingWide4`, `TimingWide4Base`, `TimingWide4Induction`, `TimingReal4`, `TimingReal4Base`, `TimingReal4Induction`.
+- `TimingBound` uses `BoundWide`, `BoundRealistic`.
+- `RaftLease` uses `RaftProjection`, `GrantRace`, `InheritedGrant`, `RebootedMinority`, `LeaderStorage`, `FollowerStorage`, `MinorityCommit`, `DeposedHeartbeat`, `DelayedGrant`, `InheritedMinority`, `EarlyMajority`, `GrantRaceSafety`.
+- `RecoveryEpoch` uses `ReturnVoter`, `RecoveryCrash`, `DelayedSurrender`, `TwoSplit`, `JointRecovery`, `FalseList`, `ExceptionTwo`.
 
-## Measured TLC checks
+State counts and elapsed TLC time are fast / full. TLC rounds its own
+timer to seconds. Counterexample counts are the explored prefix of the
+search and can vary with worker scheduling. Trace lengths include the
+initial state.
 
-Fast completed in 2 min 06 s wall time while other checks ran. Free and
-free-tail runs were launched separately. Distinct counts on failed checks
-are search prefixes. The successful counts represent exhausted queues.
-Witness rows have no mutation and a named impossibility invariant deliberately
-added by the runner. Every configuration specifies its bound in its cfg
-file and its schedule, if any, in [LeaseSchedules.tla](LeaseSchedules.tla).
-
-| Batch | Configuration | Mutation | Expected | Distinct | TLC time | Trace states |
-| --- | --- | --- | --- | ---: | ---: | ---: |
-| Fast | Free | — | pass | 17,754 | 01s | — |
-| Fast | Core | — | pass | 625,789 | 39s | — |
-| Fast | Margins | — | pass | 7 | <1 s | — |
-| Fast | StopTail | — | pass | 9 | <1 s | — |
-| Fast | WaitAfterElection | — | pass | 29 | <1 s | — |
-| Fast | OldTerm | — | pass | 13 | <1 s | — |
-| Fast | PreOpen | — | pass | 20 | <1 s | — |
-| Fast | ReleaseAck | — | pass | 19 | <1 s | — |
-| Fast | PromiseTail | — | pass | 24 | <1 s | — |
-| Fast | Volatile | — | pass | 19 | <1 s | — |
-| Fast | OnePromise | — | pass | 19 | <1 s | — |
-| Fast | JointLoss | — | pass | 33 | <1 s | — |
-| Fast | Untagged | — | pass | 34 | <1 s | — |
-| Fast | Removed | — | pass | 25 | <1 s | — |
-| Fast | Delayed | — | pass | 23 | <1 s | — |
-| Fast | OldIncarnation | — | pass | 24 | <1 s | — |
-| Fast | Readmission | — | pass | 23 | <1 s | — |
-| Fast | MaintenanceHold | — | pass | 31 | <1 s | — |
-| Fast | MaintenanceCrash | — | pass | 20 | <1 s | — |
-| Fast | Planned | — | pass | 18 | <1 s | — |
-| Fast | Stagger | — | pass | 23 | <1 s | — |
-| Fast | Expired | — | pass | 10 | <1 s | — |
-| Fast | Replay | — | pass | 33 | <1 s | — |
-| Fast | Repeat | — | pass | 55 | 01s | — |
-| Fast | RepeatedCarry | — | pass | 26 | <1 s | — |
-| Fast | Reordered | — | pass | 31 | <1 s | — |
-| Fast | Placement | — | pass | 45 | <1 s | — |
-| Fast | SleepLoss | — | pass | 24 | <1 s | — |
-| Fast | Skew | — | pass | 2,315 | 01s | — |
-| Fast | Expand | — | pass | 42 | <1 s | — |
-| Fast | ExpiryGuard | — | pass | 31 | <1 s | — |
-| Fast | SealGuard | — | pass | 43 | <1 s | — |
-| Fast | DirectGuard | — | pass | 15 | <1 s | — |
-| Fast | VoteUnderPromise | — | pass | 17 | <1 s | — |
-| Fast | ReleaseKey | — | pass | 32 | <1 s | — |
-| Fast | MinorityLoss | — | pass | 14 | <1 s | — |
-| Fast | NoAssignment | — | pass | 10 | <1 s | — |
-| Fast | ReleaseBoundary | — | pass | 14 | <1 s | — |
-| Fast | AckId | — | pass | 19 | <1 s | — |
-| Fast | AckEpoch | — | pass | 61 | <1 s | — |
-| Fast | Realistic | — | pass | 14 | <1 s | — |
-| Fast | DeposedCommit | — | pass | 33 | <1 s | — |
-| Fast | OldPromiseExpiry | — | pass | 21 | <1 s | — |
-| Fast | OldPromiseInc | — | pass | 36 | <1 s | — |
-| Fast | HangReturn | — | pass | 18 | <1 s | — |
-| Fast | RecoveryTwo | — | pass | 48 | <1 s | — |
-| Fast | RecoveryHighest | — | pass | 36 | <1 s | — |
-| Fast | RecoveryCompete | — | pass | 22 | <1 s | — |
-| Fast | RecoveryCommandReuse | — | pass | 37 | <1 s | — |
-| Fast | ReleaseAck | release-ack | Guarantee | 30 | <1 s | 17 |
-| Fast | PromiseTail | promise-no-tail | Guarantee | 34 | <1 s | 19 |
-| Fast | Volatile | volatile-lock | Guarantee | 25 | <1 s | 19 |
-| Fast | OldTerm | old-term | Guarantee | 30 | 01s | 30 |
-| Fast | WaitAfterElection | no-wait | Guarantee | 30 | 01s | 30 |
-| Fast | Margins | no-drift | Guarantee | 8 | <1 s | 8 |
-| Fast | StopTail | no-stop-tail | Guarantee | 10 | <1 s | 10 |
-| Fast | Delayed | receipt-clock | Guarantee | 24 | <1 s | 23 |
-| Fast | OldIncarnation | ignore-inc | Guarantee | 25 | <1 s | 24 |
-| Fast | PreOpen | pre-open | Guarantee | 110 | <1 s | 19 |
-| Fast | JointLoss | old-only | Guarantee | 34 | <1 s | 29 |
-| Fast | Untagged | untagged | Guarantee | 32 | <1 s | 32 |
-| Fast | MaintenanceHold | forget-maintenance | Guarantee | 32 | <1 s | 32 |
-| Fast | Readmission | skip-revocations | Guarantee | 24 | <1 s | 21 |
-| Fast | OnePromise | one-promise | Guarantee | 17 | 01s | 17 |
-| Fast | ExpiryGuard | no-expiry | Guarantee | 32 | <1 s | 31 |
-| Fast | SealGuard | unsealed | Guarantee | 68 | <1 s | 41 |
-| Fast | DirectGuard | unsealed | Guarantee | 58 | <1 s | 31 |
-| Fast | VoteUnderPromise | vote-over-promise | Guarantee | 23 | <1 s | 17 |
-| Fast | ReleaseKey | no-release-key | Guarantee | 45 | <1 s | 29 |
-| Fast | MinorityLoss | no-quorum | Guarantee | 15 | <1 s | 14 |
-| Fast | NoAssignment | no-assignment | Guarantee | 11 | <1 s | 10 |
-| Fast | SleepLoss | late-start | Guarantee | 25 | <1 s | 24 |
-| Fast | SleepLoss | unsafe-wake | Guarantee | 23 | <1 s | 23 |
-| Fast | ReleaseBoundary | short-wait | Guarantee | 15 | <1 s | 10 |
-| Fast | Realistic | short-wait | Guarantee | 15 | <1 s | 10 |
-| Fast | ReleaseBoundary | no-watch | Guarantee | 12 | <1 s | 11 |
-| Fast | DeposedCommit | no-service-term | Guarantee | 34 | 01s | 33 |
-| Fast | OldPromiseExpiry | expired-promise | Guarantee | 19 | <1 s | 19 |
-| Fast | OldPromiseInc | promise-inc | Guarantee | 35 | <1 s | 35 |
-| Fast | RecoveryTwo | no-recovery-wait | Guarantee | 38 | <1 s | 15 |
-| Fast | AckId | no-ack-id | ReceivedEvidence | 20 | <1 s | 13 |
-| Fast | AckEpoch | no-ack-epoch | ReceivedEvidence | 62 | <1 s | 34 |
-| Fast | RecoveryHighest | forget-surrender | NoSurrenderedBallot | 37 | 01s | 26 |
-| Fast | RecoveryCompete | repeat-surrender | AtMostOneRecovery | 136 | <1 s | 22 |
-| Fast | RecoveryCommandReuse | stale-command | CommandIdentity | 37 | <1 s | 34 |
-| Fast | BoundWide | — | pass | 18,202 | <1 s | — |
-| Fast | BoundWide | one-unit-short | SafeRelease | initial-state failure | <1 s | 1 |
-| Fast | BoundRealistic | — | pass | 9,193 | <1 s | — |
-| Fast | BoundRealistic | one-unit-short | SafeRelease | initial-state failure | <1 s | 1 |
-| Fast | Stagger | — | NoStagger | 22 | <1 s | 22 |
-| Fast | Skew | — | NoSlowStop | 89 | <1 s | 13 |
-| Fast | JointLoss | — | NoJoint | 28 | <1 s | 28 |
-| Fast | Removed | — | NoRemoved | 24 | <1 s | 24 |
-| Fast | Replay | — | NoRenewalReplay | 33 | <1 s | 26 |
-| Fast | OldTerm | — | NoDeposed | 11 | <1 s | 11 |
-| Fast | MaintenanceCrash | — | NoMaintenanceCrash | 18 | <1 s | 18 |
-| Fast | Planned | — | NoPlannedStop | 18 | <1 s | 18 |
-| Fast | Readmission | — | NoMissed | 20 | <1 s | 20 |
-| Fast | Expired | — | NoExpired | 9 | <1 s | 9 |
-| Fast | Repeat | — | NoOneWay | 4 | <1 s | 4 |
-| Fast | Repeat | — | NoRepeated | 54 | 01s | 54 |
-| Fast | RepeatedCarry | — | NoCarriedAgain | 20 | <1 s | 20 |
-| Fast | Reordered | — | NoReordered | 31 | <1 s | 20 |
-| Fast | Placement | — | NoPlacement | 45 | <1 s | 45 |
-| Fast | SleepLoss | — | NoSafeWake | 23 | <1 s | 23 |
-| Fast | Expand | — | NoGrowth | 42 | 01s | 42 |
-| Fast | RecoveryTwo | — | NoRecoveredPlacement | 48 | 01s | 48 |
-| Fast | RecoveryHighest | — | NoAdvancedSnapshot | 36 | 01s | 36 |
-| Free | FreeAdversary | — | pass | 5,034,836 | 03min 14s | — |
-| Free tails | FreeSeed | — | pass | 214,101 | 26s | — |
-| Free tails | FreePlacement | — | pass | 6,201 | 01s | — |
-| Free tails | FreeSeed | — | NoFreeLoss | 121 | 03s | 44 |
-| Free tails | FreeSeed | — | NoFreeElection | 106,648 | 14s | 46 |
-| Free tails | FreeSeed | — | NoFreeRenewLoss | 121 | 03s | 44 |
-| Free tails | FreePlacement | — | NoFreeSecond | 212 | 01s | 47 |
-| Free tails | FreeSeed | no-assignment | Guarantee | 197 | 03s | 44 |
-| Free tails | FreeSeed | no-watch | Guarantee | 119 | 03s | 42 |
-
-## Simulation results
-
-Both raw simulations completed without an invariant violation. The
-trace count is per worker in the command, and the reported candidate
-counts include successor evaluation.
-
-| Config | Seed | Depth cap | Actual traces | Candidate states checked | TLC time |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| AdversarySimulation | 457 | 150 | 1,000 | 11,528,944 | 43 s |
-| SeededSimulation | 918 | 150 | 40 | 189,555 | 2 min |
-
-The full set was run in batches, with about 9 min 07 s of measured
-wall time summed across those batches. Timing arithmetic uses
-centiseconds. The passing minimums are 18,200 (2/1) and 9,191
-(101/100). TLC finds initial-state counterexamples at 18,199 and
-9,190 for the respective one-unit-short waits.
-
-## Refinement obligations for implementation
-
-1. **Raft service.** Publish an authenticated commit certificate for the
-   exact group, term and journal entry, with the scope, command and
-   request immutable once voted. Linearise an update before installing
-   a successor that can make a conflicting update, or reject it.
-   A delayed callback can only disclose the original committed entry.
-   Match the intended group and phase, and compare the expected
-   predecessor assignment and revision on loss. The real service must
-   prove election and log inheritance, stable vote/release evidence
-   across crashes, and snapshot catch-up before authority. An isolated
-   leader cannot read other voters' live stores to make this decision.
-2. **Membership.** Before activation, durable scoped acknowledgements
-   must exclude conflicting promises for the affected list and seal
-   an old majority. If a direct transition cannot provide that
-   evidence before exposing the new view, use a joint transition
-   that does. The model does not certify OpenRaft's integration.
-3. **Recovery and return.** Authenticate an externally stable fence for
-   each listed voter, covering restart until enrolment in the new
-   group. An unreachable voter is insufficient evidence of this
-   fence. Persist survivor surrender before sending its response.
-   Instantiate a fresh Raft group from the highest committed
-   snapshot, preserving separate epoch and incarnation checks. The
-   model refuses the old controller's authority after restart. It
-   does not model promoting a returning controller into the new voter
-   set, native storage reconciliation, or the real approval UI.
-4. **Native clocks and fencing.** Bound timer rate and completion
-   through sleep, hang and process kill. Preserve elapsed-time origin
-   across controller restart, or rebuild conservative holds before
-   voting. Pause before sleep and gate every native resume on the
-   supervisor's current admission. Enforce authenticated command and
-   packet epoch fences, mesh revocations and storage writer exclusion.
-   The unannounced frozen host and the falsely declared lost machine
-   remain external exceptions rather than ordinary model schedules.
-5. **Liveness and coverage.** Packet delivery, elections and recovery
-   progress have no fairness guarantee. There is no unbounded proof or
-   exhaustive exploration here of the unrestricted combination of two
-   elections, reconfiguration, maintenance, failover and return in one
-   three-voter execution. Most of the mutation matrix is supported by
-   scheduled regressions. Independent mutation checks for the pending
-   guard conjuncts and native acceptance still stand before failover
-   implementation.
+| Configuration | Mutation | Expected | Generated | Distinct | TLC time | Trace states |
+| --- | --- | --- | ---: | ---: | --- | ---: |
+| `KernelBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
+| `KernelInduction` | `none` | `pass` | 95,431 / 95,431 | 23,533 / 23,533 | 01s / 00s | — |
+| `KernelRun` | `none` | `pass` | 32,424 / 32,424 | 4,350 / 4,350 | 00s / 00s | — |
+| `KernelPairBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
+| `KernelPairInduction` | `none` | `pass` | 17,311 / 17,311 | 4,571 / 4,571 | 00s / 00s | — |
+| `KernelInduction` | `reserve-over-pin` | `Inv` | 22,158 / 22,158 | 13,112 / 13,112 | 00s / 00s | 2 |
+| `KernelSafety` | `reserve-over-pin` | `Guarantee` | 49,517 / 49,840 | 6,356 / 6,393 | 00s / 00s | 12 |
+| `KernelInduction` | `timed-pin` | `Inv` | 20,384 / 20,384 | 13,122 / 13,122 | 00s / 00s | 2 |
+| `KernelSafety` | `timed-pin` | `Guarantee` | 80,474 / 80,168 | 13,008 / 12,964 | 00s / 00s | 13 |
+| `KernelInduction` | `store-over-reserve` | `Inv` | 20,534 / 20,534 | 13,160 / 13,160 | 00s / 00s | 2 |
+| `KernelSafety` | `store-over-reserve` | `Guarantee` | 10,837 / 10,770 | 2,124 / 2,114 | 00s / 00s | 9 |
+| `KernelInduction` | `unsealed` | `Inv` | 12,293 / 12,293 | 11,929 / 11,929 | 00s / 00s | 2 |
+| `KernelSafety` | `unsealed` | `Guarantee` | 76,834 / 75,699 | 9,179 / 9,062 | 00s / 00s | 12 |
+| `KernelInduction` | `insufficient-blockers` | `Inv` | 11,980 / 11,980 | 11,830 / 11,830 | 00s / 00s | 2 |
+| `KernelSafety` | `insufficient-blockers` | `Guarantee` | 14,195 / 13,903 | 2,241 / 2,205 | 00s / 00s | 7 |
+| `KernelInduction` | `no-seal` | `Inv` | 11,955 / 11,955 | 11,812 / 11,812 | 00s / 00s | 2 |
+| `KernelSafety` | `no-seal` | `Guarantee` | 22,586 / 22,537 | 3,626 / 3,621 | 00s / 00s | 10 |
+| `KernelInduction` | `early-append` | `Inv` | 11,965 / 11,965 | 11,820 / 11,820 | 00s / 00s | 2 |
+| `KernelSafety` | `early-append` | `Guarantee` | 2,089 / 2,123 | 634 / 637 | 00s / 00s | 6 |
+| `KernelInduction` | `expire-support` | `Inv` | 12,048 / 12,048 | 11,860 / 11,860 | 00s / 00s | 2 |
+| `KernelSafety` | `expire-support` | `Guarantee` | 22,941 / 22,839 | 3,907 / 3,900 | 00s / 00s | 10 |
+| `KernelInduction` | `old-only` | `Inv` | 22,978 / 22,978 | 13,793 / 13,793 | 00s / 00s | 2 |
+| `KernelSafety` | `old-only` | `Guarantee` | 17,907 / 17,962 | 3,177 / 3,179 | 00s / 00s | 9 / 10 |
+| `KernelInduction` | `untagged` | `Inv` | 12,694 / 12,694 | 12,087 / 12,087 | 00s / 00s | 2 |
+| `KernelSafety` | `untagged` | `Guarantee` | 49,898 / 51,334 | 7,175 / 7,295 | 00s / 00s | 11 |
+| `KernelInduction` | `carry-starts` | `Inv` | 98,040 / 98,040 | 22,723 / 22,723 | 00s / 00s | 2 |
+| `KernelSafety` | `carry-starts` | `Guarantee` | 20,382 / 20,762 | 3,030 / 3,056 | 00s / 00s | 10 |
+| `PinBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
+| `PinInduction` | `none` | `pass` | 7,616,386 / 7,616,386 | 57,612 / 57,612 | 43s / 47s | — |
+| `PinInduction` | `volatile-pin` | `Retention` | 32,308 / 32,308 | 30,982 / 30,982 | 00s / 01s | 2 |
+| `PinInduction` | `forget-on-overwrite` | `Retention` | 30,150 / 30,150 | 29,885 / 29,885 | 00s / 01s | 2 |
+| `PinInduction` | `reserve-over-pin` | `Inv` | 32,309 / 32,309 | 30,984 / 30,984 | 00s / 01s | 2 |
+| `PinInduction` | `store-over-reserve` | `Inv` | 30,710 / 30,710 | 29,628 / 29,628 | 00s / 01s | 2 |
+| `RecoveryProofBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
+| `RecoveryProofInduction` | `none` | `pass` | 11,104 / 11,104 | 3,456 / 3,456 | 00s / 00s | — |
+| `RecoveryProofRun` | `none` | `pass` | 5,281 / 5,281 | 960 / 960 | 00s / 00s | — |
+| `RecoveryPairBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
+| `RecoveryPairInduction` | `none` | `pass` | 258 / 258 | 128 / 128 | 00s / 00s | — |
+| `RecoveryProofInduction` | `repeat-surrender` | `Inv` | 2,247 / 2,247 | 1,912 / 1,912 | 00s / 00s | 2 |
+| `RecoveryProofSafety` | `repeat-surrender` | `Guarantee` | 31,060 / 30,931 | 4,735 / 4,733 | 00s / 00s | 15 |
+| `RecoveryProofInduction` | `forget-surrender` | `Inv` | 2,195 / 2,195 | 1,912 / 1,912 | 00s / 00s | 2 |
+| `RecoveryProofSafety` | `forget-surrender` | `Guarantee` | 27,428 / 27,950 | 4,965 / 5,035 | 00s / 00s | 19 |
+| `RecoveryProofInduction` | `missing-reply` | `Inv` | 2,877 / 2,877 | 2,074 / 2,074 | 00s / 00s | 2 |
+| `RecoveryProofSafety` | `missing-reply` | `Guarantee` | 5,132 / 5,090 | 1,241 / 1,241 | 00s / 00s | 8 |
+| `RecoveryProofInduction` | `skip-recovery-wait` | `Inv` | 4,305 / 4,305 | 2,411 / 2,411 | 00s / 00s | 2 |
+| `RecoveryProofSafety` | `skip-recovery-wait` | `Guarantee` | 1,273 / 1,560 | 410 / 469 | 00s / 00s | 6 |
+| `TimingWide4` | `none` | `pass` | 483,837 / 483,837 | 95,040 / 95,040 | 00s / 04s | — |
+| `TimingWide4Base` | `none` | `pass` | 6 / 6 | 3 / 3 | 00s / 00s | — |
+| `TimingWide4Induction` | `none` | `pass` | 771,306 / 771,306 | 247,824 / 247,824 | 01s / 10s | — |
+| `TimingWide4` | `short-wait` | `Guarantee` | 22,296 / 23,430 | 7,343 / 7,688 | 00s / 00s | 7 |
+| `TimingWide4` | `no-latency` | `Guarantee` | 22,562 / 23,377 | 7,428 / 7,674 | 00s / 00s | 7 |
+| `TimingWide4` | `late-watch` | `Guarantee` | 28,756 / 29,027 | 9,630 / 9,678 | 00s / 00s | 7 |
+| `TimingWide4` | `unsafe-wake` | `Guarantee` | 97,619 / 106,764 | 25,535 / 27,489 | 00s / 01s | 9 |
+| `TimingReal4` | `none` | `pass` | 307,059 / 307,059 | 66,384 / 66,384 | 00s / 01s | — |
+| `TimingReal4Base` | `none` | `pass` | 6 / 6 | 3 / 3 | 00s / 00s | — |
+| `TimingReal4Induction` | `none` | `pass` | 2,034,036 / 2,034,036 | 542,400 / 542,400 | 25s / 20s | — |
+| `TimingReal4` | `short-wait` | `Guarantee` | 17,206 / 16,115 | 5,617 / 5,323 | 00s / 00s | 7 |
+| `TimingReal4` | `no-latency` | `Guarantee` | 17,360 / 13,509 | 5,644 / 4,471 | 00s / 00s | 7 |
+| `TimingReal4` | `late-watch` | `Guarantee` | 8,867 / 10,807 | 3,122 / 3,652 | 00s / 00s | 7 |
+| `TimingReal4` | `unsafe-wake` | `Guarantee` | 44,955 / 46,133 | 12,974 / 13,274 | 00s / 00s | 9 |
+| `TimingWide4` | `no-step` | `Guarantee` | 23,384 / 19,670 | 7,676 / 6,571 | 00s / 00s | 7 |
+| `TimingWide4` | `sleep-stalls-watch` | `Guarantee` | 73,769 / 73,800 | 21,246 / 21,250 | 01s / 00s | 8 |
+| `TimingWide4` | `resume-expired` | `Guarantee` | 181,990 / 182,682 | 43,935 / 44,121 | 02s / 00s | 10 |
+| `TimingWide4Induction` | `short-wait` | `Inv` | 223,642 / 223,642 | 157,736 / 157,736 | 09s / 01s | 2 |
+| `TimingWide4Induction` | `no-latency` | `Inv` | 223,642 / 223,642 | 157,736 / 157,736 | 08s / 01s | 2 |
+| `TimingWide4Induction` | `late-watch` | `Inv` | 125,315 / 125,315 | 124,779 / 124,779 | 06s / 01s | 2 |
+| `TimingWide4Induction` | `unsafe-wake` | `Inv` | 129,830 / 129,830 | 126,754 / 126,754 | 07s / 01s | 2 |
+| `TimingWide4Induction` | `no-step` | `Inv` | 223,642 / 223,642 | 157,736 / 157,736 | 07s / 01s | 2 |
+| `TimingWide4Induction` | `sleep-stalls-watch` | `Inv` | 123,994 / 123,994 | 123,994 / 123,994 | 03s / 01s | 2 |
+| `TimingWide4Induction` | `resume-expired` | `Inv` | 129,718 / 129,718 | 126,684 / 126,684 | 03s / 01s | 2 |
+| `BoundWide` | `none` | `pass` | 36,524 / 36,524 | 18,262 / 18,262 | 00s / 00s | — |
+| `BoundWide` | `one-unit-short` | `SafeRelease` | — / — | — / — | 00s / 00s | 1 |
+| `BoundRealistic` | `none` | `pass` | 18,458 / 18,458 | 9,229 / 9,229 | 00s / 00s | — |
+| `BoundRealistic` | `one-unit-short` | `SafeRelease` | — / — | — / — | 00s / 00s | 1 |
+| `RaftProjection` | `none` | `pass` | 109 / 109 | 49 / 49 | 00s / 00s | — |
+| `GrantRace` | `none` | `pass` | 275 / 275 | 128 / 128 | 00s / 00s | — |
+| `InheritedGrant` | `none` | `pass` | 83 / 83 | 45 / 45 | 00s / 00s | — |
+| `RebootedMinority` | `none` | `pass` | 113 / 113 | 51 / 51 | 00s / 00s | — |
+| `LeaderStorage` | `none` | `pass` | 75 / 75 | 22 / 22 | 00s / 00s | — |
+| `FollowerStorage` | `none` | `pass` | 91 / 91 | 29 / 29 | 00s / 00s | — |
+| `MinorityCommit` | `none` | `pass` | 39 / 39 | 13 / 13 | 00s / 00s | — |
+| `DeposedHeartbeat` | `none` | `pass` | 134 / 134 | 52 / 52 | 00s / 00s | — |
+| `DelayedGrant` | `none` | `pass` | 64 / 64 | 34 / 34 | 00s / 00s | — |
+| `InheritedMinority` | `none` | `NoInherited` | 103 / 103 | 47 / 47 | 00s / 00s | 25 |
+| `InheritedGrant` | `none` | `NoReplaced` | 77 / 77 | 43 / 43 | 00s / 00s | 28 |
+| `DeposedHeartbeat` | `none` | `NoDeposedAttempt` | 52 / 52 | 30 / 30 | 00s / 00s | 20 |
+| `InheritedMinority` | `timed-pin` | `Guarantee` | 203 / 201 | 101 / 100 | 00s / 00s | 23 |
+| `EarlyMajority` | `legacy-gates` | `Guarantee` | 65 / 65 | 39 / 39 | 00s / 00s | 17 |
+| `RebootedMinority` | `volatile-pin` | `Guarantee` | 211 / 211 | 105 / 105 | 00s / 00s | 25 |
+| `LeaderStorage` | `leader-over-promise` | `Guarantee` | 209 / 189 | 64 / 59 | 00s / 00s | 12 |
+| `FollowerStorage` | `follower-over-promise` | `Guarantee` | 105 / 109 | 37 / 38 | 00s / 00s | 12 |
+| `MinorityCommit` | `commit-minority` | `Guarantee` | 37 / 37 | 14 / 14 | 00s / 00s | 9 |
+| `GrantRaceSafety` | `ignore-grant-cutoff` | `Guarantee` | 235 / 235 | 77 / 77 | 00s / 00s | 18 |
+| `DeposedHeartbeat` | `stale-append` | `Guarantee` | 232 / 232 | 82 / 82 | 00s / 00s | 25 |
+| `DelayedGrant` | `receipt-clock` | `Guarantee` | 62 / 62 | 34 / 34 | 00s / 00s | 21 |
+| `ReturnVoter` | `none` | `pass` | 34 / 34 | 14 / 14 | 00s / 00s | — |
+| `RecoveryCrash` | `none` | `pass` | 194 / 194 | 57 / 57 | 00s / 00s | — |
+| `DelayedSurrender` | `none` | `pass` | 28 / 28 | 12 / 12 | 00s / 00s | — |
+| `TwoSplit` | `none` | `pass` | 39 / 39 | 12 / 12 | 00s / 00s | — |
+| `JointRecovery` | `none` | `pass` | 39 / 39 | 12 / 12 | 00s / 00s | — |
+| `ReturnVoter` | `none` | `NoReturnedVoter` | 34 / 34 | 14 / 14 | 00s / 00s | 14 |
+| `RecoveryCrash` | `none` | `NoRecoveredSnapshot` | 176 / 176 | 52 / 52 | 00s / 00s | 14 |
+| `DelayedSurrender` | `none` | `NoRecoveredSnapshot` | 26 / 26 | 11 / 11 | 00s / 00s | 11 |
+| `TwoSplit` | `none` | `NoContinuedSplit` | 36 / 36 | 12 / 12 | 00s / 00s | 12 |
+| `RecoveryCrash` | `missing-reply` | `Guarantee` | 281 / 281 | 86 / 86 | 00s / 00s | 17 |
+| `FalseList` | `false-list` | `Guarantee` | 24 / 24 | 9 / 9 | 00s / 00s | 9 |
+| `ExceptionTwo` | `false-list` | `NoDuplicatePhysical` | 26 / 26 | 10 / 10 | 00s / 00s | 10 |
+| `JointRecovery` | `joint-recovery` | `Guarantee` | 68 / 68 | 21 / 21 | 00s / 00s | 11 |
+| `TimingWide4` | `none` | `NoAwakeReplacement` | 242,216 / 250,318 | 55,710 / 57,330 | 00s / 00s | 11 |
