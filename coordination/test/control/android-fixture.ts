@@ -269,7 +269,7 @@ export function transport(paths: { sdk: string; registry: string; events: string
     leases: fixture.leases ?? nativeLeaseSupervisor,
   };
 }
-type CleanupRecord = 'baseline-clone.json' | 'lease-stopped.json';
+type CleanupRecord = 'baseline-clone.json' | 'lease-fenced.json' | 'lease-isolation.json' | 'lease-stopped.json' | 'readiness-refused.json';
 
 export interface HarnessOptions {
   captureCleanup?: readonly CleanupRecord[];

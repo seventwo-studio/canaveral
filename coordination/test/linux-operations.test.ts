@@ -13,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { ConsumerClient, ConsumerServiceError, LeaseClient } from "../src/sdk/consumer-client.ts";
 import { DashboardPreviews } from "../src/dashboard-previews.ts";
+import { trackPreviewClose } from "./preview-close.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { openLiveStateDb } from "./live-state-db.ts";
 import type { AcquireRequest, Lease } from "../src/sdk/consumer-client.ts";
@@ -775,16 +776,7 @@ async function previewQueue(t: { after: (fn: () => Promise<void>) => void; mock:
   const config = { applicationKeyFile: join(tmp, "key"), database: join(tmp, "previews.sqlite"), templateId: IMAGE.id, templateRevision: IMAGE.revision, arch: "amd64" as const, digest: DIGEST, ttlSeconds: 60, maxPreviewPriority: 10 };
   const open = () => {
     const dash = new DashboardPreviews(config, { baseUrl: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`, allowLoopbackHttp: true });
-    // close() stops future ticks immediately. Existing advances still own the
-    // database until their finally handlers remove the last active preview.
-    const { db } = dash as unknown as { db: DatabaseSync };
-    const closeDb = db.close.bind(db), drained = Promise.withResolvers<void>();
-    t.mock.method(db, "close", () => { closeDb(); drained.resolve(); });
-    let closing = false;
-    return { dash, async close() {
-      if (!closing) { closing = true; dash.close(); }
-      await drained.promise;
-    } };
+    return { dash, close: trackPreviewClose(t, dash) };
   };
   let current: ReturnType<typeof open> | undefined;
   cleanupPreview = async () => {
