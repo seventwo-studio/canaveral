@@ -19,6 +19,11 @@ public enum PolicyError: String, Error {
     func pause() async throws
     func resume() async throws
     func stop() async throws
+    func disconnectRelay()
+}
+
+public extension Guest {
+    func disconnectRelay() {}
 }
 
 public func continuousNanoseconds() -> UInt64 {
@@ -38,6 +43,7 @@ public func continuousNanoseconds() -> UInt64 {
     private var disconnected = false
     private var fenced = false
     private var transition = false
+    private var stopTask: Task<Bool, Never>?
 
     public init(guest: any Guest, supervised: Bool, now: @escaping @Sendable () -> UInt64 = continuousNanoseconds) {
         self.guest = guest
@@ -128,6 +134,7 @@ public func continuousNanoseconds() -> UInt64 {
 
     public func detach() async -> Bool {
         disconnected = true
+        guest.disconnectRelay()
         do {
             try await pause()
             return true
@@ -139,20 +146,26 @@ public func continuousNanoseconds() -> UInt64 {
     public func reattach() { disconnected = false }
     public var needsFence: Bool { fenced || expired }
 
+    /// A stopped framework state can confirm an in-flight stop even if
+    /// the completion handler is still pending. Never certify a start or
+    /// pause that could still be changing the state.
+    public var stopConfirmed: Bool {
+        (!transition || stopTask != nil) && (guest.state == .configured || guest.state == .stopped)
+    }
+
     /// The caller can treat true as positive proof of halted vCPUs.
     public func forceStop() async -> Bool {
         fenced = true
+        if stopConfirmed { return true }
+        if let stopTask { return await stopTask.value }
         if transition { return false }
-        if guest.state == .configured || guest.state == .stopped { return true }
         transition = true
-        defer { transition = false }
-        try? await guest.stop()
-        return guest.state == .stopped
+        let task = Task {
+            defer { self.transition = false; self.stopTask = nil }
+            try? await self.guest.stop()
+            return self.guest.state == .stopped
+        }
+        stopTask = task
+        return await task.value
     }
-}
-
-/// Darwin accept and duplicated descriptors can carry the nonblocking flag.
-public func makeBlockingRelayDescriptor(_ fd: Int32) -> Bool {
-    let flags = fcntl(fd, F_GETFL)
-    return flags >= 0 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0
 }

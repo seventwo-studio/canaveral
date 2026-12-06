@@ -9,6 +9,10 @@ import Virtualization
     private let path: String
     private var task: Task<Void, Never>?
     private var connection: VZVirtioSocketConnection?
+    private var pump: RelayPump?
+    private var accepting = false
+    private var pending: Int32?
+    private var attempt: UUID?
 
     init(path: String, device: VZVirtioSocketDevice) throws {
         self.path = path
@@ -40,6 +44,11 @@ import Virtualization
         }
         task = Task { [weak self] in
             while !Task.isCancelled {
+                guard self != nil else { return }
+                guard self?.readyToAccept == true else {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    continue
+                }
                 let local = accept(fd, nil, nil)
                 guard local >= 0 else {
                     if errno != EAGAIN && errno != EINTR { return }
@@ -51,59 +60,57 @@ import Virtualization
                 guard getpeereid(local, &uid, &gid) == 0, uid == geteuid() else {
                     close(local); continue
                 }
-                let peer: Int32 = await withCheckedContinuation { continuation in
-                    device.connect(toPort: 1024) { [weak self] result in
-                        guard let self, let connected = try? result.get() else {
-                            continuation.resume(returning: -1)
-                            return
-                        }
-                        self.connection = connected
-                        continuation.resume(returning: dup(connected.fileDescriptor))
+                guard let self else { close(local); return }
+                let attempt = UUID()
+                self.attempt = attempt
+                self.pending = local
+                device.connect(toPort: 1024) { [weak self] result in
+                    guard let self, self.attempt == attempt else {
+                        if let connected = try? result.get() { connected.close() }
+                        return
                     }
-                }
-                guard peer >= 0 else { close(local); continue }
-                guard makeBlockingRelayDescriptor(local), makeBlockingRelayDescriptor(peer) else {
-                    close(local); close(peer); self?.connection?.close(); self?.connection = nil; continue
-                }
-                await withCheckedContinuation { (complete: CheckedContinuation<Void, Never>) in
-                    let workers = DispatchGroup()
-                    for (input, output) in [(local, peer), (peer, local)] {
-                        workers.enter()
-                        DispatchQueue.global().async {
-                            defer { shutdown(output, SHUT_WR); workers.leave() }
-                            var buffer = [UInt8](repeating: 0, count: 16_384)
-                            while true {
-                                let count = Darwin.read(input, &buffer, buffer.count)
-                                if count < 0 && errno == EINTR { continue }
-                                guard count > 0 else { return }
-                                let sent = buffer.withUnsafeBytes { bytes in
-                                    var offset = 0
-                                    while offset < count {
-                                        let written = Darwin.write(output, bytes.baseAddress!.advanced(by: offset), count - offset)
-                                        if written < 0 && errno == EINTR { continue }
-                                        guard written > 0 else { return false }
-                                        offset += written
-                                    }
-                                    return true
-                                }
-                                if !sent { shutdown(input, SHUT_RDWR); return }
-                            }
-                        }
-                    }
-                    workers.notify(queue: .global()) {
+                    self.attempt = nil
+                    self.pending = nil
+                    guard let connected = try? result.get() else {
                         close(local)
-                        close(peer)
-                        complete.resume()
+                        return
+                    }
+                    let peer = dup(connected.fileDescriptor)
+                    guard peer >= 0 else {
+                        connected.close()
+                        close(local)
+                        return
+                    }
+                    self.connection = connected
+                    self.pump = RelayPump(local: local, peer: peer) { [weak self] in
+                        Task { @MainActor in
+                            self?.connection?.close()
+                            self?.connection = nil
+                            self?.pump = nil
+                        }
                     }
                 }
-                self?.connection?.close()
-                self?.connection = nil
             }
         }
     }
 
+    private var readyToAccept: Bool { accepting && attempt == nil && pump == nil }
+
+    func resume() { accepting = true }
+
+    func suspend() {
+        accepting = false
+        attempt = nil
+        if let pending { close(pending); self.pending = nil }
+        pump?.stop()
+        connection?.close()
+        connection = nil
+    }
+
     deinit {
         task?.cancel()
+        pump?.stop()
+        if let pending { close(pending) }
         close(descriptor)
         unlink(path)
     }

@@ -17,6 +17,8 @@ private final class Clock: @unchecked Sendable {
     var provePause = true
     var unprovedStop: GuestState = .stopping
     var pauseGate: CheckedContinuation<Void, Never>?
+    var stopGate: CheckedContinuation<Void, Never>?
+    var onStop: (() -> Void)?
     var delayPause = false
     var onPause: (() -> Void)?
     func start() async throws { events.append("start"); state = .running }
@@ -33,6 +35,9 @@ private final class Clock: @unchecked Sendable {
     func resume() async throws { events.append("resume"); state = .running }
     func stop() async throws {
         events.append("stop")
+        if let onStop {
+            await withCheckedContinuation { stopGate = $0; onStop() }
+        }
         state = proveStop ? .stopped : unprovedStop
     }
 }
@@ -73,6 +78,34 @@ final class SupervisorTests: XCTestCase {
         let outcome4 = await supervisor.tick()
         XCTAssertTrue(outcome4)
         XCTAssertEqual(guest.state, .stopped)
+    }
+
+    @MainActor func testConcurrentStopWaitsForFrameworkProof() async throws {
+        let guest = FakeGuest()
+        let supervisor = Supervisor(guest: guest, supervised: false)
+        try await supervisor.resume()
+        let (stopping, entered) = AsyncStream<Void>.makeStream()
+        guest.onStop = { entered.yield() }
+        let first = Task { await supervisor.forceStop() }
+        var stopEvents = stopping.makeAsyncIterator()
+        _ = await stopEvents.next()
+        XCTAssertFalse(supervisor.stopConfirmed)
+
+        let (joining, joined) = AsyncStream<Void>.makeStream()
+        let second = Task {
+            joined.yield()
+            return await supervisor.parentDied()
+        }
+        var joinEvents = joining.makeAsyncIterator()
+        _ = await joinEvents.next()
+        guest.state = .stopped
+        XCTAssertTrue(supervisor.stopConfirmed, "a completed framework stop is observable before its callback")
+        guest.stopGate?.resume()
+        let firstProof = await first.value
+        let secondProof = await second.value
+        XCTAssertTrue(firstProof)
+        XCTAssertTrue(secondProof)
+        XCTAssertEqual(guest.events, ["start", "stop"])
     }
 
     @MainActor func testWakeStaysPausedAndExpiredWakeStops() async throws {
@@ -210,20 +243,5 @@ extension SupervisorTests {
         clock.set(1_000_000_060)
         XCTAssertEqual(expired.wait(timeout: .now() + 1), .success)
         withExtendedLifetime((lease, owner)) {}
-    }
-
-    func testRelaySwitchesAnInheritedNonblockingSocket() {
-        var sockets: [Int32] = [-1, -1]
-        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)
-        defer { sockets.forEach { close($0) } }
-        let fd = sockets[0]
-        XCTAssertEqual(fcntl(fd, F_SETFL, O_NONBLOCK), 0)
-        XCTAssertTrue(makeBlockingRelayDescriptor(fd))
-        XCTAssertEqual(fcntl(fd, F_GETFL) & O_NONBLOCK, 0)
-        var sent: UInt8 = 42
-        var received: UInt8 = 0
-        XCTAssertEqual(write(sockets[1], &sent, 1), 1)
-        XCTAssertEqual(read(fd, &received, 1), 1)
-        XCTAssertEqual(received, sent)
     }
 }
