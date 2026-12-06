@@ -664,6 +664,9 @@ coverage:
       - job: core/capability-agent
         tests:
           - protocol::message_goldens
+          - protocol::ticket_issue
+          - protocol::ticket_reject
+          - protocol::guest_notifications_cannot_choose_identifiers_or_cross_purposes
           - protocol::handshake_and_keepalive
           - protocol::request_correlation_and_hostile_peers
           - protocol::multiplex_credit_and_hostile_streams
@@ -671,6 +674,9 @@ coverage:
       - job: core/capability-windows
         tests:
           - protocol::message_goldens
+          - protocol::ticket_issue
+          - protocol::ticket_reject
+          - protocol::guest_notifications_cannot_choose_identifiers_or_cross_purposes
           - protocol::handshake_and_keepalive
           - protocol::request_correlation_and_hostile_peers
           - protocol::multiplex_credit_and_hostile_streams
@@ -913,3 +919,134 @@ coverage:
         tests:
           - agent_conformance::live_agent_expires_idle_and_absolute_transfers_and_terminals
           - canaveral_agent::unix::tests::cleanup_error_is_replied_to_and_status_survives_on_wire
+  - capabilities:
+      - stream-conformance:direct_request_binding
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::direct_request_binding
+      - job: core/capability-windows
+        tests:
+          - protocol::direct_request_binding
+  - capabilities:
+      - stream-conformance:ticket_issue
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_issue
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_issue
+  - capabilities:
+      - stream-conformance:ticket_redeem
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_redeem
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_redeem
+  - capabilities:
+      - stream-conformance:ticket_reject
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_reject
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_reject
+  - capabilities:
+      - stream-conformance:ticket_double_redeem
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_double_redeem
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_double_redeem
+  - capabilities:
+      - stream-conformance:stream_ticket_window
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::stream_ticket_window
+      - job: core/capability-windows
+        tests:
+          - protocol::stream_ticket_window
+  - capabilities:
+      - stream-conformance:connection_ticket_window
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::connection_ticket_window
+      - job: core/capability-windows
+        tests:
+          - protocol::connection_ticket_window
+  - capabilities:
+      - stream-conformance:ticket_credit_overflow
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_credit_overflow
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_credit_overflow
+  - capabilities:
+      - stream-conformance:ticket_kind_mismatch
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_kind_mismatch
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_kind_mismatch
+  - capabilities:
+      - stream-conformance:display_rejects_node_data
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::display_rejects_node_data
+      - job: core/capability-windows
+        tests:
+          - protocol::display_rejects_node_data
+  - capabilities:
+      - stream-conformance:cancelled_reservation_cannot_open
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::cancelled_reservation_cannot_open
+      - job: core/capability-windows
+        tests:
+          - protocol::cancelled_reservation_cannot_open
+  - capabilities:
+      - stream-conformance:reservation_ordering
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::reservation_ordering
+      - job: core/capability-windows
+        tests:
+          - protocol::reservation_ordering
+  - capabilities:
+      - stream-conformance:shared_stream_capacity
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::shared_stream_capacity
+      - job: core/capability-windows
+        tests:
+          - protocol::shared_stream_capacity
+  - capabilities:
+      - feature:agent-duplex-progress-policy
+      - node-deadline:network_idle
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::idle_tunnel_survives_granted_receive_credit_without_data
+          - node_driver::backpressured_tunnel_survives_exhausted_send_credit
+          - node_driver::bidirectional_data_refreshes_idle_but_not_absolute_lifetime
+      - job: core/capability-windows
+        tests:
+          - node_driver::idle_tunnel_survives_granted_receive_credit_without_data
+          - node_driver::backpressured_tunnel_survives_exhausted_send_credit
+          - node_driver::bidirectional_data_refreshes_idle_but_not_absolute_lifetime

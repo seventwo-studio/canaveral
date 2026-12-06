@@ -782,3 +782,130 @@ fn guest_notifications_cannot_choose_identifiers_or_cross_purposes() {
         Err(Fault::Unexpected)
     );
 }
+
+struct StreamConformance {
+    node: Session,
+    agent: Session,
+}
+
+impl canaveral_capability::conformance::streams::Harness for StreamConformance {
+    fn apply(
+        &mut self,
+        step: canaveral_capability::conformance::streams::Step,
+    ) -> std::result::Result<(), canaveral_capability::conformance::streams::Refusal> {
+        use canaveral_capability::conformance::streams::{Binding, Refusal, Step, Ticket};
+        let (sender, message) = match step {
+            Step::Request(id, request) => (Side::Node, Message::Request { id, request }),
+            Step::Approve(id) => (
+                Side::Agent,
+                Message::Reply {
+                    id,
+                    reply: Reply::Ok(json!({})),
+                },
+            ),
+            Step::Cancel(id) => (Side::Node, Message::Cancel { id }),
+            Step::Open(id, binding) => (
+                Side::Node,
+                Message::StreamOpen {
+                    id,
+                    binding: match binding {
+                        Binding::Tunnel { request, port } => {
+                            StreamBinding::Tunnel { request, port }
+                        }
+                        Binding::Forward { request, port } => {
+                            StreamBinding::ForwardControl { request, port }
+                        }
+                        Binding::Display {
+                            request,
+                            view,
+                            cursor,
+                        } => StreamBinding::DisplayControl {
+                            request,
+                            view,
+                            cursor,
+                        },
+                        Binding::Connection { control, event } => {
+                            StreamBinding::ForwardConnection { control, event }
+                        }
+                        Binding::Frame { control, event } => {
+                            StreamBinding::DisplayFrame { control, event }
+                        }
+                    },
+                },
+            ),
+            Step::Ready(id) => (Side::Agent, Message::StreamReady { id }),
+            Step::Grant(id, bytes) => (Side::Node, Message::StreamCredit { id, bytes }),
+            Step::Issue(id, event, ticket) => (
+                Side::Agent,
+                Message::StreamEvent {
+                    id,
+                    event,
+                    notification: match ticket {
+                        Ticket::Connection => StreamEvent::ForwardConnection,
+                        Ticket::Frame(frame) => StreamEvent::DisplayFrame(frame),
+                    },
+                },
+            ),
+            Step::Reject(id, event) => (Side::Node, Message::StreamEventReject { id, event }),
+            Step::NodeData(id) => (
+                Side::Node,
+                Message::StreamData {
+                    id,
+                    offset: 0,
+                    data: Bytes::new(vec![b'x']).unwrap(),
+                },
+            ),
+        };
+        let result = if sender == Side::Node {
+            self.node
+                .outgoing(&message)
+                .and_then(|()| self.agent.incoming(&message))
+        } else {
+            // Feed the receiver even when a malicious sender bypasses its
+            // own validation. A valid event must also pass the sender's ledger.
+            self.node
+                .incoming(&message)
+                .and_then(|()| self.agent.outgoing(&message))
+        };
+        result.map_err(|fault| match fault {
+            Fault::Unexpected => Refusal::Binding,
+            Fault::Flow => Refusal::Flow,
+            Fault::Limit => Refusal::Limit,
+            other => panic!("unexpected conformance result {other:?}"),
+        })
+    }
+
+    fn node_active(&self) -> bool {
+        self.node.active()
+    }
+}
+
+macro_rules! stream_cases {
+    ($($test:ident => $case:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $test() {
+                canaveral_capability::conformance::streams::Case::$case.check(StreamConformance {
+                    node: active(Side::Node),
+                    agent: active(Side::Agent),
+                });
+            }
+        )+
+    };
+}
+
+stream_cases! {
+    direct_request_binding => DirectRequestBinding,
+    ticket_issue => TicketIssue,
+    ticket_redeem => TicketRedeem,
+    ticket_reject => TicketReject,
+    ticket_double_redeem => TicketDoubleRedeem,
+    stream_ticket_window => StreamTicketWindow,
+    connection_ticket_window => ConnectionTicketWindow,
+    ticket_credit_overflow => TicketCreditOverflow,
+    ticket_kind_mismatch => TicketKindMismatch,
+    display_rejects_node_data => DisplayRejectsNodeData,
+    cancelled_reservation_cannot_open => CancelledReservationCannotOpen,
+    reservation_ordering => ReservationOrdering,
+    shared_stream_capacity => SharedStreamCapacity,
+}

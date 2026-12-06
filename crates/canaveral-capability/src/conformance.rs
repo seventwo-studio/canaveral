@@ -5,6 +5,7 @@ use super::*;
 use std::future::Future;
 
 pub mod property;
+pub mod streams;
 
 pub trait Harness {
     fn advertisement(&self) -> &Advertisement;

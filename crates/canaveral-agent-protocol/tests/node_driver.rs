@@ -202,7 +202,8 @@ async fn stream_ready_credit_and_lifetime_are_independent() {
     ] {
         let (mut driver, mut peer) = connect(policy.clone()).await;
         if reason == DeadlineKind::StreamCredit {
-            open_tunnel(&mut driver, &mut peer, 1).await;
+            driver.send(transfer(1, Side::Node, None)).await.unwrap();
+            receive(&mut peer, IO_TIMEOUT).await.unwrap();
         } else {
             driver
                 .send(Message::StreamOpen {
@@ -609,4 +610,136 @@ async fn streaming_peer_must_ack_abort_after_data_starvation() {
         driver.next().await,
         Err(Fault::PeerDeadline(DeadlineKind::AbortAck))
     );
+}
+
+async fn tunnel_survives_quiet_windows(backpressure: bool) {
+    let (mut driver, mut peer) = connect(Deadlines::default()).await;
+    open_tunnel(&mut driver, &mut peer, 1).await;
+    send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(driver.next().await.unwrap(), Message::StreamReady { id: 1 });
+    let grant = Message::StreamCredit { id: 1, bytes: 1 };
+    send(&mut peer, &grant, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), grant);
+    if backpressure {
+        driver
+            .send(Message::StreamData {
+                id: 1,
+                offset: 0,
+                data: Bytes::new(vec![b'x']).unwrap(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            receive(&mut peer, IO_TIMEOUT).await.unwrap(),
+            Message::StreamData { id: 1, .. }
+        ));
+        assert_eq!(driver.send_credit(1), 0);
+    } else {
+        driver.send(grant.clone()).await.unwrap();
+        assert_eq!(receive(&mut peer, IO_TIMEOUT).await.unwrap(), grant);
+    }
+    let progress = if backpressure {
+        grant
+    } else {
+        Message::StreamData {
+            id: 1,
+            offset: 0,
+            data: Bytes::new(vec![b'x']).unwrap(),
+        }
+    };
+    let start = tokio::time::Instant::now();
+    tokio::join!(
+        async {
+            loop {
+                match driver.next().await.unwrap() {
+                    Message::Pong { .. } => {}
+                    message => {
+                        assert_eq!(message, progress);
+                        break;
+                    }
+                }
+            }
+        },
+        async {
+            for _ in 0..4 {
+                let Message::Ping { nonce } = receive(&mut peer, IO_TIMEOUT).await.unwrap() else {
+                    panic!("expected heartbeat while the tunnel is quiet")
+                };
+                send(&mut peer, &Message::Pong { nonce }, IO_TIMEOUT)
+                    .await
+                    .unwrap();
+            }
+            send(&mut peer, &progress, IO_TIMEOUT).await.unwrap();
+        }
+    );
+    assert!(start.elapsed() > Duration::from_secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_tunnel_survives_granted_receive_credit_without_data() {
+    tunnel_survives_quiet_windows(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn backpressured_tunnel_survives_exhausted_send_credit() {
+    tunnel_survives_quiet_windows(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bidirectional_data_refreshes_idle_but_not_absolute_lifetime() {
+    for lifetime in [Duration::from_secs(3), Duration::from_secs(9)] {
+        let (mut driver, mut peer) = connect(Deadlines {
+            network_idle: Duration::from_secs(2),
+            network_lifetime: lifetime,
+            ..Deadlines::default()
+        })
+        .await;
+        open_tunnel(&mut driver, &mut peer, 1).await;
+        send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
+            .await
+            .unwrap();
+        driver.next().await.unwrap();
+
+        let credit = Message::StreamCredit { id: 1, bytes: 1 };
+        send(&mut peer, &credit, IO_TIMEOUT).await.unwrap();
+        driver.next().await.unwrap();
+        tokio::time::advance(Duration::from_millis(1_200)).await;
+        assert!(matches!(
+            driver
+                .next_with(std::future::ready(Message::StreamData {
+                    id: 1,
+                    offset: 0,
+                    data: Bytes::new(vec![b'x']).unwrap(),
+                }))
+                .await
+                .unwrap(),
+            DriverEvent::Sent
+        ));
+        receive(&mut peer, IO_TIMEOUT).await.unwrap();
+        driver.send(credit).await.unwrap();
+        receive(&mut peer, IO_TIMEOUT).await.unwrap();
+
+        tokio::time::advance(Duration::from_millis(1_200)).await;
+        let reply = Message::StreamData {
+            id: 1,
+            offset: 0,
+            data: Bytes::new(vec![b'y']).unwrap(),
+        };
+        send(&mut peer, &reply, IO_TIMEOUT).await.unwrap();
+        assert_eq!(driver.next().await.unwrap(), reply);
+
+        let now = tokio::time::Instant::now();
+        let event = driver.next_with(std::future::pending()).await.unwrap();
+        let (expected, duration) = if lifetime == Duration::from_secs(3) {
+            (DeadlineKind::StreamLifetime, Duration::from_millis(600))
+        } else {
+            (DeadlineKind::StreamIdle, Duration::from_secs(2))
+        };
+        assert!(
+            matches!(event, DriverEvent::StreamExpired { id: 1, reason } if reason == expected)
+        );
+        assert!(now.elapsed() >= duration && now.elapsed() <= duration + Duration::from_millis(10));
+    }
 }

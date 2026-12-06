@@ -17,6 +17,7 @@ pub enum DeadlineKind {
     StreamReady,
     StreamCredit,
     StreamData,
+    StreamIdle,
     StreamLifetime,
     AbortAck,
 }
@@ -33,6 +34,7 @@ pub struct Deadlines {
     pub terminal_lifetime: Duration,
     pub display_lifetime: Duration,
     pub network_lifetime: Duration,
+    pub network_idle: Duration,
 }
 
 impl Default for Deadlines {
@@ -48,6 +50,7 @@ impl Default for Deadlines {
             terminal_lifetime: Duration::from_secs(3600),
             display_lifetime: Duration::from_secs(600),
             network_lifetime: Duration::from_secs(3600),
+            network_idle: Duration::from_secs(900),
         }
     }
 }
@@ -59,7 +62,13 @@ struct Stream {
     lifetime: Instant,
     node_ends: bool,
     agent_ends: bool,
-    control: bool,
+    progress: Progress,
+}
+
+enum Progress {
+    Starvation,
+    NetworkIdle(Instant),
+    Control,
 }
 
 impl Stream {
@@ -78,7 +87,13 @@ impl Stream {
             lifetime: now + duration,
             node_ends: binding.source() != Side::Node && !binding.duplex(),
             agent_ends: binding.source() != Side::Agent && !binding.duplex(),
-            control: binding.control(),
+            progress: if binding.duplex() {
+                Progress::NetworkIdle(now + policy.network_idle)
+            } else if binding.control() {
+                Progress::Control
+            } else {
+                Progress::Starvation
+            },
         })
     }
 }
@@ -179,6 +194,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                 stream.ready.map(|at| (at, DeadlineKind::StreamReady, id)),
                 stream.credit.map(|at| (at, DeadlineKind::StreamCredit, id)),
                 stream.data.map(|at| (at, DeadlineKind::StreamData, id)),
+                match stream.progress {
+                    Progress::NetworkIdle(at) => Some((at, DeadlineKind::StreamIdle, id)),
+                    _ => None,
+                },
                 Some((stream.lifetime, DeadlineKind::StreamLifetime, id)),
             ]
             .into_iter()
@@ -246,8 +265,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
             }
             Message::StreamData { id, data, .. } => {
                 if let Some(stream) = self.streams.get_mut(id) {
-                    if self.session.send_credit(*id) == 0 {
-                        stream.credit = Some(now + self.deadlines.stream_credit);
+                    match &mut stream.progress {
+                        Progress::Starvation if self.session.send_credit(*id) == 0 => {
+                            stream.credit = Some(now + self.deadlines.stream_credit);
+                        }
+                        Progress::NetworkIdle(at) => *at = now + self.deadlines.network_idle,
+                        _ => {}
                     }
                 }
                 self.session
@@ -255,7 +278,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
             }
             Message::StreamCredit { id, .. } => {
                 if let Some(stream) = self.streams.get_mut(id) {
-                    if !stream.control && !stream.agent_ends {
+                    if matches!(stream.progress, Progress::Starvation) && !stream.agent_ends {
                         stream.data.get_or_insert(now + self.deadlines.stream_data);
                     }
                 }
@@ -376,6 +399,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                 }
                 Work::Timer(
                     reason @ (DeadlineKind::StreamLifetime
+                    | DeadlineKind::StreamIdle
                     | DeadlineKind::StreamCredit
                     | DeadlineKind::StreamData),
                     id,
@@ -417,7 +441,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                 Message::StreamReady { id } => {
                     let stream = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
                     stream.ready = None;
-                    if !stream.node_ends {
+                    if matches!(stream.progress, Progress::Starvation) && !stream.node_ends {
                         stream.credit = Some(Instant::now() + self.deadlines.stream_credit);
                     }
                 }
@@ -428,8 +452,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                 }
                 Message::StreamData { id, .. } => {
                     if let Some(stream) = self.streams.get_mut(id) {
-                        stream.data = (self.session.receive_credit(*id) > 0)
-                            .then(|| Instant::now() + self.deadlines.stream_data);
+                        let now = Instant::now();
+                        match &mut stream.progress {
+                            Progress::Starvation => {
+                                stream.data = (self.session.receive_credit(*id) > 0)
+                                    .then(|| now + self.deadlines.stream_data);
+                            }
+                            Progress::NetworkIdle(at) => *at = now + self.deadlines.network_idle,
+                            Progress::Control => {}
+                        }
                     }
                 }
                 Message::StreamEnd { id } => {

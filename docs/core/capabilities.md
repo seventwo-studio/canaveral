@@ -119,19 +119,24 @@ The node allocates every channel stream ID. For an outbound tunnel,
 forwarded-port subscription or display subscription it puts its chosen ID
 in the capability request. A successful reply approves the exact binding.
 The node opens that ID with the originating request ID and port or view
-parameters. It opens reserved IDs in order, or sends Cancel for an approved
-request to release its unopened reservation. Files and Terminal streams
+parameters. A pending or approved-but-unopened reservation blocks every
+higher stream ID. With defaults, an unanswered request can delay such an
+open for up to 35 seconds, including cancellation grace. The node capability
+API should open approved reservations promptly, cancel abandoned reservations
+and bound concurrent reservations. It can leave unused lower IDs for urgent
+opens while a higher reservation waits. An approved reservation stays held
+until opened or cancelled. Files and Terminal streams
 attach to capability transfer and terminal handles respectively. Those
 handles and display frame sequences are separate from channel IDs.
 
-| Operation | Typed stream use |
-| --- | --- |
-| Files upload and download | Optional transfer binding identifies the scoped transfer and producer. RPC chunking also works. |
-| Terminal attach and reconnect | Terminal binding names the scoped PTY session and byte cursor. |
-| Network tunnel | Node-selected duplex stream binds to the request and its destination port. |
-| Network forward | Node-selected control stream binds to the request and its listening port. Each accepted guest connection produces one event. |
-| Display frames | Node-selected control stream binds to the request, view, and starting frame cursor. Each frame produces a metadata event with length and digest. |
-| Commands, Input, Accessibility, Apps, Lifecycle | These operations use calls, results, or pages. Command output is read with inspect. |
+| Operation | Typed stream use | Progress policy |
+| --- | --- | --- |
+| Files upload and download | Optional transfer binding identifies the scoped transfer and producer. RPC chunking also works. | Upload waits up to 10 seconds for send credit. Download waits up to 30 seconds for data when receive credit is outstanding. |
+| Terminal attach and reconnect | Terminal binding names the scoped PTY session and byte cursor. | Output waits up to 30 seconds for data when receive credit is outstanding. |
+| Network tunnel | Node-selected duplex stream binds to the request and its destination port. | Data in either direction refreshes a 15-minute idle timer. The 1-hour absolute lifetime stays fixed. Quiet credit windows and ordinary backpressure are permitted. |
+| Network forward | Node-selected control stream binds to the request and its listening port. Each accepted guest connection produces one event. | The control stream can stay quiet for its lifetime. Each accepted duplex connection follows the same idle and absolute policy as a tunnel. |
+| Display frames | Node-selected control stream binds to the request, view, and starting frame cursor. Each frame produces a metadata event with length and digest. | The control stream can stay quiet for its lifetime. Each accepted frame waits up to 30 seconds for data when receive credit is outstanding. |
+| Commands, Input, Accessibility, Apps, Lifecycle | These operations use calls, results, or pages. Command output is read with inspect. | Stream timers do not apply. |
 
 A control stream is a one-way lane for small, typed guest notifications.
 Each event reserves 1 KiB of receiver credit and has a sequential ticket
@@ -143,6 +148,19 @@ stream checked against the event's manifest. The same ticket can be used
 only once. The agent's notifications carry no channel ID for the new
 stream, so frame sequences and guest values cannot advance the node's ID
 allocator.
+
+There can be at most 128 outstanding tickets per control stream and 1,024
+per connection, shared with the receive credit for data streams. A peer
+that sends an event beyond its granted credit violates the protocol and
+the node closes the channel. The node refuses a local grant that exceeds
+the available window.
+
+Forwarded connections and their control streams share the default 16 live
+stream slots with all other streams on the channel. This is the current
+implementation limit, independent of the wire shape. This version has no
+runtime setting for the slot count. Raising it requires raising
+`MAX_STREAMS` on both endpoints and updating the hosted capacity conformance
+case. The byte and ticket windows remain separate.
 
 A duplex stream has independent credit, cursors, and half-closes for its two
 directions. The connection reserves receive and send windows separately.
@@ -167,9 +185,8 @@ time. The agent replies with the matching Pong. After the handshake, either
 side reports `Fault::Idle` after 30 seconds waiting for the first byte of
 another frame. The node also reports `Fault::Idle` if a Pong is unanswered
 for 30 seconds. Once the first byte arrives, the separate frame I/O deadline
-applies. An agent-produced data stream with outstanding credit must make
-data progress within 30 seconds. Control notifications can stay quiet
-until an inbound connection or frame is available.
+applies. Heartbeats keep the channel alive without refreshing a duplex
+stream's data-idle timer.
 
 Frames, advertised limits and file metadata are peer claims. A digest
 proves consistency with a manifest. It cannot authenticate the contents of
@@ -207,6 +224,7 @@ forwarding resource IDs or replay requests.
 | Ping interval and peer idle deadline | 10 s, 30 s |
 | Transfer and display stream lifetime | 10 min each |
 | Terminal and network stream lifetime | 1 h each |
+| Duplex network inactivity | 15 min |
 | List entries, bytes, examined names | 128, 32 KiB, 16,384 |
 | Concurrent transfers, retained commands, terminals | 4 each |
 | Command output per pipe, terminal replay | 128 KiB each |

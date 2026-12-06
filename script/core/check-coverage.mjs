@@ -100,6 +100,7 @@ function deriveCapabilities(contract, cli) {
   add('agent-message', rustMembers(`${protocol}/src/lib.rs`, 'pub enum Message', variant).map(snakeCase));
   add('capability-limit', rustMembers(`${capability}/src/bounds.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
   add('node-deadline', rustMembers(`${protocol}/src/driver.rs`, 'pub struct Deadlines', /^    pub (\w+):/gm));
+  add('stream-conformance', rustMembers(`${capability}/src/conformance/streams.rs`, 'pub enum Case', variant).map(snakeCase));
   add('agent-protocol-limit', ['codec.rs', 'session.rs'].flatMap(file =>
     [...read(`${protocol}/src/${file}`).matchAll(/^pub const ([A-Z_]+):/gm)].map(match => match[1]),
   ));
