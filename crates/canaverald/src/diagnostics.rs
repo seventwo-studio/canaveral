@@ -28,12 +28,6 @@ type Membership<S> = Arc<
         > + Send
         + Sync,
 >;
-type ControlProtection<S> =
-    for<'a> fn(
-        &'a S,
-        canaveral_domain::NodeActor,
-    ) -> Pin<Box<dyn Future<Output = StorageResult<bool>> + Send + 'a>>;
-
 /// Local context supplied by the control process, separate from replicated state.
 pub struct Diagnostics<S> {
     pub node_id: Uuid,
@@ -43,7 +37,6 @@ pub struct Diagnostics<S> {
     pub join_material: Option<Probe<S, JoinMaterial>>,
     pub control_set: Option<Probe<S, ControlSetReport>>,
     pub membership: Option<Membership<S>>,
-    pub protects_control: Option<ControlProtection<S>>,
 }
 
 impl Diagnostics<SqliteStore> {
@@ -56,7 +49,6 @@ impl Diagnostics<SqliteStore> {
             join_material: None,
             control_set: None,
             membership: None,
-            protects_control: None,
         }
     }
 
@@ -64,15 +56,6 @@ impl Diagnostics<SqliteStore> {
         self.join_material = Some(|store| Box::pin(replicated_join_material(store)));
         self.control_set = Some(|store| Box::pin(replicated_control_set(store)));
         self.membership = Some(membership);
-        self.protects_control = Some(|store, node| {
-            Box::pin(async move {
-                let snapshot = store
-                    .read_control_snapshot()
-                    .await?
-                    .ok_or(canaveral_domain::StoreError::Unavailable)?;
-                Ok(snapshot.peers.contains_key(&node.node_id))
-            })
-        });
         self
     }
 }

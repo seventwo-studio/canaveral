@@ -1,5 +1,5 @@
 use super::{
-    renewal_tests::{admit_heartbeat, heartbeat_for, sign_first_confirmation},
+    renewal_tests::{admit_heartbeat, heartbeat_for, verified_grant},
     *,
 };
 use crate::node_enrolment::member::connect;
@@ -361,17 +361,27 @@ async fn three_fixed_voters() -> (
     )
     .await;
     let checkpoint = control_proof::current(&stores[0]).await.unwrap();
+    wait_applied(&stores, checkpoint.position.index).await;
     let heartbeat = heartbeat_for(first.subject, &checkpoint);
+    let lagging = voters[2].subject.node_id;
+    for voter in &voters[..2] {
+        network.cut(voter.subject.node_id, lagging, true);
+        network.cut(lagging, voter.subject.node_id, true);
+    }
     admit_heartbeat(&stores[0], first.subject, heartbeat).await;
-    let applied = stores[0].leader_barrier().await.unwrap().through;
-    wait_applied(&stores, applied.index).await;
+    let admission_frontier = stores[0].leader_barrier().await.unwrap().through.index;
+    assert!(stores[2].health().await.unwrap().last_applied.unwrap() < admission_frontier);
     let markers = stores.iter().map(SqliteStore::marker).collect::<Vec<_>>();
     for store in stores {
         store.shutdown().await.unwrap();
     }
+    for voter in &voters[..2] {
+        network.cut(voter.subject.node_id, lagging, false);
+        network.cut(lagging, voter.subject.node_id, false);
+    }
     let mut fixed = Vec::new();
     for (marker, voter) in markers.into_iter().zip(&voters) {
-        fixed.push(Arc::new(
+        fixed.push(
             SqliteStore::open_replicated(
                 voter.path(),
                 marker,
@@ -379,8 +389,10 @@ async fn three_fixed_voters() -> (
             )
             .await
             .unwrap(),
-        ));
+        );
     }
+    wait_applied(&fixed, admission_frontier).await;
+    let fixed = fixed.into_iter().map(Arc::new).collect();
     (voters, fixed, network, heartbeat)
 }
 
@@ -404,41 +416,25 @@ async fn wait_applied(stores: &[SqliteStore], index: u64) {
         }
     })
     .await
-    .expect("seed 9077: controls did not apply the fixed roster");
+    .unwrap_or_else(|_| panic!("seed {SEED}: controls did not apply through {index}"));
 }
 
 async fn assert_follower_refuses(
-    voters: &mut [TestVoter],
-    stores: &[Arc<SqliteStore>],
-    leader_index: usize,
-    client_index: usize,
+    voters: &[TestVoter],
+    follower: &SqliteStore,
+    leader: (Uuid, SocketAddr),
+    follower_index: usize,
+    endpoint: SocketAddr,
     heartbeat: Heartbeat,
 ) {
-    let leader = voters[leader_index].subject.node_id;
-    let leader_address = voters[leader_index].address();
-    let follower_index = (leader_index + 1) % voters.len();
-    let follower = stores[follower_index].clone();
-    let endpoint = voters[follower_index].address();
-    let (stop, server) = voters[follower_index].serve(follower.clone());
-    let mut stream = heartbeat_connection(
+    let reply = heartbeat_exchange(
         endpoint,
         &voters[follower_index].ca.certificate,
-        &voters[client_index],
+        &voters[0],
+        heartbeat,
+        None,
     )
     .await;
-    write_frame(
-        &mut stream,
-        &Request::Heartbeat {
-            envelope: STANDARD.encode(Message::Request(heartbeat).encode().unwrap()),
-        },
-        REQUEST_LIMIT,
-    )
-    .await
-    .unwrap();
-    let reply = tokio::time::timeout(DEADLINE, read_frame::<Reply>(&mut stream, REPLY_LIMIT))
-        .await
-        .unwrap()
-        .unwrap();
     let Reply::RenewalRefused {
         reason: renewal::Refused::NotLeader,
         leader: Some(hint),
@@ -446,11 +442,8 @@ async fn assert_follower_refuses(
     else {
         panic!("seed {SEED}: follower did not return a leader hint");
     };
-    assert_eq!(hint.id, leader);
-    assert_eq!(hint.address, leader_address);
+    assert_eq!((hint.id, hint.address), leader);
     assert_eq!(follower.renewal_cutoff().await.unwrap(), None);
-    stop.send(()).unwrap();
-    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -458,15 +451,26 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
     let (mut voters, stores, network, heartbeat) = three_fixed_voters().await;
     let old = elected(&voters, &stores, None).await;
     let checkpoint = control_proof::current(&stores[old]).await.unwrap();
-    let client_index = 0;
-    let client = voters[client_index].subject;
-    assert_follower_refuses(&mut voters, &stores, old, client_index, heartbeat).await;
-    let before =
-        sign_first_confirmation(&stores[old], &checkpoint, heartbeat, &voters[old].ca).await;
-    let endpoint = voters[old].address();
-    let (stop, server) = voters[old].serve(stores[old].clone());
+    let client = voters[0].subject;
+    let endpoints = voters.iter().map(TestVoter::address).collect::<Vec<_>>();
+    let follower = (old + 1) % voters.len();
+    let mut servers = vec![voters[follower].serve(stores[follower].clone())];
+    assert_follower_refuses(
+        &voters,
+        &stores[follower],
+        (voters[old].subject.node_id, endpoints[old]),
+        follower,
+        endpoints[follower],
+        heartbeat,
+    )
+    .await;
+    servers.push(voters[old].serve(stores[old].clone()));
+    let before = verified_grant(
+        propose_over_mtls(&voters, old, endpoints[old], heartbeat, None).await,
+        &checkpoint,
+    );
     let mut stream =
-        heartbeat_connection(endpoint, &voters[old].ca.certificate, &voters[client_index]).await;
+        heartbeat_connection(endpoints[old], &voters[old].ca.certificate, &voters[0]).await;
     let old_id = voters[old].subject.node_id;
     for (index, voter) in voters.iter().enumerate() {
         if index != old {
@@ -477,11 +481,16 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
     let new = elected(&voters, &stores, Some(old)).await;
     let former = &voters[old].ca;
     let request = STANDARD.encode(Message::Request(heartbeat).encode().unwrap());
+    let previous = Some(renewal::Attempt {
+        term: before.renewal.term,
+        retry: true,
+    });
     // The isolated leader cannot emit a grant even to an already connected host.
     if write_frame(
         &mut stream,
         &Request::Heartbeat {
             envelope: request.clone(),
+            attempt: previous,
         },
         REQUEST_LIMIT,
     )
@@ -507,9 +516,9 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
         OrdinaryRenewal::FixedEpoch,
         Some(&checkpoint),
         client,
-        &former.certificate,
-        &former.private_key,
+        (&former.certificate, &former.private_key),
         &request,
+        previous,
     )
     .await;
     assert!(matches!(
@@ -519,15 +528,30 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
             leader: None
         }
     ));
-    let after =
-        sign_first_confirmation(&stores[new], &checkpoint, heartbeat, &voters[new].ca).await;
-    assert_eq!(before.heartbeat, after.heartbeat);
+    if new != follower {
+        servers.push(voters[new].serve(stores[new].clone()));
+    }
+    let after = verified_grant(
+        propose_over_mtls(
+            &voters,
+            new,
+            endpoints[new],
+            heartbeat,
+            Some(before.renewal.term),
+        )
+        .await,
+        &checkpoint,
+    );
+    assert_eq!(before.heartbeat, heartbeat);
+    assert_eq!(after.heartbeat, heartbeat);
     assert_eq!(before.required_revocation, after.required_revocation);
     assert!(after.renewal.term > before.renewal.term);
     assert!(after.renewal.index > before.renewal.index);
     assert_eq!(after.issuer, voters[new].subject.node_id);
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    for (stop, server) in servers {
+        stop.send(()).unwrap();
+        server.await.unwrap();
+    }
     for store in stores {
         Arc::try_unwrap(store)
             .ok()
@@ -536,6 +560,55 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
             .await
             .unwrap();
     }
+}
+
+async fn propose_over_mtls(
+    voters: &[TestVoter],
+    leader: usize,
+    endpoint: SocketAddr,
+    heartbeat: Heartbeat,
+    previous_term: Option<u64>,
+) -> Reply {
+    let ca = &voters[leader].ca.certificate;
+    let client = &voters[0];
+    let Reply::RenewalReady { term } =
+        heartbeat_exchange(endpoint, ca, client, heartbeat, None).await
+    else {
+        panic!("seed {SEED}: missing local leader term");
+    };
+    assert!(previous_term.is_none_or(|previous| term > previous));
+    heartbeat_exchange(
+        endpoint,
+        ca,
+        client,
+        heartbeat,
+        Some(renewal::Attempt { term, retry: false }),
+    )
+    .await
+}
+
+async fn heartbeat_exchange(
+    endpoint: SocketAddr,
+    ca: &PublicControlCa,
+    client: &TestVoter,
+    heartbeat: Heartbeat,
+    attempt: Option<renewal::Attempt>,
+) -> Reply {
+    let mut stream = heartbeat_connection(endpoint, ca, client).await;
+    write_frame(
+        &mut stream,
+        &Request::Heartbeat {
+            envelope: STANDARD.encode(Message::Request(heartbeat).encode().unwrap()),
+            attempt,
+        },
+        REQUEST_LIMIT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(DEADLINE, read_frame::<Reply>(&mut stream, REPLY_LIMIT))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 async fn heartbeat_connection(

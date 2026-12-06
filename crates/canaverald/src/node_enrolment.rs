@@ -186,6 +186,8 @@ enum Request {
     },
     Heartbeat {
         envelope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<renewal::Attempt>,
     },
 }
 
@@ -238,6 +240,9 @@ enum Reply {
     Renewal {
         envelope: String,
         signature: String,
+    },
+    RenewalReady {
+        term: u64,
     },
     RenewalRefused {
         reason: renewal::Refused,

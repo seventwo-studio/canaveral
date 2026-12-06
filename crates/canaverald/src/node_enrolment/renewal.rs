@@ -3,9 +3,7 @@ use canaveral_domain::{
     LeaseAdmission, LeasePosition, LeaseRenewal, ProtectedExecution, LEASE_DURATION_NS, LEASE_EPOCH,
 };
 use canaveral_store::{
-    replication::{
-        LeaderCommandAuthority, LeaderCommandReceipt, RenewalCommitEvidence, RenewalError,
-    },
+    replication::{LeaderCommandAuthority, RenewalCommitEvidence, RenewalError},
     SqliteStore,
 };
 use canaveral_supervisor::{
@@ -18,7 +16,6 @@ use canaveral_supervisor::{
 use canaverald::{
     control_features::OrdinaryRenewal, control_renewal::roster_from_verified_checkpoint,
 };
-use std::future::Future;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,26 +47,12 @@ impl Refused {
     }
 }
 
-/// This operation must compare exact requests and reserve their identities
-/// atomically with confirmation. Retry cannot append another same-term record.
-pub(super) trait ConfirmRenewal {
-    fn find_or_propose(
-        &self,
-        authority: LeaderCommandAuthority,
-        command: Command,
-    ) -> impl Future<Output = Result<LeaderCommandReceipt, Refused>> + Send;
-}
-
-impl ConfirmRenewal for SqliteStore {
-    async fn find_or_propose(
-        &self,
-        _: LeaderCommandAuthority,
-        _: Command,
-    ) -> Result<LeaderCommandReceipt, Refused> {
-        // The current store exposes only its latest signature evidence. A
-        // missing receipt cannot distinguish first submission from reply loss.
-        Err(Refused::Unavailable)
-    }
+/// The term was observed over authenticated TLS before submission.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Attempt {
+    pub term: u64,
+    pub retry: bool,
 }
 
 fn position(id: LogId) -> LeasePosition {
@@ -222,9 +205,9 @@ pub(super) async fn answer(
     feature: OrdinaryRenewal,
     checkpoint: Option<&Checkpoint>,
     subject: SubjectId,
-    ca: &PublicControlCa,
-    key: &str,
+    (ca, key): (&PublicControlCa, &str),
     envelope: &str,
+    attempt: Option<Attempt>,
 ) -> Reply {
     if !feature.enabled() {
         return Refused::Disabled.reply();
@@ -256,17 +239,26 @@ pub(super) async fn answer(
             leader: contact,
         };
     }
-    let result = grant(store, store, checkpoint, request, ca, key).await;
+    let result = match attempt {
+        Some(attempt) => grant(store, checkpoint, request, ca, key, attempt).await,
+        None => store
+            .leader_command_authority()
+            .await
+            .map(|authority| Reply::RenewalReady {
+                term: authority.term,
+            })
+            .map_err(|_| Refused::Unavailable),
+    };
     result.unwrap_or_else(Refused::reply)
 }
 
 pub(super) async fn grant(
     store: &SqliteStore,
-    confirmations: &impl ConfirmRenewal,
     checkpoint: &Checkpoint,
     request: Heartbeat,
     ca: &PublicControlCa,
     key: &str,
+    attempt: Attempt,
 ) -> Result<Reply, Refused> {
     let roster =
         roster_from_verified_checkpoint(checkpoint).ok_or(Refused::RenewalMembershipChanged)?;
@@ -274,6 +266,9 @@ pub(super) async fn grant(
         .leader_command_authority()
         .await
         .map_err(|_| Refused::Unavailable)?;
+    if attempt.term != authority.term {
+        return Err(Refused::Unavailable);
+    }
     let stored = store
         .read(Query {
             actor: Actor::Internal,
@@ -303,9 +298,20 @@ pub(super) async fn grant(
         .pin_renewal_roster(authority.membership)
         .await
         .map_err(signing_error)?;
-    let receipt = confirmations
-        .find_or_propose(authority, command.clone())
-        .await?;
+    let receipt = if attempt.retry {
+        store
+            .lookup_renewal_confirmation(attempt.term, &command)
+            .await
+            .map_err(|error| match error {
+                RenewalError::ConfirmationUnavailable => Refused::RequestExpired,
+                error => signing_error(error),
+            })?
+    } else {
+        store
+            .propose_leader_command(authority, command.clone())
+            .await
+            .map_err(|_| Refused::Unavailable)?
+    };
     if receipt.authority != authority || receipt.outcome != Outcome::V1(Applied::Empty) {
         return Err(Refused::Unavailable);
     }

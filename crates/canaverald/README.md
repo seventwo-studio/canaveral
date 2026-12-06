@@ -414,8 +414,12 @@ attaches the supervisor mailbox. Enablement also requires the ordinary
 renewal acceptance checks in the lease refinement contract.
 
 The host renews over the enrolled mutual-TLS connection on a five-second
-cadence. A follower can return a leader hint. The host checks it against its
-verified control checkpoint and retries with the original challenge and
-send stamp. A grant carries the applied renewal log position and is signed
+cadence. It obtains the leader term before submitting a heartbeat and
+remembers the submitted term before writing to the connection. A follower
+can return a leader hint. The host checks it against its verified control
+checkpoint. After uncertain delivery, a retry in the submitted term can only
+recover the exact retained confirmation. A newer term can commit a new
+confirmation with the original challenge and send stamp. A grant carries the
+applied renewal log position and is signed
 with the issuing voter's committed control CA key. All refusals on this
 path carry zero execution authority.

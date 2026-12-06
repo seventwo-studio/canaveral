@@ -2775,6 +2775,7 @@ coverage:
           - command_roundtrip::command_roundtrip
   - capabilities:
       - feature:lease-control-heartbeat-mtls
+      - feature:lease-control-same-term-transport-retry
       - feature:lease-control-follower-leader-hint
       - feature:lease-control-deposed-leader-refusal
       - feature:lease-control-successor-keeps-original-send-stamp
@@ -2782,6 +2783,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::heartbeat_listener_authenticates_the_sender_and_refuses_missing_committed_admission
+          - canaverald-bin::node_enrolment::control::renewal_tests::same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss
           - canaverald-bin::node_enrolment::control::renewal_replication_tests::follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp
   - capabilities:
       - feature:lease-control-committed-issuer-key

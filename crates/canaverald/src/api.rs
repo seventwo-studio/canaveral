@@ -482,9 +482,6 @@ async fn dispatch<S: Store + 'static>(
         None
     };
     let request = Request::from_parts(parts, body);
-    let node_has_control = node
-        .as_ref()
-        .is_some_and(|node| node.cluster.roles.control || node.cluster.control_ca.is_some());
     if matches!(endpoint, Endpoint::Login) {
         // Browser cookies may be left over from an expired session. They
         // carry no authority on this password endpoint and still need Origin.
@@ -504,25 +501,6 @@ async fn dispatch<S: Store + 'static>(
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
-    let removing_authority = match &mutation {
-        Mutation::RemoveNode { node, .. } => Some(*node),
-        Mutation::ConfigureNode {
-            node,
-            roles: Some(roles),
-            ..
-        } if node_has_control && !roles.control => Some(*node),
-        _ => None,
-    };
-    if let Some((node, probe)) = removing_authority.zip(
-        state
-            .diagnostics
-            .as_ref()
-            .and_then(|config| config.protects_control),
-    ) {
-        if probe(&state.store, node).await? {
-            return Err(ErrorCode::ControlMembershipRequired.into());
-        }
-    }
     let outcome = state
         .propose(CommandV2 {
             actor,

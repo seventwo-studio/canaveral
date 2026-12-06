@@ -285,7 +285,6 @@ impl Server {
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
             join_material: None,
-            protects_control: None,
             membership: Some(Arc::new(|_, operation, _| {
                 Box::pin(async move {
                     Ok(

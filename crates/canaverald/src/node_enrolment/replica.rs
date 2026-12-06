@@ -7,6 +7,7 @@ use canaveral_store::{
     OpenError, OpenOptions, SnapshotLimits, StoreMarker,
 };
 use std::io::ErrorKind;
+use tokio::net::TcpListener;
 
 pub(crate) const BOOTSTRAP_FILE: &str = "replica-bootstrap.json";
 
@@ -55,6 +56,13 @@ impl From<StoreMarker> for ReplicaMarker {
 pub(crate) struct BootstrapReplica {
     provision: Provision,
     authority: Authority,
+    listener: Option<TcpListener>,
+}
+
+async fn bind_replica(address: SocketAddr) -> Result<TcpListener, Failure> {
+    TcpListener::bind(address)
+        .await
+        .map_err(|error| Failure::Startup(format!("replication listener {address}: {error}")))
 }
 
 pub(crate) struct ReplicaTransport {
@@ -367,8 +375,9 @@ impl BootstrapReplica {
     ) -> Result<Self, Failure> {
         let (subject, key) = member.local_identity()?;
         let path = directory.join(BOOTSTRAP_FILE);
-        let provision = if let Some(recorded) = load::<Provision>(&path)? {
-            recorded
+        let (provision, listener) = if let Some(recorded) = load::<Provision>(&path)? {
+            let listener = bind_replica(recorded.bind).await?;
+            (recorded, listener)
         } else {
             if present(database)? || present(&directory.join("identity.json"))? {
                 return Err(local("learner replica provisioning is missing"));
@@ -378,6 +387,7 @@ impl BootstrapReplica {
                 .ok_or_else(|| {
                     local("learner startup requires --replication-bind with a concrete address")
                 })?;
+            let listener = bind_replica(bind).await?;
             let admission = member.control_admission(directory).await?;
             let identity = subject.replication_identity();
             if admission
@@ -408,7 +418,7 @@ impl BootstrapReplica {
                 admission: Some(admission),
             };
             save(&path, &provision, false)?;
-            provision
+            (provision, listener)
         };
         let authority = load::<Authority>(&directory.join(CA_FILE))?
             .ok_or_else(|| local("learner control authority is missing"))?;
@@ -429,6 +439,7 @@ impl BootstrapReplica {
         Ok(Self {
             provision,
             authority,
+            listener: Some(listener),
         })
     }
 
@@ -556,6 +567,7 @@ impl BootstrapReplica {
         Ok(Some(Self {
             provision,
             authority,
+            listener: None,
         }))
     }
 
@@ -596,14 +608,17 @@ impl BootstrapReplica {
             incarnation: self.authority.node.incarnation,
         };
         let certificate = self.authority.issue(subject, &key, lifetime)?;
-        let transport = TlsTransport::bind_enrolled(
-            self.provision.bind,
+        let listener = match self.listener.take() {
+            Some(listener) => listener,
+            None => bind_replica(self.provision.bind).await?,
+        };
+        let transport = TlsTransport::from_enrolled_listener(
+            listener,
             roots(std::slice::from_ref(&self.authority.certificate))?,
             leaf_der(&certificate.certificate)?,
             pkcs8(&key),
             EnrolledPeers::new(),
         )
-        .await
         .map_err(|error| Failure::Startup(error.to_string()))?;
         let transport = Arc::new(transport);
         if self.provision.bind.port() == 0 && !self.provision.ready {
@@ -899,6 +914,9 @@ mod tests {
             identity: seed.replication_identity(),
             addresses: vec![listener.local_addr().unwrap()],
         };
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = reserved.local_addr().unwrap();
+        assert!(TcpListener::bind(bound).await.is_err());
         let mut replica = BootstrapReplica {
             provision: Provision {
                 marker: StoreMarker {
@@ -906,7 +924,7 @@ mod tests {
                     node_id: learner.node_id,
                     epoch: EPOCH,
                 },
-                bind: ([127, 0, 0, 1], 0).into(),
+                bind: bound,
                 node_key: STANDARD.encode(learner_key.serialize_der()),
                 ready: false,
                 enrolment: None,
@@ -947,6 +965,7 @@ mod tests {
                 }),
             },
             authority: learner_ca,
+            listener: Some(reserved),
         };
         save(&path.join(BOOTSTRAP_FILE), &replica.provision, false).unwrap();
         save(&path.join(CA_FILE), &replica.authority, false).unwrap();
@@ -979,6 +998,7 @@ mod tests {
             replica = BootstrapReplica {
                 provision: load(&path.join(BOOTSTRAP_FILE)).unwrap().unwrap(),
                 authority: load(&path.join(CA_FILE)).unwrap().unwrap(),
+                listener: None,
             };
         }
     }

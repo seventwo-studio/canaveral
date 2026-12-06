@@ -579,27 +579,34 @@ async fn drive_heartbeats(
 ) {
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut retry = None;
+    let mut pending = PendingHeartbeat::default();
     loop {
         heartbeat.tick().await;
         let state = latest.borrow().clone();
         let _ = tokio::time::timeout(
             HEARTBEAT_INTERVAL,
-            renewal_tick(&execution, &state, key, &mut retry),
+            renewal_tick(&execution, &state, key, &mut pending),
         )
         .await;
     }
+}
+
+#[derive(Default)]
+struct PendingHeartbeat {
+    challenge: Option<u64>,
+    submitted_term: Option<u64>,
 }
 
 async fn renewal_tick(
     execution: &HostHeartbeats,
     state: &MemberState,
     key: &KeyPair,
-    retry: &mut Option<u64>,
+    pending: &mut PendingHeartbeat,
 ) {
-    let request = match execution.record_request(*retry).await {
+    let request = match execution.record_request(pending.challenge).await {
         Some(Ok(request)) => request,
-        Some(Err(SupervisorOutcome::NoOutstandingRequest)) if retry.take().is_some() => {
+        Some(Err(SupervisorOutcome::NoOutstandingRequest)) if pending.challenge.is_some() => {
+            *pending = PendingHeartbeat::default();
             let Some(Ok(request)) = execution.record_request(None).await else {
                 return;
             };
@@ -607,10 +614,10 @@ async fn renewal_tick(
         }
         _ => return,
     };
-    *retry = Some(request.request.challenge);
-    if let Some(reply) = submit_heartbeat(state, key, request).await {
+    pending.challenge = Some(request.request.challenge);
+    if let Some(reply) = submit_heartbeat(state, key, request, pending).await {
         execution.deliver(reply).await;
-        *retry = None;
+        *pending = PendingHeartbeat::default();
     }
 }
 
@@ -618,6 +625,7 @@ async fn submit_heartbeat(
     state: &MemberState,
     key: &KeyPair,
     heartbeat: Heartbeat,
+    pending: &mut PendingHeartbeat,
 ) -> Option<VerifiedEnvelope> {
     let Phase::Active { certificate } = &state.phase else {
         return None;
@@ -625,14 +633,17 @@ async fn submit_heartbeat(
     let checkpoint = state.checkpoint.as_ref()?;
     let trust = HostRenewalTrust::from_verified_checkpoint(checkpoint)?;
     let roster = trust.configuration().roster;
+    let envelope = STANDARD.encode(Message::Request(heartbeat).encode().ok()?);
     let request = Request::Heartbeat {
-        envelope: STANDARD.encode(Message::Request(heartbeat).encode().ok()?),
+        envelope: envelope.clone(),
+        attempt: None,
     };
     let roots = roster
         .keys
         .keys()
         .map(|id| checkpoint.authorities.get(id).cloned())
         .collect::<Option<Vec<_>>>()?;
+    let mut roots = roots;
     let mut stream = connect(&state.endpoints, &roots, Some((key, certificate)))
         .await
         .ok()?;
@@ -651,14 +662,51 @@ async fn submit_heartbeat(
             return None;
         }
         let authority = checkpoint.authorities.get(&leader.id)?;
-        stream = connect(
-            &[leader.address],
-            std::slice::from_ref(authority),
-            Some((key, certificate)),
-        )
+        roots = vec![authority.clone()];
+        stream = connect(&[leader.address], &roots, Some((key, certificate)))
+            .await
+            .ok()?;
+        reply = exchange_heartbeat(&mut stream, &request).await.ok()?;
+    }
+    let Reply::RenewalReady { term } = reply else {
+        return None;
+    };
+    if term < heartbeat.term_floor
+        || pending
+            .submitted_term
+            .is_some_and(|previous| term < previous)
+    {
+        return None;
+    }
+    let endpoint = stream.get_ref().0.peer_addr().ok()?;
+    drop(stream);
+    let mut stream = connect(&[endpoint], &roots, Some((key, certificate)))
         .await
         .ok()?;
-        reply = exchange_heartbeat(&mut stream, &request).await.ok()?;
+    let attempt = renewal::Attempt {
+        term,
+        retry: pending.submitted_term == Some(term),
+    };
+    // A cancelled or failed write can still reach the leader.
+    pending.submitted_term = Some(term);
+    let reply = exchange_heartbeat(
+        &mut stream,
+        &Request::Heartbeat {
+            envelope,
+            attempt: Some(attempt),
+        },
+    )
+    .await
+    .ok()?;
+    if matches!(
+        reply,
+        Reply::RenewalRefused {
+            reason: renewal::Refused::RequestExpired,
+            ..
+        }
+    ) {
+        *pending = PendingHeartbeat::default();
+        return None;
     }
     let Reply::Renewal {
         envelope,
@@ -674,7 +722,9 @@ async fn submit_heartbeat(
     )
     .ok()?;
     match reply.message() {
-        Message::Grant(grant) if grant.heartbeat == heartbeat => Some(reply),
+        Message::Grant(grant) if grant.heartbeat == heartbeat && grant.renewal.term == term => {
+            Some(reply)
+        }
         Message::Refusal(refusal) if refusal.heartbeat == heartbeat => Some(reply),
         _ => None,
     }
@@ -773,9 +823,10 @@ pub(super) async fn exchange(
                 }
                 Ok((certificate, trust))
             }
-            Reply::Checkpoint { .. } | Reply::Renewal { .. } | Reply::RenewalRefused { .. } => {
-                Err(crypto_error())
-            }
+            Reply::Checkpoint { .. }
+            | Reply::Renewal { .. }
+            | Reply::RenewalReady { .. }
+            | Reply::RenewalRefused { .. } => Err(crypto_error()),
         }
     })
     .await

@@ -1000,9 +1000,9 @@ async fn connection(
         };
         return write_frame(&mut stream, &reply, REPLY_LIMIT).await;
     }
-    if let Request::Heartbeat { envelope } = request {
+    if let Request::Heartbeat { envelope, attempt } = request {
         let reply = match peer {
-            Some(chain) => match renewal_reply(services, &chain, &envelope).await {
+            Some(chain) => match renewal_reply(services, &chain, &envelope, attempt).await {
                 Ok(reply) => reply,
                 Err(Failure::Api(code)) => Reply::Rejected { code },
                 Err(_) => Reply::Rejected {
@@ -1081,6 +1081,7 @@ async fn renewal_reply(
     services: Services<'_>,
     chain: &[CertificateDer<'_>],
     envelope: &str,
+    attempt: Option<renewal::Attempt>,
 ) -> Result<Reply, Failure> {
     let current = cluster_for(services.store, services.replicated).await?;
     let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
@@ -1095,9 +1096,9 @@ async fn renewal_reply(
         services.renewal,
         current.checkpoint.as_ref(),
         subject,
-        &services.ca.certificate,
-        &services.ca.private_key,
+        (&services.ca.certificate, &services.ca.private_key),
         envelope,
+        attempt,
     )
     .await)
 }
