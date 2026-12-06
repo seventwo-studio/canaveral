@@ -49,7 +49,6 @@ result_records! {
     AccessibilityPage => Page<AccessibilityNode>,
     AppId => AppId,
     AppPage => Page<AppId>,
-    StreamId => StreamId,
     SnapshotId => SnapshotId,
 }
 
@@ -77,16 +76,15 @@ impl Request {
             TerminalOpen => ResultKind::TerminalId,
             TerminalAttach | TerminalReconnect => ResultKind::TerminalOutput,
             DisplayOpen => ResultKind::ViewId,
-            DisplayFrames => ResultKind::DisplayFrame,
             AccessibilityTree | AccessibilityQuery => ResultKind::AccessibilityPage,
             AppsInstall => ResultKind::AppId,
             AppsList => ResultKind::AppPage,
-            NetworkTunnel | NetworkForward => ResultKind::StreamId,
             LifecycleSnapshot => ResultKind::SnapshotId,
             FilesDelete | FilesMkdir | CommandsCancel | TerminalResize | TerminalClose
-            | DisplayClose | InputPointer | InputKeys | InputText | InputGestures
-            | AccessibilityAct | AppsLaunch | AppsTerminate | LifecycleStart | LifecycleStop
-            | LifecycleRestart | LifecycleRestore => ResultKind::Empty,
+            | DisplayClose | DisplayFrames | NetworkTunnel | NetworkForward | InputPointer
+            | InputKeys | InputText | InputGestures | AccessibilityAct | AppsLaunch
+            | AppsTerminate | LifecycleStart | LifecycleStop | LifecycleRestart
+            | LifecycleRestore => ResultKind::Empty,
             Unknown => return |_| false,
         };
         kind.validator()

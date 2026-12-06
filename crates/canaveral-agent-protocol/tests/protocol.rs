@@ -76,10 +76,11 @@ fn request(id: u64) -> Message {
 fn stream(id: u64, manifest: Option<Manifest>) -> Message {
     Message::StreamOpen {
         id,
-        source: Side::Agent,
-        kind: StreamKind::Transfer,
-        manifest,
-        terminal: None,
+        binding: StreamBinding::Transfer {
+            transfer: id,
+            source: Side::Agent,
+            manifest,
+        },
     }
 }
 
@@ -104,11 +105,18 @@ fn message_goldens() {
             offset: 0,
             data: Bytes::new(b"abc".to_vec()).unwrap(),
         },
+        Message::StreamEvent {
+            id: 1,
+            event: 0,
+            notification: StreamEvent::ForwardConnection,
+        },
+        Message::StreamEventReject { id: 1, event: 0 },
         Message::StreamEnd { id: 1 },
         Message::StreamAbort {
             id: 1,
             error: Error::Cancelled,
         },
+        Message::StreamAborted { id: 1 },
         Message::Ping { nonce: 1 },
         Message::Pong { nonce: 1 },
         Message::Unknown,
@@ -350,6 +358,7 @@ fn aborted_streams_keep_buffered_bytes_charged() {
             error: Error::Io,
         })
         .unwrap();
+        node.outgoing(&Message::StreamAborted { id }).unwrap();
     }
     node.consumed(1, Side::Agent, 1).unwrap();
     node.outgoing(&stream(MAX_STREAMS as u64 + 1, None))
@@ -503,4 +512,273 @@ fn bidirectional_network_goldens() {
         }
     }
     assert_eq!(data_directions, [Side::Node, Side::Agent]);
+}
+
+fn exchange(node: &mut Session, agent: &mut Session, side: Side, msg: &Message) {
+    match side {
+        Side::Node => {
+            node.outgoing(msg).unwrap();
+            agent.incoming(msg).unwrap();
+        }
+        Side::Agent => {
+            agent.outgoing(msg).unwrap();
+            node.incoming(msg).unwrap();
+        }
+        Side::Unknown => unreachable!(),
+    }
+}
+
+fn reserve_tunnel(node: &mut Session, agent: &mut Session, id: u64) {
+    exchange(
+        node,
+        agent,
+        Side::Node,
+        &Message::Request {
+            id,
+            request: Request::new(
+                Operation::NetworkTunnel,
+                None,
+                canaveral_capability::NetworkTunnel {
+                    port: 443,
+                    stream: id,
+                },
+            )
+            .unwrap(),
+        },
+    );
+    exchange(
+        node,
+        agent,
+        Side::Agent,
+        &Message::Reply {
+            id,
+            reply: Reply::Ok(json!({})),
+        },
+    );
+    exchange(
+        node,
+        agent,
+        Side::Node,
+        &Message::StreamOpen {
+            id,
+            binding: StreamBinding::Tunnel {
+                request: id,
+                port: 443,
+            },
+        },
+    );
+    exchange(node, agent, Side::Agent, &Message::StreamReady { id });
+}
+
+#[test]
+fn duplex_credit_reservations_are_independent() {
+    use canaveral_capability::conformance::property::Generator;
+    for seed in [1729, 24301] {
+        eprintln!("duplex policy seed {seed}");
+        let mut choices = Generator::new(seed);
+        let mut node = active(Side::Node);
+        let mut agent = active(Side::Agent);
+        let lanes = u64::from(MAX_CONNECTION_CREDIT / MAX_STREAM_CREDIT);
+        for id in 1..=lanes {
+            reserve_tunnel(&mut node, &mut agent, id);
+        }
+        // Fill every node-producer window before issuing any node-side
+        // receive credit. This reproduces the eight-idle-tunnel failure.
+        for id in 1..=lanes {
+            exchange(
+                &mut node,
+                &mut agent,
+                Side::Agent,
+                &Message::StreamCredit {
+                    id,
+                    bytes: MAX_STREAM_CREDIT,
+                },
+            );
+        }
+        let download = lanes + 1;
+        exchange(
+            &mut node,
+            &mut agent,
+            Side::Node,
+            &stream(download, Some(Manifest::of(b"x"))),
+        );
+        exchange(
+            &mut node,
+            &mut agent,
+            Side::Agent,
+            &Message::StreamReady { id: download },
+        );
+        exchange(
+            &mut node,
+            &mut agent,
+            Side::Node,
+            &Message::StreamCredit {
+                id: download,
+                bytes: 1,
+            },
+        );
+        for id in 1..=lanes {
+            let receive_window = MAX_STREAM_CREDIT - u32::from(id == lanes);
+            exchange(
+                &mut node,
+                &mut agent,
+                Side::Node,
+                &Message::StreamCredit {
+                    id,
+                    bytes: receive_window,
+                },
+            );
+            let bytes = 1 + choices.sample(256);
+            let order = if choices.sample(2) == 0 {
+                [Side::Agent, Side::Node]
+            } else {
+                [Side::Node, Side::Agent]
+            };
+            for side in order {
+                exchange(
+                    &mut node,
+                    &mut agent,
+                    side,
+                    &Message::StreamData {
+                        id,
+                        offset: 0,
+                        data: Bytes::new(vec![b'x'; bytes]).unwrap(),
+                    },
+                );
+                node.consumed(id, side, bytes as u32).unwrap();
+                agent.consumed(id, side, bytes as u32).unwrap();
+            }
+            assert_eq!(node.send_credit(id), MAX_STREAM_CREDIT - bytes as u32);
+            assert_eq!(agent.send_credit(id), receive_window - bytes as u32);
+        }
+    }
+}
+
+#[test]
+fn guest_notifications_cannot_choose_identifiers_or_cross_purposes() {
+    let golden: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/stream-bindings-v1.json")).unwrap();
+    let mut node = active(Side::Node);
+    let mut agent = active(Side::Agent);
+    let mut events = 0;
+    let pixels = vec![42; canaveral_capability::CHUNK_BYTES + 1];
+    for example in golden {
+        let sender: Side = serde_json::from_value(example["sender"].clone()).unwrap();
+        let mut msg: Message = serde_json::from_value(example["message"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&msg).unwrap(), example["message"]);
+        if let Message::StreamOpen { id: 2, .. } = &msg {
+            assert_eq!(
+                node.outgoing(&Message::StreamOpen {
+                    id: 2,
+                    binding: StreamBinding::ForwardControl {
+                        request: 2,
+                        port: 8444
+                    }
+                }),
+                Err(Fault::Unexpected)
+            );
+        }
+        if let Message::StreamOpen { id: 3, .. } = &msg {
+            assert_eq!(
+                node.outgoing(&Message::StreamOpen {
+                    id: u64::MAX,
+                    binding: StreamBinding::DisplayFrame {
+                        control: 2,
+                        event: 0
+                    },
+                }),
+                Err(Fault::Unexpected)
+            );
+        }
+        if let Message::StreamEvent {
+            notification: StreamEvent::DisplayFrame(frame),
+            ..
+        } = &mut msg
+        {
+            frame.sequence = u64::MAX;
+            frame.manifest = Manifest::of(&pixels);
+        }
+        if matches!(msg, Message::StreamEvent { .. }) {
+            events += 1;
+        }
+        exchange(&mut node, &mut agent, sender, &msg);
+    }
+    assert_eq!(events, 3);
+    assert_eq!(
+        node.outgoing(&Message::StreamOpen {
+            id: 8,
+            binding: StreamBinding::ForwardConnection {
+                control: 2,
+                event: 0
+            }
+        }),
+        Err(Fault::Unexpected)
+    );
+    exchange(
+        &mut node,
+        &mut agent,
+        Side::Node,
+        &Message::StreamCredit {
+            id: 4,
+            bytes: pixels.len() as u32,
+        },
+    );
+    let mut offset = 0;
+    for chunk in pixels.chunks(canaveral_capability::CHUNK_BYTES) {
+        exchange(
+            &mut node,
+            &mut agent,
+            Side::Agent,
+            &Message::StreamData {
+                id: 4,
+                offset,
+                data: Bytes::new(chunk.to_vec()).unwrap(),
+            },
+        );
+        offset += chunk.len() as u64;
+        for session in [&mut node, &mut agent] {
+            session
+                .consumed(4, Side::Agent, chunk.len() as u32)
+                .unwrap();
+        }
+    }
+    exchange(
+        &mut node,
+        &mut agent,
+        Side::Agent,
+        &Message::StreamEnd { id: 4 },
+    );
+
+    let mut node = active(Side::Node);
+    node.outgoing(&Message::Request {
+        id: 1,
+        request: Request::new(
+            Operation::NetworkTunnel,
+            None,
+            canaveral_capability::NetworkTunnel {
+                port: 443,
+                stream: 1,
+            },
+        )
+        .unwrap(),
+    })
+    .unwrap();
+    assert_eq!(
+        node.incoming(&Message::Reply {
+            id: 1,
+            reply: Reply::Ok(json!({"stream":u64::MAX}))
+        }),
+        Err(Fault::PeerReply)
+    );
+    let mut node = active(Side::Node);
+    assert_eq!(
+        node.incoming(&Message::StreamOpen {
+            id: u64::MAX,
+            binding: StreamBinding::Tunnel {
+                request: 1,
+                port: 443
+            }
+        }),
+        Err(Fault::Unexpected)
+    );
 }

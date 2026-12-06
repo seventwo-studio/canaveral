@@ -20,11 +20,11 @@ stream aborts.
 | Files | `list(List) -> Page<FileInfo>`, `stat(Path) -> FileInfo`, `read(Read) -> ByteRange`, `write(Write) -> Written`, `upload(Upload) -> TransferPosition \| Empty`, `download(Download) -> DownloadReady \| ByteRange \| Empty`, `delete(Path) -> Empty`, `mkdir(Mkdir) -> Empty` |
 | Terminal | `open(TerminalOpen) -> TerminalId`, `attach(TerminalRead) -> TerminalOutput`, `resize(TerminalResize) -> Empty`, `write(TerminalWrite) -> Written`, `reconnect(TerminalRead) -> TerminalOutput`, `close(TerminalId) -> Empty` |
 | Commands | `run(Process) -> CommandId`, `inspect(Inspect) -> CommandStatus`, `cancel(CommandId) -> Empty` |
-| Display | `open(DisplayOpen) -> ViewId`, `frames(DisplayFrames) -> DisplayFrame`, `close(ViewId) -> Empty` |
+| Display | `open(DisplayOpen) -> ViewId`, `frames(DisplayFrames) -> Empty`, `close(ViewId) -> Empty` |
 | Input | `pointer(Pointer) -> Empty`, `keys(Keys) -> Empty`, `text(Text) -> Empty`, `gestures(Gestures) -> Empty` |
 | Accessibility | `tree(AccessibilityTree) -> Page<AccessibilityNode>`, `query(AccessibilityQuery) -> Page<AccessibilityNode>`, `act(AccessibilityAct) -> Empty` |
 | Apps | `install(AppInstall) -> AppId`, `launch(AppId) -> Empty`, `terminate(AppId) -> Empty`, `list(AppList) -> Page<AppId>` |
-| Network | `tunnel(NetworkPort) -> StreamId`, `forward(NetworkPort) -> StreamId` |
+| Network | `tunnel(NetworkTunnel) -> Empty`, `forward(NetworkForward) -> Empty` |
 | Lifecycle | `start(Empty) -> Empty`, `stop(Empty) -> Empty`, `restart(Empty) -> Empty`, `snapshot(Snapshot) -> SnapshotId`, `restore(SnapshotId) -> Empty` |
 
 | Stable error | Meaning |
@@ -94,13 +94,16 @@ node                         private ordered stream                    guest
  Request {id, request} ------------------------------------------------->
                            <-------------------------------- Reply {id, reply}
  Cancel {id} ----------------------------------------------------------->
- StreamOpen {id, source, kind, manifest?, terminal?} -------------------->
+ StreamOpen {id, binding} ---------------------------------------------->
                            <--------------------------------- StreamReady {id}
  consumer ---------------------- StreamCredit {id, bytes} -------> producer
  producer ----------------------- StreamData {id, offset, data} --> consumer
+ agent ------------ StreamEvent {id, event, notification} ---------> node
+ node ------------------ StreamEventReject {id, event} -----------> agent
  producer ----------------------- StreamEnd {id} -----------------> consumer
  either ------------------------- StreamAbort {id, error} -------> peer
- either ------------------------- Ping {nonce} -------------------> peer
+ peer ------------------------- StreamAborted {id} ---------------> either
+ node --------------------------- Ping {nonce} -------------------> agent
                            <------------------------------------- Pong {nonce}
 ```
 
@@ -112,20 +115,65 @@ selection in `advertisement.version`. The selection must have been offered.
 A request's version must match that selection. The initial agent implements
 v1. Call IDs and stream IDs increase independently.
 
-Transfer, terminal and display streams have one producer. Display returns
-`DisplayFrame { sequence, width, height, mime, stream, manifest }`. Its media
-bytes travel in chunks on the named display stream. A network stream uses
-one identity with independent credit, byte cursors and half-closes in both
-directions. A stream abort closes both directions. Credit stays charged for
-received bytes until the application consumes or discards them.
+The node allocates every channel stream ID. For an outbound tunnel,
+forwarded-port subscription or display subscription it puts its chosen ID
+in the capability request. A successful reply approves the exact binding.
+The node opens that ID with the originating request ID and port or view
+parameters. It opens reserved IDs in order, or sends Cancel for an approved
+request to release its unopened reservation. Files and Terminal streams
+attach to capability transfer and terminal handles respectively. Those
+handles and display frame sequences are separate from channel IDs.
 
-The node uses `NodeDriver` to validate peer frames and successful reply
-shapes, and drives it with `next` or `next_with` to apply deadlines even when
-the peer is sending heartbeats. Request expiry sends Cancel. An unanswered
-Cancel, missing StreamReady, exhausted producer credit or expired stream
-lifetime closes the connection with a typed failure. Frames, advertised
-limits and file metadata are peer claims. A digest proves consistency with
-a manifest. It cannot authenticate the contents of the guest filesystem.
+| Operation | Typed stream use |
+| --- | --- |
+| Files upload and download | Optional transfer binding identifies the scoped transfer and producer. RPC chunking also works. |
+| Terminal attach and reconnect | Terminal binding names the scoped PTY session and byte cursor. |
+| Network tunnel | Node-selected duplex stream binds to the request and its destination port. |
+| Network forward | Node-selected control stream binds to the request and its listening port. Each accepted guest connection produces one event. |
+| Display frames | Node-selected control stream binds to the request, view, and starting frame cursor. Each frame produces a metadata event with length and digest. |
+| Commands, Input, Accessibility, Apps, Lifecycle | These operations use calls, results, or pages. Command output is read with inspect. |
+
+A control stream is a one-way lane for small, typed guest notifications.
+Each event reserves 1 KiB of receiver credit and has a sequential ticket
+number local to that control stream. The node accepts a ticket by opening a
+fresh stream with its own ID and a binding to the control stream and ticket,
+or releases it with `StreamEventReject`. Accepting a forwarded connection
+opens a duplex stream. Accepting a display event opens a single-producer
+stream checked against the event's manifest. The same ticket can be used
+only once. The agent's notifications carry no channel ID for the new
+stream, so frame sequences and guest values cannot advance the node's ID
+allocator.
+
+A duplex stream has independent credit, cursors, and half-closes for its two
+directions. The connection reserves receive and send windows separately.
+Credit stays charged until the application consumes or discards the bytes.
+An abort closes both directions. The peer sends `StreamAborted` after
+processing the abort. Data already in flight can use its existing credit
+until that acknowledgement. The receiver discards it while aborting.
+
+The node uses `NodeDriver` to validate peer frames and reply shapes and calls
+`next` or `next_with` even during idle periods. A local refusal preserves
+the connection, and `pending_capacity` reports available request slots.
+An explicit Cancel during automatic cancellation grace is idempotent.
+Request expiry sends Cancel. A reply is required by the end of cancellation
+grace. Stream lifetime, credit starvation, and data starvation abort only
+the affected stream and report a typed expiry to the caller. The agent
+must confirm stream readiness or send an abort after an open, and must
+acknowledge a received abort. Missing these required responses is a protocol
+violation. Protocol violations and transport failures close the channel.
+
+The node initiates Ping every 10 seconds, with one outstanding Ping at a
+time. The agent replies with the matching Pong. After the handshake, either
+side reports `Fault::Idle` after 30 seconds waiting for the first byte of
+another frame. The node also reports `Fault::Idle` if a Pong is unanswered
+for 30 seconds. Once the first byte arrives, the separate frame I/O deadline
+applies. An agent-produced data stream with outstanding credit must make
+data progress within 30 seconds. Control notifications can stay quiet
+until an inbound connection or frame is available.
+
+Frames, advertised limits and file metadata are peer claims. A digest
+proves consistency with a manifest. It cannot authenticate the contents of
+the guest filesystem.
 
 ## Agent incarnation and defaults
 
@@ -142,14 +190,21 @@ Stdio mode serves a single diagnostic connection. It sends its initial
 incarnation on stdout before framed messages. In either mode, the node
 discards the observed generation after process exit.
 
+A later connection in the same generation can resume a transfer or terminal
+by ID. The node capability API must enforce per-client ownership before
+forwarding resource IDs or replay requests.
+
 | Bound | Default |
 | --- | --- |
 | Frame, chunk, frame I/O deadline | 128 KiB, 32 KiB, 30 s |
 | Offered versions per layer, pending calls, live streams | 8, 16, 16 |
-| Credit per stream direction and connection | 128 KiB, 1 MiB |
+| Credit per stream direction and per connection direction | 128 KiB, 1 MiB |
+| Credit per control-stream notification | 1 KiB |
 | Manifest-bearing stream, file, transfer | 64 MiB each |
 | Request and cancellation grace | 30 s, 5 s |
-| Stream readiness and producer credit starvation | 10 s each |
+| Stream readiness, abort acknowledgement and producer credit starvation | 10 s each |
+| Data starvation with receive credit | 30 s |
+| Ping interval and peer idle deadline | 10 s, 30 s |
 | Transfer and display stream lifetime | 10 min each |
 | Terminal and network stream lifetime | 1 h each |
 | List entries, bytes, examined names | 128, 32 KiB, 16,384 |

@@ -76,9 +76,6 @@
     "width": 800,
     "height": 600,
     "mime": "image/png",
-    "stream": {
-      "stream": 1
-    },
     "manifest": {
       "bytes": 40000,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
@@ -113,9 +110,6 @@
     ],
     "cursor": null,
     "skipped": 0
-  },
-  "StreamId": {
-    "stream": 1
   },
   "SnapshotId": {
     "snapshot": "s"

@@ -30,3 +30,12 @@ The broker announces a fresh generation before accepting connected stream
 descriptors from the supervisor. Retain the sending endpoint until the broker
 acknowledges adoption with byte `1`. Continue to route all requests over the
 private channel.
+
+A later connection in the same generation can resume a transfer or terminal
+by ID. The node capability API must check per-client ownership before
+forwarding resource IDs or replay requests.
+
+On macOS, uploads use named staging. A same-UID workload can access that
+staging or race the final integrity check and publication. Use a separate
+workload identity or supervisor confinement where the workload must have no
+access to staging.

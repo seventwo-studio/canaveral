@@ -44,8 +44,8 @@ records! {
     Written { bytes: u32 }
     DisplayOpen { max_width: u32, max_height: u32 }
     ViewId { view: u64 }
-    DisplayFrames { view: u64, cursor: u64 }
-    DisplayFrame { sequence: u64, width: u32, height: u32, mime: String, stream: StreamId, manifest: crate::Manifest }
+    DisplayFrames { view: u64, cursor: u64, control: u64 }
+    DisplayFrame { sequence: u64, width: u32, height: u32, mime: String, manifest: crate::Manifest }
     Pointer { x: i32, y: i32, buttons: u32 }
     Keys { codes: Vec<String>, pressed: bool }
     Text { text: String }
@@ -58,8 +58,8 @@ records! {
     AppInstall { path: String }
     AppId { app: String }
     AppList { cursor: Option<String>, limit: u32 }
-    NetworkPort { port: u16 }
-    StreamId { stream: u64 }
+    NetworkTunnel { port: u16, stream: u64 }
+    NetworkForward { port: u16, control: u64 }
     Snapshot { name: String }
     SnapshotId { snapshot: String }
 }

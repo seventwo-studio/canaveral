@@ -6,6 +6,8 @@ use tokio::time::timeout;
 
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Limited(Vec<u8>);
 
@@ -46,8 +48,16 @@ pub async fn send(
     budget: Duration,
 ) -> Result<()> {
     let frame = encode(message)?;
+    send_encoded(writer, &frame, budget).await
+}
+
+pub(crate) async fn send_encoded(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &[u8],
+    budget: Duration,
+) -> Result<()> {
     timeout(budget, async {
-        writer.write_all(&frame).await?;
+        writer.write_all(frame).await?;
         writer.flush().await
     })
     .await
@@ -56,7 +66,16 @@ pub async fn send(
 }
 
 pub async fn receive(reader: &mut (impl AsyncRead + Unpin), budget: Duration) -> Result<Message> {
-    FrameReader::default().receive(reader, budget).await
+    timeout(budget, FrameReader::default().read(reader))
+        .await
+        .map_err(|_| Fault::Deadline)?
+}
+
+pub async fn receive_active(
+    reader: &mut (impl AsyncRead + Unpin),
+    last: tokio::time::Instant,
+) -> Result<Message> {
+    FrameReader::default().receive_active(reader, last).await
 }
 
 /// Holds partial reads across scheduling decisions in the node driver.
@@ -70,14 +89,22 @@ pub(crate) struct FrameReader {
 }
 
 impl FrameReader {
-    pub(crate) async fn receive(
+    pub(crate) async fn receive_active(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
-        budget: Duration,
+        last: tokio::time::Instant,
     ) -> Result<Message> {
+        if self.header_read == 0 {
+            self.header_read = tokio::time::timeout_at(
+                last + PEER_IDLE_TIMEOUT,
+                read_progress(reader, &mut self.length),
+            )
+            .await
+            .map_err(|_| Fault::Idle)??;
+        }
         let deadline = *self
             .deadline
-            .get_or_insert_with(|| tokio::time::Instant::now() + budget);
+            .get_or_insert_with(|| tokio::time::Instant::now() + IO_TIMEOUT);
         tokio::time::timeout_at(deadline, self.read(reader))
             .await
             .map_err(|_| Fault::Deadline)?

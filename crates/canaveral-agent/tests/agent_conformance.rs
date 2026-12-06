@@ -288,10 +288,9 @@ async fn terminal_reconnect_and_credited_stream() {
     client
         .send(Message::StreamOpen {
             id: 1,
-            source: Side::Agent,
-            kind: wire::StreamKind::Terminal,
-            manifest: None,
-            terminal: Some(TerminalRead { session, cursor: 0 }),
+            binding: wire::StreamBinding::Terminal {
+                terminal: TerminalRead { session, cursor: 0 },
+            },
         })
         .await;
     assert_eq!(client.receive().await, Message::StreamReady { id: 1 });
@@ -317,6 +316,7 @@ async fn terminal_reconnect_and_credited_stream() {
             error: Error::Cancelled,
         })
         .await;
+    assert_eq!(client.receive().await, Message::StreamAborted { id: 1 });
     let _: Empty = invoke(&mut client, Operation::TerminalClose, Some(4), terminal)
         .await
         .unwrap();
@@ -577,9 +577,20 @@ async fn wire_cancellation_and_terminal_replay_overflow() {
         Operation::TerminalOpen,
         Some(2),
         TerminalOpen {
-            process: process("/bin/echo", &["longer than the replay window"]),
+            process: process("/bin/cat", &[]),
             rows: 24,
             cols: 80,
+        },
+    )
+    .await
+    .unwrap();
+    let _: Written = invoke(
+        &mut client,
+        Operation::TerminalWrite,
+        Some(3),
+        TerminalWrite {
+            session: terminal.session,
+            data: Bytes::new(b"longer than the replay window\n".to_vec()).unwrap(),
         },
     )
     .await
@@ -1333,4 +1344,104 @@ async fn process_context_bounds_apply_before_spawn() {
     }
     drop(client);
     task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_agent_expires_idle_and_absolute_transfers_and_terminals() {
+    for active in [false, true] {
+        let root = workspace();
+        let limits = Limits {
+            idle_ms: 1_000,
+            absolute_ms: 1_500,
+            ..Limits::default()
+        };
+        let (mut client, task) = memory(agent(root.path(), limits), binding()).await;
+        let upload: TransferPosition = invoke(
+            &mut client,
+            Operation::FilesUpload,
+            Some(1),
+            Upload::Begin(UploadBegin {
+                path: "expired".into(),
+                manifest: Manifest::of(b"ab"),
+                replace: false,
+                mode: 0o600,
+            }),
+        )
+        .await
+        .unwrap();
+        let terminal: TerminalId = invoke(
+            &mut client,
+            Operation::TerminalOpen,
+            Some(2),
+            TerminalOpen {
+                process: process("/bin/cat", &[]),
+                rows: 24,
+                cols: 80,
+            },
+        )
+        .await
+        .unwrap();
+        let attach = TerminalRead {
+            session: terminal.session,
+            cursor: 0,
+        };
+        let _: TerminalOutput = invoke(&mut client, Operation::TerminalAttach, None, &attach)
+            .await
+            .unwrap();
+        let status = Upload::Status(TransferId {
+            transfer: upload.transfer,
+        });
+        if active {
+            tokio::time::advance(Duration::from_millis(800)).await;
+            let _: TransferPosition = invoke(
+                &mut client,
+                Operation::FilesUpload,
+                Some(3),
+                Upload::Chunk(UploadChunk {
+                    transfer: upload.transfer,
+                    offset: 0,
+                    data: Bytes::new(vec![b'a']).unwrap(),
+                }),
+            )
+            .await
+            .unwrap();
+            let _: Empty = invoke(
+                &mut client,
+                Operation::TerminalResize,
+                Some(4),
+                TerminalResize {
+                    session: terminal.session,
+                    rows: 25,
+                    cols: 80,
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::advance(Duration::from_millis(300)).await;
+            assert_eq!(
+                invoke::<TransferPosition>(&mut client, Operation::FilesUpload, None, &status)
+                    .await
+                    .unwrap()
+                    .offset,
+                1
+            );
+            let _: TerminalOutput = invoke(&mut client, Operation::TerminalAttach, None, &attach)
+                .await
+                .unwrap();
+            tokio::time::advance(Duration::from_millis(450)).await;
+        } else {
+            tokio::time::advance(Duration::from_millis(1_100)).await;
+        }
+        assert_eq!(
+            invoke::<TransferPosition>(&mut client, Operation::FilesUpload, None, status).await,
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            invoke::<TerminalOutput>(&mut client, Operation::TerminalAttach, None, attach).await,
+            Err(Error::NotFound)
+        );
+        assert!(!root.path().join("expired").exists());
+        drop(client);
+        task.await.unwrap();
+    }
 }

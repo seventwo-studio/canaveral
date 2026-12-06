@@ -84,12 +84,36 @@ operations! {
     Input { InputPointer => "input.pointer": Pointer, InputKeys => "input.keys": Keys, InputText => "input.text": Text, InputGestures => "input.gestures": Gestures },
     Accessibility { AccessibilityTree => "accessibility.tree": AccessibilityTree, AccessibilityQuery => "accessibility.query": AccessibilityQuery, AccessibilityAct => "accessibility.act": AccessibilityAct },
     Apps { AppsInstall => "apps.install": AppInstall, AppsLaunch => "apps.launch": AppId, AppsTerminate => "apps.terminate": AppId, AppsList => "apps.list": AppList },
-    Network { NetworkTunnel => "network.tunnel": NetworkPort, NetworkForward => "network.forward": NetworkPort },
+    Network { NetworkTunnel => "network.tunnel": NetworkTunnel, NetworkForward => "network.forward": NetworkForward },
     Lifecycle {
         LifecycleStart => "lifecycle.start": Empty, LifecycleStop => "lifecycle.stop": Empty,
         LifecycleRestart => "lifecycle.restart": Empty, LifecycleSnapshot => "lifecycle.snapshot": Snapshot,
         LifecycleRestore => "lifecycle.restore": SnapshotId
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamRole {
+    Upload,
+    Download,
+    TerminalOutput,
+    Tunnel,
+    ForwardControl,
+    DisplayControl,
+}
+
+impl Operation {
+    pub fn stream_role(self) -> Option<StreamRole> {
+        match self {
+            Self::FilesUpload => Some(StreamRole::Upload),
+            Self::FilesDownload => Some(StreamRole::Download),
+            Self::TerminalAttach | Self::TerminalReconnect => Some(StreamRole::TerminalOutput),
+            Self::NetworkTunnel => Some(StreamRole::Tunnel),
+            Self::NetworkForward => Some(StreamRole::ForwardControl),
+            Self::DisplayFrames => Some(StreamRole::DisplayControl),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

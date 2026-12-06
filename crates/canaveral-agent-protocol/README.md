@@ -12,3 +12,9 @@ the message examples under `tests/fixtures`.
 Node callers use `NodeDriver` to negotiate both versions, correlate and
 validate results, and enforce deadlines. Poll `next_with` with an outbound
 message future when the driver must service writes and reads concurrently.
+
+The node chooses all stream IDs. Tunnel, forwarding, and display requests
+reserve a typed binding to a node-selected ID. Guest notifications on
+forwarding and display control streams supply tickets that the node can
+accept with a new data stream. Keep driving the channel to send heartbeats
+and acknowledge closes.

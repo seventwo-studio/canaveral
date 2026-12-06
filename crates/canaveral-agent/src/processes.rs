@@ -11,6 +11,7 @@ use rustix::termios::{self, Winsize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Write as _};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -59,6 +60,8 @@ struct Running {
     state: ProcessState,
     code: Option<i32>,
     failure: Option<Error>,
+    #[cfg(test)]
+    stop_error: Option<Error>,
 }
 
 impl Running {
@@ -137,6 +140,8 @@ impl Running {
             state: ProcessState::Running,
             code: None,
             failure: None,
+            #[cfg(test)]
+            stop_error: None,
         })
     }
 
@@ -158,18 +163,32 @@ impl Running {
     fn fail(&mut self, error: Error) {
         self.state = ProcessState::Failed;
         self.failure = Some(error);
-        let _ = self.child.kill();
+        if self.child_pid().and_then(|pid| child_exited(pid).ok()) == Some(false) {
+            let _ = self.child.kill();
+        }
     }
 
     fn stop(&mut self, state: ProcessState, terminal: Option<&File>) -> Result<()> {
-        let pid = Pid::from_child(&self.child);
+        #[cfg(test)]
+        if let Some(error) = self.stop_error.take() {
+            return Err(error);
+        }
+        let Some(pid) = self.child_pid() else {
+            return self.reap(state);
+        };
+        match child_exited(pid) {
+            Err(rustix::io::Errno::CHILD) => return self.reap(state),
+            result => {
+                result.map_err(os_error)?;
+            }
+        }
         // Keep the leader waitable until after signalling its group, so the
         // kernel cannot recycle the process ID in between.
         #[cfg(target_os = "linux")]
         if terminal.is_some() {
             kill_terminal_session(pid)?;
         }
-        if let Some(foreground) = terminal.and_then(|pty| termios::tcgetpgrp(pty).ok()) {
+        if let Some(foreground) = terminal.and_then(foreground_group) {
             if foreground != pid {
                 signal_group(foreground)?;
             }
@@ -179,7 +198,19 @@ impl Running {
                 if state == ProcessState::Exited && only_exited_leader(pid) => {}
             result => result?,
         }
-        self.code = self.child.wait().map_err(io_error)?.code();
+        self.reap(state)
+    }
+
+    fn child_pid(&self) -> Option<Pid> {
+        i32::try_from(self.child.id()).ok().and_then(positive_pid)
+    }
+
+    fn reap(&mut self, state: ProcessState) -> Result<()> {
+        match self.child.wait() {
+            Ok(status) => self.code = status.code(),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
+            Err(error) => return Err(io_error(error)),
+        }
         self.state = state;
         Ok(())
     }
@@ -194,11 +225,13 @@ impl Running {
         if now >= self.deadline {
             return self.finish(ProcessState::TimedOut, terminal);
         }
-        let pid = Pid::from_child(&self.child);
-        let flags = WaitIdOptions::NOHANG | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-        match process::waitid(WaitId::Pid(pid), flags) {
-            Ok(Some(_)) => self.finish(ProcessState::Exited, terminal),
-            Ok(None) | Err(rustix::io::Errno::INTR) => Ok(()),
+        let Some(pid) = self.child_pid() else {
+            return self.reap(ProcessState::Exited);
+        };
+        match child_exited(pid) {
+            Ok(true) => self.finish(ProcessState::Exited, terminal),
+            Ok(false) => Ok(()),
+            Err(rustix::io::Errno::CHILD) => self.reap(ProcessState::Exited),
             Err(error) => Err(os_error(error)),
         }
     }
@@ -209,6 +242,31 @@ impl Drop for Running {
         let _ = self.finish(ProcessState::Cancelled, None);
         let _ = self.child.try_wait();
     }
+}
+
+fn child_exited(pid: Pid) -> rustix::io::Result<bool> {
+    let flags = WaitIdOptions::NOHANG | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    loop {
+        match process::waitid(WaitId::Pid(pid), flags) {
+            Ok(status) => return Ok(status.is_some()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn positive_pid(raw: libc::pid_t) -> Option<Pid> {
+    if raw > 0 {
+        Pid::from_raw(raw)
+    } else {
+        None
+    }
+}
+
+fn foreground_group(pty: &File) -> Option<Pid> {
+    // SAFETY: the live file descriptor is borrowed for this call. The raw
+    // result can be nonpositive when there is no foreground process group.
+    positive_pid(unsafe { libc::tcgetpgrp(pty.as_raw_fd()) })
 }
 
 fn signal_group(pid: Pid) -> Result<()> {
@@ -373,6 +431,11 @@ pub(crate) struct Processes {
 }
 
 impl Processes {
+    #[cfg(test)]
+    pub(crate) fn fail_command_cleanup(&mut self, id: u64) {
+        self.commands.get_mut(&id).unwrap().process.stop_error = Some(Error::PermissionDenied);
+    }
+
     pub fn tick(&mut self, now: Instant, limits: &Limits) -> Result<()> {
         for job in self.commands.values_mut() {
             if let Err(error) = job.process.tick(now, None).and_then(|()| job.fill(limits)) {
@@ -627,11 +690,11 @@ fn kill_terminal_session(leader: Pid) -> Result<()> {
             .file_name()
             .to_str()
             .and_then(|name| name.parse().ok())
-            .and_then(Pid::from_raw)
+            .and_then(positive_pid)
         else {
             continue;
         };
-        if pid == leader || process::getsid(Some(pid)).ok() != Some(leader) {
+        if pid == leader || session_of(pid) != Some(leader) {
             continue;
         }
         let fd = match process::pidfd_open(pid, process::PidfdFlags::empty()) {
@@ -639,7 +702,7 @@ fn kill_terminal_session(leader: Pid) -> Result<()> {
             Err(rustix::io::Errno::SRCH) => continue,
             Err(error) => return Err(os_error(error)),
         };
-        if process::getsid(Some(pid)).ok() == Some(leader) {
+        if session_of(pid) == Some(leader) {
             match process::pidfd_send_signal(fd, Signal::KILL) {
                 Ok(()) | Err(rustix::io::Errno::SRCH) => {}
                 Err(error) => return Err(os_error(error)),
@@ -649,9 +712,118 @@ fn kill_terminal_session(leader: Pid) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn session_of(pid: Pid) -> Option<Pid> {
+    // SAFETY: getsid takes a process number by value. Linux can return zero
+    // for a visible task with no session ID in the caller's PID namespace.
+    positive_pid(unsafe { libc::getsid(pid.as_raw_pid()) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(program: &str, args: &[&str]) -> Process {
+        Process {
+            program: program.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            cwd: String::new(),
+            env: BTreeMap::new(),
+            stdin: Bytes::default(),
+            timeout_ms: 10_000,
+        }
+    }
+
+    fn directory() -> File {
+        File::open(env!("CARGO_MANIFEST_DIR")).unwrap()
+    }
+
+    #[test]
+    fn cleanup_rejects_nonpositive_process_ids() {
+        for raw in [i32::MIN, -1, 0] {
+            assert_eq!(positive_pid(raw), None);
+        }
+        assert_eq!(positive_pid(1).map(Pid::as_raw_pid), Some(1));
+    }
+
+    #[test]
+    fn failed_terminal_spawn_leaves_no_cleanup_entry() {
+        let limits = Limits {
+            concurrent_terminals: 1,
+            ..Limits::default()
+        };
+        let mut processes = Processes::default();
+        let mut open = TerminalOpen {
+            process: fixture("/dev/null/canaveral", &[]),
+            rows: 24,
+            cols: 80,
+        };
+        assert!(processes
+            .open_terminal(open.clone(), directory(), &limits, 1)
+            .is_err());
+        assert!(processes.terminals.is_empty());
+        open.process = fixture("/bin/cat", &[]);
+        let terminal = processes
+            .open_terminal(open, directory(), &limits, 2)
+            .unwrap();
+        processes.close_terminal(terminal).unwrap();
+    }
+
+    #[test]
+    fn cleanup_accepts_already_reaped_children() {
+        for cached in [false, true] {
+            let mut running = Running::spawn(
+                fixture("/bin/sh", &["-c", "exit 7"]),
+                directory(),
+                &Limits::default(),
+                None,
+            )
+            .unwrap();
+            if cached {
+                assert_eq!(running.child.wait().unwrap().code(), Some(7));
+            } else {
+                process::waitpid(running.child_pid(), process::WaitOptions::empty())
+                    .unwrap()
+                    .unwrap();
+            }
+            running.finish(ProcessState::Cancelled, None).unwrap();
+            assert_eq!(running.code, cached.then_some(7));
+            assert_eq!(running.state, ProcessState::Cancelled);
+        }
+    }
+
+    #[test]
+    fn terminal_cleanup_during_unwind_with_no_session() {
+        let (master, _slave) = pty(window(24, 80).unwrap()).unwrap();
+        assert!(foreground_group(&master).is_none());
+        let running = Running::spawn(
+            fixture("/bin/cat", &["/dev/zero"]),
+            directory(),
+            &Limits::default(),
+            None,
+        )
+        .unwrap();
+        let pid = running.child_pid().unwrap();
+        let result = std::panic::catch_unwind(move || {
+            let _terminal = Terminal {
+                process: running,
+                master,
+                replay: Buffer::default(),
+                detach_deadline: None,
+                lifetime: Lifetime::new(1_000, 1_000),
+                attached_once: false,
+            };
+            std::panic::resume_unwind(Box::new("fixture unwind"));
+        });
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"fixture unwind")
+        );
+        assert_eq!(
+            process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        );
+    }
 
     #[test]
     fn cleanup_failure_is_recorded_and_later_commands_still_work() {

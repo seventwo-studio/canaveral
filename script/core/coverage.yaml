@@ -652,8 +652,11 @@ coverage:
       - agent-message:stream_ready
       - agent-message:stream_credit
       - agent-message:stream_data
+      - agent-message:stream_event
+      - agent-message:stream_event_reject
       - agent-message:stream_end
       - agent-message:stream_abort
+      - agent-message:stream_aborted
       - agent-message:ping
       - agent-message:pong
       - agent-message:unknown
@@ -703,6 +706,9 @@ coverage:
   - capabilities:
       - agent-protocol-limit:MAX_FRAME_BYTES
       - agent-protocol-limit:IO_TIMEOUT
+      - agent-protocol-limit:KEEPALIVE_INTERVAL
+      - agent-protocol-limit:PEER_IDLE_TIMEOUT
+      - agent-protocol-limit:CONTROL_EVENT_CREDIT
       - agent-protocol-limit:MAX_VERSIONS
       - agent-protocol-limit:MAX_PENDING
       - agent-protocol-limit:MAX_STREAMS
@@ -749,6 +755,19 @@ coverage:
       - job: core/capability-agent
         tests:
           - agent_conformance::process_group_cancellation_and_clean_exit_kill_descendants
+          - agent_conformance::terminal_close_cleans_platform_process_groups
+          - canaveral_agent::processes::tests::cleanup_rejects_nonpositive_process_ids
+          - canaveral_agent::processes::tests::cleanup_accepts_already_reaped_children
+          - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
+          - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
+  # Native Linux coverage gaps in the agent:
+  # - Cross-mount refusal by openat2, and openat2/procfs unavailable.
+  # - Filesystem without O_TMPFILE support, and PR_SET_DUMPABLE refusal.
+  # - A kernel task exposing session ID 0, pidfds unavailable or denied, and a
+  #   member disappearing or changing session between enumeration and signaling.
+  # The nonpositive ID test covers the normalization without relying on what
+  # tasks the runner can see. The protocol and contract crates have no
+  # Linux-specific implementation branches.
   - capabilities:
       - feature:agent-terminal-reconnect
     checks:
@@ -776,6 +795,8 @@ coverage:
       - node-deadline:cancellation_grace
       - node-deadline:stream_ready
       - node-deadline:stream_credit
+      - node-deadline:stream_data
+      - node-deadline:stream_abort_ack
       - node-deadline:transfer_lifetime
       - node-deadline:terminal_lifetime
       - node-deadline:display_lifetime
@@ -846,3 +867,49 @@ coverage:
           - agent_conformance::process_context_bounds_apply_before_spawn
           - agent_conformance::shared_backpressure_and_timeout_contracts
           - agent_conformance::terminal_close_cleans_platform_process_groups
+  - capabilities:
+      - feature:agent-local-refusals
+      - feature:agent-duplex-reservations
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::local_refusals_and_duplicate_cancel_keep_the_driver_connected
+          - protocol::duplex_credit_reservations_are_independent
+      - job: core/capability-windows
+        tests:
+          - node_driver::local_refusals_and_duplicate_cancel_keep_the_driver_connected
+          - protocol::duplex_credit_reservations_are_independent
+  - capabilities:
+      - feature:agent-node-stream-identity
+      - feature:agent-guest-stream-notifications
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::stream_roles_and_reply_shapes_cover_all_nine_capabilities
+          - protocol::guest_notifications_cannot_choose_identifiers_or_cross_purposes
+      - job: core/capability-windows
+        tests:
+          - contracts::stream_roles_and_reply_shapes_cover_all_nine_capabilities
+          - protocol::guest_notifications_cannot_choose_identifiers_or_cross_purposes
+  - capabilities:
+      - feature:agent-stream-isolated-expiry
+      - feature:agent-explicit-peer-idle
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::stream_ready_credit_and_lifetime_are_independent
+          - node_driver::keepalive_and_first_byte_idle_have_distinct_deadlines
+          - node_driver::streaming_peer_must_ack_abort_after_data_starvation
+      - job: core/capability-windows
+        tests:
+          - node_driver::stream_ready_credit_and_lifetime_are_independent
+          - node_driver::keepalive_and_first_byte_idle_have_distinct_deadlines
+          - node_driver::streaming_peer_must_ack_abort_after_data_starvation
+  - capabilities:
+      - feature:agent-live-resource-expiry
+      - feature:agent-wire-cleanup-error
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::live_agent_expires_idle_and_absolute_transfers_and_terminals
+          - canaveral_agent::unix::tests::cleanup_error_is_replied_to_and_status_survives_on_wire

@@ -63,14 +63,50 @@ fn request(id: u64) -> Message {
     }
 }
 
-fn stream(id: u64, source: Side, kind: StreamKind) -> Message {
+fn transfer(id: u64, source: Side, manifest: Option<Manifest>) -> Message {
     Message::StreamOpen {
         id,
-        source,
-        kind,
-        manifest: None,
-        terminal: None,
+        binding: StreamBinding::Transfer {
+            transfer: id,
+            source,
+            manifest,
+        },
     }
+}
+
+fn tunnel(id: u64) -> Message {
+    Message::StreamOpen {
+        id,
+        binding: StreamBinding::Tunnel {
+            request: id,
+            port: 443,
+        },
+    }
+}
+
+async fn open_tunnel(driver: &mut Driver, peer: &mut DuplexStream, id: u64) {
+    let request = Message::Request {
+        id,
+        request: Request::new(
+            Operation::NetworkTunnel,
+            None,
+            canaveral_capability::NetworkTunnel {
+                port: 443,
+                stream: id,
+            },
+        )
+        .unwrap(),
+    };
+    driver.send(request.clone()).await.unwrap();
+    assert_eq!(receive(peer, IO_TIMEOUT).await.unwrap(), request);
+    let reply = Message::Reply {
+        id,
+        reply: Reply::Ok(json!({})),
+    };
+    send(peer, &reply, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), reply);
+    driver.send(tunnel(id)).await.unwrap();
+    assert_eq!(receive(peer, IO_TIMEOUT).await.unwrap(), tunnel(id));
 }
 
 #[tokio::test(start_paused = true)]
@@ -147,78 +183,88 @@ async fn stream_ready_credit_and_lifetime_are_independent() {
     let policy = Deadlines {
         stream_ready: Duration::from_secs(1),
         stream_credit: Duration::from_secs(1),
+        stream_data: Duration::from_secs(1),
         network_lifetime: Duration::from_secs(3),
+        terminal_lifetime: Duration::from_secs(3),
         ..Deadlines::default()
     };
-    for expected in [
-        DeadlineKind::StreamReady,
+    let (mut driver, mut peer) = connect(policy.clone()).await;
+    open_tunnel(&mut driver, &mut peer, 1).await;
+    assert_eq!(
+        driver.next().await,
+        Err(Fault::PeerDeadline(DeadlineKind::StreamReady))
+    );
+
+    for reason in [
         DeadlineKind::StreamCredit,
+        DeadlineKind::StreamData,
         DeadlineKind::StreamLifetime,
     ] {
         let (mut driver, mut peer) = connect(policy.clone()).await;
-        driver
-            .send(stream(1, Side::Node, StreamKind::Network))
-            .await
-            .unwrap();
-        if expected != DeadlineKind::StreamReady {
-            send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
+        if reason == DeadlineKind::StreamCredit {
+            open_tunnel(&mut driver, &mut peer, 1).await;
+        } else {
+            driver
+                .send(Message::StreamOpen {
+                    id: 1,
+                    binding: StreamBinding::Terminal {
+                        terminal: canaveral_capability::TerminalRead {
+                            session: 7,
+                            cursor: 0,
+                        },
+                    },
+                })
                 .await
                 .unwrap();
-            assert_eq!(driver.next().await.unwrap(), Message::StreamReady { id: 1 });
+            receive(&mut peer, IO_TIMEOUT).await.unwrap();
         }
-        if expected == DeadlineKind::StreamLifetime {
-            send(
-                &mut peer,
-                &Message::StreamCredit { id: 1, bytes: 4 },
-                IO_TIMEOUT,
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                driver.next().await.unwrap(),
-                Message::StreamCredit { id: 1, bytes: 4 }
-            );
-        }
-        assert_eq!(driver.next().await, Err(Fault::PeerDeadline(expected)));
-        assert_eq!(driver.next().await, Err(Fault::Disconnected));
-    }
-    let policy = Deadlines {
-        transfer_lifetime: Duration::from_secs(2),
-        terminal_lifetime: Duration::from_secs(3),
-        display_lifetime: Duration::from_secs(4),
-        ..Deadlines::default()
-    };
-    for (kind, seconds) in [
-        (StreamKind::Transfer, 2),
-        (StreamKind::Terminal, 3),
-        (StreamKind::Display, 4),
-    ] {
-        let (mut driver, mut peer) = connect(policy.clone()).await;
-        let now = tokio::time::Instant::now();
-        driver
-            .send(Message::StreamOpen {
-                id: 1,
-                source: Side::Agent,
-                kind,
-                manifest: (kind == StreamKind::Display).then(|| Manifest::of(b"pixels")),
-                terminal: (kind == StreamKind::Terminal).then_some(
-                    canaveral_capability::TerminalRead {
-                        session: 1,
-                        cursor: 0,
-                    },
-                ),
-            })
-            .await
-            .unwrap();
         send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
             .await
             .unwrap();
         driver.next().await.unwrap();
-        assert_eq!(
-            driver.next().await,
-            Err(Fault::PeerDeadline(DeadlineKind::StreamLifetime))
+        if reason == DeadlineKind::StreamData {
+            driver
+                .send(Message::StreamCredit { id: 1, bytes: 4 })
+                .await
+                .unwrap();
+            receive(&mut peer, IO_TIMEOUT).await.unwrap();
+        }
+        driver.send(request(2)).await.unwrap();
+        assert_eq!(receive(&mut peer, IO_TIMEOUT).await.unwrap(), request(2));
+        assert!(
+            matches!(driver.next_with(std::future::pending()).await.unwrap(),
+            DriverEvent::StreamExpired { id: 1, reason: actual } if actual == reason)
         );
-        assert_eq!(now.elapsed(), Duration::from_secs(seconds));
+        assert_eq!(
+            receive(&mut peer, IO_TIMEOUT).await.unwrap(),
+            Message::StreamAbort {
+                id: 1,
+                error: Error::DeadlineExceeded
+            }
+        );
+        if reason == DeadlineKind::StreamData {
+            // The producer can have data in flight before seeing Abort.
+            send(
+                &mut peer,
+                &Message::StreamData {
+                    id: 1,
+                    offset: 0,
+                    data: Bytes::new(vec![1]).unwrap(),
+                },
+                IO_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        }
+        send(&mut peer, &Message::StreamAborted { id: 1 }, IO_TIMEOUT)
+            .await
+            .unwrap();
+        let reply = Message::Reply {
+            id: 2,
+            reply: Reply::Ok(json!({})),
+        };
+        send(&mut peer, &reply, IO_TIMEOUT).await.unwrap();
+        assert_eq!(driver.next().await.unwrap(), reply);
     }
 }
 
@@ -250,13 +296,7 @@ async fn driver_faults_close_peer_and_reject_malformed_results_and_uploads() {
 
     let (mut driver, mut peer) = connect(Deadlines::default()).await;
     driver
-        .send(Message::StreamOpen {
-            id: 1,
-            source: Side::Agent,
-            kind: StreamKind::Transfer,
-            manifest: Some(Manifest::of(b"abc")),
-            terminal: None,
-        })
+        .send(transfer(1, Side::Agent, Some(Manifest::of(b"abc"))))
         .await
         .unwrap();
     send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
@@ -288,10 +328,7 @@ async fn driver_faults_close_peer_and_reject_malformed_results_and_uploads() {
 #[tokio::test]
 async fn network_has_independent_directions_and_half_closes() {
     let (mut driver, mut peer) = connect(Deadlines::default()).await;
-    driver
-        .send(stream(1, Side::Node, StreamKind::Network))
-        .await
-        .unwrap();
+    open_tunnel(&mut driver, &mut peer, 1).await;
     send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
         .await
         .unwrap();
@@ -357,8 +394,7 @@ fn handshake_negotiates_contract_separately_and_preserves_strict_v1() {
         advertisement: offer(1),
     })
     .unwrap();
-    node.outgoing(&stream(1, Side::Node, StreamKind::Network))
-        .unwrap();
+    node.outgoing(&transfer(1, Side::Agent, None)).unwrap();
     assert_eq!(
         node.incoming(&Message::StreamAbort {
             id: 1,
@@ -371,10 +407,7 @@ fn handshake_negotiates_contract_separately_and_preserves_strict_v1() {
 #[tokio::test(start_paused = true)]
 async fn slow_reader_and_credit_flood_reach_driver_faults() {
     let (mut driver, mut peer) = connect(Deadlines::default()).await;
-    driver
-        .send(stream(1, Side::Node, StreamKind::Network))
-        .await
-        .unwrap();
+    open_tunnel(&mut driver, &mut peer, 1).await;
     send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
         .await
         .unwrap();
@@ -450,4 +483,130 @@ async fn driver_interleaves_outbound_work_with_a_partial_incoming_frame() {
     );
     peer.write_all(&frame[5..]).await.unwrap();
     assert_eq!(driver.next().await.unwrap(), reply);
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_refusals_and_duplicate_cancel_keep_the_driver_connected() {
+    let (mut driver, mut peer) = connect(Deadlines {
+        request: Duration::from_secs(2),
+        ..Deadlines::default()
+    })
+    .await;
+    for id in 1..=MAX_PENDING as u64 {
+        driver.send(request(id)).await.unwrap();
+        receive(&mut peer, IO_TIMEOUT).await.unwrap();
+    }
+    let next = MAX_PENDING as u64 + 1;
+    assert_eq!(driver.pending_capacity(), 0);
+    assert_eq!(driver.send(request(next)).await, Err(Fault::Limit));
+    assert!(matches!(
+        driver
+            .next_with(std::future::ready(request(next)))
+            .await
+            .unwrap(),
+        DriverEvent::Refused(Fault::Limit)
+    ));
+    let (event, ()) = tokio::join!(driver.next(), async {
+        for id in 1..=MAX_PENDING as u64 {
+            assert_eq!(
+                receive(&mut peer, IO_TIMEOUT).await.unwrap(),
+                Message::Cancel { id }
+            );
+        }
+        send(
+            &mut peer,
+            &Message::Reply {
+                id: 2,
+                reply: Reply::Error(Error::Cancelled),
+            },
+            IO_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    });
+    assert!(matches!(event, Ok(Message::Reply { id: 2, .. })));
+    assert_eq!(driver.pending_capacity(), 1);
+    driver.send(Message::Cancel { id: 1 }).await.unwrap();
+    driver.send(request(next)).await.unwrap();
+    assert_eq!(receive(&mut peer, IO_TIMEOUT).await.unwrap(), request(next));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keepalive_and_first_byte_idle_have_distinct_deadlines() {
+    let (mut driver, mut peer) = connect(Deadlines::default()).await;
+    let start = tokio::time::Instant::now();
+    for index in 1..=4 {
+        let (reply, ()) = tokio::join!(driver.next(), async {
+            let now = tokio::time::Instant::now();
+            let Message::Ping { nonce } = receive(&mut peer, IO_TIMEOUT).await.unwrap() else {
+                panic!("expected heartbeat")
+            };
+            assert!(now.elapsed() >= KEEPALIVE_INTERVAL - Duration::from_millis(1));
+            send(&mut peer, &Message::Pong { nonce }, IO_TIMEOUT)
+                .await
+                .unwrap();
+        });
+        assert!(matches!(reply, Ok(Message::Pong { .. })));
+        assert!(start.elapsed() >= KEEPALIVE_INTERVAL * index);
+    }
+    assert_eq!(driver.next().await, Err(Fault::Idle));
+
+    let (mut driver, mut peer) = connect(Deadlines::default()).await;
+    peer.write_all(&[0, 0, 0, 42, b'{']).await.unwrap();
+    assert_eq!(driver.next().await, Err(Fault::Deadline));
+
+    let (_peer, mut reader) = tokio::io::duplex(16);
+    assert_eq!(
+        receive_active(&mut reader, tokio::time::Instant::now()).await,
+        Err(Fault::Idle)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn streaming_peer_must_ack_abort_after_data_starvation() {
+    let (mut driver, mut peer) = connect(Deadlines {
+        stream_data: Duration::from_secs(2),
+        stream_abort_ack: Duration::from_secs(3),
+        ..Deadlines::default()
+    })
+    .await;
+    driver.send(transfer(1, Side::Agent, None)).await.unwrap();
+    receive(&mut peer, IO_TIMEOUT).await.unwrap();
+    send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
+        .await
+        .unwrap();
+    driver.next().await.unwrap();
+    driver
+        .send(Message::StreamCredit { id: 1, bytes: 4 })
+        .await
+        .unwrap();
+    receive(&mut peer, IO_TIMEOUT).await.unwrap();
+    let (event, ()) = tokio::join!(driver.next_with(std::future::pending()), async {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        send(&mut peer, &Message::Ping { nonce: 42 }, IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(
+            receive(&mut peer, IO_TIMEOUT).await.unwrap(),
+            Message::Pong { nonce: 42 }
+        );
+    });
+    assert!(matches!(
+        event.unwrap(),
+        DriverEvent::StreamExpired {
+            id: 1,
+            reason: DeadlineKind::StreamData
+        }
+    ));
+    assert_eq!(
+        receive(&mut peer, IO_TIMEOUT).await.unwrap(),
+        Message::StreamAbort {
+            id: 1,
+            error: Error::DeadlineExceeded
+        }
+    );
+    assert_eq!(
+        driver.next().await,
+        Err(Fault::PeerDeadline(DeadlineKind::AbortAck))
+    );
 }

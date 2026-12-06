@@ -2,12 +2,39 @@
   {
     "sender": "node",
     "message": {
+      "type": "request",
+      "id": 1,
+      "request": {
+        "version": 1,
+        "operation": "network.tunnel",
+        "arguments": {
+          "port": 443,
+          "stream": 1
+        }
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "reply",
+      "id": 1,
+      "reply": {
+        "status": "ok",
+        "value": {}
+      }
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
       "type": "stream_open",
       "id": 1,
-      "source": "node",
-      "kind": "network",
-      "manifest": null,
-      "terminal": null
+      "binding": {
+        "purpose": "tunnel",
+        "request": 1,
+        "port": 443
+      }
     }
   },
   {

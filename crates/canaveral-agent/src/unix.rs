@@ -219,3 +219,107 @@ impl ServedTarget for Agent {
             .map(|terminal| terminal.output)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canaveral_agent_protocol::{self as wire, Message, NodeDriver, IO_TIMEOUT};
+
+    #[tokio::test]
+    async fn cleanup_error_is_replied_to_and_status_survives_on_wire() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let target = Uuid::from_u128(1);
+        let mut agent = Agent::new(
+            root.path(),
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+            target,
+            1,
+        )
+        .unwrap();
+        let call = Request::new(
+            Operation::CommandsRun,
+            Some(1),
+            Process {
+                program: "/bin/cat".to_owned(),
+                args: vec!["/dev/zero".to_owned()],
+                cwd: String::new(),
+                env: BTreeMap::new(),
+                stdin: Bytes::default(),
+                timeout_ms: 10_000,
+            },
+        )
+        .unwrap();
+        let command = agent.invoke(call).decode::<CommandId>().unwrap();
+        agent.processes.fail_command_cleanup(command.command);
+
+        let binding = Binding {
+            target,
+            generation: 1,
+            session: Uuid::from_u128(2),
+        };
+        let (guest, node) = tokio::io::duplex(8192);
+        let (guest_read, guest_write) = tokio::io::split(guest);
+        let (node_read, node_write) = tokio::io::split(node);
+        let (served, ()) = tokio::time::timeout(IO_TIMEOUT, async {
+            tokio::join!(
+                crate::serve(&mut agent, binding.clone(), guest_read, guest_write),
+                async {
+                    let mut driver = NodeDriver::connect(
+                        node_read,
+                        node_write,
+                        binding.clone(),
+                        vec![VERSION],
+                        wire::Deadlines::default(),
+                    )
+                    .await
+                    .unwrap();
+                    let cancel =
+                        Request::new(Operation::CommandsCancel, Some(2), &command).unwrap();
+                    driver
+                        .send(Message::Request {
+                            id: 1,
+                            request: cancel,
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        driver.next().await.unwrap(),
+                        Message::Reply {
+                            id: 1,
+                            reply: Reply::Error(Error::PermissionDenied)
+                        }
+                    );
+                    let inspect = Request::new(
+                        Operation::CommandsInspect,
+                        None,
+                        Inspect {
+                            command: command.command,
+                            stdout: 0,
+                            stderr: 0,
+                        },
+                    )
+                    .unwrap();
+                    driver
+                        .send(Message::Request {
+                            id: 2,
+                            request: inspect,
+                        })
+                        .await
+                        .unwrap();
+                    let Message::Reply { id: 2, reply } = driver.next().await.unwrap() else {
+                        panic!("expected command status")
+                    };
+                    let status = reply.decode::<CommandStatus>().unwrap();
+                    assert_eq!(
+                        (status.state, status.failure),
+                        (ProcessState::Failed, Some(Error::PermissionDenied))
+                    );
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(served, Err(wire::Fault::Disconnected));
+    }
+}

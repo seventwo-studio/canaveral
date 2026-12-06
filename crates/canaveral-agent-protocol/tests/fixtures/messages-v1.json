@@ -77,10 +77,12 @@
   {
     "type": "stream_open",
     "id": 1,
-    "source": "agent",
-    "manifest": null,
-    "terminal": null,
-    "kind": "transfer"
+    "binding": {
+      "purpose": "transfer",
+      "transfer": 1,
+      "source": "agent",
+      "manifest": null
+    }
   },
   {
     "type": "stream_ready",
@@ -98,6 +100,19 @@
     "data": "YWJj"
   },
   {
+    "type": "stream_event",
+    "id": 1,
+    "event": 0,
+    "notification": {
+      "event": "forward_connection"
+    }
+  },
+  {
+    "type": "stream_event_reject",
+    "id": 1,
+    "event": 0
+  },
+  {
     "type": "stream_end",
     "id": 1
   },
@@ -105,6 +120,10 @@
     "type": "stream_abort",
     "id": 1,
     "error": "cancelled"
+  },
+  {
+    "type": "stream_aborted",
+    "id": 1
   },
   {
     "type": "ping",

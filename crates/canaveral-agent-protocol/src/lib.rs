@@ -9,7 +9,9 @@ mod session;
 pub use codec::*;
 pub use session::*;
 
-use canaveral_capability::{Advertisement, Bytes, Manifest, Reply, Request, TerminalRead};
+use canaveral_capability::{
+    Advertisement, Bytes, DisplayFrame, Manifest, Reply, Request, TerminalRead,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -56,13 +58,96 @@ impl Side {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamKind {
+enum StreamKind {
     Transfer,
     Terminal,
     Display,
     Network,
+    Unknown,
+}
+
+/// Purpose-specific authority for the node-selected ID in StreamOpen.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "purpose", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StreamBinding {
+    Transfer {
+        transfer: u64,
+        source: Side,
+        manifest: Option<Manifest>,
+    },
+    Terminal {
+        terminal: TerminalRead,
+    },
+    Tunnel {
+        request: u64,
+        port: u16,
+    },
+    ForwardControl {
+        request: u64,
+        port: u16,
+    },
+    DisplayControl {
+        request: u64,
+        view: u64,
+        cursor: u64,
+    },
+    ForwardConnection {
+        control: u64,
+        event: u64,
+    },
+    DisplayFrame {
+        control: u64,
+        event: u64,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+impl StreamBinding {
+    fn kind(&self) -> StreamKind {
+        match self {
+            Self::Transfer { .. } => StreamKind::Transfer,
+            Self::Terminal { .. } => StreamKind::Terminal,
+            Self::Tunnel { .. } | Self::ForwardControl { .. } | Self::ForwardConnection { .. } => {
+                StreamKind::Network
+            }
+            Self::DisplayControl { .. } | Self::DisplayFrame { .. } => StreamKind::Display,
+            Self::Unknown => StreamKind::Unknown,
+        }
+    }
+
+    fn source(&self) -> Side {
+        match self {
+            Self::Transfer { source, .. } => *source,
+            Self::Tunnel { .. } | Self::ForwardConnection { .. } => Side::Node,
+            _ => Side::Agent,
+        }
+    }
+
+    fn duplex(&self) -> bool {
+        matches!(self, Self::Tunnel { .. } | Self::ForwardConnection { .. })
+    }
+
+    fn control(&self) -> bool {
+        matches!(
+            self,
+            Self::ForwardControl { .. } | Self::DisplayControl { .. }
+        )
+    }
+}
+
+/// A notification ticket on a node-selected control stream. It carries no
+/// stream ID. The node accepts it by opening a fresh data stream or rejects it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "event",
+    content = "details",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum StreamEvent {
+    ForwardConnection,
+    DisplayFrame(DisplayFrame),
     #[serde(other)]
     Unknown,
 }
@@ -93,10 +178,7 @@ pub enum Message {
     },
     StreamOpen {
         id: u64,
-        source: Side,
-        kind: StreamKind,
-        manifest: Option<Manifest>,
-        terminal: Option<TerminalRead>,
+        binding: StreamBinding,
     },
     StreamReady {
         id: u64,
@@ -110,12 +192,24 @@ pub enum Message {
         offset: u64,
         data: Bytes,
     },
+    StreamEvent {
+        id: u64,
+        event: u64,
+        notification: StreamEvent,
+    },
+    StreamEventReject {
+        id: u64,
+        event: u64,
+    },
     StreamEnd {
         id: u64,
     },
     StreamAbort {
         id: u64,
         error: canaveral_capability::Error,
+    },
+    StreamAborted {
+        id: u64,
     },
     Ping {
         nonce: u64,
@@ -132,6 +226,7 @@ pub enum Fault {
     Io,
     Disconnected,
     Deadline,
+    Idle,
     FrameSize,
     InvalidJson,
     Version,

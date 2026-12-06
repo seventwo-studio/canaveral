@@ -184,7 +184,8 @@
     "operation": "display.frames",
     "arguments": {
       "view": 1,
-      "cursor": 0
+      "cursor": 0,
+      "control": 1
     }
   },
   {
@@ -292,14 +293,16 @@
     "version": 1,
     "operation": "network.tunnel",
     "arguments": {
-      "port": 443
+      "port": 443,
+      "stream": 1
     }
   },
   {
     "version": 1,
     "operation": "network.forward",
     "arguments": {
-      "port": 443
+      "port": 443,
+      "control": 1
     }
   },
   {

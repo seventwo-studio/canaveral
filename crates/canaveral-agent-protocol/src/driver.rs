@@ -1,7 +1,9 @@
-use crate::codec::FrameReader;
+use crate::codec::{send_encoded, FrameReader};
 use crate::{
-    receive, send, Binding, Fault, Message, Result, Session, Side, StreamKind, IO_TIMEOUT, VERSION,
+    encode, receive, send, Binding, Fault, Message, Result, Session, Side, StreamBinding,
+    StreamKind, IO_TIMEOUT, KEEPALIVE_INTERVAL, PEER_IDLE_TIMEOUT, VERSION,
 };
+use canaveral_capability::Error;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
@@ -14,7 +16,9 @@ pub enum DeadlineKind {
     CancellationGrace,
     StreamReady,
     StreamCredit,
+    StreamData,
     StreamLifetime,
+    AbortAck,
 }
 
 #[derive(Clone, Debug)]
@@ -23,6 +27,8 @@ pub struct Deadlines {
     pub cancellation_grace: Duration,
     pub stream_ready: Duration,
     pub stream_credit: Duration,
+    pub stream_data: Duration,
+    pub stream_abort_ack: Duration,
     pub transfer_lifetime: Duration,
     pub terminal_lifetime: Duration,
     pub display_lifetime: Duration,
@@ -36,6 +42,8 @@ impl Default for Deadlines {
             cancellation_grace: Duration::from_secs(5),
             stream_ready: Duration::from_secs(10),
             stream_credit: Duration::from_secs(10),
+            stream_data: Duration::from_secs(30),
+            stream_abort_ack: Duration::from_secs(10),
             transfer_lifetime: Duration::from_secs(600),
             terminal_lifetime: Duration::from_secs(3600),
             display_lifetime: Duration::from_secs(600),
@@ -47,39 +55,45 @@ impl Default for Deadlines {
 struct Stream {
     ready: Option<Instant>,
     credit: Option<Instant>,
+    data: Option<Instant>,
     lifetime: Instant,
     node_ends: bool,
     agent_ends: bool,
+    control: bool,
 }
 
 impl Stream {
-    fn new(source: Side, kind: StreamKind, policy: &Deadlines, now: Instant) -> Result<Self> {
-        let duration = match kind {
+    fn new(binding: &StreamBinding, policy: &Deadlines, now: Instant) -> Result<Self> {
+        let duration = match binding.kind() {
             StreamKind::Transfer => policy.transfer_lifetime,
             StreamKind::Terminal => policy.terminal_lifetime,
             StreamKind::Display => policy.display_lifetime,
             StreamKind::Network => policy.network_lifetime,
             StreamKind::Unknown => return Err(Fault::Unexpected),
         };
-        let duplex = kind == StreamKind::Network;
         Ok(Self {
             ready: Some(now + policy.stream_ready),
             credit: None,
+            data: None,
             lifetime: now + duration,
-            node_ends: source != Side::Node && !duplex,
-            agent_ends: source != Side::Agent && !duplex,
+            node_ends: binding.source() != Side::Node && !binding.duplex(),
+            agent_ends: binding.source() != Side::Agent && !binding.duplex(),
+            control: binding.control(),
         })
     }
 }
 
-/// The node drives this object from its connection task. Keep polling `next`
-/// even when there are no new calls. A dropped or failed I/O future retires the
-/// connection. Every wire/integrity/deadline failure drops both transport halves.
+#[derive(Debug)]
 pub enum DriverEvent {
     Received(Message),
     Sent,
+    Refused(Fault),
+    StreamExpired { id: u64, reason: DeadlineKind },
 }
 
+/// Keep polling while connected, including during idle periods. Local
+/// refusals preserve the session. Peer violations and transport failures
+/// close it. Dropping an in-flight call retires its transport ownership.
 pub struct NodeDriver<R, W> {
     frame: FrameReader,
     reader: Option<R>,
@@ -88,7 +102,12 @@ pub struct NodeDriver<R, W> {
     deadlines: Deadlines,
     requests: BTreeMap<u64, (Instant, DeadlineKind)>,
     streams: BTreeMap<u64, Stream>,
+    aborts: BTreeMap<u64, Instant>,
     advertisement: canaveral_capability::Advertisement,
+    last_received: Instant,
+    next_ping: Instant,
+    pending_ping: Option<Instant>,
+    nonce: u64,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
@@ -112,6 +131,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
         let Message::Ready { advertisement, .. } = ready else {
             return Err(Fault::Unexpected);
         };
+        let now = Instant::now();
         Ok(Self {
             frame: FrameReader::default(),
             reader: Some(reader),
@@ -120,12 +140,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
             deadlines,
             requests: BTreeMap::new(),
             streams: BTreeMap::new(),
+            aborts: BTreeMap::new(),
             advertisement,
+            last_received: now,
+            next_ping: now + KEEPALIVE_INTERVAL,
+            pending_ping: None,
+            nonce: 0,
         })
     }
 
     pub fn advertisement(&self) -> &canaveral_capability::Advertisement {
         &self.advertisement
+    }
+
+    pub fn pending_capacity(&self) -> usize {
+        self.session.pending_capacity()
+    }
+
+    pub fn send_credit(&self, id: u64) -> u32 {
+        self.session.send_credit(id)
     }
 
     pub fn consumed(&mut self, id: u64, source: Side, bytes: u32) -> Result<()> {
@@ -137,20 +170,24 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
             .requests
             .iter()
             .map(|(&id, &(time, kind))| (time, kind, id));
+        let aborts = self
+            .aborts
+            .iter()
+            .map(|(&id, &at)| (at, DeadlineKind::AbortAck, id));
         let streams = self.streams.iter().flat_map(|(&id, stream)| {
             [
-                stream
-                    .ready
-                    .map(|time| (time, DeadlineKind::StreamReady, id)),
-                stream
-                    .credit
-                    .map(|time| (time, DeadlineKind::StreamCredit, id)),
+                stream.ready.map(|at| (at, DeadlineKind::StreamReady, id)),
+                stream.credit.map(|at| (at, DeadlineKind::StreamCredit, id)),
+                stream.data.map(|at| (at, DeadlineKind::StreamData, id)),
                 Some((stream.lifetime, DeadlineKind::StreamLifetime, id)),
             ]
             .into_iter()
             .flatten()
         });
-        requests.chain(streams).min_by_key(|&(time, _, _)| time)
+        requests
+            .chain(aborts)
+            .chain(streams)
+            .min_by_key(|&(time, _, _)| time)
     }
 
     pub async fn send(&mut self, message: Message) -> Result<()> {
@@ -159,24 +196,33 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
             return Err(Fault::Disconnected);
         }
         let result = self.emit(&message).await;
-        if result.is_err() {
+        if self.writer.is_none() {
             self.reader = None;
-            self.writer = None;
         }
         result
     }
 
     async fn emit(&mut self, message: &Message) -> Result<()> {
-        // Keep ownership in this future so cancelling it cannot resume a
-        // partially written frame on this connection.
-        let mut writer = self.writer.take().ok_or(Fault::Disconnected)?;
-        let now = Instant::now();
-        let expiry = self.earliest();
-        if let Some((deadline, kind, _)) = expiry {
-            if deadline <= now {
-                return Err(Fault::PeerDeadline(kind));
+        if self.writer.is_none() {
+            return Err(Fault::Disconnected);
+        }
+        if let Message::Cancel { id } = message {
+            if self
+                .requests
+                .get(id)
+                .is_some_and(|(_, kind)| *kind == DeadlineKind::CancellationGrace)
+            {
+                return Ok(());
             }
         }
+        let frame = encode(message)?;
+        let now = Instant::now();
+        let opened = match message {
+            Message::StreamOpen { binding, .. } => {
+                Some(Stream::new(binding, &self.deadlines, now)?)
+            }
+            _ => None,
+        };
         self.session.outgoing(message)?;
         match message {
             Message::Request { id, .. } => {
@@ -193,11 +239,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                     );
                 }
             }
-            Message::StreamOpen {
-                id, source, kind, ..
-            } => {
-                self.streams
-                    .insert(*id, Stream::new(*source, *kind, &self.deadlines, now)?);
+            Message::StreamOpen { id, .. } => {
+                if let Some(stream) = opened {
+                    self.streams.insert(*id, stream);
+                }
             }
             Message::StreamData { id, data, .. } => {
                 if let Some(stream) = self.streams.get_mut(id) {
@@ -208,6 +253,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                 self.session
                     .consumed(*id, Side::Node, data.as_slice().len() as u32)?;
             }
+            Message::StreamCredit { id, .. } => {
+                if let Some(stream) = self.streams.get_mut(id) {
+                    if !stream.control && !stream.agent_ends {
+                        stream.data.get_or_insert(now + self.deadlines.stream_data);
+                    }
+                }
+            }
             Message::StreamEnd { id } => {
                 if let Some(stream) = self.streams.get_mut(id) {
                     stream.node_ends = true;
@@ -217,21 +269,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
             }
             Message::StreamAbort { id, .. } => {
                 self.streams.remove(id);
+                self.aborts
+                    .insert(*id, now + self.deadlines.stream_abort_ack);
+            }
+            Message::Ping { .. } => {
+                self.pending_ping = Some(now + PEER_IDLE_TIMEOUT);
+                self.next_ping = now + KEEPALIVE_INTERVAL;
             }
             _ => {}
         }
-        let deadline = self.earliest().filter(|(at, _, _)| *at <= now + IO_TIMEOUT);
-        let budget = deadline.map_or(IO_TIMEOUT, |(at, _, _)| at.saturating_duration_since(now));
-        match send(&mut writer, message, budget).await {
-            Err(Fault::Deadline) if deadline.is_some() => {
-                Err(Fault::PeerDeadline(deadline.unwrap().1))
-            }
-            Err(error) => Err(error),
-            Ok(()) => {
-                self.writer = Some(writer);
-                Ok(())
-            }
-        }
+        // Take ownership only after all fallible local validation. Cancellation
+        // or a failed write cannot leave a reusable, partially written frame.
+        let mut writer = self.writer.take().ok_or(Fault::Disconnected)?;
+        send_encoded(&mut writer, &frame, IO_TIMEOUT).await?;
+        self.writer = Some(writer);
+        Ok(())
     }
 
     fn retire(&mut self, id: u64) {
@@ -247,13 +299,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
     pub async fn next(&mut self) -> Result<Message> {
         match self.next_with(std::future::pending()).await? {
             DriverEvent::Received(message) => Ok(message),
+            DriverEvent::StreamExpired { id, .. } => Ok(Message::StreamAbort {
+                id,
+                error: Error::DeadlineExceeded,
+            }),
+            DriverEvent::Refused(fault) => Err(fault),
             DriverEvent::Sent => unreachable!("pending outbound never completes"),
         }
     }
 
-    /// Drive a bounded local command source and incoming traffic concurrently.
-    /// The caller can supply a channel receive future or an outbound message.
-    /// An incomplete incoming frame stays reserved across a Sent event.
     pub async fn next_with(
         &mut self,
         outbound: impl Future<Output = Message>,
@@ -281,6 +335,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
             Timer(DeadlineKind, u64),
             Incoming(Result<Message>),
             Outbound(Message),
+            Heartbeat,
         }
         tokio::pin!(outbound);
         loop {
@@ -294,49 +349,67 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                     None => std::future::pending().await,
                 }
             };
-            let work =
-                if let Some((_, kind, id)) = deadline.filter(|(at, _, _)| *at <= Instant::now()) {
-                    Work::Timer(kind, id)
-                } else {
+            let heartbeat = self.pending_ping.unwrap_or(self.next_ping);
+            let work = tokio::select! {
+                biased;
+                (kind, id) = timer => Work::Timer(kind, id),
+                _ = sleep_until(heartbeat) => Work::Heartbeat,
+                work = async {
                     tokio::select! {
-                        biased;
-                        (kind, id) = timer => Work::Timer(kind, id),
+                        message = self.frame.receive_active(reader, self.last_received) => Work::Incoming(message),
                         message = &mut outbound => Work::Outbound(message),
-                        message = self.frame.receive(reader, IO_TIMEOUT) => Work::Incoming(message),
                     }
-                };
+                } => work,
+            };
             let message = match work {
-                Work::Timer(kind, id) => {
-                    if kind != DeadlineKind::RequestCancel {
-                        return Err(Fault::PeerDeadline(kind));
+                Work::Heartbeat => {
+                    if self.pending_ping.is_some() {
+                        return Err(Fault::Idle);
                     }
-                    let now = Instant::now();
-                    let due: Vec<_> = self
-                        .requests
-                        .iter_mut()
-                        .filter_map(|(&id, (at, kind))| {
-                            if *kind == DeadlineKind::RequestCancel && *at <= now {
-                                *at = now + self.deadlines.cancellation_grace;
-                                *kind = DeadlineKind::CancellationGrace;
-                                Some(id)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    debug_assert!(due.contains(&id));
-                    for id in due {
-                        self.emit(&Message::Cancel { id }).await?;
-                    }
+                    self.nonce = self.nonce.wrapping_add(1).max(1);
+                    self.emit(&Message::Ping { nonce: self.nonce }).await?;
                     continue;
                 }
+                Work::Timer(DeadlineKind::RequestCancel, id) => {
+                    self.emit(&Message::Cancel { id }).await?;
+                    continue;
+                }
+                Work::Timer(
+                    reason @ (DeadlineKind::StreamLifetime
+                    | DeadlineKind::StreamCredit
+                    | DeadlineKind::StreamData),
+                    id,
+                ) => {
+                    self.emit(&Message::StreamAbort {
+                        id,
+                        error: Error::DeadlineExceeded,
+                    })
+                    .await?;
+                    return Ok(DriverEvent::StreamExpired { id, reason });
+                }
+                Work::Timer(kind, _) => return Err(Fault::PeerDeadline(kind)),
                 Work::Outbound(message) => {
-                    self.emit(&message).await?;
-                    return Ok(DriverEvent::Sent);
+                    return match self.emit(&message).await {
+                        Ok(()) => Ok(DriverEvent::Sent),
+                        Err(error) if self.writer.is_some() => Ok(DriverEvent::Refused(error)),
+                        Err(error) => Err(error),
+                    };
                 }
                 Work::Incoming(message) => message?,
             };
             self.session.incoming(&message)?;
+            self.last_received = Instant::now();
+            let id = match &message {
+                Message::StreamReady { id }
+                | Message::StreamCredit { id, .. }
+                | Message::StreamData { id, .. }
+                | Message::StreamEvent { id, .. }
+                | Message::StreamEnd { id } => Some(*id),
+                _ => None,
+            };
+            if id.is_some_and(|id| self.session.locally_aborting(id)) {
+                continue;
+            }
             match &message {
                 Message::Reply { id, .. } => {
                     self.requests.remove(id);
@@ -353,18 +426,33 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                         stream.credit = None;
                     }
                 }
+                Message::StreamData { id, .. } => {
+                    if let Some(stream) = self.streams.get_mut(id) {
+                        stream.data = (self.session.receive_credit(*id) > 0)
+                            .then(|| Instant::now() + self.deadlines.stream_data);
+                    }
+                }
                 Message::StreamEnd { id } => {
                     if let Some(stream) = self.streams.get_mut(id) {
                         stream.agent_ends = true;
+                        stream.data = None;
                     }
                     self.retire(*id);
                 }
                 Message::StreamAbort { id, .. } => {
                     self.streams.remove(id);
+                    self.emit(&Message::StreamAborted { id: *id }).await?;
+                }
+                Message::StreamAborted { id } => {
+                    self.aborts.remove(id);
+                    continue;
                 }
                 Message::Ping { nonce } => {
                     self.emit(&Message::Pong { nonce: *nonce }).await?;
                     continue;
+                }
+                Message::Pong { .. } => {
+                    self.pending_ping = None;
                 }
                 _ => {}
             }

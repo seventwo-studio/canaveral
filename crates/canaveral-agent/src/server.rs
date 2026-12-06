@@ -1,5 +1,5 @@
 use canaveral_agent_protocol::{
-    self as protocol, Binding, Fault, Message, Session, Side, IO_TIMEOUT,
+    self as protocol, Binding, Fault, Message, Session, Side, StreamBinding, IO_TIMEOUT,
 };
 use canaveral_capability::{ByteRange, Error, Reply, Request, Target, TerminalRead};
 use std::collections::BTreeMap;
@@ -122,10 +122,11 @@ async fn active(
     let mut pending = BTreeMap::<u64, Option<Request>>::new();
     let mut terminals = BTreeMap::<u64, TerminalRead>::new();
 
+    let mut last_input = tokio::time::Instant::now();
     loop {
         // Keep the frame future alive over ticks and dispatch so an interrupted
         // read can never make a payload look like a subsequent frame header.
-        let input = protocol::receive(reader, IO_TIMEOUT);
+        let input = protocol::receive_active(reader, last_input);
         tokio::pin!(input);
         let message = loop {
             let event = tokio::select! {
@@ -151,6 +152,7 @@ async fn active(
             }
         };
         session.incoming(&message)?;
+        last_input = tokio::time::Instant::now();
         match message {
             Message::Request { id, request } => {
                 pending.insert(id, Some(request));
@@ -162,7 +164,11 @@ async fn active(
             }
             Message::Ping { nonce } => emit(session, writer, Message::Pong { nonce }).await?,
             Message::Pong { .. } | Message::StreamCredit { .. } => {}
-            Message::StreamOpen { id, terminal, .. } => {
+            Message::StreamOpen { id, binding } => {
+                let terminal = match binding {
+                    StreamBinding::Terminal { terminal } => Some(terminal),
+                    _ => None,
+                };
                 let check =
                     terminal
                         .as_ref()
@@ -184,10 +190,12 @@ async fn active(
                     Err(error) => emit(session, writer, Message::StreamAbort { id, error }).await?,
                 }
             }
+            Message::StreamAborted { .. } => {}
             Message::StreamAbort { id, .. } => {
                 if let Some(terminal) = terminals.remove(&id) {
                     target.detach_terminal(terminal.session);
                 }
+                emit(session, writer, Message::StreamAborted { id }).await?;
             }
             _ => return Err(Fault::Unexpected),
         }

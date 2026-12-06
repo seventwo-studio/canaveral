@@ -265,3 +265,48 @@ fn shrinking_keeps_an_interior_failure() {
     });
     assert_eq!((data, stride), (vec![91], 3));
 }
+
+#[test]
+fn stream_roles_and_reply_shapes_cover_all_nine_capabilities() {
+    let requests: Vec<Request> =
+        serde_json::from_str(include_str!("fixtures/requests-v1.json")).unwrap();
+    let roles = [
+        (Operation::FilesUpload, StreamRole::Upload),
+        (Operation::FilesDownload, StreamRole::Download),
+        (Operation::TerminalAttach, StreamRole::TerminalOutput),
+        (Operation::TerminalReconnect, StreamRole::TerminalOutput),
+        (Operation::DisplayFrames, StreamRole::DisplayControl),
+        (Operation::NetworkTunnel, StreamRole::Tunnel),
+        (Operation::NetworkForward, StreamRole::ForwardControl),
+    ];
+    let mut capabilities = Vec::new();
+    for call in &requests {
+        let capability = call.operation.capability();
+        if !capabilities.contains(&capability) {
+            capabilities.push(capability);
+        }
+        let role = roles
+            .iter()
+            .find(|(operation, _)| *operation == call.operation)
+            .map(|(_, role)| *role);
+        assert_eq!(call.operation.stream_role(), role);
+        match role {
+            Some(StreamRole::Tunnel) => assert!(call.arguments["stream"].as_u64().unwrap() > 0),
+            Some(StreamRole::ForwardControl | StreamRole::DisplayControl) => {
+                assert!(call.arguments["control"].as_u64().unwrap() > 0)
+            }
+            _ => assert!(
+                call.arguments.get("stream").is_none() && call.arguments.get("control").is_none()
+            ),
+        }
+        if matches!(
+            role,
+            Some(StreamRole::Tunnel | StreamRole::ForwardControl | StreamRole::DisplayControl)
+        ) {
+            let validate = call.success_validator();
+            assert!(validate(&json!({})));
+            assert!(!validate(&json!({"stream":u64::MAX})));
+        }
+    }
+    assert_eq!(capabilities.len(), 9);
+}
