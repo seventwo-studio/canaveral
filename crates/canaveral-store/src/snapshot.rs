@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP07";
+const MAGIC: &[u8; 8] = b"CNVSNP08";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -830,7 +830,7 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    for magic in [b"CNVSNP03", b"CNVSNP06"] {
+    for magic in [b"CNVSNP03", b"CNVSNP06", b"CNVSNP07"] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(magic).unwrap();
         finish(&mut legacy, || Ok(())).unwrap();

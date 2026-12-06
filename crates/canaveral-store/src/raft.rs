@@ -3,7 +3,7 @@ use crate::{
     records::Rows,
     snapshot::{self, SNAPSHOT_META},
 };
-use canaveral_domain::{apply, Command, Outcome, StorageResult, StoreError};
+use canaveral_domain::{apply, Applied, Command, ErrorCode, Outcome, StorageResult, StoreError};
 use futures_util::{Stream, TryStreamExt};
 use openraft::{
     async_runtime::WatchReceiver,
@@ -624,6 +624,29 @@ impl RaftLogStorage<Types> for Backend {
     }
 }
 
+fn apply_domain_command(
+    database: &Database,
+    tx: &Connection,
+    mut rows: Rows<'_>,
+    command: Command,
+) -> StorageResult<Outcome> {
+    let Some(effect) = database.membership_domain_effect() else {
+        return apply(&mut rows, command);
+    };
+    tx.execute_batch("SAVEPOINT control_command")
+        .map_err(sql_error)?;
+    rows.track_node_writes();
+    let outcome = apply(&mut rows, command)?;
+    if !crate::replication::permits_node_writes(tx, database.marker(), &rows, effect)? {
+        tx.execute_batch("ROLLBACK TO control_command; RELEASE control_command")
+            .map_err(sql_error)?;
+        return Ok(Applied::Rejected(ErrorCode::Forbidden).into());
+    }
+    tx.execute_batch("RELEASE control_command")
+        .map_err(sql_error)?;
+    Ok(outcome)
+}
+
 impl RaftStateMachine<Types> for Backend {
     type SnapshotData = snapshot::SnapshotFile;
     type SnapshotBuilder = snapshot::Builder;
@@ -701,10 +724,10 @@ impl RaftStateMachine<Types> for Backend {
                     }
                     let outcome = match entry.payload {
                         Payload::Normal(Prepared::Command(command)) => {
-                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command)) {
+                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command)) {
                                 Some(crate::replication::rejected_leader_command())
                             } else {
-                                Some(apply(&mut Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
+                                Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
                             }
                         }
                         Payload::Normal(Prepared::LeaderIntent(request)) => {
@@ -718,10 +741,18 @@ impl RaftStateMachine<Types> for Backend {
                                 Some(crate::replication::rejected_leader_command())
                             } else {
                                 let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
-                                if !gate.requires_leader_proof(&request.command) {
+                                if !gate.requires_leader_proof(&request.command) && !gate.requires_single_voter(&request.command) {
                                     return Err(StoreError::Unavailable);
                                 }
-                                let outcome = apply(&mut Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), request.command.clone())?;
+                                if gate.requires_single_voter(&request.command) {
+                                    let membership: Membership = raft_state(&tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
+                                    if !matches!(membership.get_joint_config().as_slice(), [voters] if voters.len() == 1) {
+                                        previous = Some(entry.log_id);
+                                        responses.push((Some(crate::replication::rejected_leader_command()), responder));
+                                        continue;
+                                    }
+                                }
+                                let outcome = apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), request.command.clone())?;
                                 gate.apply_leader_command(
                                     request.authority,
                                     crate::replication::LogPosition::from_log_id(&entry.log_id),
@@ -739,8 +770,10 @@ impl RaftStateMachine<Types> for Backend {
                             None
                         }
                         Payload::Normal(Prepared::MembershipIntent(intent)) => {
-                            crate::replication::commit_control_intent(&tx, entry.log_id, *intent)?;
-                            None
+                            let eligible = crate::replication::commit_control_intent(
+                                &tx, entry.log_id, marker, *intent, database.membership_domain_effect(),
+                            )?;
+                            (!eligible).then(|| Applied::Rejected(ErrorCode::Forbidden).into())
                         }
                         Payload::Normal(Prepared::WithdrawMembership { operation_id, intent_position }) => {
                             crate::replication::withdraw_control_intent(&tx, entry.log_id, operation_id, intent_position)?;

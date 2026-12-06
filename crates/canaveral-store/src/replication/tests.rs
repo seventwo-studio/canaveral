@@ -145,6 +145,7 @@ struct TestGate {
     refuse_votes: AtomicBool,
     refuse_appends: AtomicBool,
     saw_command: AtomicBool,
+    relay_node: StateLock<Option<(PeerIdentity, canaveral_domain::NodeActor)>>,
     deferred_suffix: tokio::sync::Notify,
     prefix_ack: tokio::sync::watch::Sender<u64>,
     disagree: std::sync::atomic::AtomicU8,
@@ -157,6 +158,23 @@ impl ConsensusGate for TestGate {
         matches!(&command,
             Command::V2(command) if matches!(command.mutation,
                 canaveral_domain::Mutation::SignIn { session_id, .. } if session_id == Uuid::from_u128(6_200)
+            )
+        )
+    }
+
+    fn allow_node_relay(
+        &self,
+        sender: PeerIdentity,
+        actor: canaveral_domain::NodeActor,
+        _: &Command,
+    ) -> bool {
+        *self.relay_node.lock().unwrap() == Some((sender, actor))
+    }
+
+    fn requires_single_voter(&self, command: &Command) -> bool {
+        matches!(command,
+            Command::V2(command) if matches!(command.mutation,
+                canaveral_domain::Mutation::SignIn { session_id, .. } if session_id == Uuid::from_u128(6_201)
             )
         )
     }
@@ -3333,10 +3351,7 @@ async fn managed_rotation_requires_resolving_unpromoted_learners() {
 async fn committed_endpoint_update_supplies_the_leader_api_address() {
     let group = Group::start_group(251, 1, GateMode::Test, true).await;
     let leader = group.node(0);
-    assert_eq!(
-        leader.leader_barrier().await,
-        Err(LeaderBarrierError::MissingApiAddress)
-    );
+    assert_eq!(leader.leader_barrier().await.unwrap().api_address, None);
     let revision = leader.view().await.unwrap().committed.revision.unwrap();
     let targets = ControlEndpoints {
         replication: vec!["127.0.0.1:18181".parse().unwrap()],
@@ -3378,7 +3393,7 @@ async fn committed_endpoint_update_supplies_the_leader_api_address() {
     assert_eq!(applied.peers, evidence.configuration.peers);
     let barrier = leader.leader_barrier().await.unwrap();
     assert_eq!(barrier.leader, group.identities[0]);
-    assert_eq!(Some(barrier.api_address), targets.api);
+    assert_eq!(barrier.api_address, targets.api);
     assert!(barrier.through.index >= receipt.position.index);
     group.close().await;
 }
@@ -3720,7 +3735,7 @@ async fn withdrawn_receipt_and_endpoint_survive_new_leader_and_snapshot() {
     let leader = group.node(1);
     let barrier = leader.leader_barrier().await.unwrap();
     assert_eq!(barrier.leader, group.identities[1]);
-    assert_eq!(barrier.api_address, address);
+    assert_eq!(barrier.api_address, Some(address));
     assert_eq!(
         leader
             .withdraw_membership(change.operation_id, prepared)
@@ -3767,6 +3782,16 @@ struct UnexpectedDomainEffect;
 impl MembershipDomainEffect for UnexpectedDomainEffect {
     fn version(&self) -> &str {
         "mismatched-fixture/1"
+    }
+
+    fn eligible_learner(
+        &self,
+        _: Option<&canaveral_domain::Node>,
+        _: &Peer,
+        _: &canaveral_domain::PublicControlCa,
+        _: Option<&[u8]>,
+    ) -> bool {
+        true
     }
 
     fn remove_control_authority(
@@ -4195,5 +4220,362 @@ async fn leader_command_can_confirm_after_an_intent_snapshot() {
             .unwrap(),
         Some(proof.log_id.index.to_be_bytes().to_vec())
     );
+    group.close().await;
+}
+
+struct EligibleControlFixture;
+
+impl MembershipDomainEffect for EligibleControlFixture {
+    fn version(&self) -> &str {
+        "test-control-eligibility/1"
+    }
+
+    fn eligible_learner(
+        &self,
+        node: Option<&canaveral_domain::Node>,
+        peer: &Peer,
+        ca: &canaveral_domain::PublicControlCa,
+        _: Option<&[u8]>,
+    ) -> bool {
+        node.is_some_and(|node| {
+            node.cluster.state == canaveral_domain::NodeState::Active
+                && node.cluster.incarnation == peer.identity.incarnation
+                && node.cluster.roles.control
+                && node.cluster.control_ca.as_ref() == Some(ca)
+        })
+    }
+
+    fn remove_control_authority(
+        &self,
+        rows: &mut dyn canaveral_domain::Transaction,
+        identity: PeerIdentity,
+        _: LogPosition,
+    ) -> canaveral_domain::StorageResult<()> {
+        use canaveral_domain::{Record, Resource};
+        let key = test_node_key(identity.node_id);
+        let Some(Record::Resource(Resource::Node(mut node))) = rows.get(&key)? else {
+            return Err(StoreError::Corrupt);
+        };
+        node.cluster.roles.control = false;
+        node.cluster.control_ca = None;
+        rows.put(key, Record::Resource(Resource::Node(node)))
+    }
+}
+
+fn test_node_key(id: Uuid) -> canaveral_domain::RecordKey {
+    use canaveral_domain::{Collection, Object, RecordKey, Subject};
+    RecordKey::Subject(Subject::Object(Object {
+        collection: Collection::Nodes,
+        id,
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn learner_eligibility_and_control_node_writes_share_the_membership_order() {
+    use canaveral_domain::{
+        Applied, ErrorCode, Mutation, NodeActor, Reader, Record, Resource, Transaction,
+    };
+    let mut group = Group::start_group(271, 1, GateMode::Test, true).await;
+    group.stop(0).await;
+    group
+        .restart_with_effect(0, Some(Arc::new(EligibleControlFixture)))
+        .await;
+    assert_eq!(group.leader(usize::MAX).await, 0);
+    let leader = group.node(0);
+    let local = group.identities[0];
+    let peer = Peer {
+        identity: PeerIdentity {
+            node_id: Uuid::from_u128(4_800),
+            ..local
+        },
+        addresses: Vec::new(),
+    };
+    let ca = control_ca(1);
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let intent = MembershipIntent {
+        operation_id: Uuid::from_u128(4_801),
+        expected_revision: revision,
+        change: MembershipChange::AddLearner {
+            peer: peer.clone(),
+            ca: ca.clone(),
+            leaf_spki: None,
+            endpoints: Vec::new(),
+        },
+    };
+    assert_eq!(
+        leader.prepare_membership(intent.clone()).await,
+        Err(MembershipError::PolicyRefused)
+    );
+    assert!(leader.view().await.unwrap().pending.is_none());
+
+    let learner_id = peer.identity.node_id;
+    let original = leader
+        .database
+        .run(move |handle| {
+            let tx = handle
+                .connection
+                .transaction()
+                .map_err(crate::database::sql_error)?;
+            let mut rows = crate::records::Rows::new(&tx, None);
+            let mut node = rows.node(local.node_id)?.unwrap();
+            node.id = learner_id;
+            node.cluster.control_ca = Some(ca);
+            rows.put(
+                test_node_key(learner_id),
+                Record::Resource(Resource::Node(node.clone())),
+            )?;
+            tx.commit().map_err(crate::database::sql_error)?;
+            Ok(node)
+        })
+        .await
+        .unwrap();
+    leader.prepare_membership(intent.clone()).await.unwrap();
+
+    let version = original.version;
+    let remove = |seq, node_id| {
+        let Command::V2(mut command) = edit(seq);
+        command.if_match = Some(version);
+        command.mutation = Mutation::RemoveNode {
+            node: NodeActor {
+                node_id,
+                incarnation: peer.identity.incarnation,
+            },
+            force: true,
+        };
+        Command::V2(command)
+    };
+    assert_eq!(
+        leader.propose(remove(4_802, learner_id)).await.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into()
+    );
+
+    assert_eq!(
+        leader.propose(remove(4_806, local.node_id)).await.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into()
+    );
+
+    // Model an invalid domain row already present at the admission boundary.
+    // The operator must be refused without appending a membership entry.
+    let mut ineligible = original.clone();
+    ineligible.cluster.roles.control = false;
+    leader
+        .database
+        .run(move |handle| {
+            crate::records::Rows::new(&handle.connection, None).put(
+                test_node_key(learner_id),
+                Record::Resource(Resource::Node(ineligible)),
+            )
+        })
+        .await
+        .unwrap();
+    let before = leader.health().await.unwrap().last_applied;
+    assert_eq!(
+        leader.apply_membership(intent.operation_id, revision).await,
+        Err(MembershipError::PolicyRefused)
+    );
+    assert_eq!(leader.health().await.unwrap().last_applied, before);
+    assert_eq!(
+        leader.view().await.unwrap().effective.revision,
+        Some(revision)
+    );
+
+    leader
+        .database
+        .run(move |handle| {
+            crate::records::Rows::new(&handle.connection, None).put(
+                test_node_key(learner_id),
+                Record::Resource(Resource::Node(original)),
+            )
+        })
+        .await
+        .unwrap();
+    let receipt = leader
+        .apply_membership(intent.operation_id, revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        leader.propose(remove(4_803, learner_id)).await.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into()
+    );
+    let committed = leader
+        .committed_trust_evidence(receipt.position)
+        .await
+        .unwrap();
+    assert!(committed.trust_bundle.contains_key(&learner_id));
+
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let unregister = MembershipIntent {
+        operation_id: Uuid::from_u128(4_804),
+        expected_revision: revision,
+        change: MembershipChange::RemoveLearner {
+            identity: peer.identity,
+        },
+    };
+    leader.prepare_membership(unregister.clone()).await.unwrap();
+    leader
+        .apply_membership(unregister.operation_id, revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        leader.propose(remove(4_805, learner_id)).await.unwrap(),
+        Applied::Empty.into()
+    );
+    assert!(matches!(
+        leader.database.snapshot(move |rows| rows.get(&test_node_key(learner_id))).await.unwrap(),
+        Some(Record::Resource(Resource::Node(node))) if node.cluster.state == canaveral_domain::NodeState::Removed
+    ));
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_node_actors_require_self_or_an_explicit_committed_voter_relay() {
+    use canaveral_domain::{Actor, NodeActor};
+    let mut group = Group::start_group(272, 2, GateMode::Test, true).await;
+    let learner = group.stage_test_learner(0).await;
+    let lane = group.node(0).replication.as_ref().unwrap();
+    let from = group.identities[1];
+    let learner_identity = group.identities[learner];
+    let own = NodeActor {
+        node_id: from.node_id,
+        incarnation: from.incarnation,
+    };
+    let foreign = NodeActor {
+        node_id: group.id(0),
+        incarnation: 1,
+    };
+    let proposal = |actor| {
+        let Command::V2(mut command) = edit(4_810);
+        command.actor = Actor::Node(actor);
+        Request::Propose(Command::V2(command))
+    };
+    assert!(lane.dispatch(from, proposal(own), &mut None).await.is_ok());
+    assert!(lane
+        .dispatch(from, proposal(foreign), &mut None)
+        .await
+        .is_err());
+    assert!(lane
+        .dispatch(
+            from,
+            proposal(NodeActor {
+                incarnation: own.incarnation + 1,
+                ..own
+            }),
+            &mut None
+        )
+        .await
+        .is_err());
+    *group.gates[0].relay_node.lock().unwrap() = Some((learner_identity, foreign));
+    assert!(lane
+        .dispatch(learner_identity, proposal(foreign), &mut None)
+        .await
+        .is_err());
+    assert!(lane
+        .dispatch(learner_identity, Request::Propose(edit(4_812)), &mut None)
+        .await
+        .is_err());
+    *group.gates[0].relay_node.lock().unwrap() = Some((from, foreign));
+    assert!(lane
+        .dispatch(from, proposal(foreign), &mut None)
+        .await
+        .is_ok());
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn committed_voter_can_still_forward_a_replicated_session_verifier() {
+    let group = Group::start(273, 3).await;
+    let lane = group.node(0).replication.as_ref().unwrap();
+    let Command::V2(command) = edit(1);
+    assert!(matches!(command.actor, canaveral_domain::Actor::Session(_)));
+    let reply = lane
+        .dispatch(
+            group.identities[1],
+            Request::Propose(Command::V2(command)),
+            &mut None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply,
+        Response::Outcome(Outcome::V1(canaveral_domain::Applied::Resource(_)))
+    ));
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_voter_command_requires_the_exact_effective_stable_revision() {
+    let mut group = Group::start_group(274, 1, GateMode::Test, true).await;
+    let stale = group.node(0).leader_command_authority().await.unwrap();
+    let learner = group.stage_test_learner(0).await;
+    let leader = group.node(0);
+    let Command::V2(mut restricted) = leader_test_command();
+    let canaveral_domain::Mutation::SignIn { session_id, .. } = &mut restricted.mutation else {
+        unreachable!();
+    };
+    *session_id = Uuid::from_u128(6_201);
+    let command = Command::V2(restricted);
+    assert_eq!(
+        leader.propose(command.clone()).await.unwrap(),
+        rejected_leader_command()
+    );
+    assert_eq!(
+        leader
+            .propose_leader_command(stale, command.clone())
+            .await
+            .unwrap_err(),
+        StoreError::Unavailable
+    );
+    let permit = leader.leader_command_authority().await.unwrap();
+    assert!(matches!(
+        leader
+            .propose_leader_command(permit, command.clone())
+            .await
+            .unwrap()
+            .outcome,
+        Outcome::V1(canaveral_domain::Applied::Session(_))
+    ));
+
+    let change = MembershipIntent {
+        operation_id: Uuid::from_u128(4_830),
+        expected_revision: permit.membership,
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(0), group.id(learner)]),
+            departing: BTreeMap::new(),
+        },
+    };
+    let prepared = leader.prepare_membership(change.clone()).await.unwrap();
+    group.applied(learner, prepared.index).await;
+    group
+        .node(learner)
+        .update_gate_state(move |state| {
+            state.put("hold-suffix", &(prepared.index + 1).to_be_bytes())
+        })
+        .await
+        .unwrap();
+    let mut flushes = leader.database.flushed_appends();
+    let (result, ()) = tokio::join!(
+        leader.apply_membership(change.operation_id, permit.membership),
+        async {
+            tokio::time::timeout(
+                TEST_TIMEOUT,
+                flushes.wait_for(|id| id.is_some_and(|id| id.index > prepared.index)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let view = leader.view().await.unwrap();
+            assert_eq!(view.committed.voter_sets.len(), 1);
+            assert_eq!(view.effective.voter_sets.len(), 2);
+            let joint = leader.leader_command_authority().await.unwrap();
+            assert_eq!(
+                leader
+                    .propose_leader_command(joint, command)
+                    .await
+                    .unwrap_err(),
+                StoreError::Unavailable
+            );
+        }
+    );
+    assert_eq!(result, Err(MembershipError::Unavailable));
     group.close().await;
 }

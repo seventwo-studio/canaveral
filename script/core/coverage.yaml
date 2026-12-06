@@ -742,6 +742,29 @@ coverage:
           - canaveral_store::replication::tests::withdrawn_receipt_and_endpoint_survive_new_leader_and_snapshot
           - canaveral_store::replication::tests::replica_refuses_membership_with_a_different_domain_effect_version
   - capabilities:
+      - trait:MembershipDomainEffect.eligible_learner
+      - feature:transactional-control-eligibility
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_eligibility_and_control_node_writes_share_the_membership_order
+  - capabilities:
+      - trait:ConsensusGate.allow_node_relay
+      - feature:forwarded-node-actor-provenance
+      - feature:forwarded-session-verifier-trust-boundary
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::forwarded_node_actors_require_self_or_an_explicit_committed_voter_relay
+          - canaveral_store::replication::tests::committed_voter_can_still_forward_a_replicated_session_verifier
+  - capabilities:
+      - trait:ConsensusGate.requires_single_voter
+      - feature:assigned-index-single-voter-command
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::single_voter_command_requires_the_exact_effective_stable_revision
+  - capabilities:
       - leader-command-op:leader_command_authority
       - leader-command-op:propose_leader_command
       - trait:ConsensusGate.requires_leader_proof

@@ -4,7 +4,7 @@ use crate::{
     raft::{LogId, Member, Membership, Voters, MEMBERSHIP},
     StoreMarker,
 };
-use canaveral_domain::{PublicControlCa, StorageResult, StoreError};
+use canaveral_domain::{Node, NodeState, PublicControlCa, StorageResult, StoreError};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -279,6 +279,17 @@ pub trait MembershipPolicy: Send + Sync {
 /// networking or clock reads. All replicas must provision the same version.
 pub trait MembershipDomainEffect: Send + Sync {
     fn version(&self) -> &str;
+
+    /// Check the exact node row before granting a learner trust or a vote.
+    /// Only the supplied values may determine the result. A missing row can
+    /// be eligible only for a domain that explicitly permits it.
+    fn eligible_learner(
+        &self,
+        node: Option<&Node>,
+        peer: &Peer,
+        ca: &PublicControlCa,
+        leaf_spki: Option<&[u8]>,
+    ) -> bool;
     fn remove_control_authority(
         &self,
         rows: &mut dyn canaveral_domain::Transaction,
@@ -713,11 +724,125 @@ pub(super) fn next_config(
     Ok((step, Voters::new(voter_sets, members).map_err(|_| invalid)?))
 }
 
+pub(super) fn eligible_admission(
+    tx: &Connection,
+    marker: StoreMarker,
+    intent: &MembershipIntent,
+    effect: Option<&dyn MembershipDomainEffect>,
+) -> StorageResult<bool> {
+    let Some(effect) = effect else {
+        return Ok(true);
+    };
+    let rows = crate::records::Rows::new(
+        tx,
+        #[cfg(test)]
+        None,
+    );
+    match &intent.change {
+        MembershipChange::AddLearner {
+            peer,
+            ca,
+            leaf_spki,
+            ..
+        } => Ok(effect.eligible_learner(
+            rows.node(peer.identity.node_id)?.as_ref(),
+            peer,
+            ca,
+            leaf_spki.as_deref(),
+        )),
+        MembershipChange::Transition { voters, .. } => {
+            let membership: Membership = raft_state(tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
+            let previous: BTreeSet<_> = membership.voter_ids().collect();
+            let state = control_state(tx)?;
+            let configuration =
+                trust_configuration(PeerIdentity::from_marker(marker, 1), &membership, &state);
+            let authorities = trust_bundle(&membership, &state.revoked_learner_cas);
+            for id in voters.difference(&previous) {
+                let (Some(peer), Some(ca)) = (configuration.peers.get(id), authorities.get(id))
+                else {
+                    return Ok(false);
+                };
+                if !effect.eligible_learner(
+                    rows.node(*id)?.as_ref(),
+                    peer,
+                    ca,
+                    configuration.leaf_pins.get(id).map(Vec::as_slice),
+                ) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
+}
+
+pub(crate) fn permits_node_writes(
+    tx: &Connection,
+    marker: StoreMarker,
+    rows: &crate::records::Rows<'_>,
+    effect: &dyn MembershipDomainEffect,
+) -> StorageResult<bool> {
+    let Some(writes) = rows.node_writes() else {
+        return Ok(true);
+    };
+    let Some(membership): Option<Membership> = raft_state(tx, MEMBERSHIP)? else {
+        return Ok(true);
+    };
+    let state = control_state(tx)?;
+    let voters: BTreeSet<_> = membership.voter_ids().collect();
+    for (id, before) in writes {
+        let protected = voters.contains(id)
+            || membership
+                .get_node(id)
+                .is_some_and(|member| member.ca.is_some())
+                && !state.revoked_learner_cas.contains(id);
+        if let Some(before) = before.as_ref().filter(|_| protected) {
+            let Some(after) = rows.node(*id)? else {
+                return Ok(false);
+            };
+            if before.cluster.incarnation != after.cluster.incarnation
+                || (before.cluster.state == NodeState::Active
+                    && after.cluster.state != NodeState::Active)
+                || (before.cluster.roles.control && !after.cluster.roles.control)
+                || (before.cluster.control_ca.is_some()
+                    && before.cluster.control_ca != after.cluster.control_ca)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    if let Some(pending) = state
+        .pending
+        .as_ref()
+        .filter(|pending| pending.joint.is_none())
+    {
+        let touches_admission = match &pending.intent.change {
+            MembershipChange::AddLearner { peer, .. } => {
+                writes.contains_key(&peer.identity.node_id)
+            }
+            MembershipChange::Transition { voters: target, .. } => {
+                target.difference(&voters).any(|id| writes.contains_key(id))
+            }
+            _ => false,
+        };
+        if touches_admission {
+            return eligible_admission(tx, marker, &pending.intent, Some(effect));
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn commit_control_intent(
     tx: &Connection,
     id: LogId,
+    marker: StoreMarker,
     intent: MembershipIntent,
-) -> StorageResult<()> {
+    effect: Option<&dyn MembershipDomainEffect>,
+) -> StorageResult<bool> {
+    if !eligible_admission(tx, marker, &intent, effect)? {
+        return Ok(false);
+    }
     let mut state = control_state(tx)?;
     let old: Membership = raft_state(tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
     // Concurrent, replayed and stale client intents leave the first intent intact.
@@ -735,7 +860,7 @@ pub(crate) fn commit_control_intent(
         });
         save_control_state(tx, &state)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn withdraw_control_intent(

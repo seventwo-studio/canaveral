@@ -31,6 +31,16 @@ impl MembershipDomainEffect for DomainRemovalFixture {
         "test-removal/1"
     }
 
+    fn eligible_learner(
+        &self,
+        _: Option<&canaveral_domain::Node>,
+        _: &Peer,
+        _: &canaveral_domain::PublicControlCa,
+        _: Option<&[u8]>,
+    ) -> bool {
+        true
+    }
+
     fn remove_control_authority(
         &self,
         rows: &mut dyn canaveral_domain::Transaction,
@@ -803,7 +813,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/5".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/6".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -956,7 +966,11 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
     let listener = TlsTransport::bind("127.0.0.1:0".parse().unwrap(), ca.clone(), vec![leaf], key)
         .await
         .unwrap();
-    for alpn in [b"canaveral-store/1", b"canaveral-store/4"] {
+    for alpn in [
+        b"canaveral-store/1",
+        b"canaveral-store/4",
+        b"canaveral-store/5",
+    ] {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
         let mut old =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
