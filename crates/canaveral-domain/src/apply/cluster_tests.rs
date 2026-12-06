@@ -1147,7 +1147,18 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::RedeemSetup { .. }
         | Mutation::AcceptSetup { .. }
         | Mutation::SignIn { .. }
-        | Mutation::SignOut => return None,
+        | Mutation::SignOut
+        | Mutation::SetEphemeralPolicy { .. }
+        | Mutation::SubmitEphemeral { .. }
+        | Mutation::CancelEphemeral { .. }
+        | Mutation::AdmitEphemeral { .. }
+        | Mutation::ReadyEphemeral { .. }
+        | Mutation::RenewEphemeral { .. }
+        | Mutation::ReleaseEphemeral { .. }
+        | Mutation::ExpireEphemeral { .. }
+        | Mutation::NoticeEphemeralPreemption { .. }
+        | Mutation::FinishEphemeralPreemption { .. }
+        | Mutation::DestroyEphemeral { .. } => return None,
     })
 }
 
@@ -3033,3 +3044,6 @@ fn reservation_limit_bounds_fencing_cleanup() {
         );
     }
 }
+
+#[path = "ephemeral_tests.rs"]
+mod ephemeral_tests;

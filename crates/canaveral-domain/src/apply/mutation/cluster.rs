@@ -819,6 +819,10 @@ pub(super) fn prepare(
             }
             let mut plan = write_ledger(value, ledger, at)?;
             for key in released {
+                let RecordKey::AssignmentNode(workload) = key else {
+                    return Err(StoreError::Corrupt.into());
+                };
+                ephemeral::fence_lease(&mut plan, reader, workload, *node)?;
                 plan.put(key, Record::Pruned);
             }
             Ok(plan)
@@ -828,19 +832,13 @@ pub(super) fn prepare(
             expected_revision,
             workload_id,
         } => {
-            let value = current_node(reader, *node)?;
-            let mut ledger = node_ledger(reader, node.node_id)?;
-            ledger.release(*workload_id, *expected_revision)?;
-            if ledger.revision == *expected_revision {
-                return Ok(Plan::new(Applied::Empty));
+            if reader
+                .get(&RecordKey::EphemeralAssignment(*workload_id))?
+                .is_some()
+            {
+                return Err(ErrorCode::EphemeralTransition.into());
             }
-            let key = RecordKey::AssignmentNode(*workload_id);
-            if reader.get(&key)? != Some(Record::AssignmentNode(node.node_id)) {
-                return Err(StoreError::Corrupt.into());
-            }
-            let mut plan = write_ledger(value, ledger, at)?;
-            plan.put(key, Record::Pruned);
-            Ok(plan)
+            unassign(reader, *node, *workload_id, *expected_revision, at)
         }
         _ => Err(StoreError::Corrupt.into()),
     }
@@ -856,5 +854,61 @@ fn write_ledger(mut value: Node, ledger: CapacityLedger, at: Timestamp) -> Decis
         RecordKey::CapacityLedger(id),
         Record::CapacityLedger(ledger),
     );
+    Ok(plan)
+}
+
+pub(in crate::apply) fn ephemeral_assign(
+    reader: &impl Reader,
+    identity: Identity,
+    command: &CommandV2,
+    expected: &EphemeralAdmission,
+    lease_id: Uuid,
+    request: PlacementRequest,
+) -> Decision<Plan> {
+    prepare(
+        reader,
+        identity,
+        command,
+        &Mutation::Assign {
+            node: expected.node,
+            expected_revision: expected.expected_revision,
+            workload_id: lease_id,
+            request,
+        },
+    )
+}
+
+pub(in crate::apply) fn ephemeral_unassign(
+    reader: &impl Reader,
+    node: NodeActor,
+    workload_id: Uuid,
+    at: Timestamp,
+) -> Decision<Plan> {
+    let ledger = node_ledger(reader, node.node_id)?;
+    if !ledger.reservations.contains_key(&workload_id) {
+        return Err(StoreError::Corrupt.into());
+    }
+    unassign(reader, node, workload_id, ledger.revision, at)
+}
+
+fn unassign(
+    reader: &impl Reader,
+    node: NodeActor,
+    workload_id: Uuid,
+    revision: Version,
+    at: Timestamp,
+) -> Decision<Plan> {
+    let value = current_node(reader, node)?;
+    let mut ledger = node_ledger(reader, node.node_id)?;
+    ledger.release(workload_id, revision)?;
+    if ledger.revision == revision {
+        return Ok(Plan::new(Applied::Empty));
+    }
+    let key = RecordKey::AssignmentNode(workload_id);
+    if reader.get(&key)? != Some(Record::AssignmentNode(node.node_id)) {
+        return Err(StoreError::Corrupt.into());
+    }
+    let mut plan = write_ledger(value, ledger, at)?;
+    plan.put(key, Record::Pruned);
     Ok(plan)
 }

@@ -108,6 +108,15 @@ enum Endpoint {
     Diagnostics,
     Nodes,
     Placement,
+    EphemeralRequests,
+    EphemeralRequest,
+    CancelEphemeral,
+    RenewEphemeral,
+    ReleaseEphemeral,
+    ExplainEphemeral,
+    OrganisationEphemeralPolicy,
+    ProjectEphemeralPolicy,
+    EphemeralQueue,
     Node,
     RemoveNode,
     NodeIdentity,
@@ -163,6 +172,18 @@ routes! {
     PATCH "/installation" => Installation,
     GET "/nodes" => Nodes,
     GET "/placement" => Placement,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests" => EphemeralRequests,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}" => EphemeralRequest,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}" => EphemeralRequest,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/cancel" => CancelEphemeral,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/renew" => RenewEphemeral,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/release" => ReleaseEphemeral,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/placement" => ExplainEphemeral,
+    GET "/organisations/{organisationId}/ephemeral-policy" => OrganisationEphemeralPolicy,
+    PUT "/organisations/{organisationId}/ephemeral-policy" => OrganisationEphemeralPolicy,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy" => ProjectEphemeralPolicy,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy" => ProjectEphemeralPolicy,
+    GET "/ephemeral-queue" => EphemeralQueue,
     GET "/nodes/{nodeId}" => Node,
     PATCH "/nodes/{nodeId}" => Node,
     DELETE "/nodes/{nodeId}" => RemoveNode,
@@ -300,6 +321,7 @@ async fn request_log(mut request: Request, next: Next, limits: Limits) -> Respon
 struct Ids {
     node_id: Option<Uuid>,
     join_token_id: Option<Uuid>,
+    request_id: Option<Uuid>,
     organisation_id: Option<Uuid>,
     organisation_member_id: Option<Uuid>,
     setup_id: Option<Uuid>,
@@ -342,6 +364,9 @@ impl Endpoint {
         Ok(match self {
             Self::Node | Self::Nodes => Collection::Nodes,
             Self::JoinTokens => Collection::JoinTokens,
+            Self::EphemeralRequest | Self::EphemeralRequests => Collection::Ephemeral {
+                project: ids.project()?,
+            },
             Self::Organisation | Self::Organisations => Collection::Organisations,
             Self::OrganisationMember | Self::OrganisationMembers => {
                 Collection::OrganisationMembers {
@@ -367,6 +392,7 @@ impl Endpoint {
     fn object(self, ids: &Ids) -> ApiResult<Object> {
         let id = match self {
             Self::Node => ids.node_id,
+            Self::EphemeralRequest => ids.request_id,
             Self::Organisation => ids.organisation_id,
             Self::OrganisationMember => ids.organisation_member_id,
             Self::Project => ids.project_id,
@@ -474,7 +500,13 @@ async fn dispatch<S: Store + 'static>(
         .await?;
     match outcome {
         Applied::Resource(resource) => {
-            let status = if expected == Method::PUT {
+            let status = if expected == Method::PUT
+                && !matches!(
+                    endpoint,
+                    Endpoint::CancelEphemeral
+                        | Endpoint::RenewEphemeral
+                        | Endpoint::ReleaseEphemeral
+                ) {
                 StatusCode::CREATED
             } else {
                 StatusCode::OK
@@ -578,9 +610,23 @@ async fn get<S: Store>(
         Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
         Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
+        Endpoint::EphemeralQueue => QueryKind::EphemeralQueue,
+        Endpoint::ExplainEphemeral => QueryKind::ExplainEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+        },
+        Endpoint::OrganisationEphemeralPolicy => {
+            QueryKind::EphemeralPolicy(EphemeralScope::Organisation {
+                organisation_id: ids.organisation()?,
+            })
+        }
+        Endpoint::ProjectEphemeralPolicy => QueryKind::EphemeralPolicy(EphemeralScope::Project {
+            project: ids.project()?,
+        }),
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
+        | Endpoint::EphemeralRequests
         | Endpoint::JoinTokens
         | Endpoint::Organisations
         | Endpoint::OrganisationMembers
@@ -596,6 +642,9 @@ async fn get<S: Store>(
         View::Resource(resource) => resource_response(StatusCode::OK, resource),
         View::Me(me) => Ok(Json(me).into_response()),
         View::Placement(explanation) => Ok(Json(explanation).into_response()),
+        View::EphemeralPlacement(explanation) => Ok(Json(explanation).into_response()),
+        View::EphemeralPolicy(policy) => Ok(Json(policy).into_response()),
+        View::EphemeralQueue(summary) => Ok(Json(summary).into_response()),
         _ => Err(ErrorCode::Internal.into()),
     }
 }

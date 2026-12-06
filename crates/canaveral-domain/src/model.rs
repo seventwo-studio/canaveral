@@ -1,7 +1,8 @@
 use crate::{
-    ControlCaIssuer, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster, NodeDefaults,
-    NodeRoles, NodeTenancy, PasswordHash, PlacementHold, PlacementRequest, PublicControlCa,
-    PublicNodeIdentity, Verifier,
+    ControlCaIssuer, EphemeralAdmission, EphemeralPolicy, EphemeralPreemption, EphemeralRequest,
+    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster,
+    NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PlacementHold, PlacementRequest,
+    PublicControlCa, PublicNodeIdentity, Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -25,6 +26,8 @@ pub struct ProjectScope {
 pub enum Collection {
     Nodes,
     JoinTokens,
+    Ephemeral { project: ProjectScope },
+    EphemeralWaiting,
     Organisations,
     OrganisationMembers { organisation_id: Uuid },
     Projects { organisation_id: Uuid },
@@ -59,6 +62,8 @@ pub enum ProjectRole {
 pub enum KeyAction {
     #[serde(rename = "project:read")]
     ProjectRead,
+    #[serde(rename = "ephemeral:use")]
+    EphemeralUse,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -280,6 +285,7 @@ pub enum Resource {
     Node(Node),
     NodeDefaults(NodeDefaults),
     JoinToken(JoinToken),
+    Ephemeral(Box<EphemeralRequest>),
     Organisation(Organisation),
     OrganisationMember(OrganisationMember),
     Project(Project),
@@ -296,6 +302,7 @@ impl Resource {
             Self::Node(value) => value.version,
             Self::NodeDefaults(value) => value.version,
             Self::JoinToken(value) => value.version,
+            Self::Ephemeral(value) => value.version,
             Self::Organisation(value) => value.version,
             Self::OrganisationMember(value) => value.version,
             Self::Project(value) => value.version,
@@ -312,6 +319,7 @@ impl Resource {
             Self::Node(value) => value.version = version,
             Self::NodeDefaults(value) => value.version = version,
             Self::JoinToken(value) => value.version = version,
+            Self::Ephemeral(value) => value.version = version,
             Self::Organisation(value) => value.version = version,
             Self::OrganisationMember(value) => value.version = version,
             Self::Project(value) => value.version = version,
@@ -583,6 +591,54 @@ pub enum Mutation {
         expires_at: Timestamp,
     },
     SignOut,
+    SetEphemeralPolicy {
+        scope: EphemeralScope,
+        policy: EphemeralPolicy,
+    },
+    SubmitEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        spec: EphemeralSpec,
+    },
+    CancelEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+    },
+    AdmitEphemeral {
+        expected: EphemeralAdmission,
+        lease_id: Uuid,
+    },
+    ReadyEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        lease_id: Uuid,
+    },
+    RenewEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        deadline: Timestamp,
+    },
+    ReleaseEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+    },
+    ExpireEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+    },
+    NoticeEphemeralPreemption {
+        trigger: EphemeralPreemption,
+    },
+    FinishEphemeralPreemption {
+        project: ProjectScope,
+        request_id: Uuid,
+        lease_id: Uuid,
+    },
+    DestroyEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        lease_id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -693,6 +749,12 @@ errors! {
     BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),
     BudgetGpuMemoryExceeded => ("budget_gpu_memory_exceeded", 422, "Budget and headroom exceed node GPU memory"),
     InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
+    EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
+    EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
+    EphemeralQuota => ("ephemeral_quota", 409, "Ephemeral quota exceeded"),
+    EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
+    EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
+    EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
 }

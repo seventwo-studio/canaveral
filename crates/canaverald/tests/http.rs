@@ -813,7 +813,14 @@ impl Fixture {
             time(),
         )
         .await;
-        let key = key(&s, actors[0], primary, 70, vec![KeyAction::ProjectRead]).await;
+        let key = key(
+            &s,
+            actors[0],
+            primary,
+            70,
+            vec![KeyAction::ProjectRead, KeyAction::EphemeralUse],
+        )
+        .await;
         let lacking = self::key(&s, actors[0], primary, 71, vec![]).await;
         let other_key = self::key(&s, foreign.actor, other, 70, vec![KeyAction::ProjectRead]).await;
         auth.insert("expired_setup", Auth::setup(&expired_setup));
@@ -879,6 +886,139 @@ struct Case {
     version: Option<u64>,
 }
 
+fn ephemeral_spec() -> EphemeralSpec {
+    EphemeralSpec {
+        kind: EphemeralKind::LinuxSandbox,
+        image: "fixture:1".into(),
+        image_source: ImageSource::Installation,
+        architecture: std::env::consts::ARCH.into(),
+        workload_kind: WorkloadKind::General,
+        resources: Resources {
+            cpu_millicores: 1,
+            ..Default::default()
+        },
+        duration_seconds: 600,
+        access: BTreeSet::new(),
+        priority: 1,
+        preemptible: true,
+        queue_deadline: time() + 1800,
+    }
+}
+
+fn ephemeral_request_id(actor: &str) -> Uuid {
+    id(match actor {
+        "member" => 931,
+        "project_key" => 932,
+        "multi_org_member" => 933,
+        _ => 930,
+    })
+}
+
+async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
+    if !matches!(
+        operation,
+        "submitEphemeral"
+            | "getEphemeral"
+            | "explainEphemeral"
+            | "cancelEphemeral"
+            | "renewEphemeral"
+            | "releaseEphemeral"
+    ) {
+        return;
+    }
+    let View::Resource(Resource::Node(local)) =
+        f.s.read(Query {
+            actor: Actor::Internal,
+            at: time(),
+            kind: QueryKind::LocalNode { node_id: f.node },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing local node")
+    };
+    let node = NodeActor {
+        node_id: f.node,
+        incarnation: local.cluster.incarnation,
+    };
+    proposal(
+        &f.s,
+        f.operator,
+        Mutation::ConfigureNode {
+            node,
+            name: None,
+            tenancy: None,
+            roles: Some(NodeRoles {
+                control: true,
+                host: BTreeSet::from([HostRole::Vm]),
+            }),
+            budgets: Some(NodeBudgets {
+                ephemeral: Resources {
+                    cpu_millicores: 10,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        },
+        Some(local.version),
+        time(),
+    )
+    .await;
+    if operation == "submitEphemeral" {
+        return;
+    }
+    let token = f
+        .auth("project_owner")
+        .0
+        .as_deref()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    let owner = Actor::Session(verifier(CredentialKind::Session, token));
+    for role in ["project_owner", "member", "project_key", "multi_org_member"] {
+        proposal(
+            &f.s,
+            owner,
+            Mutation::SubmitEphemeral {
+                project: f.project,
+                request_id: ephemeral_request_id(role),
+                spec: ephemeral_spec(),
+            },
+            None,
+            time(),
+        )
+        .await;
+        if matches!(operation, "renewEphemeral" | "releaseEphemeral") {
+            let View::EphemeralAdmission(Some(expected)) =
+                f.s.read(Query {
+                    actor: Actor::Node(node),
+                    at: time(),
+                    kind: QueryKind::PlanEphemeralAdmission,
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+            else {
+                panic!("fixture could not place ephemeral")
+            };
+            proposal(
+                &f.s,
+                Actor::Node(node),
+                Mutation::AdmitEphemeral {
+                    expected,
+                    lease_id: Uuid::new_v4(),
+                },
+                None,
+                time(),
+            )
+            .await;
+        }
+    }
+}
+
 fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case {
     let mut ids = HashMap::from([
         ("nodeId", f.node),
@@ -889,6 +1029,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         ("projectMemberId", id(53)),
         ("keyId", id(70)),
         ("sessionId", Uuid::new_v4()),
+        ("requestId", ephemeral_request_id(actor)),
         (
             "joinTokenId",
             id(if actor == "operator_member" { 920 } else { 921 }),
@@ -968,6 +1109,11 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
             Some(
                 json!({"name": "New key", "actions": ["project:read"], "token": credential(CredentialKind::ProjectKey)}),
             )
+        }
+        "submitEphemeral" => Some(json!(ephemeral_spec())),
+        "renewEphemeral" => Some(json!({"deadline": time() + 4000})),
+        "setOrganisationEphemeralPolicy" | "setProjectEphemeralPolicy" => {
+            Some(json!(EphemeralPolicy::default()))
         }
         "editMe" => Some(json!({"displayName": "New name"})),
         "redeemSetup" => {
@@ -1385,6 +1531,7 @@ async fn tenant_matrix() {
                 }
             }
         }
+        seed_ephemeral_matrix(&f, name).await;
         let server = f.serve().await;
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes()).unwrap();
         let signup = if name == "redeemSetup" {
@@ -3742,5 +3889,67 @@ async fn edit_node_budget_refusal_matches_contract() {
         blocked.json()["decision"]["reason"],
         "node_tenancy_mismatch"
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ephemeral_http_hides_foreign_requests_and_reservations() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "releaseEphemeral").await;
+    let read_only_key = key(
+        &f.s,
+        Actor::Session(verifier(
+            CredentialKind::Session,
+            f.auth("project_owner")
+                .0
+                .as_deref()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap(),
+        )),
+        f.project,
+        934,
+        vec![KeyAction::ProjectRead],
+    )
+    .await;
+    let server = f.serve().await;
+    let list = format!("{}/ephemeral-requests", f.project_path());
+    let present = format!("{list}/{}", ephemeral_request_id("project_owner"));
+    let absent = format!("{list}/{}", id(999));
+    for auth in [
+        f.auth("foreign_organisation_owner"),
+        f.auth("foreign_project_key"),
+        &Auth::key(&read_only_key),
+    ] {
+        for suffix in ["", "/placement"] {
+            let denied = server
+                .send(Method::GET, &format!("{present}{suffix}"), auth, None, None)
+                .await;
+            let missing = server
+                .send(Method::GET, &format!("{absent}{suffix}"), auth, None, None)
+                .await;
+            denied.identical_missing(&missing);
+        }
+    }
+    let allowed = server
+        .send(Method::GET, &present, f.auth("project_key"), None, None)
+        .await;
+    allowed.assert_status(200);
+    let value = allowed.json();
+    assert_eq!(value["state"], "admitted");
+    assert!(value["lease"].get("node").is_none());
+    assert!(value.get("sequence").is_none());
+    assert!(value.get("submittedTurn").is_none());
+    let queue = server
+        .send(
+            Method::GET,
+            "/ephemeral-queue",
+            f.auth("operator"),
+            None,
+            None,
+        )
+        .await;
+    queue.assert_status(200);
+    assert_eq!(queue.json(), json!({"waiting": 0}));
     server.stop().await;
 }

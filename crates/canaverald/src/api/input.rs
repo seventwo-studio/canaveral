@@ -73,6 +73,9 @@ input!(ProjectMemberPut {
     organisation_member_id: Uuid,
     role: ProjectRole
 });
+input!(EphemeralRenew {
+    deadline: Timestamp
+});
 input!(KeyPut { name: String, actions: Vec<KeyAction>, token: String });
 input!(NodePatch {
     name: Option<String>,
@@ -206,6 +209,36 @@ pub(super) async fn mutation(
     };
     Ok(match (endpoint, method) {
         (Logout, &Method::DELETE) => Mutation::SignOut,
+        (EphemeralRequest, &Method::PUT) => Mutation::SubmitEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+            spec: body(request).await?,
+        },
+        (CancelEphemeral, &Method::PUT) => Mutation::CancelEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+        },
+        (RenewEphemeral, &Method::PUT) => Mutation::RenewEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+            deadline: body::<EphemeralRenew>(request).await?.deadline,
+        },
+        (ReleaseEphemeral, &Method::PUT) => Mutation::ReleaseEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+        },
+        (OrganisationEphemeralPolicy, &Method::PUT) => Mutation::SetEphemeralPolicy {
+            scope: EphemeralScope::Organisation {
+                organisation_id: ids.organisation()?,
+            },
+            policy: body(request).await?,
+        },
+        (ProjectEphemeralPolicy, &Method::PUT) => Mutation::SetEphemeralPolicy {
+            scope: EphemeralScope::Project {
+                project: ids.project()?,
+            },
+            policy: body(request).await?,
+        },
         (RemoveNode, &Method::DELETE) => {
             let RemoveQuery { force } =
                 serde_urlencoded::from_str(request.uri().query().unwrap_or_default())

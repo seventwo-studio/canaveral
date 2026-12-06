@@ -24,6 +24,16 @@ impl Resource {
             }
             Self::NodeDefaults(value) => serde_json::to_value(value),
             Self::JoinToken(value) => serde_json::to_value(value),
+            Self::Ephemeral(value) => {
+                let mut body = serde_json::to_value(value)?;
+                let object = body.as_object_mut().expect("ephemeral request object");
+                object.remove("sequence");
+                object.remove("submittedTurn");
+                if let Some(lease) = object.get_mut("lease").and_then(Value::as_object_mut) {
+                    lease.remove("node");
+                }
+                Ok(body)
+            }
             Self::Organisation(value) => {
                 serde_json::to_value(OrganisationProjection::from(value.clone()))
             }
@@ -171,6 +181,8 @@ impl From<Object> for WireSubject {
         let kind = match object.collection {
             Collection::Nodes => "node",
             Collection::JoinTokens => "join_token",
+            Collection::Ephemeral { .. } => "ephemeral",
+            Collection::EphemeralWaiting => unreachable!("internal queue row has no watch subject"),
             Collection::Organisations => "organisation",
             Collection::OrganisationMembers { .. } => "organisation_member",
             Collection::Projects { .. } => "project",

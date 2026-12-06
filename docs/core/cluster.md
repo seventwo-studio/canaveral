@@ -203,16 +203,15 @@ issuance before custody was transferred.
 This slice covers identity, roles, budgets, placement and reservation accounting.
 Liveness, leases, promises, loss, fencing, failover execution, recovery,
 maintenance, mesh behavior, certificate signing and private material are
-outside this contract. Project quotas, queuing and preemption
-remain separate.
+outside this contract. [The ephemeral queue](ephemeral.md) uses the same
+placement and capacity ledger.
 
 Inventory reports can show separate GPU and host memory figures. The hardware
 package must settle how shared physical memory is reported on unified-memory
 hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
-The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 9. Raft format 6 identifies
-the combined scheduler and enrolment state. The store rejects both parent
-formats and older prototypes at open.
+The core writes command envelope version 2 and outcome envelope version 1.
+SQLite schema and state format are both 10. Raft format 7 includes the
+ephemeral queue and leases. The store rejects earlier prototypes at open.
 For development, use a fresh state directory.

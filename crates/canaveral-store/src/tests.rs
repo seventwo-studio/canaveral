@@ -399,6 +399,7 @@ async fn foreign_or_newer_store_refused() {
         (6, 3),
         (7, 4),
         (8, 5),
+        (9, 6),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -413,7 +414,7 @@ async fn foreign_or_newer_store_refused() {
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
             Some(OpenError::UnsupportedRaftFormat {
                 found,
-                supported: 6
+                supported: 7
             }),
             "schema {schema}, Raft format {found}"
         );
@@ -1348,5 +1349,180 @@ async fn plan_placement_loads_full_sqlite_snapshot() {
         "SQLite PlanPlacement, 1000 nodes and 100000 reservations, 3 reads: {:?}",
         start.elapsed()
     );
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ephemeral_queue_and_lease_survive_sqlite_restart() {
+    use canaveral_domain::{
+        Collection, EphemeralKind, EphemeralSpec, EphemeralState, ImageSource, NodeActor,
+        NodeBudgets, Object, Resources, WorkloadKind,
+    };
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    bootstrap(&store).await;
+    let node = NodeActor {
+        node_id: store.identity().node_id,
+        incarnation: 1,
+    };
+    let project = ProjectScope {
+        organisation_id: Uuid::from_u128(101),
+        project_id: Uuid::from_u128(102),
+    };
+    let request_id = Uuid::from_u128(103);
+    let lease_id = Uuid::from_u128(104);
+    let cpu = Resources {
+        cpu_millicores: 100,
+        ..Resources::default()
+    };
+    let setup = [
+        (
+            Some(1),
+            Mutation::ConfigureNode {
+                node,
+                name: None,
+                roles: None,
+                tenancy: None,
+                budgets: Some(NodeBudgets {
+                    ephemeral: cpu,
+                    ..NodeBudgets::default()
+                }),
+            },
+        ),
+        (
+            None,
+            Mutation::CreateOrganisation {
+                organisation_id: project.organisation_id,
+                name: "Fixture organisation".into(),
+                first_owner_id: Uuid::from_u128(105),
+                setup: None,
+            },
+        ),
+        (
+            None,
+            Mutation::CreateProject {
+                project,
+                name: "Fixture project".into(),
+                first_owner_id: Uuid::from_u128(106),
+            },
+        ),
+        (
+            None,
+            Mutation::SubmitEphemeral {
+                project,
+                request_id,
+                spec: EphemeralSpec {
+                    kind: EphemeralKind::LinuxSandbox,
+                    image: "fixture:1".into(),
+                    image_source: ImageSource::Installation,
+                    architecture: "aarch64".into(),
+                    workload_kind: WorkloadKind::General,
+                    resources: cpu,
+                    duration_seconds: 10,
+                    access: Default::default(),
+                    priority: 1,
+                    preemptible: true,
+                    queue_deadline: AT + 50,
+                },
+            },
+        ),
+    ];
+    for (i, (version, mutation)) in setup.into_iter().enumerate() {
+        let outcome = store
+            .propose(command(operator(), i as u64 + 10, version, mutation))
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, Outcome::V1(Applied::Resource(_))),
+            "{outcome:?}"
+        );
+    }
+    store.shutdown().await.unwrap();
+
+    let store = SqliteStore::open(&path, OpenOptions::default())
+        .await
+        .unwrap();
+    let View::EphemeralAdmission(Some(expected)) = store
+        .read(Query {
+            actor: Actor::Node(node),
+            at: AT,
+            kind: QueryKind::PlanEphemeralAdmission,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("waiting request was not restored")
+    };
+    assert_eq!(
+        (expected.project, expected.request_id),
+        (project, request_id)
+    );
+    let admit = command(
+        Actor::Node(node),
+        20,
+        None,
+        Mutation::AdmitEphemeral { expected, lease_id },
+    );
+    let outcome = store.propose(admit.clone()).await.unwrap();
+    assert!(
+        matches!(outcome, Outcome::V1(Applied::Resource(Resource::Ephemeral(ref value)))
+        if value.state == EphemeralState::Admitted && value.lease.is_some_and(|lease| lease.id == lease_id))
+    );
+    store.shutdown().await.unwrap();
+
+    let store = SqliteStore::open(&path, OpenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(store.propose(admit).await.unwrap(), outcome);
+    for (actor, mutation) in [
+        (
+            operator(),
+            Mutation::ReleaseEphemeral {
+                project,
+                request_id,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::DestroyEphemeral {
+                project,
+                request_id,
+                lease_id,
+            },
+        ),
+    ] {
+        let outcome = store
+            .propose(command(actor, 30, None, mutation))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)))
+            ),
+            "{outcome:?}"
+        );
+    }
+    let View::Resource(Resource::Ephemeral(request)) = store
+        .read(Query {
+            actor: operator(),
+            at: AT,
+            kind: QueryKind::Get(Subject::Object(Object {
+                collection: Collection::Ephemeral { project },
+                id: request_id,
+            })),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing request")
+    };
+    assert_eq!(request.state, EphemeralState::Destroyed);
     store.shutdown().await.unwrap();
 }

@@ -1,7 +1,9 @@
 use super::*;
 
 mod cluster;
-pub(super) use cluster::{cluster_guard, current_node, node_defaults, node_ledger};
+pub(super) use cluster::{
+    cluster_guard, current_node, ephemeral_assign, ephemeral_unassign, node_defaults, node_ledger,
+};
 
 pub(super) struct Access {
     pub action: Action,
@@ -25,11 +27,11 @@ impl Plan {
         }
     }
 
-    fn put(&mut self, key: RecordKey, row: Record) {
+    pub(super) fn put(&mut self, key: RecordKey, row: Record) {
         self.writes.push((key, row));
     }
 
-    fn upsert(&mut self, subject: Subject, value: Resource) {
+    pub(super) fn upsert(&mut self, subject: Subject, value: Resource) {
         self.put(RecordKey::Subject(subject), Record::Resource(value.clone()));
         if !matches!(subject, Subject::Account(_)) {
             self.events
@@ -107,6 +109,58 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
             Target::Object(obj(Collection::Nodes, node_id)),
             &[node_id],
         ),
+        SetEphemeralPolicy { scope, .. } => match scope {
+            EphemeralScope::Organisation { organisation_id } => (
+                SET_ORG_EPHEMERAL_POLICY,
+                Target::Organisation(organisation_id),
+                &[organisation_id],
+            ),
+            EphemeralScope::Project { project } => (
+                SET_PROJECT_EPHEMERAL_POLICY,
+                Target::Project(project),
+                &[project.organisation_id, project.project_id],
+            ),
+        },
+        SubmitEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            SUBMIT_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        CancelEphemeral {
+            project,
+            request_id,
+        } => (
+            CANCEL_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        RenewEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            RENEW_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        ReleaseEphemeral {
+            project,
+            request_id,
+        } => (
+            RELEASE_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        AdmitEphemeral { .. }
+        | ReadyEphemeral { .. }
+        | ExpireEphemeral { .. }
+        | NoticeEphemeralPreemption { .. }
+        | FinishEphemeralPreemption { .. }
+        | DestroyEphemeral { .. } => return Ok(cluster::internal_access("ephemeral", Uuid::nil())),
         CreateOrganisation {
             organisation_id, ..
         } => (
@@ -651,7 +705,7 @@ pub(super) fn prepare(
             verifier,
         } => {
             name(new_name)?;
-            if actions.len() > 1 {
+            if actions.len() > 2 || matches!(actions.as_slice(), [left, right] if left == right) {
                 return Err(ErrorCode::InvalidRequest.into());
             }
             required(reader, project_object(*project))?;
@@ -767,6 +821,19 @@ pub(super) fn prepare(
                 },
             );
             Ok(plan)
+        }
+        mutation
+            if ephemeral::internal_command(mutation)
+                || matches!(
+                    mutation,
+                    Mutation::SetEphemeralPolicy { .. }
+                        | Mutation::SubmitEphemeral { .. }
+                        | Mutation::CancelEphemeral { .. }
+                        | Mutation::RenewEphemeral { .. }
+                        | Mutation::ReleaseEphemeral { .. }
+                ) =>
+        {
+            ephemeral::prepare(reader, identity, command)
         }
         mutation => cluster::prepare(reader, identity, command, mutation),
     }
@@ -1269,6 +1336,10 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
         }
         Resource::Project(project) => {
             let scope = project.project;
+            let usage = ephemeral::usage(reader, EphemeralScope::Project { project: scope })?;
+            if usage.waiting.count != 0 || usage.held.count != 0 {
+                return Err(ErrorCode::ParentNotEmpty.into());
+            }
             if any_object(
                 reader,
                 Collection::ProjectKeys { project: scope },

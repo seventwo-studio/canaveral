@@ -2,6 +2,7 @@ use crate::{routes::*, *};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod ephemeral;
 mod maintenance;
 mod mutation;
 pub use maintenance::{
@@ -16,6 +17,11 @@ use mutation::{mutation_access, prepare, Plan};
 pub enum RecordKey {
     CapacityLedger(Uuid),
     AssignmentNode(Uuid),
+    EphemeralAssignment(Uuid),
+    EphemeralPolicy(EphemeralScope),
+    EphemeralUsage(EphemeralScope),
+    EphemeralService(EphemeralScope),
+    EphemeralQueue,
     NodeDefaults,
     JoinVerifier(Verifier),
     JoinBinding(Uuid),
@@ -52,6 +58,7 @@ pub enum ReceiptPrincipal {
     Account(Uuid),
     Session(Verifier),
     Setup(Verifier),
+    ProjectKey(Verifier),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -77,6 +84,11 @@ pub struct SetupRecord {
 pub enum Record {
     CapacityLedger(CapacityLedger),
     AssignmentNode(Uuid),
+    EphemeralObject(Object),
+    EphemeralPolicy(EphemeralPolicy),
+    EphemeralUsage(EphemeralUsage),
+    EphemeralService(ephemeral::Service),
+    EphemeralQueue(ephemeral::Queue),
     JoinBinding(Node),
     Resource(Resource),
     Tombstone,
@@ -187,9 +199,19 @@ enum Identity {
     Join(Verifier),
     Revoked,
     Internal,
-    Setup { verifier: Verifier, usable: bool },
-    Person { account: Uuid, operator: bool },
-    Key { object: Object, read: bool },
+    Setup {
+        verifier: Verifier,
+        usable: bool,
+    },
+    Person {
+        account: Uuid,
+        operator: bool,
+    },
+    Key {
+        object: Object,
+        read: bool,
+        ephemeral_use: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -208,19 +230,21 @@ fn obj(collection: Collection, id: Uuid) -> Object {
 impl Collection {
     pub fn organisation(self) -> Option<Uuid> {
         match self {
-            Self::Nodes | Self::Organisations | Self::JoinTokens => None,
+            Self::Nodes | Self::Organisations | Self::JoinTokens | Self::EphemeralWaiting => None,
             Self::OrganisationMembers { organisation_id }
             | Self::Projects { organisation_id }
             | Self::SetupCredentials { organisation_id } => Some(organisation_id),
-            Self::ProjectMembers { project } | Self::ProjectKeys { project } => {
-                Some(project.organisation_id)
-            }
+            Self::ProjectMembers { project }
+            | Self::ProjectKeys { project }
+            | Self::Ephemeral { project } => Some(project.organisation_id),
         }
     }
 
     pub fn project(self) -> Option<ProjectScope> {
         match self {
-            Self::ProjectMembers { project } | Self::ProjectKeys { project } => Some(project),
+            Self::ProjectMembers { project }
+            | Self::ProjectKeys { project }
+            | Self::Ephemeral { project } => Some(project),
             _ => None,
         }
     }
@@ -237,6 +261,8 @@ impl Collection {
 
     fn read_action(self) -> Action {
         match self {
+            Self::Ephemeral { .. } => GET_EPHEMERAL,
+            Self::EphemeralWaiting => return Action::Internal,
             Self::Nodes => GET_NODE,
             Self::JoinTokens => LIST_JOIN_TOKENS,
             Self::Organisations => GET_ORGANISATION,
@@ -251,6 +277,8 @@ impl Collection {
 
     fn list_action(self) -> Action {
         match self {
+            Self::Ephemeral { .. } => LIST_EPHEMERAL,
+            Self::EphemeralWaiting => return Action::Internal,
             Self::Nodes => LIST_NODES,
             Self::JoinTokens => LIST_JOIN_TOKENS,
             Self::Organisations => LIST_ORGANISATIONS,
@@ -391,6 +419,7 @@ fn identify(reader: &impl Reader, actor: Actor, at: Timestamp) -> StorageResult<
                         Identity::Key {
                             object,
                             read: key.actions.contains(&KeyAction::ProjectRead),
+                            ephemeral_use: key.actions.contains(&KeyAction::EphemeralUse),
                         }
                     }
                 }
@@ -485,7 +514,11 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
         Identity::Revoked => Principal::RevokedSession,
         Identity::Internal => Principal::Internal,
         Identity::Setup { usable, .. } => Principal::Setup { usable },
-        Identity::Key { object, read } => {
+        Identity::Key {
+            object,
+            read,
+            ephemeral_use,
+        } => {
             let in_project = project.is_some() && project == object.collection.project();
             visible |= in_project
                 && read
@@ -500,6 +533,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
             Principal::ProjectKey {
                 in_project,
                 project_read: read,
+                ephemeral_use,
             }
         }
         Identity::Person { account, operator } => {
@@ -556,7 +590,10 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::ProjectKeys { .. } => {
                                     project_role == Some(ProjectRole::Owner)
                                 }
-                                Collection::Nodes | Collection::JoinTokens => false,
+                                Collection::Ephemeral { .. } => project_role.is_some(),
+                                Collection::Nodes
+                                | Collection::JoinTokens
+                                | Collection::EphemeralWaiting => false,
                             },
                             _ => false,
                         };
@@ -623,6 +660,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }
         _ => {}
     }
+    ephemeral::guard(tx, identity, &command.mutation)?;
     let binding_replay = mutation::cluster_guard(tx, identity, command)?;
     if access.method != Some("INTERNAL")
         && !matches!(command.mutation, Mutation::ReportInventory { .. })
@@ -663,7 +701,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                         if matches!(
                             command.mutation,
                             Mutation::Assign { .. } | Mutation::Unassign { .. }
-                        ) =>
+                        ) || ephemeral::internal_command(&command.mutation) =>
                     {
                         ReceiptPrincipal::Scheduler(node)
                     }
@@ -671,6 +709,17 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                     Identity::Join(verifier) => ReceiptPrincipal::Join(verifier),
                     _ => return Err(ErrorCode::Unauthenticated.into()),
                 },
+                method: method.to_owned(),
+                path: access.path,
+                operation_id: operation.id,
+            })
+        }
+        (Some(method), Identity::Key { .. }, Some(operation)) => {
+            let Actor::ProjectKey(verifier) = command.actor else {
+                return Err(StoreError::Corrupt.into());
+            };
+            Some(ReceiptKey {
+                principal: ReceiptPrincipal::ProjectKey(verifier),
                 method: method.to_owned(),
                 path: access.path,
                 operation_id: operation.id,
@@ -908,6 +957,26 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 nodes,
             }
         }
+        QueryKind::EphemeralPolicy(scope) => ephemeral::read_policy(reader, identity, scope)?,
+        QueryKind::EphemeralQueue => {
+            check(
+                reader,
+                identity,
+                GET_EPHEMERAL_QUEUE.action(),
+                Target::Installation,
+            )?;
+            View::EphemeralQueue(EphemeralQueueSummary {
+                waiting: ephemeral::queue(reader)?.waiting,
+            })
+        }
+        QueryKind::ExplainEphemeral {
+            project,
+            request_id,
+        } => ephemeral::explain(reader, identity, at, project, request_id)?,
+        QueryKind::PlanEphemeralAdmission => {
+            scheduler_control(reader, identity)?;
+            View::EphemeralAdmission(ephemeral::choose(reader, at)?)
+        }
         QueryKind::NodeDefaults => {
             check(
                 reader,
@@ -1071,7 +1140,9 @@ fn list(
 
     let watch = match collection {
         Collection::Nodes => Some(WatchScope::Installation),
-        Collection::JoinTokens => None,
+        Collection::JoinTokens | Collection::EphemeralWaiting | Collection::Ephemeral { .. } => {
+            None
+        }
         Collection::Organisations
             if matches!(identity, Identity::Person { operator: true, .. }) =>
         {
