@@ -138,6 +138,9 @@ paths:
         - {in: query, name: memoryBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
         - {in: query, name: diskBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
         - {in: query, name: gpuMemoryBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
+        - {in: query, name: organisationId, schema: {$ref: "#/components/schemas/Id"}}
+        - {in: query, name: workloadKind, schema: {enum: [general, macos_guest, ios_simulator], default: general}}
+        - {in: query, name: preemptible, schema: {type: boolean, default: false}}
         - {in: query, name: failover, schema: {type: boolean, default: false}, description: Simulate an eligible permanent failover.}
         - {in: query, name: requiredNode, schema: {$ref: '#/components/schemas/Id'}}
         - in: query
@@ -2240,14 +2243,15 @@ components:
             type: "string"
             minLength: 1
             maxLength: 2048
+    NodeState:
+      type: string
+      enum: ["joining","active","removed"]
     NodeCluster:
       type: "object"
       additionalProperties: false
-      required: ["state","incarnation","roles","budgets","identity","controlCa","joinedAt","updatedAt","ledgerRevision","overCommitted","placement"]
+      required: ["state","incarnation","roles","budgets","identity","controlCa","joinedAt","updatedAt","ledgerRevision","overCommitted","placement","tenancy"]
       properties:
-        state:
-          type: "string"
-          enum: ["joining","active","removed"]
+        state: {$ref: "#/components/schemas/NodeState"}
         incarnation: {"$ref":"#/components/schemas/Version"}
         roles: {"$ref":"#/components/schemas/NodeRoles"}
         budgets: {"$ref":"#/components/schemas/NodeBudgets"}
@@ -2268,6 +2272,20 @@ components:
           properties:
             fenced: {type: boolean}
             draining: {type: boolean}
+        tenancy: {$ref: "#/components/schemas/NodeTenancy"}
+    NodeTenancy:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: {const: shared}
+        - type: object
+          additionalProperties: false
+          required: [kind, organisationId]
+          properties:
+            kind: {const: dedicated}
+            organisationId: {$ref: "#/components/schemas/Id"}
     NodePatch:
       type: "object"
       additionalProperties: false
@@ -2276,6 +2294,7 @@ components:
         name: {"$ref":"#/components/schemas/Name"}
         roles: {"$ref":"#/components/schemas/NodeRoles"}
         budgets: {"$ref":"#/components/schemas/NodeBudgets"}
+        tenancy: {$ref: "#/components/schemas/NodeTenancy"}
       minProperties: 1
     NodeDefaults:
       type: "object"
@@ -2403,6 +2422,11 @@ components:
         - node_excluded
         - node_fenced
         - node_draining
+        - node_over_committed
+        - node_tenancy_mismatch
+        - platform_mismatch
+        - macos_guest_limit
+        - preemption_required
         - no_role
         - architecture_mismatch
         - insufficient_cpu
@@ -2447,7 +2471,10 @@ components:
           required: [kind, reason]
           properties:
             kind: {const: blocked}
-            reason: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved]}
+            preemption:
+              description: Minimum resource shortfall that preemptible reservations could free. The scheduler has not selected or stopped any workloads.
+              $ref: '#/components/schemas/ResourceAmounts'
+            reason: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, node_over_committed, node_tenancy_mismatch, platform_mismatch, macos_guest_limit, preemption_required, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved]}
     PlacementExplanation:
       type: object
       additionalProperties: false
@@ -2469,7 +2496,7 @@ components:
         - {$ref: '#/components/schemas/Problem'}
         - properties:
             status: {const: 409}
-            code: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved]}
+            code: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, node_over_committed, node_tenancy_mismatch, platform_mismatch, macos_guest_limit, preemption_required, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved]}
     Problem:
       type: object
       additionalProperties: false

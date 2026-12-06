@@ -260,6 +260,7 @@ fn samples() -> Golden {
         (
             Actor::Session(verifier),
             Mutation::ConfigureNode {
+                tenancy: None,
                 node,
                 name: None,
                 roles: Some(roles.clone()),
@@ -329,6 +330,9 @@ fn samples() -> Golden {
                 expected_revision: 1,
                 workload_id: id,
                 request: PlacementRequest {
+                    organisation_id: Some(id),
+                    workload_kind: WorkloadKind::General,
+                    preemptible: false,
                     bucket: Bucket::Permanent,
                     architecture: "aarch64".into(),
                     role: HostRole::Vm,

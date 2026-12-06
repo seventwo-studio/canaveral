@@ -574,6 +574,11 @@ struct PlacementParameters {
     #[serde(default)]
     failover: bool,
     required_node: Option<Uuid>,
+    organisation_id: Option<Uuid>,
+    #[serde(default)]
+    workload_kind: WorkloadKind,
+    #[serde(default)]
+    preemptible: bool,
     excluded_nodes: Option<String>,
 }
 
@@ -600,6 +605,9 @@ fn placement_request(query: Option<&str>) -> ApiResult<PlacementRequest> {
         },
         failover: params.failover,
         required_node: params.required_node,
+        organisation_id: params.organisation_id,
+        workload_kind: params.workload_kind,
+        preemptible: params.preemptible,
         excluded_nodes,
     })
 }

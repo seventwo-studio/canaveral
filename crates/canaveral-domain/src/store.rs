@@ -122,6 +122,9 @@ pub enum QueryKind {
         workload_id: Uuid,
         request: crate::PlacementRequest,
     },
+    AssignmentNode {
+        workload_id: Uuid,
+    },
     CapacityLedger {
         node: crate::NodeActor,
     },
@@ -164,6 +167,7 @@ pub enum View {
     CapacityLedger(crate::CapacityLedger),
     Placement(crate::PlacementExplanation),
     PlacementDecision(crate::PlacementDecision),
+    AssignmentNode(Option<crate::NodeActor>),
     LocalInstallationStatus {
         name: String,
         setup_active: bool,

@@ -21,8 +21,9 @@ produce an empty outcome. A report cannot change platform or architecture.
 Roles are control intent and a set of phase 1 host capabilities. The
 membership package turns intent into actual membership. The domain refuses
 to remove or demote the last active node with control intent. Join tokens cannot put active nodes back into joining. Returning nodes under D32 belong to recovery, where they prove identity, confirm what they run, advance incarnation, and get a new mesh key. Removal requires an
-empty capacity ledger unless forced. Force retains outstanding reservations
-for explicit release. Re-enrolment requires those reservations to be cleared.
+empty capacity ledger unless forced. Forced removal retains outstanding
+reservations until the control plane confirms fencing or the workload stops.
+Re-enrolment requires those reservations to be cleared.
 
 The installation-wide defaults are a singleton. An operator can revise them
 with If-Match. New enrolments take their budgets from these defaults, and
@@ -69,8 +70,8 @@ invalid-credentials response. A valid claim can separately fail due to
 incarnation, control-role, reservation, or inventory and budget constraints.
 Public identity fields and revisions are durable. Signing, private keys,
 trust distribution and mesh behavior belong to the transport and mesh
-packages. The public HTTP API exposes only operator configuration, token
-management and node records.
+packages. The public HTTP API exposes operator configuration, token
+management, node records and placement previews.
 
 ## Capacity ledger
 
@@ -80,7 +81,7 @@ management and node records.
 | Budgets | Permanent, ephemeral and headroom together must fit reported capacity. A 422 problem points to the budget and carries a dimension-specific code. An explicit failover reserve must fit within ephemeral budget. |
 | Admission | A cluster-wide assignment can hold a reservation on one node at a time. Dropping a host role with live reservations is refused. A reservation requires an active node, matching architecture and the requested host role. It uses a cluster-wide assignment UUID, separate from a tenant-scoped workload ID. The expected ledger revision is compared before writing. |
 | Assign | An active control node supplies the request and target revision. Only a permanent failover can charge the configured failover reserve, and only for the part that exceeds free permanent budget. The borrowed part consumes ephemeral capacity. |
-| Reduction | Lowering a budget or reporting lower physical capacity can put the ledger over commitment. Existing allocations remain. New reservations are refused until usage fits. |
+| Reduction | Lowering a budget or reporting lower physical capacity can put the ledger over commitment. Existing allocations remain. New reservations return `node_over_committed` until usage fits. |
 | Unassign | After confirmed stop or fencing, an active control node releases the allocation. Releasing an absent allocation at the current revision is a no-op. |
 
 The ledger and node summary update in the same transaction. The internal
@@ -96,24 +97,34 @@ reservation guards, and the ledger's bounds across mixed updates.
 whether the workload already has an assignment. The pure `place` function
 uses no clock or I/O. It picks a node that can use only its own bucket
 before a node that must borrow from the failover reserve, then the lowest
-UUID in byte order. If no node fits, the lowest UUID's reason is the overall
-reason. An empty snapshot reports `no_eligible_node`.
+UUID in byte order. If no node fits, report the reason from the candidate
+that got furthest through request filters, lifecycle and holds, role checks,
+then capacity. The lowest UUID breaks ties. An empty snapshot reports
+`no_eligible_node`.
 
 `PlanPlacement` reads the assignment index and node ledgers in one snapshot
 for a current active control node. `Assign` validates the target incarnation
 and exact ledger revision, reruns the same admission checks, and updates the
 assignment index and ledger in one transaction. `SetPlacementHold` advances the
-revision when a control node changes the fencing or draining flags. Removal,
-role and budget changes, and reports that change physical capacity also
-invalidate earlier revisions. A hold or lower capacity stops new admissions
-without touching existing reservations.
+revision when a control node changes the fencing or draining flags. A fenced
+hold records confirmed exclusion and clears the node's reservations and
+assignment indexes atomically, including after forced removal. Removing a
+node does not establish exclusion. A draining hold preserves reservations.
+Role, tenancy and budget changes and reports that change physical capacity
+also invalidate earlier revisions.
 
 The reserve caps what a failover can borrow from currently free ephemeral
-budget. Ordinary ephemeral requests can use that budget while free.
-Placement leaves existing allocations in place. The recovery package must
-confirm storage and network exclusion before requesting failover and must
-confirm stop or fencing before releasing the old reservation. Preemption
-and the choice of usable data copies belong to later packages.
+budget. Ephemeral reservations record whether they are preemptible. A
+failover that would fit after preemption returns `preemption_required` and
+the minimum resource shortfall that preemptible reservations could free.
+The scheduler does not select or stop workloads. The recovery package
+confirms storage and network exclusion before requesting failover.
+
+A dedicated node admits only workloads naming its organisation. A shared
+node accepts general workloads. iOS simulators require a Mac dedicated to
+their organisation, and macOS guests require a Mac with fewer than two
+macOS guest reservations. The container driver remains responsible for
+running containers inside their organisation's VM on shared nodes.
 
 Operators can use `GET /placement` to preview a hypothetical request. The
 response contains the placement decision and each node's result in UUID
@@ -125,11 +136,26 @@ receipts for five minutes of committed time. An authorised retry replays the
 original outcome while its receipt remains. A separate FIFO prunes up to 32
 expired scheduler receipts per apply,
 independently of the 24-hour ordinary queue. An expired receipt may still
-replay until pruned. After the window, the caller reconciles from current state
-and uses a fresh operation ID for a new attempt. Pruning leaves reservations
-intact, and the target revision and assignment index prevent old successful
-operations from mutating a newer allocation. Other command quotas and windows
-keep their foundation values.
+replay until pruned. After the window, an active control node can use
+`AssignmentNode` to look up a workload's current node and incarnation before
+using a fresh operation ID. Pruning leaves reservations intact. A previously
+rejected attempt can succeed if retried after pruning at an unchanged
+revision. For example, an assignment blocked by a reservation on another
+node can succeed once that reservation is released. Other command quotas
+and windows keep their foundation values.
+
+### Open placement decisions
+
+The owner has yet to decide whether non-preemptible ephemeral environments
+may occupy the failover reserve. Today they may use it while it is free and
+keep their allocation until the deadline. The alternative caps their usage
+at the ephemeral budget minus the reserve. One admission function implements
+both readings, with the shared policy selected today.
+
+Borrowed charges stay on the ledger until release. The architecture leaves
+open whether to transfer an existing charge back to permanent budget when
+space frees up. It also leaves open whether to spread replicas automatically.
+Placement keeps its deterministic order and explicit exclusion list.
 
 ## Certificate authority custody
 
@@ -169,6 +195,6 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The scheduler prototype writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 7. Raft format 4 identifies
+version 1. SQLite schema and state format are both 8. Raft format 5 identifies
 the scheduler's persisted values. The store rejects older prototypes at open.
 For development, use a fresh state directory.

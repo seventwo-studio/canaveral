@@ -60,15 +60,26 @@ fn deref(schema: &Value) -> &Value {
     }
 }
 
-const CONTRACT_ROUTES_NOT_YET_SERVED: &[(&str, &str)] = &[
-    ("DELETE", "/nodes/{nodeId}"),
-    ("PATCH", "/nodes/{nodeId}/identity"),
-    ("GET", "/installation/node-defaults"),
-    ("PATCH", "/installation/node-defaults"),
-    ("GET", "/join-tokens"),
-    ("PUT", "/join-tokens/{joinTokenId}"),
-    ("DELETE", "/join-tokens/{joinTokenId}"),
-];
+fn uncovered_operations() -> &'static BTreeSet<String> {
+    static OPERATIONS: OnceLock<BTreeSet<String>> = OnceLock::new();
+    OPERATIONS.get_or_init(|| {
+        let map: Value =
+            serde_yaml_ng::from_str(include_str!("../../../script/core/coverage.yaml")).unwrap();
+        map.get("uncovered")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                entry["capability"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("api:")
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    })
+}
 
 fn operations() -> impl Iterator<Item = (&'static str, &'static str, &'static Value)> {
     contract()["paths"]
@@ -976,10 +987,13 @@ async fn openapi_conformance() {
         .iter()
         .map(|(method, path)| ((*method).to_owned(), *path))
         .collect();
-    let pending: BTreeSet<_> = CONTRACT_ROUTES_NOT_YET_SERVED
-        .iter()
-        .map(|(method, path)| ((*method).to_owned(), *path))
+    let pending: BTreeSet<_> = operations()
+        .filter(|(_, _, operation)| {
+            uncovered_operations().contains(operation["operationId"].as_str().unwrap())
+        })
+        .map(|(method, path, _)| (method.to_ascii_uppercase(), path))
         .collect();
+    assert_eq!(pending.len(), uncovered_operations().len());
     assert!(router.is_disjoint(&pending));
     assert_eq!(openapi, router.union(&pending).cloned().collect());
     let domain: BTreeSet<_> = HTTP_ROUTES
@@ -1023,6 +1037,210 @@ async fn openapi_conformance() {
         )
         .await
         .code(ErrorCode::OperationConflict);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn adapter_rejections_match_openapi() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let op = f.auth("operator");
+    let path = "/installation";
+
+    let unsupported = collect(server.request(Method::POST, path, op).send().await.unwrap()).await;
+    unsupported.code(ErrorCode::MethodNotAllowed);
+    assert_eq!(
+        unsupported.headers["content-type"],
+        "application/problem+json"
+    );
+    check_schema(
+        "unsupported method".to_owned(),
+        &contract()["components"]["responses"]["Problem405"]["content"]["application/problem+json"]
+            ["schema"],
+        &unsupported.json(),
+    );
+
+    for (content_type, body, code) in [
+        (
+            "text/plain",
+            "{}".to_owned(),
+            ErrorCode::UnsupportedMediaType,
+        ),
+        (
+            "application/json",
+            "{".repeat(17 * 1024),
+            ErrorCode::PayloadTooLarge,
+        ),
+        (
+            "application/json",
+            "{".to_owned(),
+            ErrorCode::InvalidRequest,
+        ),
+    ] {
+        let method = Method::PATCH;
+        let request = server
+            .request(method.clone(), path, op)
+            .header("Operation-Id", Uuid::new_v4().to_string())
+            .header("If-Match", "\"1\"")
+            .header("Content-Type", content_type)
+            .body(body);
+        server.checked(request, method, path).await.code(code);
+    }
+    server
+        .send(Method::GET, "/watch?scope=installation", op, None, None)
+        .await
+        .code(ErrorCode::UpgradeRequired);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn store_failures_match_openapi() {
+    let f = Fixture::build().await;
+    for (failure, code) in [
+        (StoreError::Corrupt, ErrorCode::Internal),
+        (StoreError::Unavailable, ErrorCode::Unavailable),
+    ] {
+        let server = Server::start_with(
+            Arc::new(ObservedStore {
+                installation_error: Some(failure),
+                ..ObservedStore::new(&f)
+            }),
+            ListenConfig {
+                bind: ([127, 0, 0, 1], 0).into(),
+                ..ListenConfig::default()
+            },
+        )
+        .await;
+        server
+            .send(Method::GET, "/installation", f.auth("operator"), None, None)
+            .await
+            .code(code);
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn nonempty_parent_and_last_owner_conflicts_match_openapi() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let owner = f.auth("organisation_owner");
+    for (path, code) in [
+        (f.project_path(), ErrorCode::ParentNotEmpty),
+        (
+            format!("/organisations/{}/members/{}", f.org, id(1)),
+            ErrorCode::LastOwner,
+        ),
+    ] {
+        let current = server.send(Method::GET, &path, owner, None, None).await;
+        current.assert_status(200);
+        let version = current.headers["etag"]
+            .to_str()
+            .unwrap()
+            .trim_matches('"')
+            .parse()
+            .unwrap();
+        server
+            .send(Method::DELETE, &path, owner, None, Some(version))
+            .await
+            .code(code);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn membership_fanout_boundary_rejects_without_partial_rename() {
+    let f = Fixture::build().await;
+    let org = id(19);
+    let owner = organisation(&f.s, f.operator, org, id(1)).await;
+    let mut at = time();
+    let mut auth = owner.auth;
+    let mut actor = owner.actor;
+    let mut account_version = 1;
+    let server = f.serve().await;
+    for count in 1..=PHASE_ZERO_CHANGE_RETENTION {
+        // Advance the committed clock and refresh the session before the
+        // receipt quota fills. No real-time wait is needed for either expiry.
+        if count % 200 == 0 {
+            at += 2 * RECEIPT_REPLAY_WINDOW;
+            let token = credential(CredentialKind::Session);
+            let session = verifier(CredentialKind::Session, &token);
+            proposal(
+                &f.s,
+                Actor::Internal,
+                Mutation::SignIn {
+                    account_id: owner.account,
+                    checked_version: account_version,
+                    session_id: id(10_000 + count as u128),
+                    verifier: session,
+                    expires_at: at + 1800,
+                },
+                None,
+                at,
+            )
+            .await;
+            auth = Auth::bearer(&token);
+            actor = Actor::Session(session);
+        }
+        let project = ProjectScope {
+            organisation_id: org,
+            project_id: id(count as u128),
+        };
+        proposal(
+            &f.s,
+            actor,
+            Mutation::CreateProject {
+                project,
+                name: "Fixture project".into(),
+                first_owner_id: id(50),
+            },
+            None,
+            at,
+        )
+        .await;
+        // The organisation membership itself also counts toward the limit.
+        if count >= PHASE_ZERO_CHANGE_RETENTION - 1 {
+            let at_limit = count == PHASE_ZERO_CHANGE_RETENTION - 1;
+            let name = if at_limit {
+                "Accepted name"
+            } else {
+                "Rejected name"
+            };
+            let reply = server
+                .send(
+                    Method::PATCH,
+                    "/me",
+                    &auth,
+                    Some(json!({"displayName": name})),
+                    Some(account_version),
+                )
+                .await;
+            if at_limit {
+                reply.assert_status(200);
+                account_version = reply.json()["version"].as_u64().unwrap();
+            } else {
+                reply.code(ErrorCode::MembershipFanoutExceeded);
+            }
+        }
+    }
+    let unchanged = server
+        .send(Method::GET, "/me", &auth, None, None)
+        .await
+        .json();
+    assert_eq!(unchanged["account"]["displayName"], "Accepted name");
+    assert_eq!(unchanged["account"]["version"], account_version);
+    for project in [1, PHASE_ZERO_CHANGE_RETENTION] {
+        let path = format!(
+            "/organisations/{org}/projects/{}/members/{}",
+            id(project as u128),
+            id(50)
+        );
+        let member = server
+            .send(Method::GET, &path, &auth, None, None)
+            .await
+            .json();
+        assert_eq!(member["displayName"], "Accepted name");
+        assert_eq!(member["version"], if project == 1 { 2 } else { 1 });
+    }
     server.stop().await;
 }
 
@@ -1087,12 +1305,7 @@ async fn first_owner_setup_receipt_replays_after_redemption() {
 #[tokio::test]
 async fn tenant_matrix() {
     for (method, template, operation) in operations() {
-        if CONTRACT_ROUTES_NOT_YET_SERVED
-            .iter()
-            .any(|(pending_method, pending_path)| {
-                method.eq_ignore_ascii_case(pending_method) && template == *pending_path
-            })
-        {
+        if uncovered_operations().contains(operation["operationId"].as_str().unwrap()) {
             continue;
         }
         let f = Fixture::build().await;
@@ -2245,6 +2458,148 @@ async fn cli_end_to_end() {
 }
 
 #[tokio::test]
+async fn cli_edits_and_reads_resources() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let work = tempfile::tempdir().unwrap();
+    let org = f.org.to_string();
+    let initial_project = f.project.project_id.to_string();
+    let mut sessions = HashMap::new();
+    for actor in ["operator", "organisation_owner", "project_owner"] {
+        let session = work.path().join(actor);
+        let token = f
+            .auth(actor)
+            .0
+            .as_deref()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap();
+        private_test_file(
+            &session,
+            &json!({"token": token, "origin": server.base}).to_string(),
+        );
+        sessions.insert(actor, session);
+    }
+    let operator = &sessions["operator"];
+    let owner = &sessions["organisation_owner"];
+    let project_owner = &sessions["project_owner"];
+
+    let self_view = cli(&server, operator, &["whoami"]).await;
+    assert_eq!(self_view["account"]["id"], json!(f.operator_account));
+
+    let member_args = vec!["member", "--organisation", &org];
+    let project_args = vec!["project", "--organisation", &org];
+    let key_args = vec!["key", "--organisation", &org, "--project", &initial_project];
+    async fn call(
+        server: &Server,
+        session: &std::path::Path,
+        base: &[&str],
+        tail: &[&str],
+    ) -> Value {
+        let args = base
+            .iter()
+            .copied()
+            .chain(tail.iter().copied())
+            .collect::<Vec<_>>();
+        cli(server, session, &args).await
+    }
+
+    let member = call(&server, owner, &member_args, &["create", "member"]).await;
+    let member = member["member"]["id"].as_str().unwrap();
+    assert_eq!(
+        call(&server, owner, &member_args, &["show", member]).await["role"],
+        "member"
+    );
+    assert!(call(&server, owner, &member_args, &["list"]).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == member));
+    assert!(
+        call(&server, owner, &member_args, &["audit"]).await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["memberId"] == member)
+    );
+    let edited = call(
+        &server,
+        owner,
+        &member_args,
+        &["update", member, "--version", "1", "owner"],
+    )
+    .await;
+    assert_eq!(edited["role"], "owner");
+    let version = edited["version"].as_u64().unwrap().to_string();
+    assert_eq!(
+        call(
+            &server,
+            owner,
+            &member_args,
+            &["delete", member, "--version", &version]
+        )
+        .await,
+        json!({})
+    );
+
+    let project = f.empty_project.project_id.to_string();
+    assert_eq!(
+        call(&server, owner, &project_args, &["show", &project]).await["id"],
+        project
+    );
+    let edited = call(
+        &server,
+        owner,
+        &project_args,
+        &["update", &project, "--version", "1", "Renamed project"],
+    )
+    .await;
+    assert_eq!(edited["name"], "Renamed project");
+    let version = edited["version"].as_u64().unwrap().to_string();
+    assert_eq!(
+        call(
+            &server,
+            owner,
+            &project_args,
+            &["delete", &project, "--version", &version]
+        )
+        .await,
+        json!({})
+    );
+
+    let key = id(70).to_string();
+    assert_eq!(
+        call(&server, project_owner, &key_args, &["show", &key]).await["id"],
+        key
+    );
+    assert_eq!(
+        call(
+            &server,
+            project_owner,
+            &key_args,
+            &["delete", &key, "--version", "1"]
+        )
+        .await,
+        json!({})
+    );
+
+    let current = cli(&server, operator, &["org", "show", &org]).await;
+    let version = current["version"].as_u64().unwrap().to_string();
+    assert_eq!(
+        cli(
+            &server,
+            operator,
+            &["org", "update", &org, "--version", &version, "disabled"]
+        )
+        .await["state"],
+        "disabled"
+    );
+    cli(&server, operator, &["logout"]).await;
+    assert!(!operator.exists());
+    server.stop().await;
+}
+
+#[tokio::test]
 #[ignore = "run in release mode to measure loopback request latency"]
 async fn request_latency() {
     let f = Fixture::build().await;
@@ -2553,6 +2908,19 @@ struct ObservedStore {
     polls: std::sync::atomic::AtomicUsize,
     refuse_watch: bool,
     delay_installation: bool,
+    installation_error: Option<StoreError>,
+}
+
+impl ObservedStore {
+    fn new(f: &Fixture) -> Self {
+        Self {
+            inner: Arc::clone(&f.s),
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            refuse_watch: false,
+            delay_installation: false,
+            installation_error: None,
+        }
+    }
 }
 
 impl Store for ObservedStore {
@@ -2560,8 +2928,13 @@ impl Store for ObservedStore {
         if self.refuse_watch && matches!(query.kind, QueryKind::WatchCheckpoint(_)) {
             return Err(StoreError::Unavailable);
         }
-        if self.delay_installation && query.kind == QueryKind::Get(Subject::Installation) {
-            std::future::pending::<()>().await;
+        if query.kind == QueryKind::Get(Subject::Installation) {
+            if let Some(error) = self.installation_error {
+                return Err(error);
+            }
+            if self.delay_installation {
+                std::future::pending::<()>().await;
+            }
         }
         self.inner.read(query).await
     }
@@ -2579,10 +2952,9 @@ impl Store for ObservedStore {
 
 fn observed(f: &Fixture, refuse_watch: bool, delay_installation: bool) -> Arc<ObservedStore> {
     Arc::new(ObservedStore {
-        inner: Arc::clone(&f.s),
-        polls: std::sync::atomic::AtomicUsize::new(0),
         refuse_watch,
         delay_installation,
+        ..ObservedStore::new(f)
     })
 }
 
@@ -2784,7 +3156,7 @@ async fn four_hundred_watches_are_bounded_and_idle_watches_do_not_poll() {
 }
 
 #[tokio::test]
-async fn request_deadlines_connection_and_header_limits() {
+async fn request_deadlines_and_header_limits() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let f = Fixture::build().await;
     let limits = Limits {
@@ -2821,32 +3193,6 @@ async fn request_deadlines_connection_and_header_limits() {
     assert!(reply.starts_with("HTTP/1.1 408"));
     assert!(reply.contains("connection: close"));
     assert!(reply.contains("request_timeout"));
-
-    // A held idle connection and a live request can coexist at this cap.
-    let first = TcpStream::connect(address).await.unwrap();
-    let second = TcpStream::connect(address).await.unwrap();
-    let mut denied = TcpStream::connect(address).await.unwrap();
-    let mut refused = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), denied.read_to_end(&mut refused))
-        .await
-        .unwrap()
-        .unwrap();
-    let (headers, body) = std::str::from_utf8(&refused)
-        .unwrap()
-        .split_once("\r\n\r\n")
-        .unwrap();
-    assert!(headers.starts_with("HTTP/1.1 429"));
-    assert!(headers.contains("Retry-After: 1"));
-    assert!(headers.contains("Connection: close"));
-    assert!(headers.contains("Content-Type: application/problem+json"));
-    assert_eq!(
-        serde_json::from_str::<Value>(body).unwrap()["code"],
-        "rate_limited"
-    );
-    drop(first);
-    drop(second);
-    drop(denied);
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let mut incomplete = TcpStream::connect(address).await.unwrap();
     incomplete
@@ -2885,6 +3231,53 @@ async fn request_deadlines_connection_and_header_limits() {
         .send(Method::GET, "/me", f.auth("operator"), None, None)
         .await
         .assert_status(200);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn connection_limit_refuses_excess_socket() {
+    use tokio::io::AsyncReadExt;
+    let f = Fixture::build().await;
+    let server = Server::start_with(
+        Arc::clone(&f.s),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            limits: Limits {
+                connections: 2,
+                watch_streams: 2,
+                watches_per_principal: 2,
+                ..Limits::default()
+            },
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let path = "/watch?scope=installation";
+    let mut first = server.watch(path, f.auth("operator")).await;
+    let mut second = server.watch(path, f.auth("operator")).await;
+    // The checkpoints prove both sockets are admitted and hold their permits.
+    assert_eq!(frame(&mut first).await["type"], "checkpoint");
+    assert_eq!(frame(&mut second).await["type"], "checkpoint");
+    let address = &server.base[7..];
+    let mut denied = TcpStream::connect(address).await.unwrap();
+    let mut refused = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), denied.read_to_end(&mut refused))
+        .await
+        .unwrap()
+        .unwrap();
+    let (headers, body) = std::str::from_utf8(&refused)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap();
+    assert!(headers.starts_with("HTTP/1.1 429"));
+    assert!(headers.contains("Retry-After: 1"));
+    assert!(headers.contains("Connection: close"));
+    assert!(headers.contains("Content-Type: application/problem+json"));
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["code"],
+        "rate_limited"
+    );
+    drop((first, second, denied));
     server.stop().await;
 }
 
@@ -3066,5 +3459,133 @@ async fn hidden_nested_objects_are_indistinguishable_from_missing() {
         .await
         .json();
     assert!(list["items"][0]["version"].as_u64().unwrap() > 0);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn edit_node_budget_refusal_matches_contract() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let path = format!("/nodes/{}", f.node);
+    let operator = f.auth("operator");
+    let before = server.send(Method::GET, &path, operator, None, None).await;
+    before.assert_status(200);
+    let version = before.json()["version"].as_u64().unwrap();
+    let zero = Resources::default();
+    let cases = [
+        (
+            Resources {
+                cpu_millicores: MAX_API_INTEGER,
+                ..zero
+            },
+            None,
+            ErrorCode::BudgetCpuExceeded,
+        ),
+        (
+            Resources {
+                memory_bytes: MAX_API_INTEGER,
+                ..zero
+            },
+            None,
+            ErrorCode::BudgetMemoryExceeded,
+        ),
+        (
+            Resources {
+                disk_bytes: MAX_API_INTEGER,
+                ..zero
+            },
+            None,
+            ErrorCode::BudgetDiskExceeded,
+        ),
+        (
+            Resources {
+                gpu_memory_bytes: MAX_API_INTEGER,
+                ..zero
+            },
+            None,
+            ErrorCode::BudgetGpuMemoryExceeded,
+        ),
+        (
+            zero,
+            Some(Resources {
+                cpu_millicores: 1,
+                ..zero
+            }),
+            ErrorCode::InvalidFailoverReserve,
+        ),
+    ];
+    let problem = &contract()["components"]["responses"]["Problem422"]["content"]
+        ["application/problem+json"]["schema"];
+    for (permanent, failover_reserve, reason) in cases {
+        let budgets = NodeBudgets {
+            permanent,
+            failover_reserve,
+            ..NodeBudgets::default()
+        };
+        let rejected = server
+            .send(
+                Method::PATCH,
+                &path,
+                operator,
+                Some(json!({"budgets": budgets})),
+                Some(version),
+            )
+            .await;
+        rejected.code(reason);
+        check_schema("editNode/422".to_owned(), problem, &rejected.json());
+        assert_eq!(
+            rejected.json(),
+            serde_json::to_value(Problem::from(reason)).unwrap()
+        );
+    }
+    let unchanged = server.send(Method::GET, &path, operator, None, None).await;
+    assert_eq!(unchanged.bytes, before.bytes);
+    assert_eq!(unchanged.headers["etag"], before.headers["etag"]);
+
+    let updated = server
+        .send(
+            Method::PATCH,
+            &path,
+            operator,
+            Some(json!({
+                "budgets": NodeBudgets::default(),
+                "roles": {"control": true, "host": ["vm"]},
+                "tenancy": {"kind": "dedicated", "organisationId": f.org}
+            })),
+            Some(version),
+        )
+        .await;
+    updated.assert_status(200);
+    assert_eq!(
+        updated.json()["cluster"]["roles"],
+        json!({"control": true, "host": ["vm"]})
+    );
+    assert_eq!(
+        updated.json()["cluster"]["budgets"],
+        serde_json::to_value(NodeBudgets::default()).unwrap()
+    );
+    let body = updated.json();
+    assert_eq!(
+        body["cluster"]["tenancy"],
+        json!({"kind": "dedicated", "organisationId": f.org})
+    );
+    let architecture = body["inventory"]["architecture"].as_str().unwrap();
+    let preview = format!(
+        "/placement?architecture={architecture}&role=vm&bucket=permanent&cpuMillicores=1&memoryBytes=0&diskBytes=0&gpuMemoryBytes=0&organisationId={}",
+        f.foreign_org
+    );
+    let blocked = server
+        .send(Method::GET, &preview, operator, None, None)
+        .await;
+    blocked.assert_status(200);
+    check_schema(
+        "explainPlacement/200".to_owned(),
+        &contract()["components"]["schemas"]["PlacementExplanation"],
+        &blocked.json(),
+    );
+    assert_eq!(
+        blocked.json()["decision"]["reason"],
+        "node_tenancy_mismatch"
+    );
     server.stop().await;
 }

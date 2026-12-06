@@ -29,7 +29,7 @@ schema. A newer schema is refused with its own error. On open, SQLite
 `quick_check` checks the database before Raft starts. Schema migration runs
 inside an exclusive SQLite transaction.
 
-The scheduler prototype uses SQLite schema 7, state format 7 and Raft format 4.
+The scheduler prototype uses SQLite schema 8, state format 8 and Raft format 5.
 It rejects earlier prototype stores at open. Use a fresh state directory.
 
 | Table | Contents |
@@ -47,6 +47,7 @@ bump to `raft_format`. Schema 2 introduced that field. The foundation and
 cluster prototypes both used Raft format 2 with different persisted values.
 Raft format 3 combined first-owner setup and cluster node state. Raft format 4
 adds placement holds, assignment commands and the scheduler receipt queue.
+Raft format 5 adds node tenancy and workload metadata to assignment records.
 Voter data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection

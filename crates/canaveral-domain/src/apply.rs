@@ -847,22 +847,34 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             workload_id,
             request,
         } => {
-            let Identity::Node(actor) = identity else {
-                return Err(ErrorCode::Unauthenticated.into());
-            };
-            let source = mutation::current_node(reader, actor)?;
-            if source.cluster.state != NodeState::Active || !source.cluster.roles.control {
-                return Err(ErrorCode::Forbidden.into());
-            }
+            scheduler_control(reader, identity)?;
             request.validate()?;
             let decision = match reader.get(&RecordKey::AssignmentNode(workload_id))? {
-                Some(Record::AssignmentNode(_)) => PlacementDecision::Blocked {
-                    reason: ErrorCode::AssignmentAlreadyReserved,
-                },
+                Some(Record::AssignmentNode(_)) => {
+                    PlacementDecision::blocked(ErrorCode::AssignmentAlreadyReserved)
+                }
                 None => placement_explanation(reader, &request)?.decision,
                 _ => return Err(StoreError::Corrupt.into()),
             };
             View::PlacementDecision(decision)
+        }
+        QueryKind::AssignmentNode { workload_id } => {
+            scheduler_control(reader, identity)?;
+            let target = match reader.get(&RecordKey::AssignmentNode(workload_id))? {
+                Some(Record::AssignmentNode(node_id)) => {
+                    let Resource::Node(node) = required(reader, obj(Collection::Nodes, node_id))?
+                    else {
+                        return Err(StoreError::Corrupt.into());
+                    };
+                    Some(NodeActor {
+                        node_id,
+                        incarnation: node.cluster.incarnation,
+                    })
+                }
+                None => None,
+                _ => return Err(StoreError::Corrupt.into()),
+            };
+            View::AssignmentNode(target)
         }
         QueryKind::NodeDefaults => {
             check(
@@ -956,6 +968,17 @@ fn page_size(limit: u16) -> Decision<usize> {
     } else {
         Err(ErrorCode::InvalidRequest.into())
     }
+}
+
+fn scheduler_control(reader: &impl Reader, identity: Identity) -> Decision<()> {
+    let Identity::Node(actor) = identity else {
+        return Err(ErrorCode::Unauthenticated.into());
+    };
+    let source = mutation::current_node(reader, actor)?;
+    if source.cluster.state != NodeState::Active || !source.cluster.roles.control {
+        return Err(ErrorCode::Forbidden.into());
+    }
+    Ok(())
 }
 
 fn placement_explanation(
