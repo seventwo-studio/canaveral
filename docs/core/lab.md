@@ -96,11 +96,11 @@ binary to serve the production bundle through the same guest API listener.
 
 ## Rehearse Apple virtualisation
 
-Run `script/lab/apple /path/to/worktree REF /path/to/private-evidence`
+Run `script/lab/apple /path/to/worktree REF /path/to/private-evidence [MODE]`
 as a non-root user in an operator-approved macOS login session. Supply
 the development identity through `CNV_APPLE_SIGN_IDENTITY` in that session.
 Use `CNV_APPLE_SIGN_KEYCHAIN` if a specific keychain is required. The command
-requires an Apple silicon Mac, Xcode, the ref's Rust toolchain, and
+requires an Apple silicon Mac, Xcode, the ref's Rust toolchain, `jq`, and
 `qemu-img` (or its path in `CNV_APPLE_QEMU_IMG`). It prints
 memory pressure, load, and free disk and needs normal pressure and at least
 40 GiB free. Use an empty private evidence directory outside Git worktrees.
@@ -114,7 +114,15 @@ establishes guest boot. A throwaway guest echo server tests the helper's
 local vsock relay. A missing reply fails that proof, while the command
 continues through the deadline and cleanup checks.
 
-The launcher is killed two seconds before the armed deadline. A
+The default `exchange` mode sends and receives bytes, then closes the relay.
+`half-close` keeps the host read half and guest write half open until fencing.
+`late-close` closes the relay about 600 ms before the deadline and then kills
+the launcher. `control` boots without a socket device. `all` runs the four
+cases sequentially with one build and stops the sequence if runtime cleanup
+is unproven. Each case records continuous-clock timings and the helper's
+fence log events with UTC timestamps.
+
+Except in `late-close`, the launcher is killed two seconds before the armed deadline. A
 generation-matched framework stop in the interval between deadline and
 reconnect-grace expiry establishes independent fencing in this trial. A fresh
 driver checks durable stop evidence before removal and checks for empty

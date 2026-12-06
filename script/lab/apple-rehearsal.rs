@@ -27,6 +27,21 @@ struct Trial {
     helper: PathBuf,
     evidence: PathBuf,
     readiness: PathBuf,
+    mode: Mode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Exchange,
+    HalfClose,
+    LateClose,
+    Control,
+}
+
+impl Mode {
+    fn has_vsock(self) -> bool {
+        self != Self::Control
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,7 +56,7 @@ struct Ready {
     instance: InstanceHandle,
     generation: Uuid,
     deadline_ms: u64,
-    vsock_exchanged: bool,
+    agent_socket: Option<PathBuf>,
 }
 
 fn wait_for<T>(timeout: Duration, mut poll: impl FnMut() -> Result<Option<T>>) -> Result<T> {
@@ -89,13 +104,21 @@ impl Trial {
                 },
                 boot: Boot::Kernel {
                     kernel: self.artifacts.join("kernel"),
-                    initrd: Some(self.artifacts.join("rehearsal-initrd")),
-                    command_line: "root=LABEL=cloudimg-rootfs ro console=hvc0 rdinit=/cnv-lab-init"
-                        .into(),
+                    initrd: Some(self.artifacts.join(if self.mode.has_vsock() {
+                        "rehearsal-initrd"
+                    } else {
+                        "initrd"
+                    })),
+                    command_line: if self.mode.has_vsock() {
+                        "root=LABEL=cloudimg-rootfs ro console=hvc0 rdinit=/cnv-lab-init"
+                    } else {
+                        "root=LABEL=cloudimg-rootfs ro console=hvc0"
+                    }
+                    .into(),
                 },
                 network: Network::None,
                 serial_log: true,
-                agent_channel: true,
+                agent_channel: self.mode.has_vsock(),
             },
         )?;
         let run = driver.start_paused(&guest.instance)?;
@@ -117,31 +140,15 @@ impl Trial {
             Ok(ready.then_some(()))
         })?;
         println!("Guest root mounted and userspace ready through serial.");
-        fs::copy(&serial, self.evidence.join("guest-serial.log"))?;
-        let vsock_exchanged = if let Some(path) = guest.agent_socket {
-            match exchange_vsock(path) {
-                Ok(()) => {
-                    println!("Real vsock exchange passed through the helper relay.");
-                    true
-                }
-                Err(error) => {
-                    println!("Vsock exchange failed: {error}");
-                    false
-                }
-            }
-        } else {
-            println!("Driver returned no agent socket.");
-            false
-        };
         let notice = Ready {
             instance: run.instance,
             generation: run.generation,
             deadline_ms: due.elapsed().as_millis().try_into()?,
-            vsock_exchanged,
+            agent_socket: guest.agent_socket,
         };
-        let stage = self.artifacts.join("ready.tmp");
+        let stage = self.state.join("ready.tmp");
         fs::write(&stage, serde_json::to_vec(&notice)?)?;
-        fs::rename(stage, self.artifacts.join("ready.json"))?;
+        fs::rename(stage, self.state.join("ready.json"))?;
         loop {
             thread::park();
         }
@@ -185,16 +192,52 @@ impl Trial {
                 if let Some(status) = child.0.try_wait()? {
                     return Err(format!("launcher exited before becoming ready: {status}").into());
                 }
-                match fs::read(self.artifacts.join("ready.json")) {
+                match fs::read(self.state.join("ready.json")) {
                     Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                     Err(error) => Err(error.into()),
                 }
             })?;
-            let kill_at = ready.deadline_ms.saturating_sub(2_000);
+            let identity: (Uuid, serde_json::Value) =
+                serde_json::from_slice(&fs::read(directory.join("helper-process.json"))?)?;
+            if identity.0 != ready.generation {
+                return Err("helper PID record belongs to another generation".into());
+            }
+            let pid = identity.1["pid"].as_u64().ok_or("helper PID missing")?;
+            fs::write(self.evidence.join("helper.pid"), format!("{pid}\n"))?;
+            println!("Helper PID: {pid}.");
+            let mut socket = if self.mode.has_vsock() {
+                let path = ready
+                    .agent_socket
+                    .ok_or("driver returned no agent socket")?;
+                let socket = exchange_vsock(path, self.mode)?;
+                println!("Real vsock exchange passed through the helper relay.");
+                match self.mode {
+                    Mode::Exchange => None,
+                    Mode::HalfClose => {
+                        println!("Host write half closed; holding read half through fencing.");
+                        Some(socket)
+                    }
+                    Mode::LateClose => Some(socket),
+                    Mode::Control => unreachable!(),
+                }
+            } else {
+                println!("Control: no agent socket device.");
+                None
+            };
+            let kill_lead_ms = if self.mode == Mode::LateClose {
+                600
+            } else {
+                2_000
+            };
+            let kill_at = ready.deadline_ms.saturating_sub(kill_lead_ms);
             wait_for(Duration::from_secs(35), || {
                 Ok((now_ms()? >= kill_at).then_some(()))
             })?;
+            if self.mode == Mode::LateClose {
+                drop(socket.take());
+                println!("Host relay connection closed at {} ms.", now_ms()?);
+            }
             let killed_at = now_ms()?;
             if killed_at >= ready.deadline_ms || proof.exists() {
                 return Err("launcher loss could not be induced before deadline".into());
@@ -218,6 +261,7 @@ impl Trial {
                 Ok(Some(now_ms()?))
             })?;
             println!("Generation-matched framework stop observed at {stop_at} ms.");
+            drop(socket);
             let state = successor.observe(&ready.instance)?.state;
             if state != VmState::Stopped {
                 return Err(format!("fresh driver observed {state:?} after helper stop").into());
@@ -225,9 +269,6 @@ impl Trial {
             println!("Fresh driver observed a stopped guest and did not adopt an executing run.");
             if stop_at < ready.deadline_ms || stop_at >= killed_at + 5_000 {
                 return Err("stop proof was outside the deadline-before-grace window".into());
-            }
-            if !ready.vsock_exchanged {
-                return Err("vsock exchange was not proven".into());
             }
             Ok(())
         })();
@@ -242,10 +283,6 @@ impl Trial {
         let inventory = observer.list()?;
         println!("Driver inventory before cleanup: {}", inventory.len());
         if let Some(owned) = inventory.first() {
-            let serial = directory.join("serial.log");
-            if serial.is_file() {
-                fs::copy(&serial, self.evidence.join("guest-serial.log"))?;
-            }
             let handle = &owned.instance;
             let stopped = wait_for(Duration::from_secs(7), || {
                 Ok(
@@ -278,15 +315,15 @@ impl Drop for Launcher {
     }
 }
 
-fn exchange_vsock(path: PathBuf) -> Result<()> {
+fn exchange_vsock(path: PathBuf, mode: Mode) -> Result<UnixStream> {
     let (send, receive) = mpsc::sync_channel(1);
     // Connecting to a full Unix socket backlog can block even before read
     // and write timeouts apply. Keep launcher progress independent of it.
     thread::spawn(move || {
         let end = Instant::now() + Duration::from_secs(4);
         let result = loop {
-            match probe_vsock(&path) {
-                Ok(()) => break Ok(()),
+            match probe_vsock(&path, mode) {
+                Ok(socket) => break Ok(socket),
                 Err(error) if Instant::now() >= end => break Err(error),
                 Err(_) => thread::sleep(Duration::from_millis(25)),
             }
@@ -296,19 +333,39 @@ fn exchange_vsock(path: PathBuf) -> Result<()> {
     Ok(receive.recv_timeout(Duration::from_secs(5))??)
 }
 
-fn probe_vsock(path: &PathBuf) -> io::Result<()> {
+fn probe_vsock(path: &PathBuf, mode: Mode) -> io::Result<UnixStream> {
     let mut socket = UnixStream::connect(path)?;
     socket.set_read_timeout(Some(Duration::from_millis(350)))?;
     socket.set_write_timeout(Some(Duration::from_millis(350)))?;
-    let probe = b"canaveral-lab-vsock";
+    let probe = if mode == Mode::HalfClose {
+        b"Half-close-lab-test"
+    } else {
+        b"canaveral-lab-vsock"
+    };
     socket.write_all(probe)?;
-    socket.shutdown(Shutdown::Write)?;
+    if mode != Mode::LateClose {
+        socket.shutdown(Shutdown::Write)?;
+    }
     let mut echoed = [0; 19];
     socket.read_exact(&mut echoed)?;
     if &echoed != probe {
         return Err(io::Error::other("guest replied with different bytes"));
     }
-    Ok(())
+    if mode == Mode::HalfClose {
+        match socket.read(&mut [0]) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            _ => {
+                return Err(io::Error::other(
+                    "relay did not retain the guest write half",
+                ))
+            }
+        }
+    }
+    Ok(socket)
 }
 
 fn main() -> Result<()> {
@@ -324,6 +381,13 @@ fn main() -> Result<()> {
         helper: next()?,
         evidence: next()?,
         readiness: next()?,
+        mode: match next()?.to_str() {
+            Some("exchange") => Mode::Exchange,
+            Some("half-close") => Mode::HalfClose,
+            Some("late-close") => Mode::LateClose,
+            Some("control") => Mode::Control,
+            _ => return Err("unknown relay mode".into()),
+        },
     };
     if args
         .next()

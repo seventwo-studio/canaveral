@@ -33,6 +33,7 @@ accept:
     svc #0
     tbnz x0, #63, fail
     mov x20, x0
+    mov x23, #0
 read:
     mov x0, x20
     mov x1, sp
@@ -40,7 +41,11 @@ read:
     mov x8, #63
     svc #0
     cmp x0, #0
-    b.le close
+    b.le drain
+    ldrb w9, [sp]
+    cmp w9, #'H'
+    cset w9, eq
+    orr x23, x23, x9
     mov x21, x0
     mov x22, sp
 write:
@@ -55,6 +60,13 @@ write:
     subs x21, x21, x0
     b.ne write
     b read
+drain:
+    cbz x23, close
+    // Keep the guest write half open while the helper fences the VM.
+    adr x0, hold_time
+    mov x1, #0
+    mov x8, #101
+    svc #0
 close:
     mov x0, x20
     mov x8, #57
@@ -73,6 +85,9 @@ fail:
 address:
     .short 40, 0
     .long 1024, 0xffffffff, 0
+.p2align 3
+hold_time:
+    .quad 60, 0
 listening:
     .ascii "Canaveral lab: guest vsock listening on 1024\n"
 listening_end:

@@ -4,20 +4,26 @@ set +x
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: script/lab/apple WORKTREE REF EVIDENCE_DIRECTORY' \
+  printf '%s\n' 'Usage: script/lab/apple WORKTREE REF EVIDENCE_DIRECTORY [exchange|half-close|late-close|control|all]' \
     'Runs an unprivileged Apple VM rehearsal. Set CNV_APPLE_SIGN_IDENTITY in the calling session.' \
     'Optionally set CNV_APPLE_SIGN_KEYCHAIN to the operator-selected keychain.'
 }
 fail() { printf 'apple lab: %s\n' "$*" >&2; exit 1; }
 
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
-if [[ $# != 3 || -z $1 || -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
+if [[ $# -lt 3 || $# -gt 4 || -z $1 || -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
+case "${4:-exchange}" in
+  all) modes=(exchange half-close late-close control) ;;
+  exchange|half-close|late-close|control) modes=("${4:-exchange}") ;;
+  *) usage >&2; exit 2 ;;
+esac
 identity=${CNV_APPLE_SIGN_IDENTITY:-}
 unset CNV_APPLE_SIGN_IDENTITY
 [[ -n $identity ]] || fail 'CNV_APPLE_SIGN_IDENTITY is required for development signing'
 [[ $identity != - && $identity != adhoc ]] || fail 'a development signing identity is required'
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 && $(id -u) != 0 ]] \
   || fail 'run as a non-root user on an Apple silicon Mac'
+command -v jq >/dev/null || fail 'jq is required to capture sanitized fence events'
 
 source_tree=$(cd "$1" && pwd -P)
 ref=$(git -C "$source_tree" rev-parse --verify --end-of-options "$2^{commit}")
@@ -67,8 +73,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-state=$(mktemp -d /tmp/cnv-apple.XXXXXXXX)
-state=$(cd "$state" && pwd -P)
 work=$(cd "$work" && pwd -P)
 mkdir "$work/source"
 git -C "$source_tree" archive "$ref" | tar -xf - -C "$work/source"
@@ -133,6 +137,7 @@ unset signature
   || fail 'helper is missing the virtualization entitlement'
 printf '%s\n' 'Verified development signature and virtualization entitlement.' > "$evidence/signing.log"
 
+if [[ ${modes[0]} != control ]]; then
 # Add a tiny throwaway guest-side echo server after the root mount. Keep the
 # verified upstream initrd as the first member and record the result digest.
 (
@@ -165,21 +170,78 @@ GUEST
   find . -print | LC_ALL=C sort | cpio -o -H newc >> "$work/rehearsal-initrd"
   shasum -a 256 "$work/rehearsal-initrd"
 ) > "$evidence/vsock-image.log" 2>&1
+fi
 
 runner="$CARGO_TARGET_DIR/debug/examples/lab_apple_rehearsal"
-preflight > "$evidence/launch-preflight.log"
-check_capacity
+predicate='subsystem == "studio.seventwo.canaveral.vmhelper" AND category == "fence"'
+
+capture_fence() {
+  local pid=$1 start=$2 end=$3
+  # Persist only the expected static event messages and UTC timestamps.
+  /usr/bin/log show --start "$start" --end "$end" --timezone UTC --style ndjson \
+    --process "$pid" --predicate "$predicate" 2>/dev/null |
+    jq -c 'select(.eventMessage? | strings | test("^(launcher lost; attempting detach|detach pause confirmed; reconnect grace started|detach pause unconfirmed; requesting framework stop|framework stop requested|framework stop proof persisted|framework stop proof persistence failed|framework stop unconfirmed; watchdog remains armed|control pause confirmed|control pause unconfirmed|control stop requested|watchdog fallback: (deadline|parent|sleep|stop))$")) | {timestamp, eventMessage}'
+}
+
+capture_crash() {
+  local pid=$1 marker=$2 report
+  for report in "$HOME"/Library/Logs/DiagnosticReports/CanaveralVMHelper-*.ips; do
+    [[ -f $report && $report -nt $marker ]] || continue
+    # Crash reports can contain machine IDs, home paths and other local metadata.
+    if tail -n +2 "$report" | jq -e --argjson pid "$pid" '
+      select(.pid == $pid and .procName == "CanaveralVMHelper")
+      | {pid, procName, captureTime, faultingThread,
+         exception: (.exception | {type, signal, codes}),
+         termination: (.termination | {namespace, code}),
+         frames: [.threads[(.faultingThread // 0)].frames[]? | {symbol, symbolLocation, imageOffset}]}
+    ' > "$case_evidence/helper-crash.ips"; then
+      return 0
+    fi
+    rm -f -- "$case_evidence/helper-crash.ips"
+  done
+}
+
 result=0
-{
-  date -u '+start %FT%TZ'
-  "$runner" "$work" "$state" "$helper" "$evidence" "$script_dir/apple-ready.awk" || result=$?
-  printf 'Rehearsal exit %d\n' "$result"
-  date -u '+end %FT%TZ'
-} > "$evidence/run.log" 2>&1
-cat "$evidence/run.log"
-{
-  shasum -a 256 -c "$work/raw.sha256"
-  if pgrep -fl "^($helper|$runner)([[:space:]]|$)"; then fail 'trial process still live'; fi
-  printf '%s\n' 'No private helper or runner process remains.'
-} >> "$evidence/cleanup.log" 2>&1
+for mode in "${modes[@]}"; do
+  case_evidence="$evidence/$mode"
+  mkdir "$case_evidence"
+  preflight > "$case_evidence/launch-preflight.log"
+  check_capacity
+  state=$(mktemp -d /tmp/cnv-apple.XXXXXXXX)
+  state=$(cd "$state" && pwd -P)
+  case_result=0
+  start=$(date -u '+%Y-%m-%d %H:%M:%S+0000')
+  touch "$case_evidence/window-start"
+  {
+    printf 'Case %s, UTC start %s\n' "$mode" "$start"
+    "$runner" "$work" "$state" "$helper" "$case_evidence" "$script_dir/apple-ready.awk" "$mode" || case_result=$?
+    printf 'Rehearsal exit %d\n' "$case_result"
+    date -u '+end %FT%TZ'
+  } > "$case_evidence/run.log" 2>&1
+  end=$(date -u -v+1S '+%Y-%m-%d %H:%M:%S+0000')
+  cat "$case_evidence/run.log"
+  shasum -a 256 -c "$work/raw.sha256" >> "$case_evidence/cleanup.log"
+  if [[ -s $case_evidence/helper.pid ]]; then
+    pid=$(cat "$case_evidence/helper.pid")
+    if ! capture_fence "$pid" "$start" "$end" > "$case_evidence/fence.ndjson" ||
+      [[ ! -s $case_evidence/fence.ndjson ]]; then
+      printf '%s\n' 'No fence events captured for this helper in its run window.' >&2
+      case_result=1
+    fi
+    if [[ $case_result == 0 ]] && ! grep -Fq 'framework stop proof persisted' "$case_evidence/fence.ndjson"; then
+      printf '%s\n' 'The successful VM run is missing its Unified Log proof event.' >&2
+      case_result=1
+    fi
+    capture_crash "$pid" "$case_evidence/window-start"
+  fi
+  if [[ $case_result != 0 ]]; then result=$case_result; fi
+  if pgrep -f "^($helper|$runner)([[:space:]]|$)" >/dev/null; then fail 'trial process still live'; fi
+  printf '%s\n' 'No private helper or runner process remains.' >> "$case_evidence/cleanup.log"
+  if [[ -n $(find "$state" \( -type s -o -type p -o -name disk.raw \) -print -quit) ]]; then
+    fail 'stop proof or runtime cleanup is incomplete; further cases withheld'
+  fi
+  rm -rf -- "$state"
+  state=''
+  printf '%s\n' 'Removed private runtime directory.' >> "$case_evidence/cleanup.log"
+done
 exit "$result"

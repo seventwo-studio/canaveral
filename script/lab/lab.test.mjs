@@ -195,6 +195,19 @@ test('Apple rehearsal requires caller-provided signing before host operations', 
   assert.match(adhoc.stderr, /development signing identity is required/);
 });
 
+test('Apple rehearsal validates relay modes before signing', () => {
+  const apple = fileURLToPath(new URL('./apple', import.meta.url));
+  const env = { ...process.env, CNV_APPLE_SIGN_IDENTITY: '' };
+  for (const mode of ['exchange', 'half-close', 'late-close', 'control', 'all']) {
+    const result = spawnSync(apple, ['/missing', 'HEAD', '/missing', mode], { env, encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /CNV_APPLE_SIGN_IDENTITY is required/);
+  }
+  const invalid = spawnSync(apple, ['/missing', 'HEAD', '/missing', 'invalid'], { env, encoding: 'utf8' });
+  assert.equal(invalid.status, 2);
+  assert.match(invalid.stderr, /exchange\|half-close\|late-close\|control\|all/);
+});
+
 test('Apple readiness requires root mount followed by guest userspace', () => {
   const rule = fileURLToPath(new URL('./apple-ready.awk', import.meta.url));
   const check = input => spawnSync('awk', ['-f', rule], { input, encoding: 'utf8' }).status;
