@@ -433,6 +433,8 @@ async fn foreign_or_newer_store_refused() {
         (18, 15),
         (19, 16),
         (20, 17),
+        (21, 18),
+        (22, 19),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -462,6 +464,26 @@ async fn foreign_or_newer_store_refused() {
             }),
             "schema {schema}, Raft format {found}"
         );
+        if schema == 22 && found == 19 {
+            use crate::replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock};
+            let marker = StoreMarker {
+                installation_id: identity.installation_id,
+                node_id: identity.node_id,
+                epoch: 1,
+            };
+            let peer = PeerIdentity::from_marker(marker, 1);
+            let network = MemoryNetwork::new(1, std::sync::Arc::new(TokioClock));
+            let options = ReplicationOptions::new(network.attach(peer).unwrap());
+            assert_eq!(
+                SqliteStore::open_replicated(&path, marker, options)
+                    .await
+                    .err(),
+                Some(OpenError::UnsupportedRaftFormat {
+                    found: 19,
+                    supported: database::RAFT_FORMAT,
+                })
+            );
+        }
         assert!(before == fs::read(&path).unwrap());
         assert_eq!(names, directory_names());
     }
@@ -625,6 +647,10 @@ pub(crate) enum Point {
     MidApply,
     AfterApply,
     AfterRenewalCommit,
+    BeforeLossMatchCommit,
+    AfterLossMatchCommit,
+    BeforeLossResolutionCommit,
+    AfterLossResolutionCommit,
     BeforeMembershipAppend,
     AfterJointFlush,
     AfterJointCommit,
@@ -1924,7 +1950,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 21 is newer than supported schema 2"
+        "store schema 23 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();

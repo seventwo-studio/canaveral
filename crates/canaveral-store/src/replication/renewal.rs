@@ -4,22 +4,24 @@ use super::{
     PeerIdentity, Replication, Revision,
 };
 use crate::{
-    database::{raft_state, save_raft_state, sql_error},
+    database::{decode, encode, raft_state, save_raft_state, sql_error, sql_index},
     raft::{Entry, LogId, Membership, Payload, Prepared, Types, Vote, MEMBERSHIP, VOTE},
     records::Rows,
     Database, SqliteStore,
 };
-use canaveral_domain::{Actor, Applied, Command, Outcome, StorageResult};
+use canaveral_domain::{Actor, Applied, Command, ErrorCode, Outcome, StorageResult, StoreError};
 use openraft::{vote::RaftLeaderId, RaftState, ReadPolicy};
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
 const STATE: &str = "renewal";
 const HISTORY: &str = "renewal_history";
 const RETAINED_CONFIRMATIONS: usize = 64;
 const MAX_CONFIRMATION_BYTES: usize = 16 * 1024;
+/// Full, exact receipts retained for at most this many active executions.
+pub const MAX_ACTIVE_RENEWAL_CONFIRMATIONS: usize = 512;
 
 /// A local suspend-counting clock sample. Replace the origin after reboot or
 /// whenever continuity of the elapsed clock cannot be established.
@@ -86,26 +88,37 @@ impl Grant {
 /// Replicated confirmation history. Local clock samples and local quorum
 /// attribution stay outside snapshots.
 #[derive(Default, Clone, Serialize, Deserialize)]
-pub(crate) struct History(VecDeque<Grant>);
+pub(crate) struct History {
+    recent: VecDeque<Grant>,
+    active: BTreeMap<Uuid, Grant>,
+}
 
 impl History {
     pub(crate) fn valid(&self, marker: crate::StoreMarker, through: LogId) -> bool {
-        if self.0.len() > RETAINED_CONFIRMATIONS {
+        if self.recent.len() > RETAINED_CONFIRMATIONS
+            || self.active.len() > MAX_ACTIVE_RENEWAL_CONFIRMATIONS
+            || self.active.keys().any(Uuid::is_nil)
+        {
             return false;
         }
         let mut previous = None;
-        self.0.iter().enumerate().all(|(offset, grant)| {
-            let Command::V2(body) = &grant.command;
-            let position = grant.confirmation;
-            let ordered = previous
-                .replace(position.index)
-                .is_none_or(|index| index < position.index);
-            ordered
-                && position.index <= through.index
-                && position.term <= through.committed_leader_id().term
-                && !self.0.iter().take(offset).any(|prior| {
+        if !self.recent.iter().enumerate().all(|(offset, grant)| {
+            previous
+                .replace(grant.confirmation.index)
+                .is_none_or(|index| index < grant.confirmation.index)
+                && !self.recent.iter().take(offset).any(|prior| {
                     prior.authority.term == grant.authority.term && prior.command == grant.command
                 })
+        }) {
+            return false;
+        }
+        let mut positions = BTreeSet::new();
+        self.recent.iter().chain(self.active.values()).all(|grant| {
+            let Command::V2(body) = &grant.command;
+            let position = grant.confirmation;
+            positions.insert(position.index)
+                && position.index <= through.index
+                && position.term <= through.committed_leader_id().term
                 && grant.intent.index < position.index
                 && grant.authority.membership.index < grant.intent.index
                 && position.leader == grant.authority.leader.node_id
@@ -121,21 +134,152 @@ impl History {
         })
     }
 
-    fn by_identity(&self, term: u64, command: &Command) -> Option<&Grant> {
-        self.0
+    fn positions(&self) -> BTreeMap<u64, LogPosition> {
+        self.recent
             .iter()
-            .find(|grant| grant.authority.term == term && grant.command == *command)
-    }
-
-    fn by_position(&self, confirmation: LogPosition) -> Option<&Grant> {
-        self.0
-            .iter()
-            .find(|grant| grant.confirmation == confirmation)
+            .chain(self.active.values())
+            .map(|grant| (grant.confirmation.index, grant.confirmation))
+            .collect()
     }
 }
 
 pub(crate) fn history(tx: &Connection) -> StorageResult<History> {
+    let mut statement = tx
+        .prepare("SELECT execution_id, grant FROM renewal_confirmations")
+        .map_err(sql_error)?;
+    let records = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(sql_error)?;
+    let active = records
+        .map(|record| {
+            let (key, grant) = record.map_err(sql_error)?;
+            Ok((
+                Uuid::from_slice(&key).map_err(|_| StoreError::Corrupt)?,
+                decode(&grant)?,
+            ))
+        })
+        .collect::<StorageResult<_>>()?;
+    Ok(History {
+        recent: recent(tx)?,
+        active,
+    })
+}
+
+fn recent(tx: &Connection) -> StorageResult<VecDeque<Grant>> {
     Ok(raft_state(tx, HISTORY)?.unwrap_or_default())
+}
+
+fn active_grant(tx: &Connection, key: Uuid) -> StorageResult<Option<Grant>> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT grant FROM renewal_confirmations WHERE execution_id = ?1",
+            [key.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    bytes.as_deref().map(decode).transpose()
+}
+
+fn confirmation_at(tx: &Connection, position: LogPosition) -> StorageResult<Option<Grant>> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT grant FROM renewal_confirmations WHERE position = ?1",
+            [sql_index(position.index)?],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    if let Some(grant) = bytes.as_deref().map(decode::<Grant>).transpose()? {
+        return Ok((grant.confirmation == position).then_some(grant));
+    }
+    Ok(recent(tx)?
+        .into_iter()
+        .find(|grant| grant.confirmation == position))
+}
+
+fn exact(
+    tx: &Connection,
+    key: Option<Uuid>,
+    term: u64,
+    command: &Command,
+) -> StorageResult<Option<Grant>> {
+    let matches = |grant: &Grant| grant.authority.term == term && grant.command == *command;
+    if let Some(key) = key {
+        return Ok(active_grant(tx, key)?.filter(matches));
+    }
+    Ok(recent(tx)?.into_iter().find(matches))
+}
+
+pub(crate) fn retention_refusal(
+    tx: &Connection,
+    key: Option<Uuid>,
+) -> StorageResult<Option<ErrorCode>> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    if key.is_nil() {
+        return Ok(Some(ErrorCode::InvalidRequest));
+    }
+    let at_capacity = tx.query_row(
+        "SELECT count(*) >= ?1 AND NOT EXISTS (SELECT 1 FROM renewal_confirmations WHERE execution_id = ?2) FROM renewal_confirmations",
+        params![MAX_ACTIVE_RENEWAL_CONFIRMATIONS as i64, key.as_bytes().as_slice()],
+        |row| row.get::<_, bool>(0),
+    ).map_err(sql_error)?;
+    Ok(at_capacity.then_some(ErrorCode::ReceiptQuotaExceeded))
+}
+
+#[test]
+fn active_renewal_retention_refuses_new_keys_at_bound() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../schema_v22.sql")).unwrap();
+    let tx = db.transaction().unwrap();
+    for number in 1..=MAX_ACTIVE_RENEWAL_CONFIRMATIONS {
+        tx.execute(
+            "INSERT INTO renewal_confirmations VALUES (?1, ?2, x'00')",
+            params![
+                Uuid::from_u128(number as u128).as_bytes().as_slice(),
+                number as i64
+            ],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        retention_refusal(&tx, Some(Uuid::from_u128(1))).unwrap(),
+        None
+    );
+    assert_eq!(
+        retention_refusal(
+            &tx,
+            Some(Uuid::from_u128(
+                MAX_ACTIVE_RENEWAL_CONFIRMATIONS as u128 + 1
+            ))
+        )
+        .unwrap(),
+        Some(ErrorCode::ReceiptQuotaExceeded)
+    );
+}
+
+fn save_active(tx: &Connection, key: Uuid, grant: &Grant) -> StorageResult<()> {
+    tx.execute(
+        "INSERT INTO renewal_confirmations VALUES (?1, ?2, ?3) ON CONFLICT(execution_id) DO UPDATE SET position = excluded.position, grant = excluded.grant",
+        params![key.as_bytes().as_slice(), sql_index(grant.confirmation.index)?, encode(grant)?],
+    ).map_err(sql_error)?;
+    Ok(())
+}
+
+pub(crate) fn retire(tx: &Connection, key: Uuid) -> StorageResult<()> {
+    let Some(grant) = active_grant(tx, key)? else {
+        return Ok(());
+    };
+    tx.execute(
+        "DELETE FROM renewal_confirmations WHERE execution_id = ?1",
+        [key.as_bytes().as_slice()],
+    )
+    .map_err(sql_error)?;
+    discard_evidence(tx, grant.confirmation)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -145,6 +289,7 @@ struct State {
     membership_changed: bool,
     floor: Option<LogPosition>,
     cutoff: Option<RenewalInstant>,
+    cutoff_revision: u64,
     candidates: BTreeMap<u64, LeaderCommandAuthority>,
     evidence: BTreeMap<u64, RenewalCommitEvidence>,
     recover_committed: Option<LogId>,
@@ -176,6 +321,31 @@ fn continuous(cutoff: RenewalInstant, now: RenewalInstant) -> bool {
     cutoff.origin == now.origin && cutoff.elapsed_nanos <= now.elapsed_nanos
 }
 
+enum SigningClock {
+    Advanced,
+    Stationary,
+    Discontinuous,
+}
+
+fn signing_clock(
+    before: Option<RenewalInstant>,
+    cutoff: RenewalInstant,
+    after: Option<RenewalInstant>,
+) -> SigningClock {
+    let (Some(before), Some(after)) = (before, after) else {
+        return SigningClock::Discontinuous;
+    };
+    if !continuous(before, after) || !continuous(cutoff, after) {
+        SigningClock::Discontinuous
+    } else if after.elapsed_nanos == before.elapsed_nanos
+        || after.elapsed_nanos == cutoff.elapsed_nanos
+    {
+        SigningClock::Stationary
+    } else {
+        SigningClock::Advanced
+    }
+}
+
 fn recover(state: &mut State, now: Option<RenewalInstant>) -> bool {
     let Some(now) = now else { return false };
     // Keep the durable sample across a clock failure and same-boot restart.
@@ -184,7 +354,7 @@ fn recover(state: &mut State, now: Option<RenewalInstant>) -> bool {
         return continuous(cutoff, now);
     }
     if state.floor.is_some() {
-        state.cutoff = Some(now);
+        set_cutoff(state, Some(now));
     }
     true
 }
@@ -192,7 +362,7 @@ fn recover(state: &mut State, now: Option<RenewalInstant>) -> bool {
 fn stamp(state: &mut State, now: Option<RenewalInstant>) {
     // If a later floor arrives while this clock is behind its last cutoff,
     // the full wait starts no earlier than when the clock catches up.
-    state.cutoff = now.map(|now| match state.cutoff {
+    let at = now.map(|now| match state.cutoff {
         Some(previous)
             if previous.origin == now.origin && previous.elapsed_nanos > now.elapsed_nanos =>
         {
@@ -200,6 +370,32 @@ fn stamp(state: &mut State, now: Option<RenewalInstant>) {
         }
         _ => now,
     });
+    set_cutoff(state, at);
+}
+
+fn set_cutoff(state: &mut State, at: Option<RenewalInstant>) {
+    state.cutoff = at;
+    state.cutoff_revision = state.cutoff_revision.saturating_add(1);
+}
+
+pub(super) fn loss_cutoff(
+    tx: &Connection,
+    sample: Option<RenewalInstant>,
+    rebase: bool,
+) -> StorageResult<(u64, Option<RenewalCutoff>, bool)> {
+    let mut state = read(tx)?;
+    let before = state.cutoff_revision;
+    if rebase {
+        recover(&mut state, sample);
+        if state.cutoff_revision != before {
+            save_raft_state(tx, STATE, &state)?;
+        }
+    }
+    let cutoff = state
+        .floor
+        .zip(state.cutoff)
+        .map(|(through, at)| RenewalCutoff { through, at });
+    Ok((state.cutoff_revision, cutoff, state.floor.is_some()))
 }
 
 fn observe(state: &mut State, applied: Option<&Roster>) {
@@ -216,6 +412,7 @@ pub(crate) async fn startup(db: &Database) -> StorageResult<()> {
     let database = db.clone();
     db.run(move |handle| {
         let tx = handle.connection.transaction().map_err(sql_error)?;
+        super::loss_history::startup(&tx, &database)?;
         if let Some(mut state) = raft_state::<State>(&tx, STATE)? {
             if state.pinned.is_some() && database.gate().is_none() {
                 return Err(canaveral_domain::StoreError::Unavailable);
@@ -228,6 +425,24 @@ pub(crate) async fn startup(db: &Database) -> StorageResult<()> {
         tx.commit().map_err(sql_error)
     })
     .await
+}
+
+pub(super) fn fixed_configuration(
+    tx: &Connection,
+    db: &Database,
+) -> StorageResult<Option<Configuration>> {
+    let state = read(tx)?;
+    let Some(pinned) = state.pinned else {
+        return Ok(None);
+    };
+    if state.membership_changed
+        || applied_roster(tx, db)?.as_ref() != Some(&pinned)
+        || state.installed.is_some_and(|image| image != pinned)
+        || control_state(tx)?.pending.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(pinned.control))
 }
 
 pub(super) fn roster_pinned(tx: &Connection) -> StorageResult<bool> {
@@ -307,9 +522,6 @@ pub(crate) fn committed(tx: &Connection, upto: LogId) -> StorageResult<bool> {
     if state.candidates.is_empty() {
         return Ok(false);
     }
-    if let Some(applied) = crate::raft::last_applied(tx)? {
-        trim_evidence(&mut state, &history(tx)?, applied.index);
-    }
     let through = LogPosition::from_log_id(&upto);
     let vote: Option<Vote> = raft_state(tx, VOTE)?;
     let own_frontier = vote.is_some_and(|vote| {
@@ -358,10 +570,17 @@ pub(crate) fn observe_applied(tx: &Connection, db: &Database) -> StorageResult<(
     Ok(())
 }
 
-fn trim_evidence(state: &mut State, history: &History, applied: u64) {
-    state.evidence.retain(|index, proof| {
-        *index > applied || history.by_position(proof.confirmation).is_some()
-    });
+pub(crate) fn discard_evidence(tx: &Connection, position: LogPosition) -> StorageResult<()> {
+    let mut state = read(tx)?;
+    if state
+        .evidence
+        .get(&position.index)
+        .is_some_and(|proof| proof.confirmation == position)
+    {
+        state.evidence.remove(&position.index);
+        save_raft_state(tx, STATE, &state)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn installed(
@@ -380,15 +599,32 @@ pub(crate) fn installed(
     state.floor = Some(LogPosition::from_log_id(&through));
     stamp(&mut state, clock(db));
     state.candidates.retain(|index, _| *index > through.index);
-    trim_evidence(&mut state, history, through.index);
-    save_raft_state(tx, HISTORY, history)?;
+    let positions = history.positions();
+    state.evidence.retain(|index, proof| {
+        *index > through.index || positions.get(index) == Some(&proof.confirmation)
+    });
+    tx.execute("DELETE FROM renewal_confirmations", [])
+        .map_err(sql_error)?;
+    for (key, grant) in &history.active {
+        if db
+            .gate()
+            .and_then(|(_, gate)| gate.renewal_execution_key(&grant.command))
+            != Some(*key)
+        {
+            return Err(StoreError::Corrupt);
+        }
+        save_active(tx, *key, grant)?;
+    }
+    save_raft_state(tx, HISTORY, &history.recent)?;
     save_raft_state(tx, STATE, &state)
 }
 
-pub(crate) fn replay(tx: &Connection, request: &LeaderCommand) -> StorageResult<Option<Outcome>> {
-    Ok(history(tx)?
-        .by_identity(request.authority.term, &request.command)
-        .map(|grant| grant.outcome.clone()))
+pub(crate) fn replay(
+    tx: &Connection,
+    key: Option<Uuid>,
+    request: &LeaderCommand,
+) -> StorageResult<Option<Outcome>> {
+    Ok(exact(tx, key, request.authority.term, &request.command)?.map(|grant| grant.outcome))
 }
 
 pub(crate) fn applied(
@@ -398,9 +634,9 @@ pub(crate) fn applied(
     confirmation: LogPosition,
     request: &LeaderCommand,
     outcome: &Outcome,
+    key: Option<Uuid>,
 ) -> StorageResult<()> {
     let mut state = read(tx)?;
-    let mut history = history(tx)?;
     state.floor = Some(confirmation);
     stamp(&mut state, clock(db));
     let grant = Grant {
@@ -410,14 +646,26 @@ pub(crate) fn applied(
         command: request.command.clone(),
         outcome: outcome.clone(),
     };
-    if grant.bounded() {
-        history.0.push_back(grant);
-        if history.0.len() > RETAINED_CONFIRMATIONS {
-            history.0.pop_front();
+    let removed = if let Some(key) = key {
+        if !grant.bounded() {
+            return Err(StoreError::Corrupt);
         }
+        let prior = active_grant(tx, key)?;
+        save_active(tx, key, &grant)?;
+        prior.map(|grant| grant.confirmation)
+    } else if grant.bounded() {
+        let mut history = recent(tx)?;
+        history.push_back(grant);
+        let evicted = (history.len() > RETAINED_CONFIRMATIONS)
+            .then(|| history.pop_front().unwrap().confirmation);
+        save_raft_state(tx, HISTORY, &history)?;
+        evicted
+    } else {
+        Some(confirmation)
+    };
+    if let Some(position) = removed {
+        state.evidence.remove(&position.index);
     }
-    trim_evidence(&mut state, &history, confirmation.index);
-    save_raft_state(tx, HISTORY, &history)?;
     save_raft_state(tx, STATE, &state)
 }
 
@@ -560,9 +808,7 @@ impl SqliteStore {
                     .get(&confirmation.index)
                     .copied()
                     .filter(|proof| proof.confirmation == confirmation);
-                let retained = history(&handle.connection)?
-                    .by_position(confirmation)
-                    .is_some();
+                let retained = confirmation_at(&handle.connection, confirmation)?.is_some();
                 Ok(proof.filter(|_| retained))
             })
             .await
@@ -593,6 +839,10 @@ impl SqliteStore {
     ) -> Result<T, RenewalError> {
         let lane = self.replication.as_ref().ok_or(RenewalError::Unavailable)?;
         let authority = receipt.authority;
+        let _operation = lane
+            .leader_command_operation
+            .try_lock()
+            .map_err(unavailable)?;
         let intent = receipt.intent;
         let confirmation = receipt.applied;
         let node = lane.node().map_err(unavailable)?;
@@ -611,6 +861,7 @@ impl SqliteStore {
             return Err(RenewalError::RenewalMembershipChanged);
         }
         through.ok_or(RenewalError::ConfirmationUnavailable)?;
+        let before = clock(&self.database);
         super::timeout(lane, async {
             let (boundary, _) = node
                 .get_read_log_id(ReadPolicy::ReadIndex)
@@ -629,6 +880,7 @@ impl SqliteStore {
             command,
             applied,
             cutoff,
+            cutoff_revision,
             evidence,
         } = self
             .database
@@ -651,20 +903,22 @@ impl SqliteStore {
             .await
             .map_err(unavailable)??;
         let db = self.database.clone();
-        let (guard, result) = node
+        let (guard, result, clock_discontinuous) = node
             .with_raft_state(move |state| {
-                let result = if !agrees(state, &pinned) {
-                    Err(RenewalError::RenewalMembershipChanged)
+                let (result, clock_discontinuous) = if !agrees(state, &pinned) {
+                    (Err(RenewalError::RenewalMembershipChanged), false)
                 } else if frontier(state, local, confirmation).is_none()
                     || state.local_committed() != Some(&applied)
                 {
-                    Err(RenewalError::ConfirmationUnavailable)
-                } else if !clock(&db).is_some_and(|now| continuous(cutoff, now)) {
-                    Err(RenewalError::ClockUnavailable)
+                    (Err(RenewalError::ConfirmationUnavailable), false)
                 } else {
-                    Ok(sign(evidence, &command, progress))
+                    match signing_clock(before, cutoff, clock(&db)) {
+                        SigningClock::Advanced => (Ok(sign(evidence, &command, progress)), false),
+                        SigningClock::Stationary => (Err(RenewalError::ClockUnavailable), false),
+                        SigningClock::Discontinuous => (Err(RenewalError::ClockUnavailable), true),
+                    }
                 };
-                (guard, result)
+                (guard, result, clock_discontinuous)
             })
             .await
             .map_err(unavailable)?;
@@ -673,6 +927,25 @@ impl SqliteStore {
             Err(RenewalError::RenewalMembershipChanged) => {
                 lane.refuse_renewal().await?;
                 Err(RenewalError::RenewalMembershipChanged)
+            }
+            Err(RenewalError::ClockUnavailable) if clock_discontinuous => {
+                self.database
+                    .run(move |handle| {
+                        let tx = handle.connection.transaction().map_err(sql_error)?;
+                        let mut state = read(&tx)?;
+                        if state.cutoff_revision == cutoff_revision {
+                            // Invalidate timed loss admission without erasing
+                            // the same-boot elapsed high-water mark.
+                            let retained = state.cutoff;
+                            set_cutoff(&mut state, retained);
+                            save_raft_state(&tx, STATE, &state)?;
+                            super::loss_history::save_anchor(&tx, None)?;
+                        }
+                        tx.commit().map_err(sql_error)
+                    })
+                    .await
+                    .map_err(unavailable)?;
+                Err(RenewalError::ClockUnavailable)
             }
             result => result,
         }
@@ -684,10 +957,13 @@ pub(super) async fn retained_confirmation(
     term: u64,
     command: Command,
 ) -> StorageResult<Option<LeaderCommandReceipt>> {
+    let key = database
+        .gate()
+        .and_then(|(_, gate)| gate.renewal_execution_key(&command));
     database
         .run(move |handle| {
-            Ok(history(&handle.connection)?
-                .by_identity(term, &command)
+            Ok(exact(&handle.connection, key, term, &command)?
+                .as_ref()
                 .map(Grant::receipt))
         })
         .await
@@ -697,6 +973,7 @@ struct Signing {
     command: Command,
     applied: LogId,
     cutoff: RenewalInstant,
+    cutoff_revision: u64,
     evidence: RenewalCommitEvidence,
 }
 
@@ -711,9 +988,8 @@ fn prepare_signing(
     if state.membership_changed {
         return Ok(Err(RenewalError::RenewalMembershipChanged));
     }
-    let history = history(tx)?;
     let (Some(grant), Some(roster), Some(applied), Some(evidence)) = (
-        history.by_position(confirmation),
+        confirmation_at(tx, confirmation)?,
         &state.pinned,
         crate::raft::last_applied(tx)?,
         state.evidence.get(&confirmation.index).copied(),
@@ -749,6 +1025,7 @@ fn prepare_signing(
         command: grant.command.clone(),
         applied,
         cutoff,
+        cutoff_revision: state.cutoff_revision,
         evidence,
     }))
 }

@@ -60,6 +60,7 @@ impl ConsensusGate for TestSigningClock {
         reader: &dyn canaveral_domain::Reader,
     ) -> bool {
         self.post_quorum.store(true, Ordering::Release);
+        self.elapsed.fetch_add(1, Ordering::AcqRel);
         self.policy.validate_renewal_signing(command, reader)
     }
 }
