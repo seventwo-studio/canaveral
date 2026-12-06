@@ -5,13 +5,30 @@ mod config;
 mod local_status;
 mod private_file;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use cli::{Args, Failure, Output};
 use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // This installer probe must bypass CLI environment and config parsing.
+    if std::env::args_os().skip(1).eq(["--state-format-version"]) {
+        println!("{}", canaveral_store::STATE_FORMAT_VERSION);
+        return ExitCode::SUCCESS;
+    }
     let args = Args::parse();
+    if !args.has_command() {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::MissingSubcommand,
+                "a subcommand is required",
+            )
+            .exit();
+    }
+    run(args)
+}
+
+#[tokio::main]
+async fn run(args: Args) -> ExitCode {
     let subscriber = tracing_subscriber::fmt()
         .json()
         .with_writer(std::io::stderr)

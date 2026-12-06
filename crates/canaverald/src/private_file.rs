@@ -1,7 +1,7 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -28,7 +28,33 @@ pub fn open_private(path: &Path, create: bool) -> io::Result<File> {
 }
 
 pub fn read(path: &Path) -> io::Result<String> {
+    read_small(open_private(path, false)?)
+}
+
+pub fn read_owned_credential(path: &Path) -> io::Result<String> {
+    let bad_owner = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "credential file must belong to the current user and have mode 0600",
+        )
+    };
     let file = open_private(path, false)?;
+    let owner = std::process::Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()?;
+    let uid: u32 = std::str::from_utf8(&owner.stdout)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|_| owner.status.success())
+        .ok_or_else(bad_owner)?;
+    let metadata = file.metadata()?;
+    if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o600 {
+        return Err(bad_owner());
+    }
+    read_small(file)
+}
+
+fn read_small(file: File) -> io::Result<String> {
     let mut result = String::new();
     file.take(8193).read_to_string(&mut result)?;
     if result.len() > 8192 {
@@ -63,6 +89,11 @@ pub fn write(path: &Path, contents: &[u8], replace: bool) -> io::Result<()> {
         file.persist_noclobber(path)?;
     }
     Ok(())
+}
+
+pub fn remove_durable(path: &Path) -> io::Result<()> {
+    remove(path)?;
+    File::open(parent(path))?.sync_all()
 }
 
 pub fn remove(path: &Path) -> io::Result<()> {

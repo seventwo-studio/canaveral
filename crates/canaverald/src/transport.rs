@@ -1,4 +1,4 @@
-use crate::{api::router_with_shutdown, ApiConfig, Diagnostics};
+use crate::{api::router_with_shutdown, ApiConfig, ChangeSignal, Diagnostics, Limits};
 use axum::{
     body::Body,
     extract::{ConnectInfo, Request},
@@ -24,6 +24,7 @@ pub struct ListenConfig {
     pub private_key: Option<PathBuf>,
     pub origin: Option<String>,
     pub dashboard: Option<PathBuf>,
+    pub limits: Limits,
 }
 
 impl Default for ListenConfig {
@@ -34,6 +35,7 @@ impl Default for ListenConfig {
             private_key: None,
             origin: None,
             dashboard: None,
+            limits: Limits::default(),
         }
     }
 }
@@ -46,6 +48,9 @@ pub struct BoundListener {
 
 impl BoundListener {
     pub async fn bind(config: ListenConfig) -> Result<Self, ServerError> {
+        if !config.limits.valid() {
+            return Err("invalid connection, stream or request limits".into());
+        }
         let tls = match (config.certificate, config.private_key) {
             (Some(cert), Some(key)) => Some(load_tls(cert, key)?),
             (None, None) if config.bind.ip().is_loopback() => None,
@@ -75,8 +80,14 @@ impl BoundListener {
             origin,
             secure: tls.is_some(),
             dashboard: config.dashboard,
+            limits: config.limits,
+            change_signal: ChangeSignal::default(),
         };
         Ok(Self { listener, tls, api })
+    }
+
+    pub fn change_signal(&self) -> ChangeSignal {
+        self.api.change_signal.clone()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -124,26 +135,29 @@ pub async fn serve_with_diagnostics<S: Store + 'static>(
     shutdown: impl Future<Output = ()>,
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<(), ServerError> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(listener.api.limits.connections));
     let (active, stop) = tokio::sync::watch::channel(());
     let app = router_with_shutdown(store, listener.api, Some(stop), diagnostics)
         .await
         .map_err(|code| code.title())?;
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
-    let result = loop {
+    let mut retry_at = tokio::time::Instant::now();
+    loop {
         tokio::select! {
-            _ = &mut shutdown => break Ok(()),
+            _ = &mut shutdown => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            result = listener.listener.accept() => {
-                let (stream, peer) = match result {
-                    Ok(peer) => peer,
-                    Err(error) => break Err(error.into()),
-                };
-                let service = TowerToHyperService::new(app.clone().layer(axum::Extension(ConnectInfo(peer))));
+            (stream, peer) = accept_resilient(|| listener.listener.accept(), &mut retry_at) => {
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue; };
+                let service = TowerToHyperService::new(app.clone()
+                    .layer(axum::Extension(ConnectInfo(peer)))
+                    .layer(axum::Extension(Arc::new(permit))));
+
                 let tls = listener.tls.clone();
                 connections.spawn(async move {
                     let mut http = http1::Builder::new();
-                    http.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
+                    http.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(10))
+                        .max_buf_size(16 * 1024).max_headers(64);
                     if let Some(tls) = tls {
                         if let Ok(Ok(stream)) = timeout(Duration::from_secs(10), tls.accept(stream)).await {
                             let _ = http.serve_connection(TokioIo::new(stream), service).with_upgrades().await;
@@ -154,12 +168,38 @@ pub async fn serve_with_diagnostics<S: Store + 'static>(
                 });
             }
         }
-    };
+    }
     let _ = active.send(());
     drop(app);
     connections.shutdown().await;
     active.closed().await;
-    result
+    Ok(())
+}
+
+async fn accept_resilient<T, F, Attempt>(mut accept: F, retry_at: &mut tokio::time::Instant) -> T
+where
+    F: FnMut() -> Attempt,
+    Attempt: Future<Output = io::Result<T>>,
+{
+    loop {
+        if *retry_at > tokio::time::Instant::now() {
+            tokio::time::sleep_until(*retry_at).await;
+        }
+        match accept().await {
+            Ok(peer) => return peer,
+            Err(error) => {
+                *retry_at = tokio::time::Instant::now() + accept_backoff(&error);
+                tracing::warn!(kind = ?error.kind(), "listener accept failed");
+            }
+        }
+    }
+}
+
+fn accept_backoff(error: &io::Error) -> Duration {
+    match error.raw_os_error() {
+        Some(libc::ECONNABORTED | libc::EINTR) => Duration::from_millis(10),
+        _ => Duration::from_millis(100),
+    }
 }
 
 pub(crate) async fn static_file(directory: PathBuf, request: Request) -> Response {
@@ -209,4 +249,33 @@ pub(crate) async fn static_file(directory: PathBuf, request: Request) -> Respons
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn transient_accept_errors_retry_the_listener() {
+        let start = tokio::time::Instant::now();
+        let mut retry_at = start;
+        let mut outcomes = [
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Err(io::Error::from_raw_os_error(libc::ENFILE)),
+            Err(io::Error::from_raw_os_error(libc::ECONNABORTED)),
+            Ok("valid connection"),
+        ]
+        .into_iter();
+        let result = timeout(
+            Duration::from_secs(2),
+            accept_resilient(
+                || std::future::ready(outcomes.next().unwrap()),
+                &mut retry_at,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "valid connection");
+        assert!(start.elapsed() >= Duration::from_millis(210));
+    }
 }

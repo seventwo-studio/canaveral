@@ -700,6 +700,11 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             after,
             limit,
         } => View::Page(list(reader, identity, collection, after, limit)?),
+        QueryKind::GrantCandidates {
+            project,
+            after,
+            limit,
+        } => View::GrantCandidates(grant_candidates(reader, identity, project, after, limit)?),
         QueryKind::LocalNode => {
             check(reader, identity, Action::Internal, Target::Public)?;
             let nodes = reader.objects(Collection::Nodes, None, 2)?;
@@ -740,6 +745,10 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             };
             View::Me(me(reader, account)?)
         }
+        QueryKind::CheckSetup => match identity {
+            Identity::Setup { usable: true, .. } => View::SetupUsable,
+            _ => return Err(ErrorCode::InvalidCredentials.into()),
+        },
         QueryKind::Login { account_id } => {
             check(reader, identity, Action::Internal, Target::Public)?;
             match (
@@ -867,6 +876,61 @@ fn list(
                 items,
                 next_after: None,
                 watch,
+            });
+        }
+    }
+}
+
+fn grant_candidates(
+    reader: &impl Reader,
+    identity: Identity,
+    project: ProjectScope,
+    mut after: Option<Uuid>,
+    limit: u16,
+) -> Decision<GrantCandidatePage> {
+    check(
+        reader,
+        identity,
+        LIST_GRANT_CANDIDATES.action(),
+        Target::Project(project),
+    )?;
+    required(reader, project_object(project))?;
+    let limit = page_size(limit)?;
+    let collection = Collection::OrganisationMembers {
+        organisation_id: project.organisation_id,
+    };
+    let mut items: Vec<GrantCandidate> = Vec::new();
+    loop {
+        let rows = reader.objects(collection, after, MAX_PAGE_SIZE.into())?;
+        let done = rows.len() < MAX_PAGE_SIZE.into();
+        for (object, row) in rows {
+            after = Some(object.id);
+            let Record::Resource(Resource::OrganisationMember(OrganisationMember {
+                account_id: Some(account_id),
+                ..
+            })) = row
+            else {
+                continue;
+            };
+            if items.len() == limit {
+                return Ok(GrantCandidatePage {
+                    next_after: items.last().map(|item| item.membership_id),
+                    items,
+                });
+            }
+            let Some(Resource::Account(account)) = resource(reader, Subject::Account(account_id))?
+            else {
+                return Err(StoreError::Corrupt.into());
+            };
+            items.push(GrantCandidate {
+                membership_id: object.id,
+                display_name: account.display_name,
+            });
+        }
+        if done {
+            return Ok(GrantCandidatePage {
+                next_after: None,
+                items,
             });
         }
     }

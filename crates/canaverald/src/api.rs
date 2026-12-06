@@ -2,7 +2,7 @@ use crate::{
     auth::{self, RateLimit},
     cursor::{Owner, Position, Sealer},
     diagnostics::{self, Diagnostics},
-    now, watch, ApiResult,
+    now, watch, ApiResult, ChangeSignal, Limits,
 };
 use axum::{
     body::to_bytes,
@@ -31,6 +31,8 @@ pub struct ApiConfig {
     pub origin: String,
     pub secure: bool,
     pub dashboard: Option<PathBuf>,
+    pub limits: Limits,
+    pub change_signal: ChangeSignal,
 }
 
 pub(crate) struct State<S> {
@@ -39,11 +41,13 @@ pub(crate) struct State<S> {
     pub config: ApiConfig,
     pub sealer: Sealer,
     pub dummy: PasswordHash,
-    pub password_slots: Arc<Semaphore>,
+    pub sign_in_slots: Arc<Semaphore>,
+    pub setup_slots: Arc<Semaphore>,
+    pub watch_limits: watch::Admission,
+    proposals: Arc<Semaphore>,
     pub rate: Mutex<RateLimit>,
     pub shutdown: Option<tokio::sync::watch::Receiver<()>>,
-    // A watch sends at most one frame under a read permit. An HTTP mutation
-    // acquiring the write permit makes revocations atomic with frame enqueue.
+    // Order watch snapshots with API mutations. Socket I/O never takes this permit.
     pub changes: RwLock<()>,
 }
 
@@ -59,9 +63,26 @@ impl<S: Store> State<S> {
             .await??)
     }
 
-    pub async fn propose(&self, command: CommandV1) -> ApiResult<Applied> {
-        let _permit = self.changes.write().await;
-        let Outcome::V1(applied) = self.store.propose(Command::V1(command)).await?;
+    pub async fn propose(self: &Arc<Self>, command: CommandV1) -> ApiResult<Applied>
+    where
+        S: 'static,
+    {
+        let queued = Arc::clone(&self.proposals)
+            .try_acquire_owned()
+            .map_err(|_| ErrorCode::Unavailable)?;
+        let state = Arc::clone(self);
+        // Keep an admitted proposal and its notification alive if a client
+        // disconnects or the HTTP request deadline expires after submission.
+        let result = tokio::spawn(async move {
+            let _queued = queued;
+            let _ordered = state.changes.write().await;
+            let result = state.store.propose(Command::V1(command)).await;
+            state.config.change_signal.notify();
+            result
+        })
+        .await
+        .map_err(|_| ErrorCode::Internal)?;
+        let Outcome::V1(applied) = result?;
         match applied {
             Applied::Rejected(code) => Err(code.into()),
             result => Ok(result),
@@ -96,6 +117,7 @@ enum Endpoint {
     Project,
     ProjectMembers,
     ProjectMember,
+    GrantCandidates,
     Keys,
     Key,
     Me,
@@ -151,6 +173,7 @@ routes! {
     GET "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}" => Key,
     PUT "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}" => Key,
     DELETE "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}" => Key,
+    GET "/projects/{projectId}/grant-candidates" => GrantCandidates,
     GET "/me" => Me,
     PATCH "/me" => Me,
     PUT "/auth/setup" => Setup,
@@ -173,29 +196,16 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Router, ErrorCode> {
-    let dummy = tokio::task::spawn_blocking(|| {
-        PasswordHash::prepare("Canaveral unused dummy password for unknown accounts")
-    })
-    .await
-    .map_err(|_| ErrorCode::Internal)?
-    .map_err(|_| ErrorCode::Internal)?;
+    let limits = config.limits;
     let dashboard = config.dashboard.clone();
-    let state = Arc::new(State {
-        store,
-        diagnostics,
-        config,
-        dummy,
-        sealer: Sealer::new().map_err(|e| e.0)?,
-        rate: Mutex::default(),
-        shutdown,
-        password_slots: Arc::new(Semaphore::new(4)),
-        changes: RwLock::default(),
-    });
+    let state = build_state(store, config, shutdown, diagnostics).await?;
     let missing = || async { crate::ApiError(ErrorCode::NotFound) };
     let api = register()
         .fallback(missing)
         .method_not_allowed_fallback(|| async { crate::ApiError(ErrorCode::MethodNotAllowed) })
-        .layer(middleware::from_fn(request_log))
+        .layer(middleware::from_fn(move |request, next| {
+            request_log(request, next, limits)
+        }))
         .with_state(state);
     let mut app = Router::new()
         .nest("/api/v1", api)
@@ -208,9 +218,50 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     Ok(app)
 }
 
-async fn request_log(request: Request, next: Next) -> Response {
+pub(crate) async fn build_state<S: Store>(
+    store: Arc<S>,
+    config: ApiConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
+) -> Result<Arc<State<S>>, ErrorCode> {
+    if !config.limits.valid() {
+        return Err(ErrorCode::InvalidRequest);
+    }
+    let limits = config.limits;
+    let dummy = tokio::task::spawn_blocking(|| {
+        PasswordHash::prepare("Canaveral unused dummy password for unknown accounts")
+    })
+    .await
+    .map_err(|_| ErrorCode::Internal)?
+    .map_err(|_| ErrorCode::Internal)?;
+    Ok(Arc::new(State {
+        store,
+        diagnostics,
+        config,
+        dummy,
+        sealer: Sealer::new().map_err(|e| e.0)?,
+        rate: Mutex::default(),
+        shutdown,
+        sign_in_slots: Arc::new(Semaphore::new(auth::SIGN_IN_SLOTS)),
+        setup_slots: Arc::new(Semaphore::new(auth::SETUP_SLOTS)),
+        watch_limits: watch::Admission::new(limits),
+        proposals: Arc::new(Semaphore::new(limits.connections)),
+        changes: RwLock::default(),
+    }))
+}
+
+async fn request_log(mut request: Request, next: Next, limits: Limits) -> Response {
     let request_id = Uuid::new_v4();
-    let mut response = next.run(request).await;
+    request.extensions_mut().insert(limits);
+    let mut response = match tokio::time::timeout(limits.request_timeout, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => crate::ApiError(ErrorCode::RequestTimeout).into_response(),
+    };
+    if response.status() == StatusCode::REQUEST_TIMEOUT {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
     tracing::info!(%request_id, status = response.status().as_u16(), "api request");
     response
         .headers_mut()
@@ -304,12 +355,15 @@ async fn dispatch<S: Store + 'static>(
         return Err(ErrorCode::MethodNotAllowed.into());
     }
     let (mut parts, body) = req.into_parts();
-    let protected = expected != Method::GET || matches!(endpoint, Endpoint::Watch);
+    if matches!(endpoint, Endpoint::Watch) {
+        return watch::upgrade(state, parts).await;
+    }
+    let protected = expected != Method::GET;
     if protected {
         auth::origin(&parts.headers, &state.config.origin, false)?;
     }
     let credentials = auth::authenticate(&parts.headers).map_err(|error| {
-        if matches!(endpoint, Endpoint::Diagnostics) {
+        if matches!(endpoint, Endpoint::Diagnostics | Endpoint::GrantCandidates) {
             ErrorCode::NotFound.into()
         } else {
             error
@@ -322,9 +376,6 @@ async fn dispatch<S: Store + 'static>(
         .await
         .map_err(|_| ErrorCode::InvalidRequest)?;
 
-    if matches!(endpoint, Endpoint::Watch) {
-        return watch::upgrade(state, parts, credentials.actor).await;
-    }
     if expected == Method::GET {
         return get(&state, endpoint, &ids, credentials.actor, parts.uri.query()).await;
     }
@@ -345,16 +396,12 @@ async fn dispatch<S: Store + 'static>(
         if credentials.actor != Actor::Anonymous && !credentials.cookie {
             return Err(ErrorCode::InvalidCredentials.into());
         }
-        let ip = request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |info| {
-                info.0.ip().to_canonical()
-            });
+        let ip = source(&request);
         return auth::sign_in(&state, request, ip, required(ids.session_id)?, id).await;
     }
     let (actor, mutation) = if matches!(endpoint, Endpoint::Setup) {
-        input::redeem(&state, request, credentials.actor).await?
+        let ip = source(&request);
+        input::redeem(&state, request, credentials.actor, ip).await?
     } else {
         (
             credentials.actor,
@@ -407,6 +454,15 @@ fn version(headers: &axum::http::HeaderMap) -> ApiResult<Option<u64>> {
     Ok(Some(version))
 }
 
+fn source(request: &Request) -> IpAddr {
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |info| {
+            info.0.ip().to_canonical()
+        })
+}
+
 pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> {
     let kind = auth::single_header(
         request.headers(),
@@ -420,8 +476,15 @@ pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> 
         return Err(ErrorCode::UnsupportedMediaType.into());
     }
     // A valid request contains at most one 1 KiB password, even before JSON escaping.
-    let bytes = to_bytes(request.into_body(), 16 * 1024)
+    let wait = request
+        .extensions()
+        .get::<Limits>()
+        .copied()
+        .unwrap_or_default()
+        .body_timeout;
+    let bytes = tokio::time::timeout(wait, to_bytes(request.into_body(), 16 * 1024))
         .await
+        .map_err(|_| ErrorCode::RequestTimeout)?
         .map_err(|_| ErrorCode::PayloadTooLarge)?;
     serde_json::from_slice(&bytes).map_err(|_| ErrorCode::InvalidRequest.into())
 }
@@ -460,6 +523,7 @@ async fn get<S: Store>(
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
         Endpoint::Me => QueryKind::Me,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
+        Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
         | Endpoint::Organisations
         | Endpoint::OrganisationMembers
@@ -534,8 +598,166 @@ async fn list<S: Store>(
     let items = page
         .items
         .iter()
-        .map(Resource::api_body)
+        .map(Resource::api_list_body)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| ErrorCode::Internal)?;
     Ok(Json(json!({ "items": items, "nextCursor": next, "watchCursor": watch })).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CandidateList {
+    organisation_id: Uuid,
+    cursor: Option<String>,
+    #[serde(default = "page_size")]
+    limit: u16,
+}
+
+async fn grant_candidates<S: Store>(
+    state: &State<S>,
+    actor: Actor,
+    ids: &Ids,
+    query: Option<&str>,
+) -> ApiResult<Response> {
+    let params: CandidateList = serde_urlencoded::from_str(query.unwrap_or_default())
+        .map_err(|_| ErrorCode::InvalidRequest)?;
+    let project = ProjectScope {
+        organisation_id: params.organisation_id,
+        project_id: required(ids.project_id)?,
+    };
+    let owner = state.owner(actor).await.map_err(|error| {
+        if error.0.status() == 401 {
+            ErrorCode::NotFound.into()
+        } else {
+            error
+        }
+    })?;
+    let after = match params.cursor {
+        Some(token) => match state.sealer.open(owner, &token) {
+            Ok(Position::GrantCandidates {
+                project: bound,
+                after,
+            }) if bound == project => Some(after),
+            _ => {
+                // A caller who cannot see this project gets the same 404
+                // regardless of the supplied cursor.
+                state
+                    .read(
+                        actor,
+                        QueryKind::GrantCandidates {
+                            project,
+                            after: None,
+                            limit: 1,
+                        },
+                    )
+                    .await?;
+                return Err(ErrorCode::CursorExpired.into());
+            }
+        },
+        None => None,
+    };
+    let reply = state
+        .read(
+            actor,
+            QueryKind::GrantCandidates {
+                project,
+                after,
+                limit: params.limit,
+            },
+        )
+        .await?;
+    let View::GrantCandidates(page) = reply.value else {
+        return Err(ErrorCode::Internal.into());
+    };
+    let next = page
+        .next_after
+        .map(|after| {
+            state
+                .sealer
+                .seal(owner, Position::GrantCandidates { project, after })
+        })
+        .transpose()?;
+    Ok(Json(json!({"items": page.items, "nextCursor": next})).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    async fn state() -> Arc<State<MemoryStore>> {
+        build_state(
+            Arc::new(MemoryStore::default()),
+            ApiConfig {
+                origin: "http://127.0.0.1".into(),
+                secure: false,
+                dashboard: None,
+                limits: Limits::default(),
+                change_signal: ChangeSignal::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn saturated_setup_pool_cannot_starve_sign_in_or_spend_account_budget() {
+        let state = state().await;
+        let account = Uuid::new_v4();
+        let request = || {
+            Request::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "accountId": account, "password": "test password", "delivery": "bearer",
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let busy = Arc::clone(&state.sign_in_slots)
+            .acquire_many_owned(auth::SIGN_IN_SLOTS as u32)
+            .await
+            .unwrap();
+        for _ in 0..6 {
+            let error = auth::sign_in(&state, request(), source, Uuid::new_v4(), Uuid::new_v4())
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.0, ErrorCode::Unavailable);
+        }
+        drop(busy);
+        let _setup_busy = Arc::clone(&state.setup_slots)
+            .acquire_many_owned(auth::SETUP_SLOTS as u32)
+            .await
+            .unwrap();
+        assert_eq!(
+            auth::sign_in(&state, request(), source, Uuid::new_v4(), Uuid::new_v4())
+                .await
+                .err()
+                .unwrap()
+                .0,
+            ErrorCode::InvalidCredentials,
+        );
+        let body = json!({
+            "token": CredentialKind::Setup.generate().unwrap(),
+            "displayName": "Test person",
+            "password": "a fixture password",
+        });
+        let setup = Request::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert_eq!(
+            input::redeem(&state, setup, Actor::Anonymous, source)
+                .await
+                .err()
+                .unwrap()
+                .0,
+            ErrorCode::InvalidCredentials
+        );
+    }
 }
