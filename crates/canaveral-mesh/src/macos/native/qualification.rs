@@ -558,6 +558,9 @@ fn macos_wire_fixture() {
         "killed process still owns its utun"
     );
     routing
+        .verify_guard(prefix().network, prefix())
+        .expect("persistent overlay prefix survived daemon death");
+    routing
         .verify_guard(SPARE, prefix())
         .expect("reject route survived daemon death");
     drop(source);

@@ -934,6 +934,7 @@ coverage:
         tests:
           - canaveral_mesh::macos::native::qualification::macos_wire_fixture
           - canaveral_mesh::macos::native::tests::owner_lock_excludes_a_second_open_until_drop
+          - canaveral_mesh::macos::system::tests::persistent_guard_requires_an_unscoped_loopback_prefix
           - canaveral_mesh::macos::system::tests::scoped_host_route_uses_a_local_ip_gateway_and_explicit_interface_address
   - capabilities:
       - mesh-macos-operation:MacosAdapter.install

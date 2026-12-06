@@ -9,6 +9,7 @@ use std::mem::{offset_of, size_of};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 use uuid::Uuid;
 
 // Darwin sys/sockio.h and net/route.h.
@@ -34,6 +35,10 @@ const RTA_GATEWAY: i32 = 2;
 const RTA_NETMASK: i32 = 4;
 const RTA_IFP: i32 = 16;
 const RTA_IFA: i32 = 32;
+
+// Darwin broadcasts ordinary routing replies. PID and sequence must identify
+// one request across all routing sockets in the process.
+static ROUTE_SEQUENCE: AtomicI32 = AtomicI32::new(0);
 
 #[repr(C)]
 struct Timebase {
@@ -425,11 +430,12 @@ struct Route {
 }
 
 impl Route {
-    fn reject_covers(&self, prefix: OverlayPrefix) -> bool {
+    fn reject_covers(&self, prefix: OverlayPrefix, loopback: u16) -> bool {
         self.flags & (RTF_REJECT | RTF_BLACKHOLE) != 0
             && self.flags & (RTF_UP | RTF_STATIC) == (RTF_UP | RTF_STATIC)
             && self.expires == 0
-            && self.flags & RTF_HOST == 0
+            && self.flags & (RTF_HOST | RTF_IFSCOPE) == 0
+            && self.index == loopback
             && self.destination == prefix.network
             && self.mask == Some(prefix.length)
     }
@@ -530,7 +536,6 @@ fn append_host_route_addresses(bytes: &mut Vec<u8>, link: &[u8], local: Option<I
 
 pub(super) struct RoutingSocket {
     file: File,
-    sequence: i32,
     scoped: bool,
 }
 
@@ -545,7 +550,6 @@ impl RoutingSocket {
         sockopt(&fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, &timeout)?;
         Ok(Self {
             file: fd.into(),
-            sequence: 0,
             scoped: false,
         })
     }
@@ -559,13 +563,22 @@ impl RoutingSocket {
         // On the shared runner another fixture instance can hold the address
         // locally. Its interface scope keeps the host routes separate.
         let target = if self.scoped { prefix.network } else { address };
-        let route = self.request(RTM_GET, target, None)?;
-        if !parse_route(&route)?.reject_covers(prefix) {
-            return Err(io::Error::other(
-                "overlay address has no exclusively provisioned reject route",
-            ));
-        }
-        Ok(())
+        let response = self.request(RTM_GET, target, None)?;
+        let route = parse_route(&response)?;
+        network_step(
+            "verify persistent overlay reject route",
+            "lo0",
+            target,
+            || {
+                let loopback = interface_index(c"lo0")?;
+                if !route.reject_covers(prefix, loopback) {
+                    return Err(io::Error::other(format!(
+                    "expected unscoped static reject or blackhole on lo0 (index {loopback}) for {prefix:?}; got {route:?}"
+                )));
+                }
+                Ok(())
+            },
+        )
     }
 
     pub fn verify_host(&mut self, tunnel: &Tunnel, address: IpAddr) -> io::Result<()> {
@@ -627,15 +640,17 @@ impl RoutingSocket {
         address: IpAddr,
         tunnel: Option<&Tunnel>,
     ) -> io::Result<Vec<u8>> {
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("PF_ROUTE sequence exhausted"))?;
+        let sequence = ROUTE_SEQUENCE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                last.checked_add(1)
+            })
+            .map_err(|_| io::Error::other("PF_ROUTE sequence exhausted"))?
+            + 1;
         let pid = std::process::id() as i32;
         let mut bytes = vec![0; HEADER];
         bytes[VERSION] = libc::RTM_VERSION as u8;
         bytes[TYPE] = kind;
-        bytes[SEQ..SEQ + 4].copy_from_slice(&self.sequence.to_ne_bytes());
+        bytes[SEQ..SEQ + 4].copy_from_slice(&sequence.to_ne_bytes());
         bytes[PID..PID + 4].copy_from_slice(&pid.to_ne_bytes());
         let destination = sockaddr(address);
         bytes.extend(&destination);
@@ -670,17 +685,40 @@ impl RoutingSocket {
         bytes[ADDRS..ADDRS + 4].copy_from_slice(&address_bits.to_ne_bytes());
         let length = bytes.len() as u16;
         bytes[..2].copy_from_slice(&length.to_ne_bytes());
+        let mut response = [0u8; 2048];
+        // An idle observer can accumulate unrelated broadcasts. Empty its
+        // receive queue before asking the kernel to enqueue our reply.
+        for attempt in 0..=256 {
+            // SAFETY: The buffer is writable, and MSG_DONTWAIT applies only to this receive.
+            let size = unsafe {
+                libc::recv(
+                    self.file.as_raw_fd(),
+                    response.as_mut_ptr().cast(),
+                    response.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if size < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                return Err(error);
+            }
+            if attempt == 256 {
+                return Err(io::Error::other("PF_ROUTE broadcast queue did not drain"));
+            }
+        }
         if self.file.write(&bytes)? != bytes.len() {
             return Err(io::Error::other("truncated PF_ROUTE write"));
         }
-        let mut response = [0u8; 2048];
         for _ in 0..64 {
             let size = self.file.read(&mut response)?;
             if size < HEADER
                 || response[VERSION] != libc::RTM_VERSION as u8
                 || response[TYPE] != kind
                 || i32_at(&response, PID) != pid
-                || i32_at(&response, SEQ) != self.sequence
+                || i32_at(&response, SEQ) != sequence
             {
                 continue;
             }
@@ -703,6 +741,29 @@ impl RoutingSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_guard_requires_an_unscoped_loopback_prefix() {
+        let network = IpAddr::from([198, 18, 221, 0]);
+        let prefix = OverlayPrefix::new(network, 24).unwrap();
+        let mut route = Route {
+            flags: RTF_UP | RTF_STATIC | RTF_REJECT | RTF_GATEWAY,
+            index: 1,
+            destination: network,
+            mask: Some(24),
+            expires: 0,
+        };
+        assert!(route.reject_covers(prefix, 1));
+        assert!(!route.reject_covers(prefix, 14));
+        route.flags |= RTF_IFSCOPE;
+        assert!(!route.reject_covers(prefix, 1));
+        route.flags &= !RTF_IFSCOPE;
+        route.mask = Some(25);
+        assert!(!route.reject_covers(prefix, 1));
+        route.mask = Some(24);
+        route.expires = 1;
+        assert!(!route.reject_covers(prefix, 1));
+    }
 
     #[test]
     fn scoped_host_route_uses_a_local_ip_gateway_and_explicit_interface_address() {

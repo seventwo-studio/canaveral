@@ -288,6 +288,24 @@ AVX-512 IFMA and VL. Apple silicon cannot compile that backend. Backend
 selection depends on the target and compiler configuration, so a Cargo
 feature graph alone cannot enforce this restriction. Re-examine the
 adapter's supported targets and the advisory before adding x86-64 macOS.
+
+## macOS overlay route guard
+
+Before starting the adapter, the network administrator provisions an unscoped,
+nonexpiring static reject or blackhole route on `lo0` for each dedicated overlay
+prefix. Provisioning must exclude unrelated more-specific routes into those
+prefixes. The adapter verifies the guard before adding owned utun host routes
+and during grant read-back. The guard belongs to the installation and remains
+in the kernel when a daemon exits, crashes or uninstalls its utun. Remove it
+only during clean installation teardown, after withdrawing overlay workloads
+and removing all owned utun routes. Without the guard, an overlay destination
+could fall through to the underlay default route after daemon death.
+
+The guard protects routing after process death. It does not enforce the lease
+deadline in the kernel. macOS reports `deadline_in_kernel: false` and checks
+deadlines in userspace at release. The hosted SIGKILL fixture verifies both
+the persistent prefix and the route selected for a formerly permitted address
+before it restarts the daemon.
 [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
 
 ## Linux adapter
