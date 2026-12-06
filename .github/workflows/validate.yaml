@@ -119,8 +119,16 @@ jobs:
             target
           key: foundation-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: cargo fmt -p canaveral-domain -p canaveral-store -p canaverald --check
-      - run: cargo clippy -p canaveral-domain -p canaveral-store -p canaverald --all-targets --all-features --locked -- -D warnings
-      - run: cargo test -p canaveral-domain -p canaveral-store -p canaverald --all-features --locked
+      - run: cargo clippy -p canaveral-domain -p canaveral-store --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy -p canaverald --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
+      - run: cargo test -p canaverald --locked
+      - name: Check the daemon with an embedded dashboard fixture
+        env:
+          CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard
+        run: |
+          cargo clippy -p canaverald --all-targets --features embedded-dashboard --locked -- -D warnings
+          cargo test -p canaverald --features embedded-dashboard --locked
       - name: Install checksum-pinned cargo-deny
         env:
           DENY_TARGET: ${{ matrix.deny-target }}
