@@ -58,6 +58,65 @@ pub struct LossAdmission<'a> {
     pub grant_cutoff: Option<RenewalCutoff>,
 }
 
+/// Replica-identical context for applying an accepted loss confirmation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LossApplyEvidence {
+    pub installation_id: Uuid,
+    pub epoch: u64,
+    pub membership: super::Revision,
+    pub subject: LossSubject,
+    pub operation_id: Uuid,
+    pub intent: EntryIdentity,
+    pub confirmation: EntryIdentity,
+}
+
+pub(crate) fn apply_evidence(
+    tx: &Connection,
+    db: &Database,
+    id: LogId,
+    predecessor: super::LogPosition,
+    request: &LeaderCommand,
+    subject: LossSubject,
+) -> StorageResult<LossApplyEvidence> {
+    let encoded: Vec<u8> = tx
+        .query_row(
+            "SELECT evidence FROM loss_positions WHERE position = ?1 AND confirmation",
+            [sql_index(id.index)?],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .ok_or(StoreError::Corrupt)?;
+    let assigned: AssignedConfiguration = decode(&encoded)?;
+    let bytes = super::persistence::log_bytes(tx, id.index)?.ok_or(StoreError::Corrupt)?;
+    let entry = entry_identity(id, &bytes);
+    let marker = db.marker();
+    if assigned.entry != entry
+        || assigned.predecessor.position != predecessor
+        || assigned.installation_id != marker.installation_id
+        || assigned.epoch != marker.epoch
+        || assigned.configuration.revision != Some(request.authority.membership)
+        || super::renewal::fixed_configuration(tx, db)?.as_ref() != Some(&assigned.configuration)
+    {
+        return Err(StoreError::Corrupt);
+    }
+    let Command::V2(body) = request.command();
+    let operation = body
+        .operation
+        .as_ref()
+        .filter(|operation| !operation.id.is_nil())
+        .ok_or(StoreError::Corrupt)?;
+    Ok(LossApplyEvidence {
+        installation_id: assigned.installation_id,
+        epoch: assigned.epoch,
+        membership: request.authority.membership,
+        subject,
+        operation_id: operation.id,
+        intent: assigned.predecessor,
+        confirmation: entry,
+    })
+}
+
 /// Local leader attribution from the durable Raft commit frontier.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LossCommitEvidence {

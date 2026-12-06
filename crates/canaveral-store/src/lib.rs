@@ -135,6 +135,7 @@ pub struct StoreHealth {
     /// Last log index covered by the latest durable snapshot.
     pub snapshot_last_index: Option<u64>,
     pub peer_progress: std::collections::BTreeMap<Uuid, replication::PeerProgress>,
+    pub loss_retention: Option<replication::LossRetentionHealth>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -532,6 +533,7 @@ impl SqliteStore {
             Default::default()
         };
         Ok(StoreHealth {
+            loss_retention: self.loss_retention_health().await?,
             peer_progress,
             last_applied,
             schema_version,

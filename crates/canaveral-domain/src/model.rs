@@ -631,7 +631,7 @@ pub enum Applied {
     Resource(Resource),
     Session(Session),
     Empty,
-    Rejected(ErrorCode),
+    Rejected(#[serde(with = "applied_error")] ErrorCode),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -714,10 +714,42 @@ errors! {
     InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    LossRetentionFull => ("loss_retention_full", 503, "Loss retention limit reached"),
     ControlQuorumUnavailable => ("control_quorum_unavailable", 503, "Control quorum unavailable"),
     ControlLeaderRequired => ("control_leader_required", 503, "Retry on the control leader"),
     ControlLeaderAddressUnavailable => ("control_leader_address_unavailable", 503, "Control leader address unavailable"),
     EnrolmentUnavailable => ("enrolment_unavailable", 503, "No advertised enrolment endpoint"),
+}
+
+// Admission errors raised before append are API responses, not Raft outcomes.
+mod applied_error {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::ErrorCode;
+
+    pub(super) fn serialize<S: Serializer>(
+        code: &ErrorCode,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if *code == ErrorCode::LossRetentionFull {
+            return Err(serde::ser::Error::custom(
+                "loss retention refusal is not an applied outcome",
+            ));
+        }
+        code.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ErrorCode, D::Error> {
+        let code = ErrorCode::deserialize(deserializer)?;
+        if code == ErrorCode::LossRetentionFull {
+            return Err(serde::de::Error::custom(
+                "loss retention refusal is not an applied outcome",
+            ));
+        }
+        Ok(code)
+    }
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.

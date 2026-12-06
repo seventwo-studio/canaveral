@@ -183,7 +183,9 @@ impl Reply {
                         || (name == "Canaveral-Leader"
                             && self.json()["code"] != "control_leader_required")
                         || (name == "Retry-After"
-                            && self.json()["code"] == "receipt_quota_exceeded");
+                            && (self.json()["code"] == "receipt_quota_exceeded"
+                                || (self.status == 503
+                                    && self.json()["code"] != "loss_retention_full")));
                     assert!(optional, "required response header {name} absent");
                 }
             }
@@ -311,6 +313,7 @@ impl Server {
             health: |_| {
                 Box::pin(async {
                     Ok(StoreHealth {
+                        loss_retention: None,
                         peer_progress: Default::default(),
                         schema_version: 0,
                         raft_running: true,
@@ -1528,6 +1531,7 @@ async fn store_failures_match_openapi() {
     for (failure, code) in [
         (StoreError::Corrupt, ErrorCode::Internal),
         (StoreError::Unavailable, ErrorCode::Unavailable),
+        (StoreError::LossRetentionFull, ErrorCode::LossRetentionFull),
     ] {
         let server = Server::start_with(
             Arc::new(ObservedStore {
@@ -1540,10 +1544,13 @@ async fn store_failures_match_openapi() {
             },
         )
         .await;
-        server
+        let response = server
             .send(Method::GET, "/installation", f.auth("operator"), None, None)
-            .await
-            .code(code);
+            .await;
+        response.code(code);
+        if code == ErrorCode::LossRetentionFull {
+            assert_eq!(response.headers["retry-after"], "60");
+        }
         server.stop().await;
     }
 }

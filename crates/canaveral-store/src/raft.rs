@@ -722,6 +722,10 @@ fn apply_domain_command(
     tx: &Connection,
     mut rows: Rows<'_>,
     command: Command,
+    loss: Option<(
+        &dyn crate::replication::ConsensusGate,
+        &crate::replication::LossApplyEvidence,
+    )>,
 ) -> StorageResult<Outcome> {
     if !database.is_replicated() {
         return apply(&mut rows, command);
@@ -733,7 +737,19 @@ fn apply_domain_command(
     tx.execute_batch("SAVEPOINT control_command")
         .map_err(sql_error)?;
     rows.track_node_writes();
-    let outcome = apply(&mut rows, command)?;
+    let custom = loss
+        .map(|(gate, evidence)| gate.apply_loss_command(evidence, &command, &mut rows))
+        .transpose()?
+        .flatten();
+    if let Some(outcome @ Outcome::V1(Applied::Rejected(_))) = custom {
+        tx.execute_batch("ROLLBACK TO control_command; RELEASE control_command")
+            .map_err(sql_error)?;
+        return Ok(outcome);
+    }
+    let outcome = match custom {
+        Some(outcome) => outcome,
+        None => apply(&mut rows, command)?,
+    };
     if let Some(code) =
         crate::replication::node_write_rejection(tx, database.marker(), &rows, effect)?
     {
@@ -849,7 +865,7 @@ impl RaftStateMachine<Types> for Backend {
                             if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command) || gate.loss_subject(&command).is_some()) {
                                 Some(crate::replication::rejected_leader_command())
                             } else {
-                                Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
+                                Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command, None)?)
                             }
                         }
                         Payload::Normal(Prepared::LeaderIntent(request)) => {
@@ -905,12 +921,15 @@ impl RaftStateMachine<Types> for Backend {
                                     {
                                         crate::replication::rejected_leader_command()
                                     } else {
-                                        apply_domain_command(&database, &tx, rows, request.command.clone())?
+                                        let evidence = crate::replication::loss_history::apply_evidence(
+                                            &tx, &database, entry.log_id, intent, &request, subject,
+                                        )?;
+                                        apply_domain_command(&database, &tx, rows, request.command.clone(), Some((gate.as_ref(), &evidence)))?
                                     }
                                 } else if let Some(code) = crate::replication::renewal::retention_refusal(&tx, renewal_key)? {
                                     Applied::Rejected(code).into()
                                 } else {
-                                    let outcome = apply_domain_command(&database, &tx, rows, request.command.clone())?;
+                                    let outcome = apply_domain_command(&database, &tx, rows, request.command.clone(), None)?;
                                     if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
                                         crate::replication::renewal::applied(
                                             &tx, &database, intent,
@@ -1108,6 +1127,7 @@ pub(crate) fn io_error(error: StoreError) -> io::Error {
             io::Error::new(io::ErrorKind::InvalidData, "invalid durable store data")
         }
         StoreError::Unavailable => io::Error::other("durable store unavailable"),
+        StoreError::LossRetentionFull => io::Error::other(crate::replication::loss_retention::Full),
     }
 }
 

@@ -2231,8 +2231,11 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: Store unavailable
+      description: Store unavailable or an admission limit prevents the write.
       headers:
+        Retry-After:
+          description: For loss_retention_full, wait before retrying with the same operation ID.
+          schema: {type: integer, minimum: 1}
         Canaveral-Leader:
           description: The committed leader's API address for a control_leader_required response.
           schema: {type: string}
@@ -2245,7 +2248,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, control_quorum_unavailable, control_leader_required, control_leader_address_unavailable]
+                    enum: [unavailable, loss_retention_full, control_quorum_unavailable, control_leader_required, control_leader_address_unavailable]
     JoinMaterialUnavailable:
       description: Store unavailable or no enrolment endpoint is advertised.
       content:
@@ -2818,6 +2821,7 @@ components:
         - invalid_failover_reserve
         - internal
         - unavailable
+        - loss_retention_full
         - control_quorum_unavailable
         - control_leader_required
         - control_leader_address_unavailable

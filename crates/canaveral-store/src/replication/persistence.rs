@@ -246,6 +246,7 @@ pub(super) async fn admit_local(
                 payload,
             })
             .collect::<Vec<_>>();
+        super::loss_retention::admit_local(&tx, &entries, database.loss_retention_limits())?;
         let allowed = super::loss_history::admit(
             &tx,
             &database,

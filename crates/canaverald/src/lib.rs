@@ -50,6 +50,7 @@ impl From<StoreError> for ApiError {
         match error {
             StoreError::Corrupt => ErrorCode::Internal,
             StoreError::Unavailable => ErrorCode::Unavailable,
+            StoreError::LossRetentionFull => ErrorCode::LossRetentionFull,
         }
         .into()
     }
@@ -85,7 +86,10 @@ impl ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if self.0 == ErrorCode::RateLimited {
+        if matches!(
+            self.0,
+            ErrorCode::RateLimited | ErrorCode::LossRetentionFull
+        ) {
             headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         }
         response

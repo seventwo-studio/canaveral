@@ -26,6 +26,12 @@ docs.
 | Time | UTC Unix seconds. A credential is expired at its expiry time. |
 | Errors | `application/problem+json`. The stable codes are in `components.schemas.ErrorCode` and the domain's `ErrorCode`. A missing resource and an inaccessible resource return the same 404 body. A 403 can describe a forbidden action on a resource the caller can see. |
 
+A replicated write blocked by a held loss log at its byte limit returns
+HTTP 503 with code `loss_retention_full` and `Retry-After`. The store refuses
+the write before append. Retry with the same operation ID after the indicated
+delay. The refusal can persist until every voter in the pinned roster has
+durably applied through the resolving position.
+
 Receipts are keyed by principal, HTTP method, normalised path and operation ID.
 Account identity survives a new session. Sign-out receipts belong to the session
 because `current` changes meaning across sessions. A different principal cannot

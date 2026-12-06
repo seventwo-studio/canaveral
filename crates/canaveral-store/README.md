@@ -584,28 +584,55 @@ Applying a loss intent holds compaction before the intent on every replica.
 A leader can append a release only after verifying a durable match and
 durable application through the last possible confirmation slot for every
 voter in that pinned roster. Applies use FULL while the hold is active,
-including on voters without a local pin. Voter progress is authenticated
-and bound to the leader's current term and membership revision. The release
-carries both frontiers for each voter, and each replica applies it before
-publishing an image that crosses the hold. A newer intent outside the proven range keeps
-the hold in place. If a replacement wins the slot, its committed apply
-resolves the old pin. A successor can verify release again using its own term.
+including on voters without a local pin. The leader reads per-voter matches
+from its Raft replication session and separately requests each peer's durable
+applied position over the authenticated transport. Progress replies carry
+no term. The store binds release admission to the leader's term and
+membership revision and checks both positions through the same retained
+slot. Each replica applies the release before publishing an image that
+crosses the hold. A newer intent outside the proven range keeps the hold in
+place. If a replacement wins the slot, its committed apply resolves the old
+pin. A successor can verify release again using its own term.
 
-The store refuses fresh loss intents once the held range reaches 4,096 log
-entries. The hold and already-admitted confirmations remain valid. Ordinary
-proposals can extend the log beyond that watermark, so a prolonged voter
-outage requires disk monitoring. The hold has no timer.
+The current implementation uses a 256 MiB held log budget and warns at
+192 MiB. Configure these through `ReplicationOptions::loss_retention` at
+startup, with a positive warning threshold below the maximum. Health
+reports the oldest retained slot, last resolving slot, entry count, encoded
+log bytes, thresholds and voters whose durable progress lacks proof. A
+follower can report only its own proof. Snapshot deferral emits a rate-limited
+log message. Once the projected held span exceeds the budget, the leader
+returns `StoreError::LossRetentionFull` before appending. The same refusal
+reaches forwarded writers. Releases, the entry that can resolve the current
+slot and Raft's own progress entries can still append. The limit covers
+serialized log bytes, so leave disk headroom for SQLite pages, WAL and these
+recovery entries. Fresh loss intents also stop at the 4,096-entry watermark.
 
 Use `oldest_retained_loss_slot`, `oldest_historical_loss_pin` and
-`historical_loss_pins(index)` to identify the blocked prefix or local pin.
-Restore connectivity to the original database and let a healthy quorum
-replicate through the resolving slot. While a voter remains offline, the
-remaining voters retain that prefix even across elections. If storage damage
-has destroyed every copy of the resolving log, preserve the affected database
-and escalate for cluster recovery. Rebuilding as a learner requires a fresh
-identity and safe retirement of the old voter authority, which the fixed
-epoch does not permit. A future model could allow snapshot-based pin
-retirement with proof of the committed result at the exact position and digest.
+`historical_loss_pins(index)` to identify a blocked prefix or local pin.
+A returning voter needs its original identity, database and durable history.
+Restore connectivity and let the quorum replicate and apply through the
+resolving slot. An operator restore needs an intact copy of that voter's
+database and vote, log and local pin history consistent with the durable
+matches already reported. A wiped voter or an older restore cannot claim
+its previous progress. The hold has no timer. If every reachable copy of
+the resolving log is lost, preserve the databases and escalate for epoch
+replacement. Rebuilding as a learner requires a fresh identity and safe
+retirement of the old voter authority. Epoch replacement and learner rebuild
+inside a pinned epoch are outside this store interface. A future model could
+allow snapshot-based pin retirement with proof of the committed result at
+the exact position and digest.
+
+The optional `ConsensusGate::apply_loss_command` callback runs before ordinary
+domain apply in the FULL transaction for a new accepted confirmation. It
+receives the original command, a domain transaction and `LossApplyEvidence`.
+The evidence binds the operation, host incarnation, installation and epoch,
+checked roster revision and exact intent and confirmation identities.
+Application-specific observations such as the window belong to the unchanged
+command. The callback can record the decision and return its outcome. Return
+`None` with no writes to use ordinary domain apply. A callback rejection or
+storage error rolls back its writes. Replay uses the existing outcome and
+does not run the callback again. Store durable callback results in domain
+rows to carry them through snapshots.
 
 The required foundation job covers these loss mutations:
 `probe-acks-loss`, `stale-retry`, `serialize-probe`, `ignore-grant-cutoff`,

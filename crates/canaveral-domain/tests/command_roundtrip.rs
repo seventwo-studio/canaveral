@@ -575,7 +575,13 @@ fn samples() -> Golden {
             }),
             Applied::Empty,
         ])
-        .chain(ErrorCode::ALL.iter().copied().map(Applied::Rejected))
+        .chain(
+            ErrorCode::ALL
+                .iter()
+                .copied()
+                .filter(|code| *code != ErrorCode::LossRetentionFull)
+                .map(Applied::Rejected),
+        )
         .map(Outcome::from)
         .collect();
     Golden { commands, outcomes }
@@ -610,6 +616,14 @@ fn command_roundtrip() {
         .unwrap();
         return;
     }
+    assert!(serde_json::to_string(&Outcome::from(Applied::Rejected(
+        ErrorCode::LossRetentionFull
+    )))
+    .is_err());
+    assert!(serde_json::from_str::<Outcome>(
+        r#"{"version":"1","outcome":{"kind":"rejected","value":"loss_retention_full"}}"#
+    )
+    .is_err());
     let golden = include_str!("command_v2.json");
     assert_eq!(encoded, golden);
     assert_eq!(serde_json::from_str::<Golden>(golden).unwrap(), fixture);
