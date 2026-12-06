@@ -12,9 +12,15 @@ export default defineConfig({
   reporter: process.env.CI ? "./e2e/safe-reporter.ts" : "list",
   preserveOutput: process.env.CI ? "never" : "always",
   workers: 1,
-  projects: displays.flatMap(({ name, viewport }) =>
-    (["light", "dark"] as const).map(colorScheme => ({ name: `${name}-${colorScheme}`, use: { viewport, colorScheme } })),
-  ),
+  forbidOnly: true,
+  projects: [
+    { name: "sdk", testMatch: "**/sdk.spec.ts" },
+    ...displays.flatMap(({ name, viewport }) =>
+      (["light", "dark"] as const).map(colorScheme => ({
+        name: `${name}-${colorScheme}`, testIgnore: "**/sdk.spec.ts", use: { viewport, colorScheme },
+      })),
+    ),
+  ],
   use: {
     browserName: "chromium",
     actionTimeout: 20_000,

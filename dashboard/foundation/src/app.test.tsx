@@ -255,6 +255,10 @@ it("issues a pending invitation, shows its credential once, and revokes the seat
   expect(screen.getAllByText(/^cnv_setup_/)).toHaveLength(1);
   await user.click(dialogButton("Copy credential"));
   expect(await navigator.clipboard.readText().then(value => value.startsWith("cnv_setup_"))).toBe(true);
+  vi.spyOn(navigator.clipboard, "writeText").mockRejectedValueOnce(new Error("Clipboard permission denied"));
+  await user.click(dialogButton("Copy credential"));
+  expect(await screen.findByText("Clipboard unavailable. Select and copy the credential.")).toBeTruthy();
+  expect(screen.getAllByText(/^cnv_setup_/)).toHaveLength(1);
   await user.click(dialogButton("I have copied it"));
   expect(screen.queryByText(/^cnv_setup_/)).toBeNull();
   await user.click(await screen.findByRole("button", { name: "Revoke invitation" }));
@@ -565,6 +569,36 @@ it("shows answering-node diagnostics only on the operator installation screen", 
   expect(screen.queryByRole("button", { name: "Installation" })).toBeNull();
   expect(member.validated.calls.some(call => call.operation === "getInstallationDiagnostics")).toBe(false);
   member.validated.assertValid();
+});
+
+it("keeps installation inventory available when diagnostics fail and lets the operator retry", async () => {
+  let calls = 0;
+  const { user, button, validated } = workspace(call => {
+    if (call.operation === "getInstallationDiagnostics" && ++calls === 1) return issue(503, "unavailable");
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Installation" }));
+  expect(await screen.findByText("Canaveral could not complete the request.")).toBeTruthy();
+  expect(screen.getByText(node.name)).toBeTruthy();
+  await user.click(button("Refresh diagnostics"));
+  expect(await screen.findByText(diagnostics.daemonVersion)).toBeTruthy();
+  expect(calls).toBe(2);
+  validated.assertValid();
+});
+
+it("explains the rename fan-out limit and preserves the current and proposed names", async () => {
+  const { user, button, dialogButton, validated } = workspace(call => call.operation === "editMe"
+    ? issue(409, "membership_fanout_exceeded") : baseline(call));
+  await user.click(await screen.findByRole("button", { name: "Edit profile" }));
+  const name = screen.getByLabelText<HTMLInputElement>("Display name");
+  await user.clear(name);
+  await user.type(name, "Proposed name");
+  await user.click(dialogButton("Save name"));
+  expect(await screen.findByText(/belongs to too many organisations and projects/)).toBeTruthy();
+  expect(name.value).toBe("Proposed name");
+  await user.click(dialogButton("Cancel"));
+  expect(screen.getAllByText(account.displayName).length).toBeGreaterThan(0);
+  validated.assertValid();
 });
 
 it("explains when grant candidates are hidden and does not submit without a candidate", async () => {

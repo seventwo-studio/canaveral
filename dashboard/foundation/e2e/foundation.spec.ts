@@ -122,6 +122,14 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     return confirmCredential(page, "cnv_setup_", () => review(page, variant, "issued-invitation-" + target));
   }
 
+  async function checkConfirmation(page: Page, trigger: string, title: string | RegExp, name: string) {
+    await button(page, trigger).click();
+    await expect(dialog(page)).toHaveAccessibleName(title);
+    await review(page, variant, name);
+    await button(page, "Cancel").click();
+    await expect(dialog(page)).toHaveCount(0);
+  }
+
   try {
     const operator = await persona("operator");
     await firstLoad(operator, origin, variant);
@@ -160,6 +168,13 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
       await expect(row.getByRole("button", { name: "Replace first-owner invitation" })).toBeVisible();
     }
     await review(operator, variant, "installation-organisations");
+    await button(operator, "Disable " + nameB).click();
+    await submit(operator, "Disable organisation");
+    await button(operator, "Re-enable " + nameB).click();
+    await expect(dialog(operator)).toHaveAccessibleName("Re-enable organisation");
+    await review(operator, variant, "re-enable-organisation");
+    await submit(operator, "Re-enable organisation");
+    await expect(button(operator, "Disable " + nameB)).toBeVisible();
 
     const otherOperator = await persona("operator");
     await otherOperator.goto(origin);
@@ -193,6 +208,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await expect(operator.getByRole("listitem").filter({ has: operator.getByRole("heading", { name: nameA }) })
       .getByRole("button", { name: "Replace first-owner invitation" })).toHaveCount(0);
     await review(otherOperator, variant, "operator-organisation-complete");
+    await checkConfirmation(otherOperator, "Disable " + nameA, "Disable organisation", "disable-organisation");
     await review(ownerA, variant, "owner-a-account");
     await ownerA.getByRole("button", { name: "Open " + nameA }).click();
     await expect(ownerA.getByRole("heading", { name: nameA })).toBeVisible();
@@ -200,6 +216,15 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     const orgAPath = new URL(ownerA.url()).pathname;
 
     const member = await persona("member");
+    await member.addInitScript(() => {
+      const current = window as Window & { testWatchSocket?: WebSocket };
+      window.WebSocket = class extends WebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          if (new URL(url, location.href).pathname === "/api/v1/watch") current.testWatchSocket = this;
+        }
+      };
+    });
     await member.goto(origin);
     await invite(ownerA, "new-member");
     await button(ownerA, "Replace credential").click();
@@ -208,6 +233,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await submit(ownerA, "Replace credential");
     const inviteA = await confirmCredential(ownerA, "cnv_setup_", () =>
       review(ownerA, variant, "replacement-member-credential"));
+    await checkConfirmation(ownerA, "Revoke invitation", "Revoke invitation", "revoke-invitation");
     await ownerA.getByText("Invitation history", { exact: true }).click();
     await expect(ownerA.locator("details[open]").getByText("For the survey team", { exact: true })).toBeVisible();
     const noted = ownerA.locator("details[open]").getByRole("listitem").filter({ hasText: "For the survey team" });
@@ -221,11 +247,15 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await expect(member.getByText("Live updates", { exact: true })).toBeVisible();
     await expect(member.getByText("Ask an owner for access to a project.")).toBeVisible();
     await review(member, variant, "member-organisation");
+    await checkConfirmation(ownerA, "Change role", /^Change role for /, "change-organisation-role");
+    // Both members share a display name. Select the non-owner row by its available action.
+    await checkConfirmation(ownerA, "Remove member", /^Remove member for /, "remove-organisation-member");
 
     await button(ownerA, "Create project").click();
     await ownerA.getByLabel("Project name").fill(projectName);
     await review(ownerA, variant, "create-project");
     await submit(ownerA, "Create project");
+    await checkConfirmation(ownerA, "Delete project", "Delete project", "delete-project-from-list");
     await button(ownerA, "Open " + projectName).click();
     await expect(ownerA.getByRole("heading", { name: projectName })).toBeVisible();
     await review(ownerA, variant, "project-owner");
@@ -236,6 +266,8 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await review(ownerA, variant, "create-project-key");
     await submit(ownerA, "Create key");
     await confirmCredential(ownerA, "cnv_key_", () => review(ownerA, variant, "issued-project-key"));
+    await checkConfirmation(ownerA, "Revoke key", "Revoke key", "revoke-project-key");
+    await checkConfirmation(ownerA, "Delete project", "Delete project", "delete-project");
 
     await button(ownerA, "Grant access").click();
     await ownerA.getByRole("searchbox", { name: "Search members" }).fill("Casey");
@@ -250,11 +282,21 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await button(member, "Open " + projectName).click();
     await expect(member.getByRole("heading", { name: projectName })).toBeVisible();
     await expect(member.getByText("Live updates", { exact: true })).toBeVisible();
+    const reconnected = member.waitForEvent("websocket", socket =>
+      new URL(socket.url()).searchParams.get("scope") === "organisation");
+    await member.evaluate(() => {
+      const socket = (window as Window & { testWatchSocket?: WebSocket }).testWatchSocket;
+      if (socket?.readyState !== WebSocket.OPEN) throw new Error("Organisation watch is not connected");
+      socket.close(4000);
+    });
+    expect(Boolean(new URL((await reconnected).url()).searchParams.get("cursor"))).toBe(true);
+    await expect(member.getByText("Live updates", { exact: true })).toBeVisible();
     const crumbs = member.getByRole("navigation", { name: "Breadcrumb" });
     await expect(crumbs.getByRole("link", { name: nameA })).toBeVisible();
     await expect(crumbs.getByText(projectName)).toBeVisible();
     await review(member, variant, "project-member");
     await expect(button(ownerA, "Remove grant")).toBeVisible();
+    await checkConfirmation(ownerA, "Change role", /^Change role for /, "change-project-role");
     await expect(ownerA.getByRole("heading", { name: /^Casey · [0-9a-f]{8}$/ })).toHaveCount(2);
     await review(ownerA, variant, "project-configured");
 

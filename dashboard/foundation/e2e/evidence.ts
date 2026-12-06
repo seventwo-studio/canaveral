@@ -103,6 +103,48 @@ async function checkFocusOrder(page: Page, scope: Locator, trap: boolean) {
   }
 }
 
+async function checkContrast(scope: Locator) {
+  const failures = await scope.evaluate(root => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently: true })!;
+    const paint = (color: string) => {
+      context.fillStyle = color;
+      context.fillRect(0, 0, 1, 1);
+    };
+    const luminance = () => {
+      const pixel = context.getImageData(0, 0, 1, 1).data;
+      const channel = (offset: number) => {
+        const value = pixel[offset]! / 255;
+        return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * channel(0) + 0.7152 * channel(1) + 0.0722 * channel(2);
+    };
+    return [...root.querySelectorAll<HTMLElement>("h1,h2,h3,p,label,button,a,summary,dt")]
+      .filter(element => element.getClientRects().length && !element.matches(":disabled")
+        && getComputedStyle(element).visibility === "visible" && !element.closest('[aria-hidden="true"]')
+        && Boolean(element.textContent?.trim()) && !element.classList.contains("sr-only"))
+      .flatMap(element => {
+        const styles = [];
+        for (let ancestor: HTMLElement | null = element; ancestor; ancestor = ancestor.parentElement) {
+          styles.push(getComputedStyle(ancestor));
+        }
+        paint("#fff");
+        for (const style of styles.reverse()) paint(style.backgroundColor);
+        const background = luminance();
+        const style = getComputedStyle(element);
+        paint(style.color);
+        const foreground = luminance();
+        const ratio = (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05);
+        const size = parseFloat(style.fontSize);
+        const large = size >= 24 || (size >= 18.67 && Number(style.fontWeight) >= 700);
+        // Report style data rather than text that could include an account or credential.
+        return ratio < (large ? 3 : 4.5) ? [{ tag: element.tagName, color: style.color, ratio }] : [];
+      });
+  });
+  expect(failures, "Visible headings, copy and controls meet WCAG AA text contrast").toEqual([]);
+}
+
 export async function review(page: Page, variant: string, name: string) {
   const dialog = page.getByRole("dialog");
   if (await dialog.count()) {
@@ -120,6 +162,7 @@ export async function review(page: Page, variant: string, name: string) {
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(/\S/);
     await checkFocusOrder(page, page.locator("body"), false);
   }
+  await checkContrast(await dialog.count() ? dialog : page.locator("body"));
   const orphanedControls = await page.evaluate(() => Array.from(document.querySelectorAll("input, select, textarea"))
     .filter((node): node is HTMLInputElement => node instanceof HTMLElement && node.getClientRects().length > 0
       && !node.closest('[aria-hidden="true"]'))

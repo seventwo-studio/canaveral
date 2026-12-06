@@ -1,0 +1,1107 @@
+# Stable capability IDs and exact test names. See docs/core/testing.md.
+coverage:
+  - capabilities:
+      - api:getInstallation
+      - api:editInstallation
+      - api:getInstallationDiagnostics
+      - api:listNodes
+      - api:getNode
+      - api:editNode
+      - api:listOrganisations
+      - api:getOrganisation
+      - api:createOrganisation
+      - api:editOrganisation
+      - api:listOrganisationMembers
+      - api:getOrganisationMember
+      - api:createOrganisationMember
+      - api:editOrganisationMember
+      - api:deleteOrganisationMember
+      - api:listSetupAudit
+      - api:getSetupAudit
+      - api:issueSetupCredential
+      - api:issueFirstOwnerSetup
+      - api:listProjects
+      - api:getProject
+      - api:createProject
+      - api:editProject
+      - api:deleteProject
+      - api:listProjectMembers
+      - api:getProjectMember
+      - api:createProjectMember
+      - api:editProjectMember
+      - api:deleteProjectMember
+      - api:listProjectKeys
+      - api:getProjectKey
+      - api:createProjectKey
+      - api:deleteProjectKey
+      - api:listGrantCandidates
+      - api:getMe
+      - api:editMe
+      - api:redeemSetup
+      - api:signIn
+      - api:signOut
+      - api:watchResources
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+          - contract_lint::contract_lint
+  - capabilities:
+      - error:invalid_request
+      - error:method_not_allowed
+      - error:payload_too_large
+      - error:unsupported_media_type
+      - error:upgrade_required
+    checks:
+      - job: core/foundation
+        tests:
+          - http::adapter_rejections_match_openapi
+  - capabilities:
+      - error:unauthenticated
+      - error:not_found
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - http::hidden_nested_objects_are_indistinguishable_from_missing
+  - capabilities:
+      - error:invalid_credentials
+    checks:
+      - job: core/foundation
+        tests:
+          - http::setup_credential_once
+          - http::signin_rate_limit
+  - capabilities:
+      - error:forbidden
+    checks:
+      - job: core/foundation
+        tests:
+          - http::existing_account_accepts_invitation
+  - capabilities:
+      - error:origin_rejected
+    checks:
+      - job: core/foundation
+        tests:
+          - http::origin_checks
+  - capabilities:
+      - error:request_timeout
+    checks:
+      - job: core/foundation
+        tests:
+          - http::request_deadlines_and_header_limits
+  - capabilities:
+      - error:operation_conflict
+      - error:version_conflict
+      - error:precondition_required
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+  - capabilities:
+      - error:already_exists
+    checks:
+      - job: core/foundation
+        tests:
+          - http::signin_rate_limit
+  - capabilities:
+      - error:first_owner_setup_complete
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+  - capabilities:
+      - error:parent_not_empty
+      - error:last_owner
+    checks:
+      - job: core/foundation
+        tests:
+          - http::nonempty_parent_and_last_owner_conflicts_match_openapi
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - error:membership_fanout_exceeded
+    checks:
+      - job: core/foundation
+        tests:
+          - http::membership_fanout_boundary_rejects_without_partial_rename
+  - capabilities:
+      - error:cursor_expired
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+  - capabilities:
+      - error:receipt_quota_exceeded
+    checks:
+      - job: core/foundation
+        tests:
+          - http::receipt_quota_still_replays
+  - capabilities:
+      - error:rate_limited
+    checks:
+      - job: core/foundation
+        tests:
+          - http::signin_rate_limit
+          - http::setup_source_budget_is_independent_of_sign_in
+          - http::four_hundred_watches_are_bounded_and_idle_watches_do_not_poll
+  - capabilities:
+      - error:internal
+      - error:unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - http::store_failures_match_openapi
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - feature:all-error-and-event-schemas
+    checks:
+      - job: core/foundation
+        tests:
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
+  - capabilities:
+      - command:Initialise
+      - command:ReportInventory
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - canaveral_domain::testing::tests::memory_store_conforms
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - command:RefreshOperatorSetup
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::operator_setup_rotation_is_durable_and_single_use
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - command:IssueFirstOwnerSetup
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - command:EditInstallation
+      - command:EditNode
+      - command:CreateOrganisation
+      - command:EditOrganisation
+      - command:CreateOrganisationMember
+      - command:EditOrganisationMember
+      - command:IssueSetup
+      - command:CreateProject
+      - command:EditProject
+      - command:CreateProjectMember
+      - command:EditProjectMember
+      - command:CreateProjectKey
+      - command:Delete
+      - command:EditMe
+      - command:RedeemSetup
+      - command:AcceptSetup
+      - command:SignIn
+      - command:SignOut
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - query:LocalNode
+      - query:LocalInstallationStatus
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - durable::system_install_contract
+  - capabilities:
+      - query:CheckSetup
+    checks:
+      - job: core/foundation
+        tests:
+          - http::setup_credential_once
+          - canaveral_store::tests::operator_setup_rotation_is_durable_and_single_use
+  - capabilities:
+      - query:Login
+    checks:
+      - job: core/foundation
+        tests:
+          - http::signin_rate_limit
+  - capabilities:
+      - query:Session
+    checks:
+      - job: core/foundation
+        tests:
+          - http::revoke_during_watch
+          - http::tenant_matrix
+  - capabilities:
+      - query:WatchCheckpoint
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+          - http::tenant_matrix
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - query:Get
+      - query:List
+      - query:GrantCandidates
+      - query:Me
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - state:OrganisationState.active
+      - state:OrganisationState.disabled
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - state:OwnerSetup.pending
+      - state:OwnerSetup.complete
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - watch-refusal:Unauthenticated
+      - watch-refusal:NoAccess
+      - watch-refusal:StoreUnavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - watch-refusal:CursorExpired
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+  - capabilities:
+      - cli:serve
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - cli:setup-credential
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::pending_foreground_setup_survives_loss_of_runtime_files
+  - capabilities:
+      - cli:setup
+      - cli:login
+      - cli:status
+      - cli:org
+      - cli:org create
+      - cli:org list
+      - cli:org show
+      - cli:org replace-setup
+      - cli:project
+      - cli:project create
+      - cli:project list
+      - cli:key
+      - cli:key create
+      - cli:key list
+    checks:
+      - job: core/foundation
+        tests:
+          - http::cli_end_to_end
+  - capabilities:
+      - cli:logout
+      - cli:whoami
+      - cli:org update
+      - cli:member
+      - cli:member create
+      - cli:member list
+      - cli:member show
+      - cli:member update
+      - cli:member delete
+      - cli:member audit
+      - cli:project show
+      - cli:project update
+      - cli:project delete
+      - cli:key show
+      - cli:key delete
+    checks:
+      - job: core/foundation
+        tests:
+          - http::cli_edits_and_reads_resources
+  - capabilities:
+      - config-limit:max_connections
+      - config-limit:max_connections_per_prefix
+      - config-limit:max_watch_streams
+      - config-limit:max_watches_per_principal
+      - config-limit:watch_ping_seconds
+      - config-limit:watch_missed_pongs
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::daemon_configuration_applies_transport_limits
+  - capabilities:
+      - limit:connections
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::limits::tests::limits_reject_zero_and_inconsistent_budgets
+          - http::connection_limit_refuses_excess_socket
+  - capabilities:
+      - limit:connections_per_prefix
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::transport::tests::connection_limit_counts_prefixes_and_releases_slots
+  - capabilities:
+      - limit:watch_streams
+      - limit:watches_per_principal
+    checks:
+      - job: core/foundation
+        tests:
+          - http::four_hundred_watches_are_bounded_and_idle_watches_do_not_poll
+          - http::unanswered_watch_pings_release_the_stream_without_store_reads
+  - capabilities:
+      - limit:watch_ping_interval
+      - limit:watch_missed_pongs
+    checks:
+      - job: core/foundation
+        tests:
+          - http::unanswered_watch_pings_release_the_stream_without_store_reads
+          - canaverald::limits::tests::limits_reject_zero_and_inconsistent_budgets
+  - capabilities:
+      - limit:header_timeout
+      - limit:body_timeout
+      - limit:request_timeout
+    checks:
+      - job: core/foundation
+        tests:
+          - http::request_deadlines_and_header_limits
+          - canaverald::limits::tests::limits_reject_zero_and_inconsistent_budgets
+  - capabilities:
+      - trait:Store.propose
+      - trait:Store.read
+      - trait:Store.changes
+      - trait:Reader.get
+      - trait:Reader.objects
+      - trait:Reader.change_bounds
+      - trait:Reader.change_rows
+      - trait:Transaction.put
+      - trait:Transaction.append_change
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - canaveral_domain::testing::tests::memory_store_conforms
+  - capabilities:
+      - feature:command-wire
+    checks:
+      - job: core/foundation
+        tests:
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - feature:password-hashing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::credentials::tests::passwords_use_salted_argon2id
+  - capabilities:
+      - feature:credential-formats
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::credentials::tests::credentials_have_canonical_encoding_and_separate_namespaces
+  - capabilities:
+      - feature:credential-redaction
+    checks:
+      - job: core/foundation
+        tests:
+          - http::no_secret_in_output
+          - canaveral_store::tests::no_plaintext_credentials
+  - capabilities:
+      - feature:static-hosting
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::dashboard::tests::dashboard_directory_obeys_hosting_rules_and_overrides_default
+          - canaverald::dashboard::tests::dashboard_without_assets_serves_the_builtin_page
+  - capabilities:
+      - feature:embedded-dashboard
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-embedded::dashboard::tests::embedded_dashboard_obeys_hosting_rules_and_negotiates_gzip
+  - capabilities:
+      - feature:watch-delivery
+      - feature:watch-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::revoke_during_watch
+          - http::watch_survives_project_creation_and_unrelated_membership_removal
+          - canaverald::watch::tests::stalled_frame_delivery_does_not_hold_the_mutation_gate
+  - capabilities:
+      - feature:watch-cursor-isolation
+      - feature:list-cursor-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+          - http::hidden_nested_objects_are_indistinguishable_from_missing
+  - capabilities:
+      - feature:watch-pending-auth-limit
+    checks:
+      - job: core/foundation
+        tests:
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - feature:member-rename-watch-visibility
+      - feature:invitation-audit-note
+    checks:
+      - job: core/foundation
+        tests:
+          - http::member_rename_and_invitation_note_follow_watch_visibility
+  - capabilities:
+      - feature:first-owner-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+          - http::cli_end_to_end
+  - capabilities:
+      - feature:receipt-authority
+    checks:
+      - job: core/foundation
+        tests:
+          - http::receipt_isolation
+  - capabilities:
+      - feature:domain-conformance
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::testing::tests::memory_store_conforms
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - feature:durable-commit
+      - feature:durable-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::effective_durability_settings
+          - canaveral_store::tests::kill_after_ack
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - feature:durable-apply-atomicity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::apply_is_atomic_on_error
+          - canaveral_domain::store::tests::memory_proposal_rolls_back_after_writes
+  - capabilities:
+      - feature:restart-identity
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::store_identity_is_recovered_and_missing_database_fails_closed
+          - durable::nested_runtime_first_boot_and_restart
+          - canaveral_store::tests::restart_after_commit
+  - capabilities:
+      - feature:durable-format
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::existing_store_refuses_missing_and_empty_files
+          - canaveral_store::tests::corrupt_store_refused
+          - durable::flat_store_is_refused_without_provisioning
+          - durable::state_format_version_is_a_standalone_probe
+  - capabilities:
+      - feature:store-lock-release
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::shutdown_releases_duplicated_lock
+  - capabilities:
+      - feature:setup-credential-delivery
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::system_install_contract
+          - durable::pending_foreground_setup_survives_loss_of_runtime_files
+  - capabilities:
+      - feature:transport-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::transport::tests::transient_accept_errors_retry_the_listener
+  - capabilities:
+      - feature:tls
+    checks:
+      - job: core/foundation
+        tests:
+          - http::non_loopback_requires_tls
+          - http::tls_sets_secure_cookie
+  - capabilities:
+      - feature:signin-verification-pacing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::auth::tests::sign_in_failure_budget_is_prefix_scoped_and_distributed_failures_are_paced
+  - capabilities:
+      - feature:setup-pool-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::tests::saturated_setup_pool_cannot_starve_sign_in_or_spend_account_budget
+  - capabilities:
+      - feature:coverage-registry
+    checks:
+      - job: validate
+        tests:
+          - coverage-checker::missing derived capability fails
+          - coverage-checker::missing or ignored test fails
+          - coverage-checker::nonexistent hosted job fails
+          - coverage-checker::job missing from ci-required fails
+          - coverage-checker::job skipped on pull requests fails
+          - coverage-checker::test command removed from the workflow fails
+          - coverage-checker::undeclared skipped test fails
+          - coverage-checker::expired quarantine fails
+
+  # The workflows check the generated contract, SDK and dashboard independently of the daemon’s Rust tests.
+  - capabilities: ["sdk-method:getInstallation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getInstallation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getInstallation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editInstallation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editInstallation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editInstallation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getInstallationDiagnostics"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getInstallationDiagnostics"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getInstallationDiagnostics"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listNodes"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listNodes"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listNodes"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getNode"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getNode"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getNode"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editNode"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editNode"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editNode"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listOrganisations"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listOrganisations"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listOrganisations"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getOrganisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getOrganisation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getOrganisation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createOrganisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createOrganisation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createOrganisation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editOrganisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editOrganisation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editOrganisation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listOrganisationMembers"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listOrganisationMembers"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listOrganisationMembers"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getOrganisationMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getOrganisationMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getOrganisationMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createOrganisationMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createOrganisationMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createOrganisationMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editOrganisationMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editOrganisationMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editOrganisationMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:deleteOrganisationMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods deleteOrganisationMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods deleteOrganisationMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listSetupAudit"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listSetupAudit"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listSetupAudit"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getSetupAudit"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getSetupAudit"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getSetupAudit"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:issueSetupCredential"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods issueSetupCredential"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods issueSetupCredential"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:issueFirstOwnerSetup"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods issueFirstOwnerSetup"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods issueFirstOwnerSetup"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listProjects"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listProjects"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listProjects"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getProject"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getProject"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getProject"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createProject"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createProject"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createProject"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editProject"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editProject"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editProject"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:deleteProject"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods deleteProject"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods deleteProject"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listProjectMembers"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listProjectMembers"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listProjectMembers"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getProjectMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getProjectMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getProjectMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createProjectMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createProjectMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createProjectMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editProjectMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editProjectMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editProjectMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:deleteProjectMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods deleteProjectMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods deleteProjectMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listProjectKeys"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listProjectKeys"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listProjectKeys"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getProjectKey"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getProjectKey"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getProjectKey"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createProjectKey"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createProjectKey"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createProjectKey"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:deleteProjectKey"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods deleteProjectKey"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods deleteProjectKey"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listGrantCandidates"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listGrantCandidates"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listGrantCandidates"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getMe"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getMe"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getMe"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editMe"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editMe"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editMe"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:redeemSetup"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods redeemSetup"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods redeemSetup"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:signIn"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods signIn"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods signIn"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:signOut"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods signOut"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods signOut"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:watchResources"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::resumes from checkpoints and relists only after a 4409 close","sdk-unit::closes an incompatible watch without delivering its frame or reconnecting","sdk-unit::cancels a watch while a reconnect is pending"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::resumes from checkpoints and relists only after a 4409 close","sdk-unit::closes an incompatible watch without delivering its frame or reconnecting","sdk-unit::cancels a watch while a reconnect is pending"]
+      - job: core/foundation-browser
+        tests: &foundation-ui-variants ["browser-desktop-light::phase 0 acceptance against a disposable Canaveral installation","browser-desktop-dark::phase 0 acceptance against a disposable Canaveral installation","browser-mobile-light::phase 0 acceptance against a disposable Canaveral installation","browser-mobile-dark::phase 0 acceptance against a disposable Canaveral installation"]
+  - capabilities: ["feature:sdk.generated-contract"]
+    checks:
+      - job: core/foundation-web
+        commands: ["npm --prefix sdk/typescript run check:generated","npm --prefix sdk/typescript run docs:api"]
+  - capabilities: ["feature:sdk.pagination","feature:sdk.credentials","feature:sdk.uncertain-mutations"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::iterates all pages and retains the first checkpoint","sdk-unit::derives the setup login ID with RFC version 8 and generates canonical credentials","sdk-unit::replays generated IDs, preconditions and serialized input without exposing the prepared request","sdk-unit::uses the chosen Node authentication scheme and never redirects credentialed requests"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::iterates all pages and retains the first checkpoint","sdk-unit::derives the setup login ID with RFC version 8 and generates canonical credentials","sdk-unit::replays generated IDs, preconditions and serialized input without exposing the prepared request","sdk-unit::uses the chosen Node authentication scheme and never redirects credentialed requests"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["feature:dashboard.embedded-assets"]
+    checks:
+      - job: core/foundation-browser
+        commands: ["npm --prefix dashboard/foundation run test:embedded"]
+  - capabilities: ["feature:dashboard.bundle-budget-and-licences"]
+    checks:
+      - job: core/foundation-web
+        commands: ["npm --prefix dashboard/foundation run build","npm --prefix dashboard/foundation run size"]
+      - job: core/foundation-web-portable
+        commands: ["npm --prefix dashboard/foundation run build","npm --prefix dashboard/foundation run size"]
+  - capabilities: ["feature:dashboard.view.sign-in","feature:dashboard.view.first-run","feature:dashboard.view.account","feature:dashboard.view.account-id-recovery"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::redeems setup with a password, signs in with an account ID, and signs out","dashboard-unit::recovers a lost setup response and checks authentication after a lost sign-out"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::redeems setup with a password, signs in with an account ID, and signs out","dashboard-unit::recovers a lost setup response and checks authentication after a lost sign-out"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.memberships","feature:dashboard.dialog.accept-invitation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows a joined organisation after sign-in invitation acceptance (lost response: false)","dashboard-unit::shows a joined organisation after sign-in invitation acceptance (lost response: true)"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows a joined organisation after sign-in invitation acceptance (lost response: false)","dashboard-unit::shows a joined organisation after sign-in invitation acceptance (lost response: true)"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.session-ended"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::returns to sign-in when the session reaches its expiry time"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::returns to sign-in when the session reaches its expiry time"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.sign-in-rate-limit"]
+    checks:
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.installation","feature:dashboard.view.node-inventory","feature:dashboard.view.operator-organisations","feature:dashboard.dialog.create-organisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::loads inventory and operator metadata, retries the same create intent and handles a stale state"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::loads inventory and operator metadata, retries the same create intent and handles a stale state"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.node-diagnostics", "feature:dashboard.diagnostics-retry"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows answering-node diagnostics only on the operator installation screen","dashboard-unit::keeps installation inventory available when diagnostics fail and lets the operator retry"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows answering-node diagnostics only on the operator installation screen","dashboard-unit::keeps installation inventory available when diagnostics fail and lets the operator retry"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.operator-organisation-detail","feature:dashboard.dialog.replace-first-owner-invitation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::refreshes operator organisation details and explains when first-owner setup completes before replacement"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::refreshes operator organisation details and explains when first-owner setup completes before replacement"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.disable-organisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::disables and re-enables an organisation using the latest version"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::disables and re-enables an organisation using the latest version"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.re-enable-organisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::disables and re-enables an organisation using the latest version"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::disables and re-enables an organisation using the latest version"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.organisation-owner","feature:dashboard.view.organisation-member","feature:dashboard.view.projects","feature:dashboard.view.members","feature:dashboard.view.invitations"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::issues a pending invitation, shows its credential once, and revokes the seat"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::issues a pending invitation, shows its credential once, and revokes the seat"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.invitation-history"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows visible invitation actors by name, keeps unknown IDs and lets an owner copy a named actor's ID"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows visible invitation actors by name, keeps unknown IDs and lets an owner copy a named actor's ID"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.create-invitation","feature:dashboard.dialog.revoke-invitation","feature:dashboard.dialog.save-invitation","feature:dashboard.credential-copy-denial"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::issues a pending invitation, shows its credential once, and revokes the seat"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::issues a pending invitation, shows its credential once, and revokes the seat"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.replace-credential"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::offers invitation notes only for operations whose schema accepts them"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::offers invitation notes only for operations whose schema accepts them"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.change-organisation-role","feature:dashboard.dialog.remove-member"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::changes an organisation member's role and removes them"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::changes an organisation member's role and removes them"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.create-project"]
+    checks:
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.delete-project-detail"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::deletes a project from its detail after a dependency conflict clears"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::deletes a project from its detail after a dependency conflict clears"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.delete-project-list"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::deletes a project from its list after a dependency conflict clears"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::deletes a project from its list after a dependency conflict clears"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.project-owner","feature:dashboard.view.project-member","feature:dashboard.view.project-grants","feature:dashboard.view.project-keys"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows grants, creates and revokes a one-time project key, and explains receipt quota"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows grants, creates and revokes a one-time project key, and explains receipt quota"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.grant-access","feature:dashboard.dialog.change-project-role"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::searches across grant candidate pages, selects a display name, and changes the granted role"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::searches across grant candidate pages, selects a display name, and changes the granted role"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.remove-grant"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::identifies colliding people by name and disambiguates destructive member and grant confirmations"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::identifies colliding people by name and disambiguates destructive member and grant confirmations"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.create-key","feature:dashboard.dialog.revoke-key","feature:dashboard.dialog.save-project-key"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows grants, creates and revokes a one-time project key, and explains receipt quota"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows grants, creates and revokes a one-time project key, and explains receipt quota"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.save-first-owner-invitation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::issues a first-owner invitation when the operator chooses another owner"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::issues a first-owner invitation when the operator chooses another owner"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.edit-profile", "feature:dashboard.rename-fanout-rejection"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::explains the rename fan-out limit and preserves the current and proposed names"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::explains the rename fan-out limit and preserves the current and proposed names"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.organisation-unavailable","feature:dashboard.view.project-unavailable"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::keeps a displayed project key after the watch is revoked and the project view loses access"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::keeps a displayed project key after the watch is revoked and the project view loses access"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.mobile-navigation"]
+    checks:
+      - job: core/foundation-browser
+        tests: ["browser-mobile-light::phase 0 acceptance against a disposable Canaveral installation","browser-mobile-dark::phase 0 acceptance against a disposable Canaveral installation"]
+  - capabilities: ["feature:dashboard.contrast-and-keyboard"]
+    checks:
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
