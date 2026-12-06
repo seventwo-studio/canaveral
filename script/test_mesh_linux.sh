@@ -14,7 +14,39 @@ gate_applied() {
   command_to "$node" "gate $revision $lifetime" '^OK gate '
 }
 
-# Let the portable regression exercise the ping order without creating a namespace.
+assert_drift_fence() {
+  local log="$scratch/drift-wire.log" ping_status=0
+  command_to 1 'reject-live-gate' '^OK reject-live-gate$'
+  grep '^DRIFT_FENCE ' "$scratch/1.log"
+  start_drift_capture "$log"
+  ip netns exec "$a" ping -n -c1 -W1 -w1 10.123.42.2 >/dev/null || ping_status=$?
+  assert_drift_capture "$log"
+  if [[ $ping_status != 1 ]]; then
+    failure="expected post-fence overlay ping to time out / ping exit $ping_status"
+    return 1
+  fi
+}
+
+assert_drift_capture() {
+  local log=$1 status=0 packets
+  wait "$capture" || status=$?
+  capture=''
+  if [[ $status != 0 && $status != 124 ]] || ! grep -Fxq '0 packets dropped by kernel' "$log" ||
+    ! packets=$(awk '/^[0-9]+ packets? captured$/ { print $1; n++ } END { if (n != 1) exit 1 }' "$log"); then
+    failure="expected completed lossless post-fence capture / tcpdump status $status or missing capture totals"
+    return 1
+  fi
+  # Count all packets accepted by the capture filter, even if the ping received a reply.
+  if [[ $packets != 0 ]]; then
+    echo 'WIRE_ASSERT_FAIL drift' >&2
+    failure="expected zero new A datagrams (length any) / saw $packets at the far uplink"
+    echo "$failure" >&2
+    delivery_state >&2
+    return 1
+  fi
+}
+
+# Let the portable regressions exercise fixture sequencing without creating namespaces.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return; fi
 set -Eeuo pipefail
 
@@ -34,7 +66,7 @@ if [[ ${MESH_FIXTURE_SUITE_CHILD:-0} == 0 ]]; then
   MESH_FIXTURE_SUITE_CHILD=1 bash "$0" "$fixture"
   mutation_log=$(mktemp)
   trap 'rm -f "$mutation_log"' EXIT
-  for mutation in egress revision deadline; do
+  for mutation in egress revision deadline drift; do
     if MESH_FIXTURE_SUITE_CHILD=1 MESH_FIXTURE_MUTATION="$mutation" bash "$0" "$fixture" >"$mutation_log" 2>&1; then
       echo "FAILED: $mutation mutation: expected its wire assertion to fail / fixture passed" >&2
       exit 1
@@ -282,6 +314,16 @@ start_wire_capture() {
   poll_log "$scratch/far-wire.log" 0 'listening on uplink'
 }
 
+start_drift_capture() {
+  local log=$1
+  # Open a fresh packet socket after the fixture's fence acknowledgement.
+  # Stop on the first leak or at the capture deadline once the probe has run.
+  ip netns exec "$b" timeout -k 2 -s INT 3 tcpdump --immediate-mode -n -l -tt -c1 \
+    -i uplink 'src host 198.18.123.1 and udp src port 51820' >"$log" 2>&1 &
+  capture=$!
+  poll_log "$log" 0 'listening on uplink'
+}
+
 start_inner_capture() {
   ip netns exec "$a" tcpdump -n -l -tt -Q in -i mesh-wg 'icmp and src 10.123.42.2' >"$scratch/inner.log" 2>&1 &
   inner_capture=$!
@@ -480,11 +522,8 @@ expect_reconnect "$b" 10.123.42.2 "$a" 10.123.42.1
 stage "out-of-band widened native allowed prefix fails read-back"
 rotated_base64=$(printf '%s' "$key_rotated" | xxd -r -p | base64 -w0)
 ip netns exec "$a" wg set mesh-wg peer "$rotated_base64" allowed-ips 10.123.42.0/24
-# Native drift must also prevent grant restoration, including the live update path.
-command_to 1 'reject-gate' '^OK reject-gate$'
-before=$(wire_count 1)
-expect_drop "$a" 10.123.42.2
-assert_no_wire drift "$before"
+# Check for leakage caused by a new probe after the live renewal has failed closed.
+assert_drift_fence
 command_to 1 "apply 5 2 $key_rotated 3 $key_spare" '^OK apply 5$'
 command_to 1 'path 2' '^OK path$'
 gate_applied 1 60000

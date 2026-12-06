@@ -863,12 +863,14 @@ coverage:
   - capabilities:
       - feature:linux-mesh-reconnect-after-session-flush
       - feature:linux-mesh-wire-grant-after-drift-recovery
+      - feature:linux-mesh-live-drift-fence-at-release
     checks:
       - job: core/linux-mesh-wire
         tests:
           - canaveral_mesh::linux::native::qualification::linux_wire_fixture
           - linux-mesh-fixture::a rebuilt WireGuard peer initiates before reverse delivery is tested
           - linux-mesh-fixture::the fixture grants the acknowledged revision after drift recovery
+          - linux-mesh-fixture::the drift probe uses a fresh capture only after the fence acknowledgement
   - capabilities:
       - mesh-linux-operation:LinuxAdapter.set_gate
       - mesh-linux-operation:LinuxClock.open

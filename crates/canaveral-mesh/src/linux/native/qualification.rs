@@ -341,19 +341,52 @@ fn linux_wire_fixture() {
                 mesh.set_gate(None).unwrap();
                 println!("OK close");
             }
-            ["reject-gate"] => {
+            ["reject-gate" | "reject-live-gate"] => {
                 let stamp = mesh.enforced().unwrap();
+                let before = mesh.adapter.gate.state().unwrap();
+                let next = Gate {
+                    epoch: stamp.epoch,
+                    required_revision: stamp.revision,
+                    deadline: clock.now() + Duration::from_secs(60),
+                };
+                let live = line == "reject-live-gate";
+                if live {
+                    assert!(wire::live_renewal(
+                        clock.now(),
+                        Some(stamp),
+                        mesh.adapter
+                            .grant
+                            .expect("live grant before widening check"),
+                        next,
+                    ));
+                }
                 let error = mesh
-                    .set_gate(Some(Gate {
-                        epoch: stamp.epoch,
-                        required_revision: stamp.revision,
-                        deadline: clock.now() + Duration::from_secs(60),
-                    }))
+                    .set_gate(Some(next))
                     .expect_err("out-of-band Linux changes must deny admission");
-                assert_eq!(mesh.adapter.gate.state().unwrap().deadline, 0);
+                let after = mesh.adapter.gate.state().unwrap();
+                if live {
+                    println!(
+                        "DRIFT_FENCE generation={}->{} deadline_boot_ms={}->{} error={error:?}",
+                        before.generation,
+                        after.generation,
+                        Duration::from_nanos(before.deadline).as_millis(),
+                        Duration::from_nanos(after.deadline).as_millis(),
+                    );
+                    assert!(matches!(&error, crate::MeshError::Adapter(error)
+                        if error.kind() == io::ErrorKind::InvalidData
+                            && error.to_string() == "native overlay entry is not a host prefix"));
+                }
+                if live && std::env::var("MESH_FIXTURE_MUTATION").as_deref() == Ok("drift") {
+                    assert_eq!(after.generation, before.generation);
+                    assert_eq!(after.deadline, before.deadline);
+                    assert!(u128::from(after.deadline) > clock.now().as_nanos());
+                } else {
+                    assert_eq!(after.deadline, 0);
+                    assert!(after.generation > before.generation);
+                }
                 assert!(mesh.enforced().is_none());
                 println!("REJECTED_GRANT {error:?}");
-                println!("OK reject-gate");
+                println!("OK {line}");
             }
             ["capture"] => {
                 let index = mesh.adapter.index().unwrap();

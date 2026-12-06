@@ -52,3 +52,50 @@ test('the fixture grants the acknowledged revision after drift recovery', () => 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, '1: gate 5 5000\n1: gate 6 60000\n');
 });
+
+test('the drift probe uses a fresh capture only after the fence acknowledgement', () => {
+  for (const pingStatus of [0, 1]) {
+    const result = spawnSync('bash', ['-c', String.raw`
+      set -euo pipefail
+      source script/test_mesh_linux.sh
+      scratch=$(mktemp -d)
+      trap 'rm -rf "$scratch"' EXIT
+      a=left
+      command_to() {
+        [[ $* == '1 reject-live-gate ^OK reject-live-gate$' ]]
+        echo 'DRIFT_FENCE generation=17->18' >"$scratch/1.log"
+      }
+      start_drift_capture() {
+        echo "capture start: $(basename "$1")"
+        capture=42
+        if [[ $PING_STATUS == 1 ]]; then echo '0 packets captured'; else echo '1 packet captured'; fi >"$1"
+        echo '0 packets dropped by kernel' >>"$1"
+      }
+      ip() { echo 'probe' >&2; return "$PING_STATUS"; }
+      wait() {
+        echo "capture end: $1"
+        if [[ $PING_STATUS == 1 ]]; then return 124; fi
+      }
+      delivery_state() { :; }
+      assert_drift_fence 2>&1
+    `], {
+      cwd: fileURLToPath(new URL('../..', import.meta.url)),
+      encoding: 'utf8',
+      env: { ...process.env, PING_STATUS: String(pingStatus) },
+      timeout: 5000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, pingStatus === 1 ? 0 : 1, result.stderr);
+    assert.equal(result.stdout, [
+      'DRIFT_FENCE generation=17->18',
+      'capture start: drift-wire.log',
+      'probe',
+      'capture end: 42',
+      ...(pingStatus === 0 ? [
+        'WIRE_ASSERT_FAIL drift',
+        'expected zero new A datagrams (length any) / saw 1 at the far uplink',
+      ] : []),
+      '',
+    ].join('\n'));
+  }
+});
