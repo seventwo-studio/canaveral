@@ -193,7 +193,7 @@ and they are handled separately:
 | Control nodes | A host-only node is lost | A control node is lost |
 | --- | --- | --- |
 | 1 | Automatic failover of its workloads | Nothing can be decided until it returns. Other nodes keep running what they run, except that failover-protected workloads stop about 90 seconds after their last [lease](#leases-and-timing) renewal and start again on its return. If it never returns, the cluster state is restored from backup. |
-| 2 | Automatic while both control nodes are up | No majority is left. Nodes that can reach a surviving control node keep running what they run. The survivor proposes a [recovery](#recovery-by-approval) and waits for the operator to approve it. |
+| 2 | Automatic while both control nodes can form a majority | No majority is left. A host that reaches a control node reporting no majority keeps running unless that voter holds a durable pin for the host's own pending loss. In that case the host stops at its deadline and its workloads stay down until the majority returns or the operator approves [recovery](#recovery-by-approval). The survivor proposes recovery and waits for approval. |
 | 3 or more | Automatic while a majority remains | Automatic while a majority remains. |
 
 A two-machine installation that wants failover without approval adds a
@@ -306,41 +306,62 @@ cases, each of which a review raised:
 [lease model](../models/lease/README.md) checks the following under its stated
 finite bounds. D30 and D31 remain the timing and cut-off decisions.
 
-- **Pending.** Renewals and loss consume a current-term round.
-  Voters durably record the term and their acceptance. A renewal round binds
-  the heartbeat already received when it opens. The runtime deadline uses
-  the heartbeat's original send time and rejects replies for a previous
-  incarnation or consumed request.
-- **Pending.** A voter tags each promise with the challenge and
-  membership list. It excludes acknowledgements for that list until the
-  promise and forced-stop tail are over. A voted round excludes promises
-  until expiry or a committed release. The holds survive controller process
-  restart. Half the voters in one list are sufficient to continue an
-  already running workload. One promise suffices with two voters and is
-  insufficient with three. Promises cannot start a stopped workload (D31,
-  A11).
+- **Pending Raft refinement.** Renewal and loss are immutable log entries.
+  A renewal binds a heartbeat the leader has already received. The host
+  uses the original send time and rejects authority for a previous
+  incarnation or epoch. An inherited entry applies with the committed log
+  prefix.
+- **No majority, no stopping (D31).** A voter without fresh proof of
+  majority contact can promise to a host. Half the voters in one list
+  must answer the same challenge for that host to continue an already
+  running workload. One promise suffices with two voters and is
+  insufficient with three. A promise cannot start a stopped workload
+  (A11). Before replying, the voter durably reserves the host through the
+  promised deadline and forced-stop tail. It cannot store a loss for
+  that host while the reservation is live.
+- **Durable pins.** A voter storing a loss pins its log index and the host
+  being declared lost before acknowledging the write. It cannot promise
+  to that host until it applies the committed entry at that index. Time,
+  restart, and a local log overwrite do not release the pin. It can still
+  promise to other hosts. If the target reaches only voters that cannot
+  give it a blocking set because of its own pin, it stops at its deadline
+  and its workloads stay down until a majority returns or recovery is
+  approved.
+- **Replication can wait.** A loss may have to wait for a voter's existing
+  reservation on the target host. That voter can issue further promises
+  while it lacks fresh majority evidence. The loss and later entries
+  behind it can stall if an accepting majority cannot be assembled. A
+  voter that receives continuous fresh majority evidence drains its last
+  reservation without issuing another. Quorum probes can check a matching
+  prefix without storing the deferred loss. Continued replication also
+  needs a stable leader and delivery.
 - **Proven by finite induction in the reservation abstraction.** Joint
   decisions require separate majorities of both lists. A host may learn the
   new list before finalisation. An old-list
-  promise cannot count towards its new-list threshold. Finalisation seals
-  the old promise authority of an old majority. An unsealed removed voter
-  can still answer a stale host.
-- **Pending.** Loss waits from the leader's local round cutoff
-  and from installation of a new leader, with a bound for drift and forced
-  stop. A fresh round is still required after a split. The model preserves
-  the maintenance hold across leader changes, extends the host deadline
-  only on receipt of the committed grant, and gates planned outage on an
-  installation acknowledgement. It checks missed revocations before
-  admission on a renewed lease.
+  promise cannot count towards its new-list threshold. An old majority
+  must seal its old promise authority before the new list acts alone.
+  An unsealed removed voter can still answer a stale host.
+- **Pending Raft refinement.** Before proposing a fresh loss, the leader
+  waits from the later of its local applied grant cutoff and its
+  installation, within bounds for drift, wake error, watchdog latency
+  and forced stop. Committing and applying an inherited decision does
+  not rerun this wait. Maintenance-grant installation and missed
+  revocation catch-up remain to be checked in the composed protocol.
 - **Assumed.** Authenticated messages, a durable serialized control log,
   monotonic controller clocks that keep counting across process restart,
   and a supervisor that can stop protected execution within its configured
   time even when the daemon hangs. Real clocks and watchdog behaviour have
   to meet these assumptions before the default timings can be used.
-- **Pending.** The bounded runs do not establish all unrestricted network
-  and crash schedules. Forced recovery and cross-epoch rejoin need a model
-  extension. Native storage exclusion, mesh enforcement and wake behaviour
-  still need acceptance on real machines.
+- **Proven by finite induction in separate timing layers.** The
+  ordinary proposal wait and the promise reservation each cover the
+  forced-stop tail under their configured clock and supervisor bounds.
+  Their composition with the Raft wire model is pending.
+- **Pending.** The Raft refinement does not cover all membership and
+  crash schedules. Timed recovery is inductive for the checked fixed
+  rosters. Cross-epoch return is witnessed in a bounded recovery
+  schedule and still needs a refinement for actual Raft admission.
+  Native storage exclusion, mesh enforcement and wake behaviour still
+  need acceptance on real machines.
 
 ### Recovery by approval
 
@@ -415,8 +436,10 @@ Macs and Linux, with timestamps from both sides:
    was replaced.
 6. A leader change and a change of control membership inside one lease
    period: no node is recorded as lost early.
-7. Two control nodes split from each other: both keep running and nothing is
-   failed over. One is then powered off, recovery is approved on the other,
+7. Two control nodes split from each other with no pending loss pin: both
+   keep running and nothing is failed over. Repeat with a pin to show
+   that only the affected host has to stop. One control node is then
+   powered off, recovery is approved on the other,
    and when the first is switched on again it rejoins by itself and no
    duplicate remains.
 8. Two of four control nodes lost and recovery started on both survivors: at
@@ -997,6 +1020,6 @@ is the owner's own wording where it differed from the offered options.
 | D28 | Sandbox monitor | Firecracker. |
 | D29 | Containers | containerd with runc. |
 | D30 | Failover timing | About two minutes, adjustable: suspect after 15 seconds of silence, lost after 90. |
-| D31 | A cut-off node | Stops its failover-protected workloads at the deadline. A node that can still reach a control node reporting no majority keeps running. |
+| D31 | A cut-off node | **Amended 2026-12-06.** Stops its failover-protected workloads at the deadline. A node that can reach a control node reporting no majority keeps running unless its own pending loss is pinned and it cannot collect enough promises. It then stops at its deadline and its workloads stay down until a majority returns or the operator approves recovery. Pins are per target host so unrelated hosts retain minority continuation without letting a new promise conflict with an unresolved Raft loss. Superseded wording: “A node that can still reach a control node reporting no majority keeps running.” |
 | D32 | A returning node | Rejoins automatically. Its out-of-date cluster state is discarded; its old volume copies are kept as stale copies until resynchronised or discarded by the operator. |
 | D33 | Features built in 0.9 | Asked which of four built features stay (warm pools and snapshots; recording, live view and tunnels; events, usage and alerts; the qualification-record system): "Forget about it just focus on getting working vms and containers, simulators and browsers." |

@@ -4,63 +4,87 @@ CONSTANTS Voters, Hosts, Lost, Mutation
 VARIABLES s, checking
 
 Survivors == Voters \ Lost
+ASSUME Lost \subseteq Voters /\ Survivors # {} /\
+       2 * (Cardinality(Survivors) - 1) < Cardinality(Voters)
 Original == CHOOSE h \in Hosts: \A other \in Hosts: h <= other
 No == 0
+NoAnchor == -1
+
+(* One real tick is the slow-clock unit. D=1, S=1, L=1, a=1,
+   b=2, E=1. The old workload may use its entire bounded stop window.
+   The recovery candidate only consults its own elapsed clock. *)
+Horizon == 4
+RealTail == 3
+Wait == 7
+ClockTop == 2 * Horizon + 1
+OldRuns ==
+    s.cut = NoAnchor \/ s.now < s.cut + RealTail \/
+    Mutation = "false-list" \/ (Mutation = "joint-recovery" /\ s.phase = "joint")
 Physical ==
-    (IF s.oldRuns THEN {Original} ELSE {}) \cup {s.started[c]: c \in {v \in Voters: s.started[v] # No}}
-ActiveNew == {c \in Voters: s.started[c] # No}
-Guarantee == Cardinality(Physical) <= 1 /\ Cardinality(ActiveNew) <= 1 /\
-             (s.oldRuns => s.booted = {})
+    (IF OldRuns THEN {Original} ELSE {}) \cup {s.started[c]: c \in {v \in Voters: s.started[v] # No}}
+Guarantee == Cardinality(Physical) <= 1 /\ (OldRuns => s.booted = {})
 
 WellTyped ==
-    s \in [phase: {"stable","joint"},
-           up: SUBSET Voters,
+    s \in [phase: {"stable","joint"}, now: 0..Horizon, cut: NoAnchor..Horizon,
+           age: [Survivors -> NoAnchor..ClockTop], error: SUBSET Survivors,
+           up: SUBSET Survivors,
            pledge: [Survivors -> Survivors \cup {No}],
            replies: [Survivors -> SUBSET Survivors],
            drained: SUBSET Survivors, booted: SUBSET Survivors,
-           started: [Voters -> Hosts \cup {No}],
-           oldRuns: BOOLEAN]
+           started: [Voters -> Hosts \cup {No}]]
 
-(* One recovery roster, frozen by authenticated out-of-band fencing.
-   A drained candidate has waited beyond all old execution windows
-   after collecting durable, irreversible surrender evidence. *)
+Ages(t,cut,error,c) ==
+    IF cut = NoAnchor THEN {NoAnchor} ELSE
+        NoAnchor..(2 * (t - cut) + IF c \in error THEN 1 ELSE 0)
+
 Inv ==
-    /\ WellTyped
+    /\ WellTyped /\ s.cut <= s.now
+    /\ s.phase = "joint" => s.cut = NoAnchor /\ \A v \in Survivors: s.pledge[v] = No
     /\ \A c \in Survivors:
+            /\ s.age[c] \in Ages(s.now,s.cut,s.error,c)
+            /\ c \in s.error => s.age[c] >= 1
+            /\ (s.pledge[c] = c) = (s.age[c] >= 0)
             /\ s.replies[c] \subseteq {v \in Survivors: s.pledge[v] = c}
             /\ s.started[c] # No => c \in s.booted /\ s.started[c] # Original
-            /\ c \in s.drained => s.replies[c] = Survivors /\ s.phase = "stable"
+            /\ c \in s.drained => s.replies[c] = Survivors /\ s.phase = "stable" /\ s.age[c] >= Wait
     /\ \A c \in Lost: s.started[c] = No
     /\ s.booted \subseteq s.drained
-    /\ s.drained # {} => ~s.oldRuns
 
 ProtocolInit ==
-    s = [phase |-> "stable", up |-> Voters, pledge |-> [v \in Survivors |-> No],
-         replies |-> [c \in Survivors |-> {}], drained |-> {}, booted |-> {},
-         started |-> [c \in Voters |-> No], oldRuns |-> TRUE]
+    s = [phase |-> "stable", now |-> 0, cut |-> NoAnchor, up |-> Survivors,
+         age |-> [c \in Survivors |-> NoAnchor], error |-> {},
+         pledge |-> [v \in Survivors |-> No], replies |-> [c \in Survivors |-> {}],
+         drained |-> {}, booted |-> {}, started |-> [c \in Voters |-> No]]
 
 Pledge(v,c) ==
-    /\ v \in s.up /\ c \in s.up /\ s.phase = "stable"
+    /\ v \in s.up /\ c \in s.up
+    /\ s.phase = "stable" \/ Mutation = "joint-recovery"
     /\ Mutation = "repeat-surrender" \/ s.pledge[v] = No
-    /\ s' = [s EXCEPT !.pledge[v] = c]
+    /\ LET self == v = c /\ s.age[c] = NoAnchor IN
+         s' = [s EXCEPT !.pledge[v] = c,
+                        !.cut = IF self /\ s.cut = NoAnchor THEN s.now ELSE @,
+                        !.age[c] = IF self THEN 0 ELSE @]
 
 Reply(v,c) ==
     /\ s.pledge[v] = c /\ v \notin s.replies[c]
     /\ s' = [s EXCEPT !.replies[c] = @ \cup {v}]
 
-(* Abstract timing service: this event can fire only once the maximum
-   grant/promise/stop window after approval and self-surrender is over.
-   It models end of physical execution even for a sleeping daemon. *)
+(* The oldest possible ownership is frozen at the first self-surrender.
+   Given a truly fenced half-list that event leaves fewer than a
+   blocking set of possible old signers. A later candidate only waits
+   longer. Old execution is a time envelope independent of seeding. *)
 Drain(c) ==
-    /\ c \in s.up /\ c \notin s.drained /\ s.phase = "stable"
-    /\ s.replies[c] = Survivors
-    /\ s' = [s EXCEPT !.drained = @ \cup {c}, !.oldRuns = FALSE]
+    /\ c \in s.up /\ c \notin s.drained
+    /\ s.phase = "stable" \/ Mutation = "joint-recovery"
+    /\ s.replies[c] = Survivors /\ s.age[c] >= Wait
+    /\ s' = [s EXCEPT !.drained = @ \cup {c}]
 
 Seed(c) ==
-    /\ c \in s.up /\ c \notin s.booted /\ s.phase = "stable"
-    /\ IF Mutation = "skip-recovery-wait" THEN s.replies[c] = Survivors
-          ELSE IF Mutation = "missing-reply" THEN s.pledge[c] = c /\ ~s.oldRuns
-          ELSE c \in s.drained
+    /\ c \in s.up /\ c \notin s.booted
+    /\ s.phase = "stable" \/ Mutation = "joint-recovery"
+    /\ CASE Mutation = "skip-recovery-wait" -> s.replies[c] = Survivors
+         [] Mutation = "missing-reply" -> s.pledge[c] = c /\ s.age[c] >= Wait
+         [] OTHER -> c \in s.drained
     /\ s' = [s EXCEPT !.booted = @ \cup {c}]
 
 Start(c,h) ==
@@ -68,41 +92,58 @@ Start(c,h) ==
     /\ s' = [s EXCEPT !.started[c] = h]
 
 CrashOrRestart(v) ==
-    /\ s' = [s EXCEPT !.up = IF v \in @ THEN @ \ {v} ELSE @ \cup {v},
+    s' = [s EXCEPT !.up = IF v \in @ THEN @ \ {v} ELSE @ \cup {v},
          !.pledge = IF Mutation = "forget-surrender" /\ v \in s.up /\ v \in Survivors
                     THEN [@ EXCEPT ![v] = No] ELSE @]
 
 EnterJoint ==
-    /\ s.phase = "stable" /\ \A v \in Survivors: s.pledge[v] = No
+    /\ s.phase = "stable" /\ s.cut = NoAnchor /\ \A v \in Survivors: s.pledge[v] = No
     /\ s' = [s EXCEPT !.phase = "joint"]
+
+Tick ==
+    /\ s.now < Horizon
+    /\ \E rates \in [Survivors -> 1..2]:
+           s' = [s EXCEPT !.now = @+1, !.age = [c \in Survivors |->
+                    IF s.age[c] = NoAnchor THEN NoAnchor ELSE s.age[c] + rates[c]]]
+
+Wake(c) ==
+    /\ s.age[c] >= 0 /\ c \notin s.error
+    /\ s' = [s EXCEPT !.error = @ \cup {c}, !.age[c] = @+1]
 
 Next ==
     \/ \E v,c \in Survivors: Pledge(v,c) \/ Reply(v,c)
-    \/ \E c \in Survivors: Drain(c) \/ Seed(c) \/ (\E h \in Hosts: Start(c,h))
-    \/ \E v \in Voters: CrashOrRestart(v)
-    \/ EnterJoint
-    \/ s.oldRuns /\ s' = [s EXCEPT !.oldRuns = FALSE]
+    \/ \E c \in Survivors: Drain(c) \/ Seed(c) \/ Wake(c) \/ (\E h \in Hosts: Start(c,h))
+    \/ \E v \in Survivors: CrashOrRestart(v)
+    \/ Tick \/ EnterJoint
 
 Init == ProtocolInit /\ checking = FALSE
 Run == Init /\ [][Next /\ UNCHANGED checking]_<<s,checking>>
 
 InvStates ==
-    \E phase \in {"stable","joint"}, up \in SUBSET Voters,
-       pledge \in [Survivors -> Survivors \cup {No}]:
-       \E replies \in [Survivors -> SUBSET Survivors]:
-         /\ \A c \in Survivors: replies[c] \subseteq {v \in Survivors: pledge[v] = c}
-         /\ LET eligible == {c \in Survivors: replies[c] = Survivors /\ phase = "stable"}
-            IN \E drained \in SUBSET eligible:
-                \E booted \in SUBSET drained, oldRuns \in IF drained = {} THEN BOOLEAN ELSE {FALSE}:
-                    \E choice \in [booted -> (Hosts \ {Original}) \cup {No}]:
-                        s = [phase |-> phase, up |-> up, pledge |-> pledge,
-                             replies |-> replies, drained |-> drained, booted |-> booted,
-                             started |-> [c \in Voters |-> IF c \in booted THEN choice[c] ELSE No],
-                             oldRuns |-> oldRuns]
+    \E phase \in {"stable","joint"}, up \in SUBSET Survivors,
+       pledge \in [Survivors -> Survivors \cup {No}],
+       now \in 0..Horizon:
+       \E cut \in NoAnchor..now, error \in SUBSET Survivors:
+         /\ phase = "joint" => cut = NoAnchor /\ \A v \in Survivors: pledge[v] = No
+         /\ \E age \in [Survivors -> NoAnchor..ClockTop]:
+             /\ \A c \in Survivors:
+                    /\ age[c] \in Ages(now,cut,error,c)
+                    /\ c \in error => age[c] >= 1
+                    /\ (pledge[c] = c) = (age[c] >= 0)
+             /\ \E replies \in [Survivors -> SUBSET Survivors]:
+                 /\ \A c \in Survivors: replies[c] \subseteq {v \in Survivors: pledge[v] = c}
+                 /\ LET eligible == {c \in Survivors:
+                           replies[c] = Survivors /\ phase = "stable" /\ age[c] >= Wait}
+                    IN \E drained \in SUBSET eligible:
+                        \E booted \in SUBSET drained:
+                            \E choice \in [booted -> (Hosts \ {Original}) \cup {No}]:
+                                s = [phase |-> phase, up |-> up, pledge |-> pledge,
+                                     replies |-> replies, drained |-> drained, booted |-> booted,
+                                     started |-> [c \in Voters |-> IF c \in booted THEN choice[c] ELSE No],
+                                     now |-> now, cut |-> cut, age |-> age, error |-> error]
 
 InductInit == InvStates /\ checking = TRUE
 InductNext == checking /\ Next /\ checking' = FALSE
 Induction == InductInit /\ [][InductNext]_<<s,checking>>
 Base == Init /\ [][UNCHANGED <<s,checking>>]_<<s,checking>>
-NoReplacement == ActiveNew = {}
 =============================================================================

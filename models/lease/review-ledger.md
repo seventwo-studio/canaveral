@@ -1,0 +1,56 @@
+# Lease review ledger
+
+Closed means the named check addresses the stated objection at its documented bound. A witness alone does not close an inductive or composition obligation.
+
+| Review | Distinct objection | Status or closure check |
+| --- | --- | --- |
+| v1 | Separate global records did not model controllers, hosts and the network | **Superseded** by the local Raft wire model. Cross-layer induction remains a separate obligation below. |
+| v1 | Controllers lacked independent clocks | **Open**. Compose voter reservation, grant cutoff and host stop with independent rates across all communicating voters. Check `Guarantee`. |
+| v1 | Real time and remote promise deadlines were read by the loss decision | **Closed in Raft layer** by local `AppendLoss` and inherited prefix regressions. Independent clocks remain open. |
+| v1 | Per-voter durable reservations and controller restart were absent | **Closed for pins** by `PinInduction/Retention` and `RebootedMinority/volatile-pin`. Native reservation durability remains an implementation obligation. |
+| v1 | One election, challenge, host or flap, with replay collapsed to stutter | **Open**. Check unrestricted projection from repeated elections, challenges, placements and directional cuts, including duplicate delivery to a restarted receiver. |
+| v1 | Forced stop and hung daemon were enforced by a preemptive tick | **Closed for bounded host timing** by `HostTiming` induction and `late-watch`. Native progress deadlines remain assumed. |
+| v1 | Independent modules used incompatible lease constants and had no refinement | **Open**. Check `InvRaft ∧ InvKernel ∧ NextRaft ⇒ AbstractNext ∨ AbstractStutter` and a shared elapsed-time contract. |
+| v1 | Joint commit and configuration counted only the old majority | **Closed in kernel** by `KernelSafety/old-only` and `no-seal`. Concrete joint projection remains open. |
+| v1 | Term fencing only toggled a state flag | **Closed by scripted witness** `DeposedHeartbeat/stale-append` reaching `Guarantee`. Independent Raft election/replication refinement remains open. |
+| v1 | Incarnation mutation only failed a restated guard | **Open**. Deliver a still-timely old-incarnation grant after readmission and replacement and require `ignore-incarnation` to fail `Guarantee`. |
+| v1 | Revocation catch-up mutation only failed a restated guard | **Open**. Replay stale placement on an expired host with a missing revocation and require `skip-revocations` to fail `Guarantee`. |
+| v1 | Removing the heartbeat-before-opening rule passed | **Superseded** as a round predicate. Grant append consumes a previously received authenticated immutable heartbeat. Replay across incarnations remains open. |
+| v1 | Reservation rounds could never expire within the horizon | **Superseded** for loss votes by non-expiring pins. Real promise expiration is a separate timing obligation. |
+| v1 | Standing acceptance text was deleted | **Closed by document inspection**. Gate, failure conditions and seven cases restored in `Leases and timing`. |
+| v1 | Promise rules omitted membership tags | **Closed in kernel** by `KernelSafety/untagged`. Concrete joint proof remains open. |
+| v2 | Free graphs never reached election, second host, or renewal followed by loss | **Open for Raft**. Demonstrate all three in unrestricted reachability or check a step simulation over arbitrary states containing those races. |
+| v2 | Finalisation seal and vote-side seal did not fail when removed | **Closed in kernel** by `KernelSafety/no-seal` and `unsealed`. Real membership activation remains open. |
+| v2 | Consumed sequence guard had no counterexample | **Superseded** for identical execution grants. Computing the same send deadline and taking max is idempotent. Verify maintenance/rejoin sequence use in code. |
+| v2 | Obsolete leader could re-use remote historical acceptance | **Superseded** by local current-term prefix commit. `DeposedHeartbeat/stale-append` exercises the wire-level old term. |
+| v2 | Global `known = log`, monotonic accepted ID, phase and revision checks were untested | **Superseded** with the removed commit oracle. Current-term RPC, index and prefix identity implement the replacement contract. |
+| v2 | Promise freshness at receipt did not matter | **Superseded** by testing at use. Check replay with the same and changed challenge/incarnation in the composed model. |
+| v2 | Sleep paused atomically and wake assumed no execution | **Closed for bounded host timing** by `HostTiming` induction and `unsafe-wake`, `sleep-stalls-watch`. Native hypervisor resume gate remains assumed. |
+| v2 | Hang never recovered | **Closed for host timing**. Unrestricted `HangOrRecover` toggles both directions across induction and watchdog traces. |
+| v2 | Only the first host could receive promises | **Closed by witness** `TargetPin/NoUnrelatedCarry`, with X pinned and Y using the same voter in one Raft instance. The global-pin mutant makes the witness unreachable. |
+| v2 | Architecture presented single-schedule results as general checks | **Closed by evidence labels in README and architecture**. Scheduled regressions are identified and never counted as induction. |
+| v3 | Shallow free and seeded search omitted the central race | **Closed for the reservation abstraction** by arbitrary-state induction. Open for Raft-to-kernel simulation. |
+| v3 | Atomic commit oracle vetoed inherited entries after majority storage | **Closed by** `RaftProjection`, `InheritedMinority/timed-pin`, and `EarlyMajority/legacy-gates`. |
+| v3 | Installation counted remote current votes | **Superseded** by local term-bound authenticated ballot inbox. Test one vote per term, stale election and replay in the store adapter. |
+| v3 | Long fixed drift margin did not support the stated default | **Closed for ordinary grants** by `TimingReal4Induction`, `TimingWide4Induction`, and one-unit-short arithmetic tests. Native bounds remain assumed. |
+| v3 | Rate-only timing neglected wake step and supervisor latency | **Closed for ordinary grants** by `no-step`, `no-latency`, and late-pause checks. |
+| v3 | Early loss and open-round expiry mutations were missed | **Closed/superseded** by `KernelSafety/early-append` and durable-slot inheritance. A commit-time expiry check no longer exists. |
+| v3 | Maintenance grant could survive the leader or arrive too late | **Open**. Lose the request before commit and the grant before installation, then show no planned outage without install acknowledgement and no loss before a delivered maintenance tail. Mutate each condition against `Guarantee`. |
+| v3 | Two recoveries, forgotten surrender or missing reply only failed stand-ins | **Closed for the fixed, genuinely fenced roster** by `RecoveryProofSafety` with `repeat-surrender`, `forget-surrender`, and `missing-reply`. Timed and cross-group composition remains open. |
+| v3 | Recovery wait from final reply lacked independent coverage | **Superseded for a fixed sufficiently fenced roster with atomic self-surrender** by the quorum argument and `DelayedSurrender`. General timed recovery proof remains open. |
+| v3 | Highest returned snapshot lacked a failing safety mutation | **Open data-consistency obligation**. Native recovery test must show highest committed position and payload are chosen despite an uncommitted longer suffix and stale replies. |
+| v3 | Old epoch/old incarnation on return checked only as receipt rejection | **Open**. Inductively require `Guarantee` with a returning controller eligible to vote after authenticated catch-up and prove old authority cannot seed or start. |
+| v3 | Direct membership switch bypassed joint protection | **Closed in kernel** by `KernelSafety/no-seal`. Check seal before real cut under both joint and direct activation. |
+| v4 | Mutable GitHub tag made a fresh download fail | **Closed** by fetching API asset 839645666 into an empty home, verifying the published digest and running the check commands against that isolated cache. |
+| v4 | Minority pin blocks promises for unrelated hosts and changes D31 | **Closed at stated bounds** by `PinInduction`, `StoreRefinement`, and `TargetPin` with and without `global-pin`. |
+| v4 | Promise issuer ignores majority reachability, so renewals can starve the log | **Closed as a conditional gate** by `MajoritySilence` with and without `promise-with-majority`. The README states the drain bound given continuously fresh evidence. General network liveness remains open. |
+| v4 | No step simulation linked historical stores, cutoff and scoped membership to kernel | **Open**. `StoreRefinement` checks the shared write step from arbitrary pending states. `RaftProjectionFree` checks concrete reachable steps at the smallest fixed roster. `OverwrittenMinority/ProjectionStep` exposes the unresolved-index tracking gap. Close with arbitrary concrete commit/abort/apply steps and membership-at-index evidence. |
+| v4 | Kernel membership actions consulted a global stage | **Closed in the kernel** by `KernelInduction` and `KernelRun/NoPendingMembership`. Historical pins survive the membership transition, and a chosen loss has already excluded live execution. Actual Raft membership projection remains open. |
+| v4 | Missing higher-term handling on a rejection | **Partly closed**. `HigherTermOnly/NoTermRiseWithoutVote` witnesses durable term and cleared leadership on a stale candidacy. Close the Raft refinement with both RPC rejection paths, persisted term and a delayed stale leader message to the restarted receiver. |
+| v4 | A fast voter can let a promised reservation expire before physical stop | **Closed for one challenge** by `PromiseTimingInduction` and `PromiseTimingSafety/unscaled-promise`. Close cross-challenge, multi-voter composition with the full Raft/timing projection. |
+| v4 | Any single concrete promise sufficed even with three voters | **Closed for fixed three-voter membership** by `ThreeBlocking` and `single-promise` against `Guarantee`. Scope tags remain a kernel property. |
+| v4 | Recovery drain turns off execution by construction | **Partly closed** by `RecoveryProofInduction`, `RecoveryPairInduction`, and timer, false-list and joint mutations in `RecoveryProofSafety`. Close return and promotion by including old messages until new-epoch committed admission and proving `Guarantee` inductively for that execution. |
+| v4 | Half-listed eligibility was independently unchecked | **Superseded** by checking whether fewer than a blocking set remain after durably surrendering the candidate. `RecoveryProof` assumes that cut for its fixed roster. Authenticating the cut is a named store test. |
+| v4 | OpenRaft storage feasibility and native clock persistence unverified | **Open implementation obligations**. Test atomic local append gate, durable vote/term, crash-before-reply, splice, snapshot/compaction, and elapsed clock behaviour across sleep and reboot. |
+| v4 | Proof labels applied ordinary timing evidence to reservation timing | **Closed by evidence labels** in the README and guard ledger, each naming `HostTiming` and `PromiseTiming` separately. |
+| Standing | Model does not cover the frozen machine/Internet exceptions as processes | **Open boundary**. Native acceptance must show what the independent supervisor, storage and mesh can guarantee under freeze and direct egress. |

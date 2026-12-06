@@ -2,9 +2,10 @@
 set -eu
 cd "$(dirname "$0")"
 
-version=1.8.0
-sha=05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e
-jar=".cache/tla2tools-$version.jar"
+asset=839645666
+sha=28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
+cache=${LEASE_CACHE_DIR:-.cache}
+jar="$cache/tlc-asset-$asset.jar"
 workers=${LEASE_WORKERS:-2}
 heap=${LEASE_HEAP_GB:-1}
 case "$workers" in 1|2|3|4|5|6) ;; *) exit 2 ;; esac
@@ -18,13 +19,14 @@ verify() {
     fi
 }
 
-mkdir -p .cache .runs
+mkdir -p "$cache" .runs
 run=$(mktemp -d .runs/check.XXXXXXXX)
 trap 'rm -rf "$run"' 0
 trap 'exit 1' HUP INT TERM
 if [ ! -f "$jar" ]; then
-    curl --fail --location --retry 2 -o "$run/tla2tools.jar" \
-        "https://github.com/tlaplus/tlaplus/releases/download/v$version/tla2tools.jar"
+    curl -q --fail --location --retry 2 -H 'Accept: application/octet-stream' \
+        -o "$run/tla2tools.jar" \
+        "https://api.github.com/repos/tlaplus/tlaplus/releases/assets/$asset"
     verify "$run/tla2tools.jar"
     mv "$run/tla2tools.jar" "$jar"
 fi
@@ -38,6 +40,7 @@ check() (
     extra=${5:-}
     cfg="$run/$name.cfg"
     log="$run/$name.log"
+    rm -rf "$run/states"
     sed "s/^Mutation = .*/Mutation = \"$mutation\"/" "$name.cfg" > "$cfg"
     if [ -n "$extra" ]; then
         printf 'INVARIANT %s\n' "$extra" >> "$cfg"
@@ -75,6 +78,8 @@ proofs() {
     for name in KernelBase KernelInduction KernelRun KernelPairBase KernelPairInduction; do
         check "$name" ReservationKernel none pass
     done
+    check KernelRun ReservationKernel none NoPendingMembership NoPendingMembership
+    check StoreRefinement StoreRefinement none pass
     for mutation in reserve-over-pin timed-pin store-over-reserve unsealed insufficient-blockers \
         no-seal early-append expire-support old-only untagged carry-starts; do
         check KernelInduction ReservationKernel "$mutation" Inv
@@ -94,10 +99,14 @@ proofs() {
     for name in RecoveryProofBase RecoveryProofInduction RecoveryProofRun RecoveryPairBase RecoveryPairInduction; do
         check "$name" RecoveryProof none pass
     done
-    for mutation in repeat-surrender forget-surrender missing-reply skip-recovery-wait; do
-        check RecoveryProofInduction RecoveryProof "$mutation" Inv
+    for mutation in repeat-surrender forget-surrender missing-reply skip-recovery-wait joint-recovery false-list; do
         check RecoveryProofSafety RecoveryProof "$mutation" Guarantee
     done
+    for name in PromiseTimingBase PromiseTimingInduction PromiseTimingRun; do
+        check "$name" PromiseTiming none pass
+    done
+    check PromiseTimingSafety PromiseTiming unscaled-promise Guarantee
+    check PromiseTimingRun PromiseTiming none NoRelease NoRelease
 
     for name in TimingWide4 TimingReal4; do
         check "$name" HostTiming none pass TimingPermit
@@ -127,6 +136,17 @@ regressions() {
     check InheritedMinority RaftLease none NoInherited NoInherited
     check InheritedGrant RaftLease none NoReplaced NoReplaced
     check DeposedHeartbeat RaftLease none NoDeposedAttempt NoDeposedAttempt
+    check RaftSmallFree RaftLease none pass
+    check TargetPin RaftLease none NoUnrelatedCarry NoUnrelatedCarry
+    check TargetPin RaftLease global-pin pass NoUnrelatedCarry
+    check TargetPin RaftLease none NoTargetStopped NoTargetStopped
+    check ThreeBlocking RaftLease none pass
+    check ThreeBlocking RaftLease single-promise Guarantee
+    check MajoritySilence RaftLease none pass NoMajorityPromise
+    check MajoritySilence RaftLease promise-with-majority NoMajorityPromise NoMajorityPromise
+    check MajorityDrain RaftLease none NoReplaced NoReplaced
+    check MajorityDrain RaftLease none pass NoRefreshedStall
+    check MajorityDrain RaftLease promise-with-majority NoRefreshedStall NoRefreshedStall
     while read -r name mutation; do
         check "$name" RaftLease "$mutation" Guarantee
     done <<'MUTATIONS'
@@ -155,7 +175,12 @@ MUTATIONS
 }
 
 case "${1:-fast}" in
-    fast|full) proofs; regressions ;;
+    fast) proofs; regressions ;;
+    full)
+        proofs; regressions
+        check RaftProjectionFree RaftLease none pass
+        check OverwrittenMinority RaftLease none ProjectionStep
+        ;;
     one)
         [ "$#" -ge 5 ] && [ "$#" -le 6 ] || exit 2
         shift

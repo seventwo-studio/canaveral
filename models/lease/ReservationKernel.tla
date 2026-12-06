@@ -38,15 +38,14 @@ Inv ==
     /\ s.phase = "new" => Majority(s.sealed,Old)
     /\ \A view \in Views:
             /\ s.pin[view] \subseteq
-               IF Unresolved(s.stage) /\ view \in Scopes(s.phase)
+               IF Unresolved(s.stage)
                THEN Members(view) \ s.reserve[view] ELSE {}
             /\ s.stored[view] \subseteq s.pin[view]
     /\ s.certificate \in Certificates(s.phase,s.reserve)
     /\ s.certificate # NoCertificate => s.live
     /\ s.live => s.ordinary \/ s.certificate # NoCertificate
     /\ s.ordinary => s.stage \in {"open","aborted"}
-    /\ s.stage = "chosen" => ScopesQuorum(s.phase,s.stored)
-    /\ s.stage = "applied" => ~s.live
+    /\ s.stage \in {"chosen","applied"} => ~s.live
     /\ s.replacement => s.stage = "applied"
 
 Guarantee == ~(s.live /\ (s.stage \in {"chosen","applied"} \/ s.replacement))
@@ -91,30 +90,41 @@ RenewOrdinary ==
     /\ s' = [s EXCEPT !.ordinary = TRUE, !.live = TRUE]
 
 EnterJoint ==
-    /\ s.stage = "open" /\ s.phase = "old"
+    /\ s.phase = "old"
     /\ s' = [s EXCEPT !.phase = "joint"]
 
 Seal(v) ==
-    /\ s.stage = "open" /\ v \in (Old \ s.sealed) \ s.reserve.old
+    /\ v \in (Old \ s.sealed) \ s.reserve.old
     /\ s' = [s EXCEPT !.sealed = @ \cup {v}]
 
 EnterNew ==
-    /\ s.stage = "open" /\ s.phase # "new"
+    /\ s.phase # "new"
     /\ Mutation = "no-seal" \/ Majority(s.sealed,Old)
     /\ s' = [s EXCEPT !.phase = "new"]
 
 (* The binding means an append after the ordinary physical-stop bound,
    with no later grant in the prefix before this same loss entry. *)
-AppendLoss ==
+MayAppendLoss ==
     /\ s.stage = "open"
     /\ Mutation = "early-append" \/ ~s.ordinary
+
+AppendLoss ==
+    /\ MayAppendLoss
     /\ s' = [s EXCEPT !.stage = "pending"]
 
-StoreLoss(view,v) ==
-    /\ s.stage = "pending" /\ view \in Scopes(s.phase)
+MayStoreLoss(view,v) ==
+    /\ view \in Scopes(s.phase)
     /\ v \in Members(view) \ s.stored[view]
     /\ Mutation = "store-over-reserve" \/ v \notin s.reserve[view]
+
+StoreLoss(view,v) ==
+    /\ s.stage = "pending" /\ MayStoreLoss(view,v)
     /\ s' = [s EXCEPT !.stored[view] = @ \cup {v}, !.pin[view] = @ \cup {v}]
+
+AppendAndStore(view,v) ==
+    /\ MayAppendLoss /\ MayStoreLoss(view,v)
+    /\ s' = [s EXCEPT !.stage = "pending",
+                       !.stored[view] = @ \cup {v}, !.pin[view] = @ \cup {v}]
 
 (* Losing a local copy does not revoke a historical acknowledgement.
    This action exists only for variants that incorrectly release here. *)
@@ -145,7 +155,8 @@ StartReplacement ==
 
 Next ==
     \/ \E view \in Views: \E v \in Members(view):
-          Reserve(view,v) \/ Expire(view,v) \/ StoreLoss(view,v) \/ LosePin(view,v)
+          Reserve(view,v) \/ Expire(view,v) \/ StoreLoss(view,v) \/
+          AppendAndStore(view,v) \/ LosePin(view,v)
     \/ \E view \in Views: \E vs \in SUBSET Members(view): Carry(view,vs)
     \/ \E v \in Old: Seal(v)
     \/ EndCarry \/ OrdinaryStopped \/ RenewOrdinary \/ EnterJoint \/ EnterNew
@@ -162,18 +173,17 @@ InvStates ==
     \E oldReserve \in SUBSET (Old \ sealed),
        newReserve \in IF phase = "old" THEN {{}} ELSE SUBSET New:
        LET reserve == [old |-> oldReserve, new |-> newReserve]
-           available(view) == IF Unresolved(stage) /\ view \in Scopes(phase)
+           available(view) == IF Unresolved(stage)
                               THEN Members(view) \ reserve[view] ELSE {}
        IN \E oldPin \in SUBSET available("old"), newPin \in SUBSET available("new"):
           \E oldStored \in SUBSET oldPin, newStored \in SUBSET newPin:
            LET pin == [old |-> oldPin, new |-> newPin]
                stored == [old |-> oldStored, new |-> newStored]
-           IN /\ stage # "chosen" \/ ScopesQuorum(phase,stored)
-              /\ \E ordinary \in IF stage \in {"open","aborted"} THEN BOOLEAN ELSE {FALSE},
+           IN \E ordinary \in IF stage \in {"open","aborted"} THEN BOOLEAN ELSE {FALSE},
                     cert \in Certificates(phase,reserve):
                  \E live \in {b \in BOOLEAN:
                         (cert # NoCertificate => b) /\ (b => (ordinary \/ cert # NoCertificate))
-                        /\ (stage = "applied" => ~b)},
+                        /\ (stage \in {"chosen","applied"} => ~b)},
                     replacement \in IF stage = "applied" THEN BOOLEAN ELSE {FALSE}:
                   s = [phase |-> phase, stage |-> stage, sealed |-> sealed,
                        reserve |-> reserve, pin |-> pin, stored |-> stored,
@@ -187,4 +197,5 @@ Base == Init /\ [][UNCHANGED <<s,checking>>]_<<s,checking>>
 
 NoCompletedLoss == s.stage # "applied"
 NoCompletedReplacement == ~s.replacement
+NoPendingMembership == ~(s.phase = "joint" /\ s.stage = "pending")
 =============================================================================

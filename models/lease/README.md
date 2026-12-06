@@ -9,10 +9,12 @@ the evidence each participant can actually obtain.
 | --- | --- |
 | [RaftLease](RaftLease.tla) | **Scripted witnesses.** A proposal is an immutable log entry. A replica durably stores an AppendEntries suffix after matching the predecessor. An elected successor appends a barrier in its own term and commits the prefix through that barrier using its locally received replication matches. Application walks that prefix unconditionally. |
 | [ReservationKernel](ReservationKernel.tla) | **Proven by finite induction** for the three-to-two voter change and checked base and step for the stable two-voter case. The contract projects any authentic Raft loss certificate into scoped durable storage evidence for the same unresolved slot. It overapproximates the attainable quorums by allowing any quorum of that historical evidence to choose the loss. |
-| [PinProof](PinProof.tla) and [LossPins](LossPins.tla) | **Proven by finite induction** for logs of length at most three with three term values. Local overwrite cannot release a pin. The exact merge, fresh-loss detection, and storage/application pin functions are used by the executable Raft layer. |
+| [PinProof](PinProof.tla) and [LossPins](LossPins.tla) | **Proven by finite induction** for two target hosts, logs of length at most two and three term values. Local overwrite cannot release a pin. The exact merge, fresh-loss detection, and storage/application pin functions are used by the executable Raft layer. |
 | [HostTiming](HostTiming.tla) | **Proven by finite induction** at both checked clock ratios, for one grant and the finite clock domains below. The composed controller, host, pause and watchdog check establishes a proposal-time stop permit. The continuous timing formula has a separate arithmetic check. |
-| [RecoveryProof](RecoveryProof.tla) | **Proven by finite induction** for the fixed, genuinely fenced roster in the two- and four-voter configurations. The drain event is an assumed timing interface. It follows durable surrender evidence and covers physical execution until stop. |
-| [RecoveryEpoch](RecoveryEpoch.tla) | **Scripted witnesses.** These exercise waiting, the race, snapshot selection, old-epoch refusal and the return to a recovered voter set. Promotion represents an authenticated committed membership update in the new group. No joint Raft recovery refinement is proved. |
+| [PromiseTiming](PromiseTiming.tla) | **Proven by finite induction** for one challenge on the wide clock lattice. A voter starts its local hold when signing. For the upper bound, the host may use the promise deadline from the earlier challenge send. |
+| [StoreRefinement](StoreRefinement.tla) | **Proven by finite one-step enumeration** for the shared follower-write primitive, starting in arbitrary pending kernel states. Concrete append/election and membership protocol composition remains open. |
+| [RecoveryProof](RecoveryProof.tla) | **Proven by finite induction** for fixed, genuinely fenced two- and four-voter rosters. Real time bounds old execution independently of recovery. Each candidate waits on its own elapsed clock before seeding. |
+| [RecoveryEpoch](RecoveryEpoch.tla) | **Scripted witnesses.** These exercise waiting, the race, snapshot selection, old-epoch refusal and the return to a recovered voter set. Promotion represents an authenticated committed membership update in the new group. No recovered-group Raft admission refinement is proved. |
 
 These files contain no failover runtime code. The assumptions between layers
 are part of the proof statement. Neither the inductive checks nor the
@@ -61,13 +63,38 @@ has stopped. `GrantRace` and `InheritedGrant` cover an applied grant
 cutoff and a grant inherited under a barrier. Removing the applied
 grant cutoff permits a loss while that grant remains physically live.
 
-There is an availability consequence for D31. If a durable minority
-pin is unresolved and the host can only reach its signer, that voter
-cannot promise even if it reports no majority. An existing lease or
-promise can then expire and stop the host. The checked safety rules do
-not justify unconditional continuation in that split. The owner needs
-to decide whether to qualify D31 or require another mechanism for
-resolving old authority.
+D31 now scopes a pin to the subject of the loss. One replica can
+retain several `(index, subject)` pins across conflicting splices.
+A reservation also belongs to one target host. It cannot block a
+write solely because the reply concerned another host.
+`TargetPin` witnesses unrelated continuation and expiry of the
+target's own authority while the pin remains unresolved. The
+`global-pin` variant prevents that unrelated continuation.
+`ThreeBlocking` counts signed answers from distinct voters to one
+challenge on the fixed membership. One answer with three voters
+allows a replacement race in the mutant.
+
+A voter signs only when it lacks a fresh authenticated quorum
+observation. The modeled observation is a term-bound round-trip
+certificate with the original send timestamp, not a read of
+links or remote terms. It may expire despite physical connectivity.
+A prefix-only probe can obtain fresh evidence even while the next
+suffix is deferred. Its acknowledgement cannot acknowledge the
+deferred suffix. `MajorityDrain` witnesses this path and the renewed
+stall when a voter is allowed to ignore fresh evidence.
+A voter that misses these observations can renew the target's
+reservation repeatedly. If all usable replication quorums include
+such a voter, that loss and later entries behind the conflicting
+index can stall. An accepting quorum that bypasses it can advance
+the log. With uninterrupted fresh observations at the needed
+voters, no further promises are signed there. The gate can clear
+by the scaled hold after the last signature, given regular retry
+and successful replication. A target with a pin can lose its
+lease and stay down until the slot resolves via a majority or
+recovery. An unrelated host can still carry through an eligible
+voter during a minority. The model checks these local eligibility
+conditions and scheduled witnesses. It does not prove network
+liveness.
 
 The prefix projection in `RaftProjection`, `GrantRace` and
 `InheritedGrant` checks the reservation invariant on each state of
@@ -77,15 +104,35 @@ workload generation and does not refine dynamic Raft membership or
 multi-group recovery. [Refinement obligations](refinement.md) gives
 the remaining boundary the Rust implementation must satisfy.
 
-The missing refinement should be checked per unresolved index. Project
-an authenticated successful store to a scoped pin for that index.
-Project normal Raft commit to historical storage evidence, and project
-only committed application to retirement of that evidence. Elections,
-retries and message loss need not appear in the kernel. A complete
-reduction still needs a proof that these omitted transitions preserve
-the projection, notably during a majority change or snapshot install,
-and that advancing the index preserves grant and revocation authority
-for the next workload generation.
+The checked write projection maps a selected replica's pin bit and
+historical store into one scope of the kernel while preserving all
+other voters and the unrelated host's authority. It uses the same
+merge, write gate and durable-pin functions as follower storage.
+An unrelated store stutters. A fresh same-target store corresponds
+to one kernel store. A leader's single atomic append and self-store
+now corresponds to one kernel action as well.
+
+The largest unrestricted Raft step check here has one voter, two
+hosts, three log entries, three terms, five ticks and seven actions.
+It checks concrete safety, agreement, local pins, the state projection
+and a kernel step-or-stutter relation over all reachable states at that
+bound. It does not start from arbitrary Raft states. A three-voter
+scripted counterexample (`OverwrittenMinority`) shows why the old
+projection does not extend verbatim: a new quorum commits a barrier
+over an old minority loss, and the projection switches from pending
+to open. The kernel requires a committed abort transition. The old
+voter's pin must remain until that voter applies the committed
+conflict. This breaks the mapping, not `Guarantee`.
+
+A complete refinement needs a per-epoch, per-index map of proposed,
+stored, committed and locally applied evidence, with separate ghost
+state for an overwritten index and its old target. First check
+one arbitrary suffix splice, one commit-certificate step and one
+local application in isolation, using current membership at the
+actual log index. Then lift those steps across adjacent indexes and
+batched replication. The membership log and fresh-grant cutoff must
+be shared with this projection. A full cross-layer arbitrary-state
+check remains pending.
 
 ## Induction
 
@@ -154,6 +201,12 @@ to the latency budget. It does not model a lost host clock interval.
 Physical initiation and stop completion have explicit deadlines,
 without giving every watchdog step priority over other actions.
 
+A voter uses the same scaled bound with the promise duration in place of
+`D`. It starts the hold when signing; the host starts the deadline from
+challenge send. `PromiseTiming` checks the one-challenge envelope and
+rejects an unscaled duration. It does not check simultaneous drifting
+voters and repeated carry on the Raft wire.
+
 The checked clock-lattice durations are multiples of `a`; other
 resolutions need to charge each quantisation boundary. The one-real-tick
 shorter threshold fails against the executable clocks. The separate
@@ -186,8 +239,14 @@ behind a fresh heartbeat. Authorities signed earlier have a send-time
 deadline bounded by the wait. Under these assumptions the last-reply
 time adds no safety margin. `DelayedSurrender` checks the case where the
 last reply arrives at the end of the drain and seeding can proceed.
-Snapshot choice uses the highest committed position in the replies;
-the new group starts at a fresh epoch and its own index origin.
+The timed induction bounds old physical execution from the first
+self-surrender of a viable candidate. Other candidates use their own
+elapsed clock and can start later. The eligibility condition is fewer
+than a blocking set of possible signers after that self-surrender; the
+model no longer uses a half-listed approval predicate. Snapshot rank
+is a separate data-consistency obligation. The scheduled wire model
+chooses the highest committed reply position and starts a fresh epoch
+with its own index origin.
 
 `RecoveryCrash` includes competing approvals, a durable surrender
 followed by crash and restart, and a successful recovery from the
@@ -229,6 +288,37 @@ Those components must not manufacture authority locally. Loss
 commit, promise carrying, membership activation and recovery remain
 gated on the cross-layer Raft and fencing refinements.
 
+## Architecture changes
+
+- The two-control-node table now conditions automatic failover on forming
+  a majority. In a split, it names the target-pin exception, its deadline,
+  and the majority return or approved recovery that can restore progress.
+  The survivor still proposes recovery and waits for approval.
+- The derived protocol replaces current-term rounds with immutable log
+  entries. It binds a renewal to a previously received heartbeat, keeps
+  the original send time and rejects the wrong incarnation or epoch.
+  It applies inherited decisions with the committed prefix.
+- The restored D31 bullet ties promises to missing fresh quorum evidence,
+  counts half of one membership for one challenge, preserves continuing
+  execution only, and records the reservation through the stop tail
+  before reply. The reservation prevents same-target loss storage.
+- The durable-pin bullet names the old host and stored index, explains
+  release on committed application and persistence through overwrite,
+  and describes both unrelated continuation and the target's stop.
+- The replication bullet names the safety-preserving stall and its
+  effects on later entries. Continuous fresh evidence drains the last
+  reservation, a matching prefix probe can collect that evidence, and
+  subsequent successful delivery and a stable leader are still needed.
+- The membership sentence moves sealing before the new list acts alone.
+  The loss-wait sentences move the wait before proposing and explain
+  why committed inheritance does not rerun it. The status now identifies
+  maintenance installation and revocation catch-up as pending, and
+  describes the two checked timing envelopes and fixed-roster recovery
+  separately from the remaining Raft and return refinements.
+- Native case 7 preserves the ordinary split trial and adds a trial with
+  a target pin. D31 records the 2026-12-06 amendment, retains the
+  superseded sentence and records the reason for per-target pins.
+
 ## Run
 
 ```sh
@@ -238,161 +328,208 @@ models/lease/check.sh one KernelInduction ReservationKernel none pass
 models/lease/check.sh one PinInduction PinProof forget-on-overwrite Retention
 models/lease/check.sh one TimingReal4Induction HostTiming none pass
 LEASE_TRACE=1 models/lease/check.sh one InheritedMinority RaftLease timed-pin Guarantee
+models/lease/check.sh one HigherTermOnly RaftLease none NoTermRiseWithoutVote NoTermRiseWithoutVote
 ```
 
-The runner pins official TLA+ v1.8.0 with SHA-256
-`05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e`.
-The release JAR's `License.txt` identifies the TLA+ tools license as MIT.
-Bundled dependencies include their own license files. The runner defaults
-to two TLC workers and a 1 GiB Java heap. It accepts up to six workers
-and 8 GiB. Fast and full run the same proof checks and regressions.
+The runner fetches the official GitHub release asset
+[839645666](https://api.github.com/repos/tlaplus/tlaplus/releases/assets/839645666)
+by binary asset ID, with its published SHA-256
+`28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b`.
+The actual build reports TLC `2026.12.06.053005`, revision
+`ee917f66ce5cd75fe18845f5fdd9aa0dbdf41e9c`. The mutable nightly
+tag is not used. Re-uploading a binary creates a different asset ID.
+If the original asset is deleted, bootstrap fails closed. The JAR's
+`License.txt` identifies the TLA+ tools license as MIT, and bundled
+dependencies carry their own licenses. CI uses a job-local temporary
+cache and verifies the digest before installing or opening a JAR.
+
+```sh
+lease_home=$(mktemp -d)
+trap 'rm -rf "$lease_home"' EXIT
+HOME="$lease_home" LEASE_CACHE_DIR="$lease_home/cache" models/lease/check.sh fast
+HOME="$lease_home" LEASE_CACHE_DIR="$lease_home/cache" models/lease/check.sh full
+```
+
+Use Java 21 and curl. The runner defaults to two workers and a 1 GiB
+heap. The full command adds the seven-action unrestricted step check
+and the known three-voter projection counterexample.
+The optional `HigherTermOnly` check reached the higher term without
+recording a vote in four states (six generated, four distinct, <1 s).
 
 | Configuration family | Bounds |
 | --- | --- |
 | `KernelBase`, `KernelInduction`, `KernelRun`, `KernelSafety` | One unresolved decision slot, old voters `{1,2,3}`, new voters `{2,3}`. Reservation clocks and stop tails are represented by live authority envelopes. Pair variants use `{1,2}` for both lists. |
-| `PinBase`, `PinInduction` | One replica, log positions 1–3, terms 1–3, symbolic held reservation. |
+| `PinBase`, `PinInduction` | One replica, two log positions, three terms, two hosts with independent symbolic holds. |
+| `StoreRefinement` | Old list 1/2/3, new list 2/3, arbitrary pending kernel states, one concrete write to index 1, two entry terms and two hosts. |
+| `PromiseTiming*` | Wide timing lattice, five ticks, one challenge, one arbitrary voter signing instant. |
+| `RaftSmallFree`, `RaftProjectionFree` | One voter and two hosts, three terms, three positions, horizons 3/5 and steps 4/7. No prescribed actions. |
 | `TimingWide4*`, `TimingReal4*` | Three host identities including arbitrary original and destination, one controller, one grant, five real ticks. Wide parameters `(D,S,a,b,E,L)=(2,1,1,2,2,1)`, realistic ratio `(200,100,100,101,1,1)`. The short grants keep the time lattice tractable. |
 | `BoundWide`, `BoundRealistic` | Arithmetic rate limits respectively 1–2 and 100–101. Lease and stop are 9,000 and 100 centiseconds, with 25 centiseconds of latency at the slow rate and 10 centiseconds of wake error in controller units. |
-| Raft schedules | Two voters (three in `DeposedHeartbeat`), three host identities, one fixed initial host, three log entries, terms 1–3, at most eight ticks and 35 scheduled transitions. Exact clocks, grant 2, promise 4, stop tail 1. |
-| `RecoveryProof*`, `RecoveryPair*` | Four voters with two genuinely fenced, or two with one fenced. Three host identities, one old and one possible new generation, symbolic drain, no time horizon. |
+| Raft schedules | Two voters (three in `DeposedHeartbeat`, `ThreeBlocking`, `OverwrittenMinority`), three host identities, one fixed initial host, three log entries, terms 1–3, at most eight ticks and 35 scheduled transitions. Exact clocks, grant 2, promise 4, stop tail 1. |
+| `RecoveryProof*`, `RecoveryPair*` | Four voters with two genuinely fenced, or two with one fenced. Three host identities, one old and one possible new generation, four real ticks, rates 1–2, ordinary duration 1, stop 1, latency 1, wake error 1, wait 7. |
 | Recovery schedules | Three hosts, at most eight ticks, grant 2, promise 3, stop 1. Either two voters with one listed, four voters with two listed, or joint lists `{1,2}` to `{2,3}` with voter 2 listed. |
 
 ## Measured results
 
-On the local arm64 Mac with OpenJDK 21.0.13.1 and TLC v1.8.0, fast took
-179.36 s wall time and full took 155.90 s. Each completed
-109 checks. All 34 positive checks exhausted their configured
-graphs. The other 75 runs found the expected invariant or action-property
-violation. No simulation was used.
+Fresh temporary home on an arm64 Mac, OpenJDK 21.0.13.1, two TLC workers
+and a 1 GiB heap. Fast took **149.76 s** wall time and completed
+43 exhaustive positive checks and 82 expected
+violations or reachability witnesses. Full took **249.43 s**, with
+44 exhaustive positive checks and 83 expected
+violations or witnesses. No simulation was used. The full suite's
+`OverwrittenMinority` result is a known refinement failure, not a
+protocol acceptance check.
 
-Run any table entry as `models/lease/check.sh one CONFIG MODULE MUTATION EXPECTED`.
-For a `No*` reachability target, repeat the target after
-`EXPECTED` so it is added as an invariant. To reproduce the main suite's
-one-grant `TimingPermit` checks, append `TimingPermit` to the positive
-`TimingWide4` and `TimingReal4` commands. Set `LEASE_TRACE=1` to print
-the complete trace. Configuration names map to modules as follows.
+For a single table row run `models/lease/check.sh one CONFIG MODULE MUTATION EXPECTED`.
+For a `No*` target append that invariant name again, including rows
+with `EXPECTED=pass` whose check checks one of those targets. For
+positive `TimingWide4` and `TimingReal4` rows append `TimingPermit`.
+For `TargetPin/global-pin` append `NoUnrelatedCarry`. The two
+positive majority diagnostics append `NoMajorityPromise` or
+`NoRefreshedStall`, respectively. Set `LEASE_TRACE=1` to print
+the complete counterexample. Module names for every configuration follow.
 
 - `ReservationKernel` uses `KernelBase`, `KernelInduction`, `KernelRun`, `KernelPairBase`, `KernelPairInduction`, `KernelSafety`.
+- `StoreRefinement` uses `StoreRefinement`.
 - `PinProof` uses `PinBase`, `PinInduction`.
 - `RecoveryProof` uses `RecoveryProofBase`, `RecoveryProofInduction`, `RecoveryProofRun`, `RecoveryPairBase`, `RecoveryPairInduction`, `RecoveryProofSafety`.
+- `PromiseTiming` uses `PromiseTimingBase`, `PromiseTimingInduction`, `PromiseTimingRun`, `PromiseTimingSafety`.
 - `HostTiming` uses `TimingWide4`, `TimingWide4Base`, `TimingWide4Induction`, `TimingReal4`, `TimingReal4Base`, `TimingReal4Induction`.
 - `TimingBound` uses `BoundWide`, `BoundRealistic`.
-- `RaftLease` uses `RaftProjection`, `GrantRace`, `InheritedGrant`, `RebootedMinority`, `LeaderStorage`, `FollowerStorage`, `MinorityCommit`, `DeposedHeartbeat`, `DelayedGrant`, `InheritedMinority`, `EarlyMajority`, `GrantRaceSafety`.
+- `RaftLease` uses `RaftProjection`, `GrantRace`, `InheritedGrant`, `RebootedMinority`, `LeaderStorage`, `FollowerStorage`, `MinorityCommit`, `DeposedHeartbeat`, `DelayedGrant`, `InheritedMinority`, `RaftSmallFree`, `TargetPin`, `ThreeBlocking`, `MajoritySilence`, `MajorityDrain`, `EarlyMajority`, `GrantRaceSafety`, `RaftProjectionFree`, `OverwrittenMinority`.
 - `RecoveryEpoch` uses `ReturnVoter`, `RecoveryCrash`, `DelayedSurrender`, `TwoSplit`, `JointRecovery`, `FalseList`, `ExceptionTwo`.
 
-State counts and elapsed TLC time are fast / full. TLC rounds its own
-timer to seconds. Counterexample counts are the explored prefix of the
-search and can vary with worker scheduling. Trace lengths include the
-initial state.
+Columns give fast / full. Trace lengths include the initial state.
+TLC rounds its elapsed time, and worker ordering can change counts or
+the first trace length in a failed run. An arithmetic mutant that
+fails in the initial state has no final state-count summary.
 
 | Configuration | Mutation | Expected | Generated | Distinct | TLC time | Trace states |
 | --- | --- | --- | ---: | ---: | --- | ---: |
-| `KernelBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
-| `KernelInduction` | `none` | `pass` | 95,431 / 95,431 | 23,533 / 23,533 | 01s / 00s | — |
-| `KernelRun` | `none` | `pass` | 32,424 / 32,424 | 4,350 / 4,350 | 00s / 00s | — |
-| `KernelPairBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
-| `KernelPairInduction` | `none` | `pass` | 17,311 / 17,311 | 4,571 / 4,571 | 00s / 00s | — |
-| `KernelInduction` | `reserve-over-pin` | `Inv` | 22,158 / 22,158 | 13,112 / 13,112 | 00s / 00s | 2 |
-| `KernelSafety` | `reserve-over-pin` | `Guarantee` | 49,517 / 49,840 | 6,356 / 6,393 | 00s / 00s | 12 |
-| `KernelInduction` | `timed-pin` | `Inv` | 20,384 / 20,384 | 13,122 / 13,122 | 00s / 00s | 2 |
-| `KernelSafety` | `timed-pin` | `Guarantee` | 80,474 / 80,168 | 13,008 / 12,964 | 00s / 00s | 13 |
-| `KernelInduction` | `store-over-reserve` | `Inv` | 20,534 / 20,534 | 13,160 / 13,160 | 00s / 00s | 2 |
-| `KernelSafety` | `store-over-reserve` | `Guarantee` | 10,837 / 10,770 | 2,124 / 2,114 | 00s / 00s | 9 |
-| `KernelInduction` | `unsealed` | `Inv` | 12,293 / 12,293 | 11,929 / 11,929 | 00s / 00s | 2 |
-| `KernelSafety` | `unsealed` | `Guarantee` | 76,834 / 75,699 | 9,179 / 9,062 | 00s / 00s | 12 |
-| `KernelInduction` | `insufficient-blockers` | `Inv` | 11,980 / 11,980 | 11,830 / 11,830 | 00s / 00s | 2 |
-| `KernelSafety` | `insufficient-blockers` | `Guarantee` | 14,195 / 13,903 | 2,241 / 2,205 | 00s / 00s | 7 |
-| `KernelInduction` | `no-seal` | `Inv` | 11,955 / 11,955 | 11,812 / 11,812 | 00s / 00s | 2 |
-| `KernelSafety` | `no-seal` | `Guarantee` | 22,586 / 22,537 | 3,626 / 3,621 | 00s / 00s | 10 |
-| `KernelInduction` | `early-append` | `Inv` | 11,965 / 11,965 | 11,820 / 11,820 | 00s / 00s | 2 |
-| `KernelSafety` | `early-append` | `Guarantee` | 2,089 / 2,123 | 634 / 637 | 00s / 00s | 6 |
-| `KernelInduction` | `expire-support` | `Inv` | 12,048 / 12,048 | 11,860 / 11,860 | 00s / 00s | 2 |
-| `KernelSafety` | `expire-support` | `Guarantee` | 22,941 / 22,839 | 3,907 / 3,900 | 00s / 00s | 10 |
-| `KernelInduction` | `old-only` | `Inv` | 22,978 / 22,978 | 13,793 / 13,793 | 00s / 00s | 2 |
-| `KernelSafety` | `old-only` | `Guarantee` | 17,907 / 17,962 | 3,177 / 3,179 | 00s / 00s | 9 / 10 |
-| `KernelInduction` | `untagged` | `Inv` | 12,694 / 12,694 | 12,087 / 12,087 | 00s / 00s | 2 |
-| `KernelSafety` | `untagged` | `Guarantee` | 49,898 / 51,334 | 7,175 / 7,295 | 00s / 00s | 11 |
-| `KernelInduction` | `carry-starts` | `Inv` | 98,040 / 98,040 | 22,723 / 22,723 | 00s / 00s | 2 |
-| `KernelSafety` | `carry-starts` | `Guarantee` | 20,382 / 20,762 | 3,030 / 3,056 | 00s / 00s | 10 |
-| `PinBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
-| `PinInduction` | `none` | `pass` | 7,616,386 / 7,616,386 | 57,612 / 57,612 | 43s / 47s | — |
-| `PinInduction` | `volatile-pin` | `Retention` | 32,308 / 32,308 | 30,982 / 30,982 | 00s / 01s | 2 |
-| `PinInduction` | `forget-on-overwrite` | `Retention` | 30,150 / 30,150 | 29,885 / 29,885 | 00s / 01s | 2 |
-| `PinInduction` | `reserve-over-pin` | `Inv` | 32,309 / 32,309 | 30,984 / 30,984 | 00s / 01s | 2 |
-| `PinInduction` | `store-over-reserve` | `Inv` | 30,710 / 30,710 | 29,628 / 29,628 | 00s / 01s | 2 |
-| `RecoveryProofBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
-| `RecoveryProofInduction` | `none` | `pass` | 11,104 / 11,104 | 3,456 / 3,456 | 00s / 00s | — |
-| `RecoveryProofRun` | `none` | `pass` | 5,281 / 5,281 | 960 / 960 | 00s / 00s | — |
-| `RecoveryPairBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — |
-| `RecoveryPairInduction` | `none` | `pass` | 258 / 258 | 128 / 128 | 00s / 00s | — |
-| `RecoveryProofInduction` | `repeat-surrender` | `Inv` | 2,247 / 2,247 | 1,912 / 1,912 | 00s / 00s | 2 |
-| `RecoveryProofSafety` | `repeat-surrender` | `Guarantee` | 31,060 / 30,931 | 4,735 / 4,733 | 00s / 00s | 15 |
-| `RecoveryProofInduction` | `forget-surrender` | `Inv` | 2,195 / 2,195 | 1,912 / 1,912 | 00s / 00s | 2 |
-| `RecoveryProofSafety` | `forget-surrender` | `Guarantee` | 27,428 / 27,950 | 4,965 / 5,035 | 00s / 00s | 19 |
-| `RecoveryProofInduction` | `missing-reply` | `Inv` | 2,877 / 2,877 | 2,074 / 2,074 | 00s / 00s | 2 |
-| `RecoveryProofSafety` | `missing-reply` | `Guarantee` | 5,132 / 5,090 | 1,241 / 1,241 | 00s / 00s | 8 |
-| `RecoveryProofInduction` | `skip-recovery-wait` | `Inv` | 4,305 / 4,305 | 2,411 / 2,411 | 00s / 00s | 2 |
-| `RecoveryProofSafety` | `skip-recovery-wait` | `Guarantee` | 1,273 / 1,560 | 410 / 469 | 00s / 00s | 6 |
-| `TimingWide4` | `none` | `pass` | 483,837 / 483,837 | 95,040 / 95,040 | 00s / 04s | — |
-| `TimingWide4Base` | `none` | `pass` | 6 / 6 | 3 / 3 | 00s / 00s | — |
-| `TimingWide4Induction` | `none` | `pass` | 771,306 / 771,306 | 247,824 / 247,824 | 01s / 10s | — |
-| `TimingWide4` | `short-wait` | `Guarantee` | 22,296 / 23,430 | 7,343 / 7,688 | 00s / 00s | 7 |
-| `TimingWide4` | `no-latency` | `Guarantee` | 22,562 / 23,377 | 7,428 / 7,674 | 00s / 00s | 7 |
-| `TimingWide4` | `late-watch` | `Guarantee` | 28,756 / 29,027 | 9,630 / 9,678 | 00s / 00s | 7 |
-| `TimingWide4` | `unsafe-wake` | `Guarantee` | 97,619 / 106,764 | 25,535 / 27,489 | 00s / 01s | 9 |
-| `TimingReal4` | `none` | `pass` | 307,059 / 307,059 | 66,384 / 66,384 | 00s / 01s | — |
-| `TimingReal4Base` | `none` | `pass` | 6 / 6 | 3 / 3 | 00s / 00s | — |
-| `TimingReal4Induction` | `none` | `pass` | 2,034,036 / 2,034,036 | 542,400 / 542,400 | 25s / 20s | — |
-| `TimingReal4` | `short-wait` | `Guarantee` | 17,206 / 16,115 | 5,617 / 5,323 | 00s / 00s | 7 |
-| `TimingReal4` | `no-latency` | `Guarantee` | 17,360 / 13,509 | 5,644 / 4,471 | 00s / 00s | 7 |
-| `TimingReal4` | `late-watch` | `Guarantee` | 8,867 / 10,807 | 3,122 / 3,652 | 00s / 00s | 7 |
-| `TimingReal4` | `unsafe-wake` | `Guarantee` | 44,955 / 46,133 | 12,974 / 13,274 | 00s / 00s | 9 |
-| `TimingWide4` | `no-step` | `Guarantee` | 23,384 / 19,670 | 7,676 / 6,571 | 00s / 00s | 7 |
-| `TimingWide4` | `sleep-stalls-watch` | `Guarantee` | 73,769 / 73,800 | 21,246 / 21,250 | 01s / 00s | 8 |
-| `TimingWide4` | `resume-expired` | `Guarantee` | 181,990 / 182,682 | 43,935 / 44,121 | 02s / 00s | 10 |
-| `TimingWide4Induction` | `short-wait` | `Inv` | 223,642 / 223,642 | 157,736 / 157,736 | 09s / 01s | 2 |
-| `TimingWide4Induction` | `no-latency` | `Inv` | 223,642 / 223,642 | 157,736 / 157,736 | 08s / 01s | 2 |
-| `TimingWide4Induction` | `late-watch` | `Inv` | 125,315 / 125,315 | 124,779 / 124,779 | 06s / 01s | 2 |
-| `TimingWide4Induction` | `unsafe-wake` | `Inv` | 129,830 / 129,830 | 126,754 / 126,754 | 07s / 01s | 2 |
-| `TimingWide4Induction` | `no-step` | `Inv` | 223,642 / 223,642 | 157,736 / 157,736 | 07s / 01s | 2 |
-| `TimingWide4Induction` | `sleep-stalls-watch` | `Inv` | 123,994 / 123,994 | 123,994 / 123,994 | 03s / 01s | 2 |
-| `TimingWide4Induction` | `resume-expired` | `Inv` | 129,718 / 129,718 | 126,684 / 126,684 | 03s / 01s | 2 |
-| `BoundWide` | `none` | `pass` | 36,524 / 36,524 | 18,262 / 18,262 | 00s / 00s | — |
-| `BoundWide` | `one-unit-short` | `SafeRelease` | — / — | — / — | 00s / 00s | 1 |
-| `BoundRealistic` | `none` | `pass` | 18,458 / 18,458 | 9,229 / 9,229 | 00s / 00s | — |
-| `BoundRealistic` | `one-unit-short` | `SafeRelease` | — / — | — / — | 00s / 00s | 1 |
-| `RaftProjection` | `none` | `pass` | 109 / 109 | 49 / 49 | 00s / 00s | — |
-| `GrantRace` | `none` | `pass` | 275 / 275 | 128 / 128 | 00s / 00s | — |
-| `InheritedGrant` | `none` | `pass` | 83 / 83 | 45 / 45 | 00s / 00s | — |
-| `RebootedMinority` | `none` | `pass` | 113 / 113 | 51 / 51 | 00s / 00s | — |
-| `LeaderStorage` | `none` | `pass` | 75 / 75 | 22 / 22 | 00s / 00s | — |
-| `FollowerStorage` | `none` | `pass` | 91 / 91 | 29 / 29 | 00s / 00s | — |
-| `MinorityCommit` | `none` | `pass` | 39 / 39 | 13 / 13 | 00s / 00s | — |
-| `DeposedHeartbeat` | `none` | `pass` | 134 / 134 | 52 / 52 | 00s / 00s | — |
-| `DelayedGrant` | `none` | `pass` | 64 / 64 | 34 / 34 | 00s / 00s | — |
-| `InheritedMinority` | `none` | `NoInherited` | 103 / 103 | 47 / 47 | 00s / 00s | 25 |
-| `InheritedGrant` | `none` | `NoReplaced` | 77 / 77 | 43 / 43 | 00s / 00s | 28 |
-| `DeposedHeartbeat` | `none` | `NoDeposedAttempt` | 52 / 52 | 30 / 30 | 00s / 00s | 20 |
-| `InheritedMinority` | `timed-pin` | `Guarantee` | 203 / 201 | 101 / 100 | 00s / 00s | 23 |
-| `EarlyMajority` | `legacy-gates` | `Guarantee` | 65 / 65 | 39 / 39 | 00s / 00s | 17 |
-| `RebootedMinority` | `volatile-pin` | `Guarantee` | 211 / 211 | 105 / 105 | 00s / 00s | 25 |
-| `LeaderStorage` | `leader-over-promise` | `Guarantee` | 209 / 189 | 64 / 59 | 00s / 00s | 12 |
-| `FollowerStorage` | `follower-over-promise` | `Guarantee` | 105 / 109 | 37 / 38 | 00s / 00s | 12 |
-| `MinorityCommit` | `commit-minority` | `Guarantee` | 37 / 37 | 14 / 14 | 00s / 00s | 9 |
-| `GrantRaceSafety` | `ignore-grant-cutoff` | `Guarantee` | 235 / 235 | 77 / 77 | 00s / 00s | 18 |
-| `DeposedHeartbeat` | `stale-append` | `Guarantee` | 232 / 232 | 82 / 82 | 00s / 00s | 25 |
-| `DelayedGrant` | `receipt-clock` | `Guarantee` | 62 / 62 | 34 / 34 | 00s / 00s | 21 |
-| `ReturnVoter` | `none` | `pass` | 34 / 34 | 14 / 14 | 00s / 00s | — |
-| `RecoveryCrash` | `none` | `pass` | 194 / 194 | 57 / 57 | 00s / 00s | — |
-| `DelayedSurrender` | `none` | `pass` | 28 / 28 | 12 / 12 | 00s / 00s | — |
-| `TwoSplit` | `none` | `pass` | 39 / 39 | 12 / 12 | 00s / 00s | — |
-| `JointRecovery` | `none` | `pass` | 39 / 39 | 12 / 12 | 00s / 00s | — |
-| `ReturnVoter` | `none` | `NoReturnedVoter` | 34 / 34 | 14 / 14 | 00s / 00s | 14 |
-| `RecoveryCrash` | `none` | `NoRecoveredSnapshot` | 176 / 176 | 52 / 52 | 00s / 00s | 14 |
-| `DelayedSurrender` | `none` | `NoRecoveredSnapshot` | 26 / 26 | 11 / 11 | 00s / 00s | 11 |
-| `TwoSplit` | `none` | `NoContinuedSplit` | 36 / 36 | 12 / 12 | 00s / 00s | 12 |
-| `RecoveryCrash` | `missing-reply` | `Guarantee` | 281 / 281 | 86 / 86 | 00s / 00s | 17 |
-| `FalseList` | `false-list` | `Guarantee` | 24 / 24 | 9 / 9 | 00s / 00s | 9 |
-| `ExceptionTwo` | `false-list` | `NoDuplicatePhysical` | 26 / 26 | 10 / 10 | 00s / 00s | 10 |
-| `JointRecovery` | `joint-recovery` | `Guarantee` | 68 / 68 | 21 / 21 | 00s / 00s | 11 |
-| `TimingWide4` | `none` | `NoAwakeReplacement` | 242,216 / 250,318 | 55,710 / 57,330 | 00s / 00s | 11 |
+| `KernelBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — / — |
+| `KernelInduction` | `none` | `pass` | 221,233 / 221,233 | 56,967 / 56,967 | 01s / 00s | — / — |
+| `KernelRun` | `none` | `pass` | 43,302 / 43,302 | 5,231 / 5,231 | 00s / 00s | — / — |
+| `KernelPairBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — / — |
+| `KernelPairInduction` | `none` | `pass` | 30,624 / 30,624 | 8,698 / 8,698 | 00s / 00s | — / — |
+| `KernelRun` | `none` | `NoPendingMembership` | 393 / 410 | 157 / 163 | 00s / 00s | 4 / 4 |
+| `StoreRefinement` | `none` | `pass` | 2,034,484 / 2,034,484 | 881,740 / 881,740 | 26s / 25s | — / — |
+| `KernelInduction` | `reserve-over-pin` | `Inv` | 39,545 / 39,545 | 30,635 / 30,635 | 00s / 00s | 2 / 2 |
+| `KernelSafety` | `reserve-over-pin` | `Guarantee` | 56,688 / 61,142 | 7,066 / 7,439 | 00s / 00s | 11 / 11 |
+| `KernelInduction` | `timed-pin` | `Inv` | 37,779 / 37,779 | 30,652 / 30,652 | 00s / 00s | 2 / 2 |
+| `KernelSafety` | `timed-pin` | `Guarantee` | 104,099 / 104,281 | 15,630 / 15,651 | 00s / 00s | 12 / 12 |
+| `KernelInduction` | `store-over-reserve` | `Inv` | 28,562 / 28,562 | 28,548 / 28,548 | 00s / 00s | 2 / 2 |
+| `KernelSafety` | `store-over-reserve` | `Guarantee` | 9,211 / 9,174 | 1,777 / 1,771 | 00s / 00s | 8 / 8 |
+| `KernelInduction` | `unsealed` | `Inv` | 28,877 / 28,877 | 28,656 / 28,656 | 00s / 00s | 2 / 2 |
+| `KernelSafety` | `unsealed` | `Guarantee` | 74,156 / 83,846 | 9,059 / 9,891 | 00s / 00s | 11 / 11 |
+| `KernelInduction` | `insufficient-blockers` | `Inv` | 28,554 / 28,554 | 28,547 / 28,547 | 00s / 00s | 2 / 2 |
+| `KernelSafety` | `insufficient-blockers` | `Guarantee` | 7,505 / 5,997 | 1,485 / 1,282 | 00s / 00s | 7 / 6 |
+| `KernelInduction` | `no-seal` | `Inv` | 28,527 / 28,527 | 28,527 / 28,527 | 00s / 00s | 2 / 2 |
+| `KernelSafety` | `no-seal` | `Guarantee` | 23,064 / 23,629 | 3,790 / 3,825 | 00s / 00s | 9 / 9 |
+| `KernelInduction` | `early-append` | `Inv` | 28,526 / 28,526 | 28,522 / 28,522 | 00s / 00s | 2 / 2 |
+| `KernelSafety` | `early-append` | `Guarantee` | 295 / 234 | 143 / 128 | 00s / 00s | 4 / 4 |
+| `KernelInduction` | `expire-support` | `Inv` | 28,626 / 28,626 | 28,581 / 28,581 | 00s / 00s | 2 / 2 |
+| `KernelSafety` | `expire-support` | `Guarantee` | 17,049 / 22,755 | 3,073 / 3,943 | 00s / 00s | 9 / 9 |
+| `KernelInduction` | `old-only` | `Inv` | 84,658 / 84,658 | 41,656 / 41,656 | 01s / 01s | 2 / 2 |
+| `KernelSafety` | `old-only` | `Guarantee` | 18,236 / 18,181 | 3,095 / 3,086 | 00s / 00s | 8 / 9 |
+| `KernelInduction` | `untagged` | `Inv` | 29,330 / 29,330 | 28,866 / 28,866 | 00s / 00s | 2 / 2 |
+| `KernelSafety` | `untagged` | `Guarantee` | 52,568 / 51,237 | 7,367 / 7,194 | 00s / 00s | 10 / 10 |
+| `KernelInduction` | `carry-starts` | `Inv` | 173,773 / 173,773 | 48,107 / 48,107 | 01s / 01s | 2 / 2 |
+| `KernelSafety` | `carry-starts` | `Guarantee` | 19,411 / 19,403 | 3,013 / 3,011 | 00s / 00s | 8 / 8 |
+| `PinBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — / — |
+| `PinInduction` | `none` | `pass` | 432,677 / 432,677 | 16,406 / 16,406 | 02s / 02s | — / — |
+| `PinInduction` | `volatile-pin` | `Retention` | 8,849 / 8,849 | 8,764 / 8,764 | 00s / 00s | 2 / 2 |
+| `PinInduction` | `forget-on-overwrite` | `Retention` | 8,599 / 8,599 | 8,585 / 8,585 | 00s / 00s | 2 / 2 |
+| `PinInduction` | `reserve-over-pin` | `Inv` | 8,851 / 8,851 | 8,766 / 8,766 | 00s / 00s | 2 / 2 |
+| `PinInduction` | `store-over-reserve` | `Inv` | 8,528 / 8,528 | 8,365 / 8,365 | 00s / 00s | 2 / 2 |
+| `RecoveryProofBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — / — |
+| `RecoveryProofInduction` | `none` | `pass` | 169,592 / 169,592 | 50,248 / 50,248 | 01s / 00s | — / — |
+| `RecoveryProofRun` | `none` | `pass` | 112,679 / 112,679 | 19,464 / 19,464 | 00s / 00s | — / — |
+| `RecoveryPairBase` | `none` | `pass` | 2 / 2 | 1 / 1 | 00s / 00s | — / — |
+| `RecoveryPairInduction` | `none` | `pass` | 2,188 / 2,188 | 1,092 / 1,092 | 00s / 00s | — / — |
+| `RecoveryProofSafety` | `repeat-surrender` | `Guarantee` | 2,229,463 / 2,226,578 | 319,826 / 319,493 | 02s / 02s | 19 / 19 |
+| `RecoveryProofSafety` | `forget-surrender` | `Guarantee` | 1,867,984 / 1,867,988 | 318,148 / 318,148 | 02s / 02s | 23 / 23 |
+| `RecoveryProofSafety` | `missing-reply` | `Guarantee` | 85,077 / 85,106 | 18,674 / 18,673 | 00s / 00s | 11 / 11 |
+| `RecoveryProofSafety` | `skip-recovery-wait` | `Guarantee` | 1,015 / 1,030 | 389 / 399 | 00s / 00s | 6 / 6 |
+| `RecoveryProofSafety` | `joint-recovery` | `Guarantee` | 196,439 / 198,643 | 35,908 / 36,162 | 00s / 00s | 12 / 12 |
+| `RecoveryProofSafety` | `false-list` | `Guarantee` | 59,724 / 59,762 | 12,690 / 12,692 | 00s / 00s | 11 / 11 |
+| `PromiseTimingBase` | `none` | `pass` | 6 / 6 | 3 / 3 | 00s / 00s | — / — |
+| `PromiseTimingInduction` | `none` | `pass` | 7,608,774 / 7,608,774 | 2,590,008 / 2,590,008 | 17s / 16s | — / — |
+| `PromiseTimingRun` | `none` | `pass` | 2,871,567 / 2,871,567 | 556,980 / 556,980 | 05s / 04s | — / — |
+| `PromiseTimingSafety` | `unscaled-promise` | `Guarantee` | 1,152 / 1,169 | 728 / 738 | 00s / 00s | 5 / 5 |
+| `PromiseTimingRun` | `none` | `NoRelease` | 86,442 / 91,961 | 31,304 / 33,284 | 00s / 00s | 8 / 8 |
+| `TimingWide4` | `none` | `pass` | 483,837 / 483,837 | 95,040 / 95,040 | 00s / 00s | — / — |
+| `TimingWide4Base` | `none` | `pass` | 6 / 6 | 3 / 3 | 00s / 00s | — / — |
+| `TimingWide4Induction` | `none` | `pass` | 771,306 / 771,306 | 247,824 / 247,824 | 02s / 01s | — / — |
+| `TimingWide4` | `short-wait` | `Guarantee` | 23,483 / 23,122 | 7,703 / 7,611 | 00s / 00s | 7 / 7 |
+| `TimingWide4` | `no-latency` | `Guarantee` | 24,016 / 23,453 | 7,854 / 7,694 | 00s / 00s | 7 / 7 |
+| `TimingWide4` | `late-watch` | `Guarantee` | 28,932 / 29,756 | 9,664 / 9,862 | 00s / 00s | 7 / 7 |
+| `TimingWide4` | `unsafe-wake` | `Guarantee` | 109,751 / 107,609 | 28,210 / 27,638 | 00s / 00s | 9 / 9 |
+| `TimingReal4` | `none` | `pass` | 307,059 / 307,059 | 66,384 / 66,384 | 00s / 00s | — / — |
+| `TimingReal4Base` | `none` | `pass` | 6 / 6 | 3 / 3 | 00s / 00s | — / — |
+| `TimingReal4Induction` | `none` | `pass` | 2,034,036 / 2,034,036 | 542,400 / 542,400 | 18s / 17s | — / — |
+| `TimingReal4` | `short-wait` | `Guarantee` | 16,946 / 17,411 | 5,551 / 5,652 | 00s / 00s | 7 / 7 |
+| `TimingReal4` | `no-latency` | `Guarantee` | 17,433 / 17,284 | 5,661 / 5,637 | 00s / 00s | 7 / 7 |
+| `TimingReal4` | `late-watch` | `Guarantee` | 8,716 / 9,766 | 3,073 / 3,390 | 00s / 00s | 7 / 7 |
+| `TimingReal4` | `unsafe-wake` | `Guarantee` | 44,634 / 44,962 | 12,883 / 12,974 | 00s / 00s | 9 / 9 |
+| `TimingWide4` | `no-step` | `Guarantee` | 23,414 / 22,129 | 7,682 / 7,278 | 00s / 00s | 7 / 7 |
+| `TimingWide4` | `sleep-stalls-watch` | `Guarantee` | 73,797 / 70,114 | 21,250 / 20,318 | 00s / 00s | 8 / 8 |
+| `TimingWide4` | `resume-expired` | `Guarantee` | 181,987 / 188,600 | 43,935 / 45,345 | 00s / 00s | 10 / 10 |
+| `TimingWide4Induction` | `short-wait` | `Inv` | 223,642 / 223,642 | 157,736 / 157,736 | 01s / 01s | 2 / 2 |
+| `TimingWide4Induction` | `no-latency` | `Inv` | 223,642 / 223,642 | 157,736 / 157,736 | 01s / 01s | 2 / 2 |
+| `TimingWide4Induction` | `late-watch` | `Inv` | 125,315 / 125,315 | 124,779 / 124,779 | 01s / 01s | 2 / 2 |
+| `TimingWide4Induction` | `unsafe-wake` | `Inv` | 129,830 / 129,830 | 126,754 / 126,754 | 01s / 01s | 2 / 2 |
+| `TimingWide4Induction` | `no-step` | `Inv` | 223,642 / 223,642 | 157,736 / 157,736 | 01s / 01s | 2 / 2 |
+| `TimingWide4Induction` | `sleep-stalls-watch` | `Inv` | 123,994 / 123,994 | 123,994 / 123,994 | 01s / 01s | 2 / 2 |
+| `TimingWide4Induction` | `resume-expired` | `Inv` | 129,718 / 129,718 | 126,684 / 126,684 | 01s / 01s | 2 / 2 |
+| `BoundWide` | `none` | `pass` | 36,524 / 36,524 | 18,262 / 18,262 | 00s / 00s | — / — |
+| `BoundWide` | `one-unit-short` | `SafeRelease` | — / — | — / — | 00s / 00s | 1 / 1 |
+| `BoundRealistic` | `none` | `pass` | 18,458 / 18,458 | 9,229 / 9,229 | 00s / 00s | — / — |
+| `BoundRealistic` | `one-unit-short` | `SafeRelease` | — / — | — / — | 00s / 00s | 1 / 1 |
+| `RaftProjection` | `none` | `pass` | 104 / 104 | 49 / 49 | 00s / 00s | — / — |
+| `GrantRace` | `none` | `pass` | 270 / 270 | 136 / 136 | 00s / 00s | — / — |
+| `InheritedGrant` | `none` | `pass` | 80 / 80 | 45 / 45 | 00s / 00s | — / — |
+| `RebootedMinority` | `none` | `pass` | 108 / 108 | 51 / 51 | 00s / 00s | — / — |
+| `LeaderStorage` | `none` | `pass` | 79 / 79 | 25 / 25 | 00s / 00s | — / — |
+| `FollowerStorage` | `none` | `pass` | 88 / 88 | 29 / 29 | 00s / 00s | — / — |
+| `MinorityCommit` | `none` | `pass` | 36 / 36 | 13 / 13 | 00s / 00s | — / — |
+| `DeposedHeartbeat` | `none` | `pass` | 134 / 134 | 52 / 52 | 00s / 00s | — / — |
+| `DelayedGrant` | `none` | `pass` | 63 / 63 | 34 / 34 | 00s / 00s | — / — |
+| `InheritedMinority` | `none` | `NoInherited` | 98 / 98 | 47 / 47 | 00s / 00s | 25 / 25 |
+| `InheritedGrant` | `none` | `NoReplaced` | 74 / 74 | 43 / 43 | 00s / 00s | 28 / 28 |
+| `DeposedHeartbeat` | `none` | `NoDeposedAttempt` | 52 / 52 | 30 / 30 | 00s / 00s | 20 / 20 |
+| `RaftSmallFree` | `none` | `pass` | 19,299 / 19,299 | 6,264 / 6,264 | 00s / 00s | — / — |
+| `TargetPin` | `none` | `NoUnrelatedCarry` | 79 / 79 | 32 / 32 | 00s / 00s | 18 / 18 |
+| `TargetPin` | `global-pin` | `pass` | 83 / 83 | 30 / 30 | 00s / 00s | — / — |
+| `TargetPin` | `none` | `NoTargetStopped` | 105 / 105 | 40 / 40 | 00s / 00s | 20 / 20 |
+| `ThreeBlocking` | `none` | `pass` | 40 / 40 | 23 / 23 | 00s / 00s | — / — |
+| `ThreeBlocking` | `single-promise` | `Guarantee` | 30 / 30 | 19 / 19 | 00s / 00s | 12 / 12 |
+| `MajoritySilence` | `none` | `pass` | 19 / 19 | 10 / 10 | 00s / 00s | — / — |
+| `MajoritySilence` | `promise-with-majority` | `NoMajorityPromise` | 20 / 20 | 11 / 11 | 00s / 00s | 9 / 9 |
+| `MajorityDrain` | `none` | `NoReplaced` | 552 / 594 | 263 / 278 | 00s / 00s | 36 / 36 |
+| `MajorityDrain` | `none` | `pass` | 1,026 / 1,026 | 399 / 399 | 00s / 00s | — / — |
+| `MajorityDrain` | `promise-with-majority` | `NoRefreshedStall` | 487 / 497 | 331 / 341 | 00s / 00s | 31 / 31 |
+| `InheritedMinority` | `timed-pin` | `Guarantee` | 198 / 194 | 103 / 101 | 00s / 00s | 23 / 23 |
+| `EarlyMajority` | `legacy-gates` | `Guarantee` | 55 / 55 | 39 / 39 | 00s / 00s | 17 / 17 |
+| `RebootedMinority` | `volatile-pin` | `Guarantee` | 204 / 206 | 106 / 107 | 00s / 00s | 25 / 25 |
+| `LeaderStorage` | `leader-over-promise` | `Guarantee` | 189 / 193 | 61 / 62 | 00s / 00s | 12 / 12 |
+| `FollowerStorage` | `follower-over-promise` | `Guarantee` | 110 / 110 | 39 / 39 | 00s / 00s | 12 / 12 |
+| `MinorityCommit` | `commit-minority` | `Guarantee` | 34 / 34 | 14 / 14 | 00s / 00s | 9 / 9 |
+| `GrantRaceSafety` | `ignore-grant-cutoff` | `Guarantee` | 228 / 228 | 76 / 76 | 00s / 00s | 18 / 18 |
+| `DeposedHeartbeat` | `stale-append` | `Guarantee` | 226 / 226 | 81 / 81 | 00s / 00s | 25 / 25 |
+| `DelayedGrant` | `receipt-clock` | `Guarantee` | 61 / 61 | 34 / 34 | 00s / 00s | 21 / 21 |
+| `ReturnVoter` | `none` | `pass` | 34 / 34 | 14 / 14 | 00s / 00s | — / — |
+| `RecoveryCrash` | `none` | `pass` | 194 / 194 | 57 / 57 | 00s / 00s | — / — |
+| `DelayedSurrender` | `none` | `pass` | 28 / 28 | 12 / 12 | 00s / 00s | — / — |
+| `TwoSplit` | `none` | `pass` | 39 / 39 | 12 / 12 | 00s / 00s | — / — |
+| `JointRecovery` | `none` | `pass` | 39 / 39 | 12 / 12 | 00s / 00s | — / — |
+| `ReturnVoter` | `none` | `NoReturnedVoter` | 34 / 34 | 14 / 14 | 00s / 00s | 14 / 14 |
+| `RecoveryCrash` | `none` | `NoRecoveredSnapshot` | 176 / 176 | 52 / 52 | 00s / 00s | 14 / 14 |
+| `DelayedSurrender` | `none` | `NoRecoveredSnapshot` | 26 / 26 | 11 / 11 | 00s / 00s | 11 / 11 |
+| `TwoSplit` | `none` | `NoContinuedSplit` | 36 / 36 | 12 / 12 | 00s / 00s | 12 / 12 |
+| `RecoveryCrash` | `missing-reply` | `Guarantee` | 281 / 281 | 86 / 86 | 00s / 00s | 17 / 17 |
+| `FalseList` | `false-list` | `Guarantee` | 24 / 24 | 9 / 9 | 00s / 00s | 9 / 9 |
+| `ExceptionTwo` | `false-list` | `NoDuplicatePhysical` | 26 / 26 | 10 / 10 | 00s / 00s | 10 / 10 |
+| `JointRecovery` | `joint-recovery` | `Guarantee` | 68 / 68 | 21 / 21 | 00s / 00s | 11 / 11 |
+| `TimingWide4` | `none` | `NoAwakeReplacement` | 250,318 / 250,379 | 57,330 / 57,359 | 00s / 00s | 11 / 11 |
+| `RaftProjectionFree` | `none` | `pass` | — / 3,961,037 | — / 903,582 | — / 01min 42s | — / — |
+| `OverwrittenMinority` | `none` | `ProjectionStep` | — / 43 | — / 26 | — / 00s | — / 14 |

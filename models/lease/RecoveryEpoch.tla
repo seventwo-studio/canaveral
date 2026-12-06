@@ -34,7 +34,6 @@ CanOldPromise(v) ==
 Physical == (IF OldLive THEN {Original} ELSE {}) \cup
             {s.candidate[c].started: c \in {k \in Voters: s.candidate[k].started # No}}
 Guarantee == Cardinality(Physical) <= 1 /\
-             Cardinality({c \in Voters: s.candidate[c].started # No}) <= 1 /\
              (OldLive => \A c \in Voters: ~s.candidate[c].booted)
 
 Fence(v) ==
@@ -51,7 +50,7 @@ Approve(c) ==
     /\ Act("approve",c,No) /\ c \in Survivors /\ s.node[c].up /\ s.node[c].pledge = No
     /\ Mutation = "joint-recovery" \/ s.phase = "stable"
     /\ Mutation = "false-list" \/ (\A v \in Listed: s.node[v].fence)
-    /\ 2 * Cardinality(Listed) >= Cardinality(Old)
+    /\ 2 * Cardinality(Survivors \ {c}) < Cardinality(Old)
     /\ s' = [s EXCEPT !.node[c].pledge = c, !.candidate[c].approved = TRUE,
          !.candidate[c].replies = {[Reply EXCEPT !.from = c, !.to = c, !.position = s.node[c].applied]},
          !.candidate[c].at = s.now]

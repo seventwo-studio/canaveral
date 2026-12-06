@@ -1,5 +1,5 @@
 ------------------------------ MODULE LossPins -----------------------------
-EXTENDS Integers, Sequences
+EXTENDS Integers, Sequences, FiniteSets
 
 Prefix(xs,ys) == Len(xs) <= Len(ys) /\ xs = SubSeq(ys,1,Len(xs))
 
@@ -12,6 +12,9 @@ LossWrites(before,after) ==
           after[i].kind = "loss" /\
           (IF i \notin DOMAIN before THEN TRUE ELSE after[i] # before[i])}
 
-StorePins(pins,before,after) == pins \cup LossWrites(before,after)
-ApplyPins(pins,index) == pins \ {index}
+LossKeys(before,after) == {<<i,after[i].subject>>: i \in LossWrites(before,after)}
+Targets(pins) == {p[2]: p \in pins}
+MayWrite(held,before,after) == held \cap Targets(LossKeys(before,after)) = {}
+StorePins(pins,before,after) == pins \cup LossKeys(before,after)
+ApplyPins(pins,index) == {p \in pins: p[1] # index}
 =============================================================================

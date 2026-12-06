@@ -181,6 +181,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - run: models/lease/check.sh fast
+        env:
+          LEASE_CACHE_DIR: ${{ runner.temp }}/lease-tlc
   model-conformance:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
