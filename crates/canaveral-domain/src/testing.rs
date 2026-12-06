@@ -1927,8 +1927,10 @@ async fn verify_cluster(
         Applied::Resource(Resource::Node(_))
     ));
 
-    let request = ReservationRequest {
-        workload_id: id(30_007),
+    let request = PlacementRequest {
+        organisation_id: None,
+        workload_kind: WorkloadKind::General,
+        preemptible: false,
         bucket: Bucket::Permanent,
         architecture: local.inventory.architecture.clone(),
         role: HostRole::Vm,
@@ -1936,18 +1938,21 @@ async fn verify_cluster(
             cpu_millicores: 400,
             ..Resources::default()
         },
-        borrowed: Resources::default(),
+        failover: false,
+        required_node: None,
+        excluded_nodes: Default::default(),
     };
     assert!(matches!(
         send(
             store,
             at,
-            Actor::Internal,
+            bootstrap,
             30_007,
             None,
-            Mutation::Reserve {
+            Mutation::Assign {
                 node: host,
                 expected_revision: 1,
+                workload_id: id(30_007),
                 request: request.clone(),
             }
         )
@@ -1982,8 +1987,11 @@ async fn verify_cluster(
     };
     assert_eq!(ledger.revision, node.cluster.ledger_revision);
     assert_eq!(
-        ledger.reservations.get(&request.workload_id),
-        Some(&request)
+        ledger
+            .reservations
+            .get(&id(30_007))
+            .map(|item| item.resources),
+        Some(request.resources)
     );
 
     let shrunk = send(
@@ -1993,6 +2001,7 @@ async fn verify_cluster(
         30_016,
         Some(node.version),
         Mutation::ConfigureNode {
+            tenancy: None,
             node: host,
             name: None,
             roles: None,
@@ -2014,20 +2023,18 @@ async fn verify_cluster(
         send(
             store,
             at,
-            Actor::Internal,
+            bootstrap,
             30_017,
             None,
-            Mutation::Reserve {
+            Mutation::Assign {
                 node: host,
                 expected_revision: node.cluster.ledger_revision,
-                request: ReservationRequest {
-                    workload_id: id(30_017),
-                    ..request
-                },
+                workload_id: id(30_017),
+                request,
             }
         )
         .await,
-        Applied::Rejected(ErrorCode::InsufficientCpu)
+        Applied::Rejected(ErrorCode::NodeOverCommitted)
     );
     assert_eq!(
         send(
@@ -2048,10 +2055,10 @@ async fn verify_cluster(
         send(
             store,
             at,
-            Actor::Internal,
+            bootstrap,
             30_009,
             None,
-            Mutation::Release {
+            Mutation::Unassign {
                 node: host,
                 expected_revision: node.cluster.ledger_revision,
                 workload_id: id(30_007),

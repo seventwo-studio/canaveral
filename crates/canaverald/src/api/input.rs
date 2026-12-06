@@ -77,7 +77,8 @@ input!(KeyPut { name: String, actions: Vec<KeyAction>, token: String });
 input!(NodePatch {
     name: Option<String>,
     roles: Option<NodeRoles>,
-    budgets: Option<NodeBudgets>
+    budgets: Option<NodeBudgets>,
+    tenancy: Option<NodeTenancy>
 });
 
 impl Grant {
@@ -196,13 +197,13 @@ pub(super) async fn mutation(
             let node_id = required(ids.node_id)?;
             let incarnation = node_incarnation.ok_or(ErrorCode::Internal)?;
             let label = input.name.map(name).transpose()?;
-            match (label, input.roles, input.budgets) {
-                (Some(name), None, None) => Mutation::EditNode {
+            match (label, input.roles, input.budgets, input.tenancy) {
+                (Some(name), None, None, None) => Mutation::EditNode {
                     node_id,
                     incarnation,
                     name,
                 },
-                (name, roles, budgets) => Mutation::ConfigureNode {
+                (name, roles, budgets, tenancy) => Mutation::ConfigureNode {
                     node: NodeActor {
                         node_id,
                         incarnation,
@@ -210,6 +211,7 @@ pub(super) async fn mutation(
                     name,
                     roles,
                     budgets,
+                    tenancy,
                 },
             }
         }

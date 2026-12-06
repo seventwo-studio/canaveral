@@ -117,6 +117,14 @@ pub enum QueryKind {
         node_id: Uuid,
     },
     NodeDefaults,
+    ExplainPlacement(crate::PlacementRequest),
+    PlanPlacement {
+        workload_id: Uuid,
+        request: crate::PlacementRequest,
+    },
+    AssignmentNode {
+        workload_id: Uuid,
+    },
     CapacityLedger {
         node: crate::NodeActor,
     },
@@ -157,6 +165,9 @@ pub enum View {
     Me(Me),
     SetupUsable,
     CapacityLedger(crate::CapacityLedger),
+    Placement(crate::PlacementExplanation),
+    PlacementDecision(crate::PlacementDecision),
+    AssignmentNode(Option<crate::NodeActor>),
     LocalInstallationStatus {
         name: String,
         setup_active: bool,

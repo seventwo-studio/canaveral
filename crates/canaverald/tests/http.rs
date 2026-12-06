@@ -1334,6 +1334,9 @@ async fn tenant_matrix() {
             actors.sort_by_key(|actor| (is_allowed(*actor), *actor));
             for (index, actor) in actors.into_iter().enumerate() {
                 let mut case = route_case(template, name, actor, &f);
+                if name == "explainPlacement" {
+                    case.path.push_str("?architecture=aarch64&role=vm&bucket=permanent&cpuMillicores=1&memoryBytes=0&diskBytes=0&gpuMemoryBytes=0");
+                }
                 for param in operation["parameters"].as_array().into_iter().flatten() {
                     if param["in"] == "query"
                         && param["required"] == true
@@ -3539,8 +3542,19 @@ async fn edit_node_budget_refusal_matches_contract() {
     assert_eq!(unchanged.bytes, before.bytes);
     assert_eq!(unchanged.headers["etag"], before.headers["etag"]);
 
-    let updated = server.send(Method::PATCH, &path, operator,
-        Some(json!({"budgets": NodeBudgets::default(), "roles": {"control": true, "host": ["vm"]}})), Some(version)).await;
+    let updated = server
+        .send(
+            Method::PATCH,
+            &path,
+            operator,
+            Some(json!({
+                "budgets": NodeBudgets::default(),
+                "roles": {"control": true, "host": ["vm"]},
+                "tenancy": {"kind": "dedicated", "organisationId": f.org}
+            })),
+            Some(version),
+        )
+        .await;
     updated.assert_status(200);
     assert_eq!(
         updated.json()["cluster"]["roles"],
@@ -3549,6 +3563,29 @@ async fn edit_node_budget_refusal_matches_contract() {
     assert_eq!(
         updated.json()["cluster"]["budgets"],
         serde_json::to_value(NodeBudgets::default()).unwrap()
+    );
+    let body = updated.json();
+    assert_eq!(
+        body["cluster"]["tenancy"],
+        json!({"kind": "dedicated", "organisationId": f.org})
+    );
+    let architecture = body["inventory"]["architecture"].as_str().unwrap();
+    let preview = format!(
+        "/placement?architecture={architecture}&role=vm&bucket=permanent&cpuMillicores=1&memoryBytes=0&diskBytes=0&gpuMemoryBytes=0&organisationId={}",
+        f.foreign_org
+    );
+    let blocked = server
+        .send(Method::GET, &preview, operator, None, None)
+        .await;
+    blocked.assert_status(200);
+    check_schema(
+        "explainPlacement/200".to_owned(),
+        &contract()["components"]["schemas"]["PlacementExplanation"],
+        &blocked.json(),
+    );
+    assert_eq!(
+        blocked.json()["decision"]["reason"],
+        "node_tenancy_mismatch"
     );
     server.stop().await;
 }

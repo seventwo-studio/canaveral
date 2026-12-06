@@ -1,4 +1,6 @@
-use crate::{ErrorCode, NodeInventory, Timestamp, Version};
+use crate::{
+    ErrorCode, NodeInventory, NodeTenancy, PlacementHold, Timestamp, Version, WorkloadKind,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -80,13 +82,13 @@ impl Resources {
         }
     }
 
-    fn add(self, rhs: Self) -> Self {
+    pub(crate) fn add(self, rhs: Self) -> Self {
         let lhs = self.components();
         let rhs = rhs.components();
         Self::from_components(std::array::from_fn(|i| lhs[i].saturating_add(rhs[i])))
     }
 
-    fn shortage(self, limit: Self) -> Option<ErrorCode> {
+    pub(crate) fn shortage(self, limit: Self) -> Option<ErrorCode> {
         self.components()
             .into_iter()
             .zip(limit.components())
@@ -99,7 +101,25 @@ impl Resources {
             .find_map(|((needed, available), error)| (needed > available).then_some(error))
     }
 
-    fn subtract(self, rhs: Self) -> Result<Self, ErrorCode> {
+    pub(crate) fn component_max(self, other: Self) -> Self {
+        let lhs = self.components();
+        let rhs = other.components();
+        Self::from_components(std::array::from_fn(|i| lhs[i].max(rhs[i])))
+    }
+
+    pub(crate) fn component_min(self, other: Self) -> Self {
+        let lhs = self.components();
+        let rhs = other.components();
+        Self::from_components(std::array::from_fn(|i| lhs[i].min(rhs[i])))
+    }
+
+    pub(crate) fn saturating_subtract(self, rhs: Self) -> Self {
+        let lhs = self.components();
+        let rhs = rhs.components();
+        Self::from_components(std::array::from_fn(|i| lhs[i].saturating_sub(rhs[i])))
+    }
+
+    pub(crate) fn subtract(self, rhs: Self) -> Result<Self, ErrorCode> {
         if rhs.shortage(self).is_some() {
             return Err(ErrorCode::InvalidRequest);
         }
@@ -145,7 +165,7 @@ impl NodeBudgets {
 }
 
 impl Resources {
-    fn min_wire_limit(self) -> Self {
+    pub(crate) fn min_wire_limit(self) -> Self {
         Self::from_components(self.components().map(|value| value.min(MAX_API_INTEGER)))
     }
 }
@@ -266,6 +286,8 @@ pub struct NodeCluster {
     pub updated_at: Timestamp,
     pub ledger_revision: Version,
     pub over_committed: bool,
+    pub placement: PlacementHold,
+    pub tenancy: NodeTenancy,
 }
 
 impl Default for NodeCluster {
@@ -284,6 +306,8 @@ impl Default for NodeCluster {
             updated_at: 0,
             ledger_revision: 1,
             over_committed: false,
+            placement: PlacementHold::default(),
+            tenancy: NodeTenancy::default(),
         }
     }
 }
@@ -339,6 +363,9 @@ pub enum Bucket {
 #[serde(rename_all = "camelCase")]
 pub struct ReservationRequest {
     pub workload_id: Uuid,
+    pub organisation_id: Option<Uuid>,
+    pub workload_kind: WorkloadKind,
+    pub preemptible: bool,
     pub bucket: Bucket,
     pub architecture: String,
     pub role: HostRole,
@@ -386,8 +413,28 @@ impl CapacityLedger {
         )
     }
 
+    pub(crate) fn preemptible_usage(&self) -> Resources {
+        self.reservations
+            .values()
+            .filter(|item| item.bucket == Bucket::Ephemeral && item.preemptible)
+            .fold(Resources::default(), |total, item| {
+                total.add(item.resources)
+            })
+    }
+
     fn check_usage(&self, budgets: NodeBudgets, capacity: Resources) -> Result<(), ErrorCode> {
         let (permanent, ephemeral, borrowed) = self.usage();
+        self.check_totals(budgets, capacity, permanent, ephemeral, borrowed)
+    }
+
+    pub(crate) fn check_totals(
+        &self,
+        budgets: NodeBudgets,
+        capacity: Resources,
+        permanent: Resources,
+        ephemeral: Resources,
+        borrowed: Resources,
+    ) -> Result<(), ErrorCode> {
         if borrowed
             .shortage(budgets.failover_reserve.unwrap_or_default())
             .is_some()

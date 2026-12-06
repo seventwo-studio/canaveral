@@ -8,6 +8,7 @@ mod cluster;
 mod credentials;
 mod model;
 mod routes;
+mod scheduler;
 mod store;
 mod wire;
 
@@ -21,6 +22,7 @@ pub use cluster::*;
 pub use credentials::*;
 pub use model::*;
 pub use routes::{HttpRoute, HTTP_ROUTES};
+pub use scheduler::*;
 pub use store::*;
 pub use wire::{WatchMessage, WatchRefusal};
 

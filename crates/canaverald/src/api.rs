@@ -107,6 +107,7 @@ enum Endpoint {
     Installation,
     Diagnostics,
     Nodes,
+    Placement,
     Node,
     Organisations,
     Organisation,
@@ -147,6 +148,7 @@ routes! {
     GET "/installation/diagnostics" => Diagnostics,
     PATCH "/installation" => Installation,
     GET "/nodes" => Nodes,
+    GET "/placement" => Placement,
     GET "/nodes/{nodeId}" => Node,
     PATCH "/nodes/{nodeId}" => Node,
     GET "/organisations" => Organisations,
@@ -537,6 +539,7 @@ async fn get<S: Store>(
     let kind = match endpoint {
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
         Endpoint::Me => QueryKind::Me,
+        Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
@@ -553,8 +556,60 @@ async fn get<S: Store>(
     match state.read(actor, kind).await?.value {
         View::Resource(resource) => resource_response(StatusCode::OK, resource),
         View::Me(me) => Ok(Json(me).into_response()),
+        View::Placement(explanation) => Ok(Json(explanation).into_response()),
         _ => Err(ErrorCode::Internal.into()),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PlacementParameters {
+    architecture: String,
+    role: HostRole,
+    bucket: Bucket,
+    cpu_millicores: u64,
+    memory_bytes: u64,
+    disk_bytes: u64,
+    gpu_memory_bytes: u64,
+    #[serde(default)]
+    failover: bool,
+    required_node: Option<Uuid>,
+    organisation_id: Option<Uuid>,
+    #[serde(default)]
+    workload_kind: WorkloadKind,
+    #[serde(default)]
+    preemptible: bool,
+    excluded_nodes: Option<String>,
+}
+
+fn placement_request(query: Option<&str>) -> ApiResult<PlacementRequest> {
+    let params: PlacementParameters = serde_urlencoded::from_str(query.unwrap_or_default())
+        .map_err(|_| ErrorCode::InvalidRequest)?;
+    let excluded_nodes = match params.excluded_nodes {
+        Some(ids) => ids
+            .split(',')
+            .map(Uuid::parse_str)
+            .collect::<Result<_, _>>()
+            .map_err(|_| ErrorCode::InvalidRequest)?,
+        None => Default::default(),
+    };
+    Ok(PlacementRequest {
+        architecture: params.architecture,
+        role: params.role,
+        bucket: params.bucket,
+        resources: Resources {
+            cpu_millicores: params.cpu_millicores,
+            memory_bytes: params.memory_bytes,
+            disk_bytes: params.disk_bytes,
+            gpu_memory_bytes: params.gpu_memory_bytes,
+        },
+        failover: params.failover,
+        required_node: params.required_node,
+        organisation_id: params.organisation_id,
+        workload_kind: params.workload_kind,
+        preemptible: params.preemptible,
+        excluded_nodes,
+    })
 }
 
 async fn list<S: Store>(
