@@ -51,6 +51,7 @@ test('snapshot, compaction and enrolment settings are derived from Rust', () => 
   assert.ok(limits.includes('compaction.bytes'));
   assert.ok(limits.includes('compaction.retained_entries'));
   assert.ok(limits.includes('enrolment_advertise'));
+  assert.ok(limits.includes('api_advertise'));
 });
 
 test('replication traits, limits, membership and gate changes are derived from Rust', () => {

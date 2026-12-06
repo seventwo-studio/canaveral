@@ -1272,6 +1272,32 @@ coverage:
           - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
           - http::tenant_matrix
   - capabilities:
+      - api:manageControlMembership
+      - cli:node membership
+      - cli:control-request
+      - feature:daemon-learner-admission
+      - feature:daemon-control-membership
+      - error:control_quorum_unavailable
+      - error:control_leader_required
+      - error:control_leader_address_unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::three_daemons_grow_and_fence_lost_quorum
+          - http::tenant_matrix
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
+  - capabilities:
+      - feature:ephemeral-single-voter-clock
+      - feature:installation-watch-operator-role-loss
+      - config-limit:api_advertise
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_features::tests::ephemeral_clock_requires_a_stable_single_voter
+          - canaveral_domain::apply::cluster_tests::operator_role_loss_refuses_established_installation_scope
+          - http::revoke_during_watch
+          - durable::enrolment_advertisement_requires_a_concrete_address
+  - capabilities:
       - feature:shared-join-string-wire-golden
     checks:
       - job: core/foundation

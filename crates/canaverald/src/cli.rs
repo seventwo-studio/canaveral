@@ -75,6 +75,17 @@ impl Args {
 enum Operation {
     Serve(Box<Serve>),
     Join(crate::node_enrolment::Join),
+    /// Create a public learner request using this enrolled node's local keys.
+    ControlRequest {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        system: bool,
+        #[arg(long)]
+        replication_address: std::net::SocketAddr,
+        #[arg(long)]
+        enrolment_address: Vec<std::net::SocketAddr>,
+    },
     Node {
         #[command(subcommand)]
         command: cluster::Node,
@@ -158,6 +169,7 @@ enum Operation {
 #[derive(Debug)]
 pub enum Failure {
     Api(ErrorCode),
+    ControlLeader(std::net::SocketAddr),
     Local(&'static str),
     Startup(String),
     Network,
@@ -167,7 +179,7 @@ impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Local(_) | Self::Startup(_) => 2,
-            Self::Network => 7,
+            Self::Network | Self::ControlLeader(_) => 7,
             Self::Api(code) => match code.status() {
                 401 | 403 => 3,
                 404 | 410 => 4,
@@ -182,6 +194,9 @@ impl Failure {
     pub fn json(&self) -> Value {
         match self {
             Self::Api(code) => json!(canaveral_domain::Problem::from(*code)),
+            Self::ControlLeader(address) => {
+                json!({"code": "control_leader_required", "leader": address})
+            }
             Self::Network => json!({"code": "network_error", "title": self.to_string()}),
             _ => json!({"code": "local_error", "title": self.to_string()}),
         }
@@ -192,6 +207,10 @@ impl fmt::Display for Failure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Api(code) => write!(out, "{} ({})", code.title(), code.code()),
+            Self::ControlLeader(address) => write!(
+                out,
+                "Retry on control leader {address} (control_leader_required)"
+            ),
             Self::Local(message) => out.write_str(message),
             Self::Startup(message) => out.write_str(message),
             Self::Network => out.write_str("could not complete request to Canaveral"),
@@ -316,11 +335,21 @@ impl Api {
         }
         let res = req.send().await.map_err(|_| Failure::Network)?;
         if !res.status().is_success() {
+            let leader = res
+                .headers()
+                .get("canaveral-leader")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|address| address.parse().ok());
             #[derive(Deserialize)]
             struct Code {
                 code: ErrorCode,
             }
             let problem = res.json::<Code>().await.map_err(|_| Failure::Network)?;
+            if let Some(address) =
+                leader.filter(|_| problem.code == ErrorCode::ControlLeaderRequired)
+            {
+                return Err(Failure::ControlLeader(address));
+            }
             return Err(Failure::Api(problem.code));
         }
         if res.status() == reqwest::StatusCode::NO_CONTENT {
@@ -388,6 +417,21 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     if let Operation::Join(join) = command {
         return crate::node_enrolment::join(join).await.map(Some);
     }
+    if let Operation::ControlRequest {
+        state_dir,
+        system,
+        replication_address,
+        enrolment_address,
+    } = command
+    {
+        let state = config::state_path(system, state_dir)?;
+        return crate::node_enrolment::BootstrapReplica::learner_request(
+            &state,
+            replication_address,
+            enrolment_address,
+        )
+        .map(Some);
+    }
     #[cfg(feature = "installer")]
     match &command {
         Operation::Install(options) => return crate::install_cli::install(options),
@@ -418,7 +462,10 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     };
     let api = Api::open(args.api, file, args.operation_id, args.ca_cert.as_deref())?;
     let result = match command {
-        Operation::Serve(_) | Operation::Join(_) | Operation::SetupCredential { .. } => {
+        Operation::Serve(_)
+        | Operation::Join(_)
+        | Operation::SetupCredential { .. }
+        | Operation::ControlRequest { .. } => {
             unreachable!()
         }
         Operation::Node { command } => command.run(&api).await?,

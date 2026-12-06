@@ -5,6 +5,9 @@
 mod api;
 mod asset_types;
 mod auth;
+pub mod control_features;
+mod control_membership;
+pub use control_membership::{ControlDomainEffect, ControlMembershipRequest, MembershipRefusal};
 pub mod control_proof;
 mod cursor;
 mod dashboard;

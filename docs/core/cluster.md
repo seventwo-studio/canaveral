@@ -260,6 +260,14 @@ confirmation. The installation operator can read
 membership intent, and the last confirmed set for each host still awaiting
 confirmation. The query requires a ReadIndex barrier.
 
+Voter transitions require three durable steps. Commit the joint
+configuration, commit a majority of the predecessor voters' signatures over
+that exact checkpoint, then commit the final configuration. The operator
+resumes each step with the original operation ID. The pending intent must
+show when the joint checkpoint is waiting for signatures. Members need to
+be able to verify that archived checkpoint after the old voters leave. A
+member that cannot reach a source for the chain keeps its existing pins.
+
 Membership transitions must use one policy hook so a later package can
 refuse a transition while a lease grant is unexpired. Loss-decision commits
 remain disabled. The store boundary still requires effective configuration

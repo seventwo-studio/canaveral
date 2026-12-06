@@ -595,7 +595,21 @@ pub(crate) async fn listen(
                         tracing::error!("could not destroy the local control CA");
                     }
                 } else if enabled && authority.is_none() {
-                    match control_identity(&store, directory, true, signal.as_ref()).await {
+                    let managed = current.checkpoint.as_ref().and_then(|checkpoint| {
+                        let node_id = store.identity().node_id;
+                        checkpoint.voter_sets.iter().any(|voters| voters.contains(&node_id))
+                            .then(|| checkpoint.authorities.get(&node_id))
+                            .flatten()
+                    });
+                    if listener.replicated && managed.is_none() {
+                        continue;
+                    }
+                    let identity = if let Some(expected) = managed {
+                        managed_control_identity(&store, directory, expected, signal.as_ref()).await
+                    } else {
+                        control_identity(&store, directory, true, signal.as_ref()).await
+                    };
+                    match identity {
                         Ok(Some(ca)) => {
                             authority = Some(Arc::new(ca));
                             let Ok(updated) = cluster_for(&store, listener.replicated).await else { continue };
@@ -660,6 +674,52 @@ pub(crate) async fn listen(
             }
         }
     }
+}
+
+async fn managed_control_identity(
+    store: &SqliteStore,
+    directory: &Path,
+    expected: &PublicControlCa,
+    signal: Option<&ChangeSignal>,
+) -> Result<Option<Authority>, Failure> {
+    let local = load::<Authority>(&directory.join(CA_FILE))?.ok_or_else(crypto_error)?;
+    let identity = store.identity();
+    if local.certificate != *expected
+        || local.installation != identity.installation_id
+        || local.node.node_id != identity.node_id
+    {
+        return Err(crypto_error());
+    }
+    let snapshot = cluster(store).await?;
+    let node = snapshot
+        .nodes
+        .iter()
+        .find(|node| {
+            node.id == identity.node_id && node.cluster.incarnation == local.node.incarnation
+        })
+        .ok_or_else(crypto_error)?;
+    if let Some(ca) = &node.cluster.control_ca {
+        if *ca != local.certificate {
+            return Err(crypto_error());
+        }
+    } else {
+        propose(
+            store,
+            signal,
+            Actor::Node(local.node),
+            Mutation::PublishControlCa {
+                node: local.node,
+                ca: local.certificate.clone(),
+                enrolment_public_key: None,
+            },
+            Some(Operation {
+                id: Uuid::new_v4(),
+                fingerprint: Fingerprint::of(local.certificate.fingerprint().as_bytes()),
+            }),
+        )
+        .await?;
+    }
+    Ok(Some(local))
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);

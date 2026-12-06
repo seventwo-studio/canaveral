@@ -174,6 +174,8 @@ impl Reply {
                     );
                 } else {
                     let optional = name == "Set-Cookie"
+                        || (name == "Canaveral-Leader"
+                            && self.json()["code"] != "control_leader_required")
                         || (name == "Retry-After"
                             && self.json()["code"] == "receipt_quota_exceeded");
                     assert!(optional, "required response header {name} absent");
@@ -277,6 +279,13 @@ impl Server {
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
             join_material: None,
+            membership: Some(|_, operation, _| {
+                Box::pin(async move {
+                    Ok(
+                        json!({"operationId": operation, "position": {"term":1,"index":0,"leader":id(1)}}),
+                    )
+                })
+            }),
             control_set: Some(|_| {
                 Box::pin(async {
                     Ok(ControlSetReport {
@@ -289,6 +298,7 @@ impl Server {
                         },
                         awaiting_confirmation: Vec::new(),
                         pending: None,
+                        progress: Vec::new(),
                     })
                 })
             }),
@@ -965,6 +975,9 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
+        "manageControlMembership" => {
+            Some(json!({"action":"withdraw","intentPosition":{"term":1,"index":0,"leader":id(1)}}))
+        }
         "editInstallation" | "editProject" => Some(name()),
         "editNode" => Some(json!({
             "name": "Changed", "roles": {"control": true, "host": ["vm"]},
@@ -1593,6 +1606,7 @@ async fn tenant_matrix() {
                     "getInstallationDiagnostics"
                         | "getNodeUsage"
                         | "getControlSet"
+                        | "manageControlMembership"
                         | "getJoinMaterial"
                         | "listGrantCandidates"
                         | "removeNode"
@@ -1609,7 +1623,11 @@ async fn tenant_matrix() {
                 if !is_allowed(actor)
                     && matches!(
                         name,
-                        "getNodeDefaults" | "listJoinTokens" | "getJoinMaterial" | "getControlSet"
+                        "getNodeDefaults"
+                            | "listJoinTokens"
+                            | "getJoinMaterial"
+                            | "getControlSet"
+                            | "manageControlMembership"
                     )
                 {
                     // These routes have no addressable resource ID. Compare

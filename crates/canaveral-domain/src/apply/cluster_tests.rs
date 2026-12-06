@@ -226,6 +226,45 @@ fn fixture_node(tx: &impl Reader, actor: NodeActor) -> Node {
     mutation::current_node(tx, actor).unwrap_or_else(|_| panic!("missing fixture node"))
 }
 
+#[test]
+fn operator_role_loss_refuses_established_installation_scope() {
+    let (mut tx, operator) = fixture();
+    let kind = QueryKind::WatchCheckpoint(WatchScope::Installation);
+    let grant = read_as(&tx, operator, kind.clone()).unwrap();
+    let View::WatchCheckpoint(grant) = grant else {
+        panic!("installation watch grant missing")
+    };
+    let View::Me(me) = read_as(&tx, operator, QueryKind::Me).unwrap() else {
+        panic!("operator account missing");
+    };
+    let subject = Subject::Account(me.account.id);
+    let key = RecordKey::Subject(subject);
+    let Some(Record::Resource(Resource::Account(mut account))) = tx.get(&key).unwrap() else {
+        panic!("operator account missing");
+    };
+    account.operator = false;
+    put_resource(&mut tx, subject, Resource::Account(account));
+    assert!(matches!(
+        read_as(&tx, operator, kind),
+        Err(ErrorCode::Forbidden | ErrorCode::NotFound)
+    ));
+    let result = scan_changes(
+        &tx,
+        Scope {
+            actor: operator,
+            watch: WatchScope::Installation,
+            grant,
+            at: AT,
+            limit: 1,
+        },
+        Cursor::default(),
+    );
+    assert!(matches!(
+        result,
+        Ok(Err(ErrorCode::Forbidden | ErrorCode::NotFound))
+    ));
+}
+
 fn command(actor: Actor, seq: u64, version: Option<u64>, mutation: Mutation) -> CommandV2 {
     CommandV2 {
         actor,

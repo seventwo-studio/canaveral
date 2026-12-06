@@ -701,6 +701,9 @@ errors! {
     InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    ControlQuorumUnavailable => ("control_quorum_unavailable", 503, "Control quorum unavailable"),
+    ControlLeaderRequired => ("control_leader_required", 503, "Retry on the control leader"),
+    ControlLeaderAddressUnavailable => ("control_leader_address_unavailable", 503, "Control leader address unavailable"),
     EnrolmentUnavailable => ("enrolment_unavailable", 503, "No advertised enrolment endpoint"),
 }
 

@@ -136,6 +136,9 @@ fn project(
     evidence: CommittedTrustEvidence,
     predecessor: Option<[u8; 32]>,
 ) -> Result<Checkpoint, Refusal> {
+    let canonical = evidence
+        .checkpoint_bytes(predecessor)
+        .map_err(|_| Refusal::Invalid)?;
     let position: Position = evidence
         .configuration
         .revision
@@ -157,6 +160,9 @@ fn project(
         final_disposition: evidence.final_disposition,
     };
     checkpoint.validate()?;
+    if checkpoint.message()? != canonical {
+        return Err(Refusal::Invalid);
+    }
     Ok(checkpoint)
 }
 

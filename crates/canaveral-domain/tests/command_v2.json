@@ -108,6 +108,9 @@
     {"version":"1","outcome":{"kind":"rejected","value":"invalid_failover_reserve"}},
     {"version":"1","outcome":{"kind":"rejected","value":"internal"}},
     {"version":"1","outcome":{"kind":"rejected","value":"unavailable"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"control_quorum_unavailable"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"control_leader_required"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"control_leader_address_unavailable"}},
     {"version":"1","outcome":{"kind":"rejected","value":"enrolment_unavailable"}}
   ]
 }

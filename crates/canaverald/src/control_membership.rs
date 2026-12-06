@@ -1,0 +1,198 @@
+use canaveral_domain::{
+    Change, Collection, ErrorCode, Object, Record, RecordKey, Resource, StorageResult, StoreError,
+    Subject, Transaction,
+};
+use canaveral_store::{
+    replication::{
+        LeaderBarrierError, LogPosition, MembershipChange, MembershipDomainEffect, MembershipError,
+        MembershipIntent, PeerIdentity, Revision,
+    },
+    SqliteStore,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ControlMembershipRequest {
+    Prepare {
+        expected_revision: Revision,
+        change: MembershipChange,
+    },
+    Apply {
+        expected_revision: Revision,
+    },
+    Withdraw {
+        intent_position: LogPosition,
+    },
+}
+
+pub struct MembershipRefusal {
+    pub code: ErrorCode,
+    pub leader: Option<SocketAddr>,
+}
+
+impl From<ErrorCode> for MembershipRefusal {
+    fn from(code: ErrorCode) -> Self {
+        Self { code, leader: None }
+    }
+}
+
+fn membership_error(error: MembershipError) -> MembershipRefusal {
+    match error {
+        MembershipError::Unavailable | MembershipError::EvidenceUnavailable => {
+            ErrorCode::Unavailable
+        }
+        MembershipError::StaleRevision
+        | MembershipError::InProgress
+        | MembershipError::IntentConflict
+        | MembershipError::LearnerBehind
+        | MembershipError::StaleLearner => ErrorCode::OperationConflict,
+        MembershipError::InvalidConfiguration => ErrorCode::InvalidRequest,
+        MembershipError::PolicyRefused => ErrorCode::Forbidden,
+    }
+    .into()
+}
+
+pub(crate) async fn execute(
+    store: &SqliteStore,
+    id: Uuid,
+    request: ControlMembershipRequest,
+) -> Result<Value, MembershipRefusal> {
+    let barrier = store.leader_barrier().await.map_err(|error| match error {
+        LeaderBarrierError::QuorumUnavailable => ErrorCode::ControlQuorumUnavailable,
+        LeaderBarrierError::MissingApiAddress => ErrorCode::ControlLeaderAddressUnavailable,
+    })?;
+    if barrier.leader.node_id != store.identity().node_id {
+        return Err(MembershipRefusal {
+            code: ErrorCode::ControlLeaderRequired,
+            leader: Some(barrier.api_address),
+        });
+    }
+    match request {
+        ControlMembershipRequest::Prepare {
+            expected_revision,
+            change,
+        } => {
+            if matches!(
+                change,
+                MembershipChange::UpdateEndpoints {
+                    leaf_spki: Some(_),
+                    ..
+                }
+            ) {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            validate_learner(store, &change).await?;
+            let position = store
+                .prepare_membership(MembershipIntent {
+                    operation_id: id,
+                    expected_revision,
+                    change,
+                })
+                .await
+                .map_err(membership_error)?;
+            Ok(json!({"operationId": id, "position": position}))
+        }
+        ControlMembershipRequest::Apply { expected_revision } => {
+            let receipt = store
+                .apply_membership(id, expected_revision)
+                .await
+                .map_err(membership_error)?;
+            Ok(
+                json!({"operationId": id, "position": receipt.position, "withdrawn": receipt.withdrawn}),
+            )
+        }
+        ControlMembershipRequest::Withdraw { intent_position } => {
+            let receipt = store
+                .withdraw_membership(id, intent_position)
+                .await
+                .map_err(membership_error)?;
+            Ok(
+                json!({"operationId": id, "position": receipt.position, "withdrawn": receipt.withdrawn}),
+            )
+        }
+    }
+}
+
+async fn validate_learner(
+    store: &SqliteStore,
+    change: &MembershipChange,
+) -> Result<(), MembershipRefusal> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (identity, pin) = match change {
+        MembershipChange::AddLearner {
+            peer, leaf_spki, ..
+        } => (peer.identity, leaf_spki),
+        _ => return Ok(()),
+    };
+    let pin = pin
+        .as_ref()
+        .map(|pin| STANDARD.encode(pin))
+        .ok_or(ErrorCode::InvalidRequest)?;
+    let snapshot = store
+        .read_control_snapshot()
+        .await
+        .map_err(|_| ErrorCode::ControlQuorumUnavailable)?
+        .ok_or(ErrorCode::ControlQuorumUnavailable)?;
+    if snapshot.installation_id != identity.installation_id
+        || snapshot.epoch != identity.epoch
+        || !snapshot.nodes.iter().any(|node| {
+            node.id == identity.node_id
+                && node.cluster.incarnation == identity.incarnation
+                && node.cluster.state == canaveral_domain::NodeState::Active
+                && node.cluster.roles.control
+                && node.cluster.identity.enrolment_public_key.as_ref() == Some(&pin)
+        })
+    {
+        return Err(ErrorCode::NotFound.into());
+    }
+    Ok(())
+}
+
+/// Projects the loss of control authority into the node resource in the
+/// membership apply transaction.
+pub struct ControlDomainEffect;
+
+impl MembershipDomainEffect for ControlDomainEffect {
+    fn version(&self) -> &str {
+        "canaveral-control-role/1"
+    }
+
+    fn remove_control_authority(
+        &self,
+        rows: &mut dyn Transaction,
+        identity: PeerIdentity,
+        _: LogPosition,
+    ) -> StorageResult<()> {
+        let subject = Subject::Object(Object {
+            collection: Collection::Nodes,
+            id: identity.node_id,
+        });
+        let key = RecordKey::Subject(subject);
+        match rows.get(&key)? {
+            Some(Record::Resource(Resource::Node(mut node))) => {
+                if node.cluster.incarnation != identity.incarnation
+                    || (!node.cluster.roles.control && node.cluster.control_ca.is_none())
+                {
+                    return Ok(());
+                }
+                node.cluster.roles.control = false;
+                node.cluster.control_ca = None;
+                node.version = node.version.checked_add(1).ok_or(StoreError::Corrupt)?;
+                let resource = Resource::Node(node);
+                rows.put(key, Record::Resource(resource.clone()))?;
+                rows.append_change(subject, Change::Upsert { resource })
+            }
+            None | Some(Record::Tombstone) => Ok(()),
+            _ => Err(StoreError::Corrupt),
+        }
+    }
+}

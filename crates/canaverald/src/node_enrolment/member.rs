@@ -61,6 +61,33 @@ impl MemberState {
     fn write(&self, directory: &Path, replace: bool) -> Result<(), Failure> {
         save(&directory.join(FILE), self, replace)
     }
+
+    pub(super) fn local_identity(&self) -> Result<(SubjectId, KeyPair), Failure> {
+        let Phase::Active { certificate } = &self.phase else {
+            return Err(local("node enrolment must finish before control admission"));
+        };
+        let key = key_from_base64(&self.private_key)?;
+        let subject = check_issued(self, &key, certificate, None)?.0;
+        Ok((subject, key))
+    }
+
+    pub(super) async fn control_admission(
+        &mut self,
+        directory: &Path,
+    ) -> Result<Checkpoint, Failure> {
+        let (subject, key) = self.local_identity()?;
+        if !self.checkpoint.as_ref().is_some_and(|checkpoint| {
+            checkpoint
+                .peers
+                .get(&subject.node_id)
+                .is_some_and(|peer| peer.identity == subject.replication_identity())
+        }) {
+            contact(self, directory, &key, RENEW_BEFORE_SECONDS).await?;
+        }
+        self.checkpoint
+            .clone()
+            .ok_or_else(|| local("no verified control admission"))
+    }
 }
 
 pub(crate) fn lock_state(directory: &Path) -> Result<std::fs::File, Failure> {

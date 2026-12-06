@@ -142,6 +142,41 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "500": {$ref: "#/components/responses/Problem500"}
         "503": {$ref: "#/components/responses/Problem503"}
+  /installation/control-membership:
+    put:
+      operationId: manageControlMembership
+      x-domain-binding: "NodeLocal::ControlMembership"
+      summary: Prepare, apply or withdraw a control membership intent
+      description: Reuse Operation-Id for every phase and retry of a change. Apply resumes against the pending joint revision when present. A follower returns control_leader_required with the committed leader address in Canaveral-Leader.
+      x-authorization:
+        - action: manage_cluster
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ControlMembershipRequest"}
+      responses:
+        "200":
+          description: The committed phase position.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ControlMembershipReceipt"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
   /placement:
     get:
       operationId: explainPlacement
@@ -2197,6 +2232,10 @@ components:
                     enum: [internal]
     Problem503:
       description: Store unavailable
+      headers:
+        Canaveral-Leader:
+          description: The committed leader's API address for a control_leader_required response.
+          schema: {type: string}
       content:
         application/problem+json:
           schema:
@@ -2206,7 +2245,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable]
+                    enum: [unavailable, control_quorum_unavailable, control_leader_required, control_leader_address_unavailable]
     JoinMaterialUnavailable:
       description: Store unavailable or no enrolment endpoint is advertised.
       content:
@@ -2391,9 +2430,24 @@ components:
     ControlSetReport:
       type: object
       additionalProperties: false
-      required: [current, awaitingConfirmation, pending]
+      required: [current, awaitingConfirmation, pending, progress]
       properties:
         current: {$ref: "#/components/schemas/ControlSetConfirmation"}
+        progress:
+          description: The answering node's observed replication progress and promotion blockers.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [nodeId, matched, applied, lastContactAgeMillis, promotionBlocker]
+            properties:
+              nodeId: {$ref: "#/components/schemas/Id"}
+              matched:
+                anyOf: [{$ref: "#/components/schemas/ControlLogPosition"}, {type: "null"}]
+              applied:
+                anyOf: [{$ref: "#/components/schemas/ControlLogPosition"}, {type: "null"}]
+              lastContactAgeMillis: {type: [integer, "null"], minimum: 0}
+              promotionBlocker: {enum: [configuration_changing, unknown_progress, enrolment_not_applied, behind_leader, null]}
         awaitingConfirmation:
           type: array
           items:
@@ -2421,6 +2475,118 @@ components:
                   type: array
                   maxItems: 32
                   items: {$ref: "#/components/schemas/Id"}
+    ControlMembershipRequest:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [action, expectedRevision, change]
+          properties:
+            action: {const: prepare}
+            expectedRevision: {$ref: "#/components/schemas/ControlLogPosition"}
+            change: {$ref: "#/components/schemas/ControlMembershipChange"}
+        - type: object
+          additionalProperties: false
+          required: [action, expectedRevision]
+          properties:
+            action: {const: apply}
+            expectedRevision: {$ref: "#/components/schemas/ControlLogPosition"}
+        - type: object
+          additionalProperties: false
+          required: [action, intentPosition]
+          properties:
+            action: {const: withdraw}
+            intentPosition: {$ref: "#/components/schemas/ControlLogPosition"}
+    ControlPeerIdentity:
+      type: object
+      additionalProperties: false
+      required: [installation_id, node_id, incarnation, epoch]
+      properties:
+        installation_id: {$ref: "#/components/schemas/Id"}
+        node_id: {$ref: "#/components/schemas/Id"}
+        incarnation: {$ref: "#/components/schemas/Version"}
+        epoch: {$ref: "#/components/schemas/Version"}
+    ControlEndpoints:
+      type: object
+      additionalProperties: false
+      required: [replication, enrolment, api]
+      properties:
+        replication: {type: array, maxItems: 4, items: {type: string}}
+        enrolment: {type: array, maxItems: 16, items: {type: string}}
+        api: {type: [string, "null"]}
+    ControlLeafSpki:
+      type: [array, "null"]
+      maxItems: 2048
+      items: {type: integer, minimum: 0, maximum: 255}
+    ControlMembershipChange:
+      type: object
+      minProperties: 1
+      maxProperties: 1
+      additionalProperties: false
+      properties:
+        AddLearner:
+          type: object
+          additionalProperties: false
+          required: [peer, ca, endpoints, leaf_spki]
+          properties:
+            peer:
+              type: object
+              additionalProperties: false
+              required: [identity, addresses]
+              properties:
+                identity: {$ref: "#/components/schemas/ControlPeerIdentity"}
+                addresses: {type: array, maxItems: 4, items: {type: string}}
+            ca: {$ref: "#/components/schemas/PublicControlCa"}
+            endpoints: {type: array, maxItems: 16, items: {type: string}}
+            leaf_spki: {$ref: "#/components/schemas/ControlLeafSpki"}
+        RemoveLearner:
+          type: object
+          additionalProperties: false
+          required: [identity]
+          properties:
+            identity: {$ref: "#/components/schemas/ControlPeerIdentity"}
+        UpdateEndpoints:
+          type: object
+          additionalProperties: false
+          required: [identity, endpoints]
+          properties:
+            identity: {$ref: "#/components/schemas/ControlPeerIdentity"}
+            endpoints: {$ref: "#/components/schemas/ControlEndpoints"}
+            leaf_spki: {$ref: "#/components/schemas/ControlLeafSpki"}
+        Transition:
+          type: object
+          additionalProperties: false
+          required: [voters, departing]
+          properties:
+            voters:
+              type: array
+              minItems: 1
+              maxItems: 32
+              uniqueItems: true
+              items: {$ref: "#/components/schemas/Id"}
+            departing:
+              type: object
+              maxProperties: 32
+              additionalProperties:
+                oneOf:
+                  - {const: Remove}
+                  - type: object
+                    additionalProperties: false
+                    required: [RetainLearner]
+                    properties:
+                      RetainLearner:
+                        type: object
+                        additionalProperties: false
+                        required: [keep_ca]
+                        properties:
+                          keep_ca: {type: boolean}
+    ControlMembershipReceipt:
+      type: object
+      additionalProperties: false
+      required: [operationId, position]
+      properties:
+        operationId: {$ref: "#/components/schemas/Id"}
+        position: {$ref: "#/components/schemas/ControlLogPosition"}
+        withdrawn: {type: boolean}
     ControlLogPosition:
       type: object
       additionalProperties: false
@@ -2631,6 +2797,9 @@ components:
         - invalid_failover_reserve
         - internal
         - unavailable
+        - control_quorum_unavailable
+        - control_leader_required
+        - control_leader_address_unavailable
         - enrolment_unavailable
     EnrolmentProblem:
       description: Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle.

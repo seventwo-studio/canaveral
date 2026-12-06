@@ -904,6 +904,343 @@ async fn join_material_requires_an_advertised_endpoint() {
     daemon.stop("-TERM").await;
 }
 
+#[tokio::test]
+async fn three_daemons_grow_and_fence_lost_quorum() {
+    let started = Instant::now();
+    let seed: u64 = std::env::var("CANAVERAL_TEST_SEED")
+        .map_or(Ok(1729), |value| value.parse())
+        .unwrap();
+    eprintln!("three-daemon scenario seed {seed}");
+    let control = WorkingDirectory::new();
+    let hosts = [WorkingDirectory::new(), WorkingDirectory::new()];
+    let unused_port = || async {
+        tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let start = |work: &WorkingDirectory, api: u16, raft: u16, join: u16| {
+        Daemon::command(work, api)
+            .args([
+                "--replication-bind",
+                &format!("127.0.0.1:{raft}"),
+                "--enrolment-bind",
+                &format!("127.0.0.1:{join}"),
+            ])
+            .spawn()
+            .unwrap()
+    };
+    let raft = unused_port().await;
+    let mut leader = Daemon::from_child(start(&control, 0, raft, 0)).await;
+    leader.login(&control).await;
+    let session: Value = serde_json::from_slice(&std::fs::read(&control.session).unwrap()).unwrap();
+    let token = session["token"].as_str().unwrap();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let submit = |addr: SocketAddr, op: Uuid, body: Value| {
+        client
+            .put(format!(
+                "http://{addr}/api/v1/installation/control-membership"
+            ))
+            .bearer_auth(token)
+            .header("Operation-Id", op.to_string())
+            .json(&body)
+            .send()
+    };
+    let revision = |status: Value| {
+        let current = &status["current"];
+        json!({"term":current["term"],"index":current["index"],"leader":current["leader"]})
+    };
+    let status = leader.cli(&control, &["node", "control-set"]).await;
+    let leader_id = status["current"]["voterSets"][0][0].clone();
+    let expected = revision(status);
+    let request = control.path().join("membership.json");
+    let change = json!({"UpdateEndpoints": {
+        "identity": {"installation_id": leader.cli(&control, &["join-token","material"]).await["installationId"],
+            "node_id": leader_id, "incarnation": 1, "epoch": 1},
+        "endpoints": {"replication": [format!("127.0.0.1:{raft}")],
+            "enrolment": [leader.enrolment.unwrap().to_string()], "api": leader.address.to_string()},
+        "leaf_spki": null
+    }});
+    let operation = Uuid::new_v4().to_string();
+    std::fs::write(
+        &request,
+        json!({"action":"prepare","expectedRevision":expected,"change":change}).to_string(),
+    )
+    .unwrap();
+    let args = [
+        "node",
+        "membership",
+        request.to_str().unwrap(),
+        "--operation-id",
+        &operation,
+    ];
+    let pending = leader.cli(&control, &args).await;
+    std::fs::write(
+        &request,
+        json!({"action":"withdraw","intentPosition":pending["position"]}).to_string(),
+    )
+    .unwrap();
+    let withdrawn = leader.cli(&control, &args).await;
+    assert_eq!(withdrawn["withdrawn"], true);
+    assert_eq!(leader.cli(&control, &args).await, withdrawn);
+    let mut voters = vec![leader_id];
+    let roles = control.path().join("roles.json");
+    std::fs::write(&roles, br#"{"control":true,"host":[]}"#).unwrap();
+    let mut replicas = Vec::new();
+    for host in &hosts {
+        let offer = leader.cli(&control, &["join-token", "create"]).await;
+        let file = host.path().join("offer");
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&file)
+            .unwrap()
+            .write_all(offer["joinString"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let joined = Command::new(BIN)
+            .args(["--output", "json", "join", "--state-dir"])
+            .arg(host.path().join("state"))
+            .arg("--offer-file")
+            .arg(&file)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            joined.status.success(),
+            "join failed: {}",
+            String::from_utf8_lossy(&joined.stderr)
+        );
+        let joined: Value = serde_json::from_slice(&joined.stdout).unwrap();
+        let id = joined["nodeId"].as_str().unwrap();
+        voters.push(json!(id));
+        let shown = leader.cli(&control, &["node", "show", id]).await;
+        let version = shown["version"].as_u64().unwrap().to_string();
+        leader
+            .cli(
+                &control,
+                &[
+                    "node",
+                    "update",
+                    id,
+                    "--version",
+                    &version,
+                    "--roles-file",
+                    roles.to_str().unwrap(),
+                ],
+            )
+            .await;
+        let raft = unused_port().await;
+        let join = unused_port().await;
+        let request = Command::new(BIN)
+            .args(["--output", "json", "control-request", "--state-dir"])
+            .arg(host.path().join("state"))
+            .args([
+                "--replication-address",
+                &format!("127.0.0.1:{raft}"),
+                "--enrolment-address",
+                &format!("127.0.0.1:{join}"),
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            request.status.success(),
+            "control request failed: {}",
+            String::from_utf8_lossy(&request.stderr)
+        );
+        let change: Value = serde_json::from_slice(&request.stdout).unwrap();
+        let expected = revision(leader.cli(&control, &["node", "control-set"]).await);
+        let op = Uuid::new_v4();
+        let prepared = submit(
+            leader.address,
+            op,
+            json!({"action":"prepare","expectedRevision":expected,"change":change}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
+        let applied = submit(
+            leader.address,
+            op,
+            json!({"action":"apply","expectedRevision":expected}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.status(), 200, "{}", applied.text().await.unwrap());
+        let daemon = Daemon::from_child(start(host, 0, raft, join)).await;
+        let expected = revision(leader.cli(&control, &["node", "control-set"]).await);
+        let change = json!({"UpdateEndpoints": {
+            "identity": change["AddLearner"]["peer"]["identity"],
+            "endpoints": {
+                "replication": [format!("127.0.0.1:{raft}")],
+                "enrolment": [format!("127.0.0.1:{join}")],
+                "api": daemon.address.to_string()
+            },
+            "leaf_spki": null
+        }});
+        let op = Uuid::new_v4();
+        let staged = submit(
+            leader.address,
+            op,
+            json!({"action":"prepare","expectedRevision":expected,"change":change}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged.status(), 200, "{}", staged.text().await.unwrap());
+        let applied = submit(
+            leader.address,
+            op,
+            json!({"action":"apply","expectedRevision":expected}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.status(), 200, "{}", applied.text().await.unwrap());
+        replicas.push((daemon, raft, join));
+    }
+
+    let expected = revision(leader.cli(&control, &["node", "control-set"]).await);
+    let op = Uuid::new_v4();
+    let prepared = submit(
+        leader.address,
+        op,
+        json!({"action":"prepare","expectedRevision":expected,
+        "change":{"Transition":{"voters":voters,"departing":{}}}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
+    timeout(TIMEOUT, async {
+        loop {
+            let current = leader.cli(&control, &["node", "control-set"]).await;
+            let retry = current["pending"]["jointRevision"]
+                .as_object()
+                .map_or_else(|| expected.clone(), |value| json!(value));
+            let applied = submit(
+                leader.address,
+                op,
+                json!({"action":"apply","expectedRevision":retry}),
+            )
+            .await
+            .unwrap();
+            if applied.status() == 200 {
+                break;
+            }
+            assert_eq!(applied.status(), 409, "{}", applied.text().await.unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("learners did not catch up and promote");
+    for (follower, _, _) in &replicas {
+        timeout(TIMEOUT, async {
+            loop {
+                let response = submit(
+                    follower.address,
+                    op,
+                    json!({"action":"apply","expectedRevision":expected}),
+                )
+                .await
+                .unwrap();
+                let status = response.status();
+                let address = response.headers().get("canaveral-leader").cloned();
+                let problem: Value = response.json().await.unwrap();
+                assert_eq!(status, 503, "{problem}");
+                match problem["code"].as_str().unwrap() {
+                    "control_leader_required" => {
+                        assert_eq!(
+                            address.unwrap().to_str().unwrap(),
+                            leader.address.to_string()
+                        );
+                        break;
+                    }
+                    "control_quorum_unavailable" => {
+                        tokio::time::sleep(Duration::from_millis(100)).await
+                    }
+                    _ => panic!("unexpected follower response {problem}"),
+                }
+            }
+        })
+        .await
+        .expect("follower did not verify the leader");
+        let organisation = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let member = Uuid::new_v4();
+        let create = |addr| {
+            client
+                .put(format!("http://{addr}/api/v1/organisations/{organisation}"))
+                .bearer_auth(token)
+                .header("Operation-Id", operation.to_string())
+                .json(
+                    &json!({"name":"A forwarded organisation","firstOwnerId":member,"setup":null}),
+                )
+                .send()
+        };
+        let applied = create(follower.address).await.unwrap();
+        assert_eq!(applied.status(), 201, "{}", applied.text().await.unwrap());
+        drop(applied);
+        let replay = create(leader.address).await.unwrap();
+        assert_eq!(replay.status(), 201, "{}", replay.text().await.unwrap());
+    }
+    if seed & 2 != 0 {
+        replicas.swap(0, 1);
+    }
+    let (mut second, second_raft, second_enrolment) = replicas.pop().unwrap();
+    let (survivor, _, _) = replicas.pop().unwrap();
+    leader.kill().await;
+    second.kill().await;
+    let unavailable = submit(
+        survivor.address,
+        op,
+        json!({"action":"apply","expectedRevision":expected}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unavailable.status(), 503);
+    assert_eq!(
+        unavailable.json::<Value>().await.unwrap()["code"],
+        "control_quorum_unavailable"
+    );
+    let host = &hosts[if seed & 2 != 0 { 0 } else { 1 }];
+    second = Daemon::from_child(start(
+        host,
+        second.address.port(),
+        second_raft,
+        second_enrolment,
+    ))
+    .await;
+    timeout(TIMEOUT, async {
+        loop {
+            let response = client
+                .get(format!("{}/api/v1/installation", survivor.origin()))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            if response.status() == 200 {
+                break;
+            }
+            assert_eq!(response.status(), 503, "{}", response.text().await.unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("restarting the second voter did not restore quorum");
+    second.stop("-TERM").await;
+    survivor.stop("-TERM").await;
+    eprintln!(
+        "three-daemon growth and quorum fencing: {:?}",
+        started.elapsed()
+    );
+}
+
 // Runs only while the control daemon is stopped.
 async fn open_fixture_replica(control: &WorkingDirectory) -> canaveral_store::SqliteStore {
     use canaveral_store::{
@@ -922,13 +1259,11 @@ async fn open_fixture_replica(control: &WorkingDirectory) -> canaveral_store::Sq
     let transport = MemoryNetwork::new(0, std::sync::Arc::new(TokioClock))
         .attach(PeerIdentity::from_marker(local, 1))
         .unwrap();
-    let store = SqliteStore::open_replicated(
-        path.join("store/state.sqlite3"),
-        local,
-        ReplicationOptions::new(transport),
-    )
-    .await
-    .unwrap();
+    let mut options = ReplicationOptions::new(transport);
+    options.membership_domain_effect = Some(std::sync::Arc::new(canaverald::ControlDomainEffect));
+    let store = SqliteStore::open_replicated(path.join("store/state.sqlite3"), local, options)
+        .await
+        .unwrap();
     timeout(TIMEOUT, async {
         loop {
             if store
@@ -1373,6 +1708,19 @@ async fn enrolment_configuration_rejects_bad_intervals() {
 #[tokio::test]
 async fn enrolment_advertisement_requires_a_concrete_address() {
     let work = WorkingDirectory::new();
+    let result = timeout(
+        TIMEOUT,
+        Daemon::command(&work, 0)
+            .args(["--api-advertise", "127.0.0.1:0"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains(
+        "advertised API address requires a control listener and a concrete address and port"
+    ));
     for (advertise, bind) in [
         ("127.0.0.1:1000", None),
         ("127.0.0.1:0", Some("127.0.0.1:0")),
