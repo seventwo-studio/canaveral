@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, swiftTestNames } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, rustMembers, swiftTestNames } from './check-coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
   const inventory = [
@@ -107,4 +107,19 @@ test('platform inventory must run in its job and rejects missing tests there', (
   assert.throws(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }), /Unknown or ignored test http::verified/);
   suite.tests.add('http::verified');
   assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }));
+});
+
+test('supervisor registration derives the Rust surface and requires mapped proofs', async () => {
+  const { derive } = await import('./supervisor.coverage.mjs');
+  const sources = {};
+  derive((kind, names) => {
+    sources[kind] = names.map(name => `${kind}:${name}`);
+  }, rustMembers);
+  assert.ok(sources['supervisor-command'].includes('supervisor-command:Arm'));
+  assert.ok(sources['supervisor-outcome'].includes('supervisor-outcome:DriverTimedOut'));
+  assert.ok(sources['supervisor-record-error'].includes('supervisor-record-error:UnsupportedVersion'));
+  assert.ok(sources.trait.includes('trait:SupervisorStore.load'));
+  const data = fixture();
+  data.sources = { ...data.sources, ...sources };
+  assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
 });
