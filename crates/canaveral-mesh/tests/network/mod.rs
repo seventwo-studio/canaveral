@@ -412,6 +412,9 @@ fn relay_binds_pair_revision_and_source_and_drops_on_lease_expiry() {
     mesh.apply(plan(1, [a.clone(), b.clone()])).unwrap();
     mesh.set_gate(Some(gate(1, 20))).unwrap();
     let pair = Pair::new(a.identity, b.identity).unwrap();
+    assert_eq!(Pair::new(b.identity, a.identity), Some(pair));
+    assert_eq!(pair.peers(), [a.identity, b.identity]);
+    assert_eq!(Pair::new(a.identity, a.identity), None);
     let registration = Registration {
         scope: scope(),
         relay: id(3),
@@ -423,6 +426,14 @@ fn relay_binds_pair_revision_and_source_and_drops_on_lease_expiry() {
         deadline: seconds(45),
     };
     let mut relay = Relay::new(Authority, RelayLimits::default());
+    let exceeds_ttl = Registration {
+        deadline: MAX_REGISTRATION_TTL + seconds(1),
+        ..registration
+    };
+    assert!(matches!(
+        relay.register(&mut mesh, exceeds_ttl, &exceeds_ttl),
+        Err(RelayError::InvalidRegistration)
+    ));
     let foreign_relay = Registration {
         relay: id(4),
         ..registration
@@ -453,6 +464,17 @@ fn relay_binds_pair_revision_and_source_and_drops_on_lease_expiry() {
     assert!(!relay
         .forward(&mut mesh, address(4), address(1), b"wrong listener")
         .unwrap());
+    for payload in [&[][..], &[0; MAX_DATAGRAM_BYTES + 1][..]] {
+        assert!(!relay
+            .forward(&mut mesh, address(3), address(1), payload)
+            .unwrap());
+    }
+    assert!(wire.take_relay().is_none());
+    let maximum = [0; MAX_DATAGRAM_BYTES];
+    assert!(relay
+        .forward(&mut mesh, address(3), address(1), &maximum)
+        .unwrap());
+    assert_eq!(wire.take_relay().unwrap().payload, maximum);
     let data = b"ciphertext";
     assert!(relay
         .forward(&mut mesh, address(3), address(1), data)

@@ -796,5 +796,5 @@ fn addresses(index: u32) -> io::Result<BTreeSet<IpAddr>> {
     Ok(addresses)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "linux-wire-tests"))]
 mod qualification;

@@ -2,6 +2,10 @@
 # Runs only in two disposable namespaces. The adapter itself invokes no tools.
 set -euo pipefail
 
+if [[ $# == 0 ]]; then
+  artifacts=$(cargo test -p canaveral-mesh --lib --features linux-wire-tests --locked --no-run --message-format=json)
+  set -- "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "canaveral_mesh" and .profile.test) | .executable' <<<"$artifacts")"
+fi
 if [[ $# != 1 || ! -x $1 ]]; then
   echo "usage: sudo bash script/test_mesh_linux.sh /absolute/path/to/canaveral_mesh_unit_test" >&2
   exit 2
@@ -232,6 +236,7 @@ echo "ASSERT two peers exchange encrypted overlay traffic"
 command_to 1 'gate 1 60000' '^OK gate '
 expect_ping "$a" 10.123.42.2
 expect_ping "$b" 10.123.42.1
+command_to 1 'stats 2' '^OK stats$'
 command_to 1 'capture' '^OK capture$'
 grep '^NETLINK_FIXTURE ' "$scratch/1.log"
 
@@ -278,11 +283,15 @@ wire_capture() {
 
 echo "ASSERT local UDP relay egress crosses the boundary"
 command_to 1 'gate 5 60000' '^OK gate '
+command_to 1 'bind-relay' '^OK bind-relay$'
+ip netns exec "$b" bash -c 'printf "%s" "relay receive fixture" > /dev/udp/198.18.123.1/4505'
+command_to 1 'receive-relay' '^OK receive-relay$'
 wire_capture "$scratch/relay.log"
 command_to 1 'relay 2 3 5000' '^OK relay$'
 wait "$capture"
 capture=
 grep -q '1 packet captured' "$scratch/relay.log"
+command_to 1 'revoke-relay' '^OK revoke-relay$'
 
 echo "ASSERT netem-queued relay packet cannot leave after the grant expires"
 ip netns exec "$a" tc qdisc add dev g-in root netem delay 3500ms

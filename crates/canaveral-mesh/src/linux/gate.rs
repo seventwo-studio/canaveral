@@ -277,6 +277,16 @@ impl KernelGate {
         }
     }
 
+    #[cfg(all(test, feature = "linux-wire-tests"))]
+    pub(super) fn has_relay_permit(&self, mark: u32) -> io::Result<bool> {
+        let mut bytes = [0; RELAY_LEN];
+        match map_bytes(MAP_LOOKUP, &self.relay_map, mark, bytes.as_mut_ptr()) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn clear_relay(&self) -> io::Result<()> {
         for _ in 0..=MAX_REGISTRATIONS {
             let mut first = 0u32;
@@ -461,7 +471,7 @@ fn descriptor(command: u32, attributes: &mut [u8]) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "linux-wire-tests"))]
 pub(super) fn probe_tcx(index: u32, attach_type: u32) -> io::Result<()> {
     let program = context(
         load(&program::deny(), attach_type),

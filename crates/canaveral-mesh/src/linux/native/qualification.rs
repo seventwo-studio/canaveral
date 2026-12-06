@@ -124,6 +124,7 @@ fn linux_wire_fixture() {
     };
     assert!(std::env::var_os("MESH_EXPECT_FOREIGN").is_none());
     let clock = LinuxClock::open().unwrap();
+    assert_eq!(clock.boot_id(), LinuxClock::open().unwrap().boot_id());
     let journal = dir.join("journal");
     let mut mesh = Mesh::new(
         adapter,
@@ -209,6 +210,52 @@ fn linux_wire_fixture() {
                 }))
                 .unwrap();
                 println!("OK gate {}", deadline.as_millis());
+            }
+            ["stats", remote] => {
+                let stats = mesh
+                    .peer_stats(Uuid::from_u128(remote.parse().unwrap()))
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    stats.received_bytes > 0
+                        && stats.sent_bytes > 0
+                        && stats.last_handshake.is_some()
+                );
+                println!("OK stats");
+            }
+            ["bind-relay"] => {
+                mesh.adapter
+                    .bind_relay(SocketAddr::from(([198, 18, 123, node], 4505)))
+                    .unwrap();
+                println!("OK bind-relay");
+            }
+            ["receive-relay"] => {
+                let listener = SocketAddr::from(([198, 18, 123, node], 4505));
+                let mut bytes = [0; crate::MAX_DATAGRAM_BYTES + 1];
+                let deadline = clock.now() + Duration::from_secs(2);
+                loop {
+                    if let Some((length, source)) =
+                        mesh.adapter.receive_relay(listener, &mut bytes).unwrap()
+                    {
+                        assert_eq!(source.ip(), IpAddr::from([198, 18, 123, 2]));
+                        assert_eq!(&bytes[..length], b"relay receive fixture");
+                        break;
+                    }
+                    assert!(
+                        clock.now() < deadline,
+                        "relay listener did not receive UDP fixture"
+                    );
+                    std::thread::yield_now();
+                }
+                println!("OK receive-relay");
+            }
+            ["revoke-relay"] => {
+                let listener = SocketAddr::from(([198, 18, 123, node], 4505));
+                let (pair, mark, ..) = mesh.adapter.relay_sockets[&listener].permit.unwrap();
+                assert!(mesh.adapter.gate.has_relay_permit(mark).unwrap());
+                mesh.adapter.revoke_relay(pair).unwrap();
+                assert!(!mesh.adapter.gate.has_relay_permit(mark).unwrap());
+                println!("OK revoke-relay");
             }
             ["relay", first, second, ttl] => {
                 let identity = |raw: &str| {

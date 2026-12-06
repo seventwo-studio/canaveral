@@ -248,7 +248,7 @@ TLS lane owns that restriction, proof of identity, lease validation and
 admission to that separate traffic path.
 
 Portable tests exercise revision, identity, path and gate decisions and an
-in-memory wire. The required `Rust execution` matrix in `validate.yaml` runs
+in-memory wire. The required `core/mesh-control` matrix in `core.yaml` runs
 the mesh crate's unit tests and seeded integration tests on Ubuntu 24.04,
 macOS 15 and Windows Server 2025 on every pull request. Adapters and real
 machines must establish all of the following before claiming native enforcement.
@@ -344,7 +344,7 @@ and the same script available to operators. It checks WireGuard and TCX
 availability, first-grant and revision fencing, traffic exchange, removal
 and rotation, native prefix mismatch, a stopped and killed daemon, restart,
 relayed UDP, a delayed packet held with netem, foreign-interface ownership
-and uninstall. The ordinary Rust matrix also runs the pure netlink codec
+and uninstall. The required mesh-control matrix also runs the pure netlink codec
 and instruction tests on Ubuntu, macOS and Windows. The hosted runner
 cannot establish physical suspend behavior or downstream NIC buffering.
 For trial 3, put an authorized physical Linux test node to sleep with

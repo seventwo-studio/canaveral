@@ -181,6 +181,7 @@ fn cuts_active_flow_and_backlog_on_removal() {
     assert!(!wire.release_overlay(buffered));
     assert!(!wire.release_overlay(packet(leaving.identity, 2)));
     assert!(wire.release_overlay(packet(remaining.identity, 2)));
+    assert!(mesh.peer(leaving.identity.node).is_none());
     assert!(mesh.peer_stats(leaving.identity.node).unwrap().is_none());
 }
 
