@@ -1248,7 +1248,6 @@ async fn receipt_isolation() {
 async fn revoke_during_watch() {
     let f = Fixture::build().await;
     let server = f.serve().await;
-    let owner = f.auth("organisation_owner");
     let project_owner = f.auth("project_owner");
     let member = f.auth("member");
     let path = watch_path("project", &f);
@@ -1258,16 +1257,6 @@ async fn revoke_during_watch() {
         .send(Method::DELETE, "/auth/sessions/current", member, None, None)
         .await
         .assert_status(204);
-    server
-        .send(
-            Method::PATCH,
-            &f.project_path(),
-            owner,
-            Some(json!({"name": "Changed"})),
-            Some(1),
-        )
-        .await
-        .assert_status(200);
     revoked(&mut session_watch).await;
 
     let mut grant_watch = server.watch(&path, f.auth("viewer")).await;
@@ -1277,16 +1266,6 @@ async fn revoke_during_watch() {
         .send(Method::DELETE, &member_path, project_owner, None, Some(1))
         .await
         .assert_status(204);
-    server
-        .send(
-            Method::PATCH,
-            &f.project_path(),
-            owner,
-            Some(json!({"name": "Changed again"})),
-            Some(2),
-        )
-        .await
-        .assert_status(200);
     revoked(&mut grant_watch).await;
 
     let mut key_watch = server.watch(&path, f.auth("project_key")).await;
@@ -1472,7 +1451,7 @@ async fn signin_rate_limit() {
         .send_id(Method::PUT, &path, &auth, body, None, operation)
         .await;
     replay.code(ErrorCode::AlreadyExists);
-    for _ in 2..5 {
+    for _ in 0..5 {
         server
             .send(
                 Method::PUT,
@@ -1495,7 +1474,7 @@ async fn signin_rate_limit() {
         .await;
     result.code(ErrorCode::RateLimited);
     assert_eq!(result.headers["retry-after"], "60");
-    for _ in 6..30 {
+    for _ in 8..30 {
         server
             .send(
                 Method::PUT,
@@ -2360,6 +2339,16 @@ async fn watch_refusals_are_bounded_and_identical() {
         .watch("/watch?scope=installation", f.auth("operator"))
         .await;
     assert_eq!(frame(&mut ws).await["type"], "checkpoint");
+    // A full authenticated stream budget still allows a well-formed
+    // anonymous upgrade to receive the required application refusal.
+    server
+        .watch_request("/watch?scope=installation", f.auth("operator"), None)
+        .await
+        .code(ErrorCode::RateLimited);
+    let mut anonymous = server
+        .watch("/watch?scope=installation", &Auth::default())
+        .await;
+    watch_refusal(&mut anonymous, WatchRefusal::Unauthenticated).await;
     drop(ws);
     server.stop().await;
 
@@ -2375,6 +2364,55 @@ async fn watch_refusals_are_bounded_and_identical() {
         .watch("/watch?scope=installation", f.auth("operator"))
         .await;
     watch_refusal(&mut ws, WatchRefusal::StoreUnavailable).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unanswered_watch_pings_release_the_stream_without_store_reads() {
+    use std::sync::atomic::Ordering;
+    let f = Fixture::build().await;
+    let store = observed(&f, false, false);
+    let interval = Duration::from_millis(100);
+    let server = Server::start_with(
+        Arc::clone(&store),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            limits: Limits {
+                watch_streams: 1,
+                watches_per_principal: 1,
+                watch_ping_interval: interval,
+                ..Limits::default()
+            },
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let path = "/watch?scope=installation";
+    let actor = f.auth("operator");
+    let mut idle = server.watch(path, actor).await;
+    assert_eq!(frame(&mut idle).await["type"], "checkpoint");
+    let polls = store.polls.load(Ordering::Relaxed);
+    server
+        .watch_request(path, actor, None)
+        .await
+        .code(ErrorCode::RateLimited);
+    // Keep the original socket open but do not read it, so it cannot pong.
+    tokio::time::sleep(interval * 5).await;
+    assert_eq!(store.polls.load(Ordering::Relaxed), polls);
+    let mut replacement = server.watch(path, actor).await;
+    assert_eq!(frame(&mut replacement).await["type"], "checkpoint");
+    for sequence in [1u64, 2] {
+        let next = tokio::time::timeout(interval * 5, idle.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(next, Some(Ok(Message::Ping(bytes))) if bytes.as_ref() == sequence.to_be_bytes())
+        );
+    }
+    let next = tokio::time::timeout(interval * 5, idle.next())
+        .await
+        .unwrap();
+    assert!(matches!(next, Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 1001));
     server.stop().await;
 }
 
@@ -2452,6 +2490,8 @@ async fn request_deadlines_connection_and_header_limits() {
         watches_per_principal: 2,
         body_timeout: Duration::from_millis(300),
         request_timeout: Duration::from_millis(700),
+        header_timeout: Duration::from_millis(500),
+        ..Limits::default()
     };
     let server = Server::start_with(
         observed(&f, false, true),
@@ -2483,15 +2523,39 @@ async fn request_deadlines_connection_and_header_limits() {
     let first = TcpStream::connect(address).await.unwrap();
     let second = TcpStream::connect(address).await.unwrap();
     let mut denied = TcpStream::connect(address).await.unwrap();
-    let mut probe = [0];
-    let rejected = tokio::time::timeout(Duration::from_secs(2), denied.read(&mut probe))
+    let mut refused = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), denied.read_to_end(&mut refused))
         .await
+        .unwrap()
         .unwrap();
-    assert!(matches!(rejected, Ok(0) | Err(_)));
+    let (headers, body) = std::str::from_utf8(&refused)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap();
+    assert!(headers.starts_with("HTTP/1.1 429"));
+    assert!(headers.contains("Retry-After: 1"));
+    assert!(headers.contains("Connection: close"));
+    assert!(headers.contains("Content-Type: application/problem+json"));
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["code"],
+        "rate_limited"
+    );
     drop(first);
     drop(second);
     drop(denied);
     tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut incomplete = TcpStream::connect(address).await.unwrap();
+    incomplete
+        .write_all(b"GET /api/v1/me HTTP/1.1\r\nHost: ")
+        .await
+        .unwrap();
+    let mut late = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(2), incomplete.read_to_end(&mut late))
+        .await
+        .unwrap();
+    assert!(closed.is_ok() || closed.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset);
+    assert!(late.is_empty());
 
     for headers in [
         "X-Filler: foo\r\n".repeat(65),

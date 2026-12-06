@@ -91,7 +91,7 @@ pub(super) async fn redeem<S: Store>(
     if !state
         .rate
         .lock()
-        .await
+        .map_err(|_| ErrorCode::Internal)?
         .setup(source, std::time::Instant::now())
     {
         return Err(ErrorCode::RateLimited.into());

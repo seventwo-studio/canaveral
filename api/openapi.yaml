@@ -1397,7 +1397,7 @@ paths:
       operationId: signIn
       x-domain-binding: "Mutation::SignIn"
       summary: Sign in using an account ID and password
-      description: Sign-in is rate-limited per account and per source. After a lost response, use a fresh session ID and operation ID to sign in again.
+      description: Failed verifications are limited per account and source prefix. Distributed failures trigger account-wide pacing. After a lost response, use a fresh session ID and operation ID to sign in again.
       x-authorization:
         - action: sign_in
           actors:
@@ -1485,7 +1485,7 @@ paths:
 
         Use scope=installation with no IDs, scope=organisation with organisationId, or scope=project with both IDs. A cursor resumes after the point it represents. With no cursor the server starts at the current checkpoint.
 
-        The server sends only UTF-8 JSON text messages matching WatchMessage in components. The client sends no application frames. A checkpoint may follow an empty batch.
+        The server sends only UTF-8 JSON text messages matching WatchMessage in components. The client sends no application frames. The server sends a ping every 30 seconds by default and closes streams that miss two pongs. A checkpoint may follow an empty batch.
 
         A well-formed upgrade that offers canaveral.watch.v1 and passes the Origin, Host and connection limit checks receives 101. If the server refuses access or cannot serve the stream, it sends exactly one problem frame and then closes:
         - 4401 (unauthenticated) when there is no valid session or credential.
@@ -1493,7 +1493,7 @@ paths:
         - 4409 (cursor_expired) when the cursor expires. This is the only watch cursor expiry signal. Relist and resume from the first page's watchCursor.
         - 1013 (unavailable) when the store is unavailable. Retry with backoff.
 
-        Problem frames never reset client backoff. Invalid upgrades and requests that fail the handshake checks receive a plain HTTP response. Before upgrade, a request exceeding the per-principal stream limit or the total stream or connection limit gets 429 with rate_limited and Retry-After in seconds. No event contains a credential.
+        Problem frames never reset client backoff. Invalid upgrades and requests that fail the handshake checks receive a plain HTTP response. Before upgrade, exceeding the per-principal, total stream or pending authentication limit returns 429 with rate_limited and Retry-After in seconds. At the connection limit a plaintext listener attempts a rate-limited 429 response. TLS listeners and plaintext listeners with an exhausted refusal budget close excess connections without a response. A connection with incomplete headers at the header deadline is closed without a response. No event contains a credential.
       x-authorization:
         - action: watch_installation
           actors:
