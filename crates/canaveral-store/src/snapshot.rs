@@ -838,7 +838,7 @@ async fn builds_above_the_old_snapshot_and_frame_caps() {
         tests::{bootstrap, create},
         SnapshotLimits,
     };
-    use canaveral_domain::{Collection, Object, Organisation, OrganisationState};
+    use canaveral_domain::{Collection, Object, Organisation, OrganisationState, OwnerSetup};
     let dir = tempfile::tempdir().unwrap();
     let store = create(&dir.path().join("store.db")).await;
     bootstrap(&store).await;
@@ -856,6 +856,7 @@ async fn builds_above_the_old_snapshot_and_frame_caps() {
                 version: 1,
                 member_count: 0,
                 project_count: 0,
+                owner_setup: OwnerSetup::Complete,
             };
             for id in 1..=16 {
                 organisation.id = Uuid::from_u128(id);

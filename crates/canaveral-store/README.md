@@ -25,14 +25,20 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 
 ## Disk format
 
-The SQLite application ID identifies Canaveral. Corrupt databases, newer
-schemas and unknown Raft formats are refused. If upgrading a Phase 0 schema 2
-store, **back up first**. The migration is one-way. Schema 3 keeps epoch 1 and
-adds snapshot storage. Schema 4 adds the bootstrap flag and snapshot size.
-A schema 2 binary refuses the upgraded database with `store schema 4 is
-newer than supported schema 2`. The log and vote use Openraft's serialization
-under the exact version pin.
-Changing the pin requires a checked migration and a bump to `raft_format`.
+The SQLite application ID identifies Canaveral. The store refuses corrupt
+databases, newer schemas and unknown Raft formats. Before upgrading a
+Phase 0 schema 2 store with Raft format 2, **back up first**. The migration is
+one-way. Schema 3 keeps epoch 1 and adds snapshot storage. Schema 4 adds the
+bootstrap flag and snapshot size. A schema 2 binary refuses the upgraded
+database with `store schema 4 is newer than supported schema 2`.
+
+Schema 2 adds the `raft_format` field. Format 2 adds the first-owner setup
+state to organisation records and their persisted outcomes and changes.
+The store refuses format 1 and unversioned prototype stores because they
+may carry old domain commands and voter shapes. Voter data carries the node
+ID and an optional address list. The log and vote use Openraft's
+serialization under the exact version pin. Changing the pin requires a
+checked migration of persisted values and a bump to `raft_format`.
 
 | Table | Contents |
 | --- | --- |
@@ -43,8 +49,11 @@ Changing the pin requires a checked migration and a bump to `raft_format`.
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
 | `changes`, `change_bounds` | Retained change records, floor and latest cursor |
 
-Collection queries match the complete encoded scope and page over UUID bytes.
-Change reads order integer cursors. Pruning deletes rows inside apply and
+Exact record lookups and pruning use the complete encoded key. Collection
+queries match the complete encoded scope and page over UUID bytes. Retained
+changes page over integer cursors.
+
+Pruning deletes the row inside the apply transaction. SQLite
 `secure_delete=ON` scrubs deleted content from ordinary table pages.
 Older WAL frames may retain prior page images until checkpoint and reuse.
 
