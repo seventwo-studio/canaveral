@@ -127,6 +127,10 @@ function deriveCapabilities(contract, cli) {
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
   add('cli', cli);
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
+  add('limit', ['api/capabilities.rs', 'capability_host.rs'].flatMap(file =>
+    [...read(`${daemon}/${file}`).matchAll(/^const (MAX_LEASE_CLAIM_ATTEMPTS|MAX_CAPABILITY_\w+_PER_\w+):/gm)]
+      .map(match => match[1]),
+  ));
   add('config-limit', configLimits());
   const snakeCase = name => name.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
   add('capability-operation',

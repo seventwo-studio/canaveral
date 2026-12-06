@@ -1487,6 +1487,39 @@ coverage:
       - job: core/foundation
         tests:
           - http::capability_routes::claim_retry_after_timeout_and_concurrent_retries_rotate
+          - http::capability_routes::refused_owner_claim_before_admission_stays_refused
+          - http::capability_routes::refused_owner_claim_after_issuance_stays_refused
+  - capabilities:
+      - query:LeaseKeyPrevious
+      - error:lease_key_claim_raced
+      - limit:MAX_LEASE_CLAIM_ATTEMPTS
+      - feature:lease-claim-compare-and-set
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::lease_claim_ordering_and_stale_preconditions
+          - http::capability_routes::claims_reread_and_bound_reproposals
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - feature:capability-claim-clock-gate
+      - feature:capability-clock-resume-gap
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::claim_refuses_stalled_clock
+          - canaverald::capability_host::heartbeat_tests::clock_requires_two_samples_after_monotonic_or_wall_gap
+  - capabilities:
+      - limit:MAX_CAPABILITY_SOCKETS_PER_ORGANISATION
+      - limit:MAX_CAPABILITY_SESSIONS_PER_ORGANISATION
+      - limit:MAX_CAPABILITY_ADVERTISEMENTS_PER_LEASE
+      - feature:capability-local-incarnation-unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::capabilities::tests::socket_limits_are_global_per_organisation_and_per_lease
+          - canaverald::capability_host::tests::one_channel_per_lease_and_session_admission_is_bounded
+          - canaverald::capability_host::heartbeat_tests::advertisement_admission_releases_a_cancelled_request
+          - http::capability_routes::changed_local_incarnation_is_unavailable
   - capabilities:
       - feature:capability-socket-bounds-and-disconnect
       - feature:capability-socket-close-codes
@@ -1494,7 +1527,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaverald::api::capabilities::tests::socket_limits_are_global_and_per_lease
+          - canaverald::api::capabilities::tests::socket_limits_are_global_per_organisation_and_per_lease
           - canaverald::api::capabilities::tests::heartbeat_frames_do_not_extend_socket_idle_and_binary_is_refused
           - http::capability_routes::closing_socket_with_a_pending_call_releases_its_lease_slot
           - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption

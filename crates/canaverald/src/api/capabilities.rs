@@ -20,7 +20,7 @@ use canaveral_agent_protocol::MAX_FRAME_BYTES;
 use canaveral_capability::{Capability, Operation};
 use canaveral_domain::{
     Applied, CommandV2, CredentialKind, ErrorCode, Fingerprint, LeaseScope, Mutation, Problem,
-    Store, Verifier,
+    QueryKind, Store, Verifier, View,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -34,7 +34,9 @@ use tokio::time::{timeout, timeout_at, Instant};
 use uuid::Uuid;
 
 const MAX_CAPABILITY_SOCKETS: usize = 32;
+const MAX_CAPABILITY_SOCKETS_PER_ORGANISATION: usize = MAX_CAPABILITY_SOCKETS / 2;
 const MAX_SOCKETS_PER_LEASE: usize = 4;
+const MAX_LEASE_CLAIM_ATTEMPTS: usize = 3;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(300);
 pub(super) const SOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const SUBPROTOCOL: &str = "canaveral.capability.v1";
@@ -99,34 +101,55 @@ async fn issue<S: Store + 'static>(
     if credentials.cookie {
         auth::origin(headers, &state.config.origin, true)?;
     }
-    state.capability_clock.sample(&*state.store).await?;
     let id = auth::single_header(headers, "operation-id", ErrorCode::InvalidRequest)?
         .and_then(|value| Uuid::parse_str(value).ok())
         .ok_or(ErrorCode::InvalidRequest)?;
     let token = auth::generate(CredentialKind::LeaseKey)?;
     let verifier = auth::token_verifier(CredentialKind::LeaseKey, &token, ErrorCode::Internal)?;
-    let mutation = Mutation::IssueLeaseKey { scope, verifier };
-    // The receipt key binds the authenticated principal. The intent excludes
-    // the fresh verifier so a successful retry can rotate the key.
+    // The receipt binds the request's scope and principal. The generated
+    // verifier and the expected previous digest stay outside the intent hash.
     let intent =
         serde_json::to_vec(&("issue_lease_key", scope)).map_err(|_| ErrorCode::Internal)?;
     let fingerprint = Fingerprint::of(&intent);
-    let result = state
-        .propose(CommandV2 {
-            actor: credentials.actor,
-            at: now(),
-            operation: Some(canaveral_domain::Operation { id, fingerprint }),
-            if_match: None,
-            mutation,
-        })
-        .await;
-    match result {
-        Ok(Applied::Empty) => {
-            Ok((StatusCode::CREATED, Json(json!({ "leaseKey": token }))).into_response())
+    for _ in 0..MAX_LEASE_CLAIM_ATTEMPTS {
+        state.capability_clock.sample(&*state.store).await?;
+        let previous = match state
+            .read(credentials.actor, QueryKind::LeaseKeyPrevious { scope })
+            .await
+        {
+            Ok(view) => match view.value {
+                View::LeaseKeyPrevious(previous) => previous,
+                _ => return Err(ErrorCode::Internal.into()),
+            },
+            // Let replicated apply record the normal refusal for this ID.
+            Err(error) if error.0 == ErrorCode::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let result = state
+            .propose(CommandV2 {
+                actor: credentials.actor,
+                at: now(),
+                operation: Some(canaveral_domain::Operation { id, fingerprint }),
+                if_match: None,
+                mutation: Mutation::IssueLeaseKey {
+                    scope,
+                    previous,
+                    verifier,
+                },
+            })
+            .await;
+        match result {
+            Ok(Applied::Empty) => {
+                return Ok(
+                    (StatusCode::CREATED, Json(json!({ "leaseKey": token }))).into_response()
+                );
+            }
+            Err(error) if error.0 == ErrorCode::LeaseKeyClaimRaced => continue,
+            Err(error) => return Err(error),
+            Ok(_) => return Err(ErrorCode::Internal.into()),
         }
-        Err(error) => Err(error),
-        Ok(_) => Err(ErrorCode::Internal.into()),
     }
+    Err(ErrorCode::LeaseKeyClaimRaced.into())
 }
 
 fn bearer(headers: &HeaderMap) -> ApiResult<Verifier> {
@@ -159,6 +182,15 @@ impl SocketAdmission {
     fn take(self: &Arc<Self>, scope: LeaseScope) -> ApiResult<SocketPermit> {
         let mut sockets = self.0.lock().map_err(|_| ErrorCode::Internal)?;
         if sockets.values().sum::<usize>() >= MAX_CAPABILITY_SOCKETS {
+            return Err(ErrorCode::CapabilityBusy.into());
+        }
+        if sockets
+            .iter()
+            .filter(|(active, _)| active.project.organisation_id == scope.project.organisation_id)
+            .map(|(_, count)| count)
+            .sum::<usize>()
+            >= MAX_CAPABILITY_SOCKETS_PER_ORGANISATION
+        {
             return Err(ErrorCode::CapabilityBusy.into());
         }
         let count = sockets.entry(scope).or_default();
@@ -394,30 +426,39 @@ mod tests {
     use canaveral_domain::ProjectScope;
 
     #[test]
-    fn socket_limits_are_global_and_per_lease() {
+    fn socket_limits_are_global_per_organisation_and_per_lease() {
         let sockets = Arc::new(SocketAdmission::default());
-        let scope = |lease| LeaseScope {
+        let scope = |org, lease| LeaseScope {
             project: ProjectScope {
-                organisation_id: Uuid::from_u128(1),
-                project_id: Uuid::from_u128(2),
+                organisation_id: Uuid::from_u128(org),
+                project_id: Uuid::from_u128(lease + 200),
             },
-            request_id: Uuid::from_u128(3),
+            request_id: Uuid::from_u128(lease + 100),
             lease_id: Uuid::from_u128(lease),
         };
-        let mut permits: Vec<_> = (0..4).map(|_| sockets.take(scope(1)).unwrap()).collect();
-        assert_eq!(
-            sockets.take(scope(1)).err().unwrap().0,
-            ErrorCode::CapabilityBusy
-        );
+        let mut permits: Vec<_> = (0..4).map(|_| sockets.take(scope(1, 1)).unwrap()).collect();
+        let busy = |scope| {
+            assert_eq!(
+                sockets.take(scope).err().unwrap().0,
+                ErrorCode::CapabilityBusy
+            )
+        };
+        busy(scope(1, 1));
         drop(permits.pop());
-        permits.push(sockets.take(scope(1)).unwrap());
-        for lease in 2..=29 {
-            permits.push(sockets.take(scope(lease)).unwrap());
+        permits.push(sockets.take(scope(1, 1)).unwrap());
+        for lease in 2..=13 {
+            permits.push(sockets.take(scope(1, lease)).unwrap());
         }
-        assert_eq!(
-            sockets.take(scope(30)).err().unwrap().0,
-            ErrorCode::CapabilityBusy
-        );
+        busy(scope(1, 14));
+        permits.push(sockets.take(scope(2, 1)).unwrap());
+        drop(permits.remove(0));
+        permits.push(sockets.take(scope(1, 14)).unwrap());
+        for lease in 2..=16 {
+            permits.push(sockets.take(scope(2, lease)).unwrap());
+        }
+        busy(scope(3, 1));
+        drop(permits.pop());
+        assert!(sockets.take(scope(3, 1)).is_ok());
     }
 
     #[tokio::test(start_paused = true)]

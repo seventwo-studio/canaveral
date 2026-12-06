@@ -642,6 +642,7 @@ pub enum Mutation {
     },
     IssueLeaseKey {
         scope: LeaseScope,
+        previous: Option<Fingerprint>,
         verifier: Verifier,
     },
     ExpireEphemeral {
@@ -796,6 +797,7 @@ errors! {
     EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
     EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
+    LeaseKeyClaimRaced => ("lease_key_claim_raced", 503, "Lease key claim raced with another proposal"),
     LeaseKeyAlreadyIssued => ("lease_key_already_issued", 409, "Lease key already issued"),
     CapabilityNotFound => ("capability_not_found", 404, "Capability resource not found"),
     CapabilityUnsupported => ("capability_unsupported", 422, "Capability operation unsupported"),

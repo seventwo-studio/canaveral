@@ -91,14 +91,34 @@ fn live(
     Ok((request.state, lease))
 }
 
+pub(super) fn previous(
+    reader: &impl Reader,
+    identity: Identity,
+    scope: LeaseScope,
+) -> Decision<Option<Fingerprint>> {
+    let credential = credential(reader, object(scope))?;
+    if Owner::of(identity) != Some(credential.owner) {
+        return Err(ErrorCode::NotFound.into());
+    }
+    Ok(credential
+        .issued
+        .filter(|issued| issued.lease_id == scope.lease_id)
+        .map(verifier_fingerprint))
+}
+
+fn verifier_fingerprint(issued: Issued) -> Fingerprint {
+    Fingerprint::of(issued.verifier.as_bytes())
+}
+
 pub(super) fn issue(
     reader: &impl Reader,
     identity: Identity,
     at: Timestamp,
     scope: LeaseScope,
+    previous: Option<Fingerprint>,
     verifier: Verifier,
 ) -> Decision<Plan> {
-    prepare_issue(reader, identity, at, scope, verifier, false)
+    prepare_issue(reader, identity, at, scope, previous, verifier, false)
 }
 
 pub(super) fn replay(
@@ -106,9 +126,10 @@ pub(super) fn replay(
     identity: Identity,
     at: Timestamp,
     scope: LeaseScope,
+    previous: Option<Fingerprint>,
     verifier: Verifier,
 ) -> Decision<Outcome> {
-    let plan = prepare_issue(tx, identity, at, scope, verifier, true)?;
+    let plan = prepare_issue(tx, identity, at, scope, previous, verifier, true)?;
     for (key, value) in plan.writes {
         tx.put(key, value)?;
     }
@@ -120,6 +141,7 @@ fn prepare_issue(
     identity: Identity,
     at: Timestamp,
     scope: LeaseScope,
+    previous: Option<Fingerprint>,
     verifier: Verifier,
     replay: bool,
 ) -> Decision<Plan> {
@@ -134,6 +156,9 @@ fn prepare_issue(
         Some(_) if !replay => return Err(ErrorCode::LeaseKeyAlreadyIssued.into()),
         None if !replay => {}
         _ => return Err(ErrorCode::NotFound.into()),
+    }
+    if credential.issued.map(verifier_fingerprint) != previous {
+        return Err(ErrorCode::LeaseKeyClaimRaced.into());
     }
     credential.issued = Some(Issued {
         lease_id: scope.lease_id,

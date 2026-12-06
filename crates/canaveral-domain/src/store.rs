@@ -118,6 +118,9 @@ pub enum QueryKind {
     },
     LocalCluster,
     Clock,
+    LeaseKeyPrevious {
+        scope: crate::LeaseScope,
+    },
     LeaseTarget {
         scope: crate::LeaseScope,
         verifier: crate::Verifier,
@@ -181,6 +184,7 @@ pub enum View {
     Me(Me),
     SetupUsable,
     Clock(Timestamp),
+    LeaseKeyPrevious(Option<crate::Fingerprint>),
     LeaseTarget(crate::LeaseTarget),
     LocalCluster {
         installation_id: Uuid,

@@ -70,7 +70,7 @@ impl IntoResponse for ApiError {
             ErrorCode::RateLimited => {
                 headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
             }
-            ErrorCode::CapabilityBusy => {
+            ErrorCode::CapabilityBusy | ErrorCode::LeaseKeyClaimRaced => {
                 headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
             }
             _ => {}

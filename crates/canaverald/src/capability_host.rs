@@ -23,6 +23,8 @@ pub use network::{NetworkEvent, NetworkHandle, NetworkOperation};
 use uuid::Uuid;
 
 pub const MAX_CAPABILITY_SESSIONS: usize = 32;
+const MAX_CAPABILITY_SESSIONS_PER_ORGANISATION: usize = MAX_CAPABILITY_SESSIONS / 2;
+const MAX_CAPABILITY_ADVERTISEMENTS_PER_LEASE: usize = 2;
 pub const CAPABILITY_QUEUE_DEPTH: usize = 8;
 pub const CAPABILITY_SESSION_IDLE: Duration = Duration::from_secs(300);
 pub const CAPABILITY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -140,7 +142,15 @@ impl ClockProgress {
         let View::Clock(at) = value.value else {
             return Err(ErrorCode::Internal);
         };
-        let observed = Observation::now();
+        self.record(at, start, Observation::now())
+    }
+
+    fn record(
+        &self,
+        at: Timestamp,
+        start: Observation,
+        observed: Observation,
+    ) -> CapabilityResult<()> {
         let mut state = self.0.lock().map_err(|_| ErrorCode::Internal)?;
         if state.is_none_or(|(_, previous, _)| start.monotonic >= previous.monotonic) {
             let advanced = state.and_then(|(old, previous, progress)| {
@@ -200,8 +210,8 @@ impl ClockProgress {
 pub(crate) fn check_local(local: Option<NodeActor>, target: LeaseTarget) -> CapabilityResult<()> {
     match local {
         Some(node) if node == target.node => Ok(()),
-        Some(_) => Err(ErrorCode::CapabilityRemote),
-        None => Err(ErrorCode::CapabilityUnavailable),
+        Some(node) if node.node_id != target.node.node_id => Err(ErrorCode::CapabilityRemote),
+        Some(_) | None => Err(ErrorCode::CapabilityUnavailable),
     }
 }
 
@@ -291,6 +301,44 @@ impl Session {
 
 type Sessions = Arc<Mutex<BTreeMap<LeaseScope, Session>>>;
 
+#[derive(Default)]
+struct AdvertisementAdmission(Mutex<BTreeMap<LeaseScope, usize>>);
+
+impl AdvertisementAdmission {
+    fn take(&self, scope: LeaseScope) -> CapabilityResult<AdvertisementPermit<'_>> {
+        let mut pending = self.0.lock().map_err(|_| ErrorCode::Internal)?;
+        let count = pending.entry(scope).or_default();
+        if *count >= MAX_CAPABILITY_ADVERTISEMENTS_PER_LEASE {
+            return Err(ErrorCode::CapabilityBusy);
+        }
+        *count += 1;
+        Ok(AdvertisementPermit {
+            admission: self,
+            scope,
+        })
+    }
+}
+
+struct AdvertisementPermit<'a> {
+    admission: &'a AdvertisementAdmission,
+    scope: LeaseScope,
+}
+
+impl Drop for AdvertisementPermit<'_> {
+    fn drop(&mut self) {
+        use std::collections::btree_map::Entry;
+        if let Ok(mut pending) = self.admission.0.lock() {
+            if let Entry::Occupied(mut count) = pending.entry(self.scope) {
+                if *count.get() == 1 {
+                    count.remove();
+                } else {
+                    *count.get_mut() -= 1;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct LocalCapabilityHop<S> {
     pub store: Arc<S>,
     pub node: Option<NodeActor>,
@@ -299,6 +347,7 @@ pub(crate) struct LocalCapabilityHop<S> {
     pub changes: ChangeSignal,
     pub shutdown: Option<watch::Receiver<()>>,
     sessions: Sessions,
+    advertisements: AdvertisementAdmission,
 }
 
 impl<S: Store + 'static> LocalCapabilityHop<S> {
@@ -318,6 +367,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
             changes,
             shutdown,
             sessions: Arc::default(),
+            advertisements: AdvertisementAdmission::default(),
         }
     }
 
@@ -344,7 +394,13 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
         if channel.is_some() {
             return Err(ErrorCode::CapabilityChannelLost);
         }
-        if sessions.len() >= MAX_CAPABILITY_SESSIONS {
+        if sessions.len() >= MAX_CAPABILITY_SESSIONS
+            || sessions
+                .keys()
+                .filter(|active| active.project.organisation_id == scope.project.organisation_id)
+                .count()
+                >= MAX_CAPABILITY_SESSIONS_PER_ORGANISATION
+        {
             return Err(ErrorCode::CapabilityBusy);
         }
 
@@ -405,6 +461,7 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
 
     fn advertisement(&self, caller: CapabilityCaller) -> CapabilityFuture<'_, TargetAdvertisement> {
         Box::pin(async move {
+            let _permit = self.advertisements.take(caller.target.scope)?;
             self.check(caller).await?;
             let mut session = self.session(caller, None)?;
             let advertisement = session.ready().await?;
@@ -723,12 +780,12 @@ mod tests {
         );
         let kind = CredentialKind::LeaseKey;
         let verifier = kind.verifier(&kind.generate().unwrap()).unwrap();
-        let caller = |id| CapabilityCaller {
+        let caller = |org, id| CapabilityCaller {
             target: LeaseTarget {
                 scope: LeaseScope {
                     project: ProjectScope {
-                        organisation_id: Uuid::from_u128(2),
-                        project_id: Uuid::from_u128(3),
+                        organisation_id: Uuid::from_u128(org),
+                        project_id: Uuid::from_u128(id + 300),
                     },
                     request_id: Uuid::from_u128(id),
                     lease_id: Uuid::from_u128(id + 100),
@@ -740,18 +797,31 @@ mod tests {
             },
             verifier,
         };
-        let first = hop.session(caller(1), None).unwrap().channel;
-        assert_eq!(hop.session(caller(1), None).unwrap().channel, first);
+        let mut session = hop.session(caller(2, 1), None).unwrap();
+        let first = session.channel;
+        assert_eq!(hop.session(caller(2, 1), None).unwrap().channel, first);
         assert!(matches!(
-            hop.session(caller(2), Some(first)),
+            hop.session(caller(2, 2), Some(first)),
             Err(ErrorCode::CapabilityChannelLost)
         ));
-        for id in 2..=MAX_CAPABILITY_SESSIONS as u128 {
-            hop.session(caller(id), None).unwrap();
+        for id in 2..=16 {
+            hop.session(caller(2, id), None).unwrap();
         }
         assert!(matches!(
-            hop.session(caller(50), None),
+            hop.session(caller(2, 17), None),
             Err(ErrorCode::CapabilityBusy)
         ));
+        for id in 1..=16 {
+            hop.session(caller(3, id), None).unwrap();
+        }
+        assert!(matches!(
+            hop.session(caller(4, 1), None),
+            Err(ErrorCode::CapabilityBusy)
+        ));
+        // A completed session must leave the registry before its owner is notified.
+        timeout(Duration::from_secs(2), session.failure())
+            .await
+            .unwrap();
+        assert!(hop.session(caller(2, 17), None).is_ok());
     }
 }

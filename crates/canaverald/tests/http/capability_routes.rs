@@ -84,12 +84,42 @@ fn connector(path: &Path) -> (Arc<Connector>, mpsc::UnboundedReceiver<ExitStatus
     )
 }
 
+struct CapabilityServer {
+    server: Server,
+    clock_stop: Option<oneshot::Sender<()>>,
+    clock_task: Option<JoinHandle<()>>,
+}
+
+impl std::ops::Deref for CapabilityServer {
+    type Target = Server;
+
+    fn deref(&self) -> &Server {
+        &self.server
+    }
+}
+
+impl CapabilityServer {
+    async fn stop_clock(&mut self) {
+        if let Some(stop) = self.clock_stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.clock_task.take() {
+            task.await.unwrap();
+        }
+    }
+
+    async fn stop(mut self) {
+        self.stop_clock().await;
+        self.server.stop().await;
+    }
+}
+
 async fn start(
     store: Arc<MemoryStore>,
     node_id: Uuid,
     connector: Arc<dyn TargetConnector>,
     changes: ChangeSignal,
-) -> Server {
+) -> CapabilityServer {
     start_with_store(store, node_id, connector, changes, Limits::default()).await
 }
 
@@ -99,7 +129,7 @@ async fn start_with_store<S: Store + 'static>(
     connector: Arc<dyn TargetConnector>,
     changes: ChangeSignal,
     limits: Limits,
-) -> Server {
+) -> CapabilityServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let config = ApiConfig {
@@ -122,7 +152,6 @@ async fn start_with_store<S: Store + 'static>(
     )
     .await
     .unwrap();
-    advance_clock(&*store).await;
     let (shutdown, stop) = oneshot::channel();
     let task = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -133,23 +162,47 @@ async fn start_with_store<S: Store + 'static>(
             .await
             .unwrap();
     });
-    Server {
-        base,
-        client: Client::builder().no_proxy().timeout(WAIT).build().unwrap(),
-        shutdown: Some(shutdown),
-        task,
+    keep_clock(
+        Server {
+            base,
+            client: Client::builder().no_proxy().timeout(WAIT).build().unwrap(),
+            shutdown: Some(shutdown),
+            task,
+        },
+        store,
+    )
+    .await
+}
+
+async fn keep_clock<S: Store + 'static>(server: Server, store: Arc<S>) -> CapabilityServer {
+    advance_clock(&*store).await;
+    let (clock_stop, mut stop_clock) = oneshot::channel();
+    let clock_task = tokio::spawn(async move {
+        let cadence = Duration::from_secs(1);
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_clock => break,
+                _ = ticks.tick() => advance_clock(&*store).await,
+            }
+        }
+    });
+    CapabilityServer {
+        server,
+        clock_stop: Some(clock_stop),
+        clock_task: Some(clock_task),
     }
 }
 
 async fn reserve(f: &Fixture, request: u128, lease: u128, cpu: u64) -> (String, EphemeralLease) {
-    let node = NodeActor {
-        node_id: f.node,
-        incarnation: 1,
-    };
-    let token = f.key.as_str();
-    let key = Actor::ProjectKey(verifier(CredentialKind::ProjectKey, token));
-    let request_id = id(request);
-    let lease_id = id(lease);
+    submit_lease(f, id(request), cpu).await;
+    ready_lease(f, id(request), id(lease)).await
+}
+
+async fn submit_lease(f: &Fixture, request_id: Uuid, cpu: u64) {
+    let key = Actor::ProjectKey(verifier(CredentialKind::ProjectKey, &f.key));
     let mut spec = ephemeral_spec();
     spec.resources.cpu_millicores = cpu;
     proposal(
@@ -164,6 +217,13 @@ async fn reserve(f: &Fixture, request: u128, lease: u128, cpu: u64) -> (String, 
         time(),
     )
     .await;
+}
+
+async fn ready_lease(f: &Fixture, request_id: Uuid, lease_id: Uuid) -> (String, EphemeralLease) {
+    let node = NodeActor {
+        node_id: f.node,
+        incarnation: 1,
+    };
     let View::EphemeralAdmission(Some(expected)) =
         f.s.read(Query {
             actor: Actor::Node(node),
@@ -507,11 +567,13 @@ async fn lease_keys_are_one_time_and_conceal_other_scopes() {
     seed_ephemeral_matrix(&f, "submitEphemeral").await;
     let (path, first) = reserve(&f, 970, 971, 1).await;
     let (second, _) = reserve(&f, 972, 973, 1).await;
-    let server = f.serve().await;
+    let mut server = keep_clock(f.serve().await, f.s.clone()).await;
     server
         .send(Method::GET, "/installation", f.auth("operator"), None, None)
         .await
         .assert_status(200);
+    // The production router is started by the server task. Establish
+    // progress after its initial sample before exercising the key routes.
     advance_clock(&*f.s).await;
     let ad = format!("{path}/capabilities");
     let issue_path = format!("{path}/key");
@@ -586,6 +648,7 @@ async fn lease_keys_are_one_time_and_conceal_other_scopes() {
         .await
         .code(ErrorCode::CapabilityUnavailable);
     let root = tempfile::tempdir().unwrap();
+    server.stop_clock().await;
     let without_clock = Server::start_with(
         Arc::new(ObservedStore::new(&f)),
         ListenConfig {
@@ -741,7 +804,6 @@ async fn interrupted_transfer_and_terminal_resume_and_restart() {
     );
     for second in 1..=31 {
         heartbeat.tick().await;
-        advance_clock(&*f.s).await;
         if second % 10 == 1 {
             assert_eq!(target(&server, &path, &key).await.channel, h.ad.channel);
         }
@@ -961,7 +1023,7 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
         let (requested, mut requests) = mpsc::unbounded_channel();
         let changes = ChangeSignal::default();
         let tasks = Arc::new(Mutex::new(Vec::new()));
-        let server = start(
+        let mut server = start(
             f.s.clone(),
             f.node,
             Arc::new(FixturePeer {
@@ -993,7 +1055,7 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
             Some(lease.id)
         );
 
-        revoke(end, &f, &server, &lease, 950).await;
+        revoke(end, &f, &mut server, &lease, 950).await;
         let response = ws_frame(&mut socket).await;
         let (error, close, admission) = if matches!(end, End::StopClock) {
             (
@@ -1022,7 +1084,13 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
     }
 }
 
-async fn revoke(end: End, f: &Fixture, server: &Server, lease: &EphemeralLease, request: u128) {
+async fn revoke(
+    end: End,
+    f: &Fixture,
+    server: &mut CapabilityServer,
+    lease: &EphemeralLease,
+    request: u128,
+) {
     match end {
         End::Release => {
             let path = format!(
@@ -1105,7 +1173,7 @@ async fn revoke(end: End, f: &Fixture, server: &Server, lease: &EphemeralLease, 
             )
             .await;
         }
-        End::StopClock => {}
+        End::StopClock => server.stop_clock().await,
     }
 }
 
@@ -1352,20 +1420,6 @@ async fn claim_retry_after_timeout_and_concurrent_retries_rotate() {
         .send(Method::PUT, &issue, &owner, None, None)
         .await
         .code(ErrorCode::LeaseKeyAlreadyIssued);
-    let refusal = Uuid::new_v4();
-    for _ in 0..2 {
-        server
-            .send_id(
-                Method::PUT,
-                &issue,
-                f.auth("project_owner"),
-                None,
-                None,
-                refusal,
-            )
-            .await
-            .code(ErrorCode::NotFound);
-    }
     drop(previous);
     server.stop().await;
 }
@@ -1955,7 +2009,7 @@ async fn network_streams_end_on_live_revocation() {
         });
         let root = tempfile::tempdir().unwrap();
         let (connector, mut exits) = connector(root.path());
-        let server = start_with_store(
+        let mut server = start_with_store(
             store.clone(),
             f.node,
             connector,
@@ -1982,7 +2036,7 @@ async fn network_streams_end_on_live_revocation() {
         };
         assert_eq!(refused.status(), 429);
         if let Some(end) = case {
-            revoke(end, &f, &server, &lease, 1620).await;
+            revoke(end, &f, &mut server, &lease, 1620).await;
         } else {
             store
                 .replaced
@@ -2101,4 +2155,283 @@ async fn network_channel_loss_is_explicit_and_closes_the_socket() {
         .unwrap()
         .unwrap()
         .success());
+}
+
+fn claim_key(reply: &Reply) -> Auth {
+    reply.assert_status(201);
+    Auth(Some(format!(
+        "LeaseKey {}",
+        reply.json()["leaseKey"].as_str().unwrap()
+    )))
+}
+
+#[tokio::test]
+async fn refused_owner_claim_before_admission_stays_refused() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (request, lease) = (id(1700), id(1701));
+    submit_lease(&f, request, 1).await;
+    let root = tempfile::tempdir().unwrap();
+    let (fixture_connector, _) = connector(root.path());
+    let server = start(
+        f.s.clone(),
+        f.node,
+        fixture_connector,
+        ChangeSignal::default(),
+    )
+    .await;
+    let base = format!(
+        "{}/ephemeral-requests/{request}/leases/{lease}",
+        f.project_path()
+    );
+    let path = format!("{base}/key");
+    let ad = format!("{base}/capabilities");
+    let owner = Auth::key(&f.key);
+    let send = |operation| server.send_id(Method::PUT, &path, &owner, None, None, operation);
+    let early = id(1702);
+    // Admission has not issued a lease yet, but this is the request's owner.
+    send(early).await.code(ErrorCode::NotFound);
+    let (ready, _) = ready_lease(&f, request, lease).await;
+    assert_eq!(ready, base);
+    send(early).await.code(ErrorCode::NotFound);
+
+    let current = claim_key(&send(id(1703)).await);
+    // A replay of this previously refused ID would now find a live key for
+    // the same owner. It must keep its refusal and leave that key alone.
+    send(early).await.code(ErrorCode::NotFound);
+    server
+        .send(Method::GET, &ad, &current, None, None)
+        .await
+        .assert_status(200);
+    timeout(WAIT, server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn refused_owner_claim_after_issuance_stays_refused() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (base, _) = reserve(&f, 1705, 1706, 1).await;
+    let root = tempfile::tempdir().unwrap();
+    let (fixture_connector, _) = connector(root.path());
+    let server = start(
+        f.s.clone(),
+        f.node,
+        fixture_connector,
+        ChangeSignal::default(),
+    )
+    .await;
+    let path = format!("{base}/key");
+    let ad = format!("{base}/capabilities");
+    let owner = Auth::key(&f.key);
+    let send = |operation| server.send_id(Method::PUT, &path, &owner, None, None, operation);
+    let issued = id(1707);
+    let original = claim_key(&send(issued).await);
+    let duplicate = id(1708);
+    send(duplicate).await.code(ErrorCode::LeaseKeyAlreadyIssued);
+    let latest = claim_key(&send(issued).await);
+    server
+        .send(Method::GET, &ad, &original, None, None)
+        .await
+        .code(ErrorCode::NotFound);
+    send(duplicate).await.code(ErrorCode::LeaseKeyAlreadyIssued);
+    server
+        .send(Method::GET, &ad, &latest, None, None)
+        .await
+        .assert_status(200);
+    timeout(WAIT, server.stop()).await.unwrap();
+}
+
+struct ClaimRaces {
+    inner: Arc<MemoryStore>,
+    reads: std::sync::atomic::AtomicUsize,
+    proposals: std::sync::atomic::AtomicUsize,
+    races: std::sync::atomic::AtomicUsize,
+}
+
+impl Store for ClaimRaces {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        self.inner.ephemeral_clock_available().await
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        if matches!(query.kind, QueryKind::LeaseKeyPrevious { .. }) {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.read(query).await
+    }
+
+    async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        let Command::V2(proposal) = &command;
+        if let Mutation::IssueLeaseKey {
+            scope, previous, ..
+        } = proposal.mutation
+        {
+            use std::sync::atomic::Ordering;
+            self.proposals.fetch_add(1, Ordering::SeqCst);
+            // Apply a competing command with the same receipt and previous digest.
+            if self
+                .races
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                let kind = CredentialKind::LeaseKey;
+                let candidate = kind.verifier(&kind.generate().unwrap()).unwrap();
+                let competing = Command::V2(CommandV2 {
+                    mutation: Mutation::IssueLeaseKey {
+                        scope,
+                        previous,
+                        verifier: candidate,
+                    },
+                    ..proposal.clone()
+                });
+                assert_eq!(self.inner.propose(competing).await?, Applied::Empty.into());
+            }
+        }
+        self.inner.propose(command).await
+    }
+
+    async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
+        self.inner.changes(scope, cursor).await
+    }
+}
+
+#[tokio::test]
+async fn claims_reread_and_bound_reproposals() {
+    use std::sync::atomic::Ordering;
+
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (first, _) = reserve(&f, 1710, 1711, 1).await;
+    let (base, _) = reserve(&f, 1713, 1714, 1).await;
+    let store = Arc::new(ClaimRaces {
+        inner: f.s.clone(),
+        reads: 0.into(),
+        proposals: 0.into(),
+        races: 1.into(),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let (fixture_connector, _) = connector(root.path());
+    let server = start_with_store(
+        store.clone(),
+        f.node,
+        fixture_connector,
+        ChangeSignal::default(),
+        Limits::default(),
+    )
+    .await;
+    let initial = server
+        .send(
+            Method::PUT,
+            &format!("{first}/key"),
+            &Auth::key(&f.key),
+            None,
+            None,
+        )
+        .await;
+    target(&server, &first, &claim_key(&initial)).await;
+    assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(store.proposals.load(Ordering::SeqCst), 2);
+    store.races.store(3, Ordering::SeqCst);
+    let path = format!("{base}/key");
+    let operation = id(1712);
+    let owner = Auth::key(&f.key);
+    let send = || server.send_id(Method::PUT, &path, &owner, None, None, operation);
+    let refused = send().await;
+    refused.code(ErrorCode::LeaseKeyClaimRaced);
+    assert_eq!(refused.headers["retry-after"], "1");
+    assert_eq!(store.reads.load(Ordering::SeqCst), 5);
+    assert_eq!(store.proposals.load(Ordering::SeqCst), 5);
+
+    // A caller can retry the same ID after exhaustion and get the current key.
+    let key = claim_key(&send().await);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 6);
+    assert_eq!(store.proposals.load(Ordering::SeqCst), 6);
+    target(&server, &base, &key).await;
+    timeout(WAIT, server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn claim_refuses_stalled_clock() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (probe, _) = reserve(&f, 1720, 1721, 1).await;
+    let (base, _) = reserve(&f, 1722, 1723, 1).await;
+    let root = tempfile::tempdir().unwrap();
+    let (fixture_connector, _) = connector(root.path());
+    let mut server = start(
+        f.s.clone(),
+        f.node,
+        fixture_connector,
+        ChangeSignal::default(),
+    )
+    .await;
+    let key = claim(&server, &f, &probe).await;
+    server.stop_clock().await;
+    let ad = format!("{probe}/capabilities");
+    timeout(WAIT, async {
+        loop {
+            let reply = server.send(Method::GET, &ad, &key, None, None).await;
+            if reply.status == 503
+                && reply.json()["code"] == ErrorCode::EphemeralClockUnavailable.code()
+            {
+                break;
+            }
+            reply.assert_status(200);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server
+        .send(
+            Method::PUT,
+            &format!("{base}/key"),
+            &Auth::key(&f.key),
+            None,
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    timeout(WAIT, server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn changed_local_incarnation_is_unavailable() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (base, _) = reserve(&f, 1730, 1731, 1).await;
+    let store = Arc::new(IncarnationFixture {
+        inner: f.s.clone(),
+        replaced: true.into(),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let (fixture_connector, _) = connector(root.path());
+    let server = start_with_store(
+        store,
+        f.node,
+        fixture_connector,
+        ChangeSignal::default(),
+        Limits::default(),
+    )
+    .await;
+    let key = claim(&server, &f, &base).await;
+    server
+        .send(
+            Method::GET,
+            &format!("{base}/capabilities"),
+            &key,
+            None,
+            None,
+        )
+        .await
+        .code(ErrorCode::CapabilityUnavailable);
+    let Err(tokio_tungstenite::tungstenite::Error::Http(refused)) =
+        ws_protocol(&server, &base, &key, STREAM_PROTOCOL).await
+    else {
+        panic!("upgrade admitted on stale local incarnation");
+    };
+    assert_eq!(refused.status(), 503);
+    let problem: Value = serde_json::from_slice(refused.body().as_ref().unwrap()).unwrap();
+    assert_eq!(problem["code"], ErrorCode::CapabilityUnavailable.code());
+    timeout(WAIT, server.stop()).await.unwrap();
 }

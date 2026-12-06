@@ -242,10 +242,14 @@ random 32-byte secret encoded as unpadded base64url with the prefix
 `cnv_lease_`. The state machine stores a SHA-256 verifier. The API returns
 a freshly generated key in a `201` response and disables caching. If the
 response is lost, resend the same `Operation-Id`. The retry returns a new
-key and revokes the previous key in the same transaction. If retries
-overlap, only the last committed key is valid. A different ID after
-issuance returns `lease_key_already_issued`. An earlier refusal replays as
-the original refusal. Fingerprint conflicts keep `operation_conflict`.
+key and revokes the previous key in the same transaction. Send one claim
+at a time. The key in the last `201` you received is valid. A timed-out
+proposal already queued for commit can replace only the verifier whose
+digest it read. The API reads again after a race and makes up to three
+attempts per request. On `lease_key_claim_raced`, wait for `Retry-After`
+and retry with the same ID. A different ID after issuance returns
+`lease_key_already_issued`. A refusal recorded in a claim receipt keeps
+that outcome. Fingerprint conflicts keep `operation_conflict`.
 
 Set `Authorization: LeaseKey <key>` for every capability request and
 WebSocket upgrade. Access starts when the environment is ready. The claim
@@ -308,13 +312,18 @@ delivery check live committed state. Sessions also follow committed change
 notifications and check once per second for background state changes.
 New and active sessions require observed progress of the committed clock
 in the last five seconds. The observation bound covers time spent
-suspended. A stalled driver or a sampling gap fails closed until clock
-progress can be observed again.
+suspended. A stalled driver fails closed. After a sampling gap, the clock
+must advance between two fresh samples. A target assigned to the local node's
+new incarnation returns `capability_unavailable` until the daemon uses
+that incarnation. Capped requests receive `capability_busy` and
+`Retry-After`.
 
 | Host bound | Default |
 | --- | --- |
 | Agent sessions and capability WebSockets per daemon | 32 each |
+| Agent sessions and capability WebSockets per organisation on a daemon | 16 each |
 | Capability WebSockets per lease | 4 |
+| Concurrent capability advertisement requests per lease | 2 |
 | In-flight requests and queued calls per lease | 1 and 8 |
 | Queued Network opens and stream commands per lease | 4 and 8 |
 | Host-to-agent terminal reconnect streams per lease | 1 at a time |

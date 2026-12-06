@@ -177,7 +177,8 @@ impl Reply {
                         &value,
                     );
                 } else {
-                    let optional = name == "Set-Cookie"
+                    let optional = spec["required"] == false
+                        || name == "Set-Cookie"
                         || (method == Method::PUT
                             && template == "/organisations/{organisationId}"
                             && name.starts_with("Canaveral-"))

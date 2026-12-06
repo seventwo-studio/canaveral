@@ -288,6 +288,91 @@ async fn poll_revalidates_exact_incarnation_without_a_change_notification() {
     wrong.incarnation += 1;
     assert_eq!(
         check_local(Some(wrong), store.caller.target),
+        Err(ErrorCode::CapabilityUnavailable)
+    );
+    wrong.node_id = Uuid::from_u128(77);
+    assert_eq!(
+        check_local(Some(wrong), store.caller.target),
         Err(ErrorCode::CapabilityRemote)
     );
+}
+
+#[test]
+fn clock_requires_two_samples_after_monotonic_or_wall_gap() {
+    let now = Observation::now();
+    for (monotonic_gap, wall_gap) in [(CLOCK_STALE, Duration::ZERO), (Duration::ZERO, CLOCK_STALE)]
+    {
+        let clock = ClockProgress::default();
+        assert_eq!(
+            clock.record(1, now, now),
+            Err(ErrorCode::EphemeralClockUnavailable)
+        );
+        assert_eq!(clock.record(2, now, now), Ok(()));
+        let resumed = Observation {
+            monotonic: now.monotonic + monotonic_gap,
+            wall: now.wall + wall_gap,
+        };
+        assert_eq!(
+            clock.record(3, resumed, resumed),
+            Err(ErrorCode::EphemeralClockUnavailable),
+            "monotonic gap {monotonic_gap:?}, wall gap {wall_gap:?}"
+        );
+        assert_eq!(
+            clock.record(3, resumed, resumed),
+            Err(ErrorCode::EphemeralClockUnavailable)
+        );
+        assert_eq!(clock.record(4, resumed, resumed), Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn advertisement_admission_releases_a_cancelled_request() {
+    use std::task::Poll;
+
+    struct WaitingConnector;
+
+    impl TargetConnector for WaitingConnector {
+        fn connect(&self, _: LeaseTarget) -> CapabilityFuture<'_, AgentConnection> {
+            Box::pin(pending())
+        }
+    }
+
+    let store = Fixture::new();
+    let clock = Arc::new(ClockProgress::default());
+    let _ = clock.sample(&*store).await;
+    store.logical.store(2, Ordering::SeqCst);
+    assert_eq!(clock.sample(&*store).await, Ok(()));
+    let caller = store.caller;
+    let hop = LocalCapabilityHop::new(
+        store,
+        Some(caller.target.node),
+        clock,
+        Arc::new(WaitingConnector),
+        ChangeSignal::default(),
+        None,
+    );
+    let mut first = hop.advertisement(caller);
+    let mut second = hop.advertisement(caller);
+    std::future::poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(matches!(
+        hop.advertisement(caller).await,
+        Err(ErrorCode::CapabilityBusy)
+    ));
+
+    drop(first);
+    let mut replacement = hop.advertisement(caller);
+    std::future::poll_fn(|cx| {
+        assert!(replacement.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(matches!(
+        hop.advertisement(caller).await,
+        Err(ErrorCode::CapabilityBusy)
+    ));
 }

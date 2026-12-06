@@ -28,9 +28,12 @@ paths:
       summary: Claim the lease key
       description: |
         Only the submitter can claim the key. Retrying a successful claim with the same
-        Operation-Id returns 201 with a fresh key and revokes the previous key. Concurrent
-        claims with that ID leave only the last committed key valid. A different ID after
-        issuance returns lease_key_already_issued. Refused claims replay their refusal.
+        Operation-Id returns 201 with a fresh key and revokes the previous key. Send one
+        claim at a time. The key in the last 201 you received is valid. An earlier timed-out
+        proposal that arrives after its retry cannot revoke that key. If the server cannot
+        settle a race within three attempts, it returns lease_key_claim_raced with
+        Retry-After. Retry with the same Operation-Id. A different ID after issuance returns
+        lease_key_already_issued. A refusal recorded in a claim receipt keeps that outcome.
         A receipt with a conflicting fingerprint returns operation_conflict.
       x-authorization:
         - action: use_ephemeral
@@ -67,7 +70,10 @@ paths:
       operationId: getCapabilities
       x-domain-binding: QueryKind::LeaseTarget
       summary: Discover a lease's target capabilities
-      description: The returned channel identifies the host's session and must accompany every operation.
+      description: |
+        The returned channel identifies the host's session and must accompany every operation.
+        Two advertisement requests per lease may run concurrently. Excess requests return
+        capability_busy with Retry-After.
       x-authorization:
         - action: invoke_capability
           actors: [lease_key]
@@ -2931,7 +2937,12 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: The store or ephemeral clock is unavailable.
+      description: The store, ephemeral clock, or capability session is unavailable, or a lease claim should be retried.
+      headers:
+        Retry-After:
+          description: For lease_key_claim_raced, wait this many seconds and retry using the same Operation-Id.
+          required: false
+          schema: {type: integer, minimum: 1}
       content:
         application/problem+json:
           schema:
@@ -2941,7 +2952,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, ephemeral_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost]
+                    enum: [unavailable, ephemeral_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost, lease_key_claim_raced]
     Problem502:
       description: Target capability I/O failed
       content:
@@ -3500,6 +3511,7 @@ components:
       type: string
       enum:
         - lease_key_already_issued
+        - lease_key_claim_raced
         - capability_not_found
         - capability_unsupported
         - capability_unavailable

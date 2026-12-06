@@ -832,10 +832,18 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                 return Err(StoreError::Corrupt.into());
             };
             if Some(fingerprint) == operation.map(|op| op.fingerprint) {
-                if let (Mutation::IssueLeaseKey { scope, verifier }, Outcome::V1(Applied::Empty)) =
-                    (&command.mutation, &outcome)
+                if let (
+                    Mutation::IssueLeaseKey {
+                        scope,
+                        previous,
+                        verifier,
+                    },
+                    Outcome::V1(Applied::Empty),
+                ) = (&command.mutation, &outcome)
                 {
-                    return lease_key::replay(tx, identity, command.at, *scope, *verifier);
+                    return lease_key::replay(
+                        tx, identity, command.at, *scope, *previous, *verifier,
+                    );
                 }
                 return Ok(outcome);
             }
@@ -857,7 +865,10 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         Some(Outcome::V1(applied)) => Plan::new(applied),
         None => match prepare(tx, identity, command) {
             Ok(plan) => plan,
-            Err(error @ Failure::Rejected(ErrorCode::RateLimited)) => return Err(error),
+            // A stale claim must leave its operation ID available for re-proposal.
+            Err(
+                error @ Failure::Rejected(ErrorCode::RateLimited | ErrorCode::LeaseKeyClaimRaced),
+            ) => return Err(error),
             Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
             Err(error) => return Err(error),
         },
@@ -1122,6 +1133,9 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 Target::Organisation(organisation_id),
             )?;
             View::EphemeralPolicy(ephemeral::ceiling(reader, organisation_id)?)
+        }
+        QueryKind::LeaseKeyPrevious { scope } => {
+            View::LeaseKeyPrevious(lease_key::previous(reader, identity, scope)?)
         }
         QueryKind::LeaseTarget { scope, verifier } => {
             if !matches!(identity, Identity::Internal) {

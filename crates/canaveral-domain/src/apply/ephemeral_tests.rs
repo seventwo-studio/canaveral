@@ -2342,7 +2342,16 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
             lease_id: scope.lease_id,
         },
     );
-    let issue = command(owner, 4, None, Mutation::IssueLeaseKey { scope, verifier });
+    let issue = command(
+        owner,
+        4,
+        None,
+        Mutation::IssueLeaseKey {
+            scope,
+            previous: None,
+            verifier,
+        },
+    );
     assert_eq!(run(&mut tx, issue.clone()), Applied::Empty);
     let mut conflicting = issue;
     conflicting.operation.as_mut().unwrap().fingerprint = Fingerprint::of(b"different intent");
@@ -2483,4 +2492,115 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
     assert_eq!(run(&mut tx, delete), Applied::Empty);
     assert!(object_resource(&tx, project).unwrap().is_none());
     assert_eq!(read(&tx), Err(ErrorCode::NotFound));
+}
+
+#[test]
+fn lease_claim_ordering_and_stale_preconditions() {
+    for retry_first in [false, true] {
+        let (mut tx, _, owner, _) = world();
+        let scope = LeaseScope {
+            project: PROJECT,
+            request_id: id(602),
+            lease_id: id(702),
+        };
+        send(
+            &mut tx,
+            owner,
+            1,
+            10,
+            submit(PROJECT, scope.request_id, spec(950)),
+        );
+        let expected = choose(&tx, 10).unwrap();
+        send(
+            &mut tx,
+            CONTROL_ACTOR,
+            2,
+            10,
+            Mutation::AdmitEphemeral {
+                expected,
+                lease_id: scope.lease_id,
+            },
+        );
+        send(
+            &mut tx,
+            HOST_ACTOR,
+            3,
+            10,
+            Mutation::ReadyEphemeral {
+                project: scope.project,
+                request_id: scope.request_id,
+                lease_id: scope.lease_id,
+            },
+        );
+        let claim = |previous, verifier| {
+            command(
+                owner,
+                4,
+                None,
+                Mutation::IssueLeaseKey {
+                    scope,
+                    previous,
+                    verifier,
+                },
+            )
+        };
+        let observed = |tx: &MemoryTransaction| {
+            read_as(tx, owner, QueryKind::LeaseKeyPrevious { scope }).unwrap()
+        };
+        let check_key = |tx: &MemoryTransaction, verifier| {
+            read_as(
+                tx,
+                Actor::Internal,
+                QueryKind::LeaseTarget { scope, verifier },
+            )
+        };
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(None));
+        assert_eq!(
+            read_as(&tx, Actor::Internal, QueryKind::LeaseKeyPrevious { scope }),
+            Err(ErrorCode::NotFound),
+        );
+
+        let original = verifier(60);
+        let retry = verifier(61);
+        let raced = Applied::Rejected(ErrorCode::LeaseKeyClaimRaced);
+        // A stale precondition before issuance must leave the ID available.
+        assert_eq!(
+            run(
+                &mut tx,
+                claim(Some(Fingerprint::of(original.as_bytes())), original)
+            ),
+            raced,
+        );
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(None));
+
+        let (winner, stale) = if retry_first {
+            (retry, original)
+        } else {
+            (original, retry)
+        };
+        assert_eq!(run(&mut tx, claim(None, winner)), Applied::Empty);
+        let current = Fingerprint::of(winner.as_bytes());
+        assert_eq!(run(&mut tx, claim(None, stale)), raced);
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(Some(current)));
+        assert_eq!(
+            check_key(&tx, winner),
+            Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST }))
+        );
+        assert_eq!(check_key(&tx, stale), Err(ErrorCode::NotFound));
+
+        // In the other order the retry reads the original's committed digest
+        // and can rotate with the same operation ID.
+        if !retry_first {
+            assert_eq!(run(&mut tx, claim(Some(current), retry)), Applied::Empty);
+            assert_eq!(
+                observed(&tx),
+                View::LeaseKeyPrevious(Some(Fingerprint::of(retry.as_bytes())))
+            );
+            assert_eq!(check_key(&tx, original), Err(ErrorCode::NotFound));
+            assert_eq!(
+                check_key(&tx, retry),
+                Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST }))
+            );
+        }
+    }
 }

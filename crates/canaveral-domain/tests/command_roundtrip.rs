@@ -57,6 +57,19 @@ fn samples() -> Golden {
                     request_id: id,
                     lease_id: id,
                 },
+                previous: None,
+                verifier,
+            },
+        ),
+        (
+            Actor::ProjectKey(verifier),
+            Mutation::IssueLeaseKey {
+                scope: LeaseScope {
+                    project,
+                    request_id: id,
+                    lease_id: id,
+                },
+                previous: Some(Fingerprint::of(verifier.as_bytes())),
                 verifier,
             },
         ),

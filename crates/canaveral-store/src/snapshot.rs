@@ -1091,7 +1091,14 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             Actor::Node(node),
             Mutation::AdmitEphemeral { expected, lease_id },
         ),
-        (operator(), Mutation::IssueLeaseKey { scope, verifier }),
+        (
+            operator(),
+            Mutation::IssueLeaseKey {
+                scope,
+                previous: None,
+                verifier,
+            },
+        ),
         (
             Actor::Node(node),
             Mutation::ReadyEphemeral {
