@@ -17,7 +17,7 @@ platform. The foundation daemon and store currently target Linux and macOS.
 | Deterministic simulation | Run the same prepared commands against memory and SQLite with the same logical clock. Assert receipts, changes, retention, role transitions and restart invariants. Extend this layer for mesh and cluster partitions, delayed and reordered messages, and loss of a leader. | Core foundation and future package jobs |
 | Multi-process integration | Start the real `canaverald` executable on loopback with an ephemeral port and isolated state. Drive it with the real CLI and prove that acknowledged writes survive kill and restart. Wait for structured readiness and verify the restarted state independently. | Core foundation |
 | Browser end to end | Drive the built dashboard and generated SDK against the real daemon. Test sign-in, tenant selection, a mutation, watch recovery and same-origin assets in a browser. | Add with the core dashboard and SDK |
-| Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Add with the installer |
+| Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Core installer on Linux and macOS. Windows runs CLI feature gating and unsupported-platform checks. |
 | Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Add with each model. Check small configurations on pull requests and larger ones on the schedule. |
 | Privileged Linux | Create a disposable network namespace and verify loopback inside it. Add mesh dataplane tests in isolated namespaces and KVM smoke tests on runners where the device is usable. | Core Linux capability job |
 | Hardware trials | Record real boot, guest isolation, host loss, suspend and resume, partition, failover timing and storage writer exclusion as specified in the architecture. | Explicit trials on real Linux and Apple hardware, recorded separately from CI coverage |
@@ -69,6 +69,14 @@ trait methods and limit fields from Rust declarations. CLI paths come from
 the compiled Clap command tree. Register each new driver's or adapter's
 trait declaration and each state model's canonical state source when adding
 that interface. Use `feature:` for behavior that has no enumerable source.
+
+Installer errors, platforms, operations, phases and result variants are
+derived from the Rust declarations. Installer flags come from the compiled
+Clap tree. Use `platform: darwin` or `platform: win32` on a check when the
+named test binary exists only on that runner. Each installer job runs
+`node script/core/check-coverage.mjs --installer-platform` to validate its
+actual test inventory. Use `notHosted` with a reason for non-enumerable
+features requiring a real host. Those entries contribute no hosted coverage.
 
 The checker builds the Rust test targets using the job's package and feature
 arguments and reads their libtest inventories. It runs the registered

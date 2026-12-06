@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests } from './check-coverage.mjs';
+import { checkPlatformInventory, checkRegistry, checkSkippedTests, deriveCapabilities } from './check-coverage.mjs';
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -54,6 +54,50 @@ test('test command removed from the workflow fails', () => {
   const data = fixture();
   data.core.jobs.foundation.steps.pop();
   assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
+});
+
+test('installer public surface is derived from Rust and CLI inventory', () => {
+  const sources = deriveCapabilities({
+    paths: { '/test': { get: { operationId: 'test' } } },
+    components: { schemas: { ErrorCode: { enum: ['test'] }, TestState: { enum: ['ready'] } } },
+  }, ['install'], ['install --allow-state-format-change']);
+  assert.ok(sources.cli.includes('cli:install'));
+  assert.ok(sources['installer-cli'].includes('installer-cli:install --allow-state-format-change'));
+  assert.ok(sources.trait.includes('trait:Host.run_as'));
+  assert.ok(sources['installer-phase'].includes('installer-phase:RestoreStart'));
+  assert.ok(sources['installer-error'].includes('installer-error:StateFormatChange'));
+});
+
+test('platform-only installer evidence requires a test on the named runner', () => {
+  const map = { coverage: [{ checks: [
+    { job: 'core/installer', tests: ['portable'] },
+    { job: 'core/installer', platform: 'darwin', tests: ['mac-only'] },
+  ] }] };
+  assert.doesNotThrow(() => checkPlatformInventory(map, 'core/installer', 'linux', new Set(['portable'])));
+  assert.throws(() => checkPlatformInventory(map, 'core/installer', 'darwin', new Set(['portable'])),
+    /Unknown or ignored test mac-only in hosted job core\/installer on darwin/);
+  assert.doesNotThrow(() => checkPlatformInventory(map, 'core/installer', 'darwin', new Set(['portable', 'mac-only'])));
+});
+
+test('installer job cannot exclude a required matrix platform', () => {
+  const data = fixture();
+  data.platformJobs = { 'core/installer': { linux: 'ubuntu-24.04', darwin: 'macos-15' } };
+  data.core.jobs.installer = {
+    'runs-on': '${{ matrix.os }}',
+    strategy: { matrix: {
+      os: ['ubuntu-24.04', 'macos-15'],
+      exclude: [{ os: 'macos-15' }],
+    } },
+  };
+  assert.throws(() => checkRegistry(data), /Incorrect hosted platform matrix in core\/installer/);
+});
+
+test('not-hosted evidence cannot replace a required or covered capability', () => {
+  const data = fixture();
+  data.map.notHosted = [{ capability: 'api:list', reason: 'needs a device' }];
+  assert.throws(() => checkRegistry(data), /Invalid or duplicated not-hosted capability/);
+  data.map.notHosted = [{ capability: 'feature:real-boot', reason: 'needs a device' }];
+  assert.doesNotThrow(() => checkRegistry(data));
 });
 
 test('undeclared skipped test fails', () => {

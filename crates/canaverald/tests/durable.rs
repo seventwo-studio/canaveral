@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use std::{

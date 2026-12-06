@@ -11,6 +11,33 @@ const readYaml = path => parse(read(path));
 
 const caller = 'core';
 const foundation = 'core/foundation';
+const installerJobs = {
+  'core/installer': { linux: 'ubuntu-24.04', darwin: 'macos-15' },
+  'core/installer-windows': { win32: 'windows-2025' },
+};
+const installerInventoryCommand = 'node script/core/check-coverage.mjs --installer-platform';
+const installer = 'crates/canaveral-install/src';
+const installerRuns = Object.keys(installerJobs).flatMap(job => {
+  const windows = job.endsWith('-windows');
+  return [
+    { job, command: 'cargo test -p canaveral-install --all-features --locked', targets: ['canaveral_install'] },
+    {
+      job,
+      command: windows
+        ? 'cargo test -p canaverald --bin canaverald --test install_commands --locked'
+        : 'cargo test -p canaverald --bin canaverald --test install_commands --test installer --locked',
+      targets: ['canaverald-bin', 'install_commands', ...(windows ? [] : ['installer'])],
+    },
+    {
+      job,
+      command: windows
+        ? 'cargo test -p canaverald --test install_commands --no-default-features --locked'
+        : 'cargo test -p canaverald --no-default-features --locked',
+      targets: ['install_commands'],
+      suffix: '-no-installer',
+    },
+  ];
+});
 const domain = 'crates/canaveral-domain/src';
 const daemon = 'crates/canaverald/src';
 const rustRuns = [
@@ -23,6 +50,7 @@ const rustRuns = [
     job: foundation,
     command: 'cargo test -p canaverald --locked',
     targets: ['canaverald', 'canaverald-bin', 'http', 'durable'],
+    collectCli: true,
   },
   {
     job: foundation,
@@ -51,7 +79,7 @@ function rustMembers(path, declaration, memberPattern) {
   return members;
 }
 
-function deriveCapabilities(contract, cli) {
+export function deriveCapabilities(contract, cli, installerCli) {
   const sources = {};
   const add = (kind, names) => {
     if (!Array.isArray(names) || !names.length || names.some(name => typeof name !== 'string' || !name)) {
@@ -78,12 +106,25 @@ function deriveCapabilities(contract, cli) {
   add('query', rustMembers(`${domain}/store.rs`, 'pub enum QueryKind', variant));
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
   add('cli', cli);
+  add('installer-cli', installerCli);
+  for (const [kind, declaration] of Object.entries({
+    'installer-error': 'pub enum Error',
+    'installer-change': 'pub enum InstallChange',
+    'installer-removal': 'pub enum Removal',
+    'installer-operation': 'enum Operation',
+    'installer-phase': 'enum Phase',
+  })) {
+    add(kind, rustMembers(`${installer}/lib.rs`, declaration, variant));
+  }
+  add('installer-platform', rustMembers(`${installer}/layout.rs`, 'pub enum Platform', variant));
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
   add('config-limit', rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_)\w+):/gm));
   const traits = [
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],
     [`${domain}/apply.rs`, 'Transaction'],
+    [`${installer}/host.rs`, 'Host'],
+    [`${installer}/tests.rs`, 'FixtureDaemon'],
     // Register the public driver and adapter traits as their packages land.
   ];
   add('trait', traits.flatMap(([path, name]) =>
@@ -99,7 +140,7 @@ function workflowCommands(job) {
     .flatMap(step => (step.run ?? '').split('\n').map(line => line.trim()));
 }
 
-export function checkRegistry({ map, sources, inventories, validate, core }) {
+export function checkRegistry({ map, sources, inventories, validate, core, platformJobs = {} }) {
   const issues = [];
   const workflows = { ...validate.jobs };
   for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
@@ -125,6 +166,21 @@ export function checkRegistry({ map, sources, inventories, validate, core }) {
   };
 
   for (const id of Object.keys(core.jobs)) checkJob(`${caller}/${id}`);
+  for (const [job, platforms] of Object.entries(platformJobs)) {
+    const matrix = workflows[job]?.strategy?.matrix;
+    const actual = matrix?.os ?? [workflows[job]?.['runs-on']];
+    const expected = Object.values(platforms);
+    const runner = expected.length > 1 ? '${{ matrix.os }}' : expected[0];
+    if ((matrix && Object.keys(matrix).some(key => key !== 'os'))
+        || JSON.stringify([...actual].sort()) !== JSON.stringify(expected.sort())
+        || workflows[job]?.['runs-on'] !== runner) {
+      issues.push(`Incorrect hosted platform matrix in ${job}`);
+    }
+    const commands = [installerInventoryCommand, ...installerRuns.filter(run => run.job === job).map(run => run.command)];
+    if (!commands.every(command => workflowCommands(workflows[job]).includes(command))) {
+      issues.push(`A platform test or inventory command is absent or conditional in hosted job ${job}`);
+    }
+  }
 
   const known = new Set(Object.values(sources).flat());
   const seen = new Set();
@@ -140,15 +196,24 @@ export function checkRegistry({ map, sources, inventories, validate, core }) {
         issues.push(`Unknown derived capability ${capability}`);
       }
     }
-    for (const { job, tests } of group.checks) {
+    for (const { job, tests, platform } of group.checks) {
       checkJob(job);
       if (!tests?.length) issues.push(`Hosted job ${job} has no tests for ${group.capabilities[0]}`);
+      if (platform !== undefined && !Object.hasOwn(platformJobs[job] ?? {}, platform)) {
+        issues.push(`Unknown platform ${platform} for hosted job ${job}`);
+      }
       for (const test of tests ?? []) {
-        if (!inventories[job]?.tests.has(test)) {
+        if (platform === undefined && !inventories[job]?.tests.has(test)) {
           issues.push(`Unknown or ignored test ${test} in hosted job ${job}`);
         }
       }
     }
+  }
+  for (const { capability, reason } of map.notHosted ?? []) {
+    if (!capability?.startsWith('feature:') || typeof reason !== 'string' || !reason.trim() || seen.has(capability)) {
+      issues.push(`Invalid or duplicated not-hosted capability ${capability}`);
+    }
+    seen.add(capability);
   }
   for (const capability of known) {
     if (!seen.has(capability)) issues.push(`Missing capability ${capability}`);
@@ -169,12 +234,12 @@ function invoke(executable, args, env = {}) {
 
 function rustTests(binary, args = []) {
   return invoke(binary, ['--list', '--format', 'terse', ...args])
-    .split('\n')
+    .split(/\r?\n/)
     .filter(line => line.endsWith(': test'))
     .map(line => line.slice(0, -': test'.length));
 }
 
-function rustInventory({ targets, command, suffix = '', env }, cli) {
+function rustInventory({ targets, command, suffix = '', env, collectCli }, cli, installerCli) {
   const output = invoke('cargo', [
     ...command.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env);
@@ -192,11 +257,14 @@ function rustInventory({ targets, command, suffix = '', env }, cli) {
       const inventory = ignored.has(name) ? skipped : names;
       inventory.add(`${target}${suffix}::${name}`);
     }
-    if (target === 'canaverald-bin') {
+    if (collectCli && target === 'canaverald-bin') {
       const inventory = invoke(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
       if (!line) throw new Error('Canaverald did not report its CLI command tree');
       for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.add(name);
+      const flags = inventory.split('\n').find(line => line.startsWith('CORE_INSTALLER_CLI_FLAGS='));
+      if (!flags) throw new Error('Canaverald did not report its installer CLI flags');
+      for (const name of JSON.parse(flags.slice('CORE_INSTALLER_CLI_FLAGS='.length))) installerCli.add(name);
     }
   }
   for (const target of targets) {
@@ -244,7 +312,27 @@ export function checkSkippedTests({ quarantine, extended }, skipped, today) {
   }
 }
 
+export function checkPlatformInventory(map, job, platform, tests) {
+  for (const group of map.coverage) {
+    for (const check of group.checks) {
+      if (check.job !== job || (check.platform !== undefined && check.platform !== platform)) continue;
+      for (const test of check.tests) {
+        if (!tests.has(test)) throw new Error(`Unknown or ignored test ${test} in hosted job ${job} on ${platform}`);
+      }
+    }
+  }
+}
+
 async function main() {
+  if (process.argv[2] === '--installer-platform') {
+    const job = Object.keys(installerJobs).find(job => Object.hasOwn(installerJobs[job], process.platform));
+    if (!job) throw new Error(`No installer job for ${process.platform}`);
+    const tests = new Set(installerRuns.filter(run => run.job === job)
+      .flatMap(run => [...rustInventory(run).names]));
+    checkPlatformInventory(readYaml('script/core/coverage.yaml'), job, process.platform, tests);
+    console.log(`Installer evidence verified on ${process.platform} (${tests.size} tests)`);
+    return;
+  }
   const inventories = {};
   const skipped = new Set();
   const cli = new Set();
@@ -254,10 +342,13 @@ async function main() {
     for (const name of results.names) inventory.tests.add(name);
     for (const name of results.skipped) skipped.add(name);
   };
-  for (const run of rustRuns) add(run, rustInventory(run, cli));
+  const installerCli = new Set();
+  for (const run of [...rustRuns, ...installerRuns.filter(run => run.job === 'core/installer')]) {
+    add(run, rustInventory(run, cli, installerCli));
+  }
   for (const run of nodeRuns) add(run, await nodeInventory(run));
   checkSkippedTests(readYaml('script/core/quarantine.yaml'), skipped, new Date().toISOString().slice(0, 10));
-  const sources = deriveCapabilities(readYaml('api/openapi.yaml'), [...cli]);
+  const sources = deriveCapabilities(readYaml('api/openapi.yaml'), [...cli], [...installerCli]);
   const map = readYaml(process.argv[2] ?? 'script/core/coverage.yaml');
   checkRegistry({
     map,
@@ -265,6 +356,7 @@ async function main() {
     inventories,
     validate: readYaml('.github/workflows/validate.yaml'),
     core: readYaml('.github/workflows/core.yaml'),
+    platformJobs: installerJobs,
   });
   const counts = Object.entries(sources).map(([name, ids]) => `${name}=${ids.length}`);
   const total = map.coverage.reduce((count, group) => count + group.capabilities.length, 0);
