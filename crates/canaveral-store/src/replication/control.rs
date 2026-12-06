@@ -46,6 +46,10 @@ pub enum MembershipChange {
         endpoints: ControlEndpoints,
         leaf_spki: Option<Vec<u8>>,
     },
+    RetireLeafPin {
+        identity: PeerIdentity,
+        rotation: Revision,
+    },
     Transition {
         voters: BTreeSet<Uuid>,
         departing: BTreeMap<Uuid, DepartingVoter>,
@@ -81,6 +85,8 @@ pub struct CommittedTrustEvidence {
     pub predecessor_trust_bundle: Option<BTreeMap<Uuid, PublicControlCa>>,
     pub final_disposition: Option<BTreeMap<Uuid, DepartingVoter>>,
     pub predecessor_disposition: Option<BTreeMap<Uuid, DepartingVoter>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archived_signatures: BTreeMap<Uuid, Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -90,6 +96,8 @@ pub struct AppliedTrust {
     pub pending_learner: Option<(PeerIdentity, PublicControlCa)>,
     pub endpoints: BTreeMap<Uuid, ControlEndpoints>,
     pub leaf_pins: BTreeMap<Uuid, Vec<u8>>,
+    pub alternate_leaf_pins: BTreeMap<Uuid, Vec<u8>>,
+    pub staged_key: Option<Uuid>,
 }
 
 pub(crate) fn applied_trust(db: &Connection, marker: StoreMarker) -> StorageResult<AppliedTrust> {
@@ -103,6 +111,12 @@ pub(crate) fn applied_trust(db: &Connection, marker: StoreMarker) -> StorageResu
         revision: membership.log_id().map(Revision::from_log_id),
         pending_learner: None,
         leaf_pins: leaf_pins(&membership, &control),
+        staged_key: None,
+        alternate_leaf_pins: control
+            .retiring_leaf_pins
+            .iter()
+            .map(|(id, (_, pin))| (*id, pin.clone()))
+            .collect(),
         endpoints: membership
             .nodes()
             .map(|(id, member)| {
@@ -145,11 +159,36 @@ pub(crate) fn applied_trust(db: &Connection, marker: StoreMarker) -> StorageResu
                 ..
             },
         ..
-    }) = control.pending
+    }) = control.pending.clone()
     {
         trust.pending_learner = Some((peer.identity, ca));
         if let Some(key) = leaf_spki {
             trust.leaf_pins.insert(peer.identity.node_id, key);
+        }
+    }
+    if let Some(PendingMembership {
+        intent:
+            MembershipIntent {
+                change:
+                    MembershipChange::UpdateEndpoints {
+                        identity,
+                        leaf_spki: Some(pin),
+                        ..
+                    },
+                ..
+            },
+        ..
+    }) = &control.pending
+    {
+        if trust
+            .leaf_pins
+            .get(&identity.node_id)
+            .is_some_and(|old| old != pin)
+        {
+            trust
+                .alternate_leaf_pins
+                .insert(identity.node_id, pin.clone());
+            trust.staged_key = Some(identity.node_id);
         }
     }
     Ok(trust)
@@ -174,6 +213,8 @@ impl CommittedTrustEvidence {
             leaf_pins: &'a BTreeMap<Uuid, Vec<u8>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             final_disposition: &'a Option<BTreeMap<Uuid, DepartingVoter>>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            alternate_leaf_pins: &'a BTreeMap<Uuid, Vec<u8>>,
         }
 
         #[derive(Serialize)]
@@ -201,6 +242,7 @@ impl CommittedTrustEvidence {
                 peers: &self.configuration.peers,
                 leaf_pins: &self.configuration.leaf_pins,
                 final_disposition: &self.final_disposition,
+                alternate_leaf_pins: &self.configuration.alternate_leaf_pins,
             },
         )?;
         Ok(bytes)
@@ -215,6 +257,7 @@ pub enum MembershipStep {
     AddLearner,
     RemoveLearner,
     UpdateEndpoints,
+    RetireLeafPin,
     Joint,
     Final,
     Unchanged,
@@ -282,6 +325,7 @@ pub(crate) struct ControlState {
     pub(super) revoked_learner_cas: BTreeSet<Uuid>,
     endpoint_overrides: BTreeMap<Uuid, ControlEndpoints>,
     pin_overrides: BTreeMap<Uuid, Vec<u8>>,
+    retiring_leaf_pins: BTreeMap<Uuid, (Revision, Vec<u8>)>,
 }
 
 impl ControlState {
@@ -294,7 +338,9 @@ impl ControlState {
         if self.evidence.len() > RETAINED_EVIDENCE || self.receipts.len() > RETAINED_RECEIPTS {
             return false;
         }
-        if self.endpoint_overrides.iter().any(|(id, endpoints)| {
+        if self.retiring_leaf_pins.iter().any(|(id, (rotation, pin))| {
+            membership.get_node(id).is_none() || !valid_pin(pin) || rotation.index > applied.index
+        }) || self.endpoint_overrides.iter().any(|(id, endpoints)| {
             membership.get_node(id).is_none()
                 || endpoints.replication.len() > 4
                 || !valid_control_endpoints(&endpoints.replication)
@@ -326,6 +372,8 @@ impl ControlState {
                         .revision
                         .is_none_or(|revision| revision.index >= position.index)
                 })
+                || (!evidence.archived_signatures.is_empty()
+                    && !super::archive::valid_signatures(evidence, &evidence.archived_signatures))
                 || previous.is_some_and(|expected| {
                     evidence.predecessor.as_ref() != Some(&expected.configuration)
                         || evidence.predecessor_trust_bundle.as_ref()
@@ -411,6 +459,7 @@ pub(super) fn configuration(local: PeerIdentity, membership: &Membership) -> Con
             .nodes()
             .filter_map(|(id, member)| member.leaf_spki.clone().map(|key| (*id, key)))
             .collect(),
+        alternate_leaf_pins: Default::default(),
         endpoints: membership
             .nodes()
             .filter(|(_, member)| member.ca.is_some())
@@ -437,6 +486,11 @@ pub(super) fn trust_configuration(
         }
     }
     configuration.leaf_pins = leaf_pins(membership, state);
+    configuration.alternate_leaf_pins = state
+        .retiring_leaf_pins
+        .iter()
+        .map(|(id, (_, pin))| (*id, pin.clone()))
+        .collect();
     configuration
         .endpoints
         .retain(|id, _| !state.revoked_learner_cas.contains(id));
@@ -478,12 +532,25 @@ pub(super) fn check_pin_change(
             leaf_spki,
             ..
         } => (*identity, leaf_spki, false),
+        MembershipChange::RetireLeafPin { identity, rotation } => {
+            return state
+                .retiring_leaf_pins
+                .get(&identity.node_id)
+                .filter(|(began, _)| began == rotation)
+                .map(|_| ())
+                .ok_or(MembershipError::StaleRevision);
+        }
         _ => return Ok(()),
     };
     let pins = leaf_pins(membership, state);
     let valid = match pin {
         Some(pin) => {
             valid_pin(pin)
+                && !state.retiring_leaf_pins.contains_key(&subject.node_id)
+                && !state
+                    .retiring_leaf_pins
+                    .values()
+                    .any(|(_, existing)| existing == pin)
                 && !pins
                     .iter()
                     .any(|(id, existing)| *id != subject.node_id && existing == pin)
@@ -536,6 +603,7 @@ pub(super) fn next_config(
                 || !peer.identity.valid()
                 || peer.addresses.len() > 4
                 || !valid_control_endpoints(endpoints)
+                || !super::archive::can_sign_checkpoints(ca)
                 || members.len() >= MAX_PEERS
                 || members.contains_key(&peer.identity.node_id)
                 || members.values().any(|member| {
@@ -589,6 +657,20 @@ pub(super) fn next_config(
             }
             (
                 MembershipStep::UpdateEndpoints,
+                old.get_joint_config().clone(),
+            )
+        }
+        MembershipChange::RetireLeafPin { identity, .. } => {
+            if old.get_joint_config().len() != 1
+                || !local.same_group(*identity)
+                || members
+                    .get(&identity.node_id)
+                    .is_none_or(|member| member.incarnation() != identity.incarnation)
+            {
+                return Err(invalid);
+            }
+            (
+                MembershipStep::RetireLeafPin,
                 old.get_joint_config().clone(),
             )
         }
@@ -714,10 +796,19 @@ pub(crate) fn apply_control_membership(
         .and_then(|(_, evidence)| evidence.final_disposition.clone());
     let mut final_disposition = None;
     if let Some(effect) = effect {
+        if effect.step == MembershipStep::Final
+            && super::archive::missing_checkpoint(&state).is_some()
+        {
+            return Err(StoreError::Corrupt);
+        }
         if let (Some(pending), Some(old)) = (&state.pending, &old) {
             check_pin_change(old, &state, &pending.intent.change)
                 .map_err(|_| StoreError::Corrupt)?;
         }
+        let old_pins = old
+            .as_ref()
+            .map(|old| leaf_pins(old, &state))
+            .unwrap_or_default();
         let pending = state.pending.as_mut().ok_or(StoreError::Corrupt)?;
         let old = old.as_ref().ok_or(StoreError::Corrupt)?;
         if effect.operation_id != pending.intent.operation_id
@@ -760,9 +851,24 @@ pub(crate) fn apply_control_membership(
                 .endpoint_overrides
                 .insert(identity.node_id, endpoints.clone());
             if let Some(pin) = leaf_spki {
+                if let Some(old) = old_pins
+                    .get(&identity.node_id)
+                    .cloned()
+                    .filter(|old| old != pin)
+                {
+                    state
+                        .retiring_leaf_pins
+                        .insert(identity.node_id, (Revision::from_log_id(id), old));
+                }
                 state.pin_overrides.insert(identity.node_id, pin.clone());
             }
         }
+        if let MembershipChange::RetireLeafPin { identity, .. } = &pending.intent.change {
+            state.retiring_leaf_pins.remove(&identity.node_id);
+        }
+        state
+            .retiring_leaf_pins
+            .retain(|id, _| membership.get_node(id).is_some());
         state
             .pin_overrides
             .retain(|id, _| membership.get_node(id).is_some());
@@ -809,6 +915,7 @@ pub(crate) fn apply_control_membership(
                 predecessor_trust_bundle: previous_bundle,
                 final_disposition,
                 predecessor_disposition,
+                archived_signatures: Default::default(),
             },
         );
         if state.evidence.len() > RETAINED_EVIDENCE {
@@ -822,7 +929,7 @@ pub(crate) fn apply_control_membership(
 #[test]
 fn checkpoint_bytes_golden() {
     let identity = Uuid::nil();
-    let evidence = CommittedTrustEvidence {
+    let mut evidence = CommittedTrustEvidence {
         installation_id: identity,
         epoch: 1,
         position: LogPosition {
@@ -837,12 +944,14 @@ fn checkpoint_bytes_golden() {
             learners: BTreeMap::new(),
             peers: BTreeMap::new(),
             leaf_pins: BTreeMap::new(),
+            alternate_leaf_pins: BTreeMap::new(),
             endpoints: BTreeMap::new(),
         },
         trust_bundle: BTreeMap::new(),
         predecessor_trust_bundle: None,
         final_disposition: None,
         predecessor_disposition: None,
+        archived_signatures: Default::default(),
     };
     assert_eq!(
         evidence.checkpoint_bytes(None).unwrap(),
@@ -850,5 +959,42 @@ fn checkpoint_bytes_golden() {
             "canaveral/committed-control-checkpoint/1\0",
             r#"{"installationId":"00000000-0000-0000-0000-000000000000","epoch":1,"position":{"index":0,"term":1,"leader":"00000000-0000-0000-0000-000000000000"},"predecessor":null,"voterSets":[["00000000-0000-0000-0000-000000000000"]],"authorities":{},"endpoints":{},"peers":{}}"#
         ).as_bytes()
+    );
+    let issuer =
+        PublicControlCa::from_base64(include_str!("tests/control-ca-3.b64").trim()).unwrap();
+    let address = "127.0.0.1:7612".parse().unwrap();
+    let peer = PeerIdentity {
+        installation_id: identity,
+        node_id: identity,
+        epoch: 1,
+        incarnation: 1,
+    };
+    evidence.trust_bundle.insert(identity, issuer);
+    evidence.configuration.peers.insert(
+        identity,
+        Peer {
+            identity: peer,
+            addresses: vec![address],
+        },
+    );
+    evidence
+        .configuration
+        .endpoints
+        .insert(identity, vec![address]);
+    evidence
+        .configuration
+        .leaf_pins
+        .insert(identity, vec![11, 12]);
+    evidence
+        .configuration
+        .alternate_leaf_pins
+        .insert(identity, vec![21, 22]);
+    let encoded = evidence.checkpoint_bytes(Some([0x42; 32])).unwrap();
+    assert_eq!(
+        canaveral_domain::Fingerprint::of(&encoded).into_bytes(),
+        [
+            235, 52, 201, 47, 168, 79, 172, 207, 222, 169, 112, 183, 224, 236, 2, 36, 145, 227,
+            190, 121, 181, 178, 7, 216, 2, 166, 20, 191, 113, 138, 236, 25
+        ]
     );
 }

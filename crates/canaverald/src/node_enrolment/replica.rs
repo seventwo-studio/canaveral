@@ -459,6 +459,7 @@ impl BootstrapReplica {
                     .collect(),
                 peers: checkpoint.peers.clone(),
                 leaf_pins: checkpoint.leaf_pins.clone(),
+                alternate_leaf_pins: checkpoint.alternate_leaf_pins.clone(),
                 endpoints: checkpoint.endpoints.clone(),
             };
             transport

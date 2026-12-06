@@ -54,7 +54,9 @@ fn membership_error(error: MembershipError) -> MembershipRefusal {
         | MembershipError::InProgress
         | MembershipError::IntentConflict
         | MembershipError::LearnerBehind
-        | MembershipError::StaleLearner => ErrorCode::OperationConflict,
+        | MembershipError::StaleLearner
+        | MembershipError::CheckpointRequired(_)
+        | MembershipError::LeafKeyInactive => ErrorCode::OperationConflict,
         MembershipError::InvalidConfiguration => ErrorCode::InvalidRequest,
         MembershipError::PolicyRefused => ErrorCode::Forbidden,
     }

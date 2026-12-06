@@ -62,6 +62,8 @@ pub struct Checkpoint {
     pub leaf_pins: BTreeMap<Uuid, Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_disposition: Option<BTreeMap<Uuid, canaveral_store::replication::DepartingVoter>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alternate_leaf_pins: BTreeMap<Uuid, Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -110,6 +112,7 @@ impl CheckpointEvidence for SqliteStore {
                     peers: previous.peers.clone(),
                     leaf_pins: previous.leaf_pins.clone(),
                     final_disposition: evidence.predecessor_disposition.clone(),
+                    alternate_leaf_pins: previous.alternate_leaf_pins.clone(),
                 };
                 anchor.validate()?;
                 Some(anchor.id()?)
@@ -158,6 +161,7 @@ fn project(
         peers: evidence.configuration.peers,
         leaf_pins: evidence.configuration.leaf_pins,
         final_disposition: evidence.final_disposition,
+        alternate_leaf_pins: evidence.configuration.alternate_leaf_pins,
     };
     checkpoint.validate()?;
     if checkpoint.message()? != canonical {
@@ -333,6 +337,14 @@ impl Checkpoint {
         }) {
             return Err(Refusal::Invalid);
         }
+        if self.alternate_leaf_pins.iter().any(|(node, pin)| {
+            !self.leaf_pins.contains_key(node)
+                || pin.is_empty()
+                || pin.len() > 512
+                || !distinct_pins.insert(pin)
+        }) {
+            return Err(Refusal::Invalid);
+        }
         let mut distinct = BTreeSet::new();
         for ca in self.authorities.values() {
             if !distinct.insert(ca_public_key(ca)?) {
@@ -425,6 +437,11 @@ impl Proof {
                     || !final_projection(&trusted.authorities, &next.authorities, &untrusted)
                     || !final_projection(&trusted.endpoints, &next.endpoints, &untrusted)
                     || !final_projection(&trusted.leaf_pins, &next.leaf_pins, &removed)
+                    || !final_projection(
+                        &trusted.alternate_leaf_pins,
+                        &next.alternate_leaf_pins,
+                        &removed,
+                    )
                 {
                     return Err(Refusal::Fork);
                 }
@@ -535,6 +552,7 @@ mod tests {
             peers: BTreeMap::new(),
             leaf_pins: Default::default(),
             final_disposition: None,
+            alternate_leaf_pins: Default::default(),
         };
         (keys, initial)
     }

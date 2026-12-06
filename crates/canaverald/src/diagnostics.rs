@@ -87,6 +87,8 @@ pub struct PendingChange {
     intent_position: LogPosition,
     expected_revision: Revision,
     joint_revision: Option<Revision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_required: Option<LogPosition>,
     kind: &'static str,
     nodes: Vec<Uuid>,
 }
@@ -132,6 +134,9 @@ async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSet
             MembershipChange::UpdateEndpoints { identity, .. } => {
                 ("update_endpoints", vec![identity.node_id])
             }
+            MembershipChange::RetireLeafPin { identity, .. } => {
+                ("retire_leaf_pin", vec![identity.node_id])
+            }
             MembershipChange::Transition { voters, .. } => {
                 ("transition_voters", voters.into_iter().collect())
             }
@@ -141,6 +146,7 @@ async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSet
             intent_position: pending.position,
             expected_revision: pending.intent.expected_revision,
             joint_revision: pending.joint,
+            checkpoint_required: view.checkpoint_blocker,
             kind,
             nodes,
         })

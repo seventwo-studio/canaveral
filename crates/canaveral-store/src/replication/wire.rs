@@ -16,7 +16,7 @@ use std::{io, time::Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const MAGIC: &[u8; 4] = b"CNV3";
+const MAGIC: &[u8; 4] = b"CNV4";
 const HEADER_BYTES: usize = 4 + 1 + 8 + 48 * 2;
 const REQUEST: u8 = 0;
 const RESPONSE: u8 = 1;
@@ -33,6 +33,7 @@ pub(super) enum Request {
     Append(AppendEntriesRequest<Types>, bool),
     Barrier,
     Progress,
+    ActiveLeafPin,
     Propose(Command),
     SnapshotBegin {
         vote: Vote,
@@ -64,6 +65,7 @@ pub(super) enum Response {
     Append(StreamAppendResult<Types>, Option<LogId>),
     Boundary(LogId),
     Progress(Option<LogId>),
+    ActiveLeafPin(Option<Vec<u8>>),
     Outcome(Outcome),
     Snapshot(SnapshotResponse<Types>),
     Unit,
