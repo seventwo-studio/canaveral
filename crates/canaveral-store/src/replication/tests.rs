@@ -4883,6 +4883,102 @@ async fn renewal_signing_uses_durable_same_term_prefix_and_receiver_clock() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn promoted_snapshot_learner_pins_its_latest_durably_applied_roster() {
+    let seed = review_seed(295);
+    println!("seed {seed}: pin after learner snapshot, promotion and endpoint update");
+    let mut group = Group::start_group(seed, 2, GateMode::Test, true).await;
+    let learner = group.stage_test_learner(0).await;
+    let leader = group.node(0);
+    let promoted_node = group.node(learner);
+    let admitted = leader.view().await.unwrap().committed;
+    assert!(admitted.learners.contains_key(&group.id(learner)));
+    let admitted = admitted.revision.unwrap();
+    let installed = snapshot::current(&promoted_node.database)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (*installed.meta.last_membership.log_id()).map(Revision::from_log_id),
+        Some(admitted)
+    );
+
+    let promotion = MembershipIntent {
+        operation_id: Uuid::from_u128(9_710),
+        expected_revision: admitted,
+        change: MembershipChange::Transition {
+            voters: group.identities.iter().map(|peer| peer.node_id).collect(),
+            departing: BTreeMap::new(),
+        },
+    };
+    leader.prepare_membership(promotion.clone()).await.unwrap();
+    let promoted = apply_test_membership(leader, promotion.operation_id, admitted)
+        .await
+        .unwrap()
+        .position;
+    group.applied(learner, promoted.index).await;
+    let promoted = promoted_node
+        .view()
+        .await
+        .unwrap()
+        .committed
+        .revision
+        .unwrap();
+    assert!(promoted.index > admitted.index);
+
+    let endpoint = MembershipIntent {
+        operation_id: Uuid::from_u128(9_711),
+        expected_revision: promoted,
+        change: MembershipChange::UpdateEndpoints {
+            identity: group.identities[0],
+            endpoints: ControlEndpoints {
+                api: Some("127.0.0.1:9411".parse().unwrap()),
+                ..ControlEndpoints::default()
+            },
+            leaf_spki: None,
+        },
+    };
+    let prepared = leader.prepare_membership(endpoint.clone()).await.unwrap();
+    group.applied(learner, prepared.index).await;
+    assert_eq!(
+        promoted_node.pin_renewal_roster(promoted).await,
+        Err(RenewalError::Unavailable)
+    );
+
+    group.network.cut(group.id(0), group.id(learner), true);
+    let updated = leader
+        .apply_membership(endpoint.operation_id, promoted)
+        .await
+        .unwrap();
+    let current = leader.view().await.unwrap().committed.revision.unwrap();
+    assert_eq!(current.index, updated.position.index);
+    assert_eq!(
+        promoted_node.pin_renewal_roster(current).await,
+        Err(RenewalError::Unavailable)
+    );
+    group.network.cut(group.id(0), group.id(learner), false);
+    group.applied(learner, current.index).await;
+
+    let installed_now = snapshot::current(&promoted_node.database)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(installed_now.meta, installed.meta);
+    assert_eq!(
+        promoted_node.pin_renewal_roster(admitted).await,
+        Err(RenewalError::Unavailable)
+    );
+    promoted_node.pin_renewal_roster(current).await.unwrap();
+    group.stop(learner).await;
+    group.restart(learner).await;
+    group
+        .node(learner)
+        .pin_renewal_roster(current)
+        .await
+        .unwrap();
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn renewal_roster_refusal_survives_suffix_overwrite_and_reopen() {
     use openraft::storage::RaftLogStorage;
     let mut group = Group::start_group(279, 3, GateMode::Test, false).await;

@@ -432,8 +432,9 @@ fn unavailable(_: impl std::fmt::Debug) -> RenewalError {
 }
 
 impl SqliteStore {
-    /// Pin exactly one stable roster for this epoch on this replica.
-    /// Calling again cannot clear a refusal or choose another roster.
+    /// Pin exactly one stable, durably applied roster for this epoch.
+    /// The first pin waits for pending membership to finish. Later calls
+    /// preserve the pinned roster and any durable refusal.
     pub async fn pin_renewal_roster(&self, expected: Revision) -> Result<(), RenewalError> {
         let lane = self.replication.as_ref().ok_or(RenewalError::Unavailable)?;
         if self.database.gate().is_none() {
@@ -461,7 +462,6 @@ impl SqliteStore {
                 let matches = applied.as_ref().is_some_and(|roster| {
                     Some(&roster.raft) == engine.as_ref()
                         && roster.control.revision == Some(expected)
-                        && state.installed.as_ref().is_none_or(|image| image == roster)
                 });
                 if state.pinned.is_some()
                     && state.pinned.as_ref().map(|r| &r.raft) != engine.as_ref()
@@ -471,6 +471,15 @@ impl SqliteStore {
                 let result = if state.membership_changed {
                     Err(RenewalError::RenewalMembershipChanged)
                 } else if matches {
+                    if state.pinned.is_none() {
+                        if control_state(&tx)?.pending.is_some() {
+                            return Ok(Err(RenewalError::Unavailable));
+                        }
+                        // A pre-pin image can precede legitimately applied
+                        // membership entries. Track snapshot agreement from
+                        // this pin onward.
+                        state.installed = None;
+                    }
                     state.pinned = applied;
                     Ok(())
                 } else {
