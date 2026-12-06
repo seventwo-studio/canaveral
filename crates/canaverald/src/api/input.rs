@@ -86,7 +86,16 @@ pub(super) async fn redeem<S: Store>(
     state: &State<S>,
     req: Request,
     actor: Actor,
+    source: std::net::IpAddr,
 ) -> ApiResult<(Actor, Mutation)> {
+    if !state
+        .rate
+        .lock()
+        .await
+        .setup(source, std::time::Instant::now())
+    {
+        return Err(ErrorCode::RateLimited.into());
+    }
     let input = body(req).await?;
     let Redeem {
         token,
@@ -105,7 +114,14 @@ pub(super) async fn redeem<S: Store>(
         return Err(ErrorCode::InvalidRequest.into());
     }
     let display_name = name(display_name)?;
-    let permit = Arc::clone(&state.password_slots)
+    let setup_actor = Actor::Setup(verifier);
+    if !matches!(
+        state.read(setup_actor, QueryKind::CheckSetup).await?.value,
+        View::SetupUsable
+    ) {
+        return Err(ErrorCode::Internal.into());
+    }
+    let permit = Arc::clone(&state.setup_slots)
         .try_acquire_owned()
         .map_err(|_| ErrorCode::Unavailable)?;
     let password = tokio::task::spawn_blocking(move || {
@@ -116,7 +132,7 @@ pub(super) async fn redeem<S: Store>(
     .map_err(|_| ErrorCode::Internal)?
     .map_err(|_| ErrorCode::Internal)?;
     Ok((
-        Actor::Setup(verifier),
+        setup_actor,
         Mutation::RedeemSetup {
             account_id: verifier.setup_account_id(),
             display_name,

@@ -7,7 +7,7 @@ use crate::{
 use canaveral_domain::ErrorCode;
 use canaveral_store::{OpenOptions, SqliteStore};
 use canaverald::{
-    initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, ListenConfig,
+    initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,12 @@ pub struct Settings {
     pub installation_name: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_NAME")]
     pub node_name: Option<String>,
+    #[arg(long, env = "CANAVERAL_CORE_MAX_CONNECTIONS")]
+    pub max_connections: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_MAX_WATCH_STREAMS")]
+    pub max_watch_streams: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_MAX_WATCHES_PER_PRINCIPAL")]
+    pub max_watches_per_principal: Option<usize>,
 }
 
 #[derive(Args)]
@@ -113,6 +119,21 @@ fn paths(system: bool) -> Result<Paths, Failure> {
     })
 }
 
+pub fn setup_credential(state: Option<PathBuf>, system: bool) -> Result<String, Failure> {
+    let state = match state {
+        Some(state) => state,
+        None => paths(system)?.state,
+    };
+    let token =
+        private_file::read_owned_credential(&state.join("operator-setup.token")).map_err(|_| {
+            local("pending setup credential is missing or is not owned by this user with mode 0600")
+        })?;
+    canaveral_domain::CredentialKind::Setup
+        .verifier(&token)
+        .map_err(|_| local("invalid pending setup credential file"))?;
+    Ok(token)
+}
+
 pub fn session_path() -> Result<PathBuf, Failure> {
     Ok(paths(false)?.state.join("session.json"))
 }
@@ -129,6 +150,7 @@ impl Serve {
         if !control && !host {
             return Err(local("enable at least one role"));
         }
+        let defaults = Limits::default();
         let listen = ListenConfig {
             bind: flags
                 .bind
@@ -138,6 +160,21 @@ impl Serve {
             private_key: flags.tls_key.or(file.tls_key),
             origin: flags.origin.or(file.origin),
             dashboard: flags.dashboard.or(file.dashboard),
+            limits: Limits {
+                connections: flags
+                    .max_connections
+                    .or(file.max_connections)
+                    .unwrap_or(defaults.connections),
+                watch_streams: flags
+                    .max_watch_streams
+                    .or(file.max_watch_streams)
+                    .unwrap_or(defaults.watch_streams),
+                watches_per_principal: flags
+                    .max_watches_per_principal
+                    .or(file.max_watches_per_principal)
+                    .unwrap_or(defaults.watches_per_principal),
+                ..defaults
+            },
         };
         let listener = if control {
             Some(
@@ -148,6 +185,7 @@ impl Serve {
         } else {
             None
         };
+        let change_signal = listener.as_ref().map(BoundListener::change_signal);
         let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
         let runtime = flags
             .runtime_dir
@@ -159,11 +197,7 @@ impl Serve {
         let monitor = Monitor::start(&state, &runtime)?;
         let store = Arc::new(open_store(&state).await?);
         let result = async {
-            let path = if self.system {
-                state.join("operator-setup.token")
-            } else {
-                runtime.join(format!("setup-{}.token", store.identity().node_id))
-            };
+            let path = state.join("operator-setup.token");
             let bootstrap = initialise_durable(
                 &store,
                 &state,
@@ -198,7 +232,7 @@ impl Serve {
 
             let inventory = async {
                 if host {
-                    bootstrap.node.report(&*store, &state).await;
+                    bootstrap.node.report(&*store, &state, change_signal).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -224,7 +258,7 @@ impl Serve {
                 Ok(())
             };
             tokio::select! {
-                _ = monitor.run(&store, self.system.then_some(path.as_path())) => Err(local("local status monitor stopped")),
+                _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                 result = control_plane => result,
                 _ = inventory => Err(local("host role stopped")),
             }

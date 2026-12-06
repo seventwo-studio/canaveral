@@ -574,3 +574,70 @@ async fn system_install_contract() {
     assert!(offline["raftRunning"].is_null());
     assert!(offline.get("installationName").is_none());
 }
+
+#[tokio::test]
+async fn pending_foreground_setup_survives_loss_of_runtime_files() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    let path = daemon.setup_path().await;
+    assert_eq!(path, work.path().join("state/operator-setup.token"));
+    let original = std::fs::read_to_string(&path).unwrap();
+    daemon.stop("-TERM").await;
+    std::fs::remove_dir_all(work.path().join("run")).unwrap();
+    let daemon = Daemon::start(&work, 0).await;
+    let state = work.path().join("state");
+    let state = state.to_str().unwrap();
+    let args = ["setup-credential", "--state-dir", state];
+    let recovered = daemon.cli(&work, &args).await;
+    assert!(
+        recovered["setupCredential"].as_str() == Some(&original),
+        "installed setup credential changed"
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let weak_mode = Command::new(BIN).args(args).output().await.unwrap();
+    assert!(!weak_mode.status.success() && weak_mode.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&weak_mode.stderr).contains(&original));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let body = json!({"token": original, "displayName": "Operator", "password": PASSWORD});
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap();
+    let request = || {
+        client
+            .put(format!("{}/api/v1/auth/setup", daemon.origin()))
+            .header("Operation-Id", Uuid::new_v4().to_string())
+            .json(&body)
+    };
+    assert_eq!(request().send().await.unwrap().status(), 201);
+    assert_eq!(request().send().await.unwrap().status(), 401);
+    timeout(TIMEOUT, async {
+        while path.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("redeemed foreground setup file was not removed");
+    daemon.stop("-TERM").await;
+}
+
+#[test]
+fn state_format_version_is_a_standalone_probe() {
+    let work = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(BIN)
+        .arg("--state-format-version")
+        .env_clear()
+        .env("CANAVERAL_CORE_API", "invalid URL: should never be parsed")
+        .current_dir(work.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let expected = canaveral_store::STATE_FORMAT_VERSION;
+    assert!(expected > 0);
+    assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+}
