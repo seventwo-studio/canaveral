@@ -797,6 +797,7 @@ errors! {
     EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
     LeaseKeyAlreadyIssued => ("lease_key_already_issued", 409, "Lease key already issued"),
+    CapabilityNotFound => ("capability_not_found", 404, "Capability resource not found"),
     CapabilityUnsupported => ("capability_unsupported", 422, "Capability operation unsupported"),
     CapabilityUnavailable => ("capability_unavailable", 503, "Target capability session unavailable"),
     CapabilityRemote => ("capability_remote", 503, "Target is on another node"),

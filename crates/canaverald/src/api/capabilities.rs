@@ -1,15 +1,15 @@
-use super::{bounded_body, input, required, Endpoint, Ids, State};
+use super::{bounded_body, required, Endpoint, Ids, State};
 use crate::{
     auth,
     capability_host::{self as host, contract_error},
     now,
     transport::ConnectionPermit,
-    ApiError, ApiResult, CapabilityCall, CapabilityCaller,
+    ApiResult, CapabilityCall, CapabilityCaller,
 };
 use axum::{
     body::Body,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
         FromRequestParts, Path, Request,
     },
     http::{header, request::Parts, HeaderMap, StatusCode},
@@ -19,15 +19,22 @@ use axum::{
 use canaveral_agent_protocol::MAX_FRAME_BYTES;
 use canaveral_capability::{Capability, Operation};
 use canaveral_domain::{
-    Applied, CommandV2, CredentialKind, ErrorCode, LeaseScope, Mutation, Problem, Store, Verifier,
+    Applied, CommandV2, CredentialKind, ErrorCode, Fingerprint, LeaseScope, Mutation, Problem,
+    Store, Verifier,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
-use tokio::time::timeout;
+use std::future::Future;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::{timeout, timeout_at, Instant};
 use uuid::Uuid;
 
-pub(super) const MAX_CAPABILITY_SOCKETS: usize = 32;
+const MAX_CAPABILITY_SOCKETS: usize = 32;
+const MAX_SOCKETS_PER_LEASE: usize = 4;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(300);
 const SOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const SUBPROTOCOL: &str = "canaveral.capability.v1";
@@ -52,7 +59,8 @@ pub(super) async fn dispatch<S: Store + 'static>(
             return issue(&state, &parts.headers, scope).await;
         }
         let verifier = bearer(&parts.headers)?;
-        let target = host::authorise(&*state.store, scope, verifier).await?;
+        let target =
+            host::authorise(&*state.store, &state.capability_clock, scope, verifier).await?;
         let caller = CapabilityCaller { target, verifier };
         match endpoint {
             Endpoint::CapabilityAdvertisement => {
@@ -63,9 +71,7 @@ pub(super) async fn dispatch<S: Store + 'static>(
                 let operation = ids.capability_operation.ok_or(ErrorCode::InvalidRequest)?;
                 let call: CapabilityCall =
                     bounded_body(Request::from_parts(parts, body), MAX_FRAME_BYTES).await?;
-                if !matches_path(&operation, call.request.operation) {
-                    return Err(ErrorCode::InvalidRequest.into());
-                }
+                check_path(&operation, call.request.operation)?;
                 check_implemented(call.request.operation)?;
                 if streaming(call.request.operation) {
                     return Err(ErrorCode::UpgradeRequired.into());
@@ -93,18 +99,18 @@ async fn issue<S: Store + 'static>(
     if credentials.cookie {
         auth::origin(headers, &state.config.origin, true)?;
     }
-    if !state.store.ephemeral_clock_available().await? {
-        return Err(ErrorCode::EphemeralClockUnavailable.into());
-    }
+    state.capability_clock.sample(&*state.store).await?;
     let id = auth::single_header(headers, "operation-id", ErrorCode::InvalidRequest)?
         .and_then(|value| Uuid::parse_str(value).ok())
         .ok_or(ErrorCode::InvalidRequest)?;
     let token = auth::generate(CredentialKind::LeaseKey)?;
     let verifier = auth::token_verifier(CredentialKind::LeaseKey, &token, ErrorCode::Internal)?;
     let mutation = Mutation::IssueLeaseKey { scope, verifier };
-    // A retry never releases a second secret. The proposal's receipt binds the
-    // specific verifier, and the lease record also refuses a second issuance.
-    let fingerprint = input::fingerprint(&mutation, credentials.actor, None)?;
+    // The receipt key binds the authenticated principal. The intent excludes
+    // the fresh verifier so a successful retry can rotate the key.
+    let intent =
+        serde_json::to_vec(&("issue_lease_key", scope)).map_err(|_| ErrorCode::Internal)?;
+    let fingerprint = Fingerprint::of(&intent);
     let result = state
         .propose(CommandV2 {
             actor: credentials.actor,
@@ -118,7 +124,6 @@ async fn issue<S: Store + 'static>(
         Ok(Applied::Empty) => {
             Ok((StatusCode::CREATED, Json(json!({ "leaseKey": token }))).into_response())
         }
-        Err(ApiError(ErrorCode::OperationConflict)) => Err(ErrorCode::LeaseKeyAlreadyIssued.into()),
         Err(error) => Err(error),
         Ok(_) => Err(ErrorCode::Internal.into()),
     }
@@ -134,14 +139,59 @@ fn bearer(headers: &HeaderMap) -> ApiResult<Verifier> {
     auth::token_verifier(CredentialKind::LeaseKey, key, bad)
 }
 
-fn matches_path(path: &str, operation: Operation) -> bool {
-    let default = serde_json::from_value::<Operation>(Value::String(path.to_owned()))
-        .is_ok_and(|candidate| candidate == operation);
-    if operation == Operation::FilesMkdir {
-        // Creating a directory is a Files write operation.
-        return path == "files.write";
+fn check_path(path: &str, operation: Operation) -> ApiResult<()> {
+    let path_operation = Operation::ALL
+        .iter()
+        .copied()
+        .find(|candidate| candidate.wire_name() == Some(path));
+    match (path_operation, operation) {
+        (None, Operation::Unknown) => Err(ErrorCode::CapabilityUnsupported.into()),
+        (Some(Operation::FilesWrite), Operation::FilesMkdir) => Ok(()),
+        (Some(known), actual) if known == actual && actual != Operation::FilesMkdir => Ok(()),
+        _ => Err(ErrorCode::InvalidRequest.into()),
     }
-    default && (operation != Operation::Unknown || path.len() <= 64)
+}
+
+#[derive(Default)]
+pub(crate) struct SocketAdmission(Mutex<BTreeMap<LeaseScope, usize>>);
+
+impl SocketAdmission {
+    fn take(self: &Arc<Self>, scope: LeaseScope) -> ApiResult<SocketPermit> {
+        let mut sockets = self.0.lock().map_err(|_| ErrorCode::Internal)?;
+        if sockets.values().sum::<usize>() >= MAX_CAPABILITY_SOCKETS {
+            return Err(ErrorCode::CapabilityBusy.into());
+        }
+        let count = sockets.entry(scope).or_default();
+        if *count >= MAX_SOCKETS_PER_LEASE {
+            return Err(ErrorCode::CapabilityBusy.into());
+        }
+        *count += 1;
+        Ok(SocketPermit {
+            admission: self.clone(),
+            scope,
+        })
+    }
+}
+
+struct SocketPermit {
+    admission: Arc<SocketAdmission>,
+    scope: LeaseScope,
+}
+
+impl Drop for SocketPermit {
+    fn drop(&mut self) {
+        if let Ok(mut sockets) = self.admission.0.lock() {
+            if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                sockets.entry(self.scope)
+            {
+                if *entry.get() == 1 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() -= 1;
+                }
+            }
+        }
+    }
 }
 
 fn check_implemented(operation: Operation) -> ApiResult<()> {
@@ -185,17 +235,14 @@ async fn upgrade<S: Store + 'static>(
     mut parts: Parts,
     caller: CapabilityCaller,
 ) -> ApiResult<Response> {
+    host::check_local(state.capability_node, caller.target)?;
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &state)
         .await
         .map_err(|_| ErrorCode::UpgradeRequired)?;
     if !ws.requested_protocols().any(|value| value == SUBPROTOCOL) {
         return Err(ErrorCode::UpgradeRequired.into());
     }
-    let permit = state
-        .capability_sockets
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ErrorCode::CapabilityBusy)?;
+    let permit = state.capability_sockets.take(caller.target.scope)?;
     let connection = parts.extensions.remove::<Arc<ConnectionPermit>>();
     let changes = state.config.change_signal.subscribe();
     Ok(ws.protocols([SUBPROTOCOL])
@@ -207,12 +254,19 @@ async fn upgrade<S: Store + 'static>(
             let _admission = (permit, connection);
             let result = tokio::select! {
                 biased;
-                error = host::monitor(&*state.store, caller, changes, state.shutdown.clone()) => Some(error),
+                error = host::monitor(&*state.store, &state.capability_clock, caller, changes, state.shutdown.clone()) => Some(error),
                 result = serve(&state, &mut socket, caller) => result,
             };
             if let Some(error) = result {
                 tracing::info!(code = error.code(), "capability stream closed");
-                let _ = send(&mut socket, Frame::Problem { problem: error.into() }).await;
+                let _ = timeout(SOCKET_SEND_TIMEOUT, async {
+                    if send(&mut socket, Frame::Problem { problem: error.into() }).await {
+                        let _ = socket.send(Message::Close(Some(CloseFrame {
+                            code: close_code(error),
+                            reason: error.code().into(),
+                        }))).await;
+                    }
+                }).await;
             }
         }))
 }
@@ -222,24 +276,41 @@ async fn serve<S: Store>(
     socket: &mut WebSocket,
     caller: CapabilityCaller,
 ) -> Option<ErrorCode> {
+    let mut idle = Instant::now() + SOCKET_TIMEOUT;
     loop {
-        let frame = match timeout(SOCKET_TIMEOUT, socket.recv()).await {
-            Ok(Some(Ok(Message::Text(text)))) => text,
-            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
-            Ok(Some(Ok(Message::Binary(_)))) => return Some(ErrorCode::InvalidRequest),
-            Ok(_) => return None,
-            Err(_) => return Some(ErrorCode::CapabilityDeadlineExceeded),
+        let frame = match receive_text(idle, socket).await {
+            Ok(Some(text)) => text,
+            Ok(None) => return None,
+            Err(error) => return Some(error),
         };
+        idle = Instant::now() + SOCKET_TIMEOUT;
         let call = match serde_json::from_str::<CapabilityCall>(&frame) {
             Ok(call) => call,
             Err(_) => return Some(ErrorCode::InvalidRequest),
         };
-        let response = match invoke(state, caller, call).await {
+        let request = invoke(state, caller, call);
+        tokio::pin!(request);
+        let result = loop {
+            tokio::select! {
+                // A disconnected client drops this waiter. An already dispatched
+                // mutation still completes and records its receipt in the agent.
+                frame = socket.recv() => match frame {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Text(_) | Message::Binary(_))) => return Some(ErrorCode::InvalidRequest),
+                    _ => return None,
+                },
+                result = &mut request => break result,
+            }
+        };
+        let response = match result {
             Ok(value) => Frame::Result { value },
             Err(error)
                 if matches!(
                     error.0,
-                    ErrorCode::CapabilityLeaseEnded | ErrorCode::EphemeralClockUnavailable
+                    ErrorCode::CapabilityLeaseEnded
+                        | ErrorCode::EphemeralClockUnavailable
+                        | ErrorCode::CapabilityChannelLost
+                        | ErrorCode::Unavailable
                 ) =>
             {
                 return Some(error.0)
@@ -257,6 +328,41 @@ async fn serve<S: Store>(
     }
 }
 
+trait SocketRead {
+    fn receive(&mut self) -> impl Future<Output = Option<Result<Message, ()>>> + Send;
+}
+
+impl SocketRead for WebSocket {
+    async fn receive(&mut self) -> Option<Result<Message, ()>> {
+        self.recv().await.map(|frame| frame.map_err(|_| ()))
+    }
+}
+
+async fn receive_text(
+    deadline: Instant,
+    socket: &mut impl SocketRead,
+) -> Result<Option<Utf8Bytes>, ErrorCode> {
+    loop {
+        match timeout_at(deadline, socket.receive()).await {
+            Ok(Some(Ok(Message::Text(text)))) => return Ok(Some(text)),
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+            Ok(Some(Ok(Message::Binary(_)))) => return Err(ErrorCode::InvalidRequest),
+            Ok(_) => return Ok(None),
+            Err(_) => return Err(ErrorCode::CapabilityDeadlineExceeded),
+        }
+    }
+}
+
+fn close_code(error: ErrorCode) -> u16 {
+    match error {
+        ErrorCode::InvalidRequest => 4400,
+        ErrorCode::CapabilityDeadlineExceeded => 4408,
+        ErrorCode::CapabilityLeaseEnded => 4410,
+        ErrorCode::CapabilityChannelLost => 4412,
+        _ => 1013,
+    }
+}
+
 async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
     let Ok(data) = serde_json::to_string(&frame) else {
         return false;
@@ -265,4 +371,60 @@ async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
         timeout(SOCKET_SEND_TIMEOUT, socket.send(Message::Text(data.into()))).await,
         Ok(Ok(()))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canaveral_domain::ProjectScope;
+
+    #[test]
+    fn socket_limits_are_global_and_per_lease() {
+        let sockets = Arc::new(SocketAdmission::default());
+        let scope = |lease| LeaseScope {
+            project: ProjectScope {
+                organisation_id: Uuid::from_u128(1),
+                project_id: Uuid::from_u128(2),
+            },
+            request_id: Uuid::from_u128(3),
+            lease_id: Uuid::from_u128(lease),
+        };
+        let mut permits: Vec<_> = (0..4).map(|_| sockets.take(scope(1)).unwrap()).collect();
+        assert_eq!(
+            sockets.take(scope(1)).err().unwrap().0,
+            ErrorCode::CapabilityBusy
+        );
+        drop(permits.pop());
+        permits.push(sockets.take(scope(1)).unwrap());
+        for lease in 2..=29 {
+            permits.push(sockets.take(scope(lease)).unwrap());
+        }
+        assert_eq!(
+            sockets.take(scope(30)).err().unwrap().0,
+            ErrorCode::CapabilityBusy
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_frames_do_not_extend_socket_idle_and_binary_is_refused() {
+        let deadline = Instant::now() + SOCKET_TIMEOUT;
+        struct Frames(bool, bool);
+        impl SocketRead for Frames {
+            async fn receive(&mut self) -> Option<Result<Message, ()>> {
+                if self.0 {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Some(Ok(Message::Ping(Vec::new().into())))
+                } else if std::mem::replace(&mut self.1, true) {
+                    None
+                } else {
+                    Some(Ok(Message::Binary(vec![1].into())))
+                }
+            }
+        }
+        let result = receive_text(deadline, &mut Frames(true, false)).await;
+        assert!(matches!(result, Err(ErrorCode::CapabilityDeadlineExceeded)));
+        assert_eq!(Instant::now(), deadline);
+        let result = receive_text(Instant::now() + SOCKET_TIMEOUT, &mut Frames(false, false)).await;
+        assert!(matches!(result, Err(ErrorCode::InvalidRequest)));
+    }
 }

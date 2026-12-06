@@ -13,6 +13,10 @@ pub struct NodeIdentity(NodeActor);
 impl NodeIdentity {
     /// The in-memory bootstrap uses an installation-local node ID.
     pub const TRANSIENT_NODE_ID: Uuid = Uuid::nil();
+
+    pub fn actor(self) -> NodeActor {
+        self.0
+    }
 }
 
 pub struct Bootstrap {

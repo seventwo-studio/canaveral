@@ -832,8 +832,11 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                 return Err(StoreError::Corrupt.into());
             };
             if Some(fingerprint) == operation.map(|op| op.fingerprint) {
-                // A replay returns the recorded outcome unchanged, whatever
-                // has happened to the resource since.
+                if let (Mutation::IssueLeaseKey { scope, verifier }, Outcome::V1(Applied::Empty)) =
+                    (&command.mutation, &outcome)
+                {
+                    return lease_key::replay(tx, identity, command.at, *scope, *verifier);
+                }
                 return Ok(outcome);
             }
             return Err(ErrorCode::OperationConflict.into());

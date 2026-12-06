@@ -4,7 +4,8 @@ use canaveral_agent_protocol::{
 };
 use canaveral_capability::{self as contract, Advertisement, Reply, Request};
 use canaveral_domain::{
-    Actor, ErrorCode, LeaseScope, LeaseTarget, Query, QueryKind, Store, Verifier, View,
+    Actor, ErrorCode, LeaseScope, LeaseTarget, NodeActor, Query, QueryKind, Store, Timestamp,
+    Verifier, View,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use std::future::{pending, Future};
 use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{interval, sleep_until, timeout, Instant, MissedTickBehavior};
@@ -75,8 +76,129 @@ pub trait CapabilityHop: Send + Sync {
         -> CapabilityFuture<'_, Reply>;
 }
 
+const CLOCK_STALE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct Observation {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl Observation {
+    fn now() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    fn recent(self, previous: Self) -> bool {
+        self.monotonic
+            .checked_duration_since(previous.monotonic)
+            .is_some_and(|age| age < CLOCK_STALE)
+            && self
+                .wall
+                .duration_since(previous.wall)
+                .is_ok_and(|age| age < CLOCK_STALE)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ClockProgress(Mutex<Option<(Timestamp, Observation, Option<Observation>)>>);
+
+impl ClockProgress {
+    pub(crate) async fn sample(&self, store: &impl Store) -> CapabilityResult<()> {
+        let start = Observation::now();
+        let value = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+            if !store
+                .ephemeral_clock_available()
+                .await
+                .map_err(|_| ErrorCode::Unavailable)?
+            {
+                return Err(ErrorCode::EphemeralClockUnavailable);
+            }
+            store
+                .read(Query {
+                    actor: Actor::Internal,
+                    at: 0,
+                    kind: QueryKind::Clock,
+                })
+                .await
+                .map_err(|_| ErrorCode::Unavailable)?
+        })
+        .await
+        .map_err(|_| ErrorCode::Unavailable)??;
+        let View::Clock(at) = value.value else {
+            return Err(ErrorCode::Internal);
+        };
+        let observed = Observation::now();
+        let mut state = self.0.lock().map_err(|_| ErrorCode::Internal)?;
+        if state.is_none_or(|(_, previous, _)| start.monotonic >= previous.monotonic) {
+            let advanced = state.and_then(|(old, previous, progress)| {
+                if !start.recent(previous) || at < old {
+                    None
+                } else if at > old {
+                    Some(start)
+                } else {
+                    progress
+                }
+            });
+            *state = Some((at, start, advanced));
+        }
+        if state
+            .and_then(|(_, _, progress)| progress)
+            .is_some_and(|seen| observed.recent(seen))
+        {
+            Ok(())
+        } else {
+            Err(ErrorCode::EphemeralClockUnavailable)
+        }
+    }
+
+    pub(crate) async fn start<S: Store + 'static>(
+        store: &Arc<S>,
+        shutdown: Option<watch::Receiver<()>>,
+    ) -> Arc<Self> {
+        let clock = Arc::new(Self::default());
+        let _ = clock.sample(&**store).await;
+        let weak_clock = Arc::downgrade(&clock);
+        let weak_store = Arc::downgrade(store);
+        tokio::spawn(async move {
+            let observe = async {
+                loop {
+                    tokio::time::sleep(CAPABILITY_REVOCATION_POLL).await;
+                    let (Some(clock), Some(store)) = (weak_clock.upgrade(), weak_store.upgrade())
+                    else {
+                        break;
+                    };
+                    let _ = clock.sample(&*store).await;
+                }
+            };
+            if let Some(mut shutdown) = shutdown {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => {}
+                    () = observe => {}
+                }
+            } else {
+                observe.await;
+            }
+        });
+        clock
+    }
+}
+
+pub(crate) fn check_local(local: Option<NodeActor>, target: LeaseTarget) -> CapabilityResult<()> {
+    match local {
+        Some(node) if node == target.node => Ok(()),
+        Some(_) => Err(ErrorCode::CapabilityRemote),
+        None => Err(ErrorCode::CapabilityUnavailable),
+    }
+}
+
 pub(crate) async fn authorise(
     store: &impl Store,
+    clock: &ClockProgress,
     scope: LeaseScope,
     verifier: Verifier,
 ) -> CapabilityResult<LeaseTarget> {
@@ -89,13 +211,7 @@ pub(crate) async fn authorise(
             })
             .await
             .map_err(|_| ErrorCode::Unavailable)??;
-        if !store
-            .ephemeral_clock_available()
-            .await
-            .map_err(|_| ErrorCode::Unavailable)?
-        {
-            return Err(ErrorCode::EphemeralClockUnavailable);
-        }
+        clock.sample(store).await?;
         let View::LeaseTarget(target) = view.value else {
             return Err(ErrorCode::Internal);
         };
@@ -105,8 +221,12 @@ pub(crate) async fn authorise(
     result.unwrap_or(Err(ErrorCode::Unavailable))
 }
 
-async fn revalidate(store: &impl Store, caller: CapabilityCaller) -> CapabilityResult<()> {
-    match authorise(store, caller.target.scope, caller.verifier).await {
+async fn revalidate(
+    store: &impl Store,
+    clock: &ClockProgress,
+    caller: CapabilityCaller,
+) -> CapabilityResult<()> {
+    match authorise(store, clock, caller.target.scope, caller.verifier).await {
         Ok(target) if target == caller.target => Ok(()),
         Ok(_) | Err(ErrorCode::NotFound) => Err(ErrorCode::CapabilityLeaseEnded),
         Err(error) => Err(error),
@@ -128,6 +248,7 @@ enum SessionState {
 #[derive(Clone)]
 struct Session {
     channel: Uuid,
+    verifier: Verifier,
     calls: mpsc::Sender<Pending>,
     state: watch::Receiver<SessionState>,
 }
@@ -162,7 +283,8 @@ type Sessions = Arc<Mutex<BTreeMap<LeaseScope, Session>>>;
 
 pub(crate) struct LocalCapabilityHop<S> {
     pub store: Arc<S>,
-    pub node_id: Option<Uuid>,
+    pub node: Option<NodeActor>,
+    clock: Arc<ClockProgress>,
     pub connector: Arc<dyn TargetConnector>,
     pub changes: ChangeSignal,
     pub shutdown: Option<watch::Receiver<()>>,
@@ -172,14 +294,16 @@ pub(crate) struct LocalCapabilityHop<S> {
 impl<S: Store + 'static> LocalCapabilityHop<S> {
     pub(crate) fn new(
         store: Arc<S>,
-        node_id: Option<Uuid>,
+        node: Option<NodeActor>,
+        clock: Arc<ClockProgress>,
         connector: Arc<dyn TargetConnector>,
         changes: ChangeSignal,
         shutdown: Option<watch::Receiver<()>>,
     ) -> Self {
         Self {
             store,
-            node_id,
+            node,
+            clock,
             connector,
             changes,
             shutdown,
@@ -188,12 +312,8 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
     }
 
     async fn check(&self, caller: CapabilityCaller) -> CapabilityResult<()> {
-        revalidate(&*self.store, caller).await?;
-        match self.node_id {
-            Some(id) if id == caller.target.node.node_id => Ok(()),
-            Some(_) => Err(ErrorCode::CapabilityRemote),
-            None => Err(ErrorCode::CapabilityUnavailable),
-        }
+        revalidate(&*self.store, &self.clock, caller).await?;
+        check_local(self.node, caller.target)
     }
 
     fn session(
@@ -205,7 +325,10 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
         let scope = caller.target.scope;
         if let Some(session) = sessions.get(&scope) {
             if channel.is_none_or(|id| id == session.channel) {
-                return Ok(session.clone());
+                if session.verifier.matches(caller.verifier) {
+                    return Ok(session.clone());
+                }
+                return Err(ErrorCode::CapabilityChannelLost);
             }
         }
         if channel.is_some() {
@@ -220,6 +343,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
         let (status, state) = watch::channel(SessionState::Connecting);
         let session = Session {
             channel,
+            verifier: caller.verifier,
             calls,
             state,
         };
@@ -227,18 +351,23 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
         let registry = self.sessions.clone();
         let store = self.store.clone();
         let connector = self.connector.clone();
+        let clock = self.clock.clone();
         let changes = self.changes.subscribe();
         let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
+            // Keep the transport shutdown barrier until this task releases the store.
+            let shutdown_guard = shutdown.clone();
             let error = tokio::select! {
                 biased;
-                error = monitor(&*store, caller, changes, shutdown) => error,
-                error = run(&*store, caller, channel, &*connector, &status, inbound) => error,
+                error = monitor(&*store, &clock, caller, changes, shutdown) => error,
+                error = run(&*store, &clock, caller, channel, &*connector, &status, inbound) => error,
             };
-            status.send_replace(SessionState::Closed(error));
             if let Ok(mut sessions) = registry.lock() {
                 sessions.remove(&scope);
             }
+            drop(store);
+            drop(shutdown_guard);
+            status.send_replace(SessionState::Closed(error));
             tracing::info!(lease_id = %scope.lease_id, %channel, code = error.code(), "capability session closed");
         });
         Ok(session)
@@ -251,7 +380,7 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
             self.check(caller).await?;
             let mut session = self.session(caller, None)?;
             let advertisement = session.ready().await?;
-            revalidate(&*self.store, caller).await?;
+            revalidate(&*self.store, &self.clock, caller).await?;
             Ok(TargetAdvertisement {
                 channel: session.channel,
                 advertisement: (*advertisement).clone(),
@@ -285,7 +414,7 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
                 Ok(reply) => reply?,
                 Err(_) => return Err(session.failure().await),
             };
-            revalidate(&*self.store, caller).await?;
+            revalidate(&*self.store, &self.clock, caller).await?;
             Ok(reply)
         })
     }
@@ -293,6 +422,7 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
 
 pub(crate) async fn monitor(
     store: &impl Store,
+    clock: &ClockProgress,
     caller: CapabilityCaller,
     mut changes: watch::Receiver<()>,
     mut shutdown: Option<watch::Receiver<()>>,
@@ -312,7 +442,7 @@ pub(crate) async fn monitor(
             _ = changes.changed() => {}
             _ = tick.tick() => {}
         }
-        if let Err(error) = revalidate(store, caller).await {
+        if let Err(error) = revalidate(store, clock, caller).await {
             return error;
         }
     }
@@ -320,6 +450,7 @@ pub(crate) async fn monitor(
 
 async fn run(
     store: &impl Store,
+    clock: &ClockProgress,
     caller: CapabilityCaller,
     channel: Uuid,
     connector: &dyn TargetConnector,
@@ -356,54 +487,65 @@ async fn run(
         let Some(next) = id.checked_add(1) else {
             return ErrorCode::CapabilityChannelLost;
         };
-        let mut owner = None;
+        let mut waiting: Option<Pending> = None;
         let idle = sleep_until(Instant::now() + CAPABILITY_SESSION_IDLE);
-        let outbound = async {
-            while let Some(call) = inbound.recv().await {
-                if call.reply.is_closed() {
-                    continue;
-                }
-                if let Err(error) = revalidate(store, caller).await {
-                    let _ = call.reply.send(Err(error));
-                    continue;
-                }
-                if call.request.operation == contract::Operation::TerminalReconnect
-                    && call
-                        .request
-                        .mutation
-                        .is_some_and(|mutation| mutation > mutation_high_water)
-                {
-                    if let Ok(terminal) = call.request.args::<contract::TerminalRead>() {
-                        owner = Some((call.reply, Some(call.request), None));
-                        return Message::StreamOpen {
-                            id: next,
-                            binding: StreamBinding::Terminal { terminal },
-                        };
+        tokio::pin!(idle);
+        let event = loop {
+            let outbound = async {
+                loop {
+                    if waiting.is_none() {
+                        waiting = inbound.recv().await;
                     }
+                    let Some(call) = &waiting else {
+                        return pending().await;
+                    };
+                    if call.reply.is_closed() {
+                        waiting = None;
+                        continue;
+                    }
+                    if let Err(error) = revalidate(store, clock, caller).await {
+                        if let Some(call) = waiting.take() {
+                            let _ = call.reply.send(Err(error));
+                        }
+                        continue;
+                    }
+                    if call.reply.is_closed() {
+                        waiting = None;
+                        continue;
+                    }
+                    return match reconnect_binding(&call.request, mutation_high_water) {
+                        Some(binding) => Message::StreamOpen { id: next, binding },
+                        None => Message::Request {
+                            id: next,
+                            request: call.request.clone(),
+                        },
+                    };
                 }
-                let mutation = call.request.mutation;
-                owner = Some((call.reply, None, mutation));
-                return Message::Request {
-                    id: next,
-                    request: call.request,
-                };
+            };
+            match tokio::select! {
+                event = driver.next_with(outbound) => event,
+                _ = &mut idle => return ErrorCode::CapabilityChannelLost,
+            } {
+                Ok(DriverEvent::Received(Message::Pong { .. })) => continue,
+                event => break event,
             }
-            pending().await
         };
-        let event = tokio::select! {
-            event = driver.next_with(outbound) => event,
-            _ = idle => return ErrorCode::CapabilityChannelLost,
-        };
-        let Some((owner, reconnect, mutation)) = owner else {
+        let Some(Pending {
+            reply: owner,
+            request,
+        }) = waiting
+        else {
             return ErrorCode::CapabilityChannelLost;
         };
+        let reconnect = reconnect_binding(&request, mutation_high_water).is_some();
+        let mutation = request.mutation;
         match event {
             Ok(DriverEvent::Sent) => {
                 id = next;
-                if let Some(request) = reconnect {
+                if reconnect {
                     // The WebSocket may have gone away while the shared agent
                     // channel stayed up. Detach the PTY at its validated cursor.
-                    match driver.next().await {
+                    match next_response(&mut driver).await {
                         Ok(Message::StreamReady { id: stream }) if stream == id => {}
                         Ok(Message::StreamAbort { id: stream, error }) if stream == id => {
                             let _ = owner.send(Ok(Reply::Error(error)));
@@ -428,7 +570,7 @@ async fn run(
                 } else if let Some(mutation) = mutation {
                     mutation_high_water = mutation_high_water.max(mutation);
                 }
-                match driver.next().await {
+                match next_response(&mut driver).await {
                     Ok(Message::Reply {
                         id: reply_id,
                         reply,
@@ -446,13 +588,38 @@ async fn run(
     }
 }
 
+fn reconnect_binding(request: &Request, high_water: u64) -> Option<StreamBinding> {
+    if request.operation != contract::Operation::TerminalReconnect
+        || request
+            .mutation
+            .is_none_or(|mutation| mutation <= high_water)
+    {
+        return None;
+    }
+    request
+        .args()
+        .ok()
+        .map(|terminal| StreamBinding::Terminal { terminal })
+}
+
+async fn next_response(
+    driver: &mut NodeDriver<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+) -> wire::Result<Message> {
+    loop {
+        match driver.next().await? {
+            Message::Pong { .. } => continue,
+            response => return Ok(response),
+        }
+    }
+}
+
 pub(crate) fn contract_error(error: contract::Error) -> ErrorCode {
     use contract::Error::*;
     match error {
         CapabilityUnsupported => ErrorCode::CapabilityUnsupported,
         InvalidRequest => ErrorCode::InvalidRequest,
         InvalidPath => ErrorCode::CapabilityInvalidPath,
-        NotFound => ErrorCode::NotFound,
+        NotFound => ErrorCode::CapabilityNotFound,
         PermissionDenied => ErrorCode::CapabilityPermissionDenied,
         Conflict => ErrorCode::CapabilityConflict,
         LimitExceeded => ErrorCode::CapabilityLimitExceeded,
@@ -466,15 +633,23 @@ pub(crate) fn contract_error(error: contract::Error) -> ErrorCode {
 }
 
 #[cfg(test)]
+#[path = "capability_host/heartbeat_tests.rs"]
+mod heartbeat_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use canaveral_domain::{CredentialKind, MemoryStore, NodeActor, ProjectScope};
+    use canaveral_domain::{CredentialKind, MemoryStore, ProjectScope};
 
     #[tokio::test]
     async fn one_channel_per_lease_and_session_admission_is_bounded() {
         let hop = LocalCapabilityHop::new(
             Arc::new(MemoryStore::default()),
-            Some(Uuid::from_u128(1)),
+            Some(NodeActor {
+                node_id: Uuid::from_u128(1),
+                incarnation: 1,
+            }),
+            Arc::default(),
             Arc::new(RefusingConnector),
             ChangeSignal::default(),
             None,

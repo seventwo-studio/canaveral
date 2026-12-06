@@ -281,6 +281,7 @@ impl Server {
         };
         let diagnostics = Diagnostics {
             node_id: node.id,
+            incarnation: node.cluster.incarnation,
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
             health: |_| {

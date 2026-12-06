@@ -23,14 +23,19 @@ fn recorded_hold(reader: &impl Reader, node: Uuid) -> StorageResult<Option<Hold>
 }
 
 fn withdraw_hold(plan: &mut Plan, reader: &impl Reader, node: Uuid, hold: Hold) -> Decision<()> {
+    let at = maintenance::clock(reader)?.at;
     for &object in &hold.victims {
         let Some(Resource::Ephemeral(mut value)) = object_resource(reader, object)? else {
             continue;
         };
         if value.state == EphemeralState::PreemptionNotice {
             let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
-            value.state = lease.notice_from.take().ok_or(StoreError::Corrupt)?;
-            lease.notice_deadline = None;
+            if lease.notice_deadline.ok_or(StoreError::Corrupt)? <= at {
+                end(&mut value, EphemeralState::Preempted)?;
+            } else {
+                value.state = lease.notice_from.take().ok_or(StoreError::Corrupt)?;
+                lease.notice_deadline = None;
+            }
             put_request(plan, *value)?;
         }
     }

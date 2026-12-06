@@ -89,19 +89,39 @@ async fn start(
     connector: Arc<dyn TargetConnector>,
     changes: ChangeSignal,
 ) -> Server {
+    start_with_store(store, node_id, connector, changes, Limits::default()).await
+}
+
+async fn start_with_store<S: Store + 'static>(
+    store: Arc<S>,
+    node_id: Uuid,
+    connector: Arc<dyn TargetConnector>,
+    changes: ChangeSignal,
+    limits: Limits,
+) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let config = ApiConfig {
         origin: base.clone(),
         secure: false,
         dashboard: None,
-        limits: Limits::default(),
+        limits,
         change_signal: changes,
     };
     let (stopping, signals) = watch::channel(());
-    let app = router_with_connector(store, config, node_id, connector, signals)
-        .await
-        .unwrap();
+    let app = router_with_connector(
+        store.clone(),
+        config,
+        NodeActor {
+            node_id,
+            incarnation: 1,
+        },
+        connector,
+        signals,
+    )
+    .await
+    .unwrap();
+    advance_clock(&*store).await;
     let (shutdown, stop) = oneshot::channel();
     let task = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -206,12 +226,10 @@ async fn claim(server: &Server, f: &Fixture, lease_path: &str) -> Auth {
     issued.assert_status(201);
     assert_eq!(issued.headers["cache-control"], "no-store");
     let token = issued.json()["leaseKey"].as_str().unwrap().to_owned();
-    for op in [operation, Uuid::new_v4()] {
-        server
-            .send_id(Method::PUT, &path, &Auth::key(&f.key), None, None, op)
-            .await
-            .code(ErrorCode::LeaseKeyAlreadyIssued);
-    }
+    server
+        .send(Method::PUT, &path, &Auth::key(&f.key), None, None)
+        .await
+        .code(ErrorCode::LeaseKeyAlreadyIssued);
     Auth(Some(format!("LeaseKey {token}")))
 }
 
@@ -302,7 +320,7 @@ impl<'a> Harness<'a> {
         if reply["type"] == "result" {
             cap::Reply::Ok(reply["value"].clone())
         } else {
-            cap::Reply::Error(serde_json::from_value(reply["problem"]["code"].clone()).unwrap())
+            cap::Reply::Error(client_error(reply["problem"]["code"].clone()))
         }
     }
 
@@ -367,7 +385,7 @@ impl conformance::Harness for Harness<'_> {
         if response.status == 200 {
             cap::Reply::Ok(result)
         } else {
-            cap::Reply::Error(serde_json::from_value(result["code"].clone()).unwrap())
+            cap::Reply::Error(client_error(result["code"].clone()))
         }
     }
 
@@ -477,6 +495,11 @@ async fn lease_keys_are_one_time_and_conceal_other_scopes() {
     let (path, first) = reserve(&f, 970, 971, 1).await;
     let (second, _) = reserve(&f, 972, 973, 1).await;
     let server = f.serve().await;
+    server
+        .send(Method::GET, "/installation", f.auth("operator"), None, None)
+        .await
+        .assert_status(200);
+    advance_clock(&*f.s).await;
     let ad = format!("{path}/capabilities");
     let issue_path = format!("{path}/key");
     server
@@ -575,6 +598,17 @@ async fn lease_keys_are_one_time_and_conceal_other_scopes() {
         .send(Method::GET, &ad, &key, None, None)
         .await
         .code(ErrorCode::CapabilityRemote);
+    let request = remote
+        .request(Method::GET, &stream, &key)
+        .header("Connection", "upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Protocol", STREAM_PROTOCOL);
+    remote
+        .checked(request, Method::GET, &stream)
+        .await
+        .code(ErrorCode::CapabilityRemote);
     timeout(WAIT, remote.stop()).await.unwrap();
     assert!(exits.try_recv().is_err());
     server
@@ -645,7 +679,10 @@ async fn interrupted_transfer_and_terminal_resume_and_restart() {
             TerminalOpen,
             Some(3),
             cap::TerminalOpen {
-                process: process("/bin/cat", &[]),
+                process: cap::Process {
+                    timeout_ms: 60_000,
+                    ..process("/bin/cat", &[])
+                },
                 rows: 24,
                 cols: 80,
             },
@@ -685,6 +722,17 @@ async fn interrupted_transfer_and_terminal_resume_and_restart() {
     .await
     .unwrap();
     h.change_socket().await;
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    for second in 1..=31 {
+        heartbeat.tick().await;
+        advance_clock(&*f.s).await;
+        if second % 10 == 1 {
+            assert_eq!(target(&server, &path, &key).await.channel, h.ad.channel);
+        }
+    }
     let reconnect: cap::TerminalOutput =
         h.invoke(TerminalReconnect, Some(5), &cursor).await.unwrap();
     assert!(reconnect
@@ -795,6 +843,7 @@ struct FixturePeer {
     ready: mpsc::UnboundedSender<Uuid>,
     requested: mpsc::UnboundedSender<Uuid>,
     oversized: Option<Uuid>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl TargetConnector for FixturePeer {
@@ -806,7 +855,7 @@ impl TargetConnector for FixturePeer {
             let (mut input, mut output) = tokio::io::split(peer);
             let (ready, requested) = (self.ready.clone(), self.requested.clone());
             let oversized = self.oversized == Some(lease_id);
-            tokio::spawn(async move {
+            let worker = tokio::spawn(async move {
                 let wire::Message::Hello { binding, .. } =
                     wire::receive(&mut input, WAIT).await.unwrap()
                 else {
@@ -846,6 +895,7 @@ impl TargetConnector for FixturePeer {
                     0
                 );
             });
+            self.tasks.lock().unwrap().push(worker);
             Ok(AgentConnection {
                 generation: NonZeroU64::MIN,
                 reader: Box::new(reader),
@@ -874,13 +924,21 @@ enum End {
     Release,
     Expire,
     Preempt,
+    DisableOrganisation,
+    StopClock,
 }
 
 #[tokio::test]
 async fn in_flight_streams_end_on_release_expiry_and_preemption() {
-    for (index, end) in [End::Release, End::Expire, End::Preempt]
-        .into_iter()
-        .enumerate()
+    for (index, end) in [
+        End::Release,
+        End::Expire,
+        End::Preempt,
+        End::DisableOrganisation,
+        End::StopClock,
+    ]
+    .into_iter()
+    .enumerate()
     {
         eprintln!("lease revocation fixture {index} {end:?}");
         let f = Fixture::build().await;
@@ -889,6 +947,7 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
         let (ready, mut ready_events) = mpsc::unbounded_channel();
         let (requested, mut requests) = mpsc::unbounded_channel();
         let changes = ChangeSignal::default();
+        let tasks = Arc::new(Mutex::new(Vec::new()));
         let server = start(
             f.s.clone(),
             f.node,
@@ -896,6 +955,7 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
                 ready,
                 requested,
                 oversized: None,
+                tasks: tasks.clone(),
             }),
             changes.clone(),
         )
@@ -934,7 +994,7 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
             }
             End::Expire => {
                 canaveral_domain::testing::tick_to(&*f.s, lease.deadline).await;
-                changes.notify();
+                // Deliberately omit the API change signal.
             }
             End::Preempt => {
                 let mut spec = ephemeral_spec();
@@ -971,23 +1031,52 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
                 assert_eq!(notices.len(), 1);
                 assert_eq!(notices[0].lease_id, lease.id);
                 canaveral_domain::testing::tick_to(&*f.s, notices[0].deadline).await;
+                // The elapsed notice alone must invalidate the key.
+            }
+            End::DisableOrganisation => {
+                let View::Resource(Resource::Organisation(org)) =
+                    f.s.read(Query {
+                        actor: f.operator,
+                        at: time(),
+                        kind: QueryKind::Get(Subject::Object(Object {
+                            collection: Collection::Organisations,
+                            id: f.org,
+                        })),
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value
+                else {
+                    panic!("no organisation")
+                };
                 proposal(
                     &f.s,
-                    Actor::Node(lease.node),
-                    Mutation::FinishEphemeralPreemption {
-                        project: f.project,
-                        request_id: id(950),
-                        lease_id: lease.id,
+                    f.operator,
+                    Mutation::EditOrganisation {
+                        organisation_id: f.org,
+                        state: OrganisationState::Disabled,
                     },
-                    None,
+                    Some(org.version),
                     time(),
                 )
                 .await;
-                changes.notify();
             }
+            End::StopClock => {}
         }
         let response = ws_frame(&mut socket).await;
-        assert_eq!(response["problem"]["code"], "capability_lease_ended");
+        let (error, close, admission) = if matches!(end, End::StopClock) {
+            (
+                ErrorCode::EphemeralClockUnavailable,
+                1013,
+                ErrorCode::EphemeralClockUnavailable,
+            )
+        } else {
+            (ErrorCode::CapabilityLeaseEnded, 4410, ErrorCode::NotFound)
+        };
+        assert_eq!(response["problem"]["code"], error.code());
+        assert!(matches!(timeout(WAIT, socket.next()).await.unwrap(),
+            Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == close));
         server
             .send(
                 Method::GET,
@@ -997,7 +1086,8 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
                 None,
             )
             .await
-            .code(ErrorCode::NotFound);
+            .code(admission);
+        join_peers(&tasks).await;
         timeout(WAIT, server.stop()).await.unwrap();
     }
 }
@@ -1010,6 +1100,7 @@ async fn hostile_peer_and_stalled_queue_are_isolated() {
     let (hostile, fault) = reserve(&f, 962, 963, 1).await;
     let (ready, mut ready_events) = mpsc::unbounded_channel();
     let (requested, mut requests) = mpsc::unbounded_channel();
+    let tasks = Arc::new(Mutex::new(Vec::new()));
     let server = start(
         f.s.clone(),
         f.node,
@@ -1017,6 +1108,7 @@ async fn hostile_peer_and_stalled_queue_are_isolated() {
             ready,
             requested,
             oversized: Some(fault.id),
+            tasks: tasks.clone(),
         }),
         ChangeSignal::default(),
     )
@@ -1091,5 +1183,366 @@ async fn hostile_peer_and_stalled_queue_are_isolated() {
         count += 1;
     }
     assert_eq!(count, 9);
+    join_peers(&tasks).await;
     timeout(WAIT, server.stop()).await.unwrap();
+}
+
+async fn advance_clock(store: &impl Store) {
+    let View::Clock(at) = store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::Clock,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("clock view")
+    };
+    canaveral_domain::testing::tick_to(store, at + 1).await;
+}
+
+fn client_error(code: Value) -> cap::Error {
+    if code == ErrorCode::CapabilityNotFound.code() {
+        cap::Error::NotFound
+    } else {
+        serde_json::from_value(code).unwrap()
+    }
+}
+
+struct DelayedClaim {
+    inner: Arc<MemoryStore>,
+    entered: tokio::sync::Notify,
+    commit: tokio::sync::Notify,
+    committed: tokio::sync::Notify,
+    first: std::sync::atomic::AtomicBool,
+}
+
+impl Store for DelayedClaim {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        Ok(true)
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        self.inner.read(query).await
+    }
+
+    async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        let Command::V2(ref change) = command;
+        if matches!(change.mutation, Mutation::IssueLeaseKey { .. })
+            && self.first.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.entered.notify_one();
+            self.commit.notified().await;
+            let outcome = self.inner.propose(command).await;
+            self.committed.notify_one();
+            outcome
+        } else {
+            self.inner.propose(command).await
+        }
+    }
+
+    async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
+        self.inner.changes(scope, cursor).await
+    }
+}
+
+#[tokio::test]
+async fn claim_retry_after_timeout_and_concurrent_retries_rotate() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (path, _) = reserve(&f, 910, 911, 1).await;
+    let gated = Arc::new(DelayedClaim {
+        inner: f.s.clone(),
+        entered: Default::default(),
+        commit: Default::default(),
+        committed: Default::default(),
+        first: true.into(),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let (fixture_connector, _) = connector(root.path());
+    let server = start_with_store(
+        gated.clone(),
+        f.node,
+        fixture_connector,
+        ChangeSignal::default(),
+        Limits {
+            request_timeout: Duration::from_secs(1),
+            body_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        },
+    )
+    .await;
+    let issue = format!("{path}/key");
+    let operation = Uuid::new_v4();
+    let owner = Auth::key(&f.key);
+    let send = || server.send_id(Method::PUT, &issue, &owner, None, None, operation);
+    let timed_out = async {
+        gated.entered.notified().await;
+        // The request deadline elapses while its durable proposal is still pending.
+    };
+    let (first, _) = tokio::join!(send(), timed_out);
+    first.code(ErrorCode::RequestTimeout);
+    gated.commit.notify_one();
+    timeout(WAIT, gated.committed.notified()).await.unwrap();
+
+    let ticket = |reply: Reply| {
+        reply.assert_status(201);
+        Auth(Some(format!(
+            "LeaseKey {}",
+            reply.json()["leaseKey"].as_str().unwrap()
+        )))
+    };
+    let original = ticket(send().await);
+    let first_channel = target(&server, &path, &original).await.channel;
+    let mut previous = ws(&server, &path, &original).await;
+    let (a, b) = tokio::join!(send(), send());
+    let a = ticket(a);
+    let b = ticket(b);
+    assert!(a.0 != b.0);
+    assert_eq!(
+        ws_frame(&mut previous).await["problem"]["code"],
+        "capability_lease_ended"
+    );
+    let ad = format!("{path}/capabilities");
+    server
+        .send(Method::GET, &ad, &original, None, None)
+        .await
+        .code(ErrorCode::NotFound);
+    // Exactly one of the returned keys is current. The old session may still
+    // be retiring before the valid key can open a fresh one.
+    let accepted = timeout(WAIT, async {
+        loop {
+            let (a, b) = tokio::join!(
+                server.send(Method::GET, &ad, &a, None, None),
+                server.send(Method::GET, &ad, &b, None, None),
+            );
+            match (a.status, b.status) {
+                (200, 404) => break a,
+                (404, 200) => break b,
+                (404, 503) | (503, 404) => tokio::task::yield_now().await,
+                unexpected => panic!("unexpected statuses {unexpected:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let fresh: TargetAdvertisement = serde_json::from_slice(&accepted.bytes).unwrap();
+    assert_ne!(fresh.channel, first_channel);
+    server
+        .send(Method::PUT, &issue, &owner, None, None)
+        .await
+        .code(ErrorCode::LeaseKeyAlreadyIssued);
+    let refusal = Uuid::new_v4();
+    for _ in 0..2 {
+        server
+            .send_id(
+                Method::PUT,
+                &issue,
+                f.auth("project_owner"),
+                None,
+                None,
+                refusal,
+            )
+            .await
+            .code(ErrorCode::NotFound);
+    }
+    drop(previous);
+    server.stop().await;
+}
+
+async fn join_peers(tasks: &Mutex<Vec<JoinHandle<()>>>) {
+    let peers = std::mem::take(&mut *tasks.lock().unwrap());
+    assert!(!peers.is_empty());
+    for peer in peers {
+        timeout(WAIT, peer).await.unwrap().unwrap();
+    }
+}
+
+struct ErrorPeer(mpsc::UnboundedSender<JoinHandle<()>>);
+
+impl TargetConnector for ErrorPeer {
+    fn connect(&self, _: LeaseTarget) -> CapabilityFuture<'_, AgentConnection> {
+        Box::pin(async {
+            let (node, mut peer) = tokio::io::duplex(8192);
+            let task = tokio::spawn(async move {
+                let wire::Message::Hello { binding, .. } =
+                    wire::receive(&mut peer, WAIT).await.unwrap()
+                else {
+                    panic!("expected hello")
+                };
+                wire::send(
+                    &mut peer,
+                    &wire::Message::Ready {
+                        binding,
+                        version: wire::VERSION,
+                        advertisement: cap::Advertisement {
+                            version: cap::VERSION,
+                            limits: cap::Limits::default(),
+                            operations: vec![cap::Operation::FilesStat],
+                        },
+                    },
+                    WAIT,
+                )
+                .await
+                .unwrap();
+                for (index, error) in [
+                    cap::Error::NotFound,
+                    cap::Error::PermissionDenied,
+                    cap::Error::Cancelled,
+                    cap::Error::DeadlineExceeded,
+                    cap::Error::Io,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let wire::Message::Request { id, request } =
+                        wire::receive(&mut peer, WAIT).await.unwrap()
+                    else {
+                        panic!("expected request")
+                    };
+                    assert_eq!(id, index as u64 + 1);
+                    assert_eq!(request.args::<cap::Path>().unwrap().path, "transfer");
+                    wire::send(
+                        &mut peer,
+                        &wire::Message::Reply {
+                            id,
+                            reply: cap::Reply::Error(error),
+                        },
+                        WAIT,
+                    )
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(
+                    timeout(WAIT, peer.read(&mut [0])).await.unwrap().unwrap(),
+                    0
+                );
+            });
+            assert!(self.0.send(task).is_ok());
+            let (reader, writer) = tokio::io::split(node);
+            Ok(AgentConnection {
+                generation: NonZeroU64::MIN,
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn route_validation_precedes_dispatch_and_agent_errors_are_distinct() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (base, _) = reserve(&f, 920, 921, 1).await;
+    let (tasks, mut peer) = mpsc::unbounded_channel();
+    let server = start(
+        f.s.clone(),
+        f.node,
+        Arc::new(ErrorPeer(tasks)),
+        ChangeSignal::default(),
+    )
+    .await;
+    let key = claim(&server, &f, &base).await;
+    let channel = target(&server, &base, &key).await.channel;
+    let invoke = |path, call| {
+        let path = format!("{base}/capabilities/{path}");
+        let server = &server;
+        let key = &key;
+        async move { server.send(Method::PUT, &path, key, Some(call), None).await }
+    };
+    invoke("files.read", json!(stat(channel)))
+        .await
+        .code(ErrorCode::InvalidRequest);
+    let mut invalid = stat(channel);
+    invalid.request.arguments = json!({"unexpected": "field"});
+    invoke("files.stat", json!(invalid))
+        .await
+        .code(ErrorCode::InvalidRequest);
+    for expected in [
+        ErrorCode::CapabilityNotFound,
+        ErrorCode::CapabilityPermissionDenied,
+        ErrorCode::CapabilityCancelled,
+        ErrorCode::CapabilityDeadlineExceeded,
+        ErrorCode::CapabilityIo,
+    ] {
+        invoke("files.stat", json!(stat(channel)))
+            .await
+            .code(expected);
+    }
+    let peer = timeout(WAIT, peer.recv()).await.unwrap().unwrap();
+    server.stop().await;
+    timeout(WAIT, peer).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn closing_socket_with_a_pending_call_releases_its_lease_slot() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (base, lease) = reserve(&f, 940, 941, 1).await;
+    let (ready, _) = mpsc::unbounded_channel();
+    let (requested, mut requests) = mpsc::unbounded_channel();
+    let tasks = Arc::new(Mutex::new(Vec::new()));
+    let server = start(
+        f.s.clone(),
+        f.node,
+        Arc::new(FixturePeer {
+            ready,
+            requested,
+            oversized: None,
+            tasks: tasks.clone(),
+        }),
+        ChangeSignal::default(),
+    )
+    .await;
+    let key = claim(&server, &f, &base).await;
+    let channel = target(&server, &base, &key).await.channel;
+    let mut sockets = Vec::new();
+    for _ in 0..4 {
+        sockets.push(ws(&server, &base, &key).await);
+    }
+    let mut pending = sockets.pop().unwrap();
+    pending
+        .send(Message::Text(
+            serde_json::to_string(&stat(channel)).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(WAIT, requests.recv()).await.unwrap(),
+        Some(lease.id)
+    );
+
+    let path = format!("{base}/capability-stream");
+    let upgrade = || {
+        server
+            .request(Method::GET, &path, &key)
+            .header("Connection", "upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Protocol", STREAM_PROTOCOL)
+    };
+    let blocked = server.checked(upgrade(), Method::GET, &path).await;
+    blocked.code(ErrorCode::CapabilityBusy);
+    assert_eq!(blocked.headers["retry-after"], "1");
+
+    pending.close(None).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let response = server.checked(upgrade(), Method::GET, &path).await;
+            if response.status == 101 {
+                break;
+            }
+            response.code(ErrorCode::CapabilityBusy);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(sockets);
+    server.stop().await;
+    join_peers(&tasks).await;
 }

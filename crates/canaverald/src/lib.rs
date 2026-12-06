@@ -65,8 +65,14 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if matches!(self.0, ErrorCode::RateLimited | ErrorCode::CapabilityBusy) {
-            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        match self.0 {
+            ErrorCode::RateLimited => {
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            }
+            ErrorCode::CapabilityBusy => {
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            }
+            _ => {}
         }
         response
     }

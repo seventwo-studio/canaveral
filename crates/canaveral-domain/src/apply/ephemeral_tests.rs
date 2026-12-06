@@ -2296,3 +2296,191 @@ fn ephemeral_admission_skips_whole_nonfitting_shapes() {
         eprintln!("{waiting} blocked: {planning:?} plan, {applying:?} apply with replay");
     }
 }
+
+#[test]
+fn lease_verifier_requires_live_parents_node_and_notice() {
+    let (mut tx, _, owner, _) = world();
+    let scope = LeaseScope {
+        project: PROJECT,
+        request_id: id(601),
+        lease_id: id(701),
+    };
+    let verifier = verifier(60);
+    send(
+        &mut tx,
+        owner,
+        1,
+        10,
+        submit(
+            PROJECT,
+            scope.request_id,
+            EphemeralSpec {
+                preemptible: true,
+                ..spec(950)
+            },
+        ),
+    );
+    let expected = choose(&tx, 10).unwrap();
+    send(
+        &mut tx,
+        CONTROL_ACTOR,
+        2,
+        10,
+        Mutation::AdmitEphemeral {
+            expected,
+            lease_id: scope.lease_id,
+        },
+    );
+    send(
+        &mut tx,
+        HOST_ACTOR,
+        3,
+        10,
+        Mutation::ReadyEphemeral {
+            project: PROJECT,
+            request_id: scope.request_id,
+            lease_id: scope.lease_id,
+        },
+    );
+    let issue = command(owner, 4, None, Mutation::IssueLeaseKey { scope, verifier });
+    assert_eq!(run(&mut tx, issue.clone()), Applied::Empty);
+    let mut conflicting = issue;
+    conflicting.operation.as_mut().unwrap().fingerprint = Fingerprint::of(b"different intent");
+    assert_eq!(
+        run(&mut tx, conflicting),
+        Applied::Rejected(ErrorCode::OperationConflict)
+    );
+    let project = project_object(PROJECT);
+    let delete = |seq, tx: &MemoryTransaction| {
+        command(
+            owner,
+            seq,
+            Some(required(tx, project).ok().unwrap().version()),
+            Mutation::Delete { object: project },
+        )
+    };
+    let blocked = delete(90, &tx);
+    // Evaluate the parent check without advancing beyond this live lease.
+    let blocked = CommandV2 { at: 10, ..blocked };
+    assert_eq!(
+        run(&mut tx, blocked),
+        Applied::Rejected(ErrorCode::ParentNotEmpty)
+    );
+    let read = |tx: &MemoryTransaction| {
+        read_as(
+            tx,
+            Actor::Internal,
+            QueryKind::LeaseTarget { scope, verifier },
+        )
+    };
+    assert_eq!(
+        read(&tx),
+        Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST }))
+    );
+    for changed in [0, 1, 2] {
+        let mut copy = tx.clone();
+        let mut node = fixture_node(&copy, HOST);
+        match changed {
+            0 => node.cluster.placement.fenced = true,
+            1 => node.cluster.state = NodeState::Removed,
+            _ => node.cluster.incarnation += 1,
+        }
+        put_node(&mut copy, node);
+        assert_eq!(read(&copy), Err(ErrorCode::NotFound), "node case {changed}");
+    }
+    for deleted in [
+        obj(Collection::Organisations, PROJECT.organisation_id),
+        project_object(PROJECT),
+    ] {
+        let mut copy = tx.clone();
+        copy.put(
+            RecordKey::Subject(Subject::Object(deleted)),
+            Record::Tombstone,
+        )
+        .unwrap();
+        assert_eq!(read(&copy), Err(ErrorCode::NotFound), "parent cascade");
+    }
+    let mut disabled = tx.clone();
+    let mut org = organisation(&disabled, PROJECT.organisation_id)
+        .unwrap()
+        .unwrap();
+    org.state = OrganisationState::Disabled;
+    disabled
+        .put(
+            RecordKey::Subject(Subject::Object(obj(Collection::Organisations, org.id))),
+            Record::Resource(Resource::Organisation(org)),
+        )
+        .unwrap();
+    assert_eq!(read(&disabled), Err(ErrorCode::NotFound));
+
+    let waiting = id(602);
+    send(
+        &mut tx,
+        owner,
+        5,
+        11,
+        submit(
+            PROJECT,
+            waiting,
+            EphemeralSpec {
+                priority: 7,
+                ..spec(100)
+            },
+        ),
+    );
+    let Applied::EphemeralNotices(notices) = send(
+        &mut tx,
+        CONTROL_ACTOR,
+        6,
+        12,
+        Mutation::NoticeEphemeralPreemption {
+            trigger: EphemeralPreemption::HigherPriority {
+                project: PROJECT,
+                request_id: waiting,
+            },
+        },
+    ) else {
+        panic!("no notice")
+    };
+    let deadline = notices[0].deadline;
+    advance_fixture_clock(&mut tx, deadline).unwrap();
+    assert_eq!(
+        read(&tx),
+        Err(ErrorCode::NotFound),
+        "notice elapsed without a finish"
+    );
+    send(
+        &mut tx,
+        owner,
+        7,
+        deadline,
+        Mutation::CancelEphemeral {
+            project: PROJECT,
+            request_id: waiting,
+        },
+    );
+    assert_eq!(
+        read(&tx),
+        Err(ErrorCode::NotFound),
+        "withdrawal must not resurrect access"
+    );
+    assert!(
+        matches!(read_ephemeral(&tx, owner, PROJECT, scope.request_id),
+        Ok(View::Resource(Resource::Ephemeral(request))) if request.state == EphemeralState::Preempted)
+    );
+    send(
+        &mut tx,
+        HOST_ACTOR,
+        8,
+        deadline,
+        Mutation::DestroyEphemeral {
+            project: PROJECT,
+            request_id: scope.request_id,
+            lease_id: scope.lease_id,
+        },
+    );
+    let delete = delete(91, &tx);
+    assert_eq!(run(&mut tx, delete), Applied::Empty);
+    assert!(object_resource(&tx, project).unwrap().is_none());
+    assert_eq!(read(&tx), Err(ErrorCode::NotFound));
+}

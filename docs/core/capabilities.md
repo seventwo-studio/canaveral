@@ -240,17 +240,22 @@ The submitter can claim a lease key once admission assigns a lease ID. Use
 the same account or project key that submitted the request. The key is a
 random 32-byte secret encoded as unpadded base64url with the prefix
 `cnv_lease_`. The state machine stores a SHA-256 verifier. The API returns
-the secret in a single `201` response and disables caching. A retry or a
-different claim ID returns `lease_key_already_issued`. If the successful
-response was lost, release the lease and request a replacement.
+a freshly generated key in a `201` response and disables caching. If the
+response is lost, resend the same `Operation-Id`. The retry returns a new
+key and revokes the previous key in the same transaction. If retries
+overlap, only the last committed key is valid. A different ID after
+issuance returns `lease_key_already_issued`. An earlier refusal replays as
+the original refusal. Fingerprint conflicts keep `operation_conflict`.
 
 Set `Authorization: LeaseKey <key>` for every capability request and
 WebSocket upgrade. Access starts when the environment is ready. The claim
 binds the key to its organisation, project, request and lease ID. A new
 lease always gets a new ID. The host also checks the assigned node
-incarnation and fencing. Release, expiry and the end of preemption notice
-revoke access. Wrong scopes, wrong credentials and ended leases return the
-same concealed `not_found` on new calls. A call or socket that already
+incarnation, fencing and tenant state. Release, expiry and the end of
+preemption notice revoke access. Wrong scopes, wrong credentials and
+ended leases return the same concealed `not_found` on new calls. If the
+guest cannot find a file or handle, its contract `not_found` becomes
+the HTTP problem `capability_not_found`. A call or socket that already
 entered the host receives `capability_lease_ended` if its lease ends during
 use. Project keys keep their existing management and inspection grants.
 
@@ -272,7 +277,18 @@ RFC 9457 `problem`. For uploads, resume at the offset returned by the
 transfer status call. For downloads and terminal output, resume at the
 last consumed byte. The channel stays open across API socket disconnects.
 Terminal reconnect restores the replay cursor, and command output can be
-inspected with independent stdout and stderr offsets.
+inspected with independent stdout and stderr offsets. Only a text request
+refreshes the socket idle deadline. The server observes disconnects while
+calls are pending. A mutation dispatched before disconnect may still
+complete and retain its reply in the agent.
+
+| Close code | Client action after the problem frame |
+| --- | --- |
+| 4400 | Correct the invalid message or framing. |
+| 4408 | Reconnect after socket inactivity. |
+| 4410 | Stop using the ended or revoked credential. |
+| 4412 | Rediscover the channel before sending new work. |
+| 1013 | Retry with backoff after a clock or store failure. |
 
 For a mutation, keep the same channel, ordered mutation number and request
 arguments when retrying. On `capability_channel_lost`, obtain a fresh
@@ -290,12 +306,15 @@ correlated replies. It closes the channel on lease revocation, daemon
 shutdown, idle timeout or peer failure. Admission, dispatch and reply
 delivery check live committed state. Sessions also follow committed change
 notifications and check once per second for background state changes.
-When the installation cannot advance its lease clock, new and active
-sessions fail closed.
+New and active sessions require observed progress of the committed clock
+in the last five seconds. The observation bound covers time spent
+suspended. A stalled driver or a sampling gap fails closed until clock
+progress can be observed again.
 
 | Host bound | Default |
 | --- | --- |
 | Agent sessions and capability WebSockets per daemon | 32 each |
+| Capability WebSockets per lease | 4 |
 | In-flight requests and queued calls per lease | 1 and 8 |
 | Host-to-agent terminal reconnect streams per lease | 1 at a time |
 | Request body, WebSocket message, and private protocol frame | 128 KiB each |
@@ -316,9 +335,14 @@ are logged with identifiers and error codes where available.
 carries the exact lease scope, assigned node incarnation, verifier and
 channel ID along with each bounded operation. The host checks lease
 authority independently. A future mesh hop must authenticate the sending
-control node before accepting that envelope. It must keep the same
-one-request/one-reply pacing and preserve per-stream credit if a later
-operation uses sustained data lanes. Losing the hop ends the call as
+control node before accepting that envelope. The hop needs a request
+identity, deadline and explicit cancellation, including cancellation when
+the upstream client disappears. The host must correlate the final
+outcome with that identity even when cancellation races dispatch. The
+hop must enforce one-request/one-reply pacing and carry stream IDs, credit
+and consumption acknowledgements for sustained data lanes. Each hop
+endpoint needs independent buffer limits and must retire its streams
+when the connection is lost. Losing the hop ends the call as
 `capability_channel_lost`. Replay across a new channel requires a new
 client decision. The in-process hop returns `capability_remote` for a
 target assigned elsewhere when a usable lease clock is available. The

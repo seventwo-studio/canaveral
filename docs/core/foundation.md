@@ -40,6 +40,10 @@ rejections. At capacity, existing receipts still replay and a new operation
 gets 429 `receipt_quota_exceeded`. The quota response takes no receipt slot.
 After the window, an ID may be treated as new once its receipt is pruned.
 
+A successful lease-key claim is the sole replay that changes state. The
+same receipt lets its submitter replace the current verifier and receive
+a fresh key. Claim refusals replay unchanged. [Lease key claim](capabilities.md#lease-capability-routes)
+
 The HTTP adapter builds the fingerprint from canonical validated intent. Use
 canonical serialisation of typed input, including the requested version and
 client-supplied values that affect the outcome. Replace token material with its

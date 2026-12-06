@@ -1400,6 +1400,7 @@ coverage:
         tests:
           - http::capability_routes::interrupted_transfer_and_terminal_resume_and_restart
   - capabilities:
+      - error:capability_not_found
       - error:permission_denied
       - error:cancelled
       - error:deadline_exceeded
@@ -1407,7 +1408,52 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - contract_lint::resource_event_and_problem_samples_match_the_contract
+          - http::capability_routes::route_validation_precedes_dispatch_and_agent_errors_are_distinct
+
+  - capabilities:
+      - feature:capability-keepalives
+      - feature:capability-idle-channel-limit
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::heartbeat_tests::keepalives_preserve_idle_call_and_revalidation
+          - canaverald::capability_host::heartbeat_tests::idle_channel_expires_even_when_peer_answers_keepalives
+          - http::capability_routes::interrupted_transfer_and_terminal_resume_and_restart
+  - capabilities:
+      - feature:capability-tenant-node-and-notice-revocation
+      - feature:capability-clock-progress
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::lease_verifier_requires_live_parents_node_and_notice
+          - canaverald::capability_host::heartbeat_tests::poll_revalidates_exact_incarnation_without_a_change_notification
+          - canaverald::capability_host::heartbeat_tests::clock_progress_expires_even_when_store_reports_availability
+          - durable::acknowledged_cli_writes_survive_sigkill
+          - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+  - capabilities:
+      - feature:capability-claim-retry
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::claim_retry_after_timeout_and_concurrent_retries_rotate
+  - capabilities:
+      - feature:capability-socket-bounds-and-disconnect
+      - feature:capability-socket-close-codes
+      - feature:capability-socket-locality
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::capabilities::tests::socket_limits_are_global_and_per_lease
+          - canaverald::api::capabilities::tests::heartbeat_frames_do_not_extend_socket_idle_and_binary_is_refused
+          - http::capability_routes::closing_socket_with_a_pending_call_releases_its_lease_slot
+          - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::lease_keys_are_one_time_and_conceal_other_scopes
+  - capabilities:
+      - feature:capability-validate-before-guest-dispatch
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::route_validation_precedes_dispatch_and_agent_errors_are_distinct
 
   # Target capability and guest channel contracts
   - capabilities:

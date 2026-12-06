@@ -43,6 +43,13 @@ macro_rules! operations {
         impl Operation {
             pub const ALL: &[Self] = &[$($(Self::$variant,)+)+];
 
+            pub fn wire_name(self) -> Option<&'static str> {
+                match self {
+                    $($(Self::$variant => Some($wire),)+)+
+                    Self::Unknown => None,
+                }
+            }
+
             pub fn capability(self) -> Capability {
                 match self {
                     $($(Self::$variant)|+ => Capability::$capability,)+

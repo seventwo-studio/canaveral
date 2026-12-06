@@ -25,8 +25,13 @@ paths:
     put:
       operationId: issueLeaseKey
       x-domain-binding: Mutation::IssueLeaseKey
-      summary: Claim the lease key once
-      description: Only the principal who submitted the admitted request can claim its key. A repeat never includes secret material.
+      summary: Claim the lease key
+      description: |
+        Only the submitter can claim the key. Retrying a successful claim with the same
+        Operation-Id returns 201 with a fresh key and revokes the previous key. Concurrent
+        claims with that ID leave only the last committed key valid. A different ID after
+        issuance returns lease_key_already_issued. Refused claims replay their refusal.
+        A receipt with a conflicting fingerprint returns operation_conflict.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -43,7 +48,7 @@ paths:
         - {$ref: '#/components/parameters/OperationId'}
       responses:
         "201":
-          description: The key is returned once and must be kept private.
+          description: The current key must be kept private. A successful retry returns a newly generated key.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/IssuedLeaseKey'}
@@ -95,7 +100,8 @@ paths:
       summary: Invoke a target operation
       description: |
         Use the capability contract's typed arguments and ordered mutation number. A retry uses
-        the original channel and mutation. Use the capability WebSocket for files.upload,
+        the original channel and mutation. A missing target file or handle returns capability_not_found.
+        Lease authority failures use concealed not_found. Use the capability WebSocket for files.upload,
         files.download, commands.inspect, terminal.attach, terminal.reconnect and terminal.write.
         Directory creation uses files.write as its path and files.mkdir as its request operation.
       x-authorization:
@@ -149,8 +155,15 @@ paths:
       summary: Exchange capability requests and results over WebSocket
       description: |
         Negotiate canaveral.capability.v1. Send one CapabilityCall JSON text frame at a time
-        and wait for its CapabilityFrame response before sending another. Use the transfer or
-        output cursor from the last acknowledged result when reconnecting on the same channel.
+        and wait for its CapabilityFrame response before sending another. Use the last
+        acknowledged cursor when reconnecting on the same channel. A disconnected in-flight
+        mutation may have completed. Retry it with its original channel and mutation number.
+        Only text requests refresh the five-minute idle deadline. The daemon accepts at most
+        four sockets per lease and 32 in total. Remote targets are refused before upgrading.
+        Server-initiated ends send a problem frame and then Close. Code 4400 means correct the
+        request or framing. Code 4408 means reconnect after idle timeout. Code 4410 means stop
+        using the ended or revoked credential. Code 4412 means rediscover the channel before
+        sending new work. Code 1013 means retry with backoff.
       x-authorization:
         - action: invoke_capability
           actors: [lease_key]
@@ -164,6 +177,12 @@ paths:
         - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
       x-websocket-request: {$ref: '#/components/schemas/CapabilityCall'}
       x-websocket-response: {$ref: '#/components/schemas/CapabilityFrame'}
+      x-websocket-refusals:
+        "4400": invalid_request
+        "4408": deadline_exceeded
+        "4410": capability_lease_ended
+        "4412": capability_channel_lost
+        "1013": [ephemeral_clock_unavailable, unavailable]
       responses:
         "101":
           description: WebSocket upgrade accepted.
@@ -2733,7 +2752,7 @@ components:
                   status:
                     const: 404
                   code:
-                    enum: [not_found]
+                    enum: [not_found, capability_not_found]
     Problem405:
       description: Method not allowed
       content:
@@ -3393,6 +3412,7 @@ components:
       type: string
       enum:
         - lease_key_already_issued
+        - capability_not_found
         - capability_unsupported
         - capability_unavailable
         - capability_remote

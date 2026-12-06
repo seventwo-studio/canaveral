@@ -69,6 +69,12 @@ fn live(
     at: Timestamp,
     scope: LeaseScope,
 ) -> Decision<(EphemeralState, EphemeralLease)> {
+    if !organisation(reader, scope.project.organisation_id)?
+        .is_some_and(|org| org.state == OrganisationState::Active)
+        || object_resource(reader, project_object(scope.project))?.is_none()
+    {
+        return Err(ErrorCode::NotFound.into());
+    }
     let Some(Resource::Ephemeral(request)) = object_resource(reader, object(scope))? else {
         return Err(ErrorCode::NotFound.into());
     };
@@ -92,14 +98,42 @@ pub(super) fn issue(
     scope: LeaseScope,
     verifier: Verifier,
 ) -> Decision<Plan> {
+    prepare_issue(reader, identity, at, scope, verifier, false)
+}
+
+pub(super) fn replay(
+    tx: &mut impl Transaction,
+    identity: Identity,
+    at: Timestamp,
+    scope: LeaseScope,
+    verifier: Verifier,
+) -> Decision<Outcome> {
+    let plan = prepare_issue(tx, identity, at, scope, verifier, true)?;
+    for (key, value) in plan.writes {
+        tx.put(key, value)?;
+    }
+    Ok(plan.outcome.into())
+}
+
+fn prepare_issue(
+    reader: &impl Reader,
+    identity: Identity,
+    at: Timestamp,
+    scope: LeaseScope,
+    verifier: Verifier,
+    replay: bool,
+) -> Decision<Plan> {
     let object = object(scope);
     let mut credential = credential(reader, object)?;
     if Owner::of(identity) != Some(credential.owner) {
         return Err(ErrorCode::NotFound.into());
     }
     live(reader, at, scope)?;
-    if credential.issued.is_some() {
-        return Err(ErrorCode::LeaseKeyAlreadyIssued.into());
+    match credential.issued {
+        Some(issued) if replay && issued.lease_id == scope.lease_id => {}
+        Some(_) if !replay => return Err(ErrorCode::LeaseKeyAlreadyIssued.into()),
+        None if !replay => {}
+        _ => return Err(ErrorCode::NotFound.into()),
     }
     credential.issued = Some(Issued {
         lease_id: scope.lease_id,

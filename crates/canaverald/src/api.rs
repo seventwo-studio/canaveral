@@ -41,7 +41,9 @@ pub(crate) struct State<S> {
     pub store: Arc<S>,
     pub diagnostics: Option<Diagnostics<S>>,
     pub capabilities: Arc<dyn crate::CapabilityHop>,
-    pub capability_sockets: Arc<Semaphore>,
+    pub capability_sockets: Arc<capabilities::SocketAdmission>,
+    pub capability_clock: Arc<crate::capability_host::ClockProgress>,
+    pub capability_node: Option<NodeActor>,
     pub config: ApiConfig,
     pub sealer: Sealer,
     pub dummy: PasswordHash,
@@ -264,7 +266,7 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
 pub async fn router_with_connector<S: Store + 'static>(
     store: Arc<S>,
     config: ApiConfig,
-    node: Uuid,
+    node: NodeActor,
     connector: Arc<dyn crate::TargetConnector>,
     shutdown: tokio::sync::watch::Receiver<()>,
 ) -> Result<Router, ErrorCode> {
@@ -276,7 +278,7 @@ async fn make_router<S: Store + 'static>(
     config: ApiConfig,
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
-    connector: Option<(Uuid, Arc<dyn crate::TargetConnector>)>,
+    connector: Option<(NodeActor, Arc<dyn crate::TargetConnector>)>,
 ) -> Result<Router, ErrorCode> {
     let limits = config.limits;
     let dashboard = Dashboard::new(config.dashboard.clone(), &config.origin, config.secure);
@@ -312,7 +314,7 @@ async fn build_state_with_connector<S: Store + 'static>(
     config: ApiConfig,
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
-    connector: Option<(Uuid, Arc<dyn crate::TargetConnector>)>,
+    connector: Option<(NodeActor, Arc<dyn crate::TargetConnector>)>,
 ) -> Result<Arc<State<S>>, ErrorCode> {
     if !config.limits.valid() {
         return Err(ErrorCode::InvalidRequest);
@@ -327,13 +329,19 @@ async fn build_state_with_connector<S: Store + 'static>(
     let (node, connector) = match connector {
         Some((node, connector)) => (Some(node), connector),
         None => (
-            diagnostics.as_ref().map(|context| context.node_id),
+            diagnostics.as_ref().map(|context| NodeActor {
+                node_id: context.node_id,
+                incarnation: context.incarnation,
+            }),
             Arc::new(crate::capability_host::RefusingConnector) as Arc<dyn crate::TargetConnector>,
         ),
     };
+    let capability_clock =
+        crate::capability_host::ClockProgress::start(&store, shutdown.clone()).await;
     let capabilities = Arc::new(crate::capability_host::LocalCapabilityHop::new(
         store.clone(),
         node,
+        capability_clock.clone(),
         connector,
         config.change_signal.clone(),
         shutdown.clone(),
@@ -341,7 +349,9 @@ async fn build_state_with_connector<S: Store + 'static>(
     Ok(Arc::new(State {
         store,
         capabilities,
-        capability_sockets: Arc::new(Semaphore::new(capabilities::MAX_CAPABILITY_SOCKETS)),
+        capability_sockets: Arc::default(),
+        capability_clock,
+        capability_node: node,
         diagnostics,
         config,
         dummy,

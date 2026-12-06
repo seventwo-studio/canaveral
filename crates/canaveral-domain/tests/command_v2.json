@@ -145,6 +145,7 @@
     {"version":"1","outcome":{"kind":"rejected","value":"ephemeral_unsatisfiable"}},
     {"version":"1","outcome":{"kind":"rejected","value":"ephemeral_admission_changed"}},
     {"version":"1","outcome":{"kind":"rejected","value":"lease_key_already_issued"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"capability_not_found"}},
     {"version":"1","outcome":{"kind":"rejected","value":"capability_unsupported"}},
     {"version":"1","outcome":{"kind":"rejected","value":"capability_unavailable"}},
     {"version":"1","outcome":{"kind":"rejected","value":"capability_remote"}},

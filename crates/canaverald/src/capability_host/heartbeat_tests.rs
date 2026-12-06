@@ -1,0 +1,288 @@
+use super::*;
+use canaveral_domain::{
+    Batch, Command, CredentialKind, Cursor, Outcome, ProjectScope, ReadResult, Scope,
+    StorageResult, Versioned,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::DuplexStream;
+use tokio::sync::Notify;
+use tokio::time::advance;
+
+struct Fixture {
+    caller: CapabilityCaller,
+    logical: AtomicU64,
+    incarnation: AtomicU64,
+    gate: AtomicU64,
+    checking: Notify,
+    allow: Notify,
+}
+
+impl Fixture {
+    fn new() -> Arc<Self> {
+        let kind = CredentialKind::LeaseKey;
+        Arc::new(Self {
+            caller: CapabilityCaller {
+                target: LeaseTarget {
+                    scope: LeaseScope {
+                        project: ProjectScope {
+                            organisation_id: Uuid::from_u128(1),
+                            project_id: Uuid::from_u128(2),
+                        },
+                        request_id: Uuid::from_u128(3),
+                        lease_id: Uuid::from_u128(4),
+                    },
+                    node: NodeActor {
+                        node_id: Uuid::from_u128(5),
+                        incarnation: 1,
+                    },
+                },
+                verifier: kind.verifier(&kind.generate().unwrap()).unwrap(),
+            },
+            logical: AtomicU64::new(1),
+            incarnation: AtomicU64::new(1),
+            gate: AtomicU64::new(0),
+            checking: Notify::new(),
+            allow: Notify::new(),
+        })
+    }
+}
+
+impl Store for Fixture {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        Ok(true)
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        let value = match query.kind {
+            QueryKind::Clock => View::Clock(self.logical.load(Ordering::SeqCst)),
+            QueryKind::LeaseTarget { .. } => {
+                if self.gate.load(Ordering::SeqCst) != 0 {
+                    self.checking.notify_one();
+                    self.allow.notified().await;
+                }
+                let mut target = self.caller.target;
+                target.node.incarnation = self.incarnation.load(Ordering::SeqCst);
+                View::LeaseTarget(target)
+            }
+            _ => panic!("unexpected fixture query"),
+        };
+        Ok(Ok(Versioned {
+            cursor: Cursor(0),
+            value,
+        }))
+    }
+
+    async fn propose(&self, _: Command) -> StorageResult<Outcome> {
+        unreachable!()
+    }
+
+    async fn changes(&self, _: Scope, _: Cursor) -> ReadResult<Batch> {
+        unreachable!()
+    }
+}
+
+struct Connector(Mutex<Option<DuplexStream>>);
+
+impl TargetConnector for Connector {
+    fn connect(&self, _: LeaseTarget) -> CapabilityFuture<'_, AgentConnection> {
+        Box::pin(async {
+            let (reader, writer) = tokio::io::split(self.0.lock().unwrap().take().unwrap());
+            Ok(AgentConnection {
+                generation: NonZeroU64::MIN,
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+            })
+        })
+    }
+}
+
+type Worker = (
+    mpsc::Sender<Pending>,
+    DuplexStream,
+    tokio::task::JoinHandle<ErrorCode>,
+    Arc<ClockProgress>,
+);
+
+async fn worker(store: Arc<Fixture>) -> Worker {
+    let (a, mut peer) = tokio::io::duplex(8192);
+    let (send, receive) = mpsc::channel(8);
+    let (status, mut state) = watch::channel(SessionState::Connecting);
+    let clock = Arc::new(ClockProgress::default());
+    let _ = clock.sample(&*store).await;
+    let task = tokio::spawn({
+        let clock = clock.clone();
+        async move {
+            run(
+                &*store,
+                &clock,
+                store.caller,
+                Uuid::from_u128(6),
+                &Connector(Mutex::new(Some(a))),
+                &status,
+                receive,
+            )
+            .await
+        }
+    });
+    let Message::Hello { binding, .. } = wire::receive(&mut peer, wire::IO_TIMEOUT).await.unwrap()
+    else {
+        panic!("expected hello")
+    };
+    wire::send(
+        &mut peer,
+        &Message::Ready {
+            version: wire::VERSION,
+            binding,
+            advertisement: Advertisement {
+                version: contract::VERSION,
+                operations: vec![contract::Operation::FilesStat],
+                limits: contract::Limits::default(),
+            },
+        },
+        wire::IO_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    state
+        .wait_for(|s| matches!(s, SessionState::Open(_)))
+        .await
+        .unwrap();
+    (send, peer, task, clock)
+}
+
+async fn pong(peer: &mut DuplexStream) {
+    let Message::Ping { nonce } = wire::receive(peer, wire::IO_TIMEOUT).await.unwrap() else {
+        panic!("expected keepalive")
+    };
+    wire::send(peer, &Message::Pong { nonce }, wire::IO_TIMEOUT)
+        .await
+        .unwrap();
+}
+
+fn call(send: &mpsc::Sender<Pending>) -> oneshot::Receiver<CapabilityResult<Reply>> {
+    let (reply, result) = oneshot::channel();
+    assert!(send
+        .try_send(Pending {
+            request: Request::new(
+                contract::Operation::FilesStat,
+                None,
+                contract::Path {
+                    path: "file".into()
+                }
+            )
+            .unwrap(),
+            reply,
+        })
+        .is_ok());
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn keepalives_preserve_idle_call_and_revalidation() {
+    let store = Fixture::new();
+    let (send, mut peer, worker, clock) = worker(store.clone()).await;
+    pong(&mut peer).await;
+    pong(&mut peer).await;
+
+    tokio::task::yield_now().await;
+    advance(Duration::from_secs(9)).await;
+    let _ = clock.sample(&*store).await;
+    store.logical.store(2, Ordering::SeqCst);
+    // Block the authorization read after the mailbox hands over its call.
+    store.gate.store(1, Ordering::SeqCst);
+    let reply = call(&send);
+    store.checking.notified().await;
+    pong(&mut peer).await;
+    timeout(Duration::from_secs(1), store.checking.notified())
+        .await
+        .unwrap();
+    store.gate.store(0, Ordering::SeqCst);
+    store.logical.store(3, Ordering::SeqCst);
+    store.allow.notify_one();
+
+    let message = wire::receive(&mut peer, wire::IO_TIMEOUT).await.unwrap();
+    let Message::Request { id, .. } = message else {
+        panic!("expected request, got {message:?}")
+    };
+    pong(&mut peer).await;
+    wire::send(
+        &mut peer,
+        &Message::Reply {
+            id,
+            reply: Reply::Error(contract::Error::NotFound),
+        },
+        wire::IO_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reply.await.unwrap(),
+        Ok(Reply::Error(contract::Error::NotFound))
+    );
+    drop(peer);
+    assert_eq!(worker.await.unwrap(), ErrorCode::CapabilityChannelLost);
+}
+
+#[tokio::test(start_paused = true)]
+async fn clock_progress_expires_even_when_store_reports_availability() {
+    let store = Fixture::new();
+    let clock = ClockProgress::default();
+    assert_eq!(
+        clock.sample(&*store).await,
+        Err(ErrorCode::EphemeralClockUnavailable)
+    );
+    store.logical.store(2, Ordering::SeqCst);
+    assert_eq!(clock.sample(&*store).await, Ok(()));
+    advance(CLOCK_STALE / 2).await;
+    assert_eq!(clock.sample(&*store).await, Ok(()));
+    advance(CLOCK_STALE / 2).await;
+    assert_eq!(
+        revalidate(&*store, &clock, store.caller).await,
+        Err(ErrorCode::EphemeralClockUnavailable)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_channel_expires_even_when_peer_answers_keepalives() {
+    let store = Fixture::new();
+    let (_send, mut peer, worker, _) = worker(store).await;
+    for _ in 1..30 {
+        pong(&mut peer).await;
+    }
+    advance(Duration::from_secs(10)).await;
+    assert_eq!(
+        timeout(Duration::from_millis(1), worker)
+            .await
+            .unwrap()
+            .unwrap(),
+        ErrorCode::CapabilityChannelLost,
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn poll_revalidates_exact_incarnation_without_a_change_notification() {
+    let store = Fixture::new();
+    let clock = ClockProgress::default();
+    let _ = clock.sample(&*store).await;
+    store.logical.store(2, Ordering::SeqCst);
+    assert_eq!(clock.sample(&*store).await, Ok(()));
+    let (_changes, rx) = watch::channel(());
+    let mut observer = Box::pin(monitor(&*store, &clock, store.caller, rx, None));
+    tokio::select! {
+        error = &mut observer => panic!("unexpected initial error {error:?}"),
+        () = tokio::time::sleep(Duration::from_millis(1)) => {}
+    }
+    store.incarnation.store(2, Ordering::SeqCst);
+    assert_eq!(
+        timeout(Duration::from_secs(2), &mut observer)
+            .await
+            .unwrap(),
+        ErrorCode::CapabilityLeaseEnded,
+    );
+    let mut wrong = store.caller.target.node;
+    wrong.incarnation += 1;
+    assert_eq!(
+        check_local(Some(wrong), store.caller.target),
+        Err(ErrorCode::CapabilityRemote)
+    );
+}
