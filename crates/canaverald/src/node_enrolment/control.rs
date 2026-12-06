@@ -1190,9 +1190,12 @@ mod tests {
     async fn listener_handshake_pool_admits_32_and_refuses_33() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(
-            SqliteStore::create(directory.path().join("store.sqlite3"), Default::default())
-                .await
-                .unwrap(),
+            SqliteStore::create(
+                directory.path().join("store.sqlite3"),
+                canaveral_store::OpenOptions::default(),
+            )
+            .await
+            .unwrap(),
         );
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let (stop, listen_stop) = tokio::sync::watch::channel(());
