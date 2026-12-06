@@ -1,8 +1,8 @@
 //! Deterministic adapter for portable simulations. A handle represents its
 //! independently running data plane, including while the controller applies.
 use crate::{
-    admits, Adapter, AppliedRevision, ContinuousClock, Gate, InterfaceConfig, NodeId, Pair, Path,
-    PeerIdentity, PeerPlan, PeerStats, RelayDatagram,
+    admits, Adapter, AppliedRevision, ContinuousClock, Enforcement, Gate, InterfaceConfig, NodeId,
+    Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -15,6 +15,10 @@ pub enum Fault {
     ReadBackMismatch,
     Slow(Box<dyn FnOnce()>),
     CrashBetweenPeers,
+    PartialSuccess(Box<dyn FnOnce()>),
+    CloseGate,
+    SetPath,
+    RevokeRelay,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,11 +46,11 @@ pub struct RelayedPacket {
 
 #[derive(Default)]
 struct State {
-    plan: Option<PeerPlan>,
+    native: Option<Enforcement>,
     gate: Option<Gate>,
     generation: u64,
     paths: BTreeMap<NodeId, Path>,
-    stats: BTreeMap<NodeId, PeerStats>,
+    stats: BTreeMap<PublicKey, PeerStats>,
     fault: Option<Fault>,
     last_relay: Option<RelayedPacket>,
     bad_readback: bool,
@@ -77,13 +81,19 @@ impl<C: ContinuousClock + Clone> MemoryAdapter<C> {
     }
 }
 
-impl<C: ContinuousClock> MemoryHandle<C> {
+impl<C: ContinuousClock + Clone> MemoryHandle<C> {
     pub fn inject(&self, fault: Fault) {
         self.state.borrow_mut().fault = Some(fault);
     }
 
-    pub fn snapshot(&self) -> Option<PeerPlan> {
-        self.state.borrow().plan.clone()
+    pub fn snapshot(&self) -> Option<Enforcement> {
+        self.state.borrow().native.clone()
+    }
+
+    pub fn reconnect(&self) -> MemoryAdapter<C> {
+        MemoryAdapter {
+            handle: self.clone(),
+        }
     }
 
     pub fn path(&self, node: NodeId) -> Option<Path> {
@@ -93,29 +103,24 @@ impl<C: ContinuousClock> MemoryHandle<C> {
     pub fn release_overlay(&self, packet: OverlayPacket) -> bool {
         let now = self.clock.now();
         let mut state = self.state.borrow_mut();
-        let Some(plan) = &state.plan else {
+        let Some(native) = &state.native else {
             return false;
         };
-        if packet.revision != plan.stamp() || !admits(now, Some(plan.stamp()), state.gate) {
+        if packet.revision != native.stamp || !admits(now, Some(native.stamp), state.gate) {
             return false;
         }
-        let Some(peer) = plan.peers.get(&packet.peer.node) else {
+        let key = packet.peer.public_key;
+        let Some((&primary, _)) = native.peers.iter().find(|(primary, peer)| {
+            peer.allowed_addresses.contains(&packet.address)
+                && (**primary == key
+                    || (packet.ingress
+                        && peer.grace.is_some_and(|grace| {
+                            grace.previous_key == key && now < grace.deadline
+                        })))
+        }) else {
             return false;
         };
-        if !peer.overlay_addresses.contains(&packet.address)
-            || peer.identity.incarnation != packet.peer.incarnation
-        {
-            return false;
-        }
-        let primary = peer.identity == packet.peer;
-        let grace = packet.ingress
-            && peer.rotation.is_some_and(|rotation| {
-                rotation.previous_key == packet.peer.public_key && now < rotation.deadline
-            });
-        if !(primary || grace) {
-            return false;
-        }
-        let stats = state.stats.entry(packet.peer.node).or_default();
+        let stats = state.stats.entry(primary).or_default();
         let counter = if packet.ingress {
             &mut stats.received_bytes
         } else {
@@ -128,7 +133,7 @@ impl<C: ContinuousClock> MemoryHandle<C> {
     pub fn queue_overlay(&self, packet: OverlayPacket) -> Option<QueuedOverlayPacket> {
         let state = self.state.borrow();
         let gate = state.gate?;
-        let enforced = state.plan.as_ref().map(PeerPlan::stamp);
+        let enforced = state.native.as_ref().map(|native| native.stamp);
         (enforced == Some(packet.revision) && admits(self.clock.now(), enforced, Some(gate)))
             .then_some(QueuedOverlayPacket {
                 packet,
@@ -164,14 +169,33 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
             state.generation += 1;
         }
         state.gate = gate;
+        if gate.is_none() && matches!(state.fault, Some(Fault::CloseGate)) {
+            state.fault = None;
+            return Err(io::Error::other(
+                "injected gate close failure with traffic isolated",
+            ));
+        }
         Ok(())
     }
 
-    fn install(&mut self, plan: &PeerPlan) -> io::Result<()> {
-        let fault = self.handle.state.borrow_mut().fault.take();
+    fn install(&mut self, native: &Enforcement) -> io::Result<()> {
+        let fault = {
+            let mut state = self.handle.state.borrow_mut();
+            match state.fault {
+                Some(Fault::CloseGate | Fault::SetPath | Fault::RevokeRelay) => None,
+                _ => state.fault.take(),
+            }
+        };
         if let Some(Fault::Slow(advance)) = fault {
             advance();
-            return self.commit(plan, false);
+            return self.commit(native.clone(), false);
+        }
+        if let Some(Fault::PartialSuccess(observe)) = fault {
+            let mut partial = native.clone();
+            partial.peers.pop_last();
+            self.commit(partial, false)?;
+            observe();
+            return Ok(());
         }
         if matches!(fault, Some(Fault::Reject)) {
             return Err(io::Error::other("injected mesh apply failure"));
@@ -179,45 +203,56 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
         if matches!(fault, Some(Fault::CrashBetweenPeers)) {
             // Stage the first peer without publishing any part of the revision.
             let mut staged = BTreeMap::new();
-            for (&node, peer) in &plan.peers {
-                staged.insert(node, peer.clone());
+            for (&key, peer) in &native.peers {
+                staged.insert(key, peer.clone());
                 if staged.len() == 1 {
                     return Err(io::Error::other("injected crash during peer staging"));
                 }
             }
             return Err(io::Error::other("injected crash before empty peer commit"));
         }
-        self.commit(plan, matches!(fault, Some(Fault::ReadBackMismatch)))
+        self.commit(
+            native.clone(),
+            matches!(fault, Some(Fault::ReadBackMismatch)),
+        )
     }
 
-    fn read_back(&self) -> io::Result<Option<PeerPlan>> {
+    fn read_back(&self) -> io::Result<Option<Enforcement>> {
         let state = self.handle.state.borrow();
-        let mut plan = state.plan.clone();
+        let mut native = state.native.clone();
         if state.bad_readback {
-            if let Some(plan) = &mut plan {
-                plan.revision ^= 1;
+            if let Some(native) = &mut native {
+                native.stamp.revision ^= 1;
             }
         }
-        Ok(plan)
+        Ok(native)
     }
 
     fn peer_stats(&self, peer: PeerIdentity) -> io::Result<Option<PeerStats>> {
         let state = self.handle.state.borrow();
         Ok(state
-            .plan
+            .native
             .as_ref()
-            .and_then(|plan| plan.peers.get(&peer.node))
-            .filter(|enforced| enforced.identity == peer)
-            .map(|_| state.stats.get(&peer.node).copied().unwrap_or_default()))
+            .and_then(|native| native.peers.get(&peer.public_key))
+            .map(|_| {
+                state
+                    .stats
+                    .get(&peer.public_key)
+                    .copied()
+                    .unwrap_or_default()
+            }))
     }
 
     fn set_path(&mut self, peer: PeerIdentity, path: Option<Path>) -> io::Result<()> {
         let mut state = self.handle.state.borrow_mut();
+        if matches!(state.fault, Some(Fault::SetPath)) {
+            state.fault = None;
+            return Err(io::Error::other("injected path failure"));
+        }
         if !state
-            .plan
+            .native
             .as_ref()
-            .and_then(|plan| plan.peers.get(&peer.node))
-            .is_some_and(|enforced| enforced.identity == peer)
+            .is_some_and(|native| native.peers.contains_key(&peer.public_key))
         {
             return Err(io::Error::other("peer path is outside the enforced plan"));
         }
@@ -230,6 +265,11 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
     }
 
     fn revoke_relay(&mut self, _pair: Pair) -> io::Result<()> {
+        let mut state = self.handle.state.borrow_mut();
+        if matches!(state.fault, Some(Fault::RevokeRelay)) {
+            state.fault = None;
+            return Err(io::Error::other("injected relay revoke failure"));
+        }
         // This adapter emits synchronously and has no pending relay egress.
         Ok(())
     }
@@ -237,14 +277,17 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
     fn send_relay(&mut self, packet: RelayDatagram<'_>) -> io::Result<bool> {
         let now = self.handle.clock.now();
         let mut state = self.handle.state.borrow_mut();
-        let stamp = state.plan.as_ref().map(PeerPlan::stamp);
-        let scope = packet.registration.scope;
+        let stamp = state.native.as_ref().map(|native| native.stamp);
         if now >= packet.registration.deadline
-            || stamp
-                != Some(AppliedRevision {
-                    epoch: scope.epoch,
-                    revision: packet.registration.revision,
-                })
+            || stamp != Some(packet.enforced)
+            || !state.native.as_ref().is_some_and(|native| {
+                packet
+                    .registration
+                    .pair
+                    .peers()
+                    .into_iter()
+                    .all(|peer| native.peers.contains_key(&peer.public_key))
+            })
             || !admits(now, stamp, state.gate)
             || !admits(now, stamp, Some(packet.gate))
         {
@@ -260,12 +303,12 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
 }
 
 impl<C> MemoryAdapter<C> {
-    fn commit(&mut self, plan: &PeerPlan, bad_readback: bool) -> io::Result<()> {
+    fn commit(&mut self, native: Enforcement, bad_readback: bool) -> io::Result<()> {
         let mut state = self.handle.state.borrow_mut();
         if state.gate.is_some() {
             return Err(io::Error::other("peer install requires a closed gate"));
         }
-        state.plan = Some(plan.clone());
+        state.native = Some(native);
         state.paths.clear();
         state.stats.clear();
         state.bad_readback = bad_readback;

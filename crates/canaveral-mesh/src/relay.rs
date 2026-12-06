@@ -45,7 +45,8 @@ pub struct Registration {
 
 /// Implemented by the trusted control transport. Registration proof must
 /// authorize the entire registration and demonstrate UDP return routability
-/// for both endpoints from the specified listener. See the mesh contract.
+/// for both endpoints from the specified listener. Endpoints must not be relay
+/// listeners, including listeners on other relays. See the mesh contract.
 pub trait RelayAuthority {
     type RegistrationProof;
     type RevocationProof;
@@ -70,6 +71,7 @@ pub trait RelayAuthority {
 /// gate and this authorization again at the actual release boundary.
 pub struct RelayDatagram<'a> {
     pub registration: Registration,
+    pub enforced: AppliedRevision,
     pub gate: Gate,
     pub direction: Direction,
     pub destination: SocketAddr,
@@ -172,8 +174,11 @@ impl<T: RelayAuthority> Relay<T> {
             || registration.deadline - now > MAX_REGISTRATION_TTL
             || !valid_endpoint(registration.listener)
             || !registration.endpoints.into_iter().all(valid_endpoint)
-            || registration.endpoints[0] == registration.endpoints[1]
-            || registration.endpoints.contains(&registration.listener)
+            || same_destination(registration.endpoints[0], registration.endpoints[1])
+            || registration
+                .endpoints
+                .into_iter()
+                .any(|endpoint| same_destination(endpoint, registration.listener))
             || !registration.pair.peers().into_iter().all(|identity| {
                 mesh.peer(identity.node)
                     .is_some_and(|peer| peer.identity == identity && peer.may_relay)
@@ -188,6 +193,21 @@ impl<T: RelayAuthority> Relay<T> {
             return Err(RelayError::Unauthorized);
         }
         self.update_revision(mesh);
+        if registration.endpoints.iter().any(|endpoint| {
+            (mesh.listen.port() == endpoint.port()
+                && (mesh.listen.ip().is_unspecified() || mesh.listen.ip() == endpoint.ip()))
+                || self
+                    .listeners
+                    .keys()
+                    .any(|listener| same_destination(*endpoint, *listener))
+        }) || self.registrations.values().flatten().any(|active| {
+            active
+                .endpoints
+                .into_iter()
+                .any(|endpoint| same_destination(endpoint, registration.listener))
+        }) {
+            return Err(RelayError::InvalidRegistration);
+        }
         let pair = registration.pair;
         let old = match self.registrations.get(&pair) {
             Some(Some(old)) if old.sequence < registration.sequence => Some(*old),
@@ -230,11 +250,12 @@ impl<T: RelayAuthority> Relay<T> {
         if let Some(Some(old)) = self.registrations.get(&pair) {
             self.listeners.remove(&old.listener);
         }
-        if self.registrations.contains_key(&pair)
-            || self.registrations.len() < self.limits.registrations
+        if !self.registrations.contains_key(&pair)
+            && self.registrations.len() >= self.limits.registrations
         {
-            self.registrations.insert(pair, None);
+            return Err(RelayError::Capacity);
         }
+        self.registrations.insert(pair, None);
         Self::drop_egress(mesh, pair)
     }
 
@@ -249,12 +270,12 @@ impl<T: RelayAuthority> Relay<T> {
     ) -> Result<bool, RelayError> {
         self.update_revision(mesh);
         let now = mesh.clock.now();
-        let Some(gate) = mesh.gate else {
+        let (Some(gate), Some(enforced)) = (mesh.gate, mesh.enforced()) else {
             return Ok(false);
         };
         if payload.is_empty()
             || payload.len() > MAX_DATAGRAM_BYTES
-            || !admits(now, mesh.enforced(), Some(gate))
+            || !admits(now, Some(enforced), Some(gate))
         {
             return Ok(false);
         }
@@ -282,6 +303,7 @@ impl<T: RelayAuthority> Relay<T> {
         mesh.adapter
             .send_relay(RelayDatagram {
                 registration,
+                enforced,
                 gate,
                 direction,
                 destination,
@@ -295,11 +317,27 @@ impl<T: RelayAuthority> Relay<T> {
         mesh: &Mesh<A, C, S>,
     ) {
         let version = mesh.enforced().map(|stamp| (mesh.scope, mesh.node, stamp));
-        if self.version != version {
+        if self.version == version {
+            return;
+        }
+        let same_mesh = self
+            .version
+            .zip(version)
+            .is_some_and(|(previous, next)| (previous.0, previous.1) == (next.0, next.1));
+        if same_mesh {
+            self.registrations.retain(|pair, _| {
+                pair.peers().into_iter().all(|identity| {
+                    mesh.peer(identity.node)
+                        .is_some_and(|peer| peer.identity == identity && peer.may_relay)
+                })
+            });
+            self.listeners
+                .retain(|_, pair| self.registrations.contains_key(pair));
+        } else {
             self.registrations.clear();
             self.listeners.clear();
-            self.version = version;
         }
+        self.version = version;
     }
 
     fn drop_egress<A: Adapter, C: ContinuousClock, S: RevisionStore>(
@@ -309,8 +347,7 @@ impl<T: RelayAuthority> Relay<T> {
         if let Err(error) = mesh.adapter.revoke_relay(pair) {
             // An uncertain native revoke must never be followed by reopening
             // the old revision's gate.
-            mesh.verified = None;
-            mesh.set_gate(None).map_err(RelayError::Mesh)?;
+            mesh.invalidate().map_err(RelayError::Mesh)?;
             return Err(RelayError::Mesh(MeshError::Adapter(error)));
         }
         Ok(())
@@ -347,4 +384,8 @@ fn increment(used: Quota, limit: Quota, bytes: u32) -> Option<Quota> {
     let packets = used.packets.checked_add(1)?;
     let bytes = used.bytes.checked_add(bytes)?;
     (packets <= limit.packets && bytes <= limit.bytes).then_some(Quota { packets, bytes })
+}
+
+fn same_destination(left: SocketAddr, right: SocketAddr) -> bool {
+    left.ip() == right.ip() && left.port() == right.port()
 }

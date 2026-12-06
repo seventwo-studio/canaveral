@@ -445,6 +445,10 @@ fn relay_binds_pair_revision_and_source_and_drops_on_lease_expiry() {
     assert!(!relay
         .forward(&mut mesh, address(3), address(4), b"unverified")
         .unwrap());
+    let spoof = SocketAddr::new(address(1).ip(), 6000);
+    assert!(!relay
+        .forward(&mut mesh, address(3), spoof, b"spoofed")
+        .unwrap());
     assert!(wire.take_relay().is_none());
     assert!(!relay
         .forward(&mut mesh, address(4), address(1), b"wrong listener")
@@ -464,14 +468,19 @@ fn relay_binds_pair_revision_and_source_and_drops_on_lease_expiry() {
     assert!(!relay
         .forward(&mut mesh, address(3), address(1), data)
         .unwrap());
-    mesh.apply(plan(2, [a, b])).unwrap();
-    assert!(!relay
+    mesh.apply(plan(2, [a.clone(), b])).unwrap();
+    assert!(relay
         .forward(&mut mesh, address(3), address(1), data)
         .unwrap());
+    assert_eq!(wire.take_relay().unwrap().payload, data);
     assert!(matches!(
         relay.register(&mut mesh, registration, &registration),
         Err(RelayError::InvalidRegistration)
     ));
+    mesh.apply(plan(3, [a])).unwrap();
+    assert!(!relay
+        .forward(&mut mesh, address(3), address(1), data)
+        .unwrap());
 }
 
 #[test]
@@ -534,6 +543,14 @@ fn relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke() {
         relay.register(&mut mesh, overflow, &overflow),
         Err(RelayError::Capacity)
     ));
+    assert!(matches!(
+        relay.revoke(
+            &mut mesh,
+            overflow.pair,
+            &(id(4), scope(), 1, overflow.pair)
+        ),
+        Err(RelayError::Capacity)
+    ));
     assert!(relay
         .forward(&mut mesh, address(4), address(1), &[0; 5])
         .unwrap());
@@ -572,4 +589,179 @@ fn relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke() {
     assert!(!relay
         .forward(&mut mesh, address(4), address(1), b"expired")
         .unwrap());
+}
+
+#[test]
+fn rejects_local_listeners_in_both_registration_orders_and_own_interface() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 9);
+    let peers = (1..=6)
+        .map(|node| peer(node, address(node)))
+        .collect::<Vec<_>>();
+    mesh.apply(plan(1, peers.clone())).unwrap();
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    let registration = |first: usize, listener, endpoints| Registration {
+        scope: scope(),
+        relay: id(9),
+        revision: 1,
+        pair: Pair::new(peers[first].identity, peers[first + 1].identity).unwrap(),
+        sequence: 1,
+        listener,
+        endpoints,
+        deadline: seconds(50),
+    };
+    let a = registration(0, address(10), [address(1), address(11)]);
+    let b = registration(2, address(11), [address(1), address(12)]);
+    let c = registration(4, address(12), [address(1), address(10)]);
+    for [first, second, third] in [[a, b, c], [c, b, a]] {
+        let mut relay = Relay::new(Authority, RelayLimits::default());
+        relay.register(&mut mesh, first, &first).unwrap();
+        for rejected in [
+            second,
+            third,
+            Registration {
+                endpoints: [address(1), address(9)],
+                ..second
+            },
+        ] {
+            assert!(matches!(
+                relay.register(&mut mesh, rejected, &rejected),
+                Err(RelayError::InvalidRegistration)
+            ));
+        }
+        assert!(relay
+            .forward(
+                &mut mesh,
+                first.listener,
+                first.endpoints[0],
+                b"one datagram"
+            )
+            .unwrap());
+        let emitted = wire.take_relay().unwrap();
+        assert!(!relay
+            .forward(
+                &mut mesh,
+                emitted.destination,
+                emitted.listener,
+                &emitted.payload
+            )
+            .unwrap());
+        assert!(wire.take_relay().is_none());
+    }
+}
+
+#[test]
+fn zero_limits_drop_and_a_failed_revocation_fences_the_revision() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 3);
+    let a = peer(1, address(1));
+    let b = peer(2, address(2));
+    mesh.apply(plan(1, [a.clone(), b.clone()])).unwrap();
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    let registration = Registration {
+        scope: scope(),
+        relay: id(3),
+        revision: 1,
+        pair: Pair::new(a.identity, b.identity).unwrap(),
+        sequence: 1,
+        listener: address(3),
+        endpoints: [address(1), address(2)],
+        deadline: seconds(45),
+    };
+    let mut relay = Relay::new(
+        Authority,
+        RelayLimits {
+            registrations: 0,
+            ..RelayLimits::default()
+        },
+    );
+    assert!(matches!(
+        relay.register(&mut mesh, registration, &registration),
+        Err(RelayError::Capacity)
+    ));
+    for limits in [
+        RelayLimits {
+            sources: 0,
+            ..RelayLimits::default()
+        },
+        RelayLimits {
+            per_source: Quota::default(),
+            ..RelayLimits::default()
+        },
+        RelayLimits {
+            per_pair: Quota::default(),
+            ..RelayLimits::default()
+        },
+    ] {
+        let mut relay = Relay::new(Authority, limits);
+        relay
+            .register(&mut mesh, registration, &registration)
+            .unwrap();
+        assert!(!relay
+            .forward(&mut mesh, address(3), address(1), b"opaque")
+            .unwrap());
+        assert!(wire.take_relay().is_none());
+    }
+
+    let mut relay = Relay::new(Authority, RelayLimits::default());
+    relay
+        .register(&mut mesh, registration, &registration)
+        .unwrap();
+    wire.inject(Fault::RevokeRelay);
+    assert!(matches!(
+        relay.revoke(
+            &mut mesh,
+            registration.pair,
+            &(id(3), scope(), 1, registration.pair)
+        ),
+        Err(RelayError::Mesh(MeshError::Adapter(_)))
+    ));
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    assert_eq!(mesh.enforced(), None);
+    assert!(!wire.release_overlay(packet(a.identity, 1)));
+    assert!(!relay
+        .forward(&mut mesh, address(3), address(1), b"opaque")
+        .unwrap());
+}
+
+#[test]
+fn relay_path_survives_unrelated_revision_and_requires_a_planned_endpoint() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 1);
+    let target = peer(2, address(2));
+    let relay = peer(3, address(3));
+    mesh.apply(plan(1, [target.clone(), relay.clone()]))
+        .unwrap();
+    let path = Path::Relay {
+        relay: relay.identity,
+        endpoint: address(3),
+    };
+    let evidence = PathEvidence {
+        scope: scope(),
+        revision: 1,
+        peer: target.identity,
+        path,
+        sent_at: Tick::ZERO,
+    };
+    assert!(matches!(
+        mesh.observe_path(PathEvidence {
+            path: Path::Relay {
+                relay: relay.identity,
+                endpoint: address(4)
+            },
+            ..evidence
+        }),
+        Err(MeshError::InvalidEvidence)
+    ));
+    mesh.observe_path(evidence).unwrap();
+    mesh.apply(plan(
+        2,
+        [target.clone(), relay.clone(), peer(4, address(4))],
+    ))
+    .unwrap();
+    assert_eq!(wire.path(target.identity.node), Some(path));
+    let mut relay = relay;
+    relay.candidate_endpoints = BTreeSet::from([address(4)]);
+    mesh.apply(plan(3, [target.clone(), relay])).unwrap();
+    assert_eq!(wire.path(target.identity.node), None);
 }

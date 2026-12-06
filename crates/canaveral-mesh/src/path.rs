@@ -1,4 +1,4 @@
-use crate::{valid_endpoint, Peer, PeerIdentity, PeerPlan, Scope, Tick};
+use crate::{Peer, PeerIdentity, PeerPlan, Scope, Tick};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -33,11 +33,9 @@ pub(crate) fn is_candidate(peer: &Peer, plan: &PeerPlan, path: Path) -> bool {
         Path::Relay { relay, endpoint } => {
             peer.may_relay
                 && peer.identity.node != relay.node
-                && valid_endpoint(endpoint)
-                && plan
-                    .peers
-                    .get(&relay.node)
-                    .is_some_and(|candidate| candidate.identity == relay)
+                && plan.peers.get(&relay.node).is_some_and(|candidate| {
+                    candidate.identity == relay && candidate.candidate_endpoints.contains(&endpoint)
+                })
         }
     }
 }
@@ -58,11 +56,10 @@ impl Selection {
     pub fn retain_candidates(&mut self, peer: &Peer, plan: &PeerPlan) {
         self.direct
             .retain(|endpoint, _| is_candidate(peer, plan, Path::Direct(*endpoint)));
-        // A live relay registration is bound to the old revision.
-        self.relay = None;
-        self.current = self
-            .current
-            .filter(|path| matches!(path, Path::Direct(_)) && is_candidate(peer, plan, *path));
+        self.relay = self
+            .relay
+            .filter(|(path, _)| is_candidate(peer, plan, *path));
+        self.current = self.current.filter(|path| is_candidate(peer, plan, *path));
     }
 
     pub fn observe(&mut self, path: Path, sent_at: Tick) {

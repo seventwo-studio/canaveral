@@ -6,13 +6,14 @@ pub mod memory;
 mod path;
 mod relay;
 
-pub use journal::{FileRevisionStore, RevisionState, RevisionStore};
+pub use journal::{FileRevisionStore, RevisionState, RevisionStore, RotationRecord};
 pub use path::{Path, PathEvidence, DIRECT_FRESHNESS, PATH_HOLD_DOWN};
 pub use relay::{
     Direction, Pair, Quota, Registration, Relay, RelayAuthority, RelayDatagram, RelayError,
     RelayLimits, MAX_DATAGRAM_BYTES, MAX_REGISTRATIONS, MAX_REGISTRATION_TTL, MAX_SOURCES,
 };
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -33,9 +34,11 @@ pub const MAX_ROTATION_OVERLAP: Duration = Duration::from_secs(30);
 /// this clock and must be discarded on reboot.
 pub trait ContinuousClock {
     fn now(&self) -> Tick;
+    /// Stable across daemon restarts within this boot and distinct on every reboot.
+    fn boot_id(&self) -> Uuid;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Scope {
     pub installation: InstallationId,
     pub epoch: u64,
@@ -70,7 +73,7 @@ pub struct InterfaceConfig {
     pub listen: SocketAddr,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct PeerIdentity {
     pub node: NodeId,
     pub incarnation: u64,
@@ -79,8 +82,30 @@ pub struct PeerIdentity {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rotation {
+    /// Committed revision that introduced this rotation.
+    pub id: u64,
+    pub previous_key: PublicKey,
+    pub max_overlap: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Grace {
     pub previous_key: PublicKey,
     pub deadline: Tick,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnforcedPeer {
+    pub allowed_addresses: BTreeSet<IpAddr>,
+    pub grace: Option<Grace>,
+}
+
+/// Observable native state. Keys and addresses are read from the tunnel, and
+/// stamp and grace from the enforcement gate and its configured exceptions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Enforcement {
+    pub stamp: AppliedRevision,
+    pub peers: BTreeMap<PublicKey, EnforcedPeer>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,8 +146,8 @@ pub struct PeerStats {
 pub trait Adapter {
     fn configure(&mut self, config: &InterfaceConfig) -> io::Result<()>;
     fn set_gate(&mut self, gate: Option<Gate>) -> io::Result<()>;
-    fn install(&mut self, plan: &PeerPlan) -> io::Result<()>;
-    fn read_back(&self) -> io::Result<Option<PeerPlan>>;
+    fn install(&mut self, enforcement: &Enforcement) -> io::Result<()>;
+    fn read_back(&self) -> io::Result<Option<Enforcement>>;
     fn peer_stats(&self, peer: PeerIdentity) -> io::Result<Option<PeerStats>>;
     fn set_path(&mut self, peer: PeerIdentity, path: Option<Path>) -> io::Result<()>;
     fn revoke_relay(&mut self, pair: Pair) -> io::Result<()>;
@@ -162,6 +187,7 @@ pub struct Mesh<A, C, S> {
     store: S,
     scope: Scope,
     node: NodeId,
+    listen: SocketAddr,
     local_addresses: BTreeSet<IpAddr>,
     state: RevisionState,
     verified: Option<PeerPlan>,
@@ -177,10 +203,8 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         config: InterfaceConfig,
     ) -> Result<Self, MeshError> {
         adapter.set_gate(None).map_err(MeshError::Adapter)?;
-        let mut state = store
-            .load()
-            .and_then(RevisionState::validate)
-            .map_err(MeshError::Journal)?;
+        let mut state = store.load().map_err(MeshError::Journal)?;
+        state.validate().map_err(MeshError::Journal)?;
         if state.scope.installation != config.scope.installation
             || state.node != config.node
             || state.scope.epoch > config.scope.epoch
@@ -195,7 +219,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         }
         if state.scope.epoch < config.scope.epoch {
             state = RevisionState::empty(config.scope, config.node);
-            store.save(state).map_err(MeshError::Journal)?;
+            store.save(state.clone()).map_err(MeshError::Journal)?;
         }
         adapter.configure(&config).map_err(MeshError::Adapter)?;
         Ok(Self {
@@ -204,6 +228,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             store,
             scope: config.scope,
             node: config.node,
+            listen: config.listen,
             local_addresses: config.overlay_addresses,
             state,
             verified: None,
@@ -219,26 +244,34 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         if self.state.floor.is_some_and(|floor| plan.revision <= floor) {
             return Err(MeshError::StaleRevision);
         }
-        self.validate(&plan)?;
+        let (enforcement, rotations) = self.project(&plan)?;
         let gate = self.gate.take();
         // Take live authority away before any mutation whose outcome could be uncertain.
         let previous = self.verified.take();
         let paths = std::mem::take(&mut self.paths);
         self.adapter.set_gate(None).map_err(MeshError::Adapter)?;
         self.state.floor = Some(plan.revision);
-        self.store.save(self.state).map_err(MeshError::Journal)?;
-        self.adapter.install(&plan).map_err(MeshError::Adapter)?;
+        self.state.rotations = rotations;
+        // Keep the reservation in memory on an uncertain save as well.
+        self.store
+            .save(self.state.clone())
+            .map_err(MeshError::Journal)?;
+        self.adapter
+            .install(&enforcement)
+            .map_err(MeshError::Adapter)?;
         if self
             .adapter
             .read_back()
             .map_err(MeshError::Adapter)?
             .as_ref()
-            != Some(&plan)
+            != Some(&enforcement)
         {
             return Err(MeshError::ReadBackMismatch);
         }
         self.state.applied = Some(plan.revision);
-        self.store.save(self.state).map_err(MeshError::Journal)?;
+        self.store
+            .save(self.state.clone())
+            .map_err(MeshError::Journal)?;
         // Native install clears path selection. Restore only paths whose bindings
         // still validate against the confirmed plan, while the gate is closed.
         let mut retained = BTreeMap::new();
@@ -272,9 +305,14 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             return Err(MeshError::WrongScope);
         }
         self.gate = None;
-        self.adapter
+        if let Err(error) = self
+            .adapter
             .set_gate(gate.filter(|_| self.verified.is_some()))
-            .map_err(MeshError::Adapter)?;
+        {
+            self.verified = None;
+            self.paths.clear();
+            return Err(MeshError::Adapter(error));
+        }
         self.gate = gate;
         Ok(())
     }
@@ -328,7 +366,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         let path = selection.choose(now);
         if path != selection.current() {
             if let Err(error) = self.adapter.set_path(identity, path) {
-                self.set_gate(None)?;
+                self.invalidate()?;
                 return Err(MeshError::Adapter(error));
             }
             selection.commit(now, path);
@@ -336,13 +374,22 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         Ok(path)
     }
 
-    fn validate(&self, plan: &PeerPlan) -> Result<(), MeshError> {
+    fn project(
+        &self,
+        plan: &PeerPlan,
+    ) -> Result<(Enforcement, BTreeMap<NodeId, RotationRecord>), MeshError> {
         if plan.peers.len() > MAX_PEERS {
             return Err(MeshError::InvalidPlan);
         }
         let now = self.clock.now();
         let mut addresses = self.local_addresses.clone();
         let mut keys = BTreeSet::new();
+        let mut enforcement = Enforcement {
+            stamp: plan.stamp(),
+            peers: BTreeMap::new(),
+        };
+        let mut rotations = BTreeMap::new();
+        let boot_id = self.clock.boot_id();
         for (&node, peer) in &plan.peers {
             let identity = peer.identity;
             if identity.node != node
@@ -364,39 +411,94 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
                 return Err(MeshError::InvalidPlan);
             }
             let old = self.peer(node);
-            if old.is_some_and(|old| {
-                old.identity.incarnation > identity.incarnation
-                    || (old.identity.incarnation != identity.incarnation
-                        && old.identity.public_key == identity.public_key)
-                    || old
-                        .rotation
-                        .is_some_and(|rotation| rotation.previous_key == identity.public_key)
-            }) {
+            if self
+                .state
+                .rotations
+                .get(&node)
+                .is_some_and(|record| record.previous_key == identity.public_key)
+                || old.is_some_and(|old| {
+                    old.identity.incarnation > identity.incarnation
+                        || (old.identity.incarnation != identity.incarnation
+                            && old.identity.public_key == identity.public_key)
+                        || old
+                            .rotation
+                            .is_some_and(|rotation| rotation.previous_key == identity.public_key)
+                })
+            {
                 return Err(MeshError::InvalidPlan);
             }
+            let mut grace = None;
             if let Some(rotation) = peer.rotation {
-                let fresh = old.is_some_and(|old| {
-                    old.identity.incarnation == identity.incarnation
-                        && old.overlay_addresses == peer.overlay_addresses
-                        && old.identity.public_key == rotation.previous_key
-                        && rotation.previous_key != identity.public_key
-                        && now < rotation.deadline
-                        && rotation.deadline - now <= MAX_ROTATION_OVERLAP
-                });
-                let carried = old.is_some_and(|old| {
-                    old.identity == identity
-                        && old.overlay_addresses == peer.overlay_addresses
-                        && old.rotation.is_some_and(|old| {
-                            old.previous_key == rotation.previous_key
-                                && old.deadline >= rotation.deadline
-                        })
-                });
-                if !keys.insert(rotation.previous_key) || !(fresh || carried) {
+                if rotation.id > plan.revision
+                    || rotation.max_overlap > MAX_ROTATION_OVERLAP
+                    || rotation.previous_key == [0; 32]
+                    || !keys.insert(rotation.previous_key)
+                {
                     return Err(MeshError::InvalidPlan);
                 }
+                let record = if let Some(record) = self
+                    .state
+                    .rotations
+                    .get(&node)
+                    .filter(|record| record.id == rotation.id)
+                {
+                    if record.peer != identity
+                        || record.previous_key != rotation.previous_key
+                        || record.addresses != peer.overlay_addresses
+                    {
+                        return Err(MeshError::InvalidPlan);
+                    }
+                    let mut record = record.clone();
+                    record.deadline = record
+                        .deadline
+                        .min(record.accepted_at.saturating_add(rotation.max_overlap));
+                    Some(record)
+                } else if rotation.id == plan.revision
+                    && old.is_some_and(|old| {
+                        old.identity.incarnation == identity.incarnation
+                            && old.overlay_addresses == peer.overlay_addresses
+                            && old.identity.public_key == rotation.previous_key
+                    })
+                {
+                    Some(RotationRecord {
+                        id: rotation.id,
+                        boot_id,
+                        accepted_at: now,
+                        deadline: now.saturating_add(rotation.max_overlap),
+                        peer: identity,
+                        previous_key: rotation.previous_key,
+                        addresses: peer.overlay_addresses.clone(),
+                    })
+                } else {
+                    // This node missed the first acceptance or already retired
+                    // the rotation. Apply the primary key without grace.
+                    None
+                };
+                if let Some(record) = record {
+                    if record.boot_id == boot_id && now < record.deadline {
+                        grace = Some(Grace {
+                            previous_key: record.previous_key,
+                            deadline: record.deadline,
+                        });
+                    }
+                    rotations.insert(node, record);
+                }
             }
+            enforcement.peers.insert(
+                identity.public_key,
+                EnforcedPeer {
+                    allowed_addresses: peer.overlay_addresses.clone(),
+                    grace,
+                },
+            );
         }
-        Ok(())
+        Ok((enforcement, rotations))
+    }
+
+    fn invalidate(&mut self) -> Result<(), MeshError> {
+        self.verified = None;
+        self.paths.clear();
+        self.set_gate(None)
     }
 }
 

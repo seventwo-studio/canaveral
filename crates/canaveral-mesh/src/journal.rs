@@ -1,16 +1,31 @@
-use crate::{NodeId, Scope};
+use crate::{NodeId, PeerIdentity, PublicKey, Scope, Tick, MAX_ADDRESSES, MAX_PEERS};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
+use std::net::IpAddr;
+use std::path::Path;
 use uuid::Uuid;
+#[cfg(not(windows))]
+use {std::path::PathBuf, tempfile::NamedTempFile};
 
 const JOURNAL: &str = "mesh-revision";
 const LOCK: &str = "mesh-revision.lock";
-const MAGIC: &[u8; 4] = b"CMR1";
-const RECORD_LEN: usize = 62;
+const MAGIC: &[u8; 4] = b"CMR2";
+const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RotationRecord {
+    pub id: u64,
+    pub boot_id: Uuid,
+    pub accepted_at: Tick,
+    pub deadline: Tick,
+    pub peer: PeerIdentity,
+    pub previous_key: PublicKey,
+    pub addresses: BTreeSet<IpAddr>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RevisionState {
     pub scope: Scope,
     pub node: NodeId,
@@ -18,6 +33,7 @@ pub struct RevisionState {
     pub floor: Option<u64>,
     /// Last revision confirmed by adapter read-back and recorded durably.
     pub applied: Option<u64>,
+    pub rotations: BTreeMap<NodeId, RotationRecord>,
 }
 
 impl RevisionState {
@@ -27,14 +43,22 @@ impl RevisionState {
             node,
             floor: None,
             applied: None,
+            rotations: BTreeMap::new(),
         }
     }
 
-    pub(crate) fn validate(self) -> io::Result<Self> {
-        if self.applied > self.floor {
-            return Err(io::Error::other("invalid mesh revision order"));
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.applied > self.floor
+            || self.rotations.len() > MAX_PEERS
+            || self.rotations.iter().any(|(node, record)| {
+                *node != record.peer.node
+                    || record.addresses.len() > MAX_ADDRESSES
+                    || Some(record.id) > self.floor
+            })
+        {
+            return Err(io::Error::other("invalid mesh revision record"));
         }
-        Ok(self)
+        Ok(())
     }
 }
 
@@ -46,85 +70,104 @@ pub trait RevisionStore {
     fn save(&mut self, state: RevisionState) -> io::Result<()>;
 }
 
-/// Fixed-size journal in a private, pre-provisioned, node-owned directory.
-/// A separate stable lock file survives atomic journal replacement.
+/// Bounded journal in a private, pre-provisioned, node-owned directory.
 pub struct FileRevisionStore {
+    #[cfg(not(windows))]
     directory: PathBuf,
+    #[cfg(windows)]
+    journal: File,
     _lock: File,
 }
 
 impl FileRevisionStore {
     pub fn initialize(directory: &Path, scope: Scope, node: NodeId) -> io::Result<Self> {
         let lock = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(directory.join(LOCK))?;
         lock.try_lock().map_err(io::Error::from)?;
-        let store = Self {
+        let state = RevisionState::empty(scope, node);
+        let mut store = Self {
+            #[cfg(not(windows))]
             directory: directory.to_owned(),
+            #[cfg(windows)]
+            journal: OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(directory.join(JOURNAL))?,
             _lock: lock,
         };
-        let file = store.stage(RevisionState::empty(scope, node))?;
-        file.persist_noclobber(directory.join(JOURNAL))?;
-        File::open(directory)?.sync_all()?;
+        store.write(&state, false)?;
         Ok(store)
     }
 
     pub fn open(directory: &Path) -> io::Result<Self> {
-        let lock = OpenOptions::new().write(true).open(directory.join(LOCK))?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(directory.join(LOCK))?;
         lock.try_lock().map_err(io::Error::from)?;
         let mut store = Self {
+            #[cfg(not(windows))]
             directory: directory.to_owned(),
+            #[cfg(windows)]
+            journal: OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(directory.join(JOURNAL))?,
             _lock: lock,
         };
         store.load()?;
         Ok(store)
     }
 
-    fn stage(&self, state: RevisionState) -> io::Result<NamedTempFile> {
+    #[cfg(not(windows))]
+    fn write(&mut self, state: &RevisionState, replace: bool) -> io::Result<()> {
         let mut file = NamedTempFile::new_in(&self.directory)?;
-        file.write_all(MAGIC)?;
-        file.write_all(state.scope.installation.as_bytes())?;
-        file.write_all(state.node.as_bytes())?;
-        file.write_all(&state.scope.epoch.to_be_bytes())?;
-        for revision in [state.floor, state.applied] {
-            file.write_all(&[u8::from(revision.is_some())])?;
-            file.write_all(&revision.unwrap_or_default().to_be_bytes())?;
-        }
+        file.write_all(&encode(state)?)?;
         file.as_file().sync_all()?;
-        Ok(file)
+        let path = self.directory.join(JOURNAL);
+        if replace {
+            file.persist(path)?;
+        } else {
+            file.persist_noclobber(path)?;
+        }
+        File::open(&self.directory)?.sync_all()
+    }
+
+    #[cfg(windows)]
+    fn write(&mut self, state: &RevisionState, _replace: bool) -> io::Result<()> {
+        use std::io::Seek;
+        let bytes = encode(state)?;
+        // Keep the existing file identity: Windows cannot fsync the parent
+        // directory using std. A torn image fails closed on its checksum.
+        self.journal.rewind()?;
+        self.journal.write_all(&bytes)?;
+        self.journal.set_len(bytes.len() as u64)?;
+        self.journal.sync_all()
     }
 }
 
 impl RevisionStore for FileRevisionStore {
     fn load(&mut self) -> io::Result<RevisionState> {
-        let mut bytes = [0; RECORD_LEN];
-        let mut file = File::open(self.directory.join(JOURNAL))?;
-        file.read_exact(&mut bytes)?;
-        if &bytes[..4] != MAGIC || file.read(&mut [0])? != 0 {
-            return Err(io::Error::other("invalid mesh revision record"));
-        }
-        let number = |start| u64::from_be_bytes(bytes[start..start + 8].try_into().unwrap());
-        let optional = |start| match (bytes[start], number(start + 1)) {
-            (0, 0) => Ok(None),
-            (1, value) => Ok(Some(value)),
-            _ => Err(io::Error::other("invalid mesh revision field")),
+        #[cfg(not(windows))]
+        let file = File::open(self.directory.join(JOURNAL))?;
+        #[cfg(windows)]
+        let file = {
+            use std::io::Seek;
+            self.journal.rewind()?;
+            &mut self.journal
         };
-        RevisionState {
-            scope: Scope {
-                installation: Uuid::from_bytes(bytes[4..20].try_into().unwrap()),
-                epoch: number(36),
-            },
-            node: Uuid::from_bytes(bytes[20..36].try_into().unwrap()),
-            floor: optional(44)?,
-            applied: optional(53)?,
-        }
-        .validate()
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+        decode(&bytes)
     }
 
     fn save(&mut self, state: RevisionState) -> io::Result<()> {
         let old = self.load()?;
-        let state = state.validate()?;
+        state.validate()?;
         if state.scope.installation != old.scope.installation
             || state.node != old.node
             || state.scope.epoch < old.scope.epoch
@@ -133,7 +176,73 @@ impl RevisionStore for FileRevisionStore {
         {
             return Err(io::Error::other("mesh revision would roll back"));
         }
-        self.stage(state)?.persist(self.directory.join(JOURNAL))?;
-        File::open(&self.directory)?.sync_all()
+        self.write(&state, true)
+    }
+}
+
+fn encode(state: &RevisionState) -> io::Result<Vec<u8>> {
+    let mut bytes = MAGIC.to_vec();
+    serde_json::to_writer(&mut bytes, state)?;
+    bytes.extend(crc32fast::hash(&bytes).to_be_bytes());
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(io::Error::other("mesh revision record exceeds limit"));
+    }
+    Ok(bytes)
+}
+
+fn decode(bytes: &[u8]) -> io::Result<RevisionState> {
+    if bytes.len() < 8 || bytes.len() as u64 > MAX_RECORD_BYTES || !bytes.starts_with(MAGIC) {
+        return Err(io::Error::other("invalid mesh revision header"));
+    }
+    let (payload, checksum) = bytes.split_at(bytes.len() - 4);
+    if checksum != crc32fast::hash(payload).to_be_bytes() {
+        return Err(io::Error::other("invalid mesh revision checksum"));
+    }
+    let state: RevisionState = serde_json::from_slice(&payload[MAGIC.len()..])?;
+    state.validate()?;
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksums_cover_each_bit_of_every_field() {
+        let node = Uuid::from_u128(2);
+        let mut state = RevisionState::empty(
+            Scope {
+                installation: Uuid::from_u128(9),
+                epoch: 5,
+            },
+            node,
+        );
+        state.floor = Some(8);
+        state.applied = Some(7);
+        state.rotations.insert(
+            node,
+            RotationRecord {
+                id: 8,
+                boot_id: Uuid::from_u128(42),
+                accepted_at: Tick::from_secs(10),
+                deadline: Tick::from_secs(20),
+                peer: PeerIdentity {
+                    node,
+                    incarnation: 4,
+                    public_key: [2; 32],
+                },
+                previous_key: [3; 32],
+                addresses: BTreeSet::from(["192.0.2.1".parse().unwrap()]),
+            },
+        );
+        let mut record = encode(&state).unwrap();
+        assert_eq!(decode(&record).unwrap(), state);
+        for offset in 0..record.len() {
+            for bit in 0..8 {
+                record[offset] ^= 1 << bit;
+                assert!(decode(&record).is_err(), "byte {offset}, bit {bit}");
+                record[offset] ^= 1 << bit;
+            }
+        }
     }
 }

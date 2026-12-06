@@ -11,11 +11,15 @@ use uuid::Uuid;
 mod network;
 
 #[derive(Clone, Default)]
-struct Clock(Rc<Cell<Tick>>);
+struct Clock(Rc<Cell<Tick>>, Uuid);
 
 impl ContinuousClock for Clock {
     fn now(&self) -> Tick {
         self.0.get()
+    }
+
+    fn boot_id(&self) -> Uuid {
+        self.1
     }
 }
 
@@ -97,7 +101,7 @@ struct TestStore(RevisionState);
 
 impl RevisionStore for TestStore {
     fn load(&mut self) -> io::Result<RevisionState> {
-        Ok(self.0)
+        Ok(self.0.clone())
     }
 
     fn save(&mut self, state: RevisionState) -> io::Result<()> {
@@ -188,8 +192,9 @@ fn rotation_releases_only_fresh_inbound_sessions_and_cannot_extend_grace() {
     let mut next = old.clone();
     next.identity.public_key = [22; 32];
     next.rotation = Some(Rotation {
+        id: 2,
         previous_key: old.identity.public_key,
-        deadline: seconds(31),
+        max_overlap: seconds(31),
     });
     let old_session = packet(old.identity, 1);
     mesh.apply(plan(1, [old.clone()])).unwrap();
@@ -200,6 +205,7 @@ fn rotation_releases_only_fresh_inbound_sessions_and_cannot_extend_grace() {
         Err(MeshError::InvalidPlan)
     ));
     clock.set(seconds(1));
+    next.rotation.as_mut().unwrap().max_overlap = seconds(20);
     mesh.apply(plan(2, [next.clone()])).unwrap();
     assert!(!wire.release_overlay(old_session));
     let fresh_legacy = packet(old.identity, 2);
@@ -209,19 +215,27 @@ fn rotation_releases_only_fresh_inbound_sessions_and_cannot_extend_grace() {
     }));
     assert!(wire.release_overlay(fresh_legacy));
     let mut extend = next.clone();
-    extend.rotation.as_mut().unwrap().deadline = seconds(32);
+    extend.rotation.as_mut().unwrap().max_overlap = seconds(30);
     clock.set(seconds(2));
-    assert!(matches!(
-        mesh.apply(plan(3, [extend])),
-        Err(MeshError::InvalidPlan)
-    ));
-    mesh.apply(plan(3, [next.clone()])).unwrap();
-    clock.set(seconds(31));
-    assert!(!wire.release_overlay(packet(old.identity, 3)));
+    mesh.apply(plan(3, [extend])).unwrap();
+    assert_eq!(
+        wire.snapshot().unwrap().peers[&next.identity.public_key]
+            .grace
+            .unwrap()
+            .deadline,
+        seconds(21)
+    );
+    clock.set(seconds(20));
+    assert!(wire.release_overlay(packet(old.identity, 3)));
     assert!(wire.release_overlay(OverlayPacket {
         address: overlay(2),
         ..packet(next.identity, 3)
     }));
+    let mut retired = next.clone();
+    retired.rotation = None;
+    mesh.apply(plan(4, [retired])).unwrap();
+    mesh.apply(plan(5, [next])).unwrap();
+    assert!(!wire.release_overlay(packet(old.identity, 5)));
 }
 
 #[test]
@@ -246,6 +260,7 @@ fn revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change() {
                 node: id(1),
                 floor: Some(6),
                 applied: Some(4),
+                rotations: BTreeMap::new(),
             }
         );
         let (adapter, _) = MemoryAdapter::new(clock.clone());
@@ -352,7 +367,7 @@ fn slow_install_closes_old_traffic_and_observes_elapsed_deadline() {
     let advancing = clock.clone();
     let old_packet = packet(peer.identity, 1);
     wire.inject(Fault::Slow(Box::new(move || {
-        assert_eq!(checking.snapshot().unwrap().revision, 1);
+        assert_eq!(checking.snapshot().unwrap().stamp.revision, 1);
         assert!(!checking.release_overlay(old_packet));
         advancing.set(seconds(20));
     })));
@@ -428,8 +443,8 @@ fn seeded(seed: u64, scenario: impl FnOnce(Seed)) {
 }
 
 #[test]
-fn random_plans_and_fault_schedules_never_publish_a_mix_or_forward_absent_peers() {
-    for seed in 1..=128 {
+fn random_plans_and_fault_schedules_never_admit_a_partial_plan_or_absent_peer() {
+    for seed in 1..=256 {
         seeded(seed, |mut random| {
             let clock = Clock::default();
             let (mut mesh, wire) = mesh(&clock, 1);
@@ -448,12 +463,16 @@ fn random_plans_and_fault_schedules_never_publish_a_mix_or_forward_absent_peers(
                         .filter(|_| random.sample(2) == 1)
                         .map(|node| peer(node, address(node))),
                 );
-                let fault = random.sample(5);
+                let fault = match random.sample(6) {
+                    5 if expected.peers.is_empty() => 0,
+                    fault => fault,
+                };
                 match fault {
                     1 => wire.inject(Fault::Reject),
                     2 => wire.inject(Fault::ReadBackMismatch),
                     3 => wire.inject(Fault::CrashBetweenPeers),
                     4 => wire.inject(Fault::Slow(Box::new(|| {}))),
+                    5 => wire.inject(Fault::PartialSuccess(Box::new(|| {}))),
                     _ => {}
                 }
                 mesh.set_gate(Some(gate(floor, 200))).unwrap();
@@ -465,8 +484,28 @@ fn random_plans_and_fault_schedules_never_publish_a_mix_or_forward_absent_peers(
                 } else {
                     floor = revision;
                     assert_eq!(result.is_ok(), matches!(fault, 0 | 4));
-                    if matches!(fault, 0 | 2 | 4) {
-                        last_installed = Some(expected);
+                    if matches!(fault, 0 | 2 | 4 | 5) {
+                        let mut native = Enforcement {
+                            stamp: expected.stamp(),
+                            peers: expected
+                                .peers
+                                .into_values()
+                                .map(|peer| {
+                                    (
+                                        peer.identity.public_key,
+                                        EnforcedPeer {
+                                            allowed_addresses: peer.overlay_addresses,
+                                            grace: None,
+                                        },
+                                    )
+                                })
+                                .collect(),
+                        };
+                        if fault == 5 {
+                            native.peers.pop_last();
+                            assert_eq!(mesh.enforced(), None);
+                        }
+                        last_installed = Some(native);
                     }
                 }
                 let physical = wire.snapshot();
@@ -476,13 +515,172 @@ fn random_plans_and_fault_schedules_never_publish_a_mix_or_forward_absent_peers(
                     for checked_revision in [revision, revision.saturating_sub(1)] {
                         if wire.release_overlay(packet(peer.identity, checked_revision)) {
                             let plan = physical.as_ref().unwrap();
-                            assert!(plan.peers.contains_key(&peer.identity.node));
-                            assert_eq!(mesh.enforced(), Some(plan.stamp()));
-                            assert_eq!(plan.revision, checked_revision);
+                            assert!(plan.peers.contains_key(&peer.identity.public_key));
+                            assert_eq!(mesh.enforced(), Some(plan.stamp));
+                            assert_eq!(plan.stamp.revision, checked_revision);
                         }
                     }
                 }
             }
         });
     }
+}
+
+#[test]
+fn partial_native_publication_reports_success_but_stays_fenced() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 1);
+    let a = peer(2, address(2));
+    let b = peer(3, address(3));
+    mesh.apply(plan(1, [a.clone()])).unwrap();
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    let first = packet(a.identity, 2);
+    let observing = wire.clone();
+    wire.inject(Fault::PartialSuccess(Box::new(move || {
+        let partial = observing.snapshot().unwrap();
+        assert_eq!(partial.peers.len(), 1);
+        assert_eq!(partial.stamp, first.revision);
+        assert!(!observing.release_overlay(first));
+    })));
+    assert!(matches!(
+        mesh.apply(plan(2, [a.clone(), b.clone()])),
+        Err(MeshError::ReadBackMismatch)
+    ));
+    mesh.set_gate(Some(gate(2, 100))).unwrap();
+    assert!(!wire.release_overlay(first));
+    assert_eq!(mesh.enforced(), None);
+    mesh.apply(plan(3, [a.clone(), b.clone()])).unwrap();
+    assert!(wire.release_overlay(packet(a.identity, 3)));
+    assert!(wire.release_overlay(packet(b.identity, 3)));
+}
+
+#[test]
+fn rotation_retries_after_failed_install_and_survives_same_boot_restart() {
+    let directory = tempdir().unwrap();
+    let clock = Clock::default();
+    let (adapter, wire) = MemoryAdapter::new(clock.clone());
+    let old = peer(2, address(2));
+    let mut next = old.clone();
+    next.identity.public_key = [22; 32];
+    next.rotation = Some(Rotation {
+        id: 2,
+        previous_key: old.identity.public_key,
+        max_overlap: seconds(10),
+    });
+    let store = FileRevisionStore::initialize(directory.path(), scope(), id(1)).unwrap();
+    let mut mesh = Mesh::new(adapter, clock.clone(), store, config(1, scope())).unwrap();
+    mesh.apply(plan(1, [old.clone()])).unwrap();
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    clock.set(seconds(5));
+    wire.inject(Fault::Reject);
+    assert!(matches!(
+        mesh.apply(plan(2, [next.clone()])),
+        Err(MeshError::Adapter(_))
+    ));
+    clock.set(seconds(8));
+    mesh.set_gate(Some(gate(2, 100))).unwrap();
+    mesh.apply(plan(3, [next.clone()])).unwrap();
+    assert!(wire.release_overlay(packet(old.identity, 3)));
+    drop(mesh);
+    // The independently running adapter retains its stamp and old grant.
+    assert!(wire.release_overlay(packet(old.identity, 3)));
+    let store = FileRevisionStore::open(directory.path()).unwrap();
+    let mut mesh = Mesh::new(wire.reconnect(), clock.clone(), store, config(1, scope())).unwrap();
+    mesh.set_gate(Some(gate(3, 100))).unwrap();
+    assert_eq!(wire.snapshot().unwrap().stamp.revision, 3);
+    assert!(!wire.release_overlay(packet(old.identity, 3)));
+    mesh.apply(plan(4, [next.clone()])).unwrap();
+    clock.set(seconds(14));
+    assert!(wire.release_overlay(packet(old.identity, 4)));
+    clock.set(seconds(15));
+    assert!(!wire.release_overlay(packet(old.identity, 4)));
+    drop(mesh);
+
+    let reboot = Clock(Rc::default(), id(55));
+    let (adapter, wire) = MemoryAdapter::new(reboot.clone());
+    let store = FileRevisionStore::open(directory.path()).unwrap();
+    let mut mesh = Mesh::new(adapter, reboot, store, config(1, scope())).unwrap();
+    mesh.set_gate(Some(gate(5, 100))).unwrap();
+    mesh.apply(plan(5, [next.clone()])).unwrap();
+    assert!(!wire.release_overlay(packet(old.identity, 5)));
+    assert!(wire.release_overlay(OverlayPacket {
+        address: overlay(2),
+        ..packet(next.identity, 5)
+    }));
+}
+
+#[test]
+fn failed_journal_saves_never_allow_forwarding_or_acknowledge() {
+    struct FailingStore {
+        inner: TestStore,
+        remaining: usize,
+    }
+
+    impl RevisionStore for FailingStore {
+        fn load(&mut self) -> io::Result<RevisionState> {
+            self.inner.load()
+        }
+
+        fn save(&mut self, state: RevisionState) -> io::Result<()> {
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                return Err(io::Error::other("injected journal save failure"));
+            }
+            self.inner.save(state)
+        }
+    }
+
+    for failing_save in [1, 2] {
+        let clock = Clock::default();
+        let (adapter, wire) = MemoryAdapter::new(clock.clone());
+        let store = FailingStore {
+            inner: TestStore(RevisionState::empty(scope(), id(1))),
+            remaining: failing_save,
+        };
+        let mut mesh = Mesh::new(adapter, clock, store, config(1, scope())).unwrap();
+        let peer = peer(2, address(2));
+        mesh.set_gate(Some(gate(1, 100))).unwrap();
+        assert!(matches!(
+            mesh.apply(plan(1, [peer.clone()])),
+            Err(MeshError::Journal(_))
+        ));
+        assert_eq!(wire.snapshot().is_some(), failing_save == 2);
+        mesh.set_gate(Some(gate(1, 100))).unwrap();
+        assert!(!wire.release_overlay(packet(peer.identity, 1)));
+        assert_eq!(mesh.enforced(), None);
+    }
+}
+
+#[test]
+fn gate_close_and_path_mutation_errors_invalidate_verified_state() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 1);
+    let peer = peer(2, address(2));
+    mesh.apply(plan(1, [peer.clone()])).unwrap();
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    wire.inject(Fault::CloseGate);
+    assert!(matches!(
+        mesh.apply(plan(2, [peer.clone()])),
+        Err(MeshError::Adapter(_))
+    ));
+    assert_eq!(wire.snapshot().unwrap().stamp.revision, 1);
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    assert!(!wire.release_overlay(packet(peer.identity, 1)));
+    assert_eq!(mesh.enforced(), None);
+
+    mesh.apply(plan(2, [peer.clone()])).unwrap();
+    wire.inject(Fault::SetPath);
+    assert!(matches!(
+        mesh.observe_path(PathEvidence {
+            scope: scope(),
+            revision: 2,
+            peer: peer.identity,
+            path: Path::Direct(address(2)),
+            sent_at: Tick::ZERO,
+        }),
+        Err(MeshError::Adapter(_))
+    ));
+    mesh.set_gate(Some(gate(2, 100))).unwrap();
+    assert!(!wire.release_overlay(packet(peer.identity, 2)));
+    assert_eq!(mesh.enforced(), None);
 }

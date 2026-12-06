@@ -45,8 +45,13 @@ after acceptance starts leaves forwarding closed, including if native
 enforcement succeeded but verification failed. A higher committed revision
 can reconcile the outcome. The adapter may stage individual updates in
 private while the gate is closed. It must expose only a complete old or new
-revision and read back actual enforcement, including peer keys, addresses,
-overlap and revision. Echoing the requested configuration is insufficient.
+revision and read back `Enforcement`. It contains the stamp read from the
+native gate and peers keyed by their actual WireGuard public keys. Each entry
+contains the allowed addresses and any configured inbound grace, with its old
+key and deadline. Adapter inputs contain this same projection. Installation
+identity, node IDs, incarnations, endpoint candidates and relay permissions
+stay in mesh control. The adapter must keep the enforced stamp readable while
+admission is closed and consult the native gate and tunnel for read-back.
 Path updates must preserve verified admissions and may change only the
 endpoint for the named identity.
 
@@ -55,30 +60,46 @@ outgoing routes before acknowledging. The new key owns outgoing traffic.
 An optional overlap authorizes the previous key to establish fresh inbound
 sessions for the same incarnation and addresses. Every such packet requires
 the regular gate and must arrive before the overlap deadline. The adapter
-cuts off those sessions at the deadline independently of the daemon. A later
-revision can shorten or remove this overlap. It cannot extend it or restore a
-removed overlap. A changed incarnation needs a new key and has no overlap.
+cuts off those sessions at the deadline independently of the daemon.
+`Rotation { id, previous_key, max_overlap }` uses the committed revision that
+introduces the rotation as its ID. On first acceptance, if the predecessor is
+enforced with the same addresses and incarnation, mesh control converts the
+duration to a local deadline and reserves it durably with the revision. Later
+plans use the original deadline, even when the first install or read-back
+failed. A later revision can shorten or remove overlap. A node that missed
+the introduction installs the current key without grace. An overlap cannot
+be extended or restored. A changed incarnation needs a new key.
 The control role owns long-term key retirement, including history across
 removed peers and restarts.
 
 ### Durable state
 
 The file store keeps the installation, local node, most recent epoch, highest
-reserved revision and last confirmed revision for that epoch. It takes an
-exclusive lock in a node-owned private directory, synchronizes a temporary
-record, atomically replaces the journal, then synchronizes the directory.
-Provisioning and reopening are explicit operations. Missing, invalid or
-locked state fails closed. An interrupted provision needs reconciliation of
-the existing files by the owner of the state directory. A CMR1 journal record
-is 62 bytes. The stable lock file carries no data.
+reserved revision, last confirmed revision, and local rotation records. The
+CMR2 format checksums the header and complete payload with CRC-32. The
+stable lock file carries no data. Provisioning and reopening are explicit
+operations in a node-owned private directory. Missing, invalid or locked
+state fails closed. An interrupted provision needs reconciliation of the
+existing files by the owner of the state directory.
+
+On Unix the store synchronizes a temporary file, replaces the journal
+atomically and synchronizes its parent directory. On Windows the store
+creates a stable journal file, then rewrites and flushes that same file
+under the exclusive lock. This avoids opening a directory through the
+ordinary file API and avoids replacing the name during later writes.
+An interrupted Windows write can leave a torn record and require state
+reconciliation. The checksum causes reopen to reject the record. The store
+never falls back to an earlier revision or provisions fresh state on reopen.
 
 A new authorized epoch is recorded before its mesh instance can operate. An
 older epoch can never reopen that journal. A failed apply may burn a revision
 even if it never reached the adapter. An uncertain reply or restart requires
 a new revision greater than the floor, including when desired peers are
-identical. Deadlines, path observations, relay registrations, sessions and
-gate state are boot-local. They are never reloaded as authority. An overlap
-cannot start after a restart without an already enforced predecessor.
+identical. Path observations, relay registrations, sessions and lease gates
+are discarded on restart. The journal binds a rotation deadline to a
+boot identity provided by the continuous clock. A same-boot daemon restart
+can resume the unexpired window with a higher plan revision. A machine reboot
+discards the window, even if its continuous clock starts at a lower tick.
 The daemon owns the authenticated epoch transition and must give the mesh
 exclusive management of its adapter and journal.
 
@@ -116,7 +137,8 @@ relay even if the direct probes fail. The daemon or adapter handles emitting
 probes, nonce tracking and authentication. `PathEvidence` is a trusted
 result bound to the peer's identity, path, installation, epoch, revision and
 original local send time. It requires a bidirectional authenticated response.
-A relay result also requires the pair's live registration on that relay.
+A relay result also requires the pair's live registration on that relay and
+the listener tuple among the relay peer's planned endpoint candidates.
 Packet observations alone cannot authorize an endpoint.
 
 The selector keeps a fresh direct path, otherwise chooses another fresh
@@ -124,8 +146,9 @@ direct path or its most recent reachable relay. Call `refresh_path` on a
 probe or expiry tick even when no response arrives. Switches obey the
 hold-down, so an unavailable path can remain selected briefly. Removal,
 rotation or loss of authorization still clears that path immediately.
-Same-identity direct evidence for retained candidates can survive a revision
-change within its original freshness window. Relay proof is revision-bound.
+Evidence for unchanged identities, listener candidates and relay permissions
+can survive a revision change within its original freshness window. New
+evidence must bind to the current revision.
 
 ## Opaque UDP relay
 
@@ -137,7 +160,11 @@ trusted `RelayAuthority` must authenticate the control plane, authorize
 those exact values and confirm recent UDP return routability from that
 listener to both peer tuples. A TLS source address, an unsolicited UDP
 packet or a claimed address is insufficient. Obtaining the proofs and
-assigning listeners are the daemon's responsibility. The two peers can
+assigning listeners are the daemon's responsibility. The authority must reject
+relay listeners as peer destinations, including listeners on other relays and
+any aliases. This relay rejects its own interface and listener tuples as
+destinations, and refuses a new listener that would turn an existing peer
+endpoint into a relay destination. The two peers can
 send outbound to the listener to establish NAT mappings. A relay accepts one
 listener tuple per pair in the active revision and never trusts a peer ID
 from UDP payload bytes.
@@ -147,20 +174,24 @@ payload. It tests the local gate, registration expiry, source binding and
 quotas, and hands the adapter at most one unchanged payload. The adapter
 sends it from the registered listener directly to the other tuple, outside
 its own tunnel. A datagram from an unverified tuple generates no response
-and no forwarding. Forwarding never amplifies input. WireGuard at the
-endpoints authenticates and decrypts the datagrams.
+and no forwarding. A spoofed datagram that matches a verified tuple can be
+forwarded once and is charged to that tuple. WireGuard at the endpoints
+authenticates and decrypts the datagrams.
 
 Renewal or rebinding within a revision requires a higher registration
 sequence and fresh authorization. The old egress is revoked before a
 replacement becomes active. Explicit authenticated revoke removes the
 listener binding, rejects re-registration for that pair at that revision
 and requires the adapter to invalidate its pending sends before returning.
-Every revision change invalidates prior registrations. Expired and revoked
-entries consume capacity until the next revision, so cycling registrations
-cannot bypass replay checks. On adapter hand-off the datagram carries the
-registration and admission gate. Native egress rechecks the registration
-deadline, sequence, peer revision and local gate, including at release from
-any buffering. Receive-side buffering must also honor the gate.
+Across revisions the relay retains registrations and tombstones only for
+unchanged, relay-enabled identities in the same scope. Existing expiry and
+sequence limits continue to apply. A revoke for an untracked pair fails at
+capacity if the tombstone cannot be recorded. On adapter hand-off the datagram
+carries its original registration, current enforced stamp and admission gate.
+Native egress rechecks the registration deadline, sequence, current stamp,
+peer keys and local gate, including at release from any buffering. A revision
+change invalidates pending sends tagged with the old stamp. Receive-side
+buffering must also honor the gate.
 
 | Bound | Default or limit |
 | --- | --- |
@@ -168,7 +199,8 @@ any buffering. Receive-side buffering must also honor the gate.
 | Key overlap | One former key per peer, disabled by default, at most 30 seconds from acceptance. |
 | Path evidence | 15 seconds from original send, one timestamp per direct candidate and one relay candidate per peer. |
 | Path hold-down | 5 seconds between changes within the authorized peer state. |
-| Relay registration | 60-second maximum lifetime, one per pair and one pair per listener. Up to 1,024 entries per active revision, including tombstones. |
+| Relay registration | 60-second maximum lifetime, one per pair and one pair per listener. Up to 1,024 entries, including expired sequence records and tombstones. |
+| Revision journal | One CMR2 record, up to 4 MiB and 1,024 rotation records. |
 | UDP payload | 1 to 2,048 bytes. Drop a datagram that was truncated or exceeds the limit. |
 | Per-pair quota | 512 packets and 512 KiB per continuous-clock second by default, combined across both directions. |
 | Per-source quota | 1,024 packets and 1 MiB per continuous-clock second by default, keyed by source IP across ports and pairs. |
@@ -177,8 +209,8 @@ any buffering. Receive-side buffering must also honor the gate.
 Quota windows align to whole seconds and permit up to two windows' quota
 around a boundary. Limits and quotas may be reduced or changed when
 constructing the relay within the entry caps and the `u32` packet and byte
-counters. Zero disables the corresponding budget. A full table drops unknown
-entries. The relay holds no packet queue and charges attempts once they
+counters. A zero quota or capacity permits no traffic against that limit.
+A full table drops unknown entries. The relay holds no packet queue and charges attempts once they
 reach the egress adapter, including a failed egress.
 
 ## Authority lane and native acceptance
@@ -194,8 +226,10 @@ TLS lane owns that restriction, proof of identity, lease validation and
 admission to that separate traffic path.
 
 Portable tests exercise revision, identity, path and gate decisions and an
-in-memory wire. Adapters and real machines must establish all of the
-following before claiming native enforcement.
+in-memory wire. The required `Rust execution` matrix in `validate.yaml` runs
+the mesh crate's unit tests and seeded integration tests on Ubuntu 24.04,
+macOS 15 and Windows Server 2025 on every pull request. Adapters and real
+machines must establish all of the following before claiming native enforcement.
 
 - Complete replacement and read-back over netlink on Linux and the eventual
   WireGuard implementation on macOS, with session and route revocation
