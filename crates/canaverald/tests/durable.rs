@@ -1,0 +1,838 @@
+use reqwest::{Client, Method};
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    net::SocketAddr,
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        process::ExitStatusExt,
+    },
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader, Lines},
+    process::{Child, ChildStdout, Command},
+    time::timeout,
+};
+use uuid::Uuid;
+
+const BIN: &str = env!("CARGO_BIN_EXE_canaverald");
+const PASSWORD: &str = "local durable fixture password";
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+struct WorkingDirectory {
+    root: tempfile::TempDir,
+    config: PathBuf,
+    password: PathBuf,
+    session: PathBuf,
+}
+
+impl WorkingDirectory {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.json");
+        std::fs::write(&config, b"{}").unwrap();
+        let password = root.path().join("password");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&password)
+            .unwrap()
+            .write_all(PASSWORD.as_bytes())
+            .unwrap();
+        let session = root.path().join("session.json");
+        Self {
+            root,
+            config,
+            password,
+            session,
+        }
+    }
+
+    fn status_command(&self) -> Command {
+        let mut command = Command::new(BIN);
+        command
+            .args(["--output", "json", "status", "--local", "--config"])
+            .arg(&self.config)
+            .arg("--state-dir")
+            .arg(self.path().join("state"))
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn local_status(&self) -> Value {
+        self.read_status(
+            self.status_command()
+                .args(["--system", "--runtime-dir"])
+                .arg(self.path().join("run")),
+        )
+        .await
+    }
+
+    async fn read_status(&self, command: &mut Command) -> Value {
+        let output = command.output().await.unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn path(&self) -> &Path {
+        self.root.path()
+    }
+}
+
+struct Daemon {
+    process: Child,
+    address: SocketAddr,
+    stdout: Lines<BufReader<ChildStdout>>,
+    logs: tokio::task::JoinHandle<()>,
+}
+
+impl Daemon {
+    fn command(work: &WorkingDirectory, port: u16) -> Command {
+        let mut command = Self::base_command(work, port);
+        command.arg("--runtime-dir").arg(work.path().join("run"));
+        command
+    }
+
+    fn base_command(work: &WorkingDirectory, port: u16) -> Command {
+        let mut command = Command::new(BIN);
+        command
+            .args([
+                "--output",
+                "json",
+                "serve",
+                "--bind",
+                &format!("127.0.0.1:{port}"),
+                "--config",
+            ])
+            .arg(&work.config)
+            .arg("--state-dir")
+            .arg(work.path().join("state"))
+            .args(["--control", "true", "--host", "false"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn start(work: &WorkingDirectory, port: u16) -> Self {
+        let process = Self::command(work, port).spawn().unwrap();
+        Self::from_child(process).await
+    }
+
+    async fn from_child(mut process: Child) -> Self {
+        let mut messages = BufReader::new(process.stderr.take().unwrap()).lines();
+        let address = timeout(TIMEOUT, async {
+            while let Some(line) = messages.next_line().await.unwrap() {
+                let Ok(log) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if log["fields"]["message"] == "control role listening" {
+                    let address: SocketAddr =
+                        log["fields"]["address"].as_str().unwrap().parse().unwrap();
+                    assert!(address.ip().is_loopback());
+                    return address;
+                }
+            }
+            panic!("daemon exited before starting its listener");
+        })
+        .await
+        .expect("daemon startup timed out");
+        let logs =
+            tokio::spawn(async move { while matches!(messages.next_line().await, Ok(Some(_))) {} });
+        let stdout = BufReader::new(process.stdout.take().unwrap()).lines();
+        Self {
+            process,
+            address,
+            stdout,
+            logs,
+        }
+    }
+
+    fn origin(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    async fn setup_path(&mut self) -> PathBuf {
+        let line = timeout(TIMEOUT, self.stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let path = PathBuf::from(value["setupCredentialFile"].as_str().unwrap());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        path
+    }
+
+    async fn login(&mut self, work: &WorkingDirectory) {
+        let setup = self.setup_path().await;
+        let redeemed = self
+            .cli(
+                work,
+                &[
+                    "setup",
+                    "--credential-file",
+                    setup.to_str().unwrap(),
+                    "--password-file",
+                    work.password.to_str().unwrap(),
+                    "--display-name",
+                    "Local operator",
+                ],
+            )
+            .await;
+        self.cli(
+            work,
+            &[
+                "login",
+                redeemed["id"].as_str().unwrap(),
+                "--password-file",
+                work.password.to_str().unwrap(),
+            ],
+        )
+        .await;
+    }
+
+    async fn cli(&self, work: &WorkingDirectory, args: &[&str]) -> Value {
+        let output = timeout(
+            TIMEOUT,
+            Command::new(BIN)
+                .args([
+                    "--output",
+                    "json",
+                    "--api",
+                    &self.origin(),
+                    "--session-file",
+                ])
+                .arg(&work.session)
+                .args(args)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "CLI command {} failed with {}",
+            args[0],
+            output.status
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    async fn kill(&mut self) {
+        self.process.start_kill().unwrap();
+        let status = timeout(TIMEOUT, self.process.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    async fn stop(mut self, signal: &str) {
+        let pid = self.process.id().unwrap().to_string();
+        let status = Command::new("/bin/kill")
+            .args([signal, &pid])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert!(timeout(TIMEOUT, self.process.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+        assert!(
+            self.stdout.next_line().await.unwrap().is_none(),
+            "setup was published on restart"
+        );
+        self.logs.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn acknowledged_cli_writes_survive_sigkill() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    daemon.login(&work).await;
+    let first = daemon.cli(&work, &["status"]).await;
+    assert!(
+        first["diagnostics"]["store"]["schemaVersion"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(first["diagnostics"]["store"]["sizeBytes"].as_u64().unwrap() > 0);
+    assert!(first["diagnostics"]["store"]["lastApplied"].is_u64());
+    assert_eq!(first["diagnostics"]["roles"], json!(["control"]));
+    let marker_path = work.path().join("state/identity.json");
+    let marker = std::fs::read(&marker_path).unwrap();
+    let identity: Value = serde_json::from_slice(&marker).unwrap();
+    assert_eq!(identity["installationId"], first["installation"]["id"]);
+    assert_eq!(identity["nodeId"], first["diagnostics"]["nodeId"]);
+    assert_eq!(
+        std::fs::metadata(marker_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let local = timeout(TIMEOUT, async {
+        loop {
+            let status = work.local_status().await;
+            if status["raftRunning"] == true {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("running daemon did not report store health");
+    assert_eq!(local["storePresent"], true);
+    assert_eq!(local["formatVersion"], 2);
+    assert_eq!(local["daemonRunning"], true);
+    assert!(local["lastApplied"].is_u64());
+    assert!(local["sizeBytes"].as_u64().unwrap() > 0);
+
+    let organisation = daemon
+        .cli(
+            &work,
+            &["org", "create", "Test organisation", "--self-owner"],
+        )
+        .await;
+    let org = organisation["organisation"]["id"].as_str().unwrap();
+    let member = organisation["firstOwnerId"].as_str().unwrap();
+    let project = daemon
+        .cli(
+            &work,
+            &["project", "--organisation", org, "create", "Test project"],
+        )
+        .await;
+    let project_id = project["project"]["projectId"].as_str().unwrap();
+    assert_eq!(project["project"]["organisationId"], org);
+    let key = daemon
+        .cli(
+            &work,
+            &[
+                "key",
+                "--organisation",
+                org,
+                "--project",
+                project_id,
+                "create",
+                "Test key",
+                "--project-read",
+            ],
+        )
+        .await;
+    let key_id = key["key"]["id"].as_str().unwrap();
+    let port = daemon.address.port();
+    let setup_files = std::fs::read_dir(work.path().join("run")).unwrap().count();
+    daemon.kill().await;
+    daemon.logs.await.unwrap();
+    let local = work.local_status().await;
+    assert_eq!(local["daemonRunning"], false);
+    assert!(local["raftRunning"].is_null());
+
+    let daemon = Daemon::start(&work, port).await;
+    let status = daemon.cli(&work, &["status"]).await;
+    assert_eq!(first["installation"], status["installation"]);
+    assert_eq!(
+        first["diagnostics"]["nodeId"],
+        status["diagnostics"]["nodeId"]
+    );
+    assert!(
+        status["diagnostics"]["store"]["lastApplied"]
+            .as_u64()
+            .unwrap()
+            > first["diagnostics"]["store"]["lastApplied"]
+                .as_u64()
+                .unwrap()
+    );
+    assert_eq!(
+        daemon.cli(&work, &["org", "list"]).await["items"][0]["id"],
+        org
+    );
+    assert_eq!(
+        daemon
+            .cli(&work, &["member", "--organisation", org, "list"])
+            .await["items"][0]["id"],
+        member
+    );
+    assert_eq!(
+        daemon
+            .cli(&work, &["project", "--organisation", org, "list"])
+            .await["items"][0]["project"]["projectId"],
+        project_id
+    );
+    assert_eq!(
+        daemon
+            .cli(
+                &work,
+                &[
+                    "key",
+                    "--organisation",
+                    org,
+                    "--project",
+                    project_id,
+                    "list"
+                ]
+            )
+            .await["items"][0]["id"],
+        key_id
+    );
+    assert_eq!(
+        std::fs::read_dir(work.path().join("run")).unwrap().count(),
+        setup_files
+    );
+    daemon.stop("-TERM").await;
+}
+
+#[tokio::test]
+#[ignore = "run in release mode to measure durable loopback request latency"]
+async fn durable_request_latency() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    daemon.login(&work).await;
+    let session: Value = serde_json::from_slice(&std::fs::read(&work.session).unwrap()).unwrap();
+    let token = session["token"].as_str().unwrap();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap();
+    let path = format!("{}/api/v1/installation", daemon.origin());
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for version in 1..=35 {
+        let read = client.get(&path).bearer_auth(token);
+        let write = client
+            .request(Method::PATCH, &path)
+            .bearer_auth(token)
+            .header("Operation-Id", Uuid::new_v4().to_string())
+            .header("If-Match", format!("\"{version}\""))
+            .json(&json!({"name": "benchmark"}));
+        for (request, timings) in [(read, &mut reads), (write, &mut writes)] {
+            let at = Instant::now();
+            let response = request.send().await.unwrap();
+            assert!(response.status().is_success());
+            assert!(!response.bytes().await.unwrap().is_empty());
+            if version > 5 {
+                timings.push(at.elapsed());
+            }
+        }
+    }
+    for (operation, timings) in [("read", &mut reads), ("write", &mut writes)] {
+        timings.sort_unstable();
+        println!(
+            "{operation}: median {:?}, p95 {:?} (n={})",
+            timings[14],
+            timings[28],
+            timings.len()
+        );
+    }
+    // This first run printed the path before setup, which the test read.
+    daemon.stop("-INT").await;
+}
+
+#[tokio::test]
+async fn store_identity_is_recovered_and_missing_database_fails_closed() {
+    use canaveral_store::{OpenOptions, SqliteStore};
+
+    let work = WorkingDirectory::new();
+    let directory = work.path().join("state");
+    let store_directory = directory.join("store");
+    let database = store_directory.join("state.sqlite3");
+    let marker = directory.join("identity.json");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&store_directory)
+        .unwrap();
+    let store = SqliteStore::create(&database, OpenOptions::default())
+        .await
+        .unwrap();
+    let before = store.identity();
+    store.shutdown().await.unwrap();
+    assert!(!marker.exists());
+
+    let mut daemon = Daemon::start(&work, 0).await;
+    let restored: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(
+        restored["installationId"],
+        before.installation_id.to_string()
+    );
+    assert_eq!(restored["nodeId"], before.node_id.to_string());
+    let _ = daemon.setup_path().await;
+    daemon.stop("-TERM").await;
+
+    std::fs::remove_file(&database).unwrap();
+    let fail = |database_condition: &'static str| {
+        let mut command = Daemon::command(&work, 0);
+        async move {
+            let output = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty(), "failed start published setup");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(database_condition),
+                "start did not explain the database error"
+            );
+        }
+    };
+    fail("existing store database is missing").await;
+    assert!(!database.exists(), "startup recreated a missing store");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&database)
+        .unwrap();
+    fail("existing store database is empty").await;
+    assert_eq!(std::fs::metadata(&database).unwrap().len(), 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&marker).unwrap()).unwrap(),
+        restored
+    );
+    std::fs::remove_dir_all(&store_directory).unwrap();
+    fail("existing store database is missing").await;
+    assert!(
+        !store_directory.exists(),
+        "startup recreated a missing store directory"
+    );
+}
+
+#[tokio::test]
+async fn system_install_contract() {
+    let work = WorkingDirectory::new();
+    let process = Daemon::command(&work, 0)
+        .args(["--system", "--installation-name", "Installer fixture"])
+        .spawn()
+        .unwrap();
+    let daemon = Daemon::from_child(process).await;
+    let setup = work.path().join("state/operator-setup.token");
+    let metadata = std::fs::metadata(&setup).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let status_file = work.path().join("run/status.json");
+    let status = timeout(TIMEOUT, async {
+        loop {
+            let status = work.local_status().await;
+            if status["installationName"] == "Installer fixture" {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("system daemon did not publish local installation diagnostics");
+    let fields = status
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        fields,
+        [
+            "daemonRunning",
+            "formatVersion",
+            "installationName",
+            "lastApplied",
+            "observedAt",
+            "raftRunning",
+            "schemaVersion",
+            "sizeBytes",
+            "storePresent",
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(status["daemonRunning"], true);
+    assert_eq!(status["raftRunning"], true);
+    assert_eq!(
+        std::fs::metadata(status_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let response = Client::builder()
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap()
+        .get(format!("{}/api/v1/installation", daemon.origin()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    daemon
+        .cli(
+            &work,
+            &[
+                "setup",
+                "--credential-file",
+                setup.to_str().unwrap(),
+                "--password-file",
+                work.password.to_str().unwrap(),
+                "--display-name",
+                "Local operator",
+            ],
+        )
+        .await;
+    timeout(TIMEOUT, async {
+        while setup.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("redeemed system setup file was not removed");
+    daemon.stop("-TERM").await;
+    let offline = work.local_status().await;
+    assert_eq!(offline["daemonRunning"], false);
+    assert!(offline["raftRunning"].is_null());
+    assert!(offline.get("installationName").is_none());
+    let process = Daemon::command(&work, 0).arg("--system").spawn().unwrap();
+    let daemon = Daemon::from_child(process).await;
+    timeout(TIMEOUT, async {
+        loop {
+            let status = work.local_status().await;
+            if status["raftRunning"] == true {
+                assert_eq!(status["installationName"], "Installer fixture");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("system daemon did not reopen its store");
+    assert!(!setup.exists());
+    daemon.stop("-TERM").await;
+}
+
+#[tokio::test]
+async fn nested_runtime_first_boot_and_restart() {
+    let work = WorkingDirectory::new();
+    let state = work.path().join("state");
+    let runtime = state.join("runtime");
+    let store = state.join("store");
+    // macOS keeps its normal sibling runtime default. Use configuration to
+    // exercise the same nested layout when running this test there.
+    if cfg!(target_os = "macos") {
+        std::fs::write(
+            &work.config,
+            serde_json::to_vec(&json!({"runtime_dir": runtime})).unwrap(),
+        )
+        .unwrap();
+    }
+    let start = || {
+        Daemon::base_command(&work, 0)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("CANAVERAL_CORE_RUNTIME_DIR")
+            .spawn()
+            .unwrap()
+    };
+    let mut daemon = Daemon::from_child(start()).await;
+    let setup = daemon.setup_path().await;
+    assert_eq!(setup, state.join("operator-setup.token"));
+    let token = std::fs::read_to_string(&setup).unwrap();
+    assert!(runtime.join("status.lock").is_file());
+    assert!(store.join("state.sqlite3").is_file());
+    assert_eq!(
+        std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(state.join("identity.json").is_file());
+    assert!(!store.join("status.lock").exists());
+    let marker = std::fs::read(state.join("identity.json")).unwrap();
+    daemon.stop("-TERM").await;
+
+    let daemon = Daemon::from_child(start()).await;
+    timeout(TIMEOUT, async {
+        loop {
+            let status = work
+                .read_status(
+                    work.status_command()
+                        .env_remove("XDG_RUNTIME_DIR")
+                        .env_remove("CANAVERAL_CORE_RUNTIME_DIR"),
+                )
+                .await;
+            if status["raftRunning"] == true {
+                assert_eq!(status["storePresent"], true);
+                assert!(status["sizeBytes"].as_u64().unwrap() > 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("restarted daemon did not report nested store health");
+    let recovered = daemon
+        .cli(
+            &work,
+            &["setup-credential", "--state-dir", state.to_str().unwrap()],
+        )
+        .await;
+    assert!(
+        recovered["setupCredential"].as_str() == Some(&token),
+        "setup credential changed"
+    );
+    assert_eq!(std::fs::read(state.join("identity.json")).unwrap(), marker);
+    daemon.stop("-TERM").await;
+}
+
+#[tokio::test]
+async fn flat_store_is_refused_without_provisioning() {
+    let work = WorkingDirectory::new();
+    let state = work.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let database = state.join("state.sqlite3");
+    for flat_file in [&database, &state.join("state.sqlite3-wal")] {
+        std::fs::write(flat_file, b"old development store").unwrap();
+        let output = Daemon::command(&work, 0).output().await.unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("old flat-layout store"));
+        assert!(error.contains("--state-dir"));
+        assert_eq!(std::fs::read(flat_file).unwrap(), b"old development store");
+        for path in ["store", "identity.json", "operator-setup.token"] {
+            assert!(!state.join(path).exists());
+        }
+        std::fs::remove_file(flat_file).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pending_foreground_setup_survives_loss_of_runtime_files() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    let path = daemon.setup_path().await;
+    assert_eq!(path, work.path().join("state/operator-setup.token"));
+    let original = std::fs::read_to_string(&path).unwrap();
+    daemon.stop("-TERM").await;
+    std::fs::remove_dir_all(work.path().join("run")).unwrap();
+    let daemon = Daemon::start(&work, 0).await;
+    let state = work.path().join("state");
+    let state = state.to_str().unwrap();
+    let args = ["setup-credential", "--state-dir", state];
+    let recovered = daemon.cli(&work, &args).await;
+    assert!(
+        recovered["setupCredential"].as_str() == Some(&original),
+        "installed setup credential changed"
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let weak_mode = Command::new(BIN).args(args).output().await.unwrap();
+    assert!(!weak_mode.status.success() && weak_mode.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&weak_mode.stderr).contains(&original));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let body = json!({"token": original, "displayName": "Operator", "password": PASSWORD});
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap();
+    let request = || {
+        client
+            .put(format!("{}/api/v1/auth/setup", daemon.origin()))
+            .header("Operation-Id", Uuid::new_v4().to_string())
+            .json(&body)
+    };
+    assert_eq!(request().send().await.unwrap().status(), 201);
+    assert_eq!(request().send().await.unwrap().status(), 401);
+    timeout(TIMEOUT, async {
+        while path.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("redeemed foreground setup file was not removed");
+    daemon.stop("-TERM").await;
+}
+
+#[test]
+fn state_format_version_is_a_standalone_probe() {
+    let work = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(BIN)
+        .arg("--state-format-version")
+        .env_clear()
+        .env("CANAVERAL_CORE_API", "invalid URL: should never be parsed")
+        .current_dir(work.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let expected = canaveral_store::STATE_FORMAT_VERSION;
+    assert!(expected > 0);
+    assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn verbose_version_reports_dashboard_embedding() {
+    for args in [["--version", "--verbose"], ["--verbose", "--version"]] {
+        let output = std::process::Command::new(BIN)
+            .args(args)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let dashboard = if let Some(digest) = canaverald::embedded_digest() {
+            assert_eq!(digest.len(), 64);
+            assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            format!("yes (sha256:{digest})")
+        } else {
+            "no".to_owned()
+        };
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "canaverald {}\nembedded dashboard: {dashboard}\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+    }
+}
+
+#[tokio::test]
+async fn daemon_configuration_applies_transport_limits() {
+    let work = WorkingDirectory::new();
+    for (name, value) in [
+        ("max_connections", 0),
+        ("max_connections_per_prefix", 0),
+        ("max_watch_streams", 0),
+        ("max_watches_per_principal", 0),
+        ("watch_ping_seconds", 0),
+        ("watch_missed_pongs", 0),
+    ] {
+        for from_file in [true, false] {
+            let config = if from_file {
+                json!({name: value})
+            } else {
+                json!({})
+            };
+            std::fs::write(&work.config, config.to_string()).unwrap();
+            let mut command = Daemon::command(&work, 0);
+            if !from_file {
+                command.args([format!("--{}", name.replace('_', "-")), value.to_string()]);
+            }
+            let output = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+            assert!(!output.status.success(), "{name} from_file={from_file}");
+            let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert!(
+                diagnostic
+                    .to_string()
+                    .contains("invalid connection, stream or request limits"),
+                "{name} from_file={from_file}"
+            );
+        }
+    }
+}

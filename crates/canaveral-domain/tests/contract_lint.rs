@@ -1,0 +1,654 @@
+use canaveral_domain::{
+    authorise, Action, ErrorCode, Organisation, OrganisationProjection, OrganisationRole,
+    OrganisationState, OwnerSetup, Principal, ProjectRole, Visibility, HTTP_ROUTES,
+    OPERATOR_ORGANISATION_FIELDS,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+const CONTRACT: &str = include_str!("../../../api/openapi.yaml");
+
+#[derive(Deserialize)]
+struct Rule {
+    action: Action,
+    actors: Vec<String>,
+    scope: String,
+}
+
+struct Actor {
+    name: &'static str,
+    principal: Principal,
+}
+
+fn session(organisation: Option<OrganisationRole>, project: Option<ProjectRole>) -> Principal {
+    Principal::Session {
+        operator: false,
+        organisation,
+        project,
+    }
+}
+
+fn actors() -> Vec<Actor> {
+    let member = Some(OrganisationRole::Member);
+    [
+        (
+            "operator",
+            Principal::Session {
+                operator: true,
+                organisation: None,
+                project: None,
+            },
+        ),
+        (
+            "organisation_owner",
+            session(Some(OrganisationRole::Owner), None),
+        ),
+        ("project_owner", session(member, Some(ProjectRole::Owner))),
+        ("member", session(member, Some(ProjectRole::Member))),
+        ("viewer", session(member, Some(ProjectRole::Viewer))),
+        ("foreign_organisation_owner", session(None, None)),
+        (
+            "project_key",
+            Principal::ProjectKey {
+                in_project: true,
+                project_read: true,
+            },
+        ),
+        (
+            "other_project_key",
+            Principal::ProjectKey {
+                in_project: false,
+                project_read: true,
+            },
+        ),
+        (
+            "key_without_action",
+            Principal::ProjectKey {
+                in_project: true,
+                project_read: false,
+            },
+        ),
+        ("unauthenticated", Principal::Anonymous),
+        ("revoked_session", Principal::RevokedSession),
+        ("usable_setup", Principal::Setup { usable: true }),
+        ("expired_setup", Principal::Setup { usable: false }),
+        ("used_setup", Principal::Setup { usable: false }),
+        ("node", Principal::Node),
+    ]
+    .into_iter()
+    .map(|(name, principal)| Actor { name, principal })
+    .collect()
+}
+
+fn validate_references(root: &Value, value: &Value) {
+    match value {
+        Value::Object(object) => {
+            if let Some(reference) = object.get("$ref") {
+                let reference = reference.as_str().unwrap();
+                let pointer = reference
+                    .strip_prefix('#')
+                    .expect("contract references are local");
+                assert!(
+                    root.pointer(pointer).is_some(),
+                    "unresolved reference {reference}"
+                );
+            }
+            for child in object.values() {
+                validate_references(root, child);
+            }
+        }
+        Value::Array(values) => values
+            .iter()
+            .for_each(|value| validate_references(root, value)),
+        _ => {}
+    }
+}
+
+fn string_set(value: &Value) -> BTreeSet<&str> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn contract_lint() {
+    let contract: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
+    assert_eq!(contract["openapi"], "3.1.0");
+    assert_eq!(contract["servers"][0]["url"], "/api/v1");
+    validate_references(&contract, &contract);
+    assert_eq!(
+        string_set(&contract["components"]["schemas"]["ErrorCode"]["enum"]),
+        ErrorCode::ALL.iter().map(|code| code.code()).collect()
+    );
+    for code in ErrorCode::ALL {
+        let schema = &contract["components"]["responses"][format!("Problem{}", code.status())]
+            ["content"]["application/problem+json"]["schema"];
+        assert_eq!(schema["allOf"][0]["$ref"], "#/components/schemas/Problem");
+        assert_eq!(
+            schema["allOf"][1]["properties"]["status"]["const"],
+            code.status()
+        );
+        assert_eq!(
+            string_set(&schema["allOf"][1]["properties"]["code"]["enum"]),
+            ErrorCode::ALL
+                .iter()
+                .filter(|candidate| candidate.status() == code.status())
+                .map(|candidate| candidate.code())
+                .collect()
+        );
+    }
+
+    let actors = actors();
+    let mut routes: BTreeMap<_, _> = HTTP_ROUTES
+        .iter()
+        .map(|route| ((route.method.to_owned(), route.template.to_owned()), route))
+        .collect();
+    assert_eq!(routes.len(), HTTP_ROUTES.len(), "duplicate domain route");
+    let mut ids = BTreeSet::new();
+    let mut covered_statuses = BTreeSet::new();
+    for (path, operations) in contract["paths"].as_object().unwrap() {
+        for (method, operation) in operations.as_object().unwrap() {
+            if method == "parameters" {
+                continue;
+            }
+            assert!(matches!(
+                method.as_str(),
+                "get" | "put" | "patch" | "delete"
+            ));
+            let route = routes
+                .remove(&(method.to_ascii_uppercase(), path.clone()))
+                .unwrap_or_else(|| panic!("no domain route for {method} {path}"));
+            assert_eq!(operation["x-domain-binding"], route.binding);
+            let id = operation["operationId"].as_str().expect("operation ID");
+            assert!(
+                !id.is_empty() && ids.insert(id),
+                "duplicate operation ID {id}"
+            );
+            assert!(
+                operation["summary"]
+                    .as_str()
+                    .is_some_and(|summary| !summary.is_empty()),
+                "{id}"
+            );
+            let responses = operation["responses"].as_object().unwrap();
+            if matches!(id, "redeemSetup" | "watchResources") {
+                assert_eq!(
+                    responses["429"]["$ref"],
+                    "#/components/responses/Problem429"
+                );
+                assert_eq!(
+                    contract["components"]["responses"]["Problem429"]["headers"]["Retry-After"]
+                        ["schema"]["type"],
+                    "integer"
+                );
+            }
+            assert!(
+                responses
+                    .keys()
+                    .any(|status| status.starts_with('2') || status == "101"),
+                "{id}"
+            );
+            let required_statuses: &[&str] = if id == "watchResources" {
+                assert!(!responses.contains_key("401"));
+                assert!(!responses.contains_key("404"));
+                assert!(!responses.contains_key("410"));
+                &["400", "403", "426", "429", "500", "503"]
+            } else if route.binding.starts_with("NodeLocal::") || id == "listGrantCandidates" {
+                &["400", "404", "500", "503"]
+            } else {
+                &["400", "401", "403", "404", "500", "503"]
+            };
+            assert!(responses.contains_key("408"), "{id} missing 408");
+            for &status in required_statuses {
+                assert!(responses.contains_key(status), "{id} missing {status}");
+            }
+            for (status, response) in responses {
+                if status.starts_with(['4', '5']) {
+                    assert_eq!(
+                        response["$ref"],
+                        format!("#/components/responses/Problem{status}")
+                    );
+                    covered_statuses.insert(status.parse::<u16>().unwrap());
+                }
+            }
+
+            let params: Vec<_> = operation["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|param| param["$ref"].as_str())
+                .collect();
+            assert_eq!(
+                params.contains(&"#/components/parameters/OperationId"),
+                method != "get",
+                "{id}"
+            );
+            assert_eq!(
+                params.contains(&"#/components/parameters/IfMatch"),
+                method == "patch" || (method == "delete" && id != "signOut"),
+                "{id}"
+            );
+            let rules: Vec<Rule> =
+                serde_json::from_value(operation["x-authorization"].clone()).unwrap();
+            assert_eq!(
+                rules.iter().map(|rule| rule.action).collect::<Vec<_>>(),
+                route.actions
+            );
+            for rule in rules {
+                assert!(matches!(
+                    rule.scope.as_str(),
+                    "visible" | "installation" | "organisation" | "project"
+                ));
+                assert!(
+                    rule.actors
+                        .iter()
+                        .all(|actor| actors.iter().any(|fixture| fixture.name == actor)),
+                    "{id}"
+                );
+                for actor in &actors {
+                    let expected = rule.actors.iter().any(|allowed| allowed == actor.name);
+                    let visibility = if rule.scope != "visible"
+                        && matches!(
+                            actor.name,
+                            "foreign_organisation_owner"
+                                | "other_project_key"
+                                | "key_without_action"
+                        ) {
+                        Visibility::Hidden
+                    } else {
+                        Visibility::Visible
+                    };
+                    let result = authorise(actor.principal, rule.action, visibility);
+                    assert_eq!(
+                        result.is_ok(),
+                        expected,
+                        "{method} {path}, {:?}, {}",
+                        rule.action,
+                        actor.name
+                    );
+                    if !expected && visibility == Visibility::Hidden {
+                        assert_eq!(result, Err(ErrorCode::NotFound), "{id}, {}", actor.name);
+                    }
+                }
+            }
+        }
+    }
+    assert!(routes.is_empty(), "domain-only routes: {routes:?}");
+    assert_eq!(
+        covered_statuses,
+        ErrorCode::ALL.iter().map(|code| code.status()).collect()
+    );
+    assert_eq!(
+        contract["paths"]["/watch"]["get"]["x-websocket-message"]["$ref"],
+        "#/components/schemas/WatchMessage"
+    );
+    let schema = &contract["components"]["schemas"]["Organisation"];
+    let keys: BTreeSet<_> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected: BTreeSet<_> = OPERATOR_ORGANISATION_FIELDS.iter().copied().collect();
+    assert_eq!(keys, expected);
+    let value = serde_json::to_value(OrganisationProjection::from(Organisation {
+        id: Uuid::nil(),
+        name: "Test organisation".into(),
+        state: OrganisationState::Active,
+        created_at: 1,
+        version: 3,
+        member_count: 7,
+        project_count: 2,
+        owner_setup: OwnerSetup::Pending,
+    }))
+    .unwrap();
+    assert_eq!(
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn project_use_requires_member_or_owner() {
+    for actor in actors() {
+        assert_eq!(
+            authorise(actor.principal, Action::UseProject, Visibility::Visible).is_ok(),
+            matches!(actor.name, "project_owner" | "member"),
+            "{}",
+            actor.name
+        );
+    }
+}
+
+/// Check the JSON Schema vocabulary used by the resource, frame and problem
+/// schemas. Unknown validation keywords fail so extending a schema cannot
+/// silently weaken this test.
+fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
+    for (keyword, constraint) in schema.as_object().expect("schema object") {
+        let passed = match keyword.as_str() {
+            "$ref" => conforms(
+                root,
+                root.pointer(constraint.as_str().unwrap().strip_prefix('#').unwrap())
+                    .unwrap(),
+                value,
+            ),
+            "type" => match constraint.as_str().unwrap() {
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "string" => value.is_string(),
+                "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+                "boolean" => value.is_boolean(),
+                "null" => value.is_null(),
+                kind => panic!("unsupported type {kind}"),
+            },
+            "const" => value == constraint,
+            "enum" => constraint.as_array().unwrap().contains(value),
+            "anyOf" => constraint
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|child| conforms(root, child, value)),
+            "allOf" => constraint
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|child| conforms(root, child, value)),
+            "oneOf" => {
+                constraint
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|child| conforms(root, child, value))
+                    .count()
+                    == 1
+            }
+            "required" => constraint
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|name| value.get(name.as_str().unwrap()).is_some()),
+            "additionalProperties" => {
+                constraint == true
+                    || value.as_object().is_some_and(|object| {
+                        object
+                            .keys()
+                            .all(|name| schema["properties"].get(name).is_some())
+                    })
+            }
+            "properties" => constraint.as_object().unwrap().iter().all(|(name, child)| {
+                value
+                    .get(name)
+                    .is_none_or(|value| conforms(root, child, value))
+            }),
+            "items" => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| conforms(root, constraint, item))),
+            "minimum" => value
+                .as_u64()
+                .is_some_and(|n| n >= constraint.as_u64().unwrap()),
+            "maximum" => value
+                .as_u64()
+                .is_some_and(|n| n <= constraint.as_u64().unwrap()),
+            "minLength" => value
+                .as_str()
+                .is_some_and(|s| s.chars().count() >= constraint.as_u64().unwrap() as usize),
+            "maxLength" => value
+                .as_str()
+                .is_some_and(|s| s.chars().count() <= constraint.as_u64().unwrap() as usize),
+            "maxItems" => value
+                .as_array()
+                .is_some_and(|a| a.len() <= constraint.as_u64().unwrap() as usize),
+            "uniqueItems" => {
+                constraint == false
+                    || value.as_array().is_some_and(|a| {
+                        a.iter()
+                            .enumerate()
+                            .all(|(index, item)| !a[..index].contains(item))
+                    })
+            }
+            "format" => match constraint.as_str().unwrap() {
+                "uuid" => value.as_str().is_some_and(|s| Uuid::parse_str(s).is_ok()),
+                "uri" => value
+                    .as_str()
+                    .is_some_and(|s| s.contains(':') && !s.chars().any(char::is_whitespace)),
+                format => panic!("unsupported format {format}"),
+            },
+            "pattern" => match constraint.as_str().unwrap() {
+                r"[^\s]" => value
+                    .as_str()
+                    .is_some_and(|s| s.chars().any(|ch| !ch.is_whitespace())),
+                "^urn:canaveral:problem:[a-z_]+$" => value
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("urn:canaveral:problem:"))
+                    .is_some_and(|s| {
+                        !s.is_empty() && s.bytes().all(|ch| ch.is_ascii_lowercase() || ch == b'_')
+                    }),
+                pattern => panic!("unsupported pattern {pattern}"),
+            },
+            "description" | "readOnly" => true,
+            other => panic!("unsupported schema keyword {other}"),
+        };
+        if !passed {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn resource_event_and_problem_samples_match_the_contract() {
+    use canaveral_domain::{
+        Applied, Change, ChangeRecord, Collection, Cursor, Me, Object, Outcome, Problem, Resource,
+        Subject, WatchMessage, WatchRefusal,
+    };
+    let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
+    let golden: Value = serde_json::from_str(include_str!("command_v1.json")).unwrap();
+    let schemas = &root["components"]["schemas"];
+    let mut seen = BTreeSet::new();
+    let object = |collection, id| Subject::Object(Object { collection, id });
+    let cursor = "sealed-fixture".to_owned();
+    for outcome in golden["outcomes"].as_array().unwrap() {
+        let Outcome::V1(Applied::Resource(mut resource)) =
+            serde_json::from_value(outcome.clone()).unwrap()
+        else {
+            continue;
+        };
+        match &mut resource {
+            Resource::OrganisationMember(member) => {
+                member.display_name = Some("Test account".into());
+                let mut pending = member.clone();
+                pending.account_id = None;
+                pending.display_name = None;
+                let body = Resource::OrganisationMember(pending).api_body().unwrap();
+                assert!(body["displayName"].is_null());
+                assert!(conforms(&root, &schemas["OrganisationMember"], &body));
+            }
+            Resource::ProjectMember(member) => member.display_name = Some("Test account".into()),
+            Resource::SetupAudit(audit) => audit.note = Some("For a new member".into()),
+            _ => {}
+        }
+        let (schema, subject) = match &resource {
+            Resource::Installation(_) => ("Installation", Subject::Installation),
+            Resource::Node(value) => ("Node", object(Collection::Nodes, value.id)),
+            Resource::Organisation(value) => {
+                ("Organisation", object(Collection::Organisations, value.id))
+            }
+            Resource::OrganisationMember(value) => (
+                "OrganisationMember",
+                object(
+                    Collection::OrganisationMembers {
+                        organisation_id: value.organisation_id,
+                    },
+                    value.id,
+                ),
+            ),
+            Resource::Project(value) => (
+                "Project",
+                object(
+                    Collection::Projects {
+                        organisation_id: value.project.organisation_id,
+                    },
+                    value.id,
+                ),
+            ),
+            Resource::ProjectMember(value) => (
+                "ProjectMember",
+                object(
+                    Collection::ProjectMembers {
+                        project: value.project,
+                    },
+                    value.id,
+                ),
+            ),
+            Resource::ProjectKey(value) => (
+                "ProjectKey",
+                object(
+                    Collection::ProjectKeys {
+                        project: value.project,
+                    },
+                    value.id,
+                ),
+            ),
+            Resource::SetupAudit(value) => (
+                "SetupAudit",
+                object(
+                    Collection::SetupCredentials {
+                        organisation_id: value.organisation_id,
+                    },
+                    value.id,
+                ),
+            ),
+            Resource::Account(value) => {
+                let me = Me {
+                    account: value.clone(),
+                    memberships: vec![],
+                };
+                assert!(conforms(
+                    &root,
+                    &schemas["Me"],
+                    &serde_json::to_value(me).unwrap()
+                ));
+                ("Account", Subject::Account(value.id))
+            }
+        };
+        seen.insert(schema);
+        let body = resource.api_body().unwrap();
+        assert!(conforms(&root, &schemas[schema], &body), "{schema}: {body}");
+        if matches!(schema, "OrganisationMember" | "ProjectMember") {
+            assert_eq!(
+                schemas[schema]["properties"]["displayName"]["readOnly"],
+                true
+            );
+            assert_eq!(body["displayName"], "Test account");
+            let mut unnamed = body.clone();
+            unnamed.as_object_mut().unwrap().remove("displayName");
+            assert!(!conforms(&root, &schemas[schema], &unnamed));
+            for suffix in ["Put", "Patch"] {
+                assert!(
+                    schemas[format!("{schema}{suffix}")]["properties"]["displayName"].is_null()
+                );
+            }
+        }
+        let list = resource.api_list_body().unwrap();
+        let list_schema = match schema {
+            "Organisation" => Some("OrganisationListItem"),
+            "Node" | "OrganisationMember" | "Project" | "ProjectMember" | "ProjectKey" => {
+                Some(schema)
+            }
+            _ => None,
+        };
+        if let Some(schema) = list_schema {
+            assert!(conforms(&root, &schemas[schema], &list), "{schema}: {list}");
+            assert_eq!(list["version"], resource.version());
+        }
+        let record = ChangeRecord {
+            cursor: Cursor(1),
+            subject,
+            change: Change::Upsert { resource },
+        };
+        if let Some(frame) = WatchMessage::change(record, cursor.clone()).unwrap() {
+            let frame = serde_json::to_value(frame).unwrap();
+            assert!(
+                conforms(&root, &schemas["WatchMessage"], &frame),
+                "{schema}: {frame}"
+            );
+        } else {
+            assert_eq!(schema, "Account");
+        }
+    }
+    assert_eq!(
+        seen,
+        BTreeSet::from([
+            "Installation",
+            "Node",
+            "Organisation",
+            "OrganisationMember",
+            "Project",
+            "ProjectMember",
+            "ProjectKey",
+            "SetupAudit",
+            "Account"
+        ])
+    );
+    let frame = WatchMessage::change(
+        ChangeRecord {
+            cursor: Cursor(2),
+            subject: object(
+                Collection::Projects {
+                    organisation_id: Uuid::nil(),
+                },
+                Uuid::nil(),
+            ),
+            change: Change::Delete { version: 2 },
+        },
+        cursor.clone(),
+    )
+    .unwrap()
+    .unwrap();
+    for frame in [frame, WatchMessage::checkpoint(cursor)] {
+        assert!(conforms(
+            &root,
+            &schemas["WatchMessage"],
+            &serde_json::to_value(frame).unwrap()
+        ));
+    }
+    for code in ErrorCode::ALL {
+        let value = serde_json::to_value(Problem::from(*code)).unwrap();
+        let response = &root["components"]["responses"][format!("Problem{}", code.status())]
+            ["content"]["application/problem+json"]["schema"];
+        assert!(conforms(&root, response, &value), "{}", code.code());
+    }
+    let refusals = &root["paths"]["/watch"]["get"]["x-websocket-refusals"];
+    assert_eq!(refusals.as_object().unwrap().len(), 4);
+    for refusal in [
+        WatchRefusal::Unauthenticated,
+        WatchRefusal::NoAccess,
+        WatchRefusal::CursorExpired,
+        WatchRefusal::StoreUnavailable,
+    ] {
+        let code = refusal.error_code();
+        assert_eq!(refusals[refusal.close_code().to_string()], code.code());
+        let frame = serde_json::to_value(WatchMessage::problem(refusal)).unwrap();
+        assert!(
+            conforms(&root, &schemas["WatchMessage"], &frame),
+            "{}",
+            code.code()
+        );
+    }
+    let candidate = canaveral_domain::GrantCandidate {
+        membership_id: Uuid::nil(),
+        display_name: "Test account".to_owned(),
+    };
+    let body = serde_json::json!({"items": [candidate], "nextCursor": null});
+    assert!(conforms(&root, &schemas["GrantCandidatePage"], &body));
+}

@@ -1,0 +1,75 @@
+#![forbid(unsafe_code)]
+
+//! HTTP control plane and local host supervision for Canaveral.
+
+mod api;
+mod asset_types;
+mod auth;
+mod cursor;
+mod dashboard;
+mod diagnostics;
+mod host;
+mod limits;
+mod transport;
+mod watch;
+
+pub use api::{router, ApiConfig, API_ROUTES};
+pub use dashboard::embedded_digest;
+pub use diagnostics::Diagnostics;
+pub use host::{initialise, initialise_durable, Bootstrap, NodeIdentity};
+pub use limits::Limits;
+pub use transport::{serve, serve_with_diagnostics, BoundListener, ListenConfig};
+pub use watch::ChangeSignal;
+
+use axum::{
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use canaveral_domain::{ErrorCode, Problem, StoreError, Timestamp};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ApiError(ErrorCode);
+
+type ApiResult<T> = Result<T, ApiError>;
+
+impl From<ErrorCode> for ApiError {
+    fn from(code: ErrorCode) -> Self {
+        Self(code)
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Corrupt => ErrorCode::Internal,
+            StoreError::Unavailable => ErrorCode::Unavailable,
+        }
+        .into()
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let problem = Problem::from(self.0);
+        let status = StatusCode::from_u16(problem.status).expect("fixed error status");
+        let mut response = (status, Json(problem)).into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        if self.0 == ErrorCode::RateLimited {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        }
+        response
+    }
+}
+
+fn now() -> Timestamp {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

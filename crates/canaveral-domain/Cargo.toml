@@ -1,0 +1,22 @@
+[package]
+name = "canaveral-domain"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT"
+publish = false
+
+[features]
+testing = []
+
+[dependencies]
+argon2 = { version = "0.5.3", features = ["zeroize"] }
+base64 = "0.22.1"
+getrandom = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10.9"
+subtle = "2.6.1"
+uuid.workspace = true
+
+[dev-dependencies]
+serde_yaml_ng = "0.10"

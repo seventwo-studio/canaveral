@@ -87,11 +87,17 @@ jobs:
         run: |
           rustup target add aarch64-unknown-linux-gnu
           cargo check -p canaveral-apple-native --target aarch64-unknown-linux-gnu --locked
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # The new core crates are checked by the core workflow on the platforms
+      # that can host a node, and are not built on Windows.
+      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --locked
+  core:
+    uses: ./.github/workflows/core.yaml
   validate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    outputs:
+      core-coverage: ${{ steps.core-coverage.outputs.checked }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -105,6 +111,19 @@ jobs:
       - run: npm run check:boundaries
       - run: node --test --test-concurrency=2 coordination/native-acceptance/*.test.ts tools/linux-guest-builder/*.test.mjs
       - run: npm run test:tools
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: core-inventory-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: node --test script/core/check-coverage.test.mjs
+      - id: core-coverage
+        run: |
+          node script/core/check-coverage.mjs
+          echo 'checked=true' >> "$GITHUB_OUTPUT"
       - run: node fixtures/migration/verify_lease_guard.mjs
       - run: node --check canaveral/web/app.js
       - name: Install kubectl with checksum verification
@@ -351,7 +370,7 @@ jobs:
           done
   ci-required:
     if: ${{ always() }}
-    needs: ["typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2","rust","validate","dashboard","container-images","native-compile","workflow-lint","runner-conformance","model-conformance","apple-satellite-conformance","remote-tls-acceptance","browser-vm-image"]
+    needs: ["typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2","rust","core","validate","dashboard","container-images","native-compile","workflow-lint","runner-conformance","model-conformance","apple-satellite-conformance","remote-tls-acceptance","browser-vm-image"]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -367,6 +386,10 @@ jobs:
           for (const shard of JSON.parse(process.env.EXPECTED_SHARDS)) {
             if (results[shard]?.result === 'success' && results[shard]?.outputs?.completed === 'true') continue;
             console.error(`Coordination shard ${shard} did not complete successfully.`);
+            process.exitCode = 1;
+          }
+          if (results.validate?.outputs?.['core-coverage'] !== 'true') {
+            console.error('The core coverage check did not complete successfully.');
             process.exitCode = 1;
           }
           const optionalJobs = new Set(['remote-tls-acceptance']);
