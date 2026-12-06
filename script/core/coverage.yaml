@@ -579,6 +579,16 @@ coverage:
           - ci-scoping::an unscoped job in a merging core branch always runs
           - coverage-checker::a registered area flag is a sanctioned hosted job condition
           - coverage-checker::scoped jobs must have at least one known area
+          - ci-scoping::checker sources, helpers and tests select inventory jobs and no product-only jobs
+          - ci-scoping::planner changes run the full suite
+          - ci-scoping::planner helper changes run the full suite
+          - ci-scoping::gate source changes run the full suite
+          - ci-scoping::gate tests run the full suite
+          - ci-scoping::shared parser dependencies run the full suite
+          - ci-scoping::unknown core tools run the full suite
+          - ci-scoping::lease models and lab harness select their own core jobs when present
+          - coverage-checker::optional core jobs must use their scope when present
+          - ci-scoping::standalone Linux probe and nightly soak scripts are scoped to their workflows
   - capabilities:
       - feature:ci-required-gate
     checks:

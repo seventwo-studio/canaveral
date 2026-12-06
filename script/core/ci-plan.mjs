@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { jobCheckpoint } from './ci-gate.mjs';
 import { carryJobs, chooseMode, hasHistoryGap, previousCheckpoint } from './ci-history.mjs';
-import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMembers, packageKey, workflowJobs, workflowPinsChanged } from './ci-inputs.mjs';
+import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMembers, coverageCheckerInput, inventoryJobs, packageKey, workflowJobs, workflowPinsChanged } from './ci-inputs.mjs';
 
 export const config = JSON.parse(readFileSync(new URL('./ci-areas.json', import.meta.url), 'utf8'));
 export const coreJobsInput = "${{ toJSON(fromJSON(needs.detect.outputs.plan).core) }}";
@@ -63,12 +63,14 @@ export function lockAreas(packages, ...graphs) {
   return areas;
 }
 
-const markdown = path => /^docs\/.*\.md$/i.test(path) || /(^|\/)README(?:\.[^/]+)?$/i.test(path);
+const harnessPaths = [...config.paths['lease-model'], ...config.paths.lab];
+const markdown = path => (/^docs\/.*\.md$/i.test(path) || /(^|\/)README(?:\.[^/]+)?$/i.test(path))
+  && !harnessPaths.some(entry => matches(path, entry));
 
 const workflowFile = path => /^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path);
 const refined = path => ['Cargo.lock', 'Cargo.toml', 'script/core/coverage.yaml'].includes(path) || workflowFile(path);
 const globalPath = path => path === '.github/workflows/validate.yaml' || path.startsWith('.github/') && !workflowFile(path) ||
-  path.startsWith('script/core/') && !Object.values(config.paths).flat().some(entry => matches(path, entry)) ||
+  path.startsWith('script/core/') && !coverageCheckerInput(path) && !Object.values(config.paths).flat().some(entry => matches(path, entry)) ||
   /^(?:package(?:-lock)?\.json|rust-toolchain(?:\.toml)?|\.cargo\/.*|\.nvmrc|\.node-version)$/.test(path);
 
 export function classify(paths, cargo, docInputs = new Map()) {
@@ -77,6 +79,7 @@ export function classify(paths, cargo, docInputs = new Map()) {
   if (!paths) return full('full event or unavailable diff');
   function areasFor(path) {
     const found = Object.entries(config.paths).filter(([, entries]) => entries.some(entry => matches(path, entry))).map(([area]) => area);
+    if (coverageCheckerInput(path)) found.push('coverage-checker');
     for (const [prefix, rust] of cargo) if (path.startsWith(prefix)) found.push(...rust);
     if (found.length && /^crates\/(?:canaveral-[^/]+|canaverald)\//.test(path)) found.push('core');
     // cargo-deny checks licenses and advisories for the workspace graph.
@@ -96,14 +99,21 @@ export function classify(paths, cargo, docInputs = new Map()) {
 }
 
 export function planJobs(scope, validate, core, { browser = false, tls = false } = {}) {
-  const selected = id => scope.jobs?.includes(id) || !config.jobs[id] || config.jobs[id].some(area => scope.areas[area]);
+  const jobs = new Set(scope.jobs);
+  if (scope.areas['coverage-checker'] && !scope.full) {
+    for (const id of inventoryJobs(validate, core)) jobs.add(id);
+  }
+  const selected = id => {
+    const areas = config.jobs[id] ?? config.optionalJobs[id];
+    return jobs.has(id) || !areas || areas.some(area => scope.areas[area]);
+  };
   const nested = Object.fromEntries(Object.keys(core.jobs).map(id => [id, selected(`core/${id}`)]));
   const top = Object.fromEntries(Object.keys(validate.jobs).filter(id => !['detect', 'ci-required'].includes(id))
     .map(id => [id, selected(id)]));
   top.core = Object.values(nested).some(Boolean);
   top['browser-vm-image'] ||= browser;
   top['remote-tls-acceptance'] = tls;
-  return { ...scope, validate: top, core: nested };
+  return { ...scope, jobs: [...jobs], validate: top, core: nested };
 }
 
 export function diffPaths(cwd, base, head, incremental = false) {
@@ -257,7 +267,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       `- Mode: **${selection.mode}** (${selection.why})`,
       `- Scope: ${scope.full ? 'full suite; ' : ''}${reason}`,
       `- Changed areas: ${Object.keys(scope.areas).filter(area => scope.areas[area]).join(', ') || 'none'}`,
-      `- Workflow or coverage jobs: ${scope.jobs?.join(', ') || 'none'}`,
+      `- Workflow or coverage jobs: ${plan.jobs?.join(', ') || 'none'}`,
       `- Selected: detect, ${selected.join(', ')}, ci-required`,
       `- Carried forward: ${plan.carried.join(', ') || 'none'}${uncertain ? ' (history could not establish prior results)' : ''}`, '',
     ].join('\n'));

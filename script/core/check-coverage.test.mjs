@@ -80,6 +80,16 @@ test('scoped jobs must have at least one known area', () => {
   assert.throws(() => checkRegistry(data), /nonempty list of known areas/);
 });
 
+test('optional core jobs must use their scope when present', () => {
+  const data = fixture();
+  data.scopes.optionalJobs = { 'core/lab': ['core'] };
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.core.jobs.lab = {};
+  assert.throws(() => checkRegistry(data), /Unsanctioned condition for job core\/lab/);
+  data.core.jobs.lab.if = condition('core/lab');
+  assert.doesNotThrow(() => checkRegistry(data));
+});
+
 test('a sibling job outside coverage must still be accounted for', () => {
   const data = fixture();
   data.validate.jobs.sibling = {};

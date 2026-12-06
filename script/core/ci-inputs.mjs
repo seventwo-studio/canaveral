@@ -88,6 +88,17 @@ export function workflowPinsChanged(before, after) {
   return false;
 }
 
+export function coverageCheckerInput(path) {
+  return /^script\/core\/(?:check-coverage(?:\.test)?|[\w.-]+\.coverage)\.mjs$/.test(path);
+}
+
+export function inventoryJobs(validate, core) {
+  const jobs = (workflow, prefix) => Object.entries(workflow.jobs)
+    .filter(([, job]) => job.steps?.some(step => /^\s*node\s+(?:\.\/)?script\/core\/check-coverage\.mjs(?:\s|$)/m.test(step.run ?? '')))
+    .map(([id]) => prefix + id);
+  return [...jobs(validate, ''), ...jobs(core, 'core/')];
+}
+
 export function workflowJobs(path, validate, core) {
   if (path === '.github/workflows/core.yaml') return Object.keys(core.jobs).map(id => `core/${id}`);
   const direct = (workflow, prefix) => Object.entries(workflow.jobs)

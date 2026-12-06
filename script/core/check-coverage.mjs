@@ -113,8 +113,10 @@ export function checkScopes(validate, core, scopes = config) {
   const needs = new Set([gate?.needs ?? []].flat());
   const jobs = { ...top, ...Object.fromEntries(Object.entries(core.jobs).map(([id, job]) => [`core/${id}`, job])) };
   const indirect = new Set(['core', 'remote-tls-acceptance']);
-  for (const [id, areas] of Object.entries(scopes.jobs)) {
-    if (!jobs[id]) issues.push(`Unknown area-scoped job ${id}`);
+  const optionalJobs = scopes.optionalJobs ?? {};
+  const scopedJobs = { ...optionalJobs, ...scopes.jobs };
+  for (const [id, areas] of Object.entries(scopedJobs)) {
+    if (!jobs[id] && Object.hasOwn(scopes.jobs, id)) issues.push(`Unknown area-scoped job ${id}`);
     if (!Array.isArray(areas) || !areas.length || areas.some(area => !Object.hasOwn(scopes.paths, area))) {
       issues.push(`Job ${id} must have a nonempty list of known areas`);
     }
@@ -124,7 +126,7 @@ export function checkScopes(validate, core, scopes = config) {
     if (job['continue-on-error']) issues.push(`Job ${id} is allowed to fail`);
     const nested = id.startsWith('core/');
     if (!nested && !needs.has(id)) issues.push(`Job ${id} is missing from ci-required accounting`);
-    const scoped = Object.hasOwn(scopes.jobs, id) || indirect.has(id);
+    const scoped = Object.hasOwn(scopedJobs, id) || indirect.has(id);
     if (scoped ? job.if !== condition(id) : job.if !== undefined) {
       issues.push(`Unsanctioned condition for job ${id}`);
     }

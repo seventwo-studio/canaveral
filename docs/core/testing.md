@@ -152,9 +152,16 @@ whose prior result cannot be established.
 Ordinary documentation changes run workflow lint, repository lint and the core
 coverage inventory. Documentation read by tests is an input to those tests.
 Changes to the coverage map select jobs from the modified capability rows.
+Changes to `script/core/check-coverage.mjs`, its test file and
+`script/core/*.coverage.mjs` inventory modules select jobs that invoke the
+checker. Its unit tests run in `validate`. Invoke inventories with
+`node script/core/check-coverage.mjs` from the repository root so the planner
+can find them. Keep inventory in a separate job when it needs to run
+independently of product tests in the same workflow.
 Edits to `core.yaml` select its jobs, and reusable workflow edits select their
-callers. Changes to `validate.yaml`, the checker, detector, gate or tool pins
-select the full suite. Unknown inputs and unavailable diffs also select all jobs.
+callers. Changes to `validate.yaml`, the planner, gate, shared parser packages
+or tool pins select the full suite. Unknown inputs and unavailable diffs also
+select all jobs.
 
 Add the `ci:full` label or dispatch **Validate Canaveral** to force a full run.
 A push to `main`, release validation and the nightly soak always select the
@@ -180,6 +187,10 @@ changes, such as profile adjustments, run the Rust suite.
 | Dashboard | Dashboard tests, legacy validation and container builds |
 | Swift and native inputs | First coordination shard, native compile and legacy validation |
 | Model, runner and satellite | Their conformance jobs |
+| Lease model | Lease protocol model and lease proof, projection, mutation and witness jobs, when present |
+| Lab | Lab harness tests, when present |
+| Linux capability script | Core Linux capability probe |
+| Soak script | Scheduled and manually dispatched repeat jobs |
 | Images and deployment | Container builds and deployment validation, respectively |
 | Browser | ARM64 browser disk build |
 
@@ -187,7 +198,9 @@ New core jobs without conditions run automatically and their results are
 included in the required gate. To scope a job on another branch:
 
 1. Register `core/<job-id>` with a nonempty area list in the area registry.
-   Add exact path inputs and Cargo build roots if its inputs need a new area.
+   The registry already declares the lease model and lab jobs as optional until
+   their workflows land. Add exact path inputs and Cargo build roots if the
+   job needs a new area.
 2. Add `if: fromJSON(inputs.jobs)['<job-id>'] == true` to the core job.
    A top-level job instead uses
    `if: fromJSON(needs.detect.outputs.plan).validate['<job-id>'] == true`,
@@ -199,3 +212,29 @@ The gate rejects missing results, failures, cancellations and skips of selected
 jobs. A skip needs a successful change-detection result that explicitly
 excluded the job. Successful coordination shards and the coverage inventory
 still publish completion proofs.
+
+### First hosted run checklist
+
+- [ ] Open the CI branch as a draft. Confirm whole-PR scope and a persisted
+  selection checkpoint. Once it is green, push a checker-test-only change.
+  Confirm incremental scope, green checker tests and inventory, and planned skips
+  for product-only jobs.
+- [ ] On the draft, introduce a temporary failure in a selected shard. Push a
+  disjoint change while the failure remains. Confirm the shard is carried
+  forward and the gate stays red until the shard passes.
+- [ ] Supersede one run before the selection checkpoint uploads and another
+  afterward. Confirm the first run's successor includes jobs with unknown
+  results. Confirm the second carries the previous selection when final results
+  are missing. Verify the same whole-PR fallback when the API or artifact
+  lookup is unavailable.
+- [ ] Mark the draft ready for review, retarget its base, and rewrite its head
+  history on a disposable draft. Confirm each falls back to whole-PR scope.
+- [ ] Apply `ci:full` to a draft and dispatch **Validate Canaveral** manually.
+  Confirm both select the full suite.
+
+The CI branch's own PR can exercise draft open and synchronize, failure
+carry-forward, cancellation before and after checkpoint upload, ready for
+review, and `ci:full`. Use a disposable draft for base retargets, rewritten
+history and deliberately denied API access. Manual dispatch depends on the
+workflow being available on the default branch. The lease-model and lab job
+selections need a branch that includes those workflows.

@@ -40,7 +40,12 @@ for (const [label, paths, enabled, full, inputs] of [
   ['unknown input', ['new-input'], [], true],
   ['unknown crate', ['crates/who-knows/src/lib.rs'], [], true],
   ['toolchain', ['rust-toolchain.toml'], [], true],
-  ['mapping', ['script/core/ci-plan.mjs'], [], true],
+  ['planner changes run the full suite', ['script/core/ci-plan.mjs'], [], true],
+  ['planner helper changes run the full suite', ['script/core/ci-inputs.mjs'], [], true],
+  ['gate source changes run the full suite', ['script/core/ci-gate.mjs'], [], true],
+  ['gate tests run the full suite', ['script/core/ci-gate.test.mjs'], [], true],
+  ['shared parser dependencies run the full suite', ['script/core/package-lock.json'], [], true],
+  ['unknown core tools run the full suite', ['script/core/check-coverage-extra.mjs'], [], true],
   ['validate workflow', ['.github/workflows/validate.yaml'], [], true],
   ['full event or failed comparison', null, [], true],
 ]) test(label, () => {
@@ -48,6 +53,67 @@ for (const [label, paths, enabled, full, inputs] of [
   assert.equal(result.full, full);
   const selected = Object.keys(result.areas).filter(area => result.areas[area]);
   assert.deepEqual(selected.sort(), (full ? Object.keys(result.areas) : enabled).sort());
+});
+
+test('checker sources, helpers and tests select inventory jobs and no product-only jobs', () => {
+  const validate = { jobs: {
+    validate: { steps: [{ run: 'node --test script/core/check-coverage.test.mjs' },
+      { run: "node script/core/check-coverage.mjs\necho checked" }] },
+    'legacy-validation': { steps: [{ run: 'node ./script/core/check-coverage.mjs' }] },
+    rust: { steps: [{ run: 'echo node script/core/check-coverage.mjs' }] },
+    'workflow-lint': {},
+  } };
+  const core = { jobs: {
+    foundation: { steps: [{ run: 'node script/core/check-coverage.mjs --job core/foundation' }] },
+    'linux-capabilities': { steps: [{ run: 'bash script/core/check-linux.sh' }] },
+  } };
+  for (const file of ['check-coverage.mjs', 'check-coverage.test.mjs', 'vm.coverage.mjs', 'linux-mesh.coverage.mjs']) {
+    const scope = classify(['script/core/' + file], cargo);
+    assert.equal(scope.full, false, file);
+    const plan = planJobs(scope, validate, core);
+    assert.deepEqual(plan.jobs, ['validate', 'legacy-validation', 'core/foundation'], file);
+    assert.deepEqual(plan.core, { foundation: true, 'linux-capabilities': false }, file);
+    assert.equal(plan.validate.rust, false, file);
+    assert.equal(plan.validate['workflow-lint'], true, file);
+  }
+  const combined = planJobs(classify(['script/core/check-coverage.mjs', 'fixtures/migration/model-job.json'], cargo), validate, core);
+  assert.equal(combined.validate.rust, true);
+});
+
+test('lease models and lab harness select their own core jobs when present', () => {
+  const validate = { jobs: { validate: {}, 'model-conformance': {}, rust: {} } };
+  const core = { jobs: {
+    'lease-protocol-model': {}, 'lease-proofs': {}, 'lease-projection': {}, 'lease-mutations': {},
+    'lease-witnesses': {}, lab: {}, foundation: {},
+  } };
+  for (const [path, enabled] of [
+    ['models/lease/proof.cfg', ['lease-protocol-model', 'lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses']],
+    ['script/lab/apple', ['lab']],
+    ['script/lab/README.md', ['lab']],
+  ]) {
+    const scope = classify([path], cargo);
+    assert.equal(scope.full, false, path);
+    const plan = planJobs(scope, validate, core);
+    assert.deepEqual(Object.keys(plan.core).filter(id => plan.core[id]), enabled, path);
+    assert.equal(plan.validate['model-conformance'], false, path);
+    assert.equal(plan.validate.rust, false, path);
+  }
+});
+
+test('standalone Linux probe and nightly soak scripts are scoped to their workflows', () => {
+  const validate = { jobs: { validate: {}, rust: {} } };
+  const core = { jobs: { foundation: {}, 'linux-capabilities': {} } };
+  for (const [file, area, probe] of [
+    ['check-linux.sh', 'linux-capabilities', true],
+    ['repeat-tests.sh', 'soak', false],
+  ]) {
+    const scope = classify(['script/core/' + file], cargo);
+    assert.equal(scope.full, false, file);
+    assert.equal(scope.areas[area], true, file);
+    const plan = planJobs(scope, validate, core);
+    assert.deepEqual(plan.core, { foundation: false, 'linux-capabilities': probe }, file);
+    assert.equal(plan.validate.rust, false, file);
+  }
 });
 
 test('invalid ref input cannot become a Git option', () => {

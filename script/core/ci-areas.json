@@ -17,6 +17,12 @@
       "examples/"
     ],
     "core": [],
+    "linux-capabilities": [
+      "script/core/check-linux.sh"
+    ],
+    "soak": [
+      "script/core/repeat-tests.sh"
+    ],
     "dashboard": [
       "dashboard/",
       "canaveral/web/",
@@ -32,16 +38,13 @@
     "mesh": [
       "docs/core/mesh-fixtures/",
       "script/core/linux-mesh-fixture.test.mjs",
-      "script/core/linux-mesh.coverage.mjs",
-      "script/core/macos-mesh.coverage.mjs",
       "script/test_mesh_linux.sh",
       "script/test_mesh_macos.sh"
     ],
     "vm": [
       "fixtures/vm/",
       "script/core/build-firecracker-fixture.sh",
-      "script/core/run-firecracker-fixture.sh",
-      "script/core/vm.coverage.mjs"
+      "script/core/run-firecracker-fixture.sh"
     ],
     "images": [
       "Dockerfile",
@@ -80,6 +83,13 @@
     "worker-smoke": [
       "crates/guest-agent/worker.ts",
       "crates/guest-agent/worker.test.ts"
+    ],
+    "coverage-checker": [],
+    "lease-model": [
+      "models/lease/"
+    ],
+    "lab": [
+      "script/lab/"
     ]
   },
   "cargo": {
@@ -169,6 +179,7 @@
     ],
     "core/linux-capabilities": [
       "core",
+      "linux-capabilities",
       "foundation",
       "mesh",
       "vm"
@@ -213,6 +224,26 @@
     ],
     "browser-vm-image": [
       "browser"
+    ]
+  },
+  "optionalJobs": {
+    "core/lease-protocol-model": [
+      "lease-model"
+    ],
+    "core/lease-proofs": [
+      "lease-model"
+    ],
+    "core/lease-projection": [
+      "lease-model"
+    ],
+    "core/lease-mutations": [
+      "lease-model"
+    ],
+    "core/lease-witnesses": [
+      "lease-model"
+    ],
+    "core/lab": [
+      "lab"
     ]
   }
 }
