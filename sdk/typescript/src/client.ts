@@ -3,6 +3,7 @@ import { routes } from "./routes.js";
 import type { components, operations } from "./schema.js";
 import { startWatch } from "./watch.js";
 import type { WatchFactory, WatchOptions } from "./watch.js";
+import { inspectResponse } from "./validation.js";
 
 export type Schemas = components["schemas"];
 export type Operation = keyof operations;
@@ -63,6 +64,14 @@ export class TransportError extends Error {
   }
 }
 
+export class InvalidResponseError extends TransportError {
+  constructor(readonly status: number) {
+    super();
+    this.name = "InvalidResponseError";
+    this.message = "The Canaveral API response did not match the contract.";
+  }
+}
+
 /** The request may have committed. The prepared request stays private because it can contain a credential. */
 export class UncertainMutationError<T = unknown> extends TransportError {
   readonly #replay?: (signal?: AbortSignal) => Promise<ApiResponse<T>>;
@@ -71,6 +80,7 @@ export class UncertainMutationError<T = unknown> extends TransportError {
     readonly operationId: string,
     readonly apiError?: ApiError,
     replay?: (signal?: AbortSignal) => Promise<ApiResponse<T>>,
+    readonly validationError?: InvalidResponseError,
   ) {
     super();
     this.name = "UncertainMutationError";
@@ -216,7 +226,7 @@ export class CanaveralClient {
       if (input.version != null) headers.set("If-Match", `"${input.version}"`);
       if (payload) headers.set("Content-Type", "application/json");
       if (this.authorization) headers.set("Authorization", this.authorization);
-      return this.send<Output<K>>(url, {
+      return this.send<Output<K>>(key, url, {
         method, headers, body: JSON.stringify(payload),
         signal: (options as Options).signal, credentials: this.credentialMode, redirect: "error", cache: "no-store",
       }, operationId, replayable);
@@ -224,7 +234,7 @@ export class CanaveralClient {
   }
 
   private async send<T>(
-    url: URL, init: RequestInit, operationId: string | undefined, replayable: boolean,
+    operation: HttpOperation, url: URL, init: RequestInit, operationId: string | undefined, replayable: boolean,
     deadline = Date.now() + 24 * 60 * 60 * 1000, priorFailures = 0,
   ): Promise<ApiResponse<T>> {
     const retries = replayable ? this.mutationRetries : 0;
@@ -232,21 +242,24 @@ export class CanaveralClient {
       let retryAfter = 0;
       try {
         const response = await this.fetcher(new URL(url), { ...init, headers: new Headers(init.headers) });
-        if (!response.ok) {
-          if (response.status >= 500 || response.status === 408) retryAfter = retryAfterDelay(response.headers.get("retry-after"));
-          if (response.headers.get("content-type")?.split(";")[0]?.trim() !== "application/problem+json") {
-            throw new TransportError();
-          }
-          const problem: Schemas["Problem"] = await response.json();
-          if (typeof problem?.code !== "string") throw new TransportError();
-          throw new ApiError(response.status, problem, response.headers.get("retry-after"));
+        const { status } = response;
+        if (status >= 500 || status === 408) retryAfter = retryAfterDelay(response.headers.get("retry-after"));
+        let body: unknown;
+        if (status !== 204) {
+          const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+          if (type !== (response.ok ? "application/json" : "application/problem+json")) throw new InvalidResponseError(status);
+          try { body = await response.json(); } catch { throw new InvalidResponseError(status); }
         }
-        const data = (response.status === 204 ? undefined : await response.json()) as T;
+        const checked = inspectResponse(operation, status, body);
+        if (!checked.valid) throw new InvalidResponseError(status);
+        if (!response.ok) throw new ApiError(status, checked.value as Schemas["Problem"], response.headers.get("retry-after"));
+        const data = checked.value as T;
         const etag = response.headers.get("etag")?.match(/^"([1-9][0-9]*)"$/);
         const version = etag ? Number(etag[1]) : undefined;
         return { data, version: Number.isSafeInteger(version) ? version : undefined };
       } catch (error) {
         if (init.signal?.aborted) throw init.signal.reason;
+        if (error instanceof InvalidResponseError && (!operationId || (error.status >= 400 && error.status < 500 && error.status !== 408))) throw error;
         const timeout = error instanceof ApiError && error.status === 408 && error.code === "request_timeout";
         if (timeout && operationId && !replayable) throw error;
         if (error instanceof ApiError && !timeout && (!operationId || error.status < 500)) throw error;
@@ -261,9 +274,10 @@ export class CanaveralClient {
             if (Date.now() >= deadline) throw new Error("The operation receipt window has ended.");
             await waitForRetry(Math.max(0, retryAt - Date.now()), signal);
             if (Date.now() >= deadline) throw new Error("The operation receipt window has ended.");
-            return this.send<T>(url, { ...init, signal }, operationId, true, deadline, priorFailures + attempt + 1);
+            return this.send<T>(operation, url, { ...init, signal }, operationId, true, deadline, priorFailures + attempt + 1);
           } : undefined;
-          throw new UncertainMutationError(operationId, error instanceof ApiError ? error : undefined, replay);
+          throw new UncertainMutationError(operationId, error instanceof ApiError ? error : undefined, replay,
+            error instanceof InvalidResponseError ? error : undefined);
         }
         if (error instanceof ApiError) throw error;
         throw new TransportError();

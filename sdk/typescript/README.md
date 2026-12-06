@@ -74,6 +74,16 @@ Read `getJoinMaterial()` before issuing a token. Generate the secret with
 `cnv1` offer, which includes the secret. The create response and list contain
 token metadata. Keep the token and offer only as long as needed for onboarding.
 
+## Response compatibility
+
+[Clients and the API](../../docs/architecture.md#clients-and-the-api) defines
+OpenAPI as the SDK contract. The SDK validates received HTTP and watch payloads
+using rules generated from that contract. It drops additive object fields
+while checking required fields, known values and response statuses. An
+invalid HTTP payload reports `InvalidResponseError`. For a mutation that
+may have committed, `UncertainMutationError.validationError` carries the
+validation failure and the usual safe-replay path applies.
+
 ## Grant candidates
 
 Call `listGrantCandidates({ organisationId, projectId, cursor })` to list

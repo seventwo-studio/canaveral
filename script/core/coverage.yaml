@@ -1995,3 +1995,58 @@ coverage:
           - "browser-desktop-dark::cluster operator views, revision recovery and tenant isolation"
           - "browser-mobile-light::cluster operator views, revision recovery and tenant isolation"
           - "browser-mobile-dark::cluster operator views, revision recovery and tenant isolation"
+  - capabilities: [feature:dashboard.cluster.operator-revocation]
+    checks:
+      - job: core/foundation-web
+        tests: &operator-revocation-tests
+          - "dashboard-unit::clears an open join offer when the same account loses operator access"
+          - "dashboard-unit::clears an in flight join offer when the same account loses operator access"
+          - "dashboard-unit::clears rendered inventory as soon as the installation watch refuses access"
+          - "dashboard-unit::clears the operator scope on an operator read returning 403"
+      - job: core/foundation-web-portable
+        tests: *operator-revocation-tests
+  - capabilities: [feature:sdk.runtime-response-validation]
+    checks:
+      - job: core/foundation-web
+        commands: ["npm --prefix sdk/typescript run check:generated"]
+        tests: &runtime-validation-tests
+          - "sdk-unit::validates response status and required fields while discarding additive properties"
+          - "sdk-unit::rejects malformed problems and exposes only validated problem fields"
+          - "sdk-unit::rejects a partial node watch frame even when its resource matches another kind"
+          - "sdk-unit::preserves safe replay when a mutation returns malformed success data"
+      - job: core/foundation-web-portable
+        tests: *runtime-validation-tests
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:dashboard.cluster.action-recovery]
+    checks:
+      - job: core/foundation-web
+        tests: &action-recovery-tests
+          - "dashboard-unit::retains a node removal receipt retry across a removal watch update"
+          - "dashboard-unit::keeps a revoke retry after a list refresh reports the token revoked"
+          - "dashboard-unit::retains the open node configuration when a watch marks the node removed"
+          - "dashboard-unit::reloads conflicting node defaults and accepts only one concurrent submit"
+      - job: core/foundation-web-portable
+        tests: *action-recovery-tests
+  - capabilities: [feature:dashboard.cluster.destructive-confirmations]
+    checks:
+      - job: core/foundation-web
+        tests: &destructive-confirmation-tests
+          - "dashboard-unit::retains a node removal receipt retry across a removal watch update"
+          - "dashboard-unit::keeps a revoke retry after a list refresh reports the token revoked"
+      - job: core/foundation-web-portable
+        tests: *destructive-confirmation-tests
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:sdk.cluster.join-socket-validation]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::rejects invalid and non-canonical enrolment sockets"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::rejects invalid and non-canonical enrolment sockets"]
+  - capabilities: [feature:dashboard.cluster.large-inventory]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::renders 1000 paginated nodes within the inventory time budget"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::renders 1000 paginated nodes within the inventory time budget"]

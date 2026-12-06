@@ -1,6 +1,8 @@
 import { readFile, writeFile } from "node:fs/promises";
 import openapiTS, { astToString } from "openapi-typescript";
 import { parse } from "yaml";
+import { responseRules } from "./response-rules.mjs";
+
 
 const source = new URL("../../../api/openapi.yaml", import.meta.url);
 const document = parse(await readFile(source, "utf8"));
@@ -22,6 +24,8 @@ const operations = Object.fromEntries(
 );
 
 const outputs = {
+  "response-rules.ts": responseRules(document),
+
   "schema.ts": [
     "// Generated from api/openapi.yaml by openapi-typescript. Do not edit.",
     astToString(await openapiTS(source, { defaultNonNullable: false })),

@@ -25,10 +25,37 @@ export interface JoinMaterial {
   authorities: readonly components["schemas"]["PublicControlCa"][];
 }
 
+function canonicalSocket(endpoint: string): boolean {
+  const parsed = /^(\[[0-9a-f:.]+(?:%[1-9]\d{0,9})?\]|[0-9.]+):([1-9]\d{0,4})$/.exec(endpoint);
+  if (!parsed || parsed[0] !== endpoint || Number(parsed[2]) > 65535) return false;
+  const host = parsed[1]!;
+  if (!host.startsWith("[")) {
+    const octets = host.split(".");
+    return host !== "0.0.0.0" && octets.length === 4 &&
+      octets.every(octet => /^(?:0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255);
+  }
+  const [ip, scope] = host.slice(1, -1).split("%");
+  if (scope && Number(scope) > 0xffffffff) return false;
+  try {
+    let canonical = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+    if (canonical === "::") return false;
+    // Rust renders IPv4-mapped addresses with dotted decimal.
+    const mapped = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(canonical);
+    if (mapped) {
+      const high = parseInt(mapped[1]!, 16), low = parseInt(mapped[2]!, 16);
+      canonical = `::ffff:${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+    }
+    return ip === canonical;
+  } catch {
+    return false;
+  }
+}
+
 /** Encode trusted enrolment material in the CLI's cnv1 offer format. */
 export function composeJoinString({ installationId, endpoints, authorities }: JoinMaterial, token: string): string {
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(installationId)
       || endpoints.length === 0 || endpoints.length > 16 || authorities.length === 0
+      || endpoints.some(endpoint => !canonicalSocket(endpoint))
       || !/^cnv_join_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(token)) {
     throw new TypeError("Invalid node enrolment material.");
   }

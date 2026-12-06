@@ -1,7 +1,8 @@
 import { ApiError, UncertainMutationError } from "@canaveral/sdk";
 import type { WatchState } from "@canaveral/sdk";
 import { Inbox } from "lucide-react";
-import { useContext, useEffect, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { isForbidden, OperatorAccess } from "../lib/operator-access";
 import type { FormEvent, ReactNode, ComponentProps } from "react";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -136,69 +137,104 @@ interface PreparedAction { submit: () => Promise<unknown>; credential?: OneTimeC
 type Attempt = PreparedAction | (() => Promise<void>);
 
 
-export function Mutation({ title, subject, trigger, submitLabel = title, description, children, prepare, changed, reload = changed, handleError, danger, primary, rowAction, pinOnOpen }: {
+export function Mutation({ title, subject, trigger, submitLabel = title, description, children, prepare, changed, reload = changed, handleError, danger, primary, rowAction, pinOnOpen, available = true, focusMainOnSuccess }: {
   title: string; subject?: string; trigger?: string; submitLabel?: string; description: string; children?: ReactNode;
-  prepare(form: FormData): Attempt | Promise<Attempt>;
+  prepare(form: FormData, signal: AbortSignal): Attempt | Promise<Attempt>;
   pinOnOpen?: boolean;
   handleError?(error: unknown): boolean;
   changed: () => void; reload?: () => void; danger?: boolean; primary?: boolean; rowAction?: boolean;
+  available?: boolean; focusMainOnSuccess?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; stale: boolean }>();
   const showCredential = useContext(ShowCredential);
+  const { signal: operatorSignal, deny } = useContext(OperatorAccess) ?? {};
+  const lifetime = useRef<AbortController | undefined>(undefined);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const reloadRef = useRef<HTMLButtonElement>(null);
   const handedOff = useRef(false);
+  const focusMain = useRef(false);
   const retryAction = useRef<PreparedAction | undefined>(undefined);
   const pending = useRef(false);
   const openedPrepare = useRef<typeof prepare | undefined>(undefined);
+  const unconfirmedCredential = useRef<OneTimeCredential | undefined>(undefined);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    const clear = () => {
+      if (unconfirmedCredential.current) unconfirmedCredential.current.secret = "";
+      unconfirmedCredential.current = undefined;
+      retryAction.current = undefined;
+      openedPrepare.current = undefined;
+    };
+    operatorSignal?.addEventListener("abort", clear);
+    return () => {
+      controller.abort();
+      operatorSignal?.removeEventListener("abort", clear);
+      clear();
+    };
+  }, [operatorSignal]);
 
   function close() {
     setOpen(false);
     setError(undefined);
     if (retryAction.current?.credential) retryAction.current.credential.secret = "";
     retryAction.current = undefined;
+    unconfirmedCredential.current = undefined;
+    openedPrepare.current = undefined;
   }
 
-  async function run(prepareAction: () => Attempt | Promise<Attempt>) {
-    if (pending.current) return;
+  async function run(prepareAction: (signal: AbortSignal) => Attempt | Promise<Attempt>) {
+    if (pending.current || !lifetime.current) return;
+    const signal = operatorSignal ? AbortSignal.any([lifetime.current.signal, operatorSignal]) : lifetime.current.signal;
+    if (signal.aborted) return;
     pending.current = true;
     retryAction.current = undefined;
     setBusy(true);
     setError(undefined);
     let action: PreparedAction | undefined;
     try {
-      const attempt = await prepareAction();
+      const attempt = await prepareAction(signal);
       action = typeof attempt === "function" ? { submit: attempt } : attempt;
+      if (signal.aborted) {
+        if (action.credential) action.credential.secret = "";
+        return;
+      }
+      unconfirmedCredential.current = action.credential;
       await action.submit();
+      if (signal.aborted) return;
       if (action.credential) {
         handedOff.current = true;
         showCredential({ value: action.credential, returnTo: triggerRef.current });
       }
+      focusMain.current = !!focusMainOnSuccess;
       close();
       changed();
     } catch (failure) {
+      if (signal.aborted) return;
+      if (deny && isForbidden(failure)) { deny(); return; }
       if (handleError?.(failure)) {
         close();
         return;
       }
       if (action && failure instanceof UncertainMutationError && failure.canRetry) {
-        retryAction.current = { ...action, submit: () => failure.retry() };
+        retryAction.current = { ...action, submit: () => failure.retry(signal) };
       } else if (action?.credential) {
         action.credential.secret = "";
       }
       setError({ message: problem(failure), stale: failure instanceof ApiError && failure.status === 412 });
     } finally {
       pending.current = false;
-      setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!available || retryAction.current) return;
     const form = new FormData(event.currentTarget);
-    void run(() => (openedPrepare.current ?? prepare)(form));
+    void run(signal => (openedPrepare.current ?? prepare)(form, signal));
   }
 
   const stale = error?.stale;
@@ -209,6 +245,7 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
   return <Dialog open={open} onOpenChange={next => {
     if (next) {
       handedOff.current = false;
+      focusMain.current = false;
       openedPrepare.current = pinOnOpen ? prepare : undefined;
       setOpen(true);
     }
@@ -218,18 +255,25 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
     }
   }}>
     <DialogTrigger asChild>
-      <Button ref={triggerRef} variant={danger ? "danger-outline" : rowAction ? "outline" : "default"} className="h-auto min-h-8 max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" data-header-primary={primary || undefined}>{trigger ?? title}</Button>
+      <Button ref={triggerRef} hidden={!available} variant={danger ? "danger-outline" : rowAction ? "outline" : "default"} className="h-auto min-h-8 max-w-full whitespace-normal text-left [overflow-wrap:anywhere] aria-hidden:hidden" aria-hidden={!available || undefined} data-header-primary={primary || undefined}>{trigger ?? title}</Button>
     </DialogTrigger>
     <DialogContent showCloseButton={!busy}
       onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
       onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
-      onCloseAutoFocus={event => { if (handedOff.current) event.preventDefault(); }}>
+      onCloseAutoFocus={event => {
+        if (handedOff.current) event.preventDefault();
+        else if (focusMain.current || !available) {
+          event.preventDefault();
+          document.getElementById("main")?.focus();
+        }
+      }}>
       <DialogHeader className={!children ? "border-b-0 pb-0" : undefined}><DialogTitle>{subject ? title + " for " + subject : title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
       <form onSubmit={submit} className="grid gap-4">
-        {children && !stale && <fieldset disabled={busy || retrying} className="grid min-w-0 gap-4">{children}</fieldset>}
+        {children && !stale && <fieldset disabled={busy || retrying || !available} className="grid min-w-0 gap-4">{children}</fieldset>}
         {!!error && <div role="alert" className="rounded-sm bg-destructive-surface p-3 text-destructive">
           {retrying ? "The response was lost. Retry sends the same request and operation ID." : error.message}
         </div>}
+        {!available && !retrying && !busy && <p role="status">This action is unavailable for the current resource state.</p>}
         <DialogFooter>
           <DialogClose asChild><Button disabled={busy} type="button" variant="outline">Cancel</Button></DialogClose>
           {retrying ? <Button type="button" disabled={busy} onClick={() => {
@@ -237,7 +281,7 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
             if (retry) void run(() => retry);
           }}>Retry safely</Button> :
             stale ? <Button key="reload" ref={reloadRef} type="button" onClick={() => { close(); reload(); }}>Reload</Button> :
-            <Button type="submit" disabled={busy} variant={danger ? "destructive" : "default"}>{busy ? "Saving…" : submitLabel}</Button>}
+            <Button type="submit" disabled={busy || !available} variant={danger ? "destructive" : "default"}>{busy ? "Saving…" : submitLabel}</Button>}
         </DialogFooter>
       </form>
     </DialogContent>

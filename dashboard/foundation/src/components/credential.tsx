@@ -1,5 +1,5 @@
 import { Copy } from "lucide-react";
-import { createContext, useRef, useState } from "react";
+import { createContext, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { DateTime } from "./presentation";
 import { Button } from "./ui/button";
@@ -22,23 +22,48 @@ export const ShowCredential = createContext<(credential: PendingCredential) => v
   throw new Error("Missing credential confirmation provider.");
 });
 
-export function CredentialConfirmation({ children }: { children: ReactNode }) {
-  const [queue, setQueue] = useState<PendingCredential[]>([]);
-  const credential = queue[0];
-  return <ShowCredential.Provider value={next => setQueue(current => [...current, next])}>
+export function CredentialConfirmation({ children, signal }: { children: ReactNode; signal?: AbortSignal }) {
+  const queue = useRef<PendingCredential[]>([]);
+  const [credential, setCredential] = useState<PendingCredential>();
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    const clear = () => {
+      for (const pending of queue.current) pending.value.secret = "";
+      queue.current = [];
+    };
+    const revoked = () => { clear(); setCredential(undefined); };
+    signal?.addEventListener("abort", revoked);
+    return () => {
+      mounted.current = false;
+      signal?.removeEventListener("abort", revoked);
+      clear();
+    };
+  }, [signal]);
+  return <ShowCredential.Provider value={next => {
+    if (!mounted.current || signal?.aborted) { next.value.secret = ""; return; }
+    queue.current.push(next);
+    setCredential(queue.current[0]);
+  }}>
     {children}
-    {credential && <Confirmation credential={credential} acknowledge={() => {
+    {credential && <Confirmation credential={credential} signal={signal} acknowledge={() => {
       credential.value.secret = "";
-      setQueue(current => current.slice(1));
+      queue.current.shift();
+      setCredential(queue.current[0]);
     }} />}
   </ShowCredential.Provider>;
 }
 
-function Confirmation({ credential, acknowledge }: { credential: PendingCredential; acknowledge(): void }) {
+function Confirmation({ credential, signal, acknowledge }: { credential: PendingCredential; signal?: AbortSignal; acknowledge(): void }) {
   const { value, returnTo } = credential;
   const warning = useRef<HTMLParagraphElement>(null);
   const secretText = useRef<HTMLElement | null>(null);
   const [copyStatus, setCopyStatus] = useState("");
+  function clearText() { if (secretText.current) secretText.current.textContent = ""; }
+  useLayoutEffect(() => {
+    signal?.addEventListener("abort", clearText);
+    return () => signal?.removeEventListener("abort", clearText);
+  }, [signal]);
 
   return <Dialog open>
     <DialogContent showCloseButton={false}
@@ -62,12 +87,14 @@ function Confirmation({ credential, acknowledge }: { credential: PendingCredenti
         Copy this {value.label} now. It cannot be shown again after you close this dialog.
       </p>
       <code ref={element => {
+        if (secretText.current) secretText.current.textContent = "";
         secretText.current = element;
         if (element) element.textContent = value.secret;
       }} tabIndex={0} className="block max-h-40 overflow-auto rounded-sm border bg-muted p-3 [overflow-wrap:anywhere]" />
       <p role="status">{copyStatus}</p>
       <DialogFooter>
         <Button variant="outline" onClick={async () => {
+          if (signal?.aborted || !value.secret) return;
           try {
             await navigator.clipboard.writeText(value.secret);
             setCopyStatus("Copied.");
@@ -76,7 +103,7 @@ function Confirmation({ credential, acknowledge }: { credential: PendingCredenti
           }
         }}><Copy aria-hidden="true" /> Copy credential</Button>
         <Button onClick={() => {
-          if (secretText.current) secretText.current.textContent = "";
+          clearText();
           setCopyStatus("");
           warning.current?.focus();
           acknowledge();

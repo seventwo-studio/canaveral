@@ -1,4 +1,5 @@
 import { watchView } from "./lib/watch";
+import { OperatorAccess } from "./lib/operator-access";
 import { collectPages, UncertainMutationError } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { Building2, Menu, Server, UserRound } from "lucide-react";
@@ -56,11 +57,14 @@ export function App({ client }: { client: CanaveralClient }) {
   const [menu, setMenu] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const accountRead = useRef(0);
+  const operatorGate = useRef<AbortController | undefined>(undefined);
   const signedIn = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
 
   const clearSession = useCallback((wasExpired: boolean) => {
     accountRead.current++;
+    operatorGate.current?.abort();
+    operatorGate.current = undefined;
     signedIn.current = false;
     setExpired(wasExpired);
     setError(undefined);
@@ -77,6 +81,11 @@ export function App({ client }: { client: CanaveralClient }) {
       const { data } = await client.getMe();
       if (accountRead.current !== current) return;
       signedIn.current = true;
+      if (data.account.operator) operatorGate.current ??= new AbortController();
+      else {
+        operatorGate.current?.abort();
+        operatorGate.current = undefined;
+      }
       setMe(data);
       setError(undefined);
       if (data.memberships.length) {
@@ -108,6 +117,14 @@ export function App({ client }: { client: CanaveralClient }) {
   }, [client, clearSession]);
 
   const handleSignedOut = useCallback(() => clearSession(true), [clearSession]);
+  const denyOperator = useCallback(() => {
+    if (!operatorGate.current) return;
+    accountRead.current++;
+    operatorGate.current.abort();
+    operatorGate.current = undefined;
+    setMe(previous => previous && { ...previous, account: { ...previous.account, operator: false } });
+    setNames({});
+  }, []);
   useEffect(() => {
     const readRoute = () => { setRoute(currentRoute()); setMenu(false); };
     window.addEventListener("popstate", readRoute);
@@ -116,6 +133,22 @@ export function App({ client }: { client: CanaveralClient }) {
   const checkAccount = useCallback(() => { void loadAccount(); }, [loadAccount]);
   useEffect(() => { checkAccount(); }, [checkAccount]);
   const accountId = me?.account.id;
+  const operatorSignal = operatorGate.current?.signal;
+  useEffect(() => {
+    if (!operatorSignal || !clusterSection || clusterSection === "nodes" || destination !== "installation") return;
+    return client.watchResources({
+      scope: "installation", cursor: null,
+      async relist(signal) {
+        return (await client.listNodes({ limit: 1, signal })).data.watchCursor;
+      },
+      onChange: () => {},
+      onState(state) {
+        if (operatorSignal.aborted) return;
+        if (state === "access-lost") denyOperator();
+        if (state === "signed-out") handleSignedOut();
+      },
+    });
+  }, [client, clusterSection, destination, denyOperator, handleSignedOut, operatorSignal]);
   const watchedMembership = me?.memberships.find(member => member.organisationId === active) ?? me?.memberships[0];
   const watchedOrg = watchedMembership?.organisationId;
   const watchedMember = watchedMembership?.id;
@@ -221,7 +254,7 @@ export function App({ client }: { client: CanaveralClient }) {
     </div>
   </div>;
 
-  return <CredentialConfirmation key={me.account.id}><div className="min-h-dvh text-ui md:grid md:grid-cols-[256px_minmax(0,1fr)]">
+  return <CredentialConfirmation key={me.account.id + "/" + me.account.operator} signal={operatorSignal}><div className="min-h-dvh text-ui md:grid md:grid-cols-[256px_minmax(0,1fr)]">
     <a className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:bg-card focus:p-3" href="#main">Skip to content</a>
     <aside className="sticky top-0 hidden h-dvh flex-col gap-5 overflow-y-auto border-r bg-sidebar p-3 md:flex">
       <div className="px-2"><Brand /></div>{navigation}
@@ -242,11 +275,13 @@ export function App({ client }: { client: CanaveralClient }) {
       <main id="main" tabIndex={-1} className="mx-auto grid max-w-7xl gap-6 px-4 py-6 md:px-6">
         {!!error && <ViewError error={error} reload={checkAccount} />}
         {destination === "account" && <Account client={client} me={me} names={names} openOrganisation={openOrganisation} reload={loadAccount} />}
-        {destination === "installation" && (me.account.operator ?
-          clusterSection ? <ClusterView key={nodeId ?? clusterSection} section={clusterSection} nodeId={nodeId}
+        {destination === "installation" && (me.account.operator && operatorSignal ?
+          <OperatorAccess.Provider value={{ signal: operatorSignal, deny: denyOperator }}>
+          {clusterSection ? <ClusterView key={nodeId ?? clusterSection} section={clusterSection} nodeId={nodeId}
             client={client} checkAccount={checkAccount} signedOut={handleSignedOut} /> :
             <><ClusterNavigation /><Installation key={operatorOrganisation ?? "installation"} client={client} organisationId={operatorOrganisation}
-              checkAccount={checkAccount} signedOut={handleSignedOut} /></> :
+              checkAccount={checkAccount} signedOut={handleSignedOut} /></>}
+          </OperatorAccess.Provider> :
           <Empty>Installation access requires the operator role.</Empty>)}
         {destination === "organisation" && (membership ?
           project && active === organisationId

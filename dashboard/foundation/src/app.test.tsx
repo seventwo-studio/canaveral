@@ -47,7 +47,7 @@ function baseline(call: ValidatedRequest): FakeReply {
   }
 }
 
-function workspace(handler = baseline) {
+function workspace(handler: (call: ValidatedRequest) => FakeReply | Promise<FakeReply> = baseline) {
   const validated = validatedFetch(handler);
   const fake = sockets();
   const client = new CanaveralClient({ fetch: validated.fetch, socket: fake.factory });
@@ -848,6 +848,41 @@ it("reads and edits node defaults with their own version", async () => {
   validated.assertValid();
 });
 
+it("reloads conflicting node defaults and accepts only one concurrent submit", async () => {
+  history.replaceState(null, "", "/installation/node-defaults");
+  let current: Schemas["NodeDefaults"] = defaults;
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const { user, button, validated } = workspace(async call => {
+    if (call.operation === "getNodeDefaults") return ok(current);
+    if (call.operation === "setNodeDefaults") {
+      if (current.version === 1) {
+        expect(call.headers.get("If-Match")).toBe('"1"');
+        current = { ...defaults, version: 2 };
+        return issue(412, "version_conflict");
+      }
+      expect(call.headers.get("If-Match")).toBe('"2"');
+      await pending;
+      current = { ...(call.body as Omit<Schemas["NodeDefaults"], "version">), version: 3 };
+      return ok(current);
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Edit node defaults" }));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save defaults" }));
+  await user.click(await within(screen.getByRole("dialog")).findByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(validated.calls.filter(call => call.operation === "getNodeDefaults")).toHaveLength(2));
+  await user.click(button("Edit node defaults"));
+  const save = within(screen.getByRole("dialog")).getByRole("button", { name: "Save defaults" });
+  await user.click(screen.getByLabelText("Browser", { exact: true }));
+  act(() => { fireEvent.submit(save.closest("form")!); fireEvent.submit(save.closest("form")!); });
+  await waitFor(() => expect(validated.calls.filter(call => call.operation === "setNodeDefaults")).toHaveLength(2));
+  finish();
+  expect(await screen.findByText("Control, browser")).toBeTruthy();
+  expect(validated.calls.filter(call => call.operation === "setNodeDefaults")).toHaveLength(2);
+  validated.assertValid();
+});
+
 it("lists join token metadata and revokes a token without displaying its secret", async () => {
   history.replaceState(null, "", "/installation/join-tokens");
   let current: Schemas["JoinToken"] = joinToken;
@@ -976,7 +1011,6 @@ it.each([
 });
 
 it.each([
-  ["nodes", "listNodes", 403, "forbidden"],
   ["nodes/" + node.id, "getNode", 404, "not_found"],
   ["node-defaults", "getNodeDefaults", 404, "not_found"],
   ["join-tokens", "listJoinTokens", 503, "unavailable"],
@@ -998,3 +1032,150 @@ it.each(["nodes", "nodes/" + node.id, "node-defaults", "join-tokens", "placement
     expect(validated.calls.some(call => /Node|JoinToken|JoinMaterial|Placement/.test(call.operation))).toBe(false);
     validated.assertValid();
   });
+
+it.each(["open", "in flight"] as const)("clears an %s join offer when the same account loses operator access", async phase => {
+  history.replaceState(null, "", "/installation/join-tokens");
+  let operator = true;
+  let finish!: (response: FakeReply) => void;
+  const delayed = new Promise<FakeReply>(resolve => { finish = resolve; });
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "getMe") return ok({ ...me, account: { ...account, operator }, memberships: [] });
+    if (call.operation === "listJoinTokens") return ok(page([joinToken], null));
+    if (call.operation === "getJoinMaterial") return ok(joinMaterial);
+    if (call.operation === "createJoinToken") return phase === "in flight" ? delayed : created(joinToken);
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Create join token" }));
+  await user.click(dialogButton("Create join token"));
+  await waitFor(() => expect(validated.calls.some(call => call.operation === "createJoinToken")).toBe(true));
+  const offer = phase === "open" ? await screen.findByText(/^cnv1\./) : null;
+  operator = false;
+  fireEvent(window, new Event("focus"));
+  expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
+  await act(async () => { finish(created(joinToken)); await delayed; });
+  expect(offer?.textContent ?? "").toBe("");
+  expect(screen.queryByText(/^cnv1\./)).toBeNull();
+  expect(screen.queryByText(joinToken.name)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy credential" })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  validated.assertValid();
+});
+
+it("clears rendered inventory as soon as the installation watch refuses access", async () => {
+  history.replaceState(null, "", "/installation/nodes");
+  const { connections, validated } = workspace();
+  expect(await screen.findByRole("link", { name: node.name })).toBeTruthy();
+  const socket = connections.at(-1)!.socket;
+  act(() => socket.refuse(4403));
+  expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
+  expect(screen.queryByText(node.name)).toBeNull();
+  expect(screen.queryByText("Configured budgets")).toBeNull();
+  validated.assertValid();
+});
+
+it("clears the operator scope on an operator read returning 403", async () => {
+  history.replaceState(null, "", "/installation/nodes/" + node.id);
+  const { validated } = workspace(call => {
+    if (call.operation === "getNode") return ok(node);
+    if (call.operation === "listNodes") return issue(403, "forbidden");
+    return baseline(call);
+  });
+  expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
+  expect(screen.queryByText(node.name)).toBeNull();
+  validated.assertValid();
+});
+
+it("retains a node removal receipt retry across a removal watch update", async () => {
+  history.replaceState(null, "", "/installation/nodes/" + node.id);
+  let current: Schemas["Node"] = node;
+  let attempts = 0;
+  const { user, dialogButton, connections, validated } = workspace(call => {
+    if (call.operation === "getNode") return ok(current);
+    if (call.operation === "removeNode") return { ...noContent, drop: ++attempts < 3 };
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Remove node" }));
+  const modal = screen.getByRole("dialog", { name: "Remove node for " + node.name });
+  expect(modal.getAttribute("aria-describedby")).toBeTruthy();
+  expect(within(modal).getByText(/Clear all reservations first/).textContent).toContain("does not stop or migrate work");
+  await user.click(dialogButton("Remove node"));
+  await screen.findByRole("button", { name: "Retry safely" });
+  current = { ...node, version: 2, cluster: { ...node.cluster, state: "removed" } };
+  act(() => connections.at(-1)!.socket.message({
+    version: 1, type: "upsert", cursor: "removed", subject: { kind: "node", id: node.id },
+    resourceVersion: 2, resource: current,
+  }));
+  expect(await screen.findByText("Removed")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Retry safely" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("main")));
+  const calls = validated.calls.filter(call => call.operation === "removeNode");
+  expect(calls).toHaveLength(3);
+  expect(calls[0]).toEqual(calls[2]);
+  validated.assertValid();
+});
+
+it("keeps a revoke retry after a list refresh reports the token revoked", async () => {
+  history.replaceState(null, "", "/installation/join-tokens");
+  let listReads = 0;
+  let attempts = 0;
+  let publish!: (value: FakeReply) => void;
+  const refresh = new Promise<FakeReply>(resolve => { publish = resolve; });
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listJoinTokens") return ++listReads === 2 ? refresh : ok(page([joinToken], null));
+    if (call.operation === "revokeJoinToken") return { ...noContent, drop: ++attempts < 3 };
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Refresh join tokens" }));
+  await user.click(screen.getByRole("button", { name: "Revoke join token" }));
+  expect(screen.getByRole("dialog", { name: "Revoke join token for " + joinToken.name })).toBeTruthy();
+  await user.click(dialogButton("Revoke join token"));
+  await screen.findByRole("button", { name: "Retry safely" });
+  publish(ok(page([{ ...joinToken, version: 2, state: "revoked" }], null)));
+  expect(await screen.findByText("Revoked")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Retry safely" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const calls = validated.calls.filter(call => call.operation === "revokeJoinToken");
+  expect(calls).toHaveLength(3);
+  expect(calls[0]).toEqual(calls[2]);
+  validated.assertValid();
+});
+
+it("retains the open node configuration when a watch marks the node removed", async () => {
+  history.replaceState(null, "", "/installation/nodes/" + node.id);
+  let current: Schemas["Node"] = node;
+  const { user, connections, validated } = workspace(call => call.operation === "getNode" ? ok(current) : baseline(call));
+  await user.click(await screen.findByRole("button", { name: "Edit node configuration" }));
+  current = { ...node, version: 2, cluster: { ...node.cluster, state: "removed" } };
+  act(() => connections.at(-1)!.socket.message({
+    version: 1, type: "upsert", cursor: "removed", subject: { kind: "node", id: node.id },
+    resourceVersion: 2, resource: current,
+  }));
+  expect(await screen.findByText("This action is unavailable for the current resource state.")).toBeTruthy();
+  const modal = within(screen.getByRole("dialog", { name: "Edit node configuration" }));
+  expect((modal.getByRole("button", { name: "Save configuration" }) as HTMLButtonElement).disabled).toBe(true);
+  await user.click(modal.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("main")));
+  validated.assertValid();
+});
+
+it("renders 1000 paginated nodes within the inventory time budget", async () => {
+  history.replaceState(null, "", "/installation/nodes");
+  const start = performance.now();
+  const { validated } = workspace(call => {
+    if (call.operation !== "listNodes") return baseline(call);
+    const offset = Number(call.url.searchParams.get("cursor") ?? 0);
+    const items = Array.from({ length: 100 }, (_, index) => {
+      const row = offset + index + 1;
+      return { ...node, id: id(row + 10_000), name: "Node " + row };
+    });
+    return ok(page(items, "checkpoint", offset < 900 ? String(offset + 100) : null));
+  });
+  const link = await screen.findByRole("link", { name: /^Node 1000$/ }, { timeout: 8_000 });
+  const elapsed = performance.now() - start;
+  expect(link).toBeTruthy();
+  expect(validated.calls.filter(call => call.operation === "listNodes")).toHaveLength(10);
+  expect(elapsed).toBeLessThan(8_000);
+  if (process.env.CANAVERAL_INVENTORY_TIMING) console.info("1000-node inventory rendered in %d ms", Math.round(elapsed));
+  validated.assertValid();
+}, 10_000);

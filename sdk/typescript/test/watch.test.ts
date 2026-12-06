@@ -112,6 +112,16 @@ it("closes an incompatible watch without delivering its frame or reconnecting", 
   expect(connections).toHaveLength(1);
 });
 
+it("rejects a partial node watch frame even when its resource matches another kind", () => {
+  const { connections, onChange, onState } = watchFixture("first");
+  connections[0]!.socket.rawMessage(JSON.stringify({
+    version: 1, type: "upsert", cursor: "second", subject: { kind: "node", id: node.id },
+    resourceVersion: node.version, resource: { id: node.id, name: node.name, version: node.version, createdAt: node.createdAt },
+  }));
+  expect(onState).toHaveBeenLastCalledWith("incompatible");
+  expect(onChange).not.toHaveBeenCalled();
+});
+
 it("cancels a watch while a reconnect is pending", async () => {
   const { connections, onState, stop } = watchFixture("first");
   connections[0]!.socket.close(1006);

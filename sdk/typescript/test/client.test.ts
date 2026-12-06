@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CanaveralClient, collectPages, composeJoinString, generateCredential, paginate, setupAccountId } from "../src/index.js";
+import { ApiError, CanaveralClient, collectPages, composeJoinString, generateCredential, InvalidResponseError, paginate, setupAccountId, UncertainMutationError } from "../src/index.js";
 import type { JoinMaterial, Operation } from "../src/index.js";
 import { operationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
@@ -102,14 +102,67 @@ describe("contract methods", () => {
   }
 });
 
+const { offer, encoded, invalidEndpoints } = JSON.parse(readFileSync(new URL("../../../api/fixtures/join-string-v1.json", import.meta.url), "utf8")) as {
+  offer: JoinMaterial & { token: string }; encoded: string; invalidEndpoints: string[];
+};
+
 it("encodes the CLI cnv1 enrolment offer byte for byte", () => {
-  const { offer, encoded } = JSON.parse(readFileSync(new URL("../../../api/fixtures/join-string-v1.json", import.meta.url), "utf8")) as {
-    offer: JoinMaterial & { token: string }; encoded: string;
-  };
   const { token, ...material } = offer;
   expect(composeJoinString(material, token) === encoded).toBe(true);
   expect(() => composeJoinString({ ...material, endpoints: [] }, token)).toThrow(TypeError);
   expect(() => composeJoinString({ ...material, authorities: [] }, token)).toThrow(TypeError);
+});
+
+it("rejects invalid and non-canonical enrolment sockets", () => {
+  const { token, ...material } = offer;
+  expect(invalidEndpoints.length).toBeGreaterThan(0);
+  for (const endpoint of [...invalidEndpoints, "127.0.0.1:021111", "[0:0:0:0:0:0:0:1]:21112", "[::A]:21112"]) {
+    expect(() => composeJoinString({ ...material, endpoints: [endpoint] }, token)).toThrow(TypeError);
+  }
+  for (const endpoint of ["[::ffff:192.0.2.1]:21112", "[fe80::1%1]:21112"]) {
+    expect(composeJoinString({ ...material, endpoints: [endpoint] }, token).startsWith("cnv1.")).toBe(true);
+  }
+});
+
+it("validates response status and required fields while discarding additive properties", async () => {
+  const clientFor = (data: unknown, status = 200) => new CanaveralClient({
+    baseUrl, fetch: async () => Response.json(data, { status }),
+  });
+  await expect(clientFor({ ledgerRevision: 7, unknown: "discard" }).getNodeUsage({ nodeId: node.id }))
+    .rejects.toBeInstanceOf(InvalidResponseError);
+  const invalidAmounts = { ...nodeUsage, permanent: { ...nodeUsage.permanent, reserved: { ...amounts, cpuMillicores: -1 } } };
+  await expect(clientFor(invalidAmounts).getNodeUsage({ nodeId: node.id })).rejects.toBeInstanceOf(InvalidResponseError);
+  await expect(clientFor(nodeUsage, 201).getNodeUsage({ nodeId: node.id })).rejects.toBeInstanceOf(InvalidResponseError);
+  const additive = { ...nodeUsage, unknown: "discard", permanent: { ...nodeUsage.permanent, future: [] } };
+  await expect(clientFor(additive).getNodeUsage({ nodeId: node.id })).resolves.toMatchObject({ data: nodeUsage });
+  expect((await clientFor(additive).getNodeUsage({ nodeId: node.id })).data).toEqual(nodeUsage);
+});
+
+it("rejects malformed problems and exposes only validated problem fields", async () => {
+  const clientFor = (body: unknown) => new CanaveralClient({ baseUrl, fetch: async () => Response.json(body, {
+    status: 404, headers: { "Content-Type": "application/problem+json" },
+  }) });
+  const problem = { type: "urn:canaveral:problem:not_found", status: 404, title: "Not found", code: "not_found" };
+  for (const malformed of [{ code: "not_found" }, { ...problem, status: 403 }, { ...problem, code: "forbidden" }, { ...problem, field: [] }]) {
+    await expect(clientFor(malformed).getNodeUsage({ nodeId: node.id })).rejects.toBeInstanceOf(InvalidResponseError);
+  }
+  const result = await clientFor({ ...problem, sensitive: "drop" }).getNodeUsage({ nodeId: node.id }).catch(error => error);
+  expect(result).toBeInstanceOf(ApiError);
+  expect(result.problem).toEqual(problem);
+});
+
+it("preserves safe replay when a mutation returns malformed success data", async () => {
+  const requests: { body: unknown; id: string | null; version: string | null }[] = [];
+  const client = new CanaveralClient({ baseUrl, mutationRetries: 0, fetch: async (_, init) => {
+    const headers = new Headers(init?.headers);
+    requests.push({ body: init?.body, id: headers.get("Operation-Id"), version: headers.get("If-Match") });
+    return Response.json(requests.length === 1 ? {} : node);
+  } });
+  const failure = await client.editNode({ nodeId: node.id, version: node.version, body: { name: node.name } }).catch(error => error);
+  if (!(failure instanceof UncertainMutationError)) throw new Error("Expected an uncertain mutation");
+  expect(failure.validationError).toBeInstanceOf(InvalidResponseError);
+  await expect(failure.retry()).resolves.toMatchObject({ data: node });
+  expect(requests[0]).toEqual(requests[1]);
 });
 
 it("omits an empty placement exclusion list", async () => {

@@ -1,6 +1,7 @@
 import { ApiError, collectPages, composeJoinString, generateCredential } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
+import { isForbidden, OperatorAccess } from "../lib/operator-access";
 import type { FormEvent } from "react";
 import { useLiveView } from "../lib/live";
 import { DateTime, enumLabel } from "./presentation";
@@ -146,22 +147,24 @@ function Nodes({ client, nodeId, checkAccount, signedOut }: ReadProps & { nodeId
             ["Healthy", node.inventory.health ? (node.inventory.health.healthy ? "Yes" : "No") : "Unreported"],
             ["Last health report", node.inventory.health ? <DateTime seconds={node.inventory.health.reportedAt} /> : "Unreported"]]} />
         </Section>
-        {node.cluster.state !== "removed" && !view.error && <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2">
           <Mutation title="Edit node configuration" submitLabel="Save configuration" rowAction pinOnOpen changed={view.reload}
+            available={node.cluster.state !== "removed" && !view.error}
             description="Set which roles the node offers and how much capacity each budget can use."
-            prepare={form => {
-              const request = { ...intent(), nodeId: node.id, version: node.version, body: readConfiguration(form, node.cluster.budgets) };
+            prepare={(form, signal) => {
+              const request = { ...intent(), signal, nodeId: node.id, version: node.version, body: readConfiguration(form, node.cluster.budgets) };
               return { submit: () => client.editNode(request) };
             }}>
             <ConfigurationFields roles={node.cluster.roles} budgets={node.cluster.budgets} />
           </Mutation>
-          <Mutation title="Remove node" danger changed={view.reload}
-            description={`Remove ${node.name} from the installation. It will stop being eligible for placement. Removal requires an empty reservation ledger.`}
-            prepare={() => {
-              const request = { ...intent(), nodeId: node.id, version: node.version };
+          <Mutation title="Remove node" subject={node.name || node.id} danger changed={view.reload} pinOnOpen focusMainOnSuccess
+            available={node.cluster.state !== "removed" && !view.error}
+            description="Clear all reservations first. The node will stop being eligible for placement. Removal itself does not stop or migrate work."
+            prepare={(_, signal) => {
+              const request = { ...intent(), signal, nodeId: node.id, version: node.version };
               return { submit: () => client.removeNode(request) };
             }} />
-        </div>}
+        </div>
         <NodeCapacity client={client} checkAccount={checkAccount} signedOut={signedOut} node={node} />
       </>}
       {!nodeId && <Section title="Configured budgets"><BudgetSummary budgets={node.cluster.budgets} compact /></Section>}
@@ -170,6 +173,7 @@ function Nodes({ client, nodeId, checkAccount, signedOut }: ReadProps & { nodeId
 }
 
 function useClusterRead<T>(read: (signal: AbortSignal) => Promise<T>, { checkAccount, signedOut }: ReadProps, refreshKey?: string) {
+  const { signal: operatorSignal, deny } = useContext(OperatorAccess) ?? {};
   const latest = useRef(read);
   latest.current = read;
   const [revision, setRevision] = useState(0);
@@ -177,19 +181,21 @@ function useClusterRead<T>(read: (signal: AbortSignal) => Promise<T>, { checkAcc
   const [refreshing, setRefreshing] = useState(true);
   useEffect(() => {
     const abort = new AbortController();
+    const signal = operatorSignal ? AbortSignal.any([abort.signal, operatorSignal]) : abort.signal;
     setRefreshing(true);
-    void latest.current(abort.signal).then(data => {
-      if (!abort.signal.aborted) setResult({ data });
+    void latest.current(signal).then(data => {
+      if (!signal.aborted) setResult({ data });
     }, error => {
-      if (abort.signal.aborted) return;
+      if (signal.aborted) return;
+      if (deny && isForbidden(error)) { deny(); return; }
       if (error instanceof ApiError && error.status === 401) signedOut();
       if (error instanceof ApiError && error.status === 403) checkAccount();
       setResult({ error });
     }).finally(() => {
-      if (!abort.signal.aborted) setRefreshing(false);
+      if (!signal.aborted) setRefreshing(false);
     });
     return () => abort.abort();
-  }, [revision, checkAccount, signedOut, refreshKey]);
+  }, [revision, checkAccount, signedOut, refreshKey, operatorSignal, deny]);
   return { result, refreshing, reload: () => setRevision(previous => previous + 1) };
 }
 
@@ -236,8 +242,8 @@ function NodeDefaults(props: ReadProps) {
   const defaults = result.data;
   return <Section title="Node defaults" action={<Mutation title="Edit node defaults" submitLabel="Save defaults" rowAction pinOnOpen changed={reload}
     description="Apply these roles and budgets to future enrolments. Existing nodes keep their configuration."
-    prepare={form => {
-      const request = { ...intent(), version: defaults.version, body: readConfiguration(form, defaults.budgets) };
+    prepare={(form, signal) => {
+      const request = { ...intent(), signal, version: defaults.version, body: readConfiguration(form, defaults.budgets) };
       return { submit: () => client.setNodeDefaults(request) };
     }}>
     <ConfigurationFields roles={defaults.roles} budgets={defaults.budgets} />
@@ -257,19 +263,20 @@ function JoinTokens(props: ReadProps) {
   return <Section title="Join tokens" action={<div className="flex flex-wrap gap-2">
     <Button variant="outline" onClick={reload}>Refresh join tokens</Button>
     <Mutation title="Create join token" description="Give the node a time-limited credential for enrolment."
-      changed={reload} prepare={async form => {
+      changed={reload} prepare={async (form, signal) => {
         const name = value(form, "name");
         const minutes = Number(value(form, "lifetime"));
         if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
           throw new InputError("Enter a lifetime from 1 to 1440 minutes.");
         }
-        const { data: material } = await client.getJoinMaterial();
+        const { data: material } = await client.getJoinMaterial({ signal });
+        signal.throwIfAborted();
         if (!material.endpoints.length || !material.authorities.length) {
           throw new InputError("Configure advertised enrolment addresses and public control authorities before creating a join token.");
         }
         const token = generateCredential("join");
         const secret = composeJoinString(material, token);
-        const request = { ...intent(), body: { token, name: name || null, ttlSeconds: minutes * 60 } };
+        const request = { ...intent(), signal, body: { token, name: name || null, ttlSeconds: minutes * 60 } };
         return {
           submit: () => client.createJoinToken(request),
           credential: {
@@ -291,17 +298,19 @@ function JoinTokens(props: ReadProps) {
           ["Roles", token.roles ? <RoleSummary value={token.roles} /> : "Node defaults"],
           ["Created", <DateTime seconds={token.createdAt} />], ["Expires", <DateTime seconds={token.expiresAt} />],
           ["Used by", token.usedBy ? <code>{token.usedBy}</code> : "Not used"]]} />
-        {(token.state === "available" || token.state === "used") && <Mutation title="Revoke join token" rowAction danger changed={reload}
+        <Mutation title="Revoke join token" subject={token.name ?? token.id} rowAction danger changed={reload} pinOnOpen focusMainOnSuccess
+          available={token.state === "available" || token.state === "used"}
           description="Prevent this token from enrolling another node or replaying an enrolment. Existing nodes remain enrolled."
-          prepare={() => {
-            const request = { ...intent(), joinTokenId: token.id, version: token.version };
+          prepare={(_, signal) => {
+            const request = { ...intent(), signal, joinTokenId: token.id, version: token.version };
             return { submit: () => client.revokeJoinToken(request) };
-          }} />}
+          }} />
       </li>)}</ul>}
   </Section>;
 }
 
 function Placement({ client, checkAccount, signedOut }: ReadProps) {
+  const { signal: operatorSignal, deny } = useContext(OperatorAccess) ?? {};
   const [result, setResult] = useState<{ data: Schemas["PlacementExplanation"] } | { error: unknown }>();
   const [busy, setBusy] = useState(false);
   const inFlight = useRef<AbortController | undefined>(undefined);
@@ -311,6 +320,7 @@ function Placement({ client, checkAccount, signedOut }: ReadProps) {
     if (inFlight.current) return;
     const form = new FormData(event.currentTarget);
     const abort = new AbortController();
+    const signal = operatorSignal ? AbortSignal.any([abort.signal, operatorSignal]) : abort.signal;
     inFlight.current = abort;
     setBusy(true);
     setResult(undefined);
@@ -320,17 +330,18 @@ function Placement({ client, checkAccount, signedOut }: ReadProps) {
       const { data } = await client.explainPlacement({
         ...amounts, architecture: value(form, "architecture"),
         bucket: value(form, "bucket") as "permanent" | "ephemeral",
-        role: value(form, "role") as Schemas["HostRoleV1"], signal: abort.signal,
+        role: value(form, "role") as Schemas["HostRoleV1"], signal,
       });
-      if (!abort.signal.aborted) setResult({ data });
+      if (!signal.aborted) setResult({ data });
     } catch (error) {
-      if (abort.signal.aborted) return;
+      if (signal.aborted) return;
+      if (deny && isForbidden(error)) { deny(); return; }
       if (error instanceof ApiError && error.status === 401) signedOut();
       if (error instanceof ApiError && error.status === 403) checkAccount();
       setResult({ error });
     } finally {
       inFlight.current = undefined;
-      if (!abort.signal.aborted) setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   }
   return <Section title="Placement explanation">
