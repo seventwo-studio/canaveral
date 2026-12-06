@@ -2723,9 +2723,10 @@ async fn cli(server: &Server, session: &std::path::Path, args: &[&str]) -> Value
             .unwrap();
         assert!(
             output.status.success(),
-            "CLI command {} failed, {}",
+            "CLI command {} failed, {}\n{}",
             args[0],
-            output.status
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
     })

@@ -67,7 +67,7 @@ pub(super) enum Command {
     },
     /// Read the next matching watch event or checkpoint.
     Watch {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         cursor: Option<String>,
     },
 }
@@ -287,6 +287,20 @@ mod tests {
         assert!(super::super::Args::try_parse_from(&args).is_err());
         args.push("00000000-0000-0000-0000-000000000003");
         assert!(super::super::Args::try_parse_from(args).is_ok());
+        // URL-safe base64 cursors may begin with '-'.
+        assert!(super::super::Args::try_parse_from([
+            "canaverald",
+            "permanent",
+            "--organisation",
+            "00000000-0000-0000-0000-000000000001",
+            "--project",
+            "00000000-0000-0000-0000-000000000002",
+            "vm",
+            "watch",
+            "--cursor",
+            "-fixture",
+        ])
+        .is_ok());
         let id = Uuid::from_u128(1);
         let mut body = json!({
             "id": id, "project":{"organisationId":id,"projectId":id}, "version":1,"generation":1,
