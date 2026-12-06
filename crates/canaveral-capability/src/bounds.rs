@@ -107,6 +107,39 @@ pub struct Limits {
     pub network: Option<NetworkLimits>,
 }
 
+impl Limits {
+    /// Report the common limits across the bound providers. The node merges
+    /// Network limits separately because they describe the bound endpoint.
+    pub fn restrict(&mut self, other: &Self) {
+        macro_rules! restrict {
+            ($($field:ident),+ $(,)?) => {
+                $(self.$field = self.$field.min(other.$field);)+
+            };
+        }
+        restrict!(
+            list_entries,
+            list_bytes,
+            directory_scan_entries,
+            file_bytes,
+            transfer_bytes,
+            chunk_bytes,
+            concurrent_transfers,
+            concurrent_commands,
+            concurrent_terminals,
+            process_output_bytes,
+            terminal_replay_bytes,
+            timeout_ms,
+            idle_ms,
+            absolute_ms,
+            env_entries,
+            env_bytes,
+            stdin_bytes,
+            reconnect_ms,
+            receipts,
+        );
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {

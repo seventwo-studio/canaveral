@@ -1381,6 +1381,65 @@ coverage:
       - job: core/foundation
         tests:
           - http::capability_routes::api_conformance_against_child_agent
+          - http::capability_routes::api_conformance_against_host_provider
+  - capabilities:
+      - trait:TargetConnector.providers
+      - trait:HostCapabilityProvider.advertisement
+      - trait:HostCapabilityProvider.invoke
+      - trait:HostCapabilityProvider.disconnected
+      - feature:mixed-capability-providers
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::api_conformance_against_host_provider
+          - http::capability_routes::lifecycle::lifecycle_mixed_advertisement_and_stale_agent_after_restart
+  - capabilities:
+      - trait:TargetConnector.lifecycle
+      - trait:CapabilityHop.invoke_lifecycle
+      - trait:LifecycleDriver.status
+      - trait:LifecycleDriver.apply
+      - feature:lifecycle-operation-replay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::lifecycle_conformance_against_fake_driver
+          - http::capability_routes::lifecycle::lifecycle_conformance_against_child_driver
+  - capabilities:
+      - trait:LifecycleDriver.observe
+      - feature:lifecycle-durable-uncertainty
+      - limit:LIFECYCLE_EFFECT_TIMEOUT
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::unknown_effect_requires_definite_observation_of_the_same_attempt
+          - canaverald::capability_host::lifecycle::tests::lifecycle_effect_deadline_preserves_the_hold
+          - http::capability_routes::lifecycle::lifecycle_daemon_crash_recovers_each_effect_boundary
+  - capabilities:
+      - limit:MAX_LIFECYCLE_RECEIPTS
+      - limit:MAX_LIFECYCLE_LEDGER_BYTES
+      - feature:lifecycle-ledger-format-and-bounds
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::lifecycle_receipts_remain_replayable_at_the_ledger_limit
+  - capabilities:
+      - trait:CapabilityHop.channel_end
+      - feature:lifecycle-agent-teardown-and-reattestation
+      - feature:lifecycle-stop-retains-reservation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::lifecycle::lifecycle_stop_closes_command_terminal_and_network_and_keeps_reservation
+          - http::capability_routes::lifecycle::lifecycle_mixed_advertisement_and_stale_agent_after_restart
+  - capabilities:
+      - query:LifecycleLeaseTarget
+      - trait:LifecycleAuthority.check
+      - feature:lifecycle-lease-fencing
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::lifecycle::lease_end_wins_over_restart_and_prevents_start
+          - http::capability_routes::lifecycle::lifecycle_refuses_an_ending_lease_during_preemption_notice
   - capabilities:
       - trait:CapabilityHop.open_network
       - feature:lease-network-websocket
@@ -1492,6 +1551,7 @@ coverage:
       - job: core/foundation
         tests:
           - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::host_in_flight_streams_end_on_release_expiry_and_preemption
   - capabilities:
       - feature:capability-session-restart
       - feature:capability-transfer-resumption
@@ -1531,6 +1591,7 @@ coverage:
           - canaverald::capability_host::heartbeat_tests::clock_progress_expires_even_when_store_reports_availability
           - durable::acknowledged_cli_writes_survive_sigkill
           - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::host_in_flight_streams_end_on_release_expiry_and_preemption
   - capabilities:
       - feature:capability-claim-retry
     checks:
@@ -1583,6 +1644,7 @@ coverage:
           - canaverald::api::capabilities::tests::heartbeat_frames_do_not_extend_socket_idle_and_binary_is_refused
           - http::capability_routes::closing_socket_with_a_pending_call_releases_its_lease_slot
           - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::host_in_flight_streams_end_on_release_expiry_and_preemption
           - http::capability_routes::lease_keys_are_one_time_and_conceal_other_scopes
   - capabilities:
       - feature:capability-validate-before-guest-dispatch

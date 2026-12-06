@@ -114,11 +114,15 @@ async fn worker(store: Arc<Fixture>) -> Worker {
         async move {
             let (_network, opens, lane) = network::channels();
             run(
-                &*store,
-                &clock,
-                store.caller,
+                &LeaseAuthority {
+                    store: &*store,
+                    clock: &clock,
+                    caller: store.caller,
+                },
                 Uuid::from_u128(6),
                 &Connector(Mutex::new(Some(a))),
+                &ProviderBindings::guest(),
+                None,
                 &status,
                 Inputs {
                     calls: receive,
@@ -177,6 +181,7 @@ fn call(send: &mpsc::Sender<Pending>) -> oneshot::Receiver<CapabilityResult<Repl
             )
             .unwrap(),
             reply,
+            queue_slot: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         })
         .is_ok());
     result

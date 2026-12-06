@@ -181,6 +181,27 @@ impl Request {
         })
     }
 
+    pub fn requires_mutation(&self) -> Result<bool> {
+        use Operation::*;
+        Ok(match self.operation {
+            FilesUpload => match self.args::<Upload>()? {
+                Upload::Status(_) => false,
+                Upload::Unknown => return Err(Error::CapabilityUnsupported),
+                _ => true,
+            },
+            FilesDownload => match self.args::<Download>()? {
+                Download::Read(_) => false,
+                Download::Unknown => return Err(Error::CapabilityUnsupported),
+                _ => true,
+            },
+            FilesWrite | FilesDelete | FilesMkdir | CommandsRun | CommandsCancel | TerminalOpen
+            | TerminalResize | TerminalWrite | TerminalClose | TerminalReconnect | DisplayOpen
+            | DisplayClose | InputPointer | InputKeys | InputText | InputGestures
+            | AccessibilityAct | AppsInstall | AppsLaunch | AppsTerminate => true,
+            _ => false,
+        })
+    }
+
     pub fn args<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
         serde_json::from_value(self.arguments.clone()).map_err(|_| Error::InvalidRequest)
     }

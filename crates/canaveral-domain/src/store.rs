@@ -125,6 +125,11 @@ pub enum QueryKind {
         scope: crate::LeaseScope,
         verifier: crate::Verifier,
     },
+    /// A live lease with no outstanding termination notice.
+    LifecycleLeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
     EphemeralPolicy(crate::EphemeralScope),
     EphemeralCeiling {
         organisation_id: Uuid,

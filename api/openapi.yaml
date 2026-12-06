@@ -111,6 +111,11 @@ paths:
         files.download, commands.inspect, terminal.attach, terminal.reconnect and terminal.write.
         Use the Network WebSocket for network.tunnel and network.forward.
         Directory creation uses files.write as its path and files.mkdir as its request operation.
+        Lifecycle start, stop and restart require Operation-Id and empty arguments.
+        Omit the ordered mutation number for Lifecycle. After the channel changes,
+        rediscover it and resend the same operation and Operation-Id to recover its receipt.
+        If the effect is uncertain, the host holds further Lifecycle effects while it observes
+        the same execution. Snapshot and restore are reserved and return capability_unsupported.
       x-authorization:
         - action: invoke_capability
           actors: [lease_key]
@@ -128,6 +133,11 @@ paths:
           schema:
             type: string
             enum: [files.list, files.stat, files.read, files.write, files.upload, files.download, files.delete, terminal.open, terminal.attach, terminal.resize, terminal.write, terminal.reconnect, terminal.close, commands.run, commands.inspect, commands.cancel, display.open, display.frames, display.close, input.pointer, input.keys, input.text, input.gestures, accessibility.tree, accessibility.query, accessibility.act, apps.install, apps.launch, apps.terminate, apps.list, network.tunnel, network.forward, lifecycle.start, lifecycle.stop, lifecycle.restart, lifecycle.snapshot, lifecycle.restore]
+        - in: header
+          name: Operation-Id
+          required: false
+          description: Required for Lifecycle start, stop and restart.
+          schema: {$ref: '#/components/schemas/Id'}
       requestBody:
         required: true
         content:

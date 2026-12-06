@@ -173,6 +173,7 @@ pub(super) fn check_key(
     at: Timestamp,
     scope: LeaseScope,
     verifier: Verifier,
+    lifecycle: bool,
 ) -> Decision<LeaseTarget> {
     let record = credential(reader, object(scope))?;
     if !record
@@ -182,6 +183,9 @@ pub(super) fn check_key(
         return Err(ErrorCode::NotFound.into());
     }
     let (state, lease) = live(reader, at, scope)?;
+    if lifecycle && lease.notice_deadline.is_some() {
+        return Err(ErrorCode::CapabilityLeaseEnded.into());
+    }
     if state != EphemeralState::Ready && lease.notice_from != Some(EphemeralState::Ready) {
         return Err(ErrorCode::CapabilityUnavailable.into());
     }

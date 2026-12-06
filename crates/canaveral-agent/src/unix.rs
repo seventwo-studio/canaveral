@@ -106,25 +106,6 @@ impl Agent {
         }
     }
 
-    fn mutation(request: &Request) -> Result<bool> {
-        use Operation::*;
-        Ok(match request.operation {
-            FilesUpload => match request.args::<Upload>()? {
-                Upload::Status(_) => false,
-                Upload::Unknown => return Err(Error::CapabilityUnsupported),
-                _ => true,
-            },
-            FilesDownload => match request.args::<Download>()? {
-                Download::Read(_) => false,
-                Download::Unknown => return Err(Error::CapabilityUnsupported),
-                _ => true,
-            },
-            FilesWrite | FilesDelete | FilesMkdir | CommandsRun | CommandsCancel | TerminalOpen
-            | TerminalResize | TerminalWrite | TerminalClose | TerminalReconnect => true,
-            _ => false,
-        })
-    }
-
     fn invoke_checked(&mut self, request: Request) -> Result<Reply> {
         if request.version != VERSION {
             return Err(Error::InvalidRequest);
@@ -132,7 +113,7 @@ impl Agent {
         if !self.advertisement.supports(request.operation) {
             return Err(Error::CapabilityUnsupported);
         }
-        let mutating = Self::mutation(&request)?;
+        let mutating = request.requires_mutation()?;
         let id = match (mutating, request.mutation) {
             (false, None) => return Ok(Reply::from_result(self.call(&request, 0))),
             (true, Some(id)) if id > 0 => id,

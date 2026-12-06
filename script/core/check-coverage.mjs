@@ -131,6 +131,10 @@ function deriveCapabilities(contract, cli) {
     [...read(`${daemon}/${file}`).matchAll(/^const (MAX_LEASE_CLAIM_ATTEMPTS|MAX_CAPABILITY_\w+_PER_\w+):/gm)]
       .map(match => match[1]),
   ));
+  add('limit',
+    [...read(`${daemon}/capability_host/lifecycle.rs`).matchAll(/^const (MAX_LIFECYCLE_\w+|LIFECYCLE_EFFECT_TIMEOUT):/gm)]
+      .map(match => match[1]),
+  );
   add('config-limit', configLimits());
   const snakeCase = name => name.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
   add('capability-operation',
@@ -156,6 +160,9 @@ function deriveCapabilities(contract, cli) {
     [`${domain}/apply.rs`, 'Transaction'],
     [`${daemon}/capability_host.rs`, 'TargetConnector'],
     [`${daemon}/capability_host.rs`, 'CapabilityHop'],
+    [`${daemon}/capability_host/providers.rs`, 'HostCapabilityProvider'],
+    [`${daemon}/capability_host/lifecycle.rs`, 'LifecycleDriver'],
+    [`${daemon}/capability_host/lifecycle.rs`, 'LifecycleAuthority'],
     // Register the public driver and adapter traits as their packages land.
   ];
   const replicationSurface = replicationCapabilities();

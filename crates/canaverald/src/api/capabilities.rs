@@ -17,7 +17,7 @@ use axum::{
     Json,
 };
 use canaveral_agent_protocol::MAX_FRAME_BYTES;
-use canaveral_capability::{Capability, Operation};
+use canaveral_capability::Operation;
 use canaveral_domain::{
     Applied, CommandV2, CredentialKind, ErrorCode, Fingerprint, LeaseScope, Mutation, Problem,
     QueryKind, Store, Verifier, View,
@@ -71,14 +71,23 @@ pub(super) async fn dispatch<S: Store + 'static>(
             }
             Endpoint::CapabilityInvoke => {
                 let operation = ids.capability_operation.ok_or(ErrorCode::InvalidRequest)?;
+                let operation_id = if matches!(
+                    operation.as_str(),
+                    "lifecycle.start" | "lifecycle.stop" | "lifecycle.restart"
+                ) {
+                    auth::single_header(&parts.headers, "operation-id", ErrorCode::InvalidRequest)?
+                        .and_then(|value| Uuid::parse_str(value).ok())
+                        .filter(|id| !id.is_nil())
+                } else {
+                    None
+                };
                 let call: CapabilityCall =
                     bounded_body(Request::from_parts(parts, body), MAX_FRAME_BYTES).await?;
                 check_path(&operation, call.request.operation)?;
-                check_implemented(call.request.operation)?;
                 if streaming(call.request.operation) {
                     return Err(ErrorCode::UpgradeRequired.into());
                 }
-                let result = invoke(&state, caller, call).await?;
+                let result = invoke(&state, caller, call, operation_id).await?;
                 Ok(Json(result).into_response())
             }
             Endpoint::CapabilityStream => upgrade(state, parts, caller).await,
@@ -242,14 +251,6 @@ impl Drop for SocketPermit {
     }
 }
 
-fn check_implemented(operation: Operation) -> ApiResult<()> {
-    match operation.capability() {
-        Capability::Files | Capability::Commands | Capability::Terminal => Ok(()),
-        Capability::Network => Err(ErrorCode::UpgradeRequired.into()),
-        _ => Err(ErrorCode::CapabilityUnsupported.into()),
-    }
-}
-
 fn streaming(operation: Operation) -> bool {
     matches!(
         operation,
@@ -266,8 +267,25 @@ async fn invoke<S: Store>(
     state: &State<S>,
     caller: CapabilityCaller,
     call: CapabilityCall,
+    operation_id: Option<Uuid>,
 ) -> ApiResult<Value> {
-    check_implemented(call.request.operation)?;
+    if matches!(
+        call.request.operation,
+        Operation::LifecycleSnapshot | Operation::LifecycleRestore
+    ) {
+        return Err(ErrorCode::CapabilityUnsupported.into());
+    }
+    if let Some(operation) = host::LifecycleOperation::from_operation(call.request.operation) {
+        call.request.validate_arguments().map_err(contract_error)?;
+        if call.request.mutation.is_some() {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
+        state
+            .capabilities
+            .invoke_lifecycle(caller, call.channel, operation_id, operation)
+            .await?;
+        return Ok(json!({}));
+    }
     let reply = state.capabilities.invoke(caller, call).await?;
     reply.decode().map_err(|error| contract_error(error).into())
 }
@@ -339,8 +357,19 @@ async fn serve<S: Store>(
     caller: CapabilityCaller,
 ) -> Option<ErrorCode> {
     let mut idle = Instant::now() + SOCKET_TIMEOUT;
+    let mut channel = None;
     loop {
-        let frame = match receive_text(idle, socket).await {
+        let frame = tokio::select! {
+            result = receive_text(idle, socket) => result,
+            result = async {
+                if let Some(channel) = channel {
+                    state.capabilities.channel_end(caller, channel).await
+                } else {
+                    std::future::pending().await
+                }
+            } => return result.err(),
+        };
+        let frame = match frame {
             Ok(Some(text)) => text,
             Ok(None) => return None,
             Err(error) => return Some(error),
@@ -350,7 +379,8 @@ async fn serve<S: Store>(
             Ok(call) => call,
             Err(_) => return Some(ErrorCode::InvalidRequest),
         };
-        let request = invoke(state, caller, call);
+        let current_channel = call.channel;
+        let request = invoke(state, caller, call, None);
         tokio::pin!(request);
         let result = loop {
             tokio::select! {
@@ -365,7 +395,10 @@ async fn serve<S: Store>(
             }
         };
         let response = match result {
-            Ok(value) => Frame::Result { value },
+            Ok(value) => {
+                channel = Some(current_channel);
+                Frame::Result { value }
+            }
             Err(error)
                 if matches!(
                     error.0,

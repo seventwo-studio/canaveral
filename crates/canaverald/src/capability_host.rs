@@ -15,11 +15,19 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 
+mod lifecycle;
 mod network;
+mod providers;
+pub use lifecycle::{
+    LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,
+    LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleStatus,
+};
 pub use network::{NetworkEvent, NetworkHandle, NetworkOperation};
+use providers::{ActiveProviders, Receipts};
+pub use providers::{CapabilityProvider, HostCapabilityProvider, ProviderBindings};
 use uuid::Uuid;
 
 pub const MAX_CAPABILITY_SESSIONS: usize = 32;
@@ -42,6 +50,14 @@ pub struct AgentConnection {
 
 pub trait TargetConnector: Send + Sync {
     fn connect(&self, target: LeaseTarget) -> CapabilityFuture<'_, AgentConnection>;
+
+    fn providers(&self, _target: LeaseTarget) -> ProviderBindings {
+        ProviderBindings::guest()
+    }
+
+    fn lifecycle(&self, _target: LeaseTarget) -> Option<Arc<LifecycleProvider>> {
+        None
+    }
 }
 
 pub(crate) struct RefusingConnector;
@@ -85,6 +101,19 @@ pub trait CapabilityHop: Send + Sync {
     fn advertisement(&self, caller: CapabilityCaller) -> CapabilityFuture<'_, TargetAdvertisement>;
     fn invoke(&self, caller: CapabilityCaller, call: CapabilityCall)
         -> CapabilityFuture<'_, Reply>;
+    fn channel_end(&self, _caller: CapabilityCaller, _channel: Uuid) -> CapabilityFuture<'_, ()> {
+        Box::pin(pending())
+    }
+
+    fn invoke_lifecycle(
+        &self,
+        _caller: CapabilityCaller,
+        _channel: Uuid,
+        _operation_id: Option<Uuid>,
+        _operation: LifecycleOperation,
+    ) -> CapabilityFuture<'_, ()> {
+        Box::pin(async { Err(ErrorCode::CapabilityUnsupported) })
+    }
 }
 
 const CLOCK_STALE: Duration = Duration::from_secs(5);
@@ -221,12 +250,20 @@ pub(crate) async fn authorise(
     scope: LeaseScope,
     verifier: Verifier,
 ) -> CapabilityResult<LeaseTarget> {
+    authorise_target(store, clock, QueryKind::LeaseTarget { scope, verifier }).await
+}
+
+async fn authorise_target(
+    store: &impl Store,
+    clock: &ClockProgress,
+    kind: QueryKind,
+) -> CapabilityResult<LeaseTarget> {
     let result = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
         let view = store
             .read(Query {
                 actor: Actor::Internal,
                 at: now(),
-                kind: QueryKind::LeaseTarget { scope, verifier },
+                kind,
             })
             .await
             .map_err(|_| ErrorCode::Unavailable)??;
@@ -255,12 +292,20 @@ pub(crate) async fn revalidate(
 struct Pending {
     request: Request,
     reply: oneshot::Sender<CapabilityResult<Reply>>,
+    queue_slot: OwnedSemaphorePermit,
+}
+
+struct LifecycleCall {
+    operation: LifecycleOperation,
+    id: Uuid,
+    reply: oneshot::Sender<CapabilityResult<()>>,
+    queue_slot: OwnedSemaphorePermit,
 }
 
 #[derive(Clone)]
 enum SessionState {
     Connecting,
-    Open(Arc<Advertisement>),
+    Open(Arc<ActiveProviders>),
     Closed(ErrorCode),
 }
 
@@ -269,12 +314,21 @@ struct Session {
     channel: Uuid,
     verifier: Verifier,
     calls: mpsc::Sender<Pending>,
+    lifecycle: mpsc::Sender<LifecycleCall>,
+    queue_slots: Arc<Semaphore>,
     network: network::Outbound,
     state: watch::Receiver<SessionState>,
 }
 
 impl Session {
-    async fn ready(&mut self) -> CapabilityResult<Arc<Advertisement>> {
+    fn reserve_call(&self) -> CapabilityResult<OwnedSemaphorePermit> {
+        self.queue_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ErrorCode::CapabilityBusy)
+    }
+
+    async fn ready(&mut self) -> CapabilityResult<Arc<ActiveProviders>> {
         let state = self
             .state
             .wait_for(|state| !matches!(state, SessionState::Connecting))
@@ -406,12 +460,15 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
 
         let channel = Uuid::new_v4();
         let (calls, inbound) = mpsc::channel(CAPABILITY_QUEUE_DEPTH);
+        let (lifecycle, lifecycle_calls) = mpsc::channel(CAPABILITY_QUEUE_DEPTH);
         let (network, opens, lane) = network::channels();
         let (status, state) = watch::channel(SessionState::Connecting);
         let session = Session {
             channel,
             verifier: caller.verifier,
             calls,
+            lifecycle,
+            queue_slots: Arc::new(Semaphore::new(CAPABILITY_QUEUE_DEPTH)),
             network,
             state,
         };
@@ -425,10 +482,47 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
         tokio::spawn(async move {
             // Keep the transport shutdown barrier until this task releases the store.
             let shutdown_guard = shutdown.clone();
-            let error = tokio::select! {
-                biased;
-                error = monitor(&*store, &clock, caller, changes, shutdown) => error,
-                error = run(&*store, &clock, caller, channel, &*connector, &status, Inputs { calls: inbound, opens, network: lane }) => error,
+            let (error, completed) = {
+                let lifecycle = connector.lifecycle(caller.target);
+                let bindings = connector.providers(caller.target);
+                let fence = LeaseAuthority {
+                    store: &*store,
+                    clock: &clock,
+                    caller,
+                };
+                let lifecycle_changes = changes.clone();
+                let monitor = monitor(&*store, &clock, caller, changes, shutdown);
+                tokio::pin!(monitor);
+                let exit = tokio::select! {
+                    biased;
+                    error = &mut monitor => SessionExit::End(error),
+                    lifecycle = next_lifecycle(&fence, lifecycle.as_ref(), lifecycle_calls) => lifecycle,
+                    error = run(
+                        &fence,
+                        channel,
+                        &*connector,
+                        &bindings,
+                        lifecycle.as_deref(),
+                        &status,
+                        Inputs { calls: inbound, opens, network: lane },
+                    ) => SessionExit::End(error),
+                };
+                bindings.disconnected(caller.target, channel);
+                match exit {
+                    SessionExit::End(error) => (error, None),
+                    SessionExit::Lifecycle(prepared, reply) => {
+                        // The ordered agent driver and Network lane were dropped
+                        // before any power effect can run.
+                        status.send_replace(SessionState::Closed(ErrorCode::CapabilityChannelLost));
+                        let result = tokio::select! {
+                            biased;
+                            error = &mut monitor => Err(error),
+                            error = monitor_lifecycle(&fence, lifecycle_changes) => Err(error),
+                            result = prepared.execute(&fence) => result,
+                        };
+                        (ErrorCode::CapabilityChannelLost, Some((reply, result)))
+                    }
+                }
             };
             if let Ok(mut sessions) = registry.lock() {
                 sessions.remove(&scope);
@@ -436,6 +530,9 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
             drop(store);
             drop(shutdown_guard);
             status.send_replace(SessionState::Closed(error));
+            if let Some((reply, result)) = completed {
+                let _ = reply.send(result);
+            }
             tracing::info!(lease_id = %scope.lease_id, %channel, code = error.code(), "capability session closed");
         });
         Ok(session)
@@ -452,10 +549,18 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
         Box::pin(async move {
             self.check(caller).await?;
             let mut session = self.session(caller, Some(channel))?;
-            if session.ready().await?.limits.network.is_none() {
-                return Err(ErrorCode::CapabilityUnsupported);
+            use contract::Operation::{NetworkForward, NetworkTunnel};
+            let providers = session.ready().await?;
+            let bound = match operation {
+                NetworkOperation::Tunnel { .. } => NetworkTunnel,
+                NetworkOperation::Forward { .. } | NetworkOperation::Accept { .. } => {
+                    NetworkForward
+                }
+            };
+            match providers.provider(bound) {
+                Some(CapabilityProvider::Guest) => session.network.open(operation),
+                _ => Err(ErrorCode::CapabilityUnsupported),
             }
-            session.network.open(operation)
         })
     }
 
@@ -468,7 +573,7 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
             revalidate(&*self.store, &self.clock, caller).await?;
             Ok(TargetAdvertisement {
                 channel: session.channel,
-                advertisement: (*advertisement).clone(),
+                advertisement: advertisement.advertisement.clone(),
             })
         })
     }
@@ -482,17 +587,19 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
             self.check(caller).await?;
             let mut session = self.session(caller, Some(call.channel))?;
             let advertisement = session.ready().await?;
-            if !advertisement.supports(call.request.operation) {
+            if advertisement.provider(call.request.operation).is_none() {
                 return Ok(Reply::Error(contract::Error::CapabilityUnsupported));
             }
             if call.request.operation.capability() == contract::Capability::Network {
                 return Err(ErrorCode::UpgradeRequired);
             }
             call.request.validate_arguments().map_err(contract_error)?;
+            let queue_slot = session.reserve_call()?;
             let (reply, result) = oneshot::channel();
             match session.calls.try_send(Pending {
                 request: call.request,
                 reply,
+                queue_slot,
             }) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => return Err(ErrorCode::CapabilityBusy),
@@ -504,6 +611,47 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
             };
             revalidate(&*self.store, &self.clock, caller).await?;
             Ok(reply)
+        })
+    }
+
+    fn channel_end(&self, caller: CapabilityCaller, channel: Uuid) -> CapabilityFuture<'_, ()> {
+        Box::pin(async move { Err(self.session(caller, Some(channel))?.failure().await) })
+    }
+
+    fn invoke_lifecycle(
+        &self,
+        caller: CapabilityCaller,
+        channel: Uuid,
+        operation_id: Option<Uuid>,
+        operation: LifecycleOperation,
+    ) -> CapabilityFuture<'_, ()> {
+        Box::pin(async move {
+            self.check(caller).await?;
+            let mut session = self.session(caller, Some(channel))?;
+            if !session.ready().await?.lifecycle {
+                return Err(ErrorCode::CapabilityUnsupported);
+            }
+            let operation_id = operation_id
+                .filter(|id| !id.is_nil())
+                .ok_or(ErrorCode::InvalidRequest)?;
+            let queue_slot = session.reserve_call()?;
+            let (reply, result) = oneshot::channel();
+            match session.lifecycle.try_send(LifecycleCall {
+                operation,
+                id: operation_id,
+                reply,
+                queue_slot,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => return Err(ErrorCode::CapabilityBusy),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err(session.failure().await),
+            }
+            let result = match result.await {
+                Ok(reply) => reply,
+                Err(_) => return Err(session.failure().await),
+            };
+            self.check(caller).await?;
+            result
         })
     }
 }
@@ -536,6 +684,88 @@ pub(crate) async fn monitor(
     }
 }
 
+struct LeaseAuthority<'a, S> {
+    store: &'a S,
+    clock: &'a ClockProgress,
+    caller: CapabilityCaller,
+}
+
+impl<S: Store> LifecycleAuthority for LeaseAuthority<'_, S> {
+    fn check(&self) -> CapabilityFuture<'_, ()> {
+        Box::pin(async move {
+            let kind = QueryKind::LifecycleLeaseTarget {
+                scope: self.caller.target.scope,
+                verifier: self.caller.verifier,
+            };
+            match authorise_target(self.store, self.clock, kind).await {
+                Ok(target) if target == self.caller.target => Ok(()),
+                Ok(_) | Err(ErrorCode::NotFound) => Err(ErrorCode::CapabilityLeaseEnded),
+                Err(error) => Err(error),
+            }
+        })
+    }
+}
+
+async fn monitor_lifecycle(
+    authority: &dyn LifecycleAuthority,
+    mut changes: watch::Receiver<()>,
+) -> ErrorCode {
+    let mut tick = interval(CAPABILITY_REVOCATION_POLL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = changes.changed() => {}
+            _ = tick.tick() => {}
+        }
+        if let Err(error) = authority.check().await {
+            return error;
+        }
+    }
+}
+
+enum SessionExit {
+    End(ErrorCode),
+    Lifecycle(lifecycle::Prepared, oneshot::Sender<CapabilityResult<()>>),
+}
+
+async fn next_lifecycle(
+    authority: &LeaseAuthority<'_, impl Store>,
+    provider: Option<&Arc<LifecycleProvider>>,
+    mut calls: mpsc::Receiver<LifecycleCall>,
+) -> SessionExit {
+    let Some(provider) = provider else {
+        return pending().await;
+    };
+    while let Some(call) = calls.recv().await {
+        let LifecycleCall {
+            operation,
+            id,
+            reply,
+            queue_slot,
+        } = call;
+        drop(queue_slot);
+        if reply.is_closed() {
+            continue;
+        }
+        let prepared = async {
+            authority.check().await?;
+            provider
+                .prepare(authority.caller.target, id, operation)
+                .await
+        }
+        .await;
+        let result = match prepared {
+            Ok(lifecycle::Admission::Apply(prepared)) => {
+                return SessionExit::Lifecycle(prepared, reply);
+            }
+            Ok(lifecycle::Admission::Replay(result)) => result,
+            Err(error) => Err(error),
+        };
+        let _ = reply.send(result);
+    }
+    pending().await
+}
+
 struct Inputs {
     calls: mpsc::Receiver<Pending>,
     opens: mpsc::Receiver<network::Open>,
@@ -566,11 +796,11 @@ impl Work {
 }
 
 async fn run(
-    store: &impl Store,
-    clock: &ClockProgress,
-    caller: CapabilityCaller,
+    authority: &LeaseAuthority<'_, impl Store>,
     channel: Uuid,
     connector: &dyn TargetConnector,
+    bindings: &ProviderBindings,
+    lifecycle: Option<&LifecycleProvider>,
     status: &watch::Sender<SessionState>,
     Inputs {
         mut calls,
@@ -578,29 +808,106 @@ async fn run(
         mut network,
     }: Inputs,
 ) -> ErrorCode {
-    let connect = async {
-        let connection = connector.connect(caller.target).await?;
-        let binding = Binding {
-            target: caller.target.scope.lease_id,
-            generation: connection.generation.get(),
-            session: channel,
+    let caller = authority.caller;
+    let store = authority.store;
+    let clock = authority.clock;
+    let mut host_idle = Instant::now() + CAPABILITY_SESSION_IDLE;
+    let mut receipts = Receipts::default();
+    let (mut driver, active) = loop {
+        let expected = match lifecycle {
+            Some(lifecycle) if bindings.uses_guest() => lifecycle.agent(caller.target).await,
+            _ => None,
         };
-        NodeDriver::connect(
-            connection.reader,
-            connection.writer,
-            binding,
-            vec![contract::VERSION],
-            Deadlines::default(),
-        )
-        .await
-        .map_err(|_| ErrorCode::CapabilityChannelLost)
+        let connect = async {
+            let connection = connector.connect(caller.target).await?;
+            if expected.is_some_and(|generation| generation != connection.generation) {
+                return Err(ErrorCode::CapabilityChannelLost);
+            }
+            let binding = Binding {
+                target: caller.target.scope.lease_id,
+                generation: connection.generation.get(),
+                session: channel,
+            };
+            NodeDriver::connect(
+                connection.reader,
+                connection.writer,
+                binding,
+                vec![contract::VERSION],
+                Deadlines::default(),
+            )
+            .await
+            .map_err(|_| ErrorCode::CapabilityChannelLost)
+        };
+        let connection = if bindings.uses_guest() && (lifecycle.is_none() || expected.is_some()) {
+            timeout(CAPABILITY_CONNECT_TIMEOUT, connect)
+                .await
+                .unwrap_or(Err(ErrorCode::CapabilityChannelLost))
+                .map(Some)
+        } else {
+            Ok(None)
+        };
+        let active = match bindings.clone().negotiate(
+            caller.target,
+            connection
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(NodeDriver::advertisement),
+            lifecycle.is_some(),
+        ) {
+            Ok(active) => Arc::new(active),
+            Err(error) => return error,
+        };
+        if active.advertisement.operations.is_empty() {
+            if let Err(error) = &connection {
+                return *error;
+            }
+        }
+        status.send_replace(SessionState::Open(active.clone()));
+        if let Some(driver) = connection.ok().flatten() {
+            break (driver, active);
+        }
+        let poll_guest = lifecycle.is_some() && bindings.uses_guest();
+        let now = Instant::now();
+        let refresh = now + CAPABILITY_REVOCATION_POLL;
+        loop {
+            let when = if poll_guest {
+                refresh.min(host_idle)
+            } else {
+                host_idle
+            };
+            match tokio::time::timeout_at(when, calls.recv()).await {
+                Err(_) if poll_guest && refresh < host_idle => break,
+                Err(_) | Ok(None) => return ErrorCode::CapabilityChannelLost,
+                Ok(Some(call)) => {
+                    let Pending {
+                        reply: owner,
+                        request,
+                        queue_slot,
+                    } = call;
+                    drop(queue_slot);
+                    if owner.is_closed() {
+                        continue;
+                    }
+                    let reply = match authority.check().await {
+                        Ok(()) => {
+                            invoke_host_with_receipt(
+                                &active,
+                                &mut receipts,
+                                caller.target,
+                                channel,
+                                request,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let _ = owner.send(reply);
+                    host_idle = Instant::now() + CAPABILITY_SESSION_IDLE;
+                }
+            }
+        }
     };
-    let mut driver = match timeout(CAPABILITY_CONNECT_TIMEOUT, connect).await {
-        Ok(Ok(driver)) => driver,
-        Ok(Err(error)) => return error,
-        Err(_) => return ErrorCode::CapabilityChannelLost,
-    };
-    status.send_replace(SessionState::Open(Arc::new(driver.advertisement().clone())));
     tracing::info!(lease_id = %caller.target.scope.lease_id, %channel, "capability session opened");
     let mut id = 0u64;
     let mut mutation_high_water = 0;
@@ -610,6 +917,7 @@ async fn run(
         };
         let mut waiting: Option<Work> = None;
         let idle = Instant::now();
+        let mut replay = None;
         let event = loop {
             let outbound = async {
                 loop {
@@ -638,6 +946,18 @@ async fn run(
                         continue;
                     }
                     let Work::Call(call) = work else { return None };
+                    if active.has_host() {
+                        replay = receipts.check(&call.request);
+                        if replay.is_some() {
+                            return None;
+                        }
+                    }
+                    if matches!(
+                        active.provider(call.request.operation),
+                        Some(CapabilityProvider::Host(_))
+                    ) {
+                        return None;
+                    }
                     return Some(
                         match reconnect_binding(&call.request, mutation_high_water) {
                             Some(binding) => Message::StreamOpen { id: next, binding },
@@ -660,6 +980,7 @@ async fn run(
         let Pending {
             reply: owner,
             request,
+            queue_slot,
         } = match work {
             Work::Call(call) => call,
             Work::Network(open) => {
@@ -672,6 +993,44 @@ async fn run(
                 continue;
             }
         };
+        drop(queue_slot);
+        if let Some(replay) = replay {
+            if !matches!(event, Ok(None)) {
+                return ErrorCode::CapabilityChannelLost;
+            }
+            let _ = owner.send(replay);
+            continue;
+        }
+        let receipt_request = active.has_host().then(|| request.clone());
+        if matches!(
+            active.provider(request.operation),
+            Some(CapabilityProvider::Host(_))
+        ) {
+            if !matches!(event, Ok(None)) {
+                return ErrorCode::CapabilityChannelLost;
+            }
+            let host = invoke_host(&active, caller.target, channel, request);
+            tokio::pin!(host);
+            let mut completed = None;
+            let result = loop {
+                // Wake the driver normally when a host call finishes. Dropping
+                // drive while it owns the reader would disconnect the guest.
+                let wake = async {
+                    completed = Some((&mut host).await);
+                    None
+                };
+                match network.drive(&mut driver, wake, None).await {
+                    Ok(None) => break completed.unwrap_or(Err(ErrorCode::Internal)),
+                    Ok(Some(DriverEvent::Received(Message::Pong { .. }))) => {}
+                    _ => return ErrorCode::CapabilityChannelLost,
+                }
+            };
+            if let Some(request) = receipt_request {
+                receipts.record(&request, &result, &active.advertisement.limits);
+            }
+            let _ = owner.send(result);
+            continue;
+        }
         let reconnect = reconnect_binding(&request, mutation_high_water).is_some();
         let mutation = request.mutation;
         match event {
@@ -710,7 +1069,11 @@ async fn run(
                         id: reply_id,
                         reply,
                     }) if id == reply_id => {
-                        let _ = owner.send(Ok(reply));
+                        let reply = Ok(reply);
+                        if let Some(request) = receipt_request {
+                            receipts.record(&request, &reply, &active.advertisement.limits);
+                        }
+                        let _ = owner.send(reply);
                     }
                     _ => return ErrorCode::CapabilityChannelLost,
                 }
@@ -720,6 +1083,49 @@ async fn run(
             }
             _ => return ErrorCode::CapabilityChannelLost,
         }
+    }
+}
+
+async fn invoke_host_with_receipt(
+    active: &ActiveProviders,
+    receipts: &mut Receipts,
+    target: LeaseTarget,
+    channel: Uuid,
+    request: Request,
+) -> CapabilityResult<Reply> {
+    if let Some(reply) = receipts.check(&request) {
+        return reply;
+    }
+    let reply = invoke_host(active, target, channel, request.clone()).await;
+    receipts.record(&request, &reply, &active.advertisement.limits);
+    reply
+}
+
+async fn invoke_host(
+    active: &ActiveProviders,
+    target: LeaseTarget,
+    channel: Uuid,
+    request: Request,
+) -> CapabilityResult<Reply> {
+    let Some(CapabilityProvider::Host(provider)) = active.provider(request.operation) else {
+        return Err(ErrorCode::CapabilityUnsupported);
+    };
+    let validator = request.success_validator();
+    let reply = timeout(
+        Deadlines::default().request,
+        provider.invoke(target, channel, request),
+    )
+    .await
+    .map_err(|_| ErrorCode::CapabilityDeadlineExceeded)??;
+    if serde_json::to_vec(&reply).map_or(true, |encoded| encoded.len() > wire::MAX_FRAME_BYTES) {
+        return Err(ErrorCode::CapabilityChannelLost);
+    }
+    match &reply {
+        Reply::Ok(value) if !validator(value) => Err(ErrorCode::CapabilityChannelLost),
+        Reply::Unknown | Reply::Error(contract::Error::Unknown) => {
+            Err(ErrorCode::CapabilityChannelLost)
+        }
+        _ => Ok(reply),
     }
 }
 

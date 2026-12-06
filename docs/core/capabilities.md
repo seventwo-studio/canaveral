@@ -384,12 +384,61 @@ client decision. The in-process hop returns `capability_remote` for a
 target assigned elsewhere when a usable lease clock is available. The
 current multi-voter clock restriction can refuse admission earlier.
 
-The daemon's default connector refuses with `capability_unavailable`.
-Hosted tests supply a connector to an ordinary child-process agent. The
-real VM transport, mesh hop, host adapters and SSH and VNC/RDP fallbacks
-remain to be built. Display, Input, Accessibility, Apps and Lifecycle return `capability_unsupported` through the same route family.
-Native VM acceptance is tracked separately from the hosted fixture.
+### Provider bindings
 
+The node connector supplies an ordered list of operation bindings for each
+lease target. A binding selects the guest agent or a `HostCapabilityProvider`.
+The connector can remove an operation even when a provider supports it.
+The daemon exposes the operations supported by their selected providers and
+reports the lowest shared limits among them. TCP stream bindings use the
+guest's Network offer. Lifecycle comes from the supervisor's separate
+Lifecycle binding. Operations without a bound provider return
+`capability_unsupported`.
+
+Host adapters provide an advertisement and implement typed calls. They
+run behind the same lease checks, request queue and response validation
+as agent calls. A channel with host operations shares one bounded set of
+ordered mutation receipts across its providers. A replay of the same
+mutation returns its receipt. A changed request using that number returns
+`conflict`. Adapters enforce the per-operation limits they advertise.
+
+The daemon's default connector refuses with `capability_unavailable`.
+Hosted fixtures exercise the guest and host routes with child processes.
+The real VM transport and power drivers, mesh hop, Display, Input,
+Accessibility, Apps and SSH and VNC/RDP fallbacks remain to be built.
+Native VM acceptance is tracked separately from the hosted fixtures.
+
+## Lifecycle
+
+Start, stop and restart use the ordinary capability PUT route with empty
+arguments and an `Operation-Id` UUID. Omit the ordered mutation number.
+The node records the intent on the supervisor's private disk before
+dispatch. The same ID and operation recover the original result, even
+after daemon restart. A changed operation with the same ID returns
+`operation_conflict`. Rediscover the capability channel before retrying
+on a new connection. Snapshot and restore are reserved operations. The
+owner has yet to decide what a restore replaces and returns.
+
+A driver implements `LifecycleDriver` with a stable execution ID from the
+lease supervisor, a power observation, an effect call and an observation
+of a specified attempt. It must recheck the supplied `LifecycleAuthority`
+at the effect boundary and prevent delayed work from starting an ended
+lease. A definite observation carries the exact lease, execution and
+operation ID. A definite refusal proves the attempt has no pending
+effects. A missing or mismatched observation leaves the target on hold.
+The node keeps observing a held attempt and never dispatches it again.
+The effect deadline is 30 seconds. The version-1 per-lease ledger holds up
+to 128 receipts in 128 KiB. It stays with the supervisor through restarts
+and can be removed after confirmed lease destruction.
+
+The host drops the old agent channel before a new power effect. Pending
+calls, attached terminal sockets and Network streams end with
+`capability_channel_lost`. A successful restart presents a new positive
+agent incarnation. The node only admits guest work after that agent
+attests through the private handshake. An ended lease or a preemption
+notice blocks new effects. Stop retains the lease and its capacity
+reservation. The ordinary lease teardown still owns destruction and
+releases capacity.
 
 ## Network
 

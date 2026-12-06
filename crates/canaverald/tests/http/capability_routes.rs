@@ -1,4 +1,9 @@
 use super::*;
+
+#[path = "capability_routes/lifecycle.rs"]
+mod lifecycle;
+#[path = "capability_routes/providers.rs"]
+mod providers;
 use canaveral_agent_protocol as wire;
 use canaveral_capability::{self as cap, conformance};
 use canaverald::{
@@ -480,10 +485,24 @@ fn process(program: &str, args: &[&str]) -> cap::Process {
 
 #[tokio::test]
 async fn api_conformance_against_child_agent() {
+    api_conformance(false).await;
+}
+
+#[tokio::test]
+async fn api_conformance_against_host_provider() {
+    api_conformance(true).await;
+}
+
+async fn api_conformance(host: bool) {
     let f = Fixture::build().await;
     seed_ephemeral_matrix(&f, "submitEphemeral").await;
     let root = tempfile::tempdir().unwrap();
     let (connector, mut exits) = connector(root.path());
+    let connector: Arc<dyn TargetConnector> = if host {
+        providers::HostConnector::new(connector)
+    } else {
+        connector
+    };
     let server = start(f.s.clone(), f.node, connector, ChangeSignal::default()).await;
 
     let (path, _) = reserve(&f, 990, 991, 1).await;
@@ -1005,6 +1024,15 @@ enum End {
 
 #[tokio::test]
 async fn in_flight_streams_end_on_release_expiry_and_preemption() {
+    inflight_revocations(false).await;
+}
+
+#[tokio::test]
+async fn host_in_flight_streams_end_on_release_expiry_and_preemption() {
+    inflight_revocations(true).await;
+}
+
+async fn inflight_revocations(host: bool) {
     for (index, end) in [
         End::Release,
         End::Expire,
@@ -1023,18 +1051,17 @@ async fn in_flight_streams_end_on_release_expiry_and_preemption() {
         let (requested, mut requests) = mpsc::unbounded_channel();
         let changes = ChangeSignal::default();
         let tasks = Arc::new(Mutex::new(Vec::new()));
-        let mut server = start(
-            f.s.clone(),
-            f.node,
+        let connector: Arc<dyn TargetConnector> = if host {
+            providers::blocked(ready, requested, tasks.clone())
+        } else {
             Arc::new(FixturePeer {
                 ready,
                 requested,
                 oversized: None,
                 tasks: tasks.clone(),
-            }),
-            changes.clone(),
-        )
-        .await;
+            })
+        };
+        let mut server = start(f.s.clone(), f.node, connector, changes.clone()).await;
         let key = claim(&server, &f, &base).await;
         let advertisement = target(&server, &base, &key).await;
         assert_eq!(
@@ -1410,13 +1437,13 @@ async fn claim_commit_order(order: &[usize]) {
 
     let key = key.unwrap();
     let server = &servers[0];
-    let before = target(&server, &path, &key).await;
+    let before = target(server, &path, &key).await;
     server
         .send_id(Method::PUT, &issue, &owner, None, None, operation)
         .await
         .code(ErrorCode::LeaseKeyAlreadyIssued);
     assert_eq!(store.issued.load(SeqCst), 1);
-    let after = target(&server, &path, &key).await;
+    let after = target(server, &path, &key).await;
     assert_eq!(before.channel, after.channel);
     for server in servers {
         timeout(WAIT, server.stop()).await.unwrap();

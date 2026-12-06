@@ -1133,11 +1133,15 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         QueryKind::LeaseKeyPrevious { scope } => {
             View::LeaseKeyPrevious(lease_key::previous(reader, identity, scope)?)
         }
-        QueryKind::LeaseTarget { scope, verifier } => {
+        QueryKind::LeaseTarget { scope, verifier }
+        | QueryKind::LifecycleLeaseTarget { scope, verifier } => {
             if !matches!(identity, Identity::Internal) {
                 return Err(ErrorCode::NotFound.into());
             }
-            View::LeaseTarget(lease_key::check_key(reader, at, scope, verifier)?)
+            let lifecycle = matches!(query.kind, QueryKind::LifecycleLeaseTarget { .. });
+            View::LeaseTarget(lease_key::check_key(
+                reader, at, scope, verifier, lifecycle,
+            )?)
         }
         QueryKind::EphemeralPolicy(scope) => ephemeral::read_policy(reader, identity, scope)?,
         QueryKind::EphemeralQueue => {
