@@ -73,8 +73,25 @@ pub struct MacosAdapter {
     _lock: File,
 }
 
+fn lock_owner(path: &std::path::Path, underlay: &str) -> io::Result<File> {
+    let lock = system::network_step("open mesh owner lock", underlay, path.display(), || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+    })?;
+    system::network_step("acquire mesh owner lock", underlay, path.display(), || {
+        lock.try_lock().map_err(io::Error::from)
+    })?;
+    Ok(lock)
+}
+
 impl MacosAdapter {
-    /// Acquire ownership without enabling the gate or touching any tunnel.
+    /// Acquire ownership until drop, without enabling the gate or touching any tunnel.
     pub fn open(config: MacosConfig, clock: MacosClock) -> io::Result<Self> {
         if config.overlay_prefixes.is_empty()
             || config.overlay_prefixes.len() > 2
@@ -91,19 +108,21 @@ impl MacosAdapter {
         if config.underlay.starts_with("utun") {
             return Err(invalid("the mesh underlay cannot be a utun interface"));
         }
-        let underlay = system::interface_index(&underlay)?;
+        let underlay = system::network_step("if_nametoindex", &config.underlay, "-", || {
+            system::interface_index(&underlay)
+        })?;
         let owner = format!("{}-{}", config.scope.installation, config.node);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(config.runtime.join(format!("{owner}.lock")))?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock = lock_owner(
+            &config.runtime.join(format!("{owner}.lock")),
+            &config.underlay,
+        )?;
         let record = config.runtime.join(format!("{owner}.utun"));
-        let routing = RefCell::new(RoutingSocket::open()?);
+        let routing = RefCell::new(system::network_step(
+            "open PF_ROUTE",
+            &config.underlay,
+            "-",
+            RoutingSocket::open,
+        )?);
         Ok(Self {
             config,
             clock,
@@ -566,3 +585,21 @@ impl Adapter for MacosAdapter {
 
 #[cfg(all(test, feature = "macos-wire-tests"))]
 mod qualification;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_lock_excludes_a_second_open_until_drop() {
+        let runtime = tempfile::tempdir().unwrap();
+        let path = runtime.path().join("node.lock");
+        let owner = lock_owner(&path, "lo0").unwrap();
+        let held = lock_owner(&path, "lo0").unwrap_err();
+        assert_eq!(held.kind(), io::ErrorKind::WouldBlock);
+        assert!(held.to_string().contains("acquire mesh owner lock"));
+
+        drop(owner);
+        let _replacement = lock_owner(&path, "lo0").unwrap();
+    }
+}

@@ -516,8 +516,11 @@ fn macos_wire_fixture() {
     grant(&mut b, 1, 60_000);
     delivery(&mut b, &destination, &source, false);
     drop(destination);
-    b.uninstall().unwrap();
-    b = configure(runtime.path().into(), clock, 2, 33, second);
+    b.uninstall().expect("uninstall node 2 before rotation");
+    // Uninstall removes the tunnel. Drop releases the installation/node lock.
+    drop(b);
+    println!("STEP node 2 old adapter dropped before rotation reopen");
+    let mut b = configure(runtime.path().into(), clock, 2, 33, second);
     apply(&mut b, 2, 1, 11, first);
     grant(&mut b, 2, 60_000);
     let destination = overlay_socket(&b, 2);

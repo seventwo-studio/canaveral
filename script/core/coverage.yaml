@@ -923,12 +923,14 @@ coverage:
       - mesh-macos-operation:MacosAdapter.interface_name
       - mesh-macos-operation:MacosAdapter.uninstall
       - feature:macos-mesh-utun-ownership-and-crash-restart
+      - feature:macos-mesh-exclusive-owner-lock-until-drop
       - feature:macos-mesh-persistent-overlay-reject-route
       - feature:macos-mesh-scoped-fixture-route
     checks:
       - job: core/macos-mesh-wire
         tests:
           - canaveral_mesh::macos::native::qualification::macos_wire_fixture
+          - canaveral_mesh::macos::native::tests::owner_lock_excludes_a_second_open_until_drop
           - canaveral_mesh::macos::system::tests::scoped_host_route_uses_a_local_ip_gateway_and_explicit_interface_address
   - capabilities:
       - mesh-macos-operation:MacosAdapter.install
