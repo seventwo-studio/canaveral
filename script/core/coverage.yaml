@@ -15,6 +15,7 @@ coverage:
       - feature:lab_macos_restore_clone
       - feature:lab_macos_split_budget
       - feature:lab_macos_split_disk_guard
+      - feature:lab_macos_host_capacity
     checks:
       - job: core/lab
         tests:
@@ -32,6 +33,7 @@ coverage:
           - "lab::macOS restore staging requires Mac and refuses to replace a destination"
           - "lab::macOS split budget reserves the internal IPSW copy and the external floor"
           - "lab::macOS split disk guard checks both volumes even when the internal check fails"
+          - "lab::macOS host budget reserves each guest and enforces the load bound"
   - capabilities:
       - api:getInstallation
       - api:editInstallation

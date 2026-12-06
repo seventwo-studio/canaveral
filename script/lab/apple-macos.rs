@@ -67,22 +67,6 @@ fn hash(path: PathBuf) -> Result<[u8; 32]> {
     Ok(digest)
 }
 
-fn capacity() -> Result<()> {
-    let output = Command::new("/usr/bin/memory_pressure")
-        .arg("-Q")
-        .output()?;
-    let text = std::str::from_utf8(&output.stdout)?;
-    let free = text.lines().find_map(|line| {
-        line.strip_prefix("System-wide memory free percentage: ")
-            .and_then(|value| value.strip_suffix('%'))
-            .and_then(|value| value.parse::<u32>().ok())
-    });
-    if !output.status.success() || !free.is_some_and(|percentage| percentage >= 60) {
-        return Err("macOS guest admission requires 60% free memory".into());
-    }
-    Ok(())
-}
-
 fn observed(driver: &dyn Driver, instance: &InstanceHandle, expected: VmState) -> Result<()> {
     let actual = driver.observe(instance)?.state;
     println!("Driver observation: {actual:?}");
@@ -113,6 +97,16 @@ fn stop_failed_run(driver: &dyn Driver, run: &RunRef) -> Result<()> {
 }
 
 impl Trial {
+    fn capacity(&self, guests: &str) -> Result<()> {
+        let status = Command::new(self.disk_probe.with_file_name("apple-host"))
+            .args(["sample", guests])
+            .status()?;
+        if !status.success() {
+            return Err("macOS guest admission failed the host memory or load gate".into());
+        }
+        Ok(())
+    }
+
     fn external_root(&self) -> Result<Option<PathBuf>> {
         match fs::read_to_string(self.work.join("external-path")) {
             Ok(path) => Ok(Some(path.trim().into())),
@@ -186,8 +180,10 @@ impl Trial {
         let owner: Owner = serde_json::from_reader(io::stdin().lock())?;
         let apple = self.open(&self.root, owner.installation)?;
         let driver = apple.for_supervisor(&owner.token);
-        capacity()?;
+        self.capacity("1")?;
+        println!("Preparing and verifying the pinned restore.");
         let guest = driver.prepare(owner.workload, &self.spec()?)?;
+        println!("Restore prepared. Configuring the first guest.");
         let run = driver.start_paused(&guest.instance)?;
         let directory = self.root.join(owner.workload.to_string());
         self.record_pid(&directory)?;
@@ -368,13 +364,13 @@ impl Trial {
         }
         let second_guest = second.prepare(Uuid::new_v4(), &spec)?;
         let third_guest = third.prepare(Uuid::new_v4(), &spec)?;
-        capacity()?;
+        self.capacity("2")?;
         self.sample_disk()?;
         let first = installed.start_paused(first)?;
         let mut second_run = None;
         let result: Result<()> = (|| {
             self.record_pid(&self.root.join(first.instance.id.to_string()))?;
-            capacity()?;
+            self.capacity("1")?;
             self.sample_disk()?;
             let next = second.start_paused(&second_guest.instance)?;
             second_run = Some(next.clone());
@@ -498,7 +494,7 @@ impl Trial {
             Ok((disk.dev(), disk.ino(), aux.dev(), aux.ino(), identity))
         };
         let before = material()?;
-        capacity()?;
+        self.capacity("1")?;
         let restart = driver.start_paused(&ready.run.instance)?;
         let result: Result<()> = (|| {
             self.record_pid(&directory)?;

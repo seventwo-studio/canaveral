@@ -240,6 +240,20 @@ test('macOS split budget reserves the internal IPSW copy and the external floor'
   assert.match(plan('94202066', '147849215').stderr, /split disk budget/);
 });
 
+test('macOS host budget reserves each guest and enforces the load bound', () => {
+  const host = fileURLToPath(new URL('./apple-host', import.meta.url));
+  const budget = (free, load, guests) => spawnSync(host, [
+    'budget', '34359738368', free, load, guests,
+  ], { encoding: 'utf8' });
+  const atFloor = budget('90', '11.99', '2');
+  assert.equal(atFloor.status, 0, atFloor.stderr);
+  assert.match(atFloor.stdout, /Projected after 2 guest\(s\) at 8 GiB: 40\.00%/);
+  assert.equal(budget('89', '11.99', '2').status, 1);
+  assert.equal(budget('89', '11.99', '1').status, 0);
+  assert.equal(budget('90', '12', '2').status, 1);
+  assert.equal(budget('90', 'unknown', '2').status, 2);
+});
+
 test('macOS split disk guard checks both volumes even when the internal check fails', (t) => {
   const root = mkdtempSync('/tmp/cnv-split-disk-test.');
   t.after(() => rmSync(root, { recursive: true, force: true }));

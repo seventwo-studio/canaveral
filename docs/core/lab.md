@@ -156,9 +156,16 @@ runtime and retained disk on the same APFS volume. The harness requires
 a successful same-volume `clonefile` for the staging copy. Use a driver
 whose signed helper reports `clone-only` from `--restore-staging-policy`
 and requires a successful clone in its own restore staging paths.
-Clone refusal stops the rehearsal. Each guest is capped at 8 GiB, with
-60% free memory required before admission. Run one Mac-native rehearsal
-at a time with the Lima guests stopped.
+Clone refusal stops the rehearsal. Run one rehearsal at a time with no
+other macOS guest running. Preflight records the name, CPU count and
+memory allocation of active Lima Linux guests without changing them.
+It refuses a VM it cannot identify as a Lima Linux guest. Reserve 8 GiB
+per planned guest, up to two, and require at least 40% projected free
+memory and a one-minute load below 12. On a memory or load miss, sample
+again each minute for up to 15 minutes.
+
+The macOS runner uses an optimized build because the driver verifies the
+full IPSW for each admission.
 
 Set `CNV_APPLE_MACOS_WORK_ROOT` to an external scratch directory containing
 the public IPSW, and optionally `CNV_APPLE_MACOS_BUILD_ROOT` to a separate

@@ -148,11 +148,10 @@ check_capacity() {
       available=$(LC_ALL=C df -Pk "$external" | awk 'NR == 2 { print $4 }')
       [[ $available =~ ^[0-9]+$ && $available -ge $(macos_external_required_kib) ]] || fail 'macOS rehearsal does not fit the external disk budget'
     fi
-    local memory
-    memory=$(memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
-    [[ $memory =~ ^[0-9]+$ && $memory -ge 60 ]] || fail 'macOS rehearsal requires at least 60% free memory'
-    if pgrep -x limactl >/dev/null || pgrep -x qemu-system-aarch64 >/dev/null || pgrep -x qemu-system-x86_64 >/dev/null; then
-      fail 'stop Lima before the macOS rehearsal'
+    if $fetch_restore; then
+      local memory
+      memory=$(memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
+      [[ $memory =~ ^[0-9]+$ && $memory -ge 60 ]] || fail 'restore fetch requires at least 60% free memory'
     fi
   else
     available=$(df -Pk / | awk 'NR == 2 { print $4 }')
@@ -161,7 +160,27 @@ check_capacity() {
   pressure=$(sysctl -n kern.memorystatus_vm_pressure_level)
   [[ $pressure == 1 ]] || fail 'macOS memory pressure is not normal'
 }
+macos_wait_budget=900
+check_macos_host() {
+  local log=$1 deadline=$((SECONDS + macos_wait_budget)) status delay
+  while true; do
+    date -u '+%FT%TZ' >> "$log"
+    "$script_dir/apple-host" inventory >> "$log" 2>&1 || fail 'another macOS guest or an unidentified VM is active, or host inventory failed'
+    status=0
+    "$script_dir/apple-host" sample 2 >> "$log" 2>&1 || status=$?
+    if [[ $status == 0 ]]; then
+      macos_wait_budget=$((deadline > SECONDS ? deadline - SECONDS : 0))
+      return
+    fi
+    [[ $status == 1 ]] || fail 'cannot read host memory or load'
+    delay=$((deadline - SECONDS))
+    (( delay > 0 )) || fail 'macOS memory or load gate did not pass within 15 minutes'
+    if (( delay > 60 )); then delay=60; fi
+    sleep "$delay"
+  done
+}
 preflight | tee "$evidence/preflight.log"
+if [[ -n $restore ]]; then check_macos_host "$evidence/preflight.log"; fi
 check_capacity
 
 if [[ -n $external ]]; then
@@ -323,6 +342,13 @@ CHECKSUM
 fi
 
 export CARGO_TARGET_DIR="$build_work/target" CARGO_BUILD_JOBS=2
+cargo_profile=dev
+runner_profile=debug
+if [[ -n $restore ]]; then
+  # The native driver rehashes the full IPSW for each admission.
+  cargo_profile=release
+  runner_profile=release
+fi
 (
   set -e
   cd "$work/source"
@@ -340,7 +366,7 @@ export CARGO_TARGET_DIR="$build_work/target" CARGO_BUILD_JOBS=2
   else
     cp "$script_dir/apple-rehearsal.rs" crates/canaveral-vm/examples/lab_apple_rehearsal.rs
   fi
-  cargo build --locked -p canaveral-vm --example lab_apple_rehearsal
+  cargo build --locked --profile "$cargo_profile" -p canaveral-vm --example lab_apple_rehearsal
   date -u '+end %FT%TZ'
 ) > "$evidence/build.log" 2>&1
 
@@ -361,13 +387,9 @@ fi
 printf '%s\n' 'Verified development signature and virtualization entitlement.' > "$evidence/signing.log"
 
 if [[ -n $restore && ${CNV_APPLE_INIT_MACOS_SLOTS:-} == 1 ]]; then
-  check_capacity
-  processes=$(ps -axo comm=) || fail 'cannot inventory local processes for slot journal provisioning'
-  if awk '/(^|\/)(CanaveralVMHelper|Virtualization\.VirtualMachine|com\.apple\.Virtualization\.VirtualMachine)$/ { found=1 } END { exit !found }' <<< "$processes"; then
-    fail 'account for all macOS guests and disk writers before provisioning the empty journal'
-  fi
-  "$helper" --macos-init-empty-slots || fail 'slot journal provisioning refused'
-  printf '%s\n' 'Provisioned the empty account slot journal with the signed helper.' > "$evidence/slots.log"
+  provision_slots=true
+else
+  provision_slots=false
 fi
 
 if [[ ${modes[0]} != control && -z $restore ]]; then
@@ -405,7 +427,7 @@ GUEST
 ) > "$evidence/vsock-image.log" 2>&1
 fi
 
-runner="$CARGO_TARGET_DIR/debug/examples/lab_apple_rehearsal"
+runner="$CARGO_TARGET_DIR/$runner_profile/examples/lab_apple_rehearsal"
 if [[ -n $external ]]; then
   cp "$runner" "$work/lab_apple_rehearsal"
   runner="$work/lab_apple_rehearsal"
@@ -445,7 +467,12 @@ for mode in "${modes[@]}"; do
   case_evidence="$evidence/$mode"
   mkdir "$case_evidence"
   preflight > "$case_evidence/launch-preflight.log"
+  if [[ $mode == macos ]]; then check_macos_host "$case_evidence/launch-preflight.log"; fi
   check_capacity
+  if $provision_slots; then
+    "$helper" --macos-init-empty-slots || fail 'slot journal provisioning refused'
+    printf '%s\n' 'Provisioned the empty account slot journal with the signed helper.' > "$evidence/slots.log"
+  fi
   state=$(mktemp -d /tmp/cnv-apple.XXXXXXXX)
   state=$(cd "$state" && pwd -P)
   case_result=0
