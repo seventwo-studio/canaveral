@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useContext } from "react";
 import { validatedFetch } from "../../../sdk/typescript/test/contract";
 import type { FakeReply, ValidatedRequest } from "../../../sdk/typescript/test/contract";
-import { account, audit, candidate, defaults, diagnostics, grant, id, installation, issue, joinMaterial, joinToken, key, listedOrganisation, me, node, nodeUsage, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
+import { account, audit, candidate, controlSet, defaults, diagnostics, grant, id, installation, issue, joinMaterial, joinToken, key, listedOrganisation, me, node, nodeUsage, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
 import { sockets } from "../../../sdk/typescript/test/socket";
 import { App } from "./app";
 import { CredentialConfirmation, ShowCredential } from "./components/credential";
@@ -47,10 +47,14 @@ function baseline(call: ValidatedRequest): FakeReply {
   }
 }
 
-function workspace(handler: (call: ValidatedRequest) => FakeReply | Promise<FakeReply> = baseline) {
+function workspace(handler: (call: ValidatedRequest) => FakeReply | Promise<FakeReply> = baseline,
+  rawResponse?: (url: string, method: string | undefined) => Response | undefined) {
   const validated = validatedFetch(handler);
   const fake = sockets();
-  const client = new CanaveralClient({ fetch: validated.fetch, socket: fake.factory });
+  const client = new CanaveralClient({
+    fetch: async (url, init) => rawResponse?.(String(url), init?.method) ?? validated.fetch(url, init),
+    socket: fake.factory,
+  });
   const user = userEvent.setup();
   render(<App client={client} />);
   const button = (name: string) => screen.getByRole("button", { name });
@@ -808,6 +812,7 @@ it("reloads conflicting node configuration, edits its roles and budgets, and exp
     return baseline(call);
   });
   await user.click(await screen.findByRole("button", { name: "Edit node configuration" }));
+  await user.click(screen.getByLabelText("Vm", { exact: true }));
   await user.click(dialogButton("Save configuration"));
   await user.click(await within(await screen.findByRole("dialog")).findByRole("button", { name: "Reload" }));
   await waitFor(() => expect(validated.calls.filter(call => call.operation === "getNode")).toHaveLength(2));
@@ -1012,7 +1017,6 @@ it.each([
 
 it.each([
   ["nodes/" + node.id, "getNode", 404, "not_found"],
-  ["node-defaults", "getNodeDefaults", 404, "not_found"],
   ["join-tokens", "listJoinTokens", 503, "unavailable"],
 ] as const)("shows denied or failed cluster reads at %s", async (path, operation, status, code) => {
   history.replaceState(null, "", "/installation/" + path);
@@ -1022,14 +1026,14 @@ it.each([
   validated.assertValid();
 });
 
-it.each(["nodes", "nodes/" + node.id, "node-defaults", "join-tokens", "placement"])
+it.each(["nodes", "nodes/" + node.id, "node-defaults", "control-set", "join-tokens", "placement"])
   ("keeps cluster data and requests out of tenant view %s", async path => {
     history.replaceState(null, "", "/installation/" + path);
     const { validated } = workspace(call => call.operation === "getMe" ? ok({ ...me, account: { ...account, operator: false } }) : baseline(call));
     expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
     expect(screen.queryByRole("navigation", { name: "Cluster" })).toBeNull();
     expect(screen.queryByText(node.id)).toBeNull();
-    expect(validated.calls.some(call => /Node|JoinToken|JoinMaterial|Placement/.test(call.operation))).toBe(false);
+    expect(validated.calls.some(call => /Node|JoinToken|JoinMaterial|Placement|ControlSet/.test(call.operation))).toBe(false);
     validated.assertValid();
   });
 
@@ -1179,3 +1183,177 @@ it("renders 1000 paginated nodes within the inventory time budget", async () => 
   if (process.env.CANAVERAL_INVENTORY_TIMING) console.info("1000-node inventory rendered in %d ms", Math.round(elapsed));
   validated.assertValid();
 }, 10_000);
+
+it("shows control set confirmations and pending intents and refreshes the report", async () => {
+  history.replaceState(null, "", "/installation/control-set");
+  const joint = {
+    ...controlSet, current: { ...controlSet.current, voterSets: [[id(2)], [id(2), id(19)]] },
+    pending: { ...controlSet.pending, kind: "transition_voters" as const, jointRevision: controlSet.pending.expectedRevision },
+  };
+  let report: Schemas["ControlSetReport"] = joint;
+  const { user, button, validated } = workspace(call => call.operation === "getControlSet" ? ok(report) : baseline(call));
+  const voters = within(await screen.findByRole("region", { name: "Current voter set" }));
+  expect(voters.getByText(/^Epoch 1$/)).toBeTruthy();
+  expect(voters.getByText("Voter set 2")).toBeTruthy();
+  expect(voters.getByText(id(19))).toBeTruthy();
+  const awaiting = within(screen.getByRole("region", { name: "Awaiting confirmation" }));
+  expect(awaiting.getByText(id(14))).toBeTruthy();
+  expect(awaiting.getByText("No confirmation recorded.")).toBeTruthy();
+  await user.click(awaiting.getByText("Last confirmed voter set"));
+  expect(awaiting.getByText(id(16))).toBeTruthy();
+  const pending = within(screen.getByRole("region", { name: "Pending membership change" }));
+  expect(pending.getByText("Transition voters")).toBeTruthy();
+  expect(pending.getByText(controlSet.pending.operationId)).toBeTruthy();
+  expect(pending.getByRole("region", { name: "Joint revision" })).toBeTruthy();
+
+  report = { ...controlSet, awaitingConfirmation: [], pending: null };
+  await user.click(button("Refresh control set"));
+  expect(await screen.findByText("No enrolled hosts are awaiting confirmation.")).toBeTruthy();
+  expect(screen.getByText("No pending membership change.")).toBeTruthy();
+  validated.assertValid();
+});
+
+it("clears the control set on watch denial and discards a late refresh", async () => {
+  history.replaceState(null, "", "/installation/control-set");
+  let reads = 0;
+  let finish!: (value: FakeReply) => void;
+  const refresh = new Promise<FakeReply>(resolve => { finish = resolve; });
+  const { user, button, connections, validated } = workspace(call => call.operation === "getControlSet"
+    ? ++reads === 1 ? ok(controlSet) : refresh : baseline(call));
+  expect(await screen.findByText(controlSet.pending.operationId)).toBeTruthy();
+  await user.click(button("Refresh control set"));
+  await waitFor(() => expect(reads).toBe(2));
+  act(() => connections.at(-1)!.socket.refuse(4403));
+  expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
+  await act(async () => { finish(ok(controlSet)); await refresh; });
+  expect(screen.queryByText(controlSet.pending.operationId)).toBeNull();
+  expect(screen.queryByRole("link", { name: "Control set" })).toBeNull();
+  validated.assertValid();
+});
+
+it("clears token metadata when join material conceals lost operator access", async () => {
+  history.replaceState(null, "", "/installation/join-tokens");
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listJoinTokens") return ok(page([joinToken], null));
+    if (call.operation === "getJoinMaterial") return issue(404, "not_found");
+    return baseline(call);
+  });
+  expect(await screen.findByText(joinToken.name)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Create join token" }));
+  await user.click(dialogButton("Create join token"));
+  expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
+  expect(screen.queryByText(joinToken.name)).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(validated.calls.some(call => call.operation === "createJoinToken")).toBe(false);
+  validated.assertValid();
+});
+
+it.each([
+  ["node-defaults", "getNodeDefaults"], ["join-tokens", "listJoinTokens"], ["control-set", "getControlSet"],
+] as const)("treats a concealed %s report as loss of access", async (path, operation) => {
+  history.replaceState(null, "", "/installation/" + path);
+  const { validated } = workspace(call => call.operation === operation ? issue(404, "not_found") : baseline(call));
+  expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
+  expect(screen.queryByRole("navigation", { name: "Cluster" })).toBeNull();
+  validated.assertValid();
+});
+
+it("checks the account before rendering a concealed node usage error", async () => {
+  history.replaceState(null, "", "/installation/nodes/" + node.id);
+  let reads = 0;
+  let finish!: (value: FakeReply) => void;
+  const accountRefresh = new Promise<FakeReply>(resolve => { finish = resolve; });
+  const { validated } = workspace(call => {
+    if (call.operation === "getMe") return ++reads === 1 ? ok(me) : accountRefresh;
+    if (call.operation === "getNode") return ok(node);
+    if (call.operation === "getNodeUsage") return issue(404, "not_found");
+    return baseline(call);
+  });
+  await waitFor(() => expect(reads).toBe(2));
+  expect(screen.queryByRole("alert")).toBeNull();
+  finish(ok({ ...me, account: { ...account, operator: false } }));
+  expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
+  expect(screen.queryByRole("region", { name: "Capacity usage" })).toBeNull();
+  validated.assertValid();
+});
+
+it("checks the account after a concealed revoke before showing the error", async () => {
+  history.replaceState(null, "", "/installation/join-tokens");
+  let reads = 0;
+  let finish!: (value: FakeReply) => void;
+  const accountRefresh = new Promise<FakeReply>(resolve => { finish = resolve; });
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "getMe") return ++reads === 1 ? ok(me) : accountRefresh;
+    if (call.operation === "listJoinTokens") return ok(page([joinToken], null));
+    if (call.operation === "revokeJoinToken") return issue(404, "not_found");
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Revoke join token" }));
+  await user.click(dialogButton("Revoke join token"));
+  await waitFor(() => expect(reads).toBe(2));
+  expect(screen.queryByRole("alert")).toBeNull();
+  finish(ok({ ...me, account: { ...account, operator: false } }));
+  expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
+  expect(screen.queryByText(joinToken.name)).toBeNull();
+  validated.assertValid();
+});
+
+it("keeps a committed tenant invitation open after the operator role is lost", async () => {
+  history.replaceState(null, "", "/organisations/" + organisation.id);
+  let operator = true;
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "getMe") return ok({ ...me, account: { ...account, operator } });
+    if (call.operation === "createOrganisationMember") return created({
+      ...orgMember, id: call.params.organisationMemberId, role: "member", accountId: null, displayName: null,
+    });
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Create invitation" }));
+  await user.selectOptions(screen.getByLabelText("Role"), "member");
+  await user.click(dialogButton("Create invitation"));
+  const text = await screen.findByText(/^cnv_setup_/);
+  const secret = text.textContent;
+  operator = false;
+  fireEvent(window, new Event("focus"));
+  await waitFor(() => expect(validated.calls.filter(call => call.operation === "getMe").length).toBeGreaterThan(1));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Installation", hidden: true })).toBeNull());
+  expect(screen.getByText(/^cnv_setup_/).textContent === secret).toBe(true);
+  await user.click(dialogButton("Copy credential"));
+  expect(await navigator.clipboard.readText() === secret).toBe(true);
+  await navigator.clipboard.writeText("");
+  await user.click(dialogButton("I have copied it"));
+  expect(screen.queryByText(/^cnv_setup_/)).toBeNull();
+  validated.assertValid();
+});
+
+it.each(["node", "defaults"] as const)("blocks a %s configuration write after projecting unknown fields", async resource => {
+  const isNode = resource === "node";
+  const path = isNode ? "/nodes/" + node.id : "/installation/node-defaults";
+  history.replaceState(null, "", isNode ? "/installation" + path : path);
+  const futureBudgets = { ...defaults.budgets, failoverReserve: { ...defaults.budgets.ephemeral, acceleratorUnits: 1 } };
+  const future = isNode ? { ...node, cluster: { ...node.cluster, budgets: futureBudgets } }
+    : { ...defaults, budgets: futureBudgets };
+  const { user, dialogButton, validated } = workspace(baseline, (url, method) =>
+    method === "GET" && new URL(url).pathname === "/api/v1" + path ? Response.json(future) : undefined);
+  await user.click(await screen.findByRole("button", { name: isNode ? "Edit node configuration" : "Edit node defaults" }));
+  await user.click(screen.getByLabelText("Vm", { exact: true }));
+  await user.click(dialogButton(isNode ? "Save configuration" : "Save defaults"));
+  expect(await screen.findByText(/configuration includes fields from a newer daemon/)).toBeTruthy();
+  expect(validated.calls.some(call => call.operation === (isNode ? "editNode" : "setNodeDefaults"))).toBe(false);
+  expect(screen.queryByText("acceleratorUnits")).toBeNull();
+  validated.assertValid();
+});
+
+it("patches only the changed top-level node configuration fields", async () => {
+  history.replaceState(null, "", "/installation/nodes/" + node.id);
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "getNode" || call.operation === "editNode") return ok(node);
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Edit node configuration" }));
+  await user.click(screen.getByLabelText("Vm", { exact: true }));
+  await user.click(dialogButton("Save configuration"));
+  await waitFor(() => expect(validated.calls.find(call => call.operation === "editNode")?.body)
+    .toEqual({ roles: { ...node.cluster.roles, host: ["vm"] } }));
+  validated.assertValid();
+});

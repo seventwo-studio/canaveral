@@ -3,7 +3,7 @@ import { OperatorAccess } from "./lib/operator-access";
 import { collectPages, UncertainMutationError } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { Building2, Menu, Server, UserRound } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Account, Auth, authFailure, Brand } from "./components/account";
 import { CredentialConfirmation } from "./components/credential";
 import { Installation } from "./components/installation";
@@ -134,6 +134,9 @@ export function App({ client }: { client: CanaveralClient }) {
   useEffect(() => { checkAccount(); }, [checkAccount]);
   const accountId = me?.account.id;
   const operatorSignal = operatorGate.current?.signal;
+  const operatorAccess = useMemo(() => operatorSignal && {
+    signal: operatorSignal, deny: denyOperator, checkAccount: loadAccount,
+  }, [operatorSignal, denyOperator, loadAccount]);
   useEffect(() => {
     if (!operatorSignal || !clusterSection || clusterSection === "nodes" || destination !== "installation") return;
     return client.watchResources({
@@ -254,7 +257,7 @@ export function App({ client }: { client: CanaveralClient }) {
     </div>
   </div>;
 
-  return <CredentialConfirmation key={me.account.id + "/" + me.account.operator} signal={operatorSignal}><div className="min-h-dvh text-ui md:grid md:grid-cols-[256px_minmax(0,1fr)]">
+  return <CredentialConfirmation key={me.account.id}><div className="min-h-dvh text-ui md:grid md:grid-cols-[256px_minmax(0,1fr)]">
     <a className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:bg-card focus:p-3" href="#main">Skip to content</a>
     <aside className="sticky top-0 hidden h-dvh flex-col gap-5 overflow-y-auto border-r bg-sidebar p-3 md:flex">
       <div className="px-2"><Brand /></div>{navigation}
@@ -275,13 +278,14 @@ export function App({ client }: { client: CanaveralClient }) {
       <main id="main" tabIndex={-1} className="mx-auto grid max-w-7xl gap-6 px-4 py-6 md:px-6">
         {!!error && <ViewError error={error} reload={checkAccount} />}
         {destination === "account" && <Account client={client} me={me} names={names} openOrganisation={openOrganisation} reload={loadAccount} />}
-        {destination === "installation" && (me.account.operator && operatorSignal ?
-          <OperatorAccess.Provider value={{ signal: operatorSignal, deny: denyOperator }}>
+        {destination === "installation" && (me.account.operator && operatorAccess ?
+          <OperatorAccess.Provider value={operatorAccess}>
+          <CredentialConfirmation signal={operatorAccess.signal}>
           {clusterSection ? <ClusterView key={nodeId ?? clusterSection} section={clusterSection} nodeId={nodeId}
             client={client} checkAccount={checkAccount} signedOut={handleSignedOut} /> :
             <><ClusterNavigation /><Installation key={operatorOrganisation ?? "installation"} client={client} organisationId={operatorOrganisation}
               checkAccount={checkAccount} signedOut={handleSignedOut} /></>}
-          </OperatorAccess.Provider> :
+          </CredentialConfirmation></OperatorAccess.Provider> :
           <Empty>Installation access requires the operator role.</Empty>)}
         {destination === "organisation" && (membership ?
           project && active === organisationId

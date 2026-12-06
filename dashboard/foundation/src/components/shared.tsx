@@ -2,7 +2,7 @@ import { ApiError, UncertainMutationError } from "@canaveral/sdk";
 import type { WatchState } from "@canaveral/sdk";
 import { Inbox } from "lucide-react";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { isForbidden, OperatorAccess } from "../lib/operator-access";
+import { OperatorAccess, resolveOperatorError } from "../lib/operator-access";
 import type { FormEvent, ReactNode, ComponentProps } from "react";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -149,7 +149,8 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; stale: boolean }>();
   const showCredential = useContext(ShowCredential);
-  const { signal: operatorSignal, deny } = useContext(OperatorAccess) ?? {};
+  const operator = useContext(OperatorAccess);
+  const operatorSignal = operator?.signal;
   const lifetime = useRef<AbortController | undefined>(undefined);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const reloadRef = useRef<HTMLButtonElement>(null);
@@ -213,7 +214,8 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
       changed();
     } catch (failure) {
       if (signal.aborted) return;
-      if (deny && isForbidden(failure)) { deny(); return; }
+      await resolveOperatorError(operator, failure);
+      if (signal.aborted) return;
       if (handleError?.(failure)) {
         close();
         return;

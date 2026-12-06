@@ -65,6 +65,10 @@ preview placement. Use the resource version for node, default and token
 mutations. Node changes use the installation watch. Join-token pages have
 no watch cursor.
 
+Use `getControlSet()` for the committed voter configuration, pending
+membership intent, and the last confirmed configuration for enrolled hosts
+still awaiting confirmation.
+
 Use `getNodeUsage({ nodeId })` for configured, reserved and free capacity
 from one ledger revision. Headroom is returned as a configured amount.
 
@@ -77,9 +81,11 @@ token metadata. Keep the token and offer only as long as needed for onboarding.
 ## Response compatibility
 
 [Clients and the API](../../docs/architecture.md#clients-and-the-api) defines
-OpenAPI as the SDK contract. The SDK validates received HTTP and watch payloads
-using rules generated from that contract. It drops additive object fields
-while checking required fields, known values and response statuses. An
+OpenAPI as the SDK contract. The SDK's response policy is to discard additive
+object fields, expose only known fields, and reject malformed known values.
+`ApiResponse.hasUnknownFields` records when projection occurred. When editing,
+send only the fields the user changed. If a route requires a replacement built
+from a read, refuse the write when that response projected unknown fields. An
 invalid HTTP payload reports `InvalidResponseError`. For a mutation that
 may have committed, `UncertainMutationError.validationError` carries the
 validation failure and the usual safe-replay path applies.

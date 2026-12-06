@@ -15,6 +15,11 @@ export const routes = {
     "path": "/installation/diagnostics",
     "query": []
   },
+  "getControlSet": {
+    "method": "GET",
+    "path": "/installation/control-set",
+    "query": []
+  },
   "explainPlacement": {
     "method": "GET",
     "path": "/placement",

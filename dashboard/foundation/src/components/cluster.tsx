@@ -1,7 +1,7 @@
 import { ApiError, collectPages, composeJoinString, generateCredential } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { useContext, useEffect, useRef, useState } from "react";
-import { isForbidden, OperatorAccess } from "../lib/operator-access";
+import { OperatorAccess, resolveOperatorError } from "../lib/operator-access";
 import type { FormEvent } from "react";
 import { useLiveView } from "../lib/live";
 import { DateTime, enumLabel } from "./presentation";
@@ -9,7 +9,8 @@ import { Connection, Details, Empty, Field, InputError, intent, Loading, Mutatio
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 
-const sections = { nodes: "Nodes", "node-defaults": "Node defaults", "join-tokens": "Join tokens", placement: "Placement explanation" } as const;
+const sections = { nodes: "Nodes", "node-defaults": "Node defaults", "control-set": "Control set",
+  "join-tokens": "Join tokens", placement: "Placement explanation" } as const;
 export type ClusterSection = keyof typeof sections;
 
 export function isClusterSection(value: string): value is ClusterSection {
@@ -73,11 +74,25 @@ function ConfigurationFields({ roles: current, budgets }: { roles: Roles; budget
   </>;
 }
 
-function readConfiguration(form: FormData, current: Budgets) {
+function readConfiguration(form: FormData, current: Budgets, hasUnknownFields?: true) {
+  if (hasUnknownFields) throw new InputError("This configuration includes fields from a newer daemon. Update the dashboard before saving changes.");
   return {
     roles: { control: form.has("control"), host: roles.filter(role => form.getAll("host").includes(role)) },
     budgets: { ...current, permanent: readAmounts(form, "permanent"), ephemeral: readAmounts(form, "ephemeral"), headroom: readAmounts(form, "headroom") },
   };
+}
+
+function nodeConfigurationPatch(form: FormData, node: Schemas["Node"], hasUnknownFields?: true): Schemas["NodePatch"] {
+  const { roles: currentRoles, budgets: currentBudgets } = node.cluster;
+  const { roles, budgets } = readConfiguration(form, currentBudgets, hasUnknownFields);
+  const patch: Schemas["NodePatch"] = {};
+  if (roles.control !== currentRoles.control || roles.host.length !== currentRoles.host.length
+      || roles.host.some(role => !currentRoles.host.includes(role))) patch.roles = roles;
+  // The daemon replaces any supplied roles or budgets object under If-Match.
+  if ((["permanent", "ephemeral", "headroom"] as const).some(bucket =>
+    dimensions.some(key => budgets[bucket][key] !== currentBudgets[bucket][key]))) patch.budgets = budgets;
+  if (!patch.roles && !patch.budgets) throw new InputError("Change a role or budget before saving.");
+  return patch;
 }
 
 function RoleSummary({ value }: { value: Roles }) {
@@ -117,21 +132,21 @@ function Nodes({ client, nodeId, checkAccount, signedOut }: ReadProps & { nodeId
   const view = useLiveView(client, { scope: "installation" }, async signal => {
     if (!nodeId) {
       const { items, watchCursor } = await collectPages(cursor => client.listNodes({ cursor, signal }));
-      return { data: items, cursor: watchCursor };
+      return { data: { items, hasUnknownFields: undefined }, cursor: watchCursor };
     }
     const listed = await client.listNodes({ limit: 1, signal });
     const node = await client.getNode({ nodeId, signal });
-    return { data: [node.data], cursor: listed.data.watchCursor };
+    return { data: { items: [node.data], hasUnknownFields: node.hasUnknownFields }, cursor: listed.data.watchCursor };
   }, checkAccount, signedOut);
-  const title = nodeId ? view.data?.[0]?.name ?? "Node details" : "Nodes";
+  const title = nodeId ? view.data?.items[0]?.name ?? "Node details" : "Nodes";
   if (nodeId && resourceUnavailable(view.error)) return <NotAvailable kind="Node" href="/installation/nodes" backLabel="Back to nodes" />;
   return <>
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h2 className="text-xl font-semibold">{title}</h2><Connection state={view.connection} />
     </div>
     {view.error ? <ViewError error={view.error} reload={view.reload} /> : !view.data && <Loading />}
-    {view.data?.length === 0 && <Empty>No nodes have reported inventory yet.</Empty>}
-    {view.data?.map(node => <section key={node.id} className="grid gap-3 rounded-sm border p-4">
+    {view.data?.items.length === 0 && <Empty>No nodes have reported inventory yet.</Empty>}
+    {view.data?.items.map(node => <section key={node.id} className="grid gap-3 rounded-sm border p-4">
       {!nodeId && <h3 className="font-semibold"><a className="underline underline-offset-4" href={`/installation/nodes/${node.id}`}>{node.name}</a></h3>}
       <NodeSummary node={node} showLedger={!nodeId} />
       {nodeId && <>
@@ -152,7 +167,8 @@ function Nodes({ client, nodeId, checkAccount, signedOut }: ReadProps & { nodeId
             available={node.cluster.state !== "removed" && !view.error}
             description="Set which roles the node offers and how much capacity each budget can use."
             prepare={(form, signal) => {
-              const request = { ...intent(), signal, nodeId: node.id, version: node.version, body: readConfiguration(form, node.cluster.budgets) };
+              const request = { ...intent(), signal, nodeId: node.id, version: node.version,
+                body: nodeConfigurationPatch(form, node, view.data?.hasUnknownFields) };
               return { submit: () => client.editNode(request) };
             }}>
             <ConfigurationFields roles={node.cluster.roles} budgets={node.cluster.budgets} />
@@ -172,8 +188,9 @@ function Nodes({ client, nodeId, checkAccount, signedOut }: ReadProps & { nodeId
   </>;
 }
 
-function useClusterRead<T>(read: (signal: AbortSignal) => Promise<T>, { checkAccount, signedOut }: ReadProps, refreshKey?: string) {
-  const { signal: operatorSignal, deny } = useContext(OperatorAccess) ?? {};
+function useClusterRead<T>(read: (signal: AbortSignal) => Promise<T>, { signedOut }: ReadProps,
+  { refreshKey, hiddenSingleton = false }: { refreshKey?: string; hiddenSingleton?: boolean } = {}) {
+  const operator = useContext(OperatorAccess);
   const latest = useRef(read);
   latest.current = read;
   const [revision, setRevision] = useState(0);
@@ -181,28 +198,28 @@ function useClusterRead<T>(read: (signal: AbortSignal) => Promise<T>, { checkAcc
   const [refreshing, setRefreshing] = useState(true);
   useEffect(() => {
     const abort = new AbortController();
-    const signal = operatorSignal ? AbortSignal.any([abort.signal, operatorSignal]) : abort.signal;
+    const signal = operator ? AbortSignal.any([abort.signal, operator.signal]) : abort.signal;
     setRefreshing(true);
     void latest.current(signal).then(data => {
       if (!signal.aborted) setResult({ data });
-    }, error => {
+    }, async error => {
       if (signal.aborted) return;
-      if (deny && isForbidden(error)) { deny(); return; }
+      await resolveOperatorError(operator, error, hiddenSingleton);
+      if (signal.aborted) return;
       if (error instanceof ApiError && error.status === 401) signedOut();
-      if (error instanceof ApiError && error.status === 403) checkAccount();
       setResult({ error });
     }).finally(() => {
       if (!signal.aborted) setRefreshing(false);
     });
     return () => abort.abort();
-  }, [revision, checkAccount, signedOut, refreshKey, operatorSignal, deny]);
+  }, [revision, signedOut, refreshKey, operator, hiddenSingleton]);
   return { result, refreshing, reload: () => setRevision(previous => previous + 1) };
 }
 
 function NodeCapacity({ node, ...props }: ReadProps & { node: Schemas["Node"] }) {
   const { result, refreshing, reload } = useClusterRead(async signal =>
     (await props.client.getNodeUsage({ nodeId: node.id, signal })).data,
-  props, `${node.version}/${node.cluster.ledgerRevision}`);
+  props, { refreshKey: `${node.version}/${node.cluster.ledgerRevision}` });
   const columns = { configured: "Configured", reserved: "Reserved", free: "Free" } as const;
   const usage = result && "data" in result ? result.data : undefined;
   return <Section title="Capacity usage">
@@ -236,14 +253,14 @@ function NodeCapacity({ node, ...props }: ReadProps & { node: Schemas["Node"] })
 
 function NodeDefaults(props: ReadProps) {
   const { client } = props;
-  const { result, reload, refreshing } = useClusterRead(async signal => (await client.getNodeDefaults({ signal })).data, props);
+  const { result, reload, refreshing } = useClusterRead(signal => client.getNodeDefaults({ signal }), props, { hiddenSingleton: true });
   if (!result) return <Loading />;
   if ("error" in result) return <ViewError error={result.error} reload={reload} />;
-  const defaults = result.data;
+  const { data: defaults, hasUnknownFields } = result.data;
   return <Section title="Node defaults" action={<Mutation title="Edit node defaults" submitLabel="Save defaults" rowAction pinOnOpen changed={reload}
     description="Apply these roles and budgets to future enrolments. Existing nodes keep their configuration."
     prepare={(form, signal) => {
-      const request = { ...intent(), signal, version: defaults.version, body: readConfiguration(form, defaults.budgets) };
+      const request = { ...intent(), signal, version: defaults.version, body: readConfiguration(form, defaults.budgets, hasUnknownFields) };
       return { submit: () => client.setNodeDefaults(request) };
     }}>
     <ConfigurationFields roles={defaults.roles} budgets={defaults.budgets} />
@@ -254,10 +271,60 @@ function NodeDefaults(props: ReadProps) {
   </Section>;
 }
 
+function NodeIds({ ids }: { ids: readonly string[] }) {
+  return <ul>{ids.map(id => <li key={id}><code>{id}</code></li>)}</ul>;
+}
+
+function ControlPosition({ position }: { position: Schemas["ControlLogPosition"] }) {
+  return <Details entries={[["Term", position.term], ["Index", position.index], ["Leader", <code>{position.leader}</code>]]} />;
+}
+
+function ControlConfirmation({ confirmation }: { confirmation: Schemas["ControlSetConfirmation"] }) {
+  return <div className="grid gap-3">
+    <p>Epoch {confirmation.epoch}</p>
+    <ControlPosition position={confirmation} />
+    {confirmation.voterSets.map((voters, index) => <div key={index}>
+      <p className="font-medium">{confirmation.voterSets.length === 1 ? "Voters" : `Voter set ${index + 1}`}</p>
+      <NodeIds ids={voters} />
+    </div>)}
+  </div>;
+}
+
+function ControlSet(props: ReadProps) {
+  const { result, refreshing, reload } = useClusterRead(async signal => (await props.client.getControlSet({ signal })).data, props, { hiddenSingleton: true });
+  const report = result && "data" in result ? result.data : undefined;
+  const pending = report?.pending;
+  return <Section title="Control set" action={<Button variant="outline" disabled={refreshing} onClick={reload}>Refresh control set</Button>}>
+    {refreshing ? <Loading /> : result && "error" in result ? <ViewError error={result.error} /> : report && <>
+      <Section title="Current voter set"><ControlConfirmation confirmation={report.current} /></Section>
+      <Section title="Awaiting confirmation">
+        {report.awaitingConfirmation.length ? <ul className="divide-y border-y">{report.awaitingConfirmation.map(member =>
+          <li key={member.nodeId} className="grid gap-2 py-3">
+            <code>{member.nodeId}</code>
+            {member.lastConfirmed ? <details>
+              <summary className="cursor-pointer underline">Last confirmed voter set</summary>
+              <ControlConfirmation confirmation={member.lastConfirmed} />
+            </details> : <p className="text-muted-foreground">No confirmation recorded.</p>}
+          </li>)}</ul> : <Empty>No enrolled hosts are awaiting confirmation.</Empty>}
+      </Section>
+      <Section title="Pending membership change">
+        {pending ? <>
+          <Details entries={[["Change", stateLabel(pending.kind)], ["Operation ID", <code>{pending.operationId}</code>]]} />
+          {pending.nodes.length > 0 && <NodeIds ids={pending.nodes} />}
+          <Section title="Intent position"><ControlPosition position={pending.intentPosition} /></Section>
+          <Section title="Expected revision"><ControlPosition position={pending.expectedRevision} /></Section>
+          {pending.jointRevision && <Section title="Joint revision"><ControlPosition position={pending.jointRevision} /></Section>}
+        </> : <p className="text-muted-foreground">No pending membership change.</p>}
+      </Section>
+    </>}
+  </Section>;
+}
+
 function JoinTokens(props: ReadProps) {
   const { client } = props;
+  const operator = useContext(OperatorAccess);
   const { result, reload, refreshing } = useClusterRead(async signal =>
-    (await collectPages(cursor => client.listJoinTokens({ cursor, signal }))).items, props);
+    (await collectPages(cursor => client.listJoinTokens({ cursor, signal }))).items, props, { hiddenSingleton: true });
   if (!result) return <Loading />;
   if ("error" in result) return <ViewError error={result.error} reload={reload} />;
   return <Section title="Join tokens" action={<div className="flex flex-wrap gap-2">
@@ -269,7 +336,10 @@ function JoinTokens(props: ReadProps) {
         if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
           throw new InputError("Enter a lifetime from 1 to 1440 minutes.");
         }
-        const { data: material } = await client.getJoinMaterial({ signal });
+        const { data: material } = await client.getJoinMaterial({ signal }).catch(async error => {
+          if (!signal.aborted) await resolveOperatorError(operator, error, true);
+          throw error;
+        });
         signal.throwIfAborted();
         if (!material.endpoints.length || !material.authorities.length) {
           throw new InputError("Configure advertised enrolment addresses and public control authorities before creating a join token.");
@@ -309,8 +379,8 @@ function JoinTokens(props: ReadProps) {
   </Section>;
 }
 
-function Placement({ client, checkAccount, signedOut }: ReadProps) {
-  const { signal: operatorSignal, deny } = useContext(OperatorAccess) ?? {};
+function Placement({ client, signedOut }: ReadProps) {
+  const operator = useContext(OperatorAccess);
   const [result, setResult] = useState<{ data: Schemas["PlacementExplanation"] } | { error: unknown }>();
   const [busy, setBusy] = useState(false);
   const inFlight = useRef<AbortController | undefined>(undefined);
@@ -320,7 +390,7 @@ function Placement({ client, checkAccount, signedOut }: ReadProps) {
     if (inFlight.current) return;
     const form = new FormData(event.currentTarget);
     const abort = new AbortController();
-    const signal = operatorSignal ? AbortSignal.any([abort.signal, operatorSignal]) : abort.signal;
+    const signal = operator ? AbortSignal.any([abort.signal, operator.signal]) : abort.signal;
     inFlight.current = abort;
     setBusy(true);
     setResult(undefined);
@@ -335,9 +405,9 @@ function Placement({ client, checkAccount, signedOut }: ReadProps) {
       if (!signal.aborted) setResult({ data });
     } catch (error) {
       if (signal.aborted) return;
-      if (deny && isForbidden(error)) { deny(); return; }
+      await resolveOperatorError(operator, error);
+      if (signal.aborted) return;
       if (error instanceof ApiError && error.status === 401) signedOut();
-      if (error instanceof ApiError && error.status === 403) checkAccount();
       setResult({ error });
     } finally {
       inFlight.current = undefined;
@@ -378,6 +448,7 @@ export function ClusterView({ section, nodeId, ...props }: ReadProps & { section
     <ClusterNavigation section={section} />
     {section === "nodes" && <Nodes nodeId={nodeId} {...props} />}
     {section === "node-defaults" && <NodeDefaults {...props} />}
+    {section === "control-set" && <ControlSet {...props} />}
     {section === "join-tokens" && <JoinTokens {...props} />}
     {section === "placement" && <Placement {...props} />}
   </>;

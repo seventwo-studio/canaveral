@@ -4,7 +4,7 @@ import { ApiError, CanaveralClient, collectPages, composeJoinString, generateCre
 import type { JoinMaterial, Operation } from "../src/index.js";
 import { operationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
-import { account, amounts, audit, candidate, defaults, diagnostics, grant, id, installation, issue, joinMaterial, joinToken, key, listedOrganisation, me, node, nodeUsage, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
+import { account, amounts, audit, candidate, controlSet, defaults, diagnostics, grant, id, installation, issue, joinMaterial, joinToken, key, listedOrganisation, me, node, nodeUsage, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
 
 const baseUrl = "http://127.0.0.1/api/v1";
 const org = { organisationId: organisation.id };
@@ -22,6 +22,7 @@ const empty: FakeReply = { status: 204 };
 const cases = {
   getInstallation: [c => c.getInstallation(), ok(installation)],
   getInstallationDiagnostics: [c => c.getInstallationDiagnostics(), ok(diagnostics)],
+  getControlSet: [c => c.getControlSet(), ok(controlSet)],
   editInstallation: [c => c.editInstallation({ ...version, ...name }), ok(installation)],
   listNodes: [c => c.listNodes({ limit: 5, cursor: "previous" }), ok(page([node]))],
   getNode: [c => c.getNode({ nodeId: node.id }), ok(node)],
@@ -135,7 +136,19 @@ it("validates response status and required fields while discarding additive prop
   await expect(clientFor(nodeUsage, 201).getNodeUsage({ nodeId: node.id })).rejects.toBeInstanceOf(InvalidResponseError);
   const additive = { ...nodeUsage, unknown: "discard", permanent: { ...nodeUsage.permanent, future: [] } };
   await expect(clientFor(additive).getNodeUsage({ nodeId: node.id })).resolves.toMatchObject({ data: nodeUsage });
-  expect((await clientFor(additive).getNodeUsage({ nodeId: node.id })).data).toEqual(nodeUsage);
+  const projected = await clientFor(additive).getNodeUsage({ nodeId: node.id });
+  expect(projected.data).toEqual(nodeUsage);
+  expect(projected.hasUnknownFields).toBe(true);
+  expect((await clientFor(nodeUsage).getNodeUsage({ nodeId: node.id })).hasUnknownFields).toBeUndefined();
+});
+
+it("rejects empty voter sets and empty constituent committees", async () => {
+  for (const voterSets of [[], [[]], [[node.id], []]]) {
+    const client = new CanaveralClient({ baseUrl, fetch: async () => Response.json({
+      ...controlSet, current: { ...controlSet.current, voterSets },
+    }) });
+    await expect(client.getControlSet()).rejects.toBeInstanceOf(InvalidResponseError);
+  }
 });
 
 it("rejects malformed problems and exposes only validated problem fields", async () => {

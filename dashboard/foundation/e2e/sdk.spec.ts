@@ -23,6 +23,11 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
       .toBe("Test installation");
     const diagnostic = (await operator.getInstallationDiagnostics()).data;
     const nodeId = diagnostic.nodeId;
+    const controlSet = (await operator.getControlSet()).data;
+    expect(controlSet.current.voterSets).toEqual([[nodeId]]);
+    expect(controlSet.awaitingConfirmation).toEqual([]);
+    expect(controlSet.pending).toBeNull();
+    expect(await cli(bearer.token, ["node", "control-set"])).toEqual(controlSet);
     await expect.poll(async () => (await operator.listNodes()).data.items.some(item => item.id === nodeId)).toBe(true);
     // Inventory reports can advance the version between the read and edit.
     await expect.poll(async () => {
@@ -110,6 +115,7 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
       () => user.listNodes(), () => user.getNode({ nodeId }), () => user.getNodeDefaults(),
       () => user.listJoinTokens(), () => user.explainPlacement(placement),
       () => user.getNodeUsage({ nodeId }), () => user.getJoinMaterial(),
+      () => user.getControlSet(),
     ]) {
       try {
         await read();

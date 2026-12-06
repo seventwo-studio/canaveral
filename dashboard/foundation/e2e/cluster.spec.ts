@@ -52,7 +52,7 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
         throw error;
       }
     }).toBe(true);
-    const paths = ["nodes", "nodes/" + nodeId, "node-defaults", "join-tokens", "placement"];
+    const paths = ["nodes", "nodes/" + nodeId, "node-defaults", "control-set", "join-tokens", "placement"];
     const contextOptions = { viewport: testInfo.project.use.viewport ?? undefined, colorScheme: testInfo.project.use.colorScheme };
     const operator = await browser.newContext(contextOptions);
     const tenant = await browser.newContext(contextOptions);
@@ -108,6 +108,7 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       await client.editNode({ nodeId, version: before.version, body: { name: "Name changed elsewhere" } });
       await expect(page.locator("main > div h2")).toHaveText("Name changed elsewhere");
       expectedStatus.set("/api/v1/nodes/" + nodeId, 412);
+      await page.getByLabel("Permanent CPU (millicores)", { exact: true }).fill("50");
       await submit(page, "Save configuration");
       await expect(dialog(page).getByRole("alert")).toContainText("Reload the latest version");
       await expect(dialog(page).getByRole("button", { name: "Reload" })).toBeFocused();
@@ -188,10 +189,19 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       await expect(page.locator("li").getByText(nodeId)).toBeVisible();
       await capture("placement-results");
 
+      await go("control-set");
+      await expect(page.getByRole("region", { name: "Current voter set" }).getByText(nodeId).first()).toBeVisible();
+      await expect(page.getByText("No enrolled hosts are awaiting confirmation.")).toBeVisible();
+      await expect(page.getByText("No pending membership change.")).toBeVisible();
+      await button(page, "Refresh control set").click();
+      await expect(button(page, "Refresh control set")).toBeEnabled();
+      await capture("control-set");
+
       const clusterReads = [
         ["nodes", "/nodes"], ["nodes/" + nodeId, "/nodes/" + nodeId],
         ["join-tokens", "/join-tokens"], ["node-defaults", "/installation/node-defaults"],
         ["nodes/" + nodeId, "/nodes/" + nodeId + "/usage"],
+        ["control-set", "/installation/control-set"],
       ] as const;
       for (const [view, endpoint] of clusterReads) {
         const path = "/api/v1" + endpoint;
@@ -247,7 +257,7 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       const surfaced: string[] = [];
       memberPage.on("request", request => {
         const path = new URL(request.url()).pathname;
-        if (/^\/api\/v1\/(nodes|placement|join-tokens|installation\/(node-defaults|join-material))(\/|$)/.test(path)) surfaced.push(path);
+        if (/^\/api\/v1\/(nodes|placement|join-tokens|installation\/(node-defaults|join-material|control-set))(\/|$)/.test(path)) surfaced.push(path);
       });
       await memberPage.goto(origin);
       await signIn(memberPage, member.id, password);
@@ -260,6 +270,7 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
         await expect(memberPage.getByText("Name changed elsewhere", { exact: true })).toHaveCount(0);
         await expect(memberPage.getByText("Private tenant", { exact: true })).toHaveCount(0);
         await expect(memberPage.getByRole("region", { name: "Capacity usage" })).toHaveCount(0);
+        await expect(memberPage.getByRole("region", { name: "Control set" })).toHaveCount(0);
         await expect(memberPage.getByRole("button", { name: "Create join token" })).toHaveCount(0);
       }
       expect(surfaced).toEqual([]);

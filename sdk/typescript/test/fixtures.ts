@@ -9,6 +9,16 @@ export const diagnostics = {
   nodeId: id(2), daemonVersion: "1.0.0-test", uptimeSeconds: 42, roles: ["control", "host"],
   store: { schemaVersion: 1, sizeBytes: 4096, lastApplied: null },
 } satisfies Schemas["InstallationDiagnostics"];
+export const controlSet = {
+  current: { epoch: 1, term: 2, index: 10, leader: id(2), voterSets: [[id(2)]] },
+  awaitingConfirmation: [
+    { nodeId: id(14), lastConfirmed: null },
+    { nodeId: id(15), lastConfirmed: { epoch: 1, term: 1, index: 1, leader: id(2), voterSets: [[id(2), id(16)]] } },
+  ],
+  pending: { operationId: id(17), kind: "add_learner", nodes: [id(18)],
+    intentPosition: { term: 2, index: 11, leader: id(2) },
+    expectedRevision: { term: 2, index: 10, leader: id(2) }, jointRevision: null },
+} satisfies Schemas["ControlSetReport"];
 export const amounts = { cpuMillicores: 0, memoryBytes: 0, diskBytes: 0, gpuMemoryBytes: 0 };
 export const budgets = { permanent: amounts, ephemeral: amounts, headroom: amounts };
 const unusedBucket = { configured: amounts, reserved: amounts, free: amounts };

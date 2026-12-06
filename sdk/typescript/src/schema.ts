@@ -35,6 +35,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/installation/control-set": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the committed control set and member confirmations
+         * @description A linearizable read. Members whose last persisted confirmation differs from the current set are listed with the last position and voter sets they confirmed.
+         */
+        get: operations["getControlSet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/placement": {
         parameters: {
             query?: never;
@@ -680,6 +700,34 @@ export interface components {
         };
         /** @enum {string} */
         NodeState: "joining" | "active" | "removed";
+        ControlSetConfirmation: {
+            epoch: components["schemas"]["Version"];
+            term: number;
+            index: number;
+            leader: components["schemas"]["Id"];
+            voterSets: components["schemas"]["Id"][][];
+        };
+        ControlSetReport: {
+            current: components["schemas"]["ControlSetConfirmation"];
+            awaitingConfirmation: {
+                nodeId: components["schemas"]["Id"];
+                lastConfirmed: components["schemas"]["ControlSetConfirmation"] | null;
+            }[];
+            pending: null | {
+                operationId: components["schemas"]["Id"];
+                intentPosition: components["schemas"]["ControlLogPosition"];
+                expectedRevision: components["schemas"]["ControlLogPosition"];
+                jointRevision: components["schemas"]["ControlLogPosition"] | null;
+                /** @enum {unknown} */
+                kind: "add_learner" | "remove_learner" | "transition_voters";
+                nodes: components["schemas"]["Id"][];
+            };
+        };
+        ControlLogPosition: {
+            term: number;
+            index: number;
+            leader: components["schemas"]["Id"];
+        };
         NodeCluster: {
             state: components["schemas"]["NodeState"];
             incarnation: components["schemas"]["Version"];
@@ -688,6 +736,7 @@ export interface components {
             identity: components["schemas"]["PublicNodeIdentity"];
             /** @description This node's trust-bundle entry. Null until published and after removal or loss of the control role. */
             readonly controlCa: components["schemas"]["PublicControlCa"] | null;
+            readonly controlSetConfirmation?: components["schemas"]["ControlSetConfirmation"];
             joinedAt: components["schemas"]["Timestamp"];
             updatedAt: components["schemas"]["Timestamp"];
             ledgerRevision: components["schemas"]["Version"];
@@ -760,7 +809,7 @@ export interface components {
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "internal" | "unavailable";
+        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "internal" | "unavailable" | "enrolment_unavailable";
         /** @description Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle. */
         EnrolmentProblem: components["schemas"]["Problem"] & {
             /** @constant */
@@ -1408,6 +1457,20 @@ export interface components {
                 };
             };
         };
+        /** @description Store unavailable or no enrolment endpoint is advertised. */
+        JoinMaterialUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @constant */
+                    status?: 503;
+                    /** @enum {unknown} */
+                    code?: "unavailable" | "enrolment_unavailable";
+                };
+            };
+        };
     };
     parameters: {
         nodeId: components["schemas"]["Id"];
@@ -1523,6 +1586,32 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InstallationDiagnostics"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getControlSet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The current control set and any host members awaiting confirmation. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControlSetReport"];
                 };
             };
             400: components["responses"]["Problem400"];
@@ -1661,7 +1750,7 @@ export interface operations {
             405: components["responses"]["Problem405"];
             408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
-            503: components["responses"]["Problem503"];
+            503: components["responses"]["JoinMaterialUnavailable"];
         };
     };
     getNode: {

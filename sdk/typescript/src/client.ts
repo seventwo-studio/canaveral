@@ -3,7 +3,7 @@ import { routes } from "./routes.js";
 import type { components, operations } from "./schema.js";
 import { startWatch } from "./watch.js";
 import type { WatchFactory, WatchOptions } from "./watch.js";
-import { inspectResponse } from "./validation.js";
+import { discardedFields, inspectResponse } from "./validation.js";
 
 export type Schemas = components["schemas"];
 export type Operation = keyof operations;
@@ -44,6 +44,8 @@ export interface ClientOptions {
 
 export interface ApiResponse<T> {
   data: T;
+  /** Indicates that this SDK discarded additive fields while validating the response. */
+  hasUnknownFields?: true;
   /** Parsed strong ETag when present. Organisation versions are only available here. */
   version?: number;
 }
@@ -132,6 +134,7 @@ export class CanaveralClient {
 
   getInstallation = this.bind("getInstallation");
   getInstallationDiagnostics = this.bind("getInstallationDiagnostics");
+  getControlSet = this.bind("getControlSet");
   editInstallation = this.bind("editInstallation");
   listNodes = this.bind("listNodes");
   getNode = this.bind("getNode");
@@ -256,7 +259,8 @@ export class CanaveralClient {
         const data = checked.value as T;
         const etag = response.headers.get("etag")?.match(/^"([1-9][0-9]*)"$/);
         const version = etag ? Number(etag[1]) : undefined;
-        return { data, version: Number.isSafeInteger(version) ? version : undefined };
+        return { data, version: Number.isSafeInteger(version) ? version : undefined,
+          ...(discardedFields(body, data) ? { hasUnknownFields: true } : {}) };
       } catch (error) {
         if (init.signal?.aborted) throw init.signal.reason;
         if (error instanceof InvalidResponseError && (!operationId || (error.status >= 400 && error.status < 500 && error.status !== 408))) throw error;

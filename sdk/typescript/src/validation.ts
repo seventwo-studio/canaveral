@@ -14,6 +14,8 @@ export interface Rule {
   n?: number;
   m?: number;
   a?: number;
+  j?: number;
+  q?: number;
   u?: boolean;
   b?: string;
   i?: number;
@@ -74,13 +76,17 @@ function project(index: number, value: unknown): unknown {
     const candidates = (rule.any ?? rule.one!).map(part => project(part, value)).filter(item => item !== invalid);
     return candidates.length && (!rule.one || candidates.length === 1) ? candidates[0] : invalid;
   }
-  if (Array.isArray(value) && rule.i !== undefined) {
-    if (value.length > (rule.a ?? Infinity) || (rule.u && new Set(value.map(item => JSON.stringify(item))).size !== value.length)) return invalid;
+  if (Array.isArray(value)) {
+    if (value.length < (rule.j ?? 0) || value.length > (rule.a ?? Infinity)
+        || (rule.u && new Set(value.map(item => JSON.stringify(item))).size !== value.length)) return invalid;
+    if (rule.i === undefined) return value;
     const items = value.map(item => project(rule.i!, item));
     return items.includes(invalid) ? invalid : items;
   }
-  if (object(value) && rule.o) {
+  if (object(value)) {
+    if (rule.q !== undefined && Object.keys(value).length < rule.q) return invalid;
     if (rule.r?.some(key => !Object.hasOwn(value, key))) return invalid;
+    if (!rule.o) return value;
     const result: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(rule.o)) {
       if (!Object.hasOwn(value, key)) continue;
@@ -98,6 +104,18 @@ export function inspectResponse(operation: string, status: number, value: unknow
   if (index === null) return { valid: value === undefined, value: undefined };
   const projected = index === undefined ? invalid : project(index, value);
   return { valid: projected !== invalid, value: projected };
+}
+
+// Compare shapes only. The client never returns the discarded keys or values.
+export function discardedFields(original: unknown, projected: unknown): boolean {
+  if (Array.isArray(original) && Array.isArray(projected)) {
+    return original.some((item, index) => discardedFields(item, projected[index]));
+  }
+  if (object(original) && object(projected)) {
+    const keys = Object.keys(projected);
+    return Object.keys(original).length !== keys.length || keys.some(key => discardedFields(original[key], projected[key]));
+  }
+  return false;
 }
 
 export function validateWatch(value: unknown): components["schemas"]["WatchMessage"] | undefined {

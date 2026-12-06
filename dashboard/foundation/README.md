@@ -98,3 +98,8 @@ Join creation reads the advertised enrolment endpoints and public control
 authorities before issuing a token. The browser generates the secret, displays
 the join string in a one-time copy dialog, and clears its copy when the dialog
 closes. The token list shows metadata.
+
+The operator's Control set view shows the latest report returned by the daemon.
+Use “Refresh control set” to check the voters, pending membership intent and
+last voter sets confirmed by enrolled hosts. The installation watch closes
+the view when it reports access loss.

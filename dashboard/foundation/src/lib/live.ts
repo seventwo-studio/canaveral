@@ -1,7 +1,7 @@
 import { ApiError } from "@canaveral/sdk";
 import type { CanaveralClient, WatchScope, WatchState } from "@canaveral/sdk";
 import { useContext, useEffect, useRef, useState } from "react";
-import { isForbidden, OperatorAccess } from "./operator-access";
+import { OperatorAccess, resolveOperatorError } from "./operator-access";
 import { watchView } from "./watch";
 
 interface Snapshot<T> { data: T; cursor: string | null }
@@ -9,7 +9,7 @@ type Read<T> = (signal: AbortSignal) => Promise<Snapshot<T>>;
 type View<T> = { data?: T; error?: unknown; connection: WatchState };
 
 export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read: Read<T>, checkAccount: () => void, signedOut: () => void) {
-  const { signal: operatorSignal, deny } = useContext(OperatorAccess) ?? {};
+  const access = useContext(OperatorAccess);
   const [view, setView] = useState<View<T>>({ connection: "connecting" });
   const refresh = useRef<() => void>(() => {});
   // The keyed screen owns a fixed scope. Keep the latest callbacks without
@@ -18,7 +18,7 @@ export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read:
   useEffect(() => { inputs.current = { scope, read, checkAccount, signedOut }; }, [scope, read, checkAccount, signedOut]);
   useEffect(() => {
     const controller = new AbortController();
-    const signal = operatorSignal ? AbortSignal.any([controller.signal, operatorSignal]) : controller.signal;
+    const signal = access ? AbortSignal.any([controller.signal, access.signal]) : controller.signal;
     let stop: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout>;
     let pending = false;
@@ -33,10 +33,10 @@ export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read:
         }
         return cursor;
       } catch (error) {
+        if (!signal.aborted && !readSignal.aborted && current === request) await resolveOperatorError(access, error);
         if (!signal.aborted && !readSignal.aborted && current === request) {
-          if (deny && isForbidden(error)) { deny(); throw error; }
           const denied = error instanceof ApiError && [401, 403, 404].includes(error.status);
-          if (denied) inputs.current.checkAccount();
+          if (denied && (!access || error.status === 401)) inputs.current.checkAccount();
           setView(previous => ({ ...previous, data: denied ? undefined : previous.data, error }));
         }
         throw error;
@@ -72,7 +72,7 @@ export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read:
                 clearTimeout(timer);
                 dirty = false;
                 setView({ connection });
-                deny?.();
+                access?.deny();
               }
             },
           });
@@ -91,6 +91,6 @@ export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read:
       stop?.();
       clearTimeout(timer);
     };
-  }, [client, operatorSignal, deny]);
+  }, [client, access]);
   return { ...view, reload: () => refresh.current() };
 }
