@@ -323,12 +323,12 @@ fn samples() -> Golden {
             },
         ),
         (
-            Actor::Internal,
-            Mutation::Reserve {
+            Actor::Node(node),
+            Mutation::Assign {
                 node,
                 expected_revision: 1,
-                request: ReservationRequest {
-                    workload_id: id,
+                workload_id: id,
+                request: PlacementRequest {
                     bucket: Bucket::Permanent,
                     architecture: "aarch64".into(),
                     role: HostRole::Vm,
@@ -336,13 +336,26 @@ fn samples() -> Golden {
                         cpu_millicores: 100,
                         ..Resources::default()
                     },
-                    borrowed: Resources::default(),
+                    failover: false,
+                    required_node: Some(id),
+                    excluded_nodes: Default::default(),
                 },
             },
         ),
         (
-            Actor::Internal,
-            Mutation::Release {
+            Actor::Node(node),
+            Mutation::SetPlacementHold {
+                node,
+                expected_revision: 2,
+                hold: PlacementHold {
+                    fenced: true,
+                    draining: false,
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::Unassign {
                 node,
                 expected_revision: 2,
                 workload_id: id,

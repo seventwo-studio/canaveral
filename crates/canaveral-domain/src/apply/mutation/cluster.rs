@@ -181,11 +181,10 @@ pub(in crate::apply) fn cluster_guard(
         Mutation::RotateNodeIdentity { node, .. } if matches!(identity, Identity::Node(_)) => {
             guard_node(reader, identity, *node, false)?;
         }
-        Mutation::Reserve { node, .. } | Mutation::Release { node, .. } => {
-            if !matches!(identity, Identity::Internal) {
-                return Err(ErrorCode::Unauthenticated.into());
-            }
-            current_node(reader, *node)?;
+        Mutation::Assign { node, .. }
+        | Mutation::Unassign { node, .. }
+        | Mutation::SetPlacementHold { node, .. } => {
+            guard_node(reader, identity, *node, true)?;
         }
         Mutation::EditNode {
             node_id,
@@ -527,6 +526,7 @@ pub(super) fn prepare(
                     updated_at: at,
                     ledger_revision: ledger.revision,
                     over_committed: false,
+                    placement: PlacementHold::default(),
                 }),
             };
             let mut plan = Plan::returning(
@@ -601,7 +601,9 @@ pub(super) fn prepare(
             }
             value.cluster.state = NodeState::Removed;
             value.cluster.control_ca = None;
-            let mut plan = write_node(value, at)?;
+            let mut ledger = node_ledger(reader, node.node_id)?;
+            ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+            let mut plan = write_ledger(value, ledger, at)?;
             plan.outcome = Applied::Empty;
             Ok(plan)
         }
@@ -639,27 +641,66 @@ pub(super) fn prepare(
             };
             write_node(value, at)
         }
-        Mutation::Reserve {
+        Mutation::Assign {
             node,
             expected_revision,
+            workload_id,
             request,
         } => {
             let value = current_node(reader, *node)?;
             let mut ledger = node_ledger(reader, node.node_id)?;
-            let key = RecordKey::AssignmentNode(request.workload_id);
+            expect_version(ledger.revision, Some(*expected_revision))?;
+            let key = RecordKey::AssignmentNode(*workload_id);
             match reader.get(&key)? {
-                Some(Record::AssignmentNode(owner)) if owner != node.node_id => {
+                Some(Record::AssignmentNode(_)) => {
                     return Err(ErrorCode::AssignmentAlreadyReserved.into())
                 }
-                Some(Record::AssignmentNode(_)) | None => {}
+                None => {}
                 _ => return Err(StoreError::Corrupt.into()),
             }
-            ledger.reserve(&value, *expected_revision, request.clone())?;
+            request.validate()?;
+            let borrowed = crate::scheduler::allocation(
+                request,
+                PlacementNode {
+                    node: &value,
+                    ledger: &ledger,
+                },
+            )?;
+            ledger.reserve(
+                &value,
+                *expected_revision,
+                ReservationRequest {
+                    workload_id: *workload_id,
+                    bucket: request.bucket,
+                    architecture: request.architecture.clone(),
+                    role: request.role,
+                    resources: request.resources,
+                    borrowed,
+                },
+            )?;
             let mut plan = write_ledger(value, ledger, at)?;
             plan.put(key, Record::AssignmentNode(node.node_id));
             Ok(plan)
         }
-        Mutation::Release {
+        Mutation::SetPlacementHold {
+            node,
+            expected_revision,
+            hold,
+        } => {
+            let mut value = current_node(reader, *node)?;
+            let mut ledger = node_ledger(reader, node.node_id)?;
+            expect_version(ledger.revision, Some(*expected_revision))?;
+            if value.cluster.state != NodeState::Active {
+                return Err(ErrorCode::NodeNotActive.into());
+            }
+            if value.cluster.placement == *hold {
+                return Ok(Plan::new(Applied::Empty));
+            }
+            value.cluster.placement = *hold;
+            ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+            write_ledger(value, ledger, at)
+        }
+        Mutation::Unassign {
             node,
             expected_revision,
             workload_id,

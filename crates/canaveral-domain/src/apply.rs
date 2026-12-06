@@ -38,6 +38,8 @@ pub enum RecordKey {
     ReceiptCount(ReceiptPrincipal),
     Maintenance,
     PruneQueue(u64),
+    SchedulerMaintenance,
+    SchedulerPruneQueue(u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -45,6 +47,7 @@ pub enum RecordKey {
 pub enum ReceiptPrincipal {
     Internal,
     Node(NodeActor),
+    Scheduler(NodeActor),
     Join(Verifier),
     Account(Uuid),
     Session(Verifier),
@@ -656,6 +659,14 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         (Some(method), identity @ (Identity::Node(_) | Identity::Join(_)), Some(operation)) => {
             Some(ReceiptKey {
                 principal: match identity {
+                    Identity::Node(node)
+                        if matches!(
+                            command.mutation,
+                            Mutation::Assign { .. } | Mutation::Unassign { .. }
+                        ) =>
+                    {
+                        ReceiptPrincipal::Scheduler(node)
+                    }
                     Identity::Node(node) => ReceiptPrincipal::Node(node),
                     Identity::Join(verifier) => ReceiptPrincipal::Join(verifier),
                     _ => return Err(ErrorCode::Unauthenticated.into()),
@@ -692,7 +703,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             return Err(ErrorCode::OperationConflict.into());
         }
         receipt_count = maintenance::count(tx, key.principal)?;
-        if receipt_count >= RECEIPT_QUOTA {
+        if receipt_count >= maintenance::quota(key.principal) {
             return Err(ErrorCode::ReceiptQuotaExceeded.into());
         }
     }
@@ -822,6 +833,37 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             check(reader, identity, Action::Internal, Target::Public)?;
             View::Resource(required(reader, obj(Collection::Nodes, node_id))?)
         }
+        QueryKind::ExplainPlacement(request) => {
+            check(
+                reader,
+                identity,
+                EXPLAIN_PLACEMENT.action(),
+                Target::Installation,
+            )?;
+            request.validate()?;
+            View::Placement(placement_explanation(reader, &request)?)
+        }
+        QueryKind::PlanPlacement {
+            workload_id,
+            request,
+        } => {
+            let Identity::Node(actor) = identity else {
+                return Err(ErrorCode::Unauthenticated.into());
+            };
+            let source = mutation::current_node(reader, actor)?;
+            if source.cluster.state != NodeState::Active || !source.cluster.roles.control {
+                return Err(ErrorCode::Forbidden.into());
+            }
+            request.validate()?;
+            let decision = match reader.get(&RecordKey::AssignmentNode(workload_id))? {
+                Some(Record::AssignmentNode(_)) => PlacementDecision::Blocked {
+                    reason: ErrorCode::AssignmentAlreadyReserved,
+                },
+                None => placement_explanation(reader, &request)?.decision,
+                _ => return Err(StoreError::Corrupt.into()),
+            };
+            View::PlacementDecision(decision)
+        }
         QueryKind::NodeDefaults => {
             check(
                 reader,
@@ -914,6 +956,41 @@ fn page_size(limit: u16) -> Decision<usize> {
     } else {
         Err(ErrorCode::InvalidRequest.into())
     }
+}
+
+fn placement_explanation(
+    reader: &impl Reader,
+    request: &PlacementRequest,
+) -> Decision<PlacementExplanation> {
+    let mut nodes = Vec::new();
+    let mut after = None;
+    loop {
+        let page = reader.objects(Collection::Nodes, after, 128)?;
+        if page.is_empty() {
+            break;
+        }
+        for (object, record) in page {
+            after = Some(object.id);
+            let Record::Resource(Resource::Node(node)) = record else {
+                if record == Record::Tombstone {
+                    continue;
+                }
+                return Err(StoreError::Corrupt.into());
+            };
+            let ledger = mutation::node_ledger(reader, node.id)?;
+            nodes.push(scheduler::explain_node(
+                request,
+                PlacementNode {
+                    node: &node,
+                    ledger: &ledger,
+                },
+            ));
+        }
+    }
+    Ok(PlacementExplanation {
+        decision: scheduler::summarize(nodes.iter().copied()),
+        nodes,
+    })
 }
 
 fn list(

@@ -226,7 +226,7 @@ enum Step {
         target: NodeActor,
         bucket: Bucket,
         values: Resources,
-        borrowed: Resources,
+        failover: bool,
         stale: bool,
     },
     Release {
@@ -275,17 +275,13 @@ fn generate(seed: u64) -> Vec<Step> {
                         Bucket::Ephemeral
                     };
                     let sizes = rng.dimensions([500, 520, 525, 515]);
-                    let borrowed = if bucket == Bucket::Permanent {
-                        rng.dimensions(sizes)
-                    } else {
-                        [0; 4]
-                    };
+                    let failover = bucket == Bucket::Permanent && rng.next(2) == 0;
                     Step::Reserve {
                         job,
                         target,
                         bucket,
                         values: amounts(sizes),
-                        borrowed: amounts(borrowed),
+                        failover,
                         stale,
                     }
                 }
@@ -367,44 +363,64 @@ fn assert_model(
     over
 }
 
-fn check_sequence(sequence: &[Step]) -> [bool; 5] {
+fn check_sequence(seed: u64, sequence: &[Step]) -> [bool; 5] {
     let (mut tx, operator) = fixture();
+    let mut cluster = Rng(seed ^ 0x1234_5678);
+    for actor in [HOST, SECOND] {
+        let mut candidate = fixture_node(&tx, actor);
+        candidate.inventory = inventory(
+            [
+                2 + cluster.next(2),
+                1_900 + cluster.next(400),
+                1_900 + cluster.next(400),
+                1_900 + cluster.next(400),
+            ],
+            AT,
+        );
+        candidate.cluster.budgets = generated_budgets(&mut cluster);
+        if cluster.next(5) == 0 {
+            candidate.cluster.roles.host.clear();
+        }
+        put_node(&mut tx, candidate);
+    }
     let mut model = BTreeMap::new();
     let mut witnesses = [false; 5];
     for (step, entry) in sequence.iter().enumerate() {
         let seq = step as u64 + 1;
         let node = fixture_node(&tx, HOST);
         let stale_version = |stale| Some(node.version + u64::from(stale));
-        let (actor, version, mutation, stale) = match *entry {
+        let (actor, version, mut mutation, stale) = match *entry {
             Step::Reserve {
                 job,
                 target,
                 bucket,
                 values,
-                borrowed,
+                failover,
                 stale,
             } => (
-                Actor::Internal,
+                Actor::Node(CONTROL),
                 None,
-                Mutation::Reserve {
+                Mutation::Assign {
                     node: target,
                     expected_revision: mutation::node_ledger(&tx, target.node_id).unwrap().revision
                         + u64::from(stale),
-                    request: ReservationRequest {
-                        workload_id: id(u128::from(job)),
+                    workload_id: id(u128::from(job)),
+                    request: PlacementRequest {
                         bucket,
                         architecture: "aarch64".into(),
                         role: HostRole::Vm,
                         resources: values,
-                        borrowed,
+                        failover,
+                        required_node: None,
+                        excluded_nodes: Default::default(),
                     },
                 },
                 stale,
             ),
             Step::Release { job, target, stale } => (
-                Actor::Internal,
+                Actor::Node(CONTROL),
                 None,
-                Mutation::Release {
+                Mutation::Unassign {
                     node: target,
                     expected_revision: mutation::node_ledger(&tx, target.node_id).unwrap().revision
                         + u64::from(stale),
@@ -449,18 +465,102 @@ fn check_sequence(sequence: &[Step]) -> [bool; 5] {
                 stale,
             ),
         };
+        let planned = if let Mutation::Assign {
+            node,
+            expected_revision,
+            workload_id,
+            request,
+        } = &mut mutation
+        {
+            // Generated requests alternate across the two eligible shapes. A
+            // single candidate also exercises hard affinity through the same path.
+            if seq.is_multiple_of(2) {
+                request.required_node = Some(node.node_id);
+            }
+            let hosts = [fixture_node(&tx, HOST), fixture_node(&tx, SECOND)];
+            let ledgers = [
+                mutation::node_ledger(&tx, HOST.node_id).unwrap(),
+                mutation::node_ledger(&tx, SECOND.node_id).unwrap(),
+            ];
+            let mut candidates = [
+                PlacementNode {
+                    node: &hosts[0],
+                    ledger: &ledgers[0],
+                },
+                PlacementNode {
+                    node: &hosts[1],
+                    ledger: &ledgers[1],
+                },
+            ];
+            let assignment_reserved = model.contains_key(workload_id);
+            let decision = place(PlacementSnapshot {
+                nodes: &candidates,
+                request,
+                assignment_reserved,
+            });
+            candidates.reverse();
+            assert_eq!(
+                decision,
+                place(PlacementSnapshot {
+                    nodes: &candidates,
+                    request,
+                    assignment_reserved
+                })
+            );
+            if let PlacementDecision::Place {
+                node: chosen,
+                expected_revision: revision,
+                ..
+            } = decision
+            {
+                *node = chosen;
+                *expected_revision = revision + u64::from(stale);
+            } else {
+                *node = HOST;
+                *expected_revision = ledgers[0].revision + u64::from(stale);
+            }
+            Some(decision)
+        } else {
+            None
+        };
         let outcome = run(&mut tx, command(actor, seq, version, mutation.clone()));
+        match planned {
+            Some(PlacementDecision::Place { .. }) if stale => {
+                assert_eq!(outcome, Applied::Rejected(ErrorCode::VersionConflict))
+            }
+            Some(PlacementDecision::Place { node, borrowed, .. }) => {
+                let Mutation::Assign { workload_id, .. } = mutation else {
+                    unreachable!()
+                };
+                assert!(matches!(outcome, Applied::Resource(Resource::Node(_))));
+                assert_eq!(
+                    mutation::node_ledger(&tx, node.node_id)
+                        .unwrap()
+                        .reservations[&workload_id]
+                        .borrowed,
+                    borrowed
+                );
+            }
+            Some(PlacementDecision::Blocked { .. }) => {
+                assert!(matches!(outcome, Applied::Rejected(_)))
+            }
+            None => {}
+        }
         if !matches!(outcome, Applied::Rejected(_)) {
             assert!(!stale);
             match mutation {
-                Mutation::Reserve { request, node, .. } => {
-                    assert!(model
-                        .insert(request.workload_id, (node.node_id, request))
-                        .is_none());
+                Mutation::Assign {
+                    workload_id, node, ..
+                } => {
+                    let actual = mutation::node_ledger(&tx, node.node_id)
+                        .unwrap()
+                        .reservations[&workload_id]
+                        .clone();
+                    assert!(model.insert(workload_id, (node.node_id, actual)).is_none());
                     assert!(!assert_model(&tx, &model, node));
                     witnesses[0] = true;
                 }
-                Mutation::Release {
+                Mutation::Unassign {
                     node, workload_id, ..
                 } => {
                     if model
@@ -504,7 +604,7 @@ fn generated_cluster_commands_preserve_capacity() {
     let mut observed = [false; 5];
     for seed in requested.map_or_else(|| (72_001..72_129).collect::<Vec<_>>(), |seed| vec![seed]) {
         let mut sequence = generate(seed);
-        match std::panic::catch_unwind(|| check_sequence(&sequence)) {
+        match std::panic::catch_unwind(|| check_sequence(seed, &sequence)) {
             Ok(found) => {
                 for (total, found) in observed.iter_mut().zip(found) {
                     *total |= found;
@@ -518,7 +618,7 @@ fn generated_cluster_commands_preserve_capacity() {
                         let end = (start + keep).min(sequence.len());
                         let mut reduced = sequence.clone();
                         reduced.drain(start..end);
-                        if std::panic::catch_unwind(|| check_sequence(&reduced)).is_err() {
+                        if std::panic::catch_unwind(|| check_sequence(seed, &reduced)).is_err() {
                             sequence = reduced;
                         } else {
                             start = end;
@@ -812,8 +912,9 @@ enum AccessCase {
     PublishCa,
     Remove,
     Rotate,
-    Reserve,
-    Release,
+    Assign,
+    Unassign,
+    Hold,
     EditNode,
 }
 
@@ -830,8 +931,9 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::PublishControlCa { .. } => PublishCa,
         Mutation::RemoveNode { .. } => Remove,
         Mutation::RotateNodeIdentity { .. } => Rotate,
-        Mutation::Reserve { .. } => Reserve,
-        Mutation::Release { .. } => Release,
+        Mutation::Assign { .. } => Assign,
+        Mutation::Unassign { .. } => Unassign,
+        Mutation::SetPlacementHold { .. } => Hold,
         Mutation::EditNode { .. } => EditNode,
         Mutation::Initialise { .. }
         | Mutation::RefreshOperatorSetup { .. }
@@ -1030,7 +1132,7 @@ fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
     match (case, who) {
         (AccessCase::Report | AccessCase::Rotate, Who::SelfNode)
         | (AccessCase::Activate | AccessCase::PublishCa, Who::Control)
-        | (AccessCase::Reserve | AccessCase::Release, Who::Internal)
+        | (AccessCase::Assign | AccessCase::Unassign | AccessCase::Hold, Who::Control)
         | (AccessCase::Enrol, Who::Join)
         | (
             AccessCase::Configure
@@ -1049,15 +1151,22 @@ fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
         (AccessCase::PublishCa, Who::SelfNode | Who::OtherNode | Who::StaleNode) => {
             Err(ErrorCode::NotFound)
         }
-        (AccessCase::Activate, Who::StaleNode) => Err(ErrorCode::StaleIncarnation),
-        (AccessCase::Activate, Who::SelfNode | Who::OtherNode) => Err(ErrorCode::Forbidden),
+        (
+            AccessCase::Activate | AccessCase::Assign | AccessCase::Unassign | AccessCase::Hold,
+            Who::StaleNode,
+        ) => Err(ErrorCode::StaleIncarnation),
+        (
+            AccessCase::Activate | AccessCase::Assign | AccessCase::Unassign | AccessCase::Hold,
+            Who::SelfNode | Who::OtherNode,
+        ) => Err(ErrorCode::Forbidden),
         (AccessCase::Enrol, _) => Err(ErrorCode::InvalidCredentials),
         (
             AccessCase::Report
             | AccessCase::Activate
             | AccessCase::PublishCa
-            | AccessCase::Reserve
-            | AccessCase::Release,
+            | AccessCase::Assign
+            | AccessCase::Unassign
+            | AccessCase::Hold,
             _,
         ) => Err(ErrorCode::Unauthenticated),
         (
@@ -1137,22 +1246,35 @@ fn command_rows() -> Vec<(Mutation, Option<u64>)> {
             Some(1),
         ),
         (
-            Mutation::Reserve {
+            Mutation::Assign {
                 node,
                 expected_revision: 1,
-                request: ReservationRequest {
-                    workload_id: id(57),
+                workload_id: id(57),
+                request: PlacementRequest {
                     bucket: Bucket::Permanent,
                     architecture: "aarch64".into(),
                     role: HostRole::Vm,
                     resources: amounts([1, 2, 3, 4]),
-                    borrowed: Resources::default(),
+                    failover: false,
+                    required_node: None,
+                    excluded_nodes: Default::default(),
                 },
             },
             None,
         ),
         (
-            Mutation::Release {
+            Mutation::SetPlacementHold {
+                node,
+                expected_revision: 1,
+                hold: PlacementHold {
+                    fenced: true,
+                    draining: false,
+                },
+            },
+            None,
+        ),
+        (
+            Mutation::Unassign {
                 node,
                 expected_revision: 1,
                 workload_id: id(57),
@@ -1192,7 +1314,7 @@ fn cluster_authority_matrix_and_indistinguishable_node_errors() {
             .filter_map(|(mutation, _)| access_case(mutation))
             .collect::<BTreeSet<_>>()
             .len(),
-        13
+        14
     );
     let forbidden = serde_json::to_vec(&Problem::from(ErrorCode::NotFound)).unwrap();
     for (who, actor) in actors {
@@ -1228,6 +1350,7 @@ fn cluster_authority_matrix_and_indistinguishable_node_errors() {
             }
         }
         for kind in [
+            QueryKind::ExplainPlacement(placement_request()),
             QueryKind::NodeDefaults,
             QueryKind::List {
                 collection: Collection::JoinTokens,
@@ -1250,6 +1373,22 @@ fn cluster_authority_matrix_and_indistinguishable_node_errors() {
                 }
             );
         }
+        let planning = read_as(
+            &base,
+            actor,
+            QueryKind::PlanPlacement {
+                workload_id: id(90),
+                request: placement_request(),
+            },
+        )
+        .map(|_| ());
+        let expected = match who {
+            Who::Control => Ok(()),
+            Who::SelfNode | Who::OtherNode => Err(ErrorCode::Forbidden),
+            Who::StaleNode => Err(ErrorCode::StaleIncarnation),
+            _ => Err(ErrorCode::Unauthenticated),
+        };
+        assert_eq!(planning, expected, "{who:?}");
         for kind in [
             QueryKind::LocalNode {
                 node_id: HOST.node_id,
@@ -1289,24 +1428,26 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
         for (i, code) in errors.into_iter().enumerate() {
             let mut size = [1; 4];
             size[i] = dimensions(limit)[i] + 1;
-            let request = ReservationRequest {
-                workload_id: id(90),
+            let request = PlacementRequest {
                 bucket,
                 architecture: "aarch64".into(),
                 role: HostRole::Vm,
                 resources: amounts(size),
-                borrowed: Resources::default(),
+                failover: false,
+                required_node: None,
+                excluded_nodes: Default::default(),
             };
             assert_eq!(
                 run(
                     &mut tx,
                     command(
-                        Actor::Internal,
+                        Actor::Node(CONTROL),
                         seq,
                         None,
-                        Mutation::Reserve {
+                        Mutation::Assign {
                             node: HOST,
                             expected_revision: 1,
+                            workload_id: id(90),
                             request,
                         }
                     )
@@ -1316,24 +1457,26 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
             seq += 1;
         }
     }
-    let request = ReservationRequest {
-        workload_id: id(90),
+    let request = PlacementRequest {
         bucket: Bucket::Permanent,
         architecture: "aarch64".into(),
         role: HostRole::Vm,
         resources: amounts([1, 2, 3, 4]),
-        borrowed: Resources::default(),
+        failover: false,
+        required_node: None,
+        excluded_nodes: Default::default(),
     };
     assert!(matches!(
         run(
             &mut tx,
             command(
-                Actor::Internal,
+                Actor::Node(CONTROL),
                 seq,
                 None,
-                Mutation::Reserve {
+                Mutation::Assign {
                     node: HOST,
                     expected_revision: 1,
+                    workload_id: id(90),
                     request: request.clone(),
                 }
             )
@@ -1344,12 +1487,13 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
         run(
             &mut tx,
             command(
-                Actor::Internal,
+                Actor::Node(CONTROL),
                 seq + 1,
                 None,
-                Mutation::Reserve {
+                Mutation::Assign {
                     node: SECOND,
                     expected_revision: 1,
+                    workload_id: id(90),
                     request: request.clone(),
                 }
             )
@@ -1377,13 +1521,13 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
         run(
             &mut tx,
             command(
-                Actor::Internal,
+                Actor::Node(CONTROL),
                 seq + 3,
                 None,
-                Mutation::Release {
+                Mutation::Unassign {
                     node: HOST,
                     expected_revision: 2,
-                    workload_id: request.workload_id,
+                    workload_id: id(90),
                 }
             )
         ),
@@ -1393,12 +1537,13 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
         run(
             &mut tx,
             command(
-                Actor::Internal,
+                Actor::Node(CONTROL),
                 seq + 4,
                 None,
-                Mutation::Reserve {
+                Mutation::Assign {
                     node: SECOND,
                     expected_revision: 1,
+                    workload_id: id(90),
                     request,
                 }
             )
@@ -1571,4 +1716,452 @@ fn public_ca_requires_a_single_x509_ca_and_matching_fingerprint() {
     let mut wire = serde_json::to_value(ca).unwrap();
     wire["fingerprint"] = serde_json::Value::String(fixture_ca(2).fingerprint().to_owned());
     assert!(serde_json::from_value::<PublicControlCa>(wire).is_err());
+}
+
+fn placement_request() -> PlacementRequest {
+    PlacementRequest {
+        architecture: "aarch64".into(),
+        role: HostRole::Vm,
+        bucket: Bucket::Permanent,
+        resources: amounts([1, 2, 3, 4]),
+        failover: false,
+        required_node: None,
+        excluded_nodes: Default::default(),
+    }
+}
+
+fn one_node(request: &PlacementRequest, node: &Node, ledger: &CapacityLedger) -> PlacementDecision {
+    place(PlacementSnapshot {
+        request,
+        nodes: &[PlacementNode { node, ledger }],
+        assignment_reserved: false,
+    })
+}
+
+#[test]
+fn placement_examples_reach_every_contract_refusal() {
+    let contract: serde_json::Value =
+        serde_yaml_ng::from_str(include_str!("../../../../api/openapi.yaml")).unwrap();
+    let expected: BTreeSet<_> = contract["components"]["schemas"]["PlacementProblem"]["allOf"][1]
+        ["properties"]["code"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    let mut reached = BTreeSet::new();
+    let mut record = |decision| {
+        let PlacementDecision::Blocked { reason } = decision else {
+            panic!("expected placement refusal: {decision:?}");
+        };
+        reached.insert(reason.code());
+        reason
+    };
+    let default = placement_request();
+    let node = node(HOST, false);
+    let ledger = CapacityLedger::default();
+    for (reason, request, candidate) in [
+        (
+            ErrorCode::NodeAffinityMismatch,
+            PlacementRequest {
+                required_node: Some(SECOND.node_id),
+                ..default.clone()
+            },
+            node.clone(),
+        ),
+        (
+            ErrorCode::NodeExcluded,
+            PlacementRequest {
+                excluded_nodes: BTreeSet::from([HOST.node_id]),
+                ..default.clone()
+            },
+            node.clone(),
+        ),
+        (
+            ErrorCode::ArchitectureMismatch,
+            PlacementRequest {
+                architecture: "x86_64".into(),
+                ..default.clone()
+            },
+            node.clone(),
+        ),
+        (
+            ErrorCode::NoRole,
+            PlacementRequest {
+                role: HostRole::Container,
+                ..default.clone()
+            },
+            node.clone(),
+        ),
+        (
+            ErrorCode::InsufficientFailoverReserve,
+            PlacementRequest {
+                failover: true,
+                resources: amounts([351, 2, 3, 4]),
+                ..default.clone()
+            },
+            node.clone(),
+        ),
+    ] {
+        assert_eq!(record(one_node(&request, &candidate, &ledger)), reason);
+    }
+    for (reason, change) in [
+        (ErrorCode::NodeNotActive, 0),
+        (ErrorCode::NodeDraining, 1),
+        (ErrorCode::NodeFenced, 2),
+    ] {
+        let mut candidate = node.clone();
+        match change {
+            0 => candidate.cluster.state = NodeState::Removed,
+            1 => candidate.cluster.placement.draining = true,
+            _ => candidate.cluster.placement.fenced = true,
+        }
+        assert_eq!(record(one_node(&default, &candidate, &ledger)), reason);
+    }
+    for (index, reason) in [
+        ErrorCode::InsufficientCpu,
+        ErrorCode::InsufficientMemory,
+        ErrorCode::InsufficientDisk,
+        ErrorCode::InsufficientGpuMemory,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut size = [1, 2, 3, 4];
+        size[index] = dimensions(budgets().permanent)[index] + 1;
+        let request = PlacementRequest {
+            resources: amounts(size),
+            ..default.clone()
+        };
+        assert_eq!(record(one_node(&request, &node, &ledger)), reason);
+    }
+    for (reserved, reason) in [
+        (false, ErrorCode::NoEligibleNode),
+        (true, ErrorCode::AssignmentAlreadyReserved),
+    ] {
+        assert_eq!(
+            record(place(PlacementSnapshot {
+                request: &default,
+                nodes: &[],
+                assignment_reserved: reserved
+            })),
+            reason
+        );
+    }
+    assert_eq!(reached, expected);
+}
+
+#[test]
+fn failover_prefers_free_permanent_budget_and_never_uses_occupied_ephemeral_space() {
+    let mut host = node(HOST, false);
+    let mut other = node(SECOND, false);
+    let empty = CapacityLedger::default();
+    let request = PlacementRequest {
+        failover: true,
+        resources: amounts([300, 330, 430, 520]),
+        ..placement_request()
+    };
+    let borrowed = amounts([50, 10, 10, 10]);
+    assert!(matches!(one_node(&request, &host, &empty),
+        PlacementDecision::Place { borrowed: amount, .. } if amount == borrowed));
+    other.cluster.budgets.permanent = request.resources;
+    let choose = |a: &Node, b: &Node| {
+        place(PlacementSnapshot {
+            request: &request,
+            nodes: &[
+                PlacementNode {
+                    node: a,
+                    ledger: &empty,
+                },
+                PlacementNode {
+                    node: b,
+                    ledger: &empty,
+                },
+            ],
+            assignment_reserved: false,
+        })
+    };
+    assert!(matches!(
+        choose(&host, &other),
+        PlacementDecision::Place { node: SECOND, .. }
+    ));
+    host.cluster.budgets.permanent = request.resources;
+    assert!(matches!(
+        choose(&other, &host),
+        PlacementDecision::Place { node: HOST, .. }
+    ));
+
+    host.cluster.budgets = budgets();
+    let mut ledger = CapacityLedger::default();
+    let ephemeral = ReservationRequest {
+        workload_id: id(801),
+        bucket: Bucket::Ephemeral,
+        architecture: request.architecture.clone(),
+        role: request.role,
+        resources: budgets().ephemeral,
+        borrowed: Resources::default(),
+    };
+    ledger.reserve(&host, 1, ephemeral).unwrap();
+    assert_eq!(
+        one_node(&request, &host, &ledger),
+        PlacementDecision::Blocked {
+            reason: ErrorCode::InsufficientCpu
+        }
+    );
+    assert_eq!(ledger.reservations.len(), 1);
+    let regular = PlacementRequest {
+        failover: false,
+        ..request
+    };
+    assert_eq!(
+        one_node(&regular, &host, &empty),
+        PlacementDecision::Blocked {
+            reason: ErrorCode::InsufficientCpu
+        }
+    );
+
+    // A report shrinks physical capacity even though the configured budget is unchanged.
+    host.inventory = inventory([2, 1, 1_600, 1_700], AT);
+    assert_eq!(
+        one_node(&placement_request(), &host, &ledger),
+        PlacementDecision::Blocked {
+            reason: ErrorCode::InsufficientMemory
+        }
+    );
+    assert_eq!(ledger.reservations.len(), 1);
+    host.inventory = inventory([2, 100, 1_600, 1_700], AT);
+    let headroom = PlacementRequest {
+        resources: amounts([1, 41, 3, 4]),
+        ..placement_request()
+    };
+    assert_eq!(
+        one_node(&headroom, &host, &empty),
+        PlacementDecision::Blocked {
+            reason: ErrorCode::InsufficientMemory
+        }
+    );
+}
+
+#[test]
+fn placement_revisions_and_scheduler_receipts_survive_interleaved_commands() {
+    let (mut tx, _) = fixture();
+    let request = placement_request();
+    let workload_id = id(811);
+    let assign = |node, expected_revision| Mutation::Assign {
+        node,
+        expected_revision,
+        workload_id,
+        request: request.clone(),
+    };
+    let actor = Actor::Node(CONTROL);
+    let hold = |expected_revision, draining| Mutation::SetPlacementHold {
+        node: HOST,
+        expected_revision,
+        hold: PlacementHold {
+            fenced: false,
+            draining,
+        },
+    };
+    assert!(matches!(
+        run(&mut tx, command(actor, 1, None, hold(1, true))),
+        Applied::Resource(_)
+    ));
+    assert_eq!(
+        run(&mut tx, command(actor, 2, None, assign(HOST, 1))),
+        Applied::Rejected(ErrorCode::VersionConflict)
+    );
+    assert_eq!(
+        run(&mut tx, command(actor, 3, None, assign(HOST, 2))),
+        Applied::Rejected(ErrorCode::NodeDraining)
+    );
+    assert!(matches!(
+        run(&mut tx, command(actor, 4, None, hold(2, false))),
+        Applied::Resource(_)
+    ));
+    let original = command(actor, 5, None, assign(HOST, 3));
+    let recorded = run(&mut tx, original.clone());
+    assert!(matches!(recorded, Applied::Resource(_)));
+    let mut conflicting = command(actor, 8, None, assign(SECOND, 1));
+    conflicting.operation.as_mut().unwrap().id = original.operation.as_ref().unwrap().id;
+    assert_eq!(
+        run(&mut tx, conflicting),
+        Applied::Rejected(ErrorCode::OperationConflict)
+    );
+    let release = Mutation::Unassign {
+        node: HOST,
+        expected_revision: 4,
+        workload_id,
+    };
+    assert!(matches!(
+        run(&mut tx, command(actor, 6, None, release)),
+        Applied::Resource(_)
+    ));
+    assert!(matches!(
+        read_as(
+            &tx,
+            actor,
+            QueryKind::PlanPlacement {
+                workload_id,
+                request: request.clone()
+            }
+        ),
+        Ok(View::PlacementDecision(PlacementDecision::Place { .. }))
+    ));
+    for op in 7..=307 {
+        let noop = Mutation::Unassign {
+            node: HOST,
+            expected_revision: 5,
+            workload_id,
+        };
+        let mut noop = command(actor, op, None, noop);
+        noop.at = AT + 10;
+        assert_eq!(run(&mut tx, noop), Applied::Empty);
+    }
+    assert_eq!(run(&mut tx, original.clone()), recorded);
+    let mut expired = original;
+    expired.at += super::maintenance::SCHEDULER_RECEIPT_WINDOW;
+    // The bounded scheduler queue prunes independently of the unexpired hold receipts.
+    assert_eq!(
+        run(&mut tx, expired),
+        Applied::Rejected(ErrorCode::VersionConflict)
+    );
+    assert!(tx
+        .get(&RecordKey::AssignmentNode(workload_id))
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        run(&mut tx, command(actor, 1, None, hold(1, true))),
+        Applied::Resource(_)
+    ));
+}
+
+#[test]
+fn placement_at_cluster_scale() {
+    // All candidates qualify so the evaluation inspects every ledger entry.
+    let mut nodes = Vec::new();
+    let mut ledgers = Vec::new();
+    for index in 1..=1_000u128 {
+        let actor = NodeActor {
+            node_id: id(index),
+            incarnation: 1,
+        };
+        nodes.push(node(actor, false));
+        let reservations = (0..100u128)
+            .map(|job| {
+                let workload_id = id(100_000 + 100 * index + job);
+                (
+                    workload_id,
+                    ReservationRequest {
+                        workload_id,
+                        architecture: "aarch64".into(),
+                        role: HostRole::Vm,
+                        bucket: Bucket::Permanent,
+                        resources: amounts([1, 1, 1, 1]),
+                        borrowed: Resources::default(),
+                    },
+                )
+            })
+            .collect();
+        ledgers.push(CapacityLedger {
+            revision: 101,
+            reservations,
+        });
+    }
+    let candidates: Vec<_> = nodes
+        .iter()
+        .zip(&ledgers)
+        .map(|(node, ledger)| PlacementNode { node, ledger })
+        .collect();
+    let request = placement_request();
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        let decision = place(PlacementSnapshot {
+            request: std::hint::black_box(&request),
+            nodes: std::hint::black_box(&candidates),
+            assignment_reserved: false,
+        });
+        assert!(
+            matches!(decision, PlacementDecision::Place { node, expected_revision: 101, .. } if node.node_id == id(1))
+        );
+    }
+    eprintln!(
+        "1000 nodes, 100000 reservations, 10 placement evaluations: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn placement_explanation_wire_golden() {
+    let (mut tx, operator) = fixture();
+    let request = placement_request();
+    let workload_id = id(809);
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                300,
+                None,
+                Mutation::Assign {
+                    node: HOST,
+                    expected_revision: 1,
+                    workload_id,
+                    request: request.clone()
+                },
+            )
+        ),
+        Applied::Resource(_)
+    ));
+    let View::Placement(explanation) = read_as(
+        &tx,
+        operator,
+        QueryKind::ExplainPlacement(PlacementRequest {
+            excluded_nodes: BTreeSet::from([HOST.node_id]),
+            ..request
+        }),
+    )
+    .unwrap() else {
+        panic!("expected placement explanation")
+    };
+    let encoded = serde_json::to_value(&explanation).unwrap();
+    let expected = serde_json::json!({
+        "decision": {
+            "kind": "place",
+            "node": {"nodeId": CONTROL.node_id, "incarnation": 1},
+            "expectedRevision": 1,
+            "resources": {"cpuMillicores": 1, "memoryBytes": 2, "diskBytes": 3, "gpuMemoryBytes": 4},
+            "borrowed": {"cpuMillicores": 0, "memoryBytes": 0, "diskBytes": 0, "gpuMemoryBytes": 0}
+        },
+        "nodes": [
+            {
+                "node": {"nodeId": CONTROL.node_id, "incarnation": 1},
+                "decision": {
+                    "kind": "place",
+                    "node": {"nodeId": CONTROL.node_id, "incarnation": 1},
+                    "expectedRevision": 1,
+                    "resources": {"cpuMillicores": 1, "memoryBytes": 2, "diskBytes": 3, "gpuMemoryBytes": 4},
+                    "borrowed": {"cpuMillicores": 0, "memoryBytes": 0, "diskBytes": 0, "gpuMemoryBytes": 0}
+                }
+            },
+            {
+                "node": {"nodeId": HOST.node_id, "incarnation": 1},
+                "decision": {"kind": "blocked", "reason": "node_excluded"}
+            },
+            {
+                "node": {"nodeId": SECOND.node_id, "incarnation": 1},
+                "decision": {
+                    "kind": "place",
+                    "node": {"nodeId": SECOND.node_id, "incarnation": 1},
+                    "expectedRevision": 1,
+                    "resources": {"cpuMillicores": 1, "memoryBytes": 2, "diskBytes": 3, "gpuMemoryBytes": 4},
+                    "borrowed": {"cpuMillicores": 0, "memoryBytes": 0, "diskBytes": 0, "gpuMemoryBytes": 0}
+                }
+            }
+        ]
+    });
+    assert_eq!(encoded, expected);
+    assert_eq!(
+        serde_json::from_value::<PlacementExplanation>(encoded).unwrap(),
+        explanation
+    );
 }

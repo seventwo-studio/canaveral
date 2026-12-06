@@ -3,6 +3,16 @@ use super::*;
 pub const RECEIPT_REPLAY_WINDOW: Timestamp = 24 * 60 * 60;
 pub const RECEIPT_QUOTA: u16 = 256;
 pub const PRUNE_LIMIT: usize = 32;
+pub const SCHEDULER_RECEIPT_WINDOW: Timestamp = 5 * 60;
+pub const SCHEDULER_RECEIPT_QUOTA: u16 = 60_000;
+
+pub(super) fn quota(principal: ReceiptPrincipal) -> u16 {
+    if matches!(principal, ReceiptPrincipal::Scheduler(_)) {
+        SCHEDULER_RECEIPT_QUOTA
+    } else {
+        RECEIPT_QUOTA
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -33,11 +43,7 @@ pub struct Maintenance {
 }
 
 pub(super) fn clock(reader: &impl Reader) -> StorageResult<Maintenance> {
-    match reader.get(&RecordKey::Maintenance)? {
-        None => Ok(Maintenance::default()),
-        Some(Record::Maintenance(state)) => Ok(state),
-        _ => Err(StoreError::Corrupt),
-    }
+    queue_state(reader, &RecordKey::Maintenance)
 }
 
 pub(super) fn count(reader: &impl Reader, principal: ReceiptPrincipal) -> StorageResult<u16> {
@@ -87,29 +93,67 @@ fn prune(tx: &mut impl Transaction, target: PruneTarget) -> StorageResult<()> {
 }
 
 pub(super) fn advance(tx: &mut impl Transaction, timestamp: Timestamp) -> StorageResult<Timestamp> {
-    let mut state = clock(tx)?;
+    let at = clock(tx)?.at.max(timestamp);
+    advance_queue(tx, at, false, RECEIPT_REPLAY_WINDOW)?;
+    advance_queue(tx, at, true, SCHEDULER_RECEIPT_WINDOW)?;
+    Ok(at)
+}
+
+fn queue_state(reader: &impl Reader, key: &RecordKey) -> StorageResult<Maintenance> {
+    match reader.get(key)? {
+        None => Ok(Maintenance::default()),
+        Some(Record::Maintenance(state)) => Ok(state),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn queue_key(scheduler: bool, position: u64) -> RecordKey {
+    if scheduler {
+        RecordKey::SchedulerPruneQueue(position)
+    } else {
+        RecordKey::PruneQueue(position)
+    }
+}
+
+fn queue_state_key(scheduler: bool) -> RecordKey {
+    if scheduler {
+        RecordKey::SchedulerMaintenance
+    } else {
+        RecordKey::Maintenance
+    }
+}
+
+fn advance_queue(
+    tx: &mut impl Transaction,
+    at: Timestamp,
+    scheduler: bool,
+    window: Timestamp,
+) -> StorageResult<()> {
+    let state_key = queue_state_key(scheduler);
+    let mut state = queue_state(tx, &state_key)?;
     let previous = state.clone();
-    state.at = state.at.max(timestamp);
+    if !scheduler {
+        state.at = at;
+    }
     for _ in 0..PRUNE_LIMIT {
         if state.head == state.tail {
             break;
         }
-        let key = RecordKey::PruneQueue(state.head);
-        let Some(Record::PruneEntry { at, target }) = tx.get(&key)? else {
+        let key = queue_key(scheduler, state.head);
+        let Some(Record::PruneEntry { at: issued, target }) = tx.get(&key)? else {
             return Err(StoreError::Corrupt);
         };
-        if state.at.saturating_sub(at) < RECEIPT_REPLAY_WINDOW {
+        if at.saturating_sub(issued) < window {
             break;
         }
         prune(tx, target)?;
         tx.put(key, Record::Pruned)?;
         state.head += 1;
     }
-    let at = state.at;
     if previous != state {
-        tx.put(RecordKey::Maintenance, Record::Maintenance(state))?;
+        tx.put(state_key, Record::Maintenance(state))?;
     }
-    Ok(at)
+    Ok(())
 }
 
 pub(super) fn schedule(
@@ -117,17 +161,18 @@ pub(super) fn schedule(
     targets: Vec<PruneTarget>,
     at: Timestamp,
 ) -> StorageResult<()> {
-    if targets.is_empty() {
-        return Ok(());
-    }
-    let mut state = clock(tx)?;
     for target in targets {
+        let scheduler = matches!(&target, PruneTarget::Receipt { key }
+            if matches!(key.principal, ReceiptPrincipal::Scheduler(_)));
+        let state_key = queue_state_key(scheduler);
+        let mut state = queue_state(tx, &state_key)?;
         let next = state.tail.checked_add(1).ok_or(StoreError::Corrupt)?;
         tx.put(
-            RecordKey::PruneQueue(state.tail),
+            queue_key(scheduler, state.tail),
             Record::PruneEntry { at, target },
         )?;
         state.tail = next;
+        tx.put(state_key, Record::Maintenance(state))?;
     }
-    tx.put(RecordKey::Maintenance, Record::Maintenance(state))
+    Ok(())
 }

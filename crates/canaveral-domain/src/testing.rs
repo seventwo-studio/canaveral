@@ -1918,8 +1918,7 @@ async fn verify_cluster(
         Applied::Resource(Resource::Node(_))
     ));
 
-    let request = ReservationRequest {
-        workload_id: id(30_007),
+    let request = PlacementRequest {
         bucket: Bucket::Permanent,
         architecture: local.inventory.architecture.clone(),
         role: HostRole::Vm,
@@ -1927,18 +1926,21 @@ async fn verify_cluster(
             cpu_millicores: 400,
             ..Resources::default()
         },
-        borrowed: Resources::default(),
+        failover: false,
+        required_node: None,
+        excluded_nodes: Default::default(),
     };
     assert!(matches!(
         send(
             store,
             at,
-            Actor::Internal,
+            bootstrap,
             30_007,
             None,
-            Mutation::Reserve {
+            Mutation::Assign {
                 node: host,
                 expected_revision: 1,
+                workload_id: id(30_007),
                 request: request.clone(),
             }
         )
@@ -1987,16 +1989,14 @@ async fn verify_cluster(
         send(
             store,
             at,
-            Actor::Internal,
+            bootstrap,
             30_017,
             None,
-            Mutation::Reserve {
+            Mutation::Assign {
                 node: host,
                 expected_revision: node.cluster.ledger_revision,
-                request: ReservationRequest {
-                    workload_id: id(30_017),
-                    ..request
-                },
+                workload_id: id(30_017),
+                request,
             }
         )
         .await,
@@ -2021,10 +2021,10 @@ async fn verify_cluster(
         send(
             store,
             at,
-            Actor::Internal,
+            bootstrap,
             30_009,
             None,
-            Mutation::Release {
+            Mutation::Unassign {
                 node: host,
                 expected_revision: node.cluster.ledger_revision,
                 workload_id: id(30_007),

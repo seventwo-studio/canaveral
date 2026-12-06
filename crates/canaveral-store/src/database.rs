@@ -13,8 +13,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 6;
-const RAFT_FORMAT: u32 = 3;
+pub(crate) const SCHEMA_VERSION: u32 = 7;
+const RAFT_FORMAT: u32 = 4;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum OpenMode {
@@ -506,7 +506,7 @@ fn migrate(db: &mut Connection, version: u32, identity: Identity) -> Result<(), 
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            3..=5 => {}
+            3..=6 => {}
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

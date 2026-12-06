@@ -118,7 +118,12 @@ fn string_set(value: &Value) -> BTreeSet<&str> {
 fn internal_problem(code: ErrorCode) -> Option<&'static str> {
     match code {
         ErrorCode::UntrustedCertificateIssuer => Some("EnrolmentProblem"),
-        ErrorCode::NoRole
+        ErrorCode::NoEligibleNode
+        | ErrorCode::NodeAffinityMismatch
+        | ErrorCode::NodeExcluded
+        | ErrorCode::NodeFenced
+        | ErrorCode::NodeDraining
+        | ErrorCode::NoRole
         | ErrorCode::ArchitectureMismatch
         | ErrorCode::InsufficientCpu
         | ErrorCode::InsufficientMemory

@@ -68,6 +68,14 @@ route!(
     [ReadNode]
 );
 route!(
+    EXPLAIN_PLACEMENT,
+    "GET",
+    "/placement",
+    "explainPlacement",
+    "QueryKind::ExplainPlacement",
+    [ReadNode]
+);
+route!(
     GET_NODE,
     "GET",
     "/nodes/{nodeId}",
@@ -357,6 +365,7 @@ route!(
     [ReadInstallationDiagnostics]
 );
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    EXPLAIN_PLACEMENT,
     DELETE_NODE,
     ROTATE_NODE_IDENTITY,
     GET_NODE_DEFAULTS,

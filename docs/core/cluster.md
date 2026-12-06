@@ -79,9 +79,9 @@ management and node records.
 | Capacity | CPU millicores, memory bytes, disk bytes and GPU memory bytes are checked separately. Missing disk or GPU inventory contributes zero in that dimension. |
 | Budgets | Permanent, ephemeral and headroom together must fit reported capacity. A 422 problem points to the budget and carries a dimension-specific code. An explicit failover reserve must fit within ephemeral budget. |
 | Admission | A cluster-wide assignment can hold a reservation on one node at a time. Dropping a host role with live reservations is refused. A reservation requires an active node, matching architecture and the requested host role. It uses a cluster-wide assignment UUID, separate from a tenant-scoped workload ID. The expected ledger revision is compared before writing. |
-| Reserve | A permanent assignment may explicitly charge part of its request to the configured failover reserve. That charge consumes ephemeral capacity as well. The ledger accepts allocation intent and makes no failover decisions. |
+| Assign | An active control node supplies the request and target revision. Only a permanent failover can charge the configured failover reserve, and only for the part that exceeds free permanent budget. The borrowed part consumes ephemeral capacity. |
 | Reduction | Lowering a budget or reporting lower physical capacity can put the ledger over commitment. Existing allocations remain. New reservations are refused until usage fits. |
-| Release | Removing an existing allocation advances the revision. Releasing an absent allocation at the current revision is a no-op. |
+| Unassign | After confirmed stop or fencing, an active control node releases the allocation. Releasing an absent allocation at the current revision is a no-op. |
 
 The ledger and node summary update in the same transaction. The internal
 `CapacityLedger` query returns the assignments and revision for one current
@@ -89,6 +89,47 @@ incarnation. Public node watches show node state, ledger revision and whether
 it is over-committed. They do not expose assignment IDs. Tests cover node
 identity, stale incarnations, one-time token use and replay, last-control and
 reservation guards, and the ledger's bounds across mixed updates.
+
+## Placement
+
+`PlacementSnapshot` carries a request, one node and ledger per candidate, and
+whether the workload already has an assignment. The pure `place` function
+uses no clock or I/O. It picks a node that can use only its own bucket
+before a node that must borrow from the failover reserve, then the lowest
+UUID in byte order. If no node fits, the lowest UUID's reason is the overall
+reason. An empty snapshot reports `no_eligible_node`.
+
+`PlanPlacement` reads the assignment index and node ledgers in one snapshot
+for a current active control node. `Assign` validates the target incarnation
+and exact ledger revision, reruns the same admission checks, and updates the
+assignment index and ledger in one transaction. `SetPlacementHold` advances the
+revision when a control node changes the fencing or draining flags. Removal,
+role and budget changes, and reports that change physical capacity also
+invalidate earlier revisions. A hold or lower capacity stops new admissions
+without touching existing reservations.
+
+The reserve caps what a failover can borrow from currently free ephemeral
+budget. Ordinary ephemeral requests can use that budget while free.
+Placement leaves existing allocations in place. The recovery package must
+confirm storage and network exclusion before requesting failover and must
+confirm stop or fencing before releasing the old reservation. Preemption
+and the choice of usable data copies belong to later packages.
+
+Operators can use `GET /placement` to preview a hypothetical request. The
+response contains the placement decision and each node's result in UUID
+order. It contains no workload IDs, tenant names or existing reservations.
+
+Assignment and release receipts share a namespace per active control
+incarnation, across all targets. Each namespace retains up to 60,000
+receipts for five minutes of committed time. An authorised retry replays the
+original outcome while its receipt remains. A separate FIFO prunes up to 32
+expired scheduler receipts per apply,
+independently of the 24-hour ordinary queue. An expired receipt may still
+replay until pruned. After the window, the caller reconciles from current state
+and uses a fresh operation ID for a new attempt. Pruning leaves reservations
+intact, and the target revision and assignment index prevent old successful
+operations from mutating a newer allocation. Other command quotas and windows
+keep their foundation values.
 
 ## Certificate authority custody
 
@@ -116,10 +157,10 @@ issuance before custody was transferred.
 
 ## Deferred decisions
 
-This slice stops at identity, roles, budgets and reservation accounting.
+This slice covers identity, roles, budgets, placement and reservation accounting.
 Liveness, leases, promises, loss, fencing, failover execution, recovery,
 maintenance, mesh behavior, certificate signing and private material are
-outside this contract. Placement policy, quotas, queuing and preemption
+outside this contract. Project quotas, queuing and preemption
 remain separate.
 
 Inventory reports can show separate GPU and host memory figures. The hardware
@@ -127,12 +168,7 @@ package must settle how shared physical memory is reported on unified-memory
 hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
-The merged prototype writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 6. Raft format 3 identifies
-the merged persisted values. The foundation and cluster prototypes both used
-Raft format 2 for different data. The store rejects those prototypes and older
-stores at open. For development, use a fresh state directory.
-
-The scheduler needs a throughput and retention policy before using the
-internal receipt principal. The foundation quota of 256 receipts cannot
-support placement volume.
+The scheduler prototype writes command envelope version 2 and outcome envelope
+version 1. SQLite schema and state format are both 7. Raft format 4 identifies
+the scheduler's persisted values. The store rejects older prototypes at open.
+For development, use a fresh state directory.

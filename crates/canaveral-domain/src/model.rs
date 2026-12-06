@@ -1,6 +1,7 @@
 use crate::{
     ControlCaIssuer, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster, NodeDefaults,
-    NodeRoles, PasswordHash, PublicControlCa, PublicNodeIdentity, ReservationRequest, Verifier,
+    NodeRoles, PasswordHash, PlacementHold, PlacementRequest, PublicControlCa, PublicNodeIdentity,
+    Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -467,12 +468,18 @@ pub enum Mutation {
         node: NodeActor,
         identity: PublicNodeIdentity,
     },
-    Reserve {
+    Assign {
         node: NodeActor,
         expected_revision: Version,
-        request: ReservationRequest,
+        workload_id: Uuid,
+        request: PlacementRequest,
     },
-    Release {
+    SetPlacementHold {
+        node: NodeActor,
+        expected_revision: Version,
+        hold: PlacementHold,
+    },
+    Unassign {
         node: NodeActor,
         expected_revision: Version,
         workload_id: Uuid,
@@ -661,6 +668,11 @@ errors! {
     InsufficientMemory => ("insufficient_memory", 409, "Insufficient memory"),
     InsufficientDisk => ("insufficient_disk", 409, "Insufficient disk"),
     InsufficientGpuMemory => ("insufficient_gpu_memory", 409, "Insufficient GPU memory"),
+    NoEligibleNode => ("no_eligible_node", 409, "No node is available for placement"),
+    NodeAffinityMismatch => ("node_affinity_mismatch", 409, "Node does not match required affinity"),
+    NodeExcluded => ("node_excluded", 409, "Node is excluded from placement"),
+    NodeFenced => ("node_fenced", 409, "Node is fenced"),
+    NodeDraining => ("node_draining", 409, "Node is draining"),
     InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
     BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
     BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),

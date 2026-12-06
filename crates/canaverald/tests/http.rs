@@ -1121,6 +1121,9 @@ async fn tenant_matrix() {
             actors.sort_by_key(|actor| (is_allowed(*actor), *actor));
             for (index, actor) in actors.into_iter().enumerate() {
                 let mut case = route_case(template, name, actor, &f);
+                if name == "explainPlacement" {
+                    case.path.push_str("?architecture=aarch64&role=vm&bucket=permanent&cpuMillicores=1&memoryBytes=0&diskBytes=0&gpuMemoryBytes=0");
+                }
                 for param in operation["parameters"].as_array().into_iter().flatten() {
                     if param["in"] == "query"
                         && param["required"] == true
