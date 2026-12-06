@@ -1,7 +1,7 @@
 //! Committed admission for an already placed, lease-protected execution.
 use crate::{
-    Collection, HostRole, NodeActor, NodeState, Object, Reader, Record, RecordKey, Resource,
-    StorageResult, StoreError, Subject, Version,
+    Collection, ErrorCode, Fingerprint, HostRole, NodeActor, NodeState, Object, Reader, Record,
+    RecordKey, Resource, StorageResult, StoreError, Subject, Version,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -68,6 +68,56 @@ pub struct LeaseRenewal {
     pub required_revocation: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeaseLedger {
+    pub(crate) admission: LeaseAdmission,
+    pub(crate) retired: bool,
+    pub(crate) last: Option<AcceptedRenewal>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AcceptedRenewal {
+    challenge: u64,
+    digest: Fingerprint,
+    sent_nanos: u64,
+    term: u64,
+}
+
+impl LeaseLedger {
+    pub(crate) fn record(
+        mut self,
+        request: &LeaseRenewal,
+        term: u64,
+    ) -> StorageResult<Result<Self, ErrorCode>> {
+        if term == 0 || term < request.term_floor || term < request.admission.term {
+            return Ok(Err(ErrorCode::InvalidRequest));
+        }
+        let contents = serde_json::to_vec(request).map_err(|_| StoreError::Corrupt)?;
+        let digest = Fingerprint::of(&contents);
+        if let Some(last) = self.last {
+            if request.challenge == last.challenge && digest == last.digest && term == last.term {
+                return Ok(Err(ErrorCode::AlreadyExists));
+            }
+            if term < last.term
+                || request.challenge < last.challenge
+                || (request.challenge == last.challenge && digest != last.digest)
+                || (request.challenge > last.challenge && request.sent_nanos <= last.sent_nanos)
+            {
+                return Ok(Err(ErrorCode::OperationConflict));
+            }
+        }
+        self.last = Some(AcceptedRenewal {
+            challenge: request.challenge,
+            digest,
+            sent_nanos: request.sent_nanos,
+            term,
+        });
+        Ok(Ok(self))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LeaseRefusal {
     UnsupportedEpoch,
@@ -81,8 +131,17 @@ pub fn lease_admission(
     reader: &dyn Reader,
     execution_generation: Uuid,
 ) -> StorageResult<Option<LeaseAdmission>> {
+    Ok(lease_ledger(reader, execution_generation)?
+        .filter(|record| !record.retired)
+        .map(|record| record.admission))
+}
+
+pub(crate) fn lease_ledger(
+    reader: &dyn Reader,
+    execution_generation: Uuid,
+) -> StorageResult<Option<LeaseLedger>> {
     match reader.get(&RecordKey::LeaseAdmission(execution_generation))? {
-        Some(Record::LeaseAdmission(admission)) => Ok(Some(admission)),
+        Some(Record::LeaseLedger(ledger)) => Ok(Some(ledger)),
         None => Ok(None),
         _ => Err(StoreError::Corrupt),
     }

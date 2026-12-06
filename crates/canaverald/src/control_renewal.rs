@@ -28,27 +28,30 @@ impl ControlRenewalGate {
     pub fn new(feature: OrdinaryRenewal) -> Self {
         Self {
             feature,
-            clock: if feature.enabled() {
-                BootClock::open()
-            } else {
-                None
-            },
+            clock: BootClock::open(),
         }
     }
 
-    fn admit_entries(&self, entries: &[GateEntry<'_>]) -> GateDecision {
+    fn admit_entries(&self, entries: &[GateEntry<'_>], local_term: Option<u64>) -> GateDecision {
         for entry in entries {
-            if self.feature.enabled() && entry.voter_sets.is_some() {
+            let proposing = entry.index.is_none();
+            if proposing && self.feature.enabled() && entry.voter_sets.is_some() {
                 return GateDecision::Refuse;
             }
-            if let Some((actor, renewal)) = entry.command.and_then(renewal_command) {
-                if !self.feature.enabled()
+            if proposing && !self.feature.enabled() && entry.command.is_some_and(admission_command)
+            {
+                return GateDecision::Refuse;
+            }
+            if let Some((actor, renewal, committing_term)) = entry.command.and_then(renewal_command)
+            {
+                if (proposing && !self.feature.enabled())
                     || actor != Actor::Internal
                     || entry.leader_command.is_none()
                     || renewal.execution.epoch != LEASE_EPOCH
+                    || (proposing && local_term.is_some_and(|term| term != committing_term))
                     || entry
                         .position
-                        .is_some_and(|position| position.term < renewal.term_floor)
+                        .is_some_and(|position| position.term != committing_term)
                 {
                     return GateDecision::Refuse;
                 }
@@ -59,22 +62,21 @@ impl ControlRenewalGate {
 }
 
 impl ConsensusGate for ControlRenewalGate {
-    fn requires_durable_admission(&self) -> bool {
-        self.feature.enabled()
-    }
-
     fn check(&self, request: GateRequest<'_>) -> GateDecision {
-        let (peer, entries) = match request {
-            GateRequest::Campaign { local, .. } => (local, &[][..]),
-            GateRequest::Vote { candidate, .. } => (candidate, &[][..]),
+        let (peer, entries, term) = match request {
+            GateRequest::Campaign { local, .. } => (local, &[][..], None),
+            GateRequest::Vote { candidate, .. } => (candidate, &[][..], None),
             GateRequest::Append {
-                leader, entries, ..
-            } => (leader, entries),
+                leader,
+                entries,
+                term,
+                ..
+            } => (leader, entries, Some(term)),
         };
-        if self.feature.enabled() && peer.epoch != LEASE_EPOCH {
+        if peer.epoch != LEASE_EPOCH {
             return GateDecision::Refuse;
         }
-        self.admit_entries(entries)
+        self.admit_entries(entries, term)
     }
 
     fn authorize(
@@ -84,7 +86,7 @@ impl ConsensusGate for ControlRenewalGate {
     ) -> io::Result<GateDecision> {
         Ok(match change {
             DurableChange::Append { local, entries, .. } if local.epoch == LEASE_EPOCH => {
-                self.admit_entries(entries)
+                self.admit_entries(entries, None)
             }
             DurableChange::Vote { local, .. } if local.epoch != LEASE_EPOCH => GateDecision::Refuse,
             DurableChange::Append { .. } => GateDecision::Refuse,
@@ -100,8 +102,12 @@ impl ConsensusGate for ControlRenewalGate {
         renewal_command(command).is_some()
     }
 
+    fn requires_leader_proof(&self, command: &Command) -> bool {
+        admission_command(command)
+    }
+
     fn renewal_clock(&self) -> Option<RenewalInstant> {
-        let (origin, elapsed) = self.clock.as_ref()?.sample()?;
+        let (origin, elapsed) = self.clock.as_ref()?.sample_non_decreasing()?;
         Some(RenewalInstant {
             origin,
             elapsed_nanos: elapsed.0,
@@ -110,14 +116,21 @@ impl ConsensusGate for ControlRenewalGate {
 
     fn validate_renewal_signing(&self, command: &Command, reader: &dyn Reader) -> bool {
         self.feature.enabled()
-            && matches!(renewal_command(command), Some((Actor::Internal, renewal))
+            && matches!(renewal_command(command), Some((Actor::Internal, renewal, _))
                 if matches!(check_lease_renewal(reader, renewal), Ok(Ok(()))))
     }
 }
 
-fn renewal_command(Command::V2(body): &Command) -> Option<(Actor, &LeaseRenewal)> {
+fn admission_command(Command::V2(body): &Command) -> bool {
+    matches!(body.mutation, Mutation::AdmitProtectedExecution { .. })
+}
+
+fn renewal_command(Command::V2(body): &Command) -> Option<(Actor, &LeaseRenewal, u64)> {
     match &body.mutation {
-        Mutation::RenewProtectedExecution { renewal } => Some((body.actor, renewal)),
+        Mutation::RenewProtectedExecution {
+            renewal,
+            committing_term,
+        } => Some((body.actor, renewal, *committing_term)),
         _ => None,
     }
 }
@@ -274,6 +287,58 @@ mod tests {
             }),
             GateDecision::Refuse
         );
+    }
+
+    #[test]
+    fn proposal_switch_does_not_change_follower_admission() {
+        use canaveral_store::replication::{LeaderCommandPhase, LogPosition};
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../canaveral-domain/tests/command_v2.json"))
+                .unwrap();
+        let commands = fixture["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(|wire| serde_json::from_value::<Command>(wire).unwrap())
+            .filter(|command| admission_command(command) || renewal_command(command).is_some());
+        let off = ControlRenewalGate::new(OrdinaryRenewal::Disabled);
+        let on = ControlRenewalGate::new(OrdinaryRenewal::FixedEpoch);
+        let id = Uuid::from_u128(1);
+        let peer = PeerIdentity {
+            installation_id: id,
+            node_id: id,
+            incarnation: 1,
+            epoch: 1,
+        };
+        for command in commands {
+            let check = |gate: &ControlRenewalGate, index: Option<u64>, term| {
+                gate.check(GateRequest::Append {
+                    leader: peer,
+                    term,
+                    committed_index: Some(2),
+                    entries: &[GateEntry {
+                        index,
+                        position: index.map(|index| LogPosition {
+                            index,
+                            term,
+                            leader: id,
+                        }),
+                        command: Some(&command),
+                        voter_sets: None,
+                        leader_command: Some(LeaderCommandPhase::Intent),
+                    }],
+                })
+            };
+            assert_eq!(check(&off, None, 1), GateDecision::Refuse);
+            assert_eq!(check(&on, None, 1), GateDecision::Allow);
+            assert_eq!(check(&off, Some(3), 1), GateDecision::Allow);
+            assert_eq!(check(&on, Some(3), 1), GateDecision::Allow);
+            if renewal_command(&command).is_some() {
+                assert_eq!(check(&off, Some(3), 2), GateDecision::Refuse);
+                assert_eq!(check(&on, None, 2), GateDecision::Refuse);
+            }
+        }
     }
 
     #[tokio::test]

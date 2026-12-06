@@ -268,7 +268,13 @@ fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution()
         required_revocation: admission.required_revocation,
     };
     let admit = Mutation::AdmitProtectedExecution { admission };
-    let renew = Mutation::RenewProtectedExecution { renewal };
+    let renew = Mutation::RenewProtectedExecution {
+        renewal,
+        committing_term: 1,
+    };
+    let retire = Mutation::RetireProtectedExecution {
+        execution_generation: execution.execution_generation,
+    };
     let query = QueryKind::LeaseAdmission {
         execution_generation: execution.execution_generation,
     };
@@ -294,7 +300,7 @@ fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution()
         Actor::ProjectKey(verifier(63)),
     ] {
         assert!(read_as(&tx, actor, query.clone()).is_err());
-        for mutation in [admit.clone(), renew.clone()] {
+        for mutation in [admit.clone(), renew.clone(), retire.clone()] {
             assert!(matches!(
                 propose(&mut tx, actor, mutation),
                 Outcome::V1(Applied::Rejected(_))
@@ -304,6 +310,10 @@ fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution()
     assert_eq!(
         read_as(&tx, Actor::Internal, query.clone()),
         Ok(View::LeaseAdmission(None))
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, retire.clone()),
+        Applied::Rejected(ErrorCode::NotFound).into()
     );
     tx.put(
         RecordKey::AssignmentNode(execution.workload_id),
@@ -320,7 +330,7 @@ fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution()
         Applied::Empty.into()
     );
     assert_eq!(
-        propose(&mut tx, Actor::Internal, admit),
+        propose(&mut tx, Actor::Internal, admit.clone()),
         Applied::Empty.into()
     );
     let mut conflicting = admission;
@@ -353,14 +363,90 @@ fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution()
         Applied::Rejected(ErrorCode::AlreadyExists).into()
     );
     assert_eq!(
-        read_as(&tx, Actor::Internal, query),
+        read_as(&tx, Actor::Internal, query.clone()),
         Ok(View::LeaseAdmission(Some(admission)))
     );
     assert_eq!(
         propose(&mut tx, Actor::Internal, renew.clone()),
         Applied::Empty.into()
     );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, renew.clone()),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
+    );
+    assert_eq!(
+        propose(
+            &mut tx,
+            Actor::Internal,
+            Mutation::RenewProtectedExecution {
+                committing_term: 1,
+                renewal: LeaseRenewal {
+                    sent_nanos: renewal.sent_nanos + 1,
+                    ..renewal
+                },
+            }
+        ),
+        Applied::Rejected(ErrorCode::OperationConflict).into()
+    );
+    let repropose = |tx: &mut MemoryTransaction, renewal, committing_term| {
+        propose(
+            tx,
+            Actor::Internal,
+            Mutation::RenewProtectedExecution {
+                renewal,
+                committing_term,
+            },
+        )
+    };
+    let ledger_key = RecordKey::LeaseAdmission(execution.execution_generation);
+    let row = serde_json::to_vec(&tx.get(&ledger_key).unwrap().unwrap()).unwrap();
+    tx.put(ledger_key, serde_json::from_slice(&row).unwrap())
+        .unwrap();
+    assert_eq!(
+        repropose(&mut tx, renewal, 1),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
+    );
+    assert_eq!(repropose(&mut tx, renewal, 2), Applied::Empty.into());
+    let changed = LeaseRenewal {
+        sent_nanos: renewal.sent_nanos + 1,
+        ..renewal
+    };
+    assert_eq!(
+        repropose(&mut tx, changed, 3),
+        Applied::Rejected(ErrorCode::OperationConflict).into()
+    );
+    let next = LeaseRenewal {
+        challenge: renewal.challenge + 1,
+        ..renewal
+    };
+    assert_eq!(
+        repropose(&mut tx, next, 2),
+        Applied::Rejected(ErrorCode::OperationConflict).into()
+    );
+    let next = LeaseRenewal {
+        sent_nanos: next.sent_nanos + 1,
+        ..next
+    };
+    assert_eq!(repropose(&mut tx, next, 2), Applied::Empty.into());
+    assert_eq!(
+        repropose(
+            &mut tx,
+            LeaseRenewal {
+                sent_nanos: next.sent_nanos + 1,
+                ..renewal
+            },
+            3
+        ),
+        Applied::Rejected(ErrorCode::OperationConflict).into()
+    );
     for (modified, reason) in [
+        (
+            LeaseRenewal {
+                permit_id: admission.permit_id + 1,
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
         (
             LeaseRenewal {
                 execution: ProtectedExecution {
@@ -450,7 +536,15 @@ fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution()
         );
     }
     assert_eq!(tx.change_bounds().unwrap(), changes);
-    let mut reincarnated = fixture_node(&tx, HOST);
+    let active = fixture_node(&tx, HOST);
+    let mut inactive = active.clone();
+    inactive.cluster.state = NodeState::Joining;
+    put_node(&mut tx, inactive);
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    let mut reincarnated = active.clone();
     reincarnated.cluster.incarnation += 1;
     put_node(&mut tx, reincarnated);
     assert_eq!(
@@ -460,6 +554,27 @@ fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution()
     assert_eq!(
         propose(&mut tx, Actor::Internal, renew),
         Applied::Rejected(ErrorCode::InvalidRequest).into()
+    );
+    put_node(&mut tx, active);
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, retire.clone()),
+        Applied::Empty.into()
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, retire),
+        Applied::Empty.into()
+    );
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query),
+        Ok(View::LeaseAdmission(None))
+    );
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, admit),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
     );
 }
 
@@ -1452,6 +1567,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::EditNode { .. } => EditNode,
         Mutation::AdmitProtectedExecution { .. }
         | Mutation::RenewProtectedExecution { .. }
+        | Mutation::RetireProtectedExecution { .. }
         | Mutation::Initialise { .. }
         | Mutation::RefreshOperatorSetup { .. }
         | Mutation::EditInstallation { .. }

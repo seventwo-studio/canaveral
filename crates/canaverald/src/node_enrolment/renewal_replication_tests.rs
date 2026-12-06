@@ -78,6 +78,14 @@ impl TestVoter {
         &mut self,
         store: Arc<SqliteStore>,
     ) -> (tokio::sync::watch::Sender<()>, tokio::task::JoinHandle<()>) {
+        self.serve_with(store, OrdinaryRenewal::FixedEpoch)
+    }
+
+    fn serve_with(
+        &mut self,
+        store: Arc<SqliteStore>,
+        renewal: OrdinaryRenewal,
+    ) -> (tokio::sync::watch::Sender<()>, tokio::task::JoinHandle<()>) {
         let (stop, receiver) = tokio::sync::watch::channel(());
         let socket = self.listener.take();
         let directory = self.directory.path().to_owned();
@@ -86,7 +94,7 @@ impl TestVoter {
                 Listener {
                     socket,
                     replicated: true,
-                    renewal: OrdinaryRenewal::FixedEpoch,
+                    renewal,
                     ..Listener::new(None)
                 },
                 store,
@@ -406,21 +414,9 @@ async fn three_fixed_voters() -> (
     let checkpoint = control_proof::current(&stores[0]).await.unwrap();
     wait_applied(&stores, checkpoint.position.index).await;
     let heartbeat = heartbeat_for(first.subject, &checkpoint);
-    let lagging = voters[2].subject.node_id;
-    for voter in &voters[..2] {
-        network.cut(voter.subject.node_id, lagging, true);
-        network.cut(lagging, voter.subject.node_id, true);
-    }
-    admit_heartbeat(&stores[0], first.subject, heartbeat).await;
-    let admission_frontier = stores[0].leader_barrier().await.unwrap().through.index;
-    assert!(stores[2].health().await.unwrap().last_applied.unwrap() < admission_frontier);
     let markers = stores.iter().map(SqliteStore::marker).collect::<Vec<_>>();
     for store in stores {
         store.shutdown().await.unwrap();
-    }
-    for voter in &voters[..2] {
-        network.cut(voter.subject.node_id, lagging, false);
-        network.cut(lagging, voter.subject.node_id, false);
     }
     let mut fixed = Vec::new();
     for (marker, voter) in markers.into_iter().zip(&voters) {
@@ -434,7 +430,6 @@ async fn three_fixed_voters() -> (
             .unwrap(),
         );
     }
-    wait_applied(&fixed, admission_frontier).await;
     for learner in &fixed[1..] {
         let snapshot = learner.health().await.unwrap().snapshot_last_index.unwrap();
         assert!(
@@ -442,7 +437,37 @@ async fn three_fixed_voters() -> (
             "seed {SEED}: learner lost its pre-promotion snapshot"
         );
     }
-    let fixed = fixed.into_iter().map(Arc::new).collect();
+    let mut fixed: Vec<_> = fixed.into_iter().map(Arc::new).collect();
+    let leader = elected(&voters, &fixed, None).await;
+    let lagging = (leader + 1) % voters.len();
+    let lagging_id = voters[lagging].subject.node_id;
+    for voter in voters
+        .iter()
+        .filter(|voter| voter.subject.node_id != lagging_id)
+    {
+        network.cut(voter.subject.node_id, lagging_id, true);
+        network.cut(lagging_id, voter.subject.node_id, true);
+    }
+    admit_heartbeat(&fixed[leader], first.subject, heartbeat).await;
+    let through = fixed[leader].leader_barrier().await.unwrap().through.index;
+    assert!(fixed[lagging].health().await.unwrap().last_applied.unwrap() < through);
+    let old = Arc::try_unwrap(fixed.remove(lagging)).ok().unwrap();
+    let marker = old.marker();
+    old.shutdown().await.unwrap();
+    let learner = &voters[lagging];
+    fixed.insert(
+        lagging,
+        Arc::new(
+            SqliteStore::open_replicated(
+                learner.path(),
+                marker,
+                learner.options(&network, first, OrdinaryRenewal::FixedEpoch),
+            )
+            .await
+            .unwrap(),
+        ),
+    );
+    wait_applied(std::slice::from_ref(&*fixed[lagging]), through).await;
     (voters, fixed, network, heartbeat)
 }
 
@@ -546,6 +571,27 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
         propose_over_mtls(&voters, old, endpoints[old], heartbeat, None).await,
         &checkpoint,
     );
+    let old_authority = stores[old].leader_command_authority().await.unwrap();
+    let stored = stores[old]
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::LeaseAdmission {
+                execution_generation: heartbeat.execution.generation,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let View::LeaseAdmission(Some(admission)) = stored.value else {
+        panic!("seed {SEED}: missing applied admission");
+    };
+    let roster = canaverald::control_renewal::roster_from_verified_checkpoint(&checkpoint).unwrap();
+    let command = renewal::prepare(heartbeat, &roster, admission, old_authority).unwrap();
+    let old_receipt = stores[old]
+        .lookup_renewal_confirmation(old_authority.term, &command)
+        .await
+        .unwrap();
     let mut stream =
         heartbeat_connection(endpoints[old], &voters[old].ca.certificate, &voters[0]).await;
     let old_id = voters[old].subject.node_id;
@@ -556,6 +602,12 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
         }
     }
     let new = elected(&voters, &stores, Some(old)).await;
+    assert!(stores[old]
+        .sign_renewal(&old_receipt, |_, _| {
+            panic!("seed {SEED}: deposed replica reached the signer");
+        })
+        .await
+        .is_err());
     let former = &voters[old].ca;
     let request = STANDARD.encode(Message::Request(heartbeat).encode().unwrap());
     let previous = Some(renewal::Attempt {
@@ -590,7 +642,10 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
     }
     let refused = renewal::answer(
         &stores[old],
-        OrdinaryRenewal::FixedEpoch,
+        (
+            OrdinaryRenewal::FixedEpoch,
+            &Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch)),
+        ),
         Some(&checkpoint),
         client,
         (&former.certificate, &former.private_key),
@@ -608,6 +663,24 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
     if new != follower {
         servers.push(voters[new].serve(stores[new].clone()));
     }
+    let stale = heartbeat_exchange(
+        endpoints[new],
+        &voters[new].ca.certificate,
+        &voters[0],
+        heartbeat,
+        Some(renewal::Attempt {
+            term: old_authority.term,
+            retry: false,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        stale,
+        Reply::RenewalRefused {
+            reason: renewal::Refused::Unavailable,
+            leader: None
+        }
+    ));
     let after = verified_grant(
         propose_over_mtls(
             &voters,
@@ -629,6 +702,82 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
         stop.send(()).unwrap();
         server.await.unwrap();
     }
+    for store in stores {
+        Arc::try_unwrap(store)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
+    let (mut voters, mut stores, network, heartbeat) = three_fixed_voters().await;
+    let leader = elected(&voters, &stores, None).await;
+    let disabled = (leader + 1) % voters.len();
+    let old = Arc::try_unwrap(stores.remove(disabled)).ok().unwrap();
+    let marker = old.marker();
+    old.shutdown().await.unwrap();
+    let store = SqliteStore::open_replicated(
+        voters[disabled].path(),
+        marker,
+        voters[disabled].options(&network, &voters[0], OrdinaryRenewal::Disabled),
+    )
+    .await
+    .unwrap();
+    stores.insert(disabled, Arc::new(store));
+    let endpoints = voters.iter().map(TestVoter::address).collect::<Vec<_>>();
+    let (stop_disabled, disabled_server) =
+        voters[disabled].serve_with(stores[disabled].clone(), OrdinaryRenewal::Disabled);
+    let (stop_leader, leader_server) = voters[leader].serve(stores[leader].clone());
+    let checkpoint = control_proof::current(&stores[leader]).await.unwrap();
+    let grant = verified_grant(
+        propose_over_mtls(&voters, leader, endpoints[leader], heartbeat, None).await,
+        &checkpoint,
+    );
+    wait_applied(
+        std::slice::from_ref(&*stores[disabled]),
+        grant.renewal.index,
+    )
+    .await;
+    assert_eq!(
+        stores[disabled]
+            .renewal_cutoff()
+            .await
+            .unwrap()
+            .unwrap()
+            .through
+            .index,
+        grant.renewal.index
+    );
+    for attempt in [
+        None,
+        Some(renewal::Attempt {
+            term: grant.renewal.term,
+            retry: true,
+        }),
+    ] {
+        assert!(matches!(
+            heartbeat_exchange(
+                endpoints[disabled],
+                &voters[disabled].ca.certificate,
+                &voters[0],
+                heartbeat,
+                attempt
+            )
+            .await,
+            Reply::RenewalRefused {
+                reason: renewal::Refused::Disabled,
+                leader: None
+            }
+        ));
+    }
+    stop_disabled.send(()).unwrap();
+    stop_leader.send(()).unwrap();
+    disabled_server.await.unwrap();
+    leader_server.await.unwrap();
     for store in stores {
         Arc::try_unwrap(store)
             .ok()

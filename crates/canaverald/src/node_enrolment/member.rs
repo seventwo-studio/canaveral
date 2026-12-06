@@ -3,10 +3,10 @@ use canaveral_supervisor::{
     renewal::{Heartbeat, Message, VerifiedEnvelope, HEARTBEAT_INTERVAL},
     Outcome as SupervisorOutcome,
 };
-use canaverald::control_renewal::{HostHeartbeats, HostRenewalTrust};
+use canaverald::control_renewal::{roster_from_verified_checkpoint, HostHeartbeats};
 use clap::Args;
 use rustls::pki_types::ServerName;
-use std::{os::unix::fs::MetadataExt, path::PathBuf};
+use std::{collections::BTreeMap, os::unix::fs::MetadataExt, path::PathBuf};
 use tokio::net::TcpStream;
 
 #[derive(Args)]
@@ -579,15 +579,19 @@ async fn drive_heartbeats(
 ) {
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut pending = PendingHeartbeat::default();
+    let mut worker = HeartbeatWorker::default();
     loop {
         heartbeat.tick().await;
         let state = latest.borrow().clone();
-        let _ = tokio::time::timeout(
+        if tokio::time::timeout(
             HEARTBEAT_INTERVAL,
-            renewal_tick(&execution, &state, key, &mut pending),
+            renewal_tick(&execution, &state, key, &mut worker),
         )
-        .await;
+        .await
+        .is_err()
+        {
+            worker.condition(ContactFailure::Timeout);
+        }
     }
 }
 
@@ -597,136 +601,297 @@ struct PendingHeartbeat {
     submitted_term: Option<u64>,
 }
 
+#[derive(Default)]
+struct HeartbeatWorker {
+    pending: PendingHeartbeat,
+    next_endpoint: usize,
+    preferred: Option<SocketAddr>,
+    failures: BTreeMap<ContactFailure, u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ContactFailure {
+    NoVerifiedControl,
+    SupervisorUnavailable,
+    Timeout,
+    Tls,
+    Transport,
+    Malformed,
+    RejectedHint,
+    StaleTerm,
+    Refused(renewal::Refused),
+    SignedRefusal,
+    RateLimited,
+    Rejected,
+}
+
+impl HeartbeatWorker {
+    fn condition(&mut self, condition: ContactFailure) {
+        let count = self.failures.entry(condition).or_default();
+        *count = count.saturating_add(1);
+        if count.is_power_of_two() {
+            tracing::warn!(?condition, count = *count, "lease renewal contact failed");
+        }
+    }
+}
+
 async fn renewal_tick(
     execution: &HostHeartbeats,
     state: &MemberState,
     key: &KeyPair,
-    pending: &mut PendingHeartbeat,
+    worker: &mut HeartbeatWorker,
 ) {
-    let request = match execution.record_request(pending.challenge).await {
+    let request = match execution.record_request(worker.pending.challenge).await {
         Some(Ok(request)) => request,
-        Some(Err(SupervisorOutcome::NoOutstandingRequest)) if pending.challenge.is_some() => {
-            *pending = PendingHeartbeat::default();
+        Some(Err(SupervisorOutcome::NoOutstandingRequest))
+            if worker.pending.challenge.is_some() =>
+        {
+            worker.pending = PendingHeartbeat::default();
             let Some(Ok(request)) = execution.record_request(None).await else {
+                worker.condition(ContactFailure::SupervisorUnavailable);
                 return;
             };
             request
         }
-        _ => return,
+        _ => {
+            worker.condition(ContactFailure::SupervisorUnavailable);
+            return;
+        }
     };
-    pending.challenge = Some(request.request.challenge);
-    if let Some(reply) = submit_heartbeat(state, key, request, pending).await {
+    worker.pending.challenge = Some(request.request.challenge);
+    if let Some(reply) = submit_heartbeat(state, key, request, worker).await {
         execution.deliver(reply).await;
-        *pending = PendingHeartbeat::default();
+        worker.pending = PendingHeartbeat::default();
     }
+}
+
+struct HeartbeatContact<'a> {
+    identity: (&'a KeyPair, &'a Issued),
+    checkpoint: &'a Checkpoint,
+    roster: canaveral_supervisor::renewal::Roster,
+    roots: Vec<PublicControlCa>,
+    heartbeat: Heartbeat,
+    envelope: String,
 }
 
 async fn submit_heartbeat(
     state: &MemberState,
     key: &KeyPair,
     heartbeat: Heartbeat,
-    pending: &mut PendingHeartbeat,
+    worker: &mut HeartbeatWorker,
 ) -> Option<VerifiedEnvelope> {
-    let Phase::Active { certificate } = &state.phase else {
-        return None;
-    };
-    let checkpoint = state.checkpoint.as_ref()?;
-    let trust = HostRenewalTrust::from_verified_checkpoint(checkpoint)?;
-    let roster = trust.configuration().roster;
-    let envelope = STANDARD.encode(Message::Request(heartbeat).encode().ok()?);
-    let request = Request::Heartbeat {
-        envelope: envelope.clone(),
-        attempt: None,
-    };
-    let roots = roster
-        .keys
-        .keys()
-        .map(|id| checkpoint.authorities.get(id).cloned())
-        .collect::<Option<Vec<_>>>()?;
-    let mut roots = roots;
-    let mut stream = connect(&state.endpoints, &roots, Some((key, certificate)))
-        .await
-        .ok()?;
-    let mut reply = exchange_heartbeat(&mut stream, &request).await.ok()?;
-    if let Reply::RenewalRefused {
-        reason: renewal::Refused::NotLeader,
-        leader: Some(leader),
-    } = reply
-    {
-        if !roster.keys.contains_key(&leader.id)
-            || !checkpoint
-                .endpoints
-                .get(&leader.id)?
-                .contains(&leader.address)
-        {
+    let setup = || {
+        let Phase::Active { certificate } = &state.phase else {
             return None;
-        }
-        let authority = checkpoint.authorities.get(&leader.id)?;
-        roots = vec![authority.clone()];
-        stream = connect(&[leader.address], &roots, Some((key, certificate)))
-            .await
-            .ok()?;
-        reply = exchange_heartbeat(&mut stream, &request).await.ok()?;
-    }
-    let Reply::RenewalReady { term } = reply else {
+        };
+        let checkpoint = state.checkpoint.as_ref()?;
+        let roster = roster_from_verified_checkpoint(checkpoint)?;
+        let roots = roster
+            .keys
+            .keys()
+            .map(|id| checkpoint.authorities.get(id).cloned())
+            .collect::<Option<Vec<_>>>()?;
+        Some(HeartbeatContact {
+            identity: (key, certificate),
+            checkpoint,
+            roster,
+            roots,
+            heartbeat,
+            envelope: STANDARD.encode(Message::Request(heartbeat).encode().ok()?),
+        })
+    };
+    let Some(contact) = setup() else {
+        worker.condition(ContactFailure::NoVerifiedControl);
         return None;
     };
-    if term < heartbeat.term_floor
-        || pending
-            .submitted_term
-            .is_some_and(|previous| term < previous)
+    let mut endpoints = state.endpoints.clone();
+    if endpoints.is_empty() {
+        worker.condition(ContactFailure::NoVerifiedControl);
+        return None;
+    }
+    let count = endpoints.len();
+    endpoints.rotate_left(worker.next_endpoint % count);
+    worker.next_endpoint = (worker.next_endpoint + 1) % count;
+    if let Some(index) = endpoints
+        .iter()
+        .position(|address| Some(*address) == worker.preferred)
     {
-        return None;
+        endpoints[..=index].rotate_right(1);
     }
-    let endpoint = stream.get_ref().0.peer_addr().ok()?;
-    drop(stream);
-    let mut stream = connect(&[endpoint], &roots, Some((key, certificate)))
+    let budget = (HEARTBEAT_INTERVAL - Duration::from_millis(250)) / count as u32;
+    for endpoint in endpoints {
+        let result = tokio::time::timeout(
+            budget,
+            contact.attempt(endpoint, &mut worker.pending, &mut worker.preferred),
+        )
+        .await;
+        match result {
+            Ok(Ok(reply)) => {
+                if matches!(reply.message(), Message::Refusal(_)) {
+                    worker.condition(ContactFailure::SignedRefusal);
+                }
+                return Some(reply);
+            }
+            Ok(Err(failure)) => {
+                worker.condition(failure);
+                if matches!(
+                    failure,
+                    ContactFailure::Refused(
+                        renewal::Refused::RequestExpired
+                            | renewal::Refused::AlreadyRecorded
+                            | renewal::Refused::RequestConflict
+                    )
+                ) {
+                    worker.pending = PendingHeartbeat::default();
+                    break;
+                }
+            }
+            Err(_) => worker.condition(ContactFailure::Timeout),
+        }
+    }
+    None
+}
+
+impl HeartbeatContact<'_> {
+    async fn attempt(
+        &self,
+        mut endpoint: SocketAddr,
+        pending: &mut PendingHeartbeat,
+        preferred: &mut Option<SocketAddr>,
+    ) -> Result<VerifiedEnvelope, ContactFailure> {
+        let probe = Request::Heartbeat {
+            envelope: self.envelope.clone(),
+            attempt: None,
+        };
+        let mut roots = self.roots.as_slice();
+        let mut reply = self.exchange(endpoint, roots, &probe).await?;
+        *preferred = Some(endpoint);
+        if let Reply::RenewalRefused {
+            reason: renewal::Refused::NotLeader,
+            leader: Some(leader),
+        } = reply
+        {
+            let authority = self.hint(&leader)?;
+            roots = std::slice::from_ref(authority);
+            endpoint = leader.address;
+            reply = self.exchange(endpoint, roots, &probe).await?;
+            *preferred = Some(endpoint);
+        }
+        let Reply::RenewalReady { term } = reply else {
+            return Err(reply_failure(reply));
+        };
+        if term < self.heartbeat.term_floor
+            || pending
+                .submitted_term
+                .is_some_and(|previous| term < previous)
+        {
+            return Err(ContactFailure::StaleTerm);
+        }
+        let mut stream = connect(&[endpoint], roots, Some(self.identity))
+            .await
+            .map_err(|_| ContactFailure::Tls)?;
+        let previous = pending.submitted_term;
+        let attempt = renewal::Attempt {
+            term,
+            retry: previous == Some(term),
+        };
+        // A cancelled or failed write can still reach the leader.
+        pending.submitted_term = Some(term);
+        let reply = exchange_heartbeat(
+            &mut stream,
+            &Request::Heartbeat {
+                envelope: self.envelope.clone(),
+                attempt: Some(attempt),
+            },
+        )
         .await
-        .ok()?;
-    let attempt = renewal::Attempt {
-        term,
-        retry: pending.submitted_term == Some(term),
-    };
-    // A cancelled or failed write can still reach the leader.
-    pending.submitted_term = Some(term);
-    let reply = exchange_heartbeat(
-        &mut stream,
-        &Request::Heartbeat {
-            envelope,
-            attempt: Some(attempt),
-        },
-    )
-    .await
-    .ok()?;
-    if matches!(
-        reply,
-        Reply::RenewalRefused {
-            reason: renewal::Refused::RequestExpired,
-            ..
+        .map_err(exchange_failure)?;
+        if matches!(
+            reply,
+            Reply::RenewalRefused {
+                reason: renewal::Refused::Busy,
+                ..
+            }
+        ) {
+            // The leader explicitly refused admission before queuing the request.
+            pending.submitted_term = previous;
         }
-    ) {
-        *pending = PendingHeartbeat::default();
-        return None;
+        self.verify(reply, term)
     }
-    let Reply::Renewal {
-        envelope,
-        signature,
-    } = reply
-    else {
-        return None;
-    };
-    let reply = VerifiedEnvelope::verify(
-        &STANDARD.decode(envelope).ok()?,
-        &STANDARD.decode(signature).ok()?,
-        roster,
-    )
-    .ok()?;
-    match reply.message() {
-        Message::Grant(grant) if grant.heartbeat == heartbeat && grant.renewal.term == term => {
-            Some(reply)
+
+    fn hint(&self, leader: &renewal::LeaderContact) -> Result<&PublicControlCa, ContactFailure> {
+        if !self.roster.keys.contains_key(&leader.id)
+            || !self
+                .checkpoint
+                .endpoints
+                .get(&leader.id)
+                .is_some_and(|addresses| addresses.contains(&leader.address))
+        {
+            return Err(ContactFailure::RejectedHint);
         }
-        Message::Refusal(refusal) if refusal.heartbeat == heartbeat => Some(reply),
-        _ => None,
+        self.checkpoint
+            .authorities
+            .get(&leader.id)
+            .ok_or(ContactFailure::RejectedHint)
+    }
+
+    async fn exchange(
+        &self,
+        endpoint: SocketAddr,
+        roots: &[PublicControlCa],
+        request: &Request,
+    ) -> Result<Reply, ContactFailure> {
+        let mut stream = connect(&[endpoint], roots, Some(self.identity))
+            .await
+            .map_err(|_| ContactFailure::Tls)?;
+        exchange_heartbeat(&mut stream, request)
+            .await
+            .map_err(exchange_failure)
+    }
+
+    fn verify(&self, reply: Reply, term: u64) -> Result<VerifiedEnvelope, ContactFailure> {
+        let Reply::Renewal {
+            envelope,
+            signature,
+        } = reply
+        else {
+            return Err(reply_failure(reply));
+        };
+        let decode = |bytes| {
+            STANDARD
+                .decode(bytes)
+                .map_err(|_| ContactFailure::Malformed)
+        };
+        let verified =
+            VerifiedEnvelope::verify(&decode(envelope)?, &decode(signature)?, &self.roster)
+                .map_err(|_| ContactFailure::Malformed)?;
+        match verified.message() {
+            Message::Grant(grant)
+                if grant.heartbeat == self.heartbeat && grant.renewal.term == term =>
+            {
+                Ok(verified)
+            }
+            Message::Refusal(refusal) if refusal.heartbeat == self.heartbeat => Ok(verified),
+            _ => Err(ContactFailure::Malformed),
+        }
+    }
+}
+
+fn reply_failure(reply: Reply) -> ContactFailure {
+    match reply {
+        Reply::RenewalRefused { reason, .. } => ContactFailure::Refused(reason),
+        Reply::Rejected {
+            code: ErrorCode::RateLimited,
+        } => ContactFailure::RateLimited,
+        Reply::Rejected { .. } => ContactFailure::Rejected,
+        _ => ContactFailure::Malformed,
+    }
+}
+
+fn exchange_failure(failure: Failure) -> ContactFailure {
+    match failure {
+        Failure::Network => ContactFailure::Transport,
+        _ => ContactFailure::Malformed,
     }
 }
 
@@ -874,66 +1039,197 @@ mod tests {
     use super::*;
     use canaverald::control_renewal::SupervisorHeartbeat;
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn heartbeat_worker_retries_at_five_seconds_with_the_original_request() {
-        let fixture =
-            include_str!("../../../canaveral-supervisor/tests/supervision/goldens/heartbeat.json");
-        let Message::Request(heartbeat) = Message::decode(fixture.trim_end().as_bytes()).unwrap()
-        else {
-            panic!("heartbeat golden is not a request");
-        };
-        let subject = SubjectId {
-            installation_id: heartbeat.execution.target.installation,
-            node_id: heartbeat.execution.target.host,
-            incarnation: heartbeat.execution.placement.incarnation,
-        };
+        use super::super::control::renewal_tests::{heartbeat_tls, HeartbeatTls};
+        use canaveral_supervisor::renewal::{LogId, RenewalGrant};
+        let HeartbeatTls {
+            listener,
+            acceptor,
+            checkpoint,
+            key,
+            issued,
+            heartbeat,
+            signer,
+        } = heartbeat_tls().await;
+        let endpoint = listener.local_addr().unwrap();
+        let stalled_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = MemberState {
-            installation_id: subject.installation_id,
-            node_id: subject.node_id,
-            endpoints: vec![],
-            authorities: vec![],
+            installation_id: issued.subject.installation_id,
+            node_id: issued.subject.node_id,
+            endpoints: vec![
+                stalled_a.local_addr().unwrap(),
+                stalled_b.local_addr().unwrap(),
+                endpoint,
+            ],
+            authorities: checkpoint.authorities.values().cloned().collect(),
             bundle_revision: 0,
-            checkpoint: None,
+            checkpoint: Some(checkpoint),
             private_key: String::new(),
             phase: Phase::Active {
-                certificate: Issued {
-                    subject,
-                    certificate: String::new(),
-                },
+                certificate: issued,
             },
         };
+        let term = heartbeat.term_floor.max(1) + 1;
+        let issuer = state.node_id;
         let (_observed, latest) = tokio::sync::watch::channel(state);
         let (host, mut supervisor) = HostHeartbeats::channel();
         let start = tokio::time::Instant::now();
-        let worker = tokio::spawn(async move {
-            let key = key().unwrap();
-            drive_heartbeats(host, latest, &key).await;
-        });
-        for (elapsed, challenge) in [(0, None), (5, Some(heartbeat.request.challenge))] {
-            let SupervisorHeartbeat::Record { retry, reply } = supervisor.recv().await.unwrap()
-            else {
-                panic!("worker tried to deliver an unverified envelope");
+        let worker = tokio::spawn(async move { drive_heartbeats(host, latest, &key).await });
+        let server = async {
+            for round in 0..3 {
+                for submitted in [false, true] {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = acceptor.accept(stream).await.unwrap();
+                    let Request::Heartbeat { envelope, attempt } =
+                        read_frame(&mut stream, REQUEST_LIMIT).await.unwrap()
+                    else {
+                        panic!("expected heartbeat");
+                    };
+                    assert_eq!(
+                        Message::decode(&STANDARD.decode(envelope).unwrap()).unwrap(),
+                        Message::Request(heartbeat)
+                    );
+                    if !submitted {
+                        assert!(attempt.is_none());
+                        write_frame(&mut stream, &Reply::RenewalReady { term }, REPLY_LIMIT)
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    let attempt = attempt.unwrap();
+                    assert_eq!(attempt.term, term);
+                    assert_eq!(attempt.retry, round > 0);
+                    if round == 0 {
+                        continue; // Lose the first reply.
+                    }
+                    let signed_term = if round == 1 { term - 1 } else { term };
+                    let grant = Message::Grant(RenewalGrant {
+                        heartbeat,
+                        issuer,
+                        renewal: LogId {
+                            term: signed_term,
+                            index: heartbeat.policy.roster.index + 1,
+                            leader: issuer,
+                        },
+                        required_revocation: 0,
+                    });
+                    let bytes = grant.encode().unwrap();
+                    let signature = signer.sign(&Message::signing_bytes(&bytes)).unwrap();
+                    write_frame(
+                        &mut stream,
+                        &Reply::Renewal {
+                            envelope: STANDARD.encode(bytes),
+                            signature: STANDARD.encode(signature),
+                        },
+                        REPLY_LIMIT,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        };
+        let driver = async {
+            for round in 0..3 {
+                let SupervisorHeartbeat::Record { retry, reply } = supervisor.recv().await.unwrap()
+                else {
+                    panic!("delivered a stale-term grant");
+                };
+                assert_eq!(retry, (round > 0).then_some(heartbeat.request.challenge));
+                assert!((tokio::time::Instant::now() - start) >= HEARTBEAT_INTERVAL * round);
+                reply.send(Ok(heartbeat)).unwrap();
+            }
+            let SupervisorHeartbeat::Deliver(reply) = supervisor.recv().await.unwrap() else {
+                panic!("worker did not deliver the valid grant");
             };
-            assert_eq!(
-                tokio::time::Instant::now() - start,
-                Duration::from_secs(elapsed)
-            );
-            assert_eq!(retry, challenge);
-            reply.send(Ok(heartbeat)).unwrap();
-        }
-        let SupervisorHeartbeat::Record { retry, reply } = supervisor.recv().await.unwrap() else {
-            panic!("worker did not retry the outstanding heartbeat");
+            assert!(matches!(reply.message(), Message::Grant(grant) if grant.renewal.term == term));
         };
-        assert_eq!(retry, Some(heartbeat.request.challenge));
-        reply
-            .send(Err(SupervisorOutcome::NoOutstandingRequest))
-            .unwrap();
-        let SupervisorHeartbeat::Record { retry, .. } = supervisor.recv().await.unwrap() else {
-            panic!("worker did not request a fresh heartbeat");
+        let stalled = async move {
+            let _a = stalled_a.accept().await.unwrap();
+            let _b = stalled_b.accept().await.unwrap();
+            std::future::pending::<()>().await;
         };
-        assert_eq!(retry, None);
+        let stalls = tokio::spawn(stalled);
+        tokio::time::timeout(HEARTBEAT_INTERVAL * 3, async {
+            tokio::join!(server, driver);
+        })
+        .await
+        .unwrap();
+        stalls.abort();
         worker.abort();
+        assert!(stalls.await.unwrap_err().is_cancelled());
         assert!(worker.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_rejects_a_valid_signature_from_the_wrong_term() {
+        use canaveral_supervisor::renewal::{LogId, RenewalGrant};
+        let fixture = super::super::control::renewal_tests::heartbeat_tls().await;
+        let roster = roster_from_verified_checkpoint(&fixture.checkpoint).unwrap();
+        let heartbeat = fixture.heartbeat;
+        let peer = fixture.issued.subject.node_id;
+        let sent_term = heartbeat.term_floor.max(1) + 1;
+        let contact = HeartbeatContact {
+            identity: (&fixture.key, &fixture.issued),
+            checkpoint: &fixture.checkpoint,
+            roots: vec![],
+            heartbeat,
+            roster,
+            envelope: String::new(),
+        };
+        for signed_term in [sent_term - 1, sent_term, sent_term + 1] {
+            let grant = Message::Grant(RenewalGrant {
+                heartbeat,
+                issuer: peer,
+                renewal: LogId {
+                    term: signed_term,
+                    index: heartbeat.policy.roster.index + 1,
+                    leader: peer,
+                },
+                required_revocation: 0,
+            });
+            let bytes = grant.encode().unwrap();
+            let signature = fixture
+                .signer
+                .sign(&Message::signing_bytes(&bytes))
+                .unwrap();
+            assert!(VerifiedEnvelope::verify(&bytes, &signature, &contact.roster).is_ok());
+            let result = contact.verify(
+                Reply::Renewal {
+                    envelope: STANDARD.encode(bytes),
+                    signature: STANDARD.encode(signature),
+                },
+                sent_term,
+            );
+            assert_eq!(result.is_ok(), signed_term == sent_term);
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_ignores_hint_for_a_trusted_nonvoter() {
+        let fixture = super::super::control::renewal_tests::heartbeat_tls().await;
+        let mut checkpoint = fixture.checkpoint;
+        let nonvoter = Uuid::from_u128(95);
+        let address = fixture.listener.local_addr().unwrap();
+        checkpoint.endpoints.insert(nonvoter, vec![address]);
+        checkpoint.authorities.insert(nonvoter, authority());
+        let roster = roster_from_verified_checkpoint(&checkpoint).unwrap();
+        let contact = HeartbeatContact {
+            identity: (&fixture.key, &fixture.issued),
+            checkpoint: &checkpoint,
+            roots: vec![],
+            heartbeat: fixture.heartbeat,
+            roster,
+            envelope: String::new(),
+        };
+        assert_eq!(
+            contact.hint(&renewal::LeaderContact {
+                id: nonvoter,
+                address
+            }),
+            Err(ContactFailure::RejectedHint)
+        );
     }
 
     fn authority() -> PublicControlCa {

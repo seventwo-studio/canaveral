@@ -409,17 +409,42 @@ enrolled TLS key independently from ordinary renewal.
 Ordinary renewal is disabled in production. It requires a fixed epoch and
 roster, a committed admission for the exact execution, and a live supervisor
 already controlling that execution. A scheduler reservation alone provides
-no execution authority. Protected placement supplies the admission and
-attaches the supervisor mailbox. Enablement also requires the ordinary
-renewal acceptance checks in the lease refinement contract.
+no execution authority. The production member path has no supervisor
+mailbox attached. Protected placement will submit the leader-proven
+admission, attach the mailbox and retire the admission when execution
+ends. A replica with renewal disabled can still apply the leader's
+admissions and renewals. It refuses to originate or sign them.
 
 The host renews over the enrolled mutual-TLS connection on a five-second
-cadence. It obtains the leader term before submitting a heartbeat and
-remembers the submitted term before writing to the connection. A follower
-can return a leader hint. The host checks it against its verified control
-checkpoint. After uncertain delivery, a retry in the submitted term can only
-recover the exact retained confirmation. A newer term can commit a new
-confirmation with the original challenge and send stamp. A grant carries the
-applied renewal log position and is signed
-with the issuing voter's committed control CA key. All refusals on this
-path carry zero execution authority.
+cadence. It divides the contact budget among the advertised endpoints,
+rotates the starting endpoint and prefers the most recent endpoint that
+answered over authenticated TLS. The worker counts failures by condition
+and logs the first occurrence and subsequent powers of two. It checks
+follower hints against the verified voter roster and endpoints.
+
+The host observes the leader term and remembers it before sending the
+heartbeat. The control listener serializes up to 64 submissions, including
+the active request. After uncertain delivery a retry in that term can
+only recover the exact retained confirmation. The store currently retains
+64 confirmations per epoch across all hosts. A lookup miss expires the
+attempt and the worker asks the supervisor for a fresh challenge.
+Replicated execution state
+rejects reused challenges with different contents and non-increasing
+challenges or send stamps for new requests. A newer term may confirm the
+identical request again. The grant carries the applied position and the
+issuing voter's committed CA signature. A signer checks that its boot
+clock advanced over a measured interval.
+
+The host enforces the request age bound in the lease refinement model. The
+send stamp belongs to the host's suspend-counting clock, so the control
+node cannot compare it with its own clock. Each grant preserves that
+stamp, and the supervisor checks its age using the original local clock
+before applying the grant. Late replies convey zero execution authority.
+
+Acceptance still open through the daemon includes forced historical
+membership replay, snapshot installation during signing, and leadership
+cuts inside each store signing boundary. The daemon test covers term
+observation, proposal delivery and confirmation held across a leadership
+change. It also checks that a roster edit cannot take effect between pin
+and signing. Native controller clock jumps and reboot during signing
+remain untested.

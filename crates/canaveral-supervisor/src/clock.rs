@@ -21,10 +21,24 @@ impl BootClock {
         self.sample_with(native::elapsed_nanos)
     }
 
+    /// Resolution can yield equal consecutive samples. Callers must establish
+    /// progress over a separate interval before granting authority.
+    pub fn sample_non_decreasing(&self) -> Option<(Uuid, Instant)> {
+        self.observe(native::elapsed_nanos, false)
+    }
+
     fn sample_with(&self, elapsed: impl FnOnce() -> Option<u64>) -> Option<(Uuid, Instant)> {
+        self.observe(elapsed, true)
+    }
+
+    fn observe(
+        &self,
+        elapsed: impl FnOnce() -> Option<u64>,
+        require_progress: bool,
+    ) -> Option<(Uuid, Instant)> {
         let mut last = self.last.lock().ok()?;
         let elapsed = elapsed()?;
-        if elapsed <= *last {
+        if elapsed < *last || (require_progress && elapsed == *last) {
             return None;
         }
         *last = elapsed;
@@ -136,6 +150,11 @@ mod tests {
         assert_eq!(clock.sample_with(|| Some(10)), Some((first, Instant(10))));
         assert_eq!(clock.sample_with(|| Some(10)), None);
         assert_eq!(clock.sample_with(|| Some(9)), None);
+        assert_eq!(
+            clock.observe(|| Some(10), false),
+            Some((first, Instant(10)))
+        );
+        assert_eq!(clock.observe(|| Some(9), false), None);
         assert_eq!(clock.sample_with(|| None), None);
         assert_eq!(
             clock.sample_with(|| Some(90_000_000_010)),

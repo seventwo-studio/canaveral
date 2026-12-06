@@ -83,6 +83,7 @@ fn samples() -> Golden {
         (
             Actor::Internal,
             Mutation::RenewProtectedExecution {
+                committing_term: 1,
                 renewal: LeaseRenewal {
                     execution,
                     permit_id: 1,
@@ -95,6 +96,12 @@ fn samples() -> Golden {
                     duration_nanos: LEASE_DURATION_NS,
                     term_floor: 1,
                 },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::RetireProtectedExecution {
+                execution_generation: id,
             },
         ),
         (

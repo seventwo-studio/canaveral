@@ -104,7 +104,7 @@ pub enum Record {
         fingerprint: Fingerprint,
         outcome: Outcome,
     },
-    LeaseAdmission(LeaseAdmission),
+    LeaseLedger(LeaseLedger),
     LeaseExecution(Uuid),
 }
 

@@ -579,6 +579,7 @@ pub(crate) async fn listen(
     let members = Arc::new(Semaphore::new(512));
     let visitors = Arc::new(Semaphore::new(16));
     let issuance = Arc::new(Mutex::new(()));
+    let renewal_lane = Arc::new(renewal::Lane::new(listener.renewal));
     let mut connections = JoinSet::new();
     let mut refresh = tokio::time::interval(Duration::from_secs(1));
     let mut changes = signal.as_ref().map(ChangeSignal::subscribe);
@@ -683,13 +684,14 @@ pub(crate) async fn listen(
                 let slots = [Arc::clone(&visitors), Arc::clone(&members)];
                 let replicated = listener.replicated;
                 let renewal = listener.renewal;
+                let renewal_lane = Arc::clone(&renewal_lane);
                 connections.spawn(async move {
                     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
                     drop((prefix_slot, slot));
                     let Ok(Ok(stream)) = tls else { return; };
                     let authenticated = stream.get_ref().1.peer_certificates().is_some();
                     let Ok(_slot) = Arc::clone(&slots[usize::from(authenticated)]).try_acquire_owned() else { return };
-                    let services = Services { store: &store, ca: &ca, issuance: &issuance, lifetime, signal: signal.as_ref(), limits: &limits, replicated, renewal };
+                    let services = Services { store: &store, ca: &ca, issuance: &issuance, lifetime, signal: signal.as_ref(), limits: &limits, replicated, renewal, renewal_lane: &renewal_lane };
                     let _ = tokio::time::timeout(DEADLINE - HANDSHAKE_TIMEOUT, connection(stream, peer, &captured, services)).await;
                 });
             }
@@ -961,6 +963,7 @@ struct Services<'a> {
     limits: &'a Admission,
     replicated: bool,
     renewal: OrdinaryRenewal,
+    renewal_lane: &'a Arc<renewal::Lane>,
 }
 
 async fn connection(
@@ -1093,7 +1096,7 @@ async fn renewal_reply(
     services.limits.member(subject.node_id)?;
     Ok(renewal::answer(
         services.store,
-        services.renewal,
+        (services.renewal, services.renewal_lane),
         current.checkpoint.as_ref(),
         subject,
         (&services.ca.certificate, &services.ca.private_key),
@@ -1363,7 +1366,7 @@ mod recovery_tests;
 
 #[cfg(test)]
 #[path = "renewal_tests.rs"]
-mod renewal_tests;
+pub(super) mod renewal_tests;
 
 #[cfg(test)]
 #[path = "renewal_replication_tests.rs"]

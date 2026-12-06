@@ -594,6 +594,10 @@ pub enum Mutation {
     },
     RenewProtectedExecution {
         renewal: crate::LeaseRenewal,
+        committing_term: u64,
+    },
+    RetireProtectedExecution {
+        execution_generation: Uuid,
     },
 }
 

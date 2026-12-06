@@ -432,6 +432,7 @@ async fn foreign_or_newer_store_refused() {
         (17, 14),
         (18, 15),
         (19, 16),
+        (20, 17),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -1923,7 +1924,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 20 is newer than supported schema 2"
+        "store schema 21 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -1946,6 +1947,134 @@ async fn combined_layout_can_snapshot_and_restore() {
     );
     restored.shutdown().await.unwrap();
     reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_install_preserves_renewal_identity_and_retirement() {
+    use canaveral_domain::{
+        LeaseAdmission, LeasePosition, LeaseRenewal, NodeActor, ProtectedExecution,
+        LEASE_DURATION_NS,
+    };
+    let dir = tempdir().unwrap();
+    let source = create(&dir.path().join("source.db")).await;
+    let identity = source.identity();
+    source.propose(initialise(identity)).await.unwrap();
+    let position = LeasePosition {
+        term: 1,
+        index: 2,
+        leader: identity.node_id,
+    };
+    let build = |mutation| {
+        Command::V2(canaveral_domain::CommandV2 {
+            actor: Actor::Internal,
+            at: AT,
+            operation: None,
+            if_match: None,
+            mutation,
+        })
+    };
+    let mut retries = Vec::new();
+    for permit_id in [1, 2] {
+        let execution_generation = Uuid::from_u128(10 + u128::from(permit_id));
+        let execution = ProtectedExecution {
+            installation_id: identity.installation_id,
+            workload_id: Uuid::from_u128(8),
+            node: NodeActor {
+                node_id: identity.node_id,
+                incarnation: 1,
+            },
+            generation: 1,
+            execution_generation,
+            epoch: 1,
+            boot_origin: Uuid::from_u128(9),
+            supervisor_origin: 1,
+        };
+        let admission = LeaseAdmission {
+            execution,
+            permit_id,
+            admission: position,
+            required_revocation: 1,
+            roster: position,
+            voter_keys_digest: [1; 32],
+        };
+        let renewal = LeaseRenewal {
+            execution,
+            permit_id,
+            admission: position,
+            required_revocation: 1,
+            roster: position,
+            voter_keys_digest: [1; 32],
+            challenge: 1,
+            sent_nanos: 100,
+            duration_nanos: LEASE_DURATION_NS,
+            term_floor: 1,
+        };
+        assert_eq!(
+            source
+                .propose(build(Mutation::AdmitProtectedExecution { admission }))
+                .await
+                .unwrap(),
+            Applied::Empty.into()
+        );
+        let renew = build(Mutation::RenewProtectedExecution {
+            renewal,
+            committing_term: 1,
+        });
+        assert_eq!(
+            source.propose(renew.clone()).await.unwrap(),
+            Applied::Empty.into()
+        );
+        if permit_id == 2 {
+            assert_eq!(
+                source
+                    .propose(build(Mutation::RetireProtectedExecution {
+                        execution_generation
+                    }))
+                    .await
+                    .unwrap(),
+                Applied::Empty.into()
+            );
+        }
+        retries.push(renew);
+    }
+
+    let image = snapshot::build(&source.database).await.unwrap();
+    let restored_dir = tempdir().unwrap();
+    let restored = SqliteStore::create_empty_member(
+        restored_dir.path().join("restored.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+    snapshot::install(&restored.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    restored
+        .database
+        .run(move |handle| {
+            let tx = handle
+                .connection
+                .transaction()
+                .map_err(database::sql_error)?;
+            let mut rows = Rows::new(&tx, None);
+            for (command, code) in retries
+                .into_iter()
+                .zip([ErrorCode::AlreadyExists, ErrorCode::InvalidRequest])
+            {
+                assert_eq!(
+                    canaveral_domain::apply(&mut rows, command)?,
+                    Applied::Rejected(code).into()
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    restored.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
 }
 
 #[tokio::test]

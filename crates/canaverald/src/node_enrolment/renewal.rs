@@ -3,7 +3,7 @@ use canaveral_domain::{
     LeaseAdmission, LeasePosition, LeaseRenewal, ProtectedExecution, LEASE_DURATION_NS, LEASE_EPOCH,
 };
 use canaveral_store::{
-    replication::{LeaderCommandAuthority, RenewalCommitEvidence, RenewalError},
+    replication::{LeaderCommandAuthority, RenewalCommitEvidence, RenewalError, Revision},
     SqliteStore,
 };
 use canaveral_supervisor::{
@@ -17,7 +17,7 @@ use canaverald::{
     control_features::OrdinaryRenewal, control_renewal::roster_from_verified_checkpoint,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Refused {
     Disabled,
@@ -26,10 +26,57 @@ pub(super) enum Refused {
     UnsupportedEpoch,
     NotAdmitted,
     RequestConflict,
+    AlreadyRecorded,
     RequestExpired,
     NotLeader,
     RenewalMembershipChanged,
+    ClockUnavailable,
+    Busy,
     Unavailable,
+}
+
+pub(super) struct Lane {
+    capacity: tokio::sync::Semaphore,
+    serial: tokio::sync::Mutex<Option<Revision>>,
+    clock: Option<canaveral_supervisor::BootClock>,
+    #[cfg(test)]
+    pub(super) test_clock: Option<fn() -> (Uuid, LeaseInstant)>,
+}
+
+impl Lane {
+    pub(super) fn new(feature: OrdinaryRenewal) -> Self {
+        Self {
+            capacity: tokio::sync::Semaphore::new(64),
+            serial: tokio::sync::Mutex::new(None),
+            clock: feature
+                .enabled()
+                .then(canaveral_supervisor::BootClock::open)
+                .flatten(),
+            #[cfg(test)]
+            test_clock: None,
+        }
+    }
+
+    fn sample(&self) -> Result<(Uuid, LeaseInstant), Refused> {
+        #[cfg(test)]
+        if let Some(sample) = self.test_clock {
+            return Ok(sample());
+        }
+        self.clock
+            .as_ref()
+            .and_then(canaveral_supervisor::BootClock::sample_non_decreasing)
+            .ok_or(Refused::ClockUnavailable)
+    }
+}
+
+fn clock_advanced(
+    before: (Uuid, LeaseInstant),
+    after: (Uuid, LeaseInstant),
+) -> Result<(), Refused> {
+    if after.0 != before.0 || after.1 <= before.1 {
+        return Err(Refused::ClockUnavailable);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -153,7 +200,7 @@ fn decode(envelope: &str, subject: SubjectId) -> Result<Heartbeat, Refused> {
     Ok(heartbeat)
 }
 
-fn prepare(
+pub(super) fn prepare(
     request: Heartbeat,
     roster: &Roster,
     admission: LeaseAdmission,
@@ -184,6 +231,7 @@ fn prepare(
         operation: None,
         if_match: None,
         mutation: Mutation::RenewProtectedExecution {
+            committing_term: authority.term,
             renewal: LeaseRenewal {
                 execution,
                 challenge: request.request.challenge,
@@ -202,7 +250,7 @@ fn prepare(
 
 pub(super) async fn answer(
     store: &SqliteStore,
-    feature: OrdinaryRenewal,
+    (feature, lane): (OrdinaryRenewal, &Arc<Lane>),
     checkpoint: Option<&Checkpoint>,
     subject: SubjectId,
     (ca, key): (&PublicControlCa, &str),
@@ -240,7 +288,7 @@ pub(super) async fn answer(
         };
     }
     let result = match attempt {
-        Some(attempt) => grant(store, checkpoint, request, ca, key, attempt).await,
+        Some(attempt) => grant(store, checkpoint, request, (ca, key), attempt, lane).await,
         None => store
             .leader_command_authority()
             .await
@@ -256,10 +304,12 @@ pub(super) async fn grant(
     store: &SqliteStore,
     checkpoint: &Checkpoint,
     request: Heartbeat,
-    ca: &PublicControlCa,
-    key: &str,
+    (ca, key): (&PublicControlCa, &str),
     attempt: Attempt,
+    lane: &Arc<Lane>,
 ) -> Result<Reply, Refused> {
+    let _slot = lane.capacity.try_acquire().map_err(|_| Refused::Busy)?;
+    let mut pinned = lane.serial.lock().await;
     let roster =
         roster_from_verified_checkpoint(checkpoint).ok_or(Refused::RenewalMembershipChanged)?;
     let authority = store
@@ -294,10 +344,15 @@ pub(super) async fn grant(
     {
         return Err(Refused::Unavailable);
     }
-    store
-        .pin_renewal_roster(authority.membership)
-        .await
-        .map_err(signing_error)?;
+    // Pinning is durable. Proposal and signing revalidate the pin against
+    // live and applied membership, including any refusal since we pinned it.
+    if *pinned != Some(authority.membership) {
+        store
+            .pin_renewal_roster(authority.membership)
+            .await
+            .map_err(signing_error)?;
+        *pinned = Some(authority.membership);
+    }
     let receipt = if attempt.retry {
         store
             .lookup_renewal_confirmation(attempt.term, &command)
@@ -312,11 +367,23 @@ pub(super) async fn grant(
             .await
             .map_err(|_| Refused::Unavailable)?
     };
-    if receipt.authority != authority || receipt.outcome != Outcome::V1(Applied::Empty) {
+    if let Outcome::V1(Applied::Rejected(code)) = receipt.outcome {
+        return Err(match code {
+            ErrorCode::OperationConflict => Refused::RequestConflict,
+            ErrorCode::AlreadyExists => Refused::AlreadyRecorded,
+            _ => Refused::NotAdmitted,
+        });
+    }
+    if receipt.outcome != Outcome::V1(Applied::Empty) {
         return Err(Refused::Unavailable);
     }
+    let before = lane.sample()?;
+    // Sample across an interval larger than the native clock resolution.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let lane = Arc::clone(lane);
     store
         .sign_renewal(&receipt, move |evidence, committed| {
+            clock_advanced(before, lane.sample()?)?;
             if committed != &command {
                 return Err(Refused::RequestConflict);
             }
@@ -329,16 +396,21 @@ pub(super) async fn grant(
 fn signing_error(error: RenewalError) -> Refused {
     match error {
         RenewalError::RenewalMembershipChanged => Refused::RenewalMembershipChanged,
+        RenewalError::ClockUnavailable => Refused::ClockUnavailable,
         _ => Refused::Unavailable,
     }
 }
 
-fn sign_grant(
+pub(super) fn sign_grant(
     evidence: RenewalCommitEvidence,
     Command::V2(command): &Command,
     key: &KeyPair,
 ) -> Result<Reply, Refused> {
-    let Mutation::RenewProtectedExecution { renewal } = &command.mutation else {
+    let Mutation::RenewProtectedExecution {
+        renewal,
+        committing_term,
+    } = &command.mutation
+    else {
         return Err(Refused::InvalidRequest);
     };
     let index = evidence.confirmation.index;
@@ -349,7 +421,8 @@ fn sign_grant(
         term,
         leader: issuer,
     });
-    if evidence.confirmation.leader != issuer
+    if term != *committing_term
+        || evidence.confirmation.leader != issuer
         || evidence.confirmation.term != term
         || evidence.issuer.installation_id != renewal.execution.installation_id
         || evidence.issuer.epoch != renewal.execution.epoch
