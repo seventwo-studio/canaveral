@@ -1610,11 +1610,11 @@ mod tests {
                 .unwrap();
             assert!(matches!(applied, Applied::Resource(Resource::JoinToken(_))));
         }
+        canaveral_domain::testing::tick_to(&*store, now() + 120).await;
         let Outcome::V1(applied) = store
             .propose(Command::V2(CommandV2 {
                 actor: operator,
-                // Advance the committed clock past the 60-second token TTL.
-                at: now() + 120,
+                at: now(),
                 if_match: Some(1),
                 operation: operation(b"revoke"),
                 mutation: Mutation::RevokeJoinToken { id: revoked_id },

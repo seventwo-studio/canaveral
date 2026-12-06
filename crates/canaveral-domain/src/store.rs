@@ -117,6 +117,17 @@ pub enum QueryKind {
         node_id: Uuid,
     },
     LocalCluster,
+    Clock,
+    EphemeralPolicy(crate::EphemeralScope),
+    EphemeralCeiling {
+        organisation_id: Uuid,
+    },
+    EphemeralQueue,
+    ExplainEphemeral {
+        project: crate::ProjectScope,
+        request_id: Uuid,
+    },
+    PlanEphemeralAdmission,
     NodeDefaults,
     ExplainPlacement(crate::PlacementRequest),
     PlanPlacement {
@@ -165,11 +176,16 @@ pub enum View {
     Resource(Resource),
     Me(Me),
     SetupUsable,
+    Clock(Timestamp),
     LocalCluster {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,
     },
     CapacityLedger(crate::CapacityLedger),
+    EphemeralPolicy(crate::EphemeralPolicy),
+    EphemeralQueue(crate::EphemeralQueueSummary),
+    EphemeralPlacement(crate::EphemeralPlacement),
+    EphemeralAdmission(Option<crate::EphemeralAdmission>),
     Placement(crate::PlacementExplanation),
     PlacementDecision(crate::PlacementDecision),
     AssignmentNode(Option<crate::NodeActor>),
@@ -216,6 +232,11 @@ pub type ReadResult<T> = StorageResult<Result<T, ErrorCode>>;
 /// All reads (including changes) acquire a linearizable barrier before opening
 /// their read snapshot. Committed rejections are ordinary proposal outcomes.
 pub trait Store: Send + Sync {
+    /// Whether this store can commit ticks through its local clock driver.
+    fn ephemeral_clock_available(&self) -> impl Future<Output = StorageResult<bool>> + Send {
+        std::future::ready(Ok(false))
+    }
+
     fn propose(&self, command: Command) -> impl Future<Output = StorageResult<Outcome>> + Send;
     fn read(&self, query: Query) -> impl Future<Output = ReadResult<Versioned<View>>> + Send;
     fn changes(
@@ -306,7 +327,25 @@ impl crate::Transaction for MemoryTransaction {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl MemoryStore {
+    pub(crate) fn advance_fixture_clock(&self, at: Timestamp) -> StorageResult<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::StoreError::Unavailable)?;
+        let mut tx = state.clone();
+        crate::apply::advance_fixture_clock(&mut tx, at)?;
+        *state = tx;
+        Ok(())
+    }
+}
+
 impl Store for MemoryStore {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        Ok(true)
+    }
+
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
         let mut tx = self.state.lock().map_err(|_| StoreError::Unavailable)?;
         let mut candidate = tx.clone();

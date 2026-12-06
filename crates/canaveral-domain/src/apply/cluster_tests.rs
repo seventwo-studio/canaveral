@@ -196,6 +196,8 @@ fn command(actor: Actor, seq: u64, version: Option<u64>, mutation: Mutation) -> 
 }
 
 fn run(tx: &mut MemoryTransaction, command: CommandV2) -> Applied {
+    let at = maintenance::clock(tx).unwrap().at.max(command.at);
+    maintenance::advance(tx, at).unwrap();
     let Outcome::V1(applied) = apply(tx, Command::V2(command)).unwrap();
     applied
 }
@@ -1147,7 +1149,23 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::RedeemSetup { .. }
         | Mutation::AcceptSetup { .. }
         | Mutation::SignIn { .. }
-        | Mutation::SignOut => return None,
+        | Mutation::SignOut
+        | Mutation::RelativeTime { .. }
+        | Mutation::AdvanceClock { .. }
+        | Mutation::SetEphemeralCeiling { .. }
+        | Mutation::SetEphemeralPolicy { .. }
+        | Mutation::SubmitEphemeral { .. }
+        | Mutation::CancelEphemeral { .. }
+        | Mutation::AdmitEphemeral { .. }
+        | Mutation::ReadyEphemeral { .. }
+        | Mutation::RenewEphemeral { .. }
+        | Mutation::ReleaseEphemeral { .. }
+        | Mutation::ExpireEphemeral { .. }
+        | Mutation::NoticeEphemeralPreemption { .. }
+        | Mutation::CancelEphemeralPreemption { .. }
+        | Mutation::FinishEphemeralPreemption { .. }
+        | Mutation::FailEphemeral { .. }
+        | Mutation::DestroyEphemeral { .. } => return None,
     })
 }
 
@@ -3033,3 +3051,6 @@ fn reservation_limit_bounds_fencing_cleanup() {
         );
     }
 }
+
+#[path = "ephemeral_tests.rs"]
+mod ephemeral_tests;
