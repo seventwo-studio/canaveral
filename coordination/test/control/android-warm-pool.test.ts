@@ -10,7 +10,7 @@ import { normalizeOperatorTemplate } from "../../src/protocol/templates.ts";
 import { LEASE_ISOLATION_ARGUMENTS } from "../../src/providers/android.ts";
 import { memberSource } from "../../src/sdk/consumer-client.ts";
 import type { RecordValue } from "../../src/providers/mobile.ts";
-import { acquire, alive, arch, cleaned, emulators, groupAlive, harness, helper, operate, ready, skip, sleep, supervised, systemImage, unix, until, watchReceipt } from "./android-fixture.ts";
+import { acquire, alive, arch, cleaned, emulators, groupAlive, harness, helper, operate, ready, skip, sleep, supervised, systemImage, unix, until } from "./android-fixture.ts";
 import type { Harness, HarnessOptions } from "./android-fixture.ts";
 
 /** Warm pool fixtures: the real controller, HostRunner, lease supervisor and SDK types with stand-in
@@ -58,7 +58,7 @@ test("warm devices are an explicit host opt-in with the host's own bounds", () =
 });
 
 test("a lease takes over a ready warm device without another boot; its capacity is counted once; release proves cleanup", { skip, timeout: 180000 }, async t => {
-  const h = await harness(t, 2, { warmPool: POOL }), app = await h.application();
+  const h = await harness(t, 2, { warmPool: POOL, captureCleanup: ["lease-stopped.json"] }), app = await h.application();
   // Only an administrator sets targets, and only for a lease image the host advertises, within its bounds.
   const set = (body: unknown, token?: string) => h.api("POST", `/v1/hosts/${h.hostId()}/warm-pool`, body, token);
   assert.ok([401, 403].includes((await set({ targets: [target(1)] }, app)).status), "an application key cannot change the pool");
@@ -117,12 +117,12 @@ test("a lease takes over a ready warm device without another boot; its capacity 
   assert.equal((await operate(h, a.id, a.key, "screenshot")).body.state, "succeeded");
   assert.equal((await h.api("POST", `/v1/leases/${a.id}/operations`, { id: randomUUID(), member: "primary", action: "tap", arguments: { x: 1, y: 1 } }, app)).status, 401);
   // Release: the usual stop proof, storage removal and credential erasure, then the reservation.
-  const stopped = watchReceipt(t, join(h.storage(a.machineId), "lease-stopped.json"));
   assert.equal((await h.api("POST", `/v1/leases/${a.id}/release`, { id: randomUUID() }, a.key)).status, 200);
-  await until(() => !groupAlive(hold.childPid), "release stops the adopted device");
-  await until(() => stopped() !== undefined, "stop receipt");
-  assert.deepEqual([stopped().leaseId, stopped().adoptedFrom, stopped().groupAbsent], [a.id, hold.warmId, true]);
   await cleaned(h, app, a.id);
+  const stopped = h.cleanupRecord(a.machineId, "lease-stopped.json");
+  assert.ok(stopped, "native stop receipt was present before cleanup removed the storage");
+  assert.deepEqual([stopped.leaseId, stopped.adoptedFrom, stopped.groupAbsent], [a.id, hold.warmId, true]);
+  assert.equal(groupAlive(hold.childPid), false, "release stopped the adopted device");
   assert.equal(existsSync(h.storage(a.machineId)), false);
   assert.equal(existsSync(join(h.root, "devices", "avds", `cvm-${a.machineId}.ini`)), false);
   assert.equal(existsSync(join(h.root, "runner", "machines", a.machineId)), false, "the assignment's credential directory is erased");
@@ -249,12 +249,12 @@ test("a warm device that died before adoption is removed with proof and the leas
   const h = await harness(t, 1, { warmPool: POOL }), app = await h.application();
   await configure(h, [target(1)]);
   const [device] = await warm(h), hold = supervised(h, device.machineId), before = emulator(h, device.machineId)!;
-  const stopped = watchReceipt(t, join(h.storage(device.machineId), "lease-stopped.json"));
   // The runner is away when the emulator dies, so the controller still believes the device is ready.
   await h.stopRunner();
   process.kill(-hold.childPid, "SIGKILL");
-  await until(() => stopped() !== undefined && !alive(hold.supervisorPid), "the supervisor's own stop proof");
-  assert.equal(stopped().reason, "exited"); assert.ok(stopped().warmId && stopped().leaseId === undefined);
+  await until(() => !alive(hold.supervisorPid), "the supervisor exits after publishing the stop receipt");
+  const stopped = record(h, device.machineId, "lease-stopped.json");
+  assert.equal(stopped.reason, "exited"); assert.ok(stopped.warmId && stopped.leaseId === undefined);
   const claimed = await acquire(h, app, 120, false);
   await until(async () => (await h.api("GET", `/v1/requests/${claimed.id}`, undefined, app)).body.state === "admitted", "admission by claiming the warm device");
   const provisioning = await lease(h, app, claimed.id);
@@ -285,7 +285,7 @@ test("a warm device that died before adoption is removed with proof and the leas
 });
 
 test("runner and controller restarts neither leak nor relaunch a warm device; an adopted device expires with proven cleanup", { skip, timeout: 180000 }, async t => {
-  const h = await harness(t, 1, { warmPool: POOL }), app = await h.application();
+  const h = await harness(t, 1, { warmPool: POOL, captureCleanup: ["lease-stopped.json"] }), app = await h.application();
   await configure(h, [target(1)]);
   const [device] = await warm(h), hold = supervised(h, device.machineId);
   // Runner restart: the same supervised emulator is found again, never relaunched, never duplicated.
@@ -310,24 +310,25 @@ test("runner and controller restarts neither leak nor relaunch a warm device; an
   assert.ok(!groupAlive(hold.childPid));
   assert.equal(existsSync(h.storage(device.machineId)), false);
   await configure(h, [target(1)]);
-  const [next] = await warm(h), group = supervised(h, next.machineId), receipt = watchReceipt(t, join(h.storage(next.machineId), "lease-stopped.json"));
+  const [next] = await warm(h), group = supervised(h, next.machineId);
   const a = await acquire(h, app, 8);
   assert.equal(a.machineId, next.machineId); assert.equal(memberSource(await lease(h, app, a.id)), "warm");
   await configure(h, []); // The adopted device is the lease's now; nothing refills the pool afterwards.
   await until(async () => ["expired", "failed"].includes((await lease(h, app, a.id)).state), "terminal lease", 30000);
   assert.equal((await h.api("POST", `/v1/leases/${a.id}/operations`, { id: randomUUID(), member: "primary", action: "tap", arguments: { x: 1, y: 1 } }, a.key)).status, 410);
-  await until(() => !groupAlive(group.childPid), "the supervisor stops the adopted device at the lease's deadline");
-  await until(() => receipt() !== undefined, "stop receipt");
-  assert.equal(receipt().leaseId, a.id); assert.equal(receipt().groupAbsent, true);
   await cleaned(h, app, a.id);
+  const receipt = h.cleanupRecord(a.machineId, "lease-stopped.json");
+  assert.ok(receipt, "native stop receipt was present before cleanup removed the storage");
+  assert.equal(receipt.leaseId, a.id); assert.equal(receipt.groupAbsent, true);
+  assert.equal(groupAlive(group.childPid), false, "the supervisor stopped the adopted device at the lease's deadline");
   assert.equal(existsSync(h.storage(a.machineId)), false);
   assert.deepEqual(await h.reserved(), NONE);
 });
 
 test("a claimed warm device whose lease ends before the host adopts it is stopped, removed and released with proof", { skip, timeout: 180000 }, async t => {
-  const h = await harness(t, 1, { warmPool: POOL }), app = await h.application();
+  const h = await harness(t, 1, { warmPool: POOL, captureCleanup: ["lease-stopped.json"] }), app = await h.application();
   await configure(h, [target(1)]);
-  const [device] = await warm(h), hold = supervised(h, device.machineId), stopped = watchReceipt(t, join(h.storage(device.machineId), "lease-stopped.json"));
+  const [device] = await warm(h), hold = supervised(h, device.machineId);
   // The runner is away: the lease claims the warm device, then is released before any adoption.
   await h.stopRunner();
   const claimed = await acquire(h, app, 120, false);
@@ -342,7 +343,9 @@ test("a claimed warm device whose lease ends before the host adopts it is stoppe
   await h.restartRunner();
   await cleaned(h, app, claimed.id);
   // It ended as the warm hold it always was: the supervisor never adopted it for the lease.
-  assert.ok(stopped() !== undefined); assert.ok(stopped().warmId && stopped().leaseId === undefined); assert.equal(stopped().reason, "fenced");
+  const stopped = h.cleanupRecord(device.machineId, "lease-stopped.json");
+  assert.ok(stopped, "native stop receipt was present before cleanup removed the storage");
+  assert.ok(stopped.warmId && stopped.leaseId === undefined); assert.equal(stopped.reason, "fenced");
   assert.ok(!groupAlive(hold.childPid));
   assert.equal(existsSync(h.storage(device.machineId)), false);
   assert.equal(existsSync(join(h.root, "runner", "machines", device.machineId)), false);
