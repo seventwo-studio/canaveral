@@ -371,18 +371,93 @@ offer and the matching acknowledgment set.
 `MaintenanceRaftTiming` checks exact-offer acknowledgment, inherited
 activation, and the stop bound for independently drifting hosts and
 the controller. It consumes verified Raft commit/apply inputs.
-Repeated maintenance and simultaneous ordinary renewals and promises
-with active maintenance, authenticated acknowledgment production,
-and the native outage remain open for (e).
+The mixed check below covers ordinary renewals and promises during
+active maintenance. Actual wire production of the activation and
+acknowledgments, repeated activation across real Raft terms, and the
+native outage remain open for (e).
 
 The combined loss gate must retain the maintenance hold alongside
 the latest ordinary cut-off and each voter reservation. A short
 renewal must leave a longer maintenance hold in force. Resolving a
 promise-sensitive loss slot cannot retire or activate unrelated
-maintenance authority. The timed checks exercise each side of that
-obligation through the same prefix interface. Checking both in one
-execution needs separate retained authority records and exact
-application transitions for all three kinds.
+maintenance authority. Keep these records separate even when their
+physical deadlines happen to coincide. `MixedAuthority` checks the
+three in the same execution at the fixed-roster exact-prefix interface.
+A fresh loss and a maintenance activation serialize at the applied
+prefix. An unresolved loss blocks new activation. A subsequently
+applied committed conflict releases the loss slot, so a new activation
+can bind a later prefix. Do not retroactively revoke a valid activation
+already in that committed prefix.
+
+## Fresh majority contact and retry
+
+1. A voter seeking fresh contact records a unique nonce and its own
+   suspend-counting send sample. Bind both to its clock origin,
+   identity, incarnation, installation, epoch, current term, and
+   eligible voter list. Keep one current probe identity. A restart
+   or authority change invalidates volatile contact evidence.
+2. The leader opens a new matching-prefix round after receiving this
+   exact request. It returns authenticated evidence for that round's
+   exact prefix and distinct voter matches in the bound term and
+   configuration. Verify the initiating nonce and the exact proof.
+   The voter expires contact from its original local send sample.
+   Receipt, retry, and replay cannot move that boundary. The model
+   uses a fixed two-voter quorum, so both identities are necessary.
+3. Keep prefix probes independent of deferred lease-sensitive
+   suffixes. A prefix response only credits the prefix whose matches
+   were verified. A voter deferring a suffix supplies no match or
+   conflict for it. A known fresh quorum suppresses new promises.
+   Existing durable holds drain on their original voter clock,
+   including their forced-stop bound.
+4. Retry a queued suffix before Raft consumes it, against its exact
+   current request, term, roster, predecessor and destination. Recheck
+   the reservation at actual durable admission. Drop an obsolete
+   candidate, including one overwritten by a committed conflict.
+   A retry can emit a match only after its own durable write.
+5. Progress requires a stable matching quorum, a clock that advances,
+   bounded local dispatch and two-way delivery, plus fair retry and
+   acknowledgement. Start renewal early enough that another complete
+   proof fits before the previous proof expires. Under those conditions
+   the outstanding holds drain and the suffix can commit. A long
+   partition, asymmetric delivery, or late probes can keep a suffix
+   deferred. Preserve promise eligibility without fresh contact
+   unless that voter has a durable pin for the target.
+
+The progress claim begins with an eligible suffix outside Raft. It
+has already passed the ordinary and maintenance waits. Renewed
+workload authority can keep a new loss ineligible indefinitely. That
+is different from a durable reservation delaying admission of an
+already eligible suffix.
+
+The actual follower-solicited proof is a store and transport interface
+obligation. A generic last-contact metric or a prefix acknowledgement
+unbound to the request cannot serve it. Exercise one-way loss of each
+hop, a stale valid proof after election or reboot, held suffixes
+with prefix progress, and retries across overwrite. In a bounded
+two-way test, verify that the final reservation drains and that the
+exact blocked suffix commits without reissuing a promise.
+
+## First dependency for lease-aware membership
+
+Establish the producer and consumer of a durable old-list seal at the
+exact configuration cut. Derive the old and new lists at that Raft
+position, with their full identities, and authorize new-only operation
+only after an old-list majority has durably stopped issuing old-scope
+promises. A voter can seal only after its old-scope reservations have
+drained through their physical stop tails. Bind seals and joint quorum
+evidence to the exact transition and preserve their meaning through
+overwrite, restart, and snapshot installation. Gate admission of the
+final configuration entry before Raft can make its new-only list
+effective. Store trust evidence supplies membership identity. It
+does not itself stop old promise authority.
+
+Start the model from the fixed-roster prefix and timed authority
+checks. Prove that activation without both historical evidence and
+the seal cannot succeed, and witness stale old replies, blocked
+minority storage, inherited joint entries and final activation. When
+a seal survives an abandoned transition, safety requires retaining
+it. Progress needs a specified resumption path before membership can
+be enabled. Joint recovery remains refused.
 
 ## Store adapter contract
 

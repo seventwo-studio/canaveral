@@ -73,9 +73,9 @@ check() (
         grep -E 'states generated|Finished in' "$log" | tail -n 2
     elif { [ "$status" -eq 12 ] || [ "$status" -eq 13 ] ||
            { [ "$status" -eq 0 ] && [ "${LEASE_CONTINUE:-0}" = 1 ]; }; } &&
-        grep -Eq "(Invariant|Action property) $expected is violated(\.| by the initial state:)" "$log" &&
+        grep -Eq "((Invariant|Action property) $expected is violated(\.| by the initial state:)|Temporal property $expected was violated\.)" "$log" &&
         ! grep -q "TLC threw an unexpected exception" "$log"; then
-        grep -E 'is violated|states generated|Finished in' "$log"
+        grep -E 'is violated|was violated|states generated|Finished in' "$log"
         if grep -q 'violated by the initial state:' "$log"; then
             printf 'Trace states: 1\n'
         else
@@ -90,6 +90,27 @@ check() (
 )
 
 proofs() {
+    check MixedAuthority RepeatedCarry none pass
+    for mutation in renew-clears-maintenance omit-maintenance-check activation-crosses-loss; do
+        check MixedAuthority RepeatedCarry "$mutation" Guarantee
+    done
+    for target in NoMixedAuthority NoMixedLoss; do
+        check MixedAuthority RepeatedCarry none "$target" "$target"
+    done
+    check FreshContactSafety FreshContact none pass
+    check FreshContactProgress FreshContact none pass
+    for mutation in receipt-clock replay-contact reuse-round; do
+        check FreshContactSafety FreshContact "$mutation" FreshBound
+    done
+    for mutation in probe-acks-loss stale-retry; do
+        check FreshContactSafety FreshContact "$mutation" ExactMatch
+    done
+    for mutation in serialize-probe ignore-fresh; do
+        check FreshContactProgress FreshContact "$mutation" Progress
+    done
+    for target in NoPrefixWhileDeferred NoContactExpires NoHealedRetry; do
+        check FreshContactSafety FreshContact none "$target" "$target"
+    done
     for mode_name in Base Induction Run; do
         check "AdjacentApply${mode_name}" AdjacentApply none pass
         check "PrefixMatch${mode_name}" PrefixMatch none pass

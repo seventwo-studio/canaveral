@@ -602,8 +602,7 @@ historical state at that position and allows a retry. The proof uses
 the same physical tail and scaled wait as `LossDrain`. It counts no
 fresh-contact shortcut and allows extra signatures when reachability
 is uncertain. This checks safety alone. Real probe freshness, progress
-while writes defer, three-voter and joint wire composition, and mixing
-promises with live maintenance remain conditions for (e).
+while writes defer, three-voter and joint wire composition remain conditions for (e).
 
 The required clock reduction fixes the host at the slow rate and the
 leader and both voters at the fast rate. Under the same action order,
@@ -622,9 +621,8 @@ units per installation interval. A new leader either applies an
 inherited activation or conservatively reanchors the hold for one
 already applied. The model uses a host-local preparation stamp as
 the latest possible bound for an earlier request stamp. It admits
-neither early loss nor late execution revival. Long-running renewal
-during active maintenance, simultaneous promises, and the actual
-acknowledgment wire path remain open.
+neither early loss nor late execution revival. The actual
+acknowledgment and committed activation wire path remains open.
 
 ### New prefix and authority checks
 
@@ -668,6 +666,75 @@ states in 16.12 s wall.
 | `MaintenanceRaftTiming` | `NoInheritedActivation` | 145,061 | 10.05 s | 15 |
 | `MaintenanceRaftTiming` | `NoReplayedOffer` | 154,347 | 8.85 s | 15 |
 
+### Mixed authority and conditional retry progress
+
+`MixedAuthority` keeps a separate maintenance hold, ordinary applied
+cut-off and both voter-local promise reservations in one execution.
+The same host can renew and carry while maintenance is active. Fresh
+loss admission requires both grant waits to expire, and each voter
+stores only after its own target reservation expires. A pending loss
+blocks another activation. A committed conflict releases the exact
+loss slot and permits a later retry.
+
+The representative host can use the full maintenance duration from
+exact activation. This upper-bounds a deadline derived from its
+earlier preparation stamp. The separate two-host check supplies the
+all-host acknowledgment rule and exact inherited-activation
+interface. The mixed configuration uses ordinary duration 2, promise
+duration 3, maintenance duration 4, stop tail 1, real initiation
+latency 1, and controller/voter wake correction 2. Like the required
+carry check, it uses the slow host and fast controls and allows
+indefinitely many renewals. It does not certify native timings,
+joint membership, or the real Raft activation interfaces.
+
+`FreshContactSafety` starts with a held suffix and explores arbitrary
+directed link changes, nonce expiry, authority changes, matching
+prefix hops, and exact suffix replacement and retry. A voter sends a
+request before the leader opens the prefix round. The two-voter
+round receives the exact follower match and the leader's own match.
+A reply derives its expiry from the voter's original outstanding
+send. An old nonce and term are represented by a cached stale
+message. A probe cannot credit the queued suffix.
+
+`FreshContactProgress` cuts the search at stabilization. It considers
+arbitrary remaining hold, freshness and probe ages, and any of
+the in-flight phases of an unadmitted request. After stabilization
+both directions work, authority stops changing, and an enabled hop
+or renewal dispatch waits at most one voter tick. Contact lasts
+12 voter units and refresh starts at six. Four hops plus dispatch fit
+inside the refresh window. Tick, probe work, retry, reply and commit
+are weakly fair. Under those conditions the exact already-eligible
+suffix eventually commits. This does not promise progress under
+unbounded delay or active maintenance that still forbids a new loss.
+The models do not supply the actual follower-solicited probe API or
+signed nonce-bound quorum evidence.
+
+The following 18 checks run in the required hosted job. They added
+112.29 s locally with two workers and a 1 GiB heap. The measured
+counterexample counts can vary with the search order. Temporal mutants
+must report a violation of the named `Progress` property.
+
+| Configuration | Mutation or target | Distinct states | Wall time | Trace states |
+| --- | --- | ---: | ---: | ---: |
+| `MixedAuthority` | `pass` | 378,969 | 19.13 s | — |
+| `MixedAuthority` | `renew-clears-maintenance → Guarantee` | 93,967 | 3.01 s | 13 |
+| `MixedAuthority` | `omit-maintenance-check → Guarantee` | 27,909 | 1.92 s | 11 |
+| `MixedAuthority` | `activation-crosses-loss → Guarantee` | 387,441 | 11.81 s | 21 |
+| `MixedAuthority` | `NoMixedAuthority` | 338 | 0.84 s | 5 |
+| `MixedAuthority` | `NoMixedLoss` | 301,808 | 23.29 s | 17 |
+| `FreshContactSafety` | `pass` | 177,624 | 11.78 s | — |
+| `FreshContactProgress` | `pass` | 36,794 | 13.92 s | — |
+| `FreshContactProgress` | `serialize-probe → Progress` | 36,434 | 8.83 s | 17 |
+| `FreshContactProgress` | `ignore-fresh → Progress` | 38,136 | 10.03 s | 13 |
+| `FreshContactSafety` | `receipt-clock → FreshBound` | 1,231 | 0.77 s | 7 |
+| `FreshContactSafety` | `replay-contact → FreshBound` | 2,255 | 0.79 s | 8 |
+| `FreshContactSafety` | `reuse-round → FreshBound` | 7,308 | 0.72 s | 10 |
+| `FreshContactSafety` | `probe-acks-loss → ExactMatch` | 652 | 0.94 s | 6 |
+| `FreshContactSafety` | `stale-retry → ExactMatch` | 9,159 | 1.21 s | 12 |
+| `FreshContactSafety` | `NoPrefixWhileDeferred` | 1,267 | 0.77 s | 7 |
+| `FreshContactSafety` | `NoContactExpires` | 44,932 | 1.43 s | 19 |
+| `FreshContactSafety` | `NoHealedRetry` | 13,732 | 1.10 s | 14 |
+
 ## Acceptance table
 
 The package rows govern permission to build. Each lists the evidence for
@@ -693,13 +760,13 @@ distinct TLC states unless the entry is marked native or contract-only.
 | P7. Two-voter split, pin isolation, recovery and return | RecoveryEpoch / TwoSplit, ReturnVoter; RaftLease / TargetPin; eight ticks | Schedules 12 distinct / 00s, 14 distinct / 00s, and witness 32 distinct / 00s. **Open** for composed admission and native trials. | failover, recovery, return |
 | P8. Two survivors compete, restart and old incarnation | RecoveryProof / RecoveryProofInduction and RecoveryWeakCut; EpochAdmission / EpochAdmission | **Open.** Stable induction 85,488 distinct / 04s, cut mutant 38,759 distinct / 00s, and receiver check 49 distinct / 00s. No composed new-group voting, durable re-enrolment or native return. | recovery, return |
 | P9. Relay or ingress expires, then applies missed revocation | EpochAdmission / EpochAdmission; two-host receiver | Workload replay 49 distinct / 00s. **Open** for actual mesh forwarding and revocation enforcement. | return, failover |
-| P10a. Planned maintenance and crashes before commit or installation | MaintenanceInstall and MaintenanceRaftTiming | Crash windows, exact offer acknowledgments, inherited activation and bounded drifting-clock drain are checked. **Open** for live repeated maintenance, mixed authority, and native outage trials. | maintenance (e), failover (g) |
+| P10a. Planned maintenance and crashes before commit or installation | MaintenanceInstall, MaintenanceRaftTiming, MixedAuthority | Crash windows, exact offer acknowledgments, inherited activation, and mixed authority at the exact-prefix boundary are checked. Actual wire production and a native planned outage remain open. | maintenance (e), failover (g) |
 | P10b. Single controller stopped without warning longer than the lease, then restarted | HostTiming / TimingWide4; one grant; RaftLease / RaftSmallFree; one voter, four actions | **Open.** Stop timing has evidence 95,040 distinct / 03s. Restart, current-term reauthorization, and safe start of the expired workload are uncomposed and need the native run. | automatic restart and return (g, h) |
 | P11. Native network soak with no false failover | — | **Open.** Mac and Linux trials and real defaults required. | failover |
 | Phase 4 writer exclusion | — | **Open.** Model assumes an independent durable storage fence. | failover |
-| Ledger: independent clocks and repeated-clock composition | LossDrain, RepeatedCarry, MaintenanceRaftTiming | Ordinary loss and repeated two-voter carry use the same timed boundary. Maintenance hold is checked across leader change with drifting clocks. **Open** for mixed authority, fresh-contact progress and joint clocks. | promises and maintenance (e), membership (f) |
+| Ledger: independent clocks and repeated-clock composition | LossDrain, RepeatedCarry, MaintenanceRaftTiming, MixedAuthority | Ordinary cut-offs, maintenance holds and repeated two-voter reservations compose in the fixed-roster timing model. Actual clock and transport integration and joint membership remain open. | promises and maintenance (e), membership (f) |
 | Ledger: repeated delivery, election, challenge and directional flap | RaftLease / RaftProjectionPairSix; two voters, two hosts, six actions | **Open** beyond the bounded projection 1,049,038 distinct / 91s. Multi-round network and incarnation traces are absent. | multi-round failover and readmission (d–h) |
-| Ledger: unified timing and wire refinement; unrestricted core race | PrefixMatch, AdjacentApply, LossDrain; StoreRefinement and DecisionRefinement | Fixed-roster loss has boundary proofs. Whole-wire mixed authority still needs a single execution retaining the maintenance hold and all unresolved reservation/pin obligations. | promises, membership, failover (e–g) |
+| Ledger: unified timing and wire refinement; unrestricted core race | PrefixMatch, AdjacentApply, LossDrain, MixedAuthority, FreshContact | Fixed-roster loss and two-voter mixed authority share the exact-prefix interface. The transport must implement the nonce-bound quorum proof and the durable exact retry path. | promises, membership, failover (e–g) |
 | Ledger: commit/abort/application projection on overwritten minority | PrefixMatch and AdjacentApply | Base and step checks for the fixed roster cover identity, historical pins, committed conflicts and adjacent retries. Opening the roster needs configuration certificates and seals. | membership (f), native enablement of (d) |
 | Ledger: configuration-at-index certificates, joint quorum and old-list seals | RaftLease / JointBlockingProjection, JointLeaderLoss, UnsealedFinal; ReservationKernel / KernelInduction | **Open.** Per-index projection now derives old/joint and scoped stores. The joint proof trace 42 distinct / 00s and unsealed refusal 48 distinct / 00s leave seal production and new-only final activation open. | loss-sensitive store and membership (d, f) |
 | Ledger: stale terms, durable rejection, delayed higher terms | RaftLease / HigherTermOnly, DeposedHeartbeat; three transition trace and three-voter schedule | Higher-term witness 4 distinct / 00s (individual command). Native vote-store and AppendEntries reject paths open. | loss-sensitive and cross-epoch storage (d, h) |
@@ -708,8 +775,8 @@ distinct TLC states unless the entry is marked native or contract-only.
 | Ledger: maintenance grant and install acknowledgment | MaintenanceInstall, MaintenanceRaftTiming | Phases distinguish offer preparation, acknowledgment and active authority. A replay for an earlier offer and loss of a hold after election have counterexamples. Integration with actual wire and mixed authority remains open. | maintenance (e), failover (g) |
 | Ledger: timed stable and joint recovery plus cross-group transfer | RecoveryProof / RecoveryJointInduction and RecoveryWeakCut; old/new lists, two genuine fences, four ticks | **Open.** Induction 170,736 distinct / 08s now uses actual possible signers and last renewal. The cut mutant fails 38,759 distinct / 00s. Wire roster discovery and new-group voting remain open. | recovery, membership, return |
 | Ledger: highest committed recovery snapshot payload | RecoveryEpoch / RecoveryCrash; four voters, one higher reply | Witness 52 distinct / 00s. Native proof of highest committed payload versus longer uncommitted suffix open. | recovery |
-| Ledger: network availability, pinned target and fresh contact | RaftLease / MajorityDrain; AdapterAdmission / AdapterAdmission | **Open.** Scripted drain 279 distinct / 00s and local enabledness 60 distinct / 00s leave unrestricted contact, gate retry, and fair delivery unproved. | loss-sensitive store and promises (d, e) |
-| Ledger: retryable pre-consumption admission, repeat-vote and covered snapshots | AdapterAdmission / AdapterAdmission; two hosts, symmetric retry inputs | Adapter abstraction 60 distinct / 00s. Stock OpenRaft integration and durable fast-path evidence open. | loss-sensitive store and recovery (d, h) |
+| Ledger: network availability, pinned target and fresh contact | FreshContactSafety and FreshContactProgress; AdapterAdmission | Probe safety and eventual commit under bounded stable delivery are checked for a fixed two-voter roster. Directional cuts can expire contact without guaranteeing a retry. The follower-solicited proof is an integration obligation. | promises (e) |
+| Ledger: retryable pre-consumption admission, repeat-vote and covered snapshots | FreshContact, AdapterAdmission | The exact retry and independent prefix probe pass in the wire abstraction. Real durability, snapshot fast paths and authenticated Raft dispatch still need integration. | loss enablement (d), promises (e), recovery (h) |
 | Ledger: durable write, pin, snapshot and clock persistence | PinProof / PinInduction; two positions, three terms, two hosts | Local induction 16,406 distinct / 02s. Native crash/store transactions, compaction, snapshot coverage, and time-origin persistence open. | loss-sensitive writes and renewal cut-offs (d) |
 | Ledger: frozen machine or direct egress | — | **Open boundary.** Outside timing and mesh assumptions; native validation required for applicable protections. | failover |
 | Supervisor 1. Outstanding local request and original clock origin | — | **Contract only.** Test delayed, duplicated, reordered, foreign-origin and nonmatching replies. | readmission (h) |
@@ -722,7 +789,7 @@ distinct TLC states unless the entry is marked native or contract-only.
 | Supervisor 8. Refusal of promise, membership, recovery and maintenance grants | — | **Contract only.** Unsupported native input tests pending. | promises, membership and recovery (e, f, h) |
 | Timing sufficiency versus tightness | PromiseTiming / PromiseTimingSafety and JointTiming / JointTiming; coarse integer lattices | **Sufficient, tightness open.** One unit short also passes 617,076 distinct / 03s and 6,848 distinct / 00s. The retained conservative margin can delay release. | loss and promises (d, e) |
 | Package (d) declaring loss | PrefixMatch, AdjacentApply and LossDrain | **Cleared to build** for fixed-roster applied loss and revocation only. Enablement needs the exact store interfaces, controller tests, and native cut-off and stop trials. Starting replacements remains gated by (g). | enablement of (d) |
-| Package (e) promises and maintenance | RepeatedCarry, MaintenanceInstall, MaintenanceRaftTiming | **Open.** Fixed-roster safety checks consume exact committed-prefix evidence. Prove real contact and durable retry, mixed authority on the same host, and joint or three-voter wire projection before enabling. | promises and maintenance |
+| Package (e) promises and maintenance | RepeatedCarry, MaintenanceRaftTiming, MixedAuthority, FreshContact | **Open for integrated authority.** Fixed two-voter mixed safety and bounded stable retry progress are checked. Implement the authenticated follower-solicited proof and exact durable retry. Three-voter and joint wire evidence and native enablement remain open. | promises and maintenance |
 | Package (f) control membership | RaftLease / UnsealedFinal | **Open.** Produce and project actual old-majority seals and the new-only phase, with final activation and stale-view traffic. | membership |
 | Package (g) failover execution | Derived from loss, timing, fencing and resume gates | **Open.** Compose the controller proof with physical stop, placement, mesh and native storage fencing. | failover |
 | Package (h) recovery and return | RecoveryProof / RecoveryJointInduction; EpochAdmission / EpochAdmission | **Open.** Cut evidence is abstract. Prove the authentic roster and actual new-group voting and return in the same execution. | recovery, return |
@@ -736,8 +803,8 @@ can be checked alongside membership. Joint recovery remains refused.
 | Package and dependency | Model proof still needed | Store or runtime seam | Hosted build clearance and native enablement |
 | --- | --- | --- | --- |
 | (d) Loss first | Fixed-roster exact prefix and drain checks pass. Joint roster authority remains gated. | Assigned-index admission and ReadIndex exist. Exact command provenance, effective configuration at index and atomic pin retirement are required. | Cleared to build restricted loss and revocation. Measure native drain, stop and suspend before enabling. |
-| (e) Promises and maintenance after the (d) projection | Compose `ReservationKernel`, `PromiseTiming`, `RaftLease`, and `MaintenanceInstall` across repeated rounds, term turnover and per-voter clocks. | Use the gate and independent probes. Add authenticated fresh-contact evidence for the target scope, supervisor promise and maintenance installation receipts, and durable maintenance hold application. | Hosted checks can clear restricted builds. Measure drift, contact and duration bounds, and exercise an actual planned outage before enabling authority. |
-| (f) Membership after (d) and (e) | Compose old-list seal production, joint quorum and new-only activation in `RaftLease` with repeated authority. | Membership prepare/apply/withdraw and trust evidence exist. The store must consume the old-list seal before activating the new-only list. Supervisors and mesh must learn the authenticated view. | Hosted checks can clear a build. Exercise a real directed partition and membership change during live authority before enabling. |
+| (e) Promises and maintenance after the (d) projection | Fixed two-voter mixed authority and bounded transport progress are checked. Refine both to actual Raft and three-voter transport. | Supply authenticated follower-solicited quorum proof, exact deferred retries, and durable maintenance hold application. | Enable only after store integration and measured drift, contact and a native outage. |
+| (f) Membership after (d) and (e) | First produce the exact old-list seal and prove final activation rejects missing or stale seals. Then compose with joint quorum and repeated authority. | Membership prepare/apply/withdraw and trust evidence exist. The store must consume the old-list seal at the exact cut before activating the new-only list. Supervisors and mesh must learn the authenticated view. | Hosted checks can clear a build. Exercise a real directed partition and membership change during live authority before enabling. |
 | (g) Failover after (d) and (e), plus (f) if enabled | Compose loss, physical stop, replacement and fencing across the `RaftLease` and `HostTiming` boundary. | Consume durable loss and revocation. Require mesh session exclusion and storage writer exclusion before scheduler admission. Protected start and resume use the independent supervisor. | Hosted checks can clear a restricted orchestrator build. Enable after Mac/Linux physical-stop and mesh trials, with separate writer-exclusion evidence for each storage engine. |
 | (h) Recovery and return after (g)'s fence and (f)'s promotion path | Refine `RecoveryProof`, `RecoveryEpoch`, and `EpochAdmission` through authentic stable-roster cuts, new-group voting, revocation catch-up and new incarnation. | Supply durable exclusive surrender, committed snapshot selection, fresh-group boot and enrollment hooks. Require cleanup and mesh catch-up before promotion. | Hosted checks can clear implementation behind a disabled entry point. Prove isolation, competing recovery, stale-incarnation refusal and return on real machines before enabling. |
 

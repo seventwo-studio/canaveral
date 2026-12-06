@@ -577,6 +577,69 @@ coverage:
 
   # Bounded model evidence. The lease acceptance table records the remaining gates.
   - capabilities:
+      - feature:lease-model-proof-mixed-authority
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/MixedAuthority/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-mixed-maintenance
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/MixedAuthority/renew-clears-maintenance/Guarantee
+          - lease-model::mutations/MixedAuthority/omit-maintenance-check/Guarantee
+          - lease-model::mutations/MixedAuthority/activation-crosses-loss/Guarantee
+  - capabilities:
+      - feature:lease-model-witness-mixed-authority
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/MixedAuthority/none/NoMixedAuthority/NoMixedAuthority
+          - lease-model::witnesses/MixedAuthority/none/NoMixedLoss/NoMixedLoss
+  - capabilities:
+      - feature:lease-model-proof-fresh-contact
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/FreshContactSafety/none/pass
+  - capabilities:
+      - feature:lease-model-proof-bounded-retry-progress
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/FreshContactProgress/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-contact-freshness
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/FreshContactSafety/receipt-clock/FreshBound
+          - lease-model::mutations/FreshContactSafety/replay-contact/FreshBound
+          - lease-model::mutations/FreshContactSafety/reuse-round/FreshBound
+  - capabilities:
+      - feature:lease-model-mutation-queued-suffix-identity
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/FreshContactSafety/probe-acks-loss/ExactMatch
+          - lease-model::mutations/FreshContactSafety/stale-retry/ExactMatch
+  - capabilities:
+      - feature:lease-model-mutation-bounded-retry-progress
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/FreshContactProgress/serialize-probe/Progress
+          - lease-model::mutations/FreshContactProgress/ignore-fresh/Progress
+  - capabilities:
+      - feature:lease-model-witness-contact-and-retry
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/FreshContactSafety/none/NoPrefixWhileDeferred/NoPrefixWhileDeferred
+          - lease-model::witnesses/FreshContactSafety/none/NoContactExpires/NoContactExpires
+          - lease-model::witnesses/FreshContactSafety/none/NoHealedRetry/NoHealedRetry
+  - capabilities:
       - feature:lease-declare-loss
     checks:
       - job: core/lease-protocol-model
@@ -1239,9 +1302,9 @@ uncovered:
   - capability: feature:lease-enable-loss-declaration
     reason: Restricted build is cleared. Store provenance, effective configuration at index, atomic pin retirement, and native cut-off trials are required for enablement.
   - capability: feature:lease-promises
-    reason: Repeated two-voter safety is checked. Fresh majority contact and real wire retries still need composition.
+    reason: Fixed two-voter mixed safety and bounded probe/retry progress are checked. The authenticated follower-solicited proof and durable retry interface still need actual transport integration.
   - capability: feature:lease-maintenance-authority
-    reason: Drifting clocks and inherited activation are checked at the exact-prefix boundary. Repeated maintenance, mixed authority, and native installation remain open.
+    reason: Mixed authority and inherited activation are checked at the fixed-roster exact-prefix boundary. Repeated activation across actual Raft terms and native installation still need integration.
   - capability: feature:lease-control-membership
     reason: Seal production and new-only final activation are absent from the concrete wire proof.
   - capability: feature:lease-failover-execution
