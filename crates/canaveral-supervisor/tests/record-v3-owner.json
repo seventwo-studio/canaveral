@@ -1,0 +1,26 @@
+{
+  "supervisor_token": [
+    "00000000-0000-4000-8000-000000000001",
+    "00000000-0000-4000-8000-000000000002"
+  ],
+  "target": {
+    "installation": "00000000-0000-0000-0000-000000000002",
+    "host": "00000000-0000-0000-0000-000000000002",
+    "workload": "00000000-0000-0000-0000-000000000001"
+  },
+  "placement": {
+    "epoch": 1,
+    "incarnation": 1,
+    "generation": 1
+  },
+  "admitted": true,
+  "required_revocation": 0,
+  "applied_revocation": 0,
+  "caught_up": false,
+  "process_counter": 0,
+  "outstanding": null,
+  "request": null,
+  "duration_ns": 0,
+  "deadline": null,
+  "last_report": null
+}

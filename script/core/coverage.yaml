@@ -1269,3 +1269,637 @@ coverage:
         tests:
           - durable::provisioned_replica_refuses_to_bootstrap_after_database_loss
           - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - trait:Driver.probe
+      - trait:Driver.list
+      - trait:Driver.prepare
+      - trait:Driver.start
+      - trait:Driver.start_paused
+      - trait:Driver.continuous_now
+      - trait:Driver.arm_deadline
+      - trait:Driver.pause
+      - trait:Driver.resume
+      - trait:Driver.force_stop
+      - trait:Driver.observe
+      - trait:Driver.acknowledge_exit
+      - trait:Driver.destroy
+      - trait:Driver.stop_bound
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+  - capabilities:
+      - state:VmState.Stopped
+      - state:VmState.Running
+      - state:VmState.Paused
+      - state:VmState.LaunchUnknown
+      - state:VmState.ExitedUnverified
+      - state:VmState.NotOwned
+      - state:VmState.Unknown
+      - state:StopOutcome.Stopped
+      - state:StopOutcome.ExitedUnverified
+      - state:StopOutcome.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - state:VmState.Suspended
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - error:VmErrorCode.BaseImageVerificationFailed
+      - error:VmErrorCode.CgroupDelegationUnavailable
+      - error:VmErrorCode.CgroupKillUnavailable
+      - error:VmErrorCode.CloseRangeUnavailable
+      - error:VmErrorCode.PidNamespaceUnverified
+      - error:VmErrorCode.CannotConfirmDurableInstanceDeletion
+      - error:VmErrorCode.CannotConfirmDurableInstanceDirectory
+      - error:VmErrorCode.CannotConfirmLaunchIntentRemoval
+      - error:VmErrorCode.CannotDetachInstanceDirectory
+      - error:VmErrorCode.CannotEmptyInstanceCgroup
+      - error:VmErrorCode.CannotLaunchWatchdog
+      - error:VmErrorCode.CannotObserveHypervisorState
+      - error:VmErrorCode.CannotPersistHaltConfirmation
+      - error:VmErrorCode.CannotPersistLaunchIntent
+      - error:VmErrorCode.CannotReadBootId
+      - error:VmErrorCode.CannotReadHaltConfirmation
+      - error:VmErrorCode.CannotReadLaunchRecord
+      - error:VmErrorCode.CannotReadOwnershipRecord
+      - error:VmErrorCode.CannotRemoveDetachedInstanceFiles
+      - error:VmErrorCode.CannotRemoveEmptyInstanceCgroup
+      - error:VmErrorCode.CannotStageInstanceDeletion
+      - error:VmErrorCode.CannotStageInstanceDiskOrBootFiles
+      - error:VmErrorCode.CannotVerifyEmptyInstanceCgroup
+      - error:VmErrorCode.CannotVerifyProcessIdentity
+      - error:VmErrorCode.CannotVerifyWorkloadStop
+      - error:VmErrorCode.DeadlineEpochStale
+      - error:VmErrorCode.DeadlineIsOutOfRange
+      - error:VmErrorCode.DeadlineOrLaunchGenerationExpired
+      - error:VmErrorCode.DeadlineRequired
+      - error:VmErrorCode.DeadlineUnsupported
+      - error:VmErrorCode.ExitNotAcknowledgeable
+      - error:VmErrorCode.HypervisorDidNotChangeState
+      - error:VmErrorCode.InstanceAlreadyRunning
+      - error:VmErrorCode.InstanceDirectoryIsNotPrivate
+      - error:VmErrorCode.InstanceIsStopped
+      - error:VmErrorCode.InstanceListUnavailable
+      - error:VmErrorCode.InstanceLockUnavailable
+      - error:VmErrorCode.InstanceNotOwned
+      - error:VmErrorCode.InstanceOwnershipOrSpecDiffers
+      - error:VmErrorCode.InstanceStillHasALiveProcess
+      - error:VmErrorCode.InstanceStopIsInProgress
+      - error:VmErrorCode.InterruptedLaunch
+      - error:VmErrorCode.InvalidCgroupV2Subtree
+      - error:VmErrorCode.InvalidHostPath
+      - error:VmErrorCode.KvmIsUnavailable
+      - error:VmErrorCode.KvmRequiresANativeGuestArchitecture
+      - error:VmErrorCode.LaunchNotConfirmedWithinStartupWindow
+      - error:VmErrorCode.LaunchPending
+      - error:VmErrorCode.LaunchWasCancelled
+      - error:VmErrorCode.NoLiveInstanceToArm
+      - error:VmErrorCode.PowerdownUnconfirmed
+      - error:VmErrorCode.ProcessExitedWithoutConfirmedVcpuHalt
+      - error:VmErrorCode.QmpStateChangeUnconfirmed
+      - error:VmErrorCode.QmpUnavailable
+      - error:VmErrorCode.RunContainmentUnverified
+      - error:VmErrorCode.ScriptedFailure
+      - error:VmErrorCode.StaleRun
+      - error:VmErrorCode.StateDirectoryMustBeOwnerOnly
+      - error:VmErrorCode.StopTimedOut
+      - error:VmErrorCode.UnsupportedBoot
+      - error:VmErrorCode.UnsupportedOrInvalidVmSpec
+      - error:VmErrorCode.WatchdogAcknowledgementUnavailable
+      - error:VmErrorCode.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - limit:VmLimits.vcpus
+      - limit:VmLimits.memory_mib
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - feature:vm-wire-contract
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - contract::future_wire_values_stay_unknown
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - feature:vm-memory-lifecycle
+      - feature:vm-memory-recovery
+      - feature:vm-suspend-aware-deadline
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+          - canaveral_vm::testing::tests::simulated_suspend_counts_toward_deadline
+  - capabilities:
+      - feature:vm-linux-qmp
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - feature:vm-linux-ownership
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::script refusal
+          - linux_driver::owned process identity
+          - linux_driver::PID namespace mismatch
+          - linux_driver::invalid cgroup configuration
+  - capabilities:
+      - feature:vm-linux-descriptor-handoff
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::base validation on launch
+          - linux_driver::verified descriptor after pathname swap
+          - linux_driver::inherited FD cleanup
+          - linux_driver::digest cache across reopen
+          - linux_driver::observation during hashing
+  - capabilities:
+      - feature:vm-linux-restart-cuts
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::driver conformance
+          - linux_driver::durable startup failures
+          - linux_driver::interrupted stop proof persistence
+          - linux_driver::launcher death
+  - capabilities:
+      - feature:vm-linux-watchdog
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::independent deadline
+          - linux_driver::held instance lock
+          - linux_driver::bounded caller stop with stalled proof
+          - linux_driver::watchdog with stalled proof
+          - linux_driver::stop escalation
+  - capabilities:
+      - feature:vm-linux-pidfd-process-cleanup
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::process group cleanup
+          - canaveral_vm::qemu::process::tests::only_independent_members_are_excluded_after_leader_exit
+  - capabilities:
+      - feature:vm-linux-qemu-args
+    checks:
+      - job: core/vm-linux
+        tests:
+          - canaveral_vm::qemu::args::tests::kernel_kvm_arguments
+          - canaveral_vm::qemu::args::tests::firmware_tcg_arguments
+          - canaveral_vm::qemu::args::tests::rejects_options_and_artifact_collisions
+  - capabilities:
+      - apple-message:Request.Hello
+      - apple-message:Request.Attach
+      - apple-message:Request.Configure
+      - apple-message:Request.Arm
+      - apple-message:Request.Start
+      - apple-message:Request.Pause
+      - apple-message:Request.Resume
+      - apple-message:Request.Stop
+      - apple-message:Request.Observe
+      - apple-message:Request.Unknown
+      - apple-message:Reply.Hello
+      - apple-message:Reply.Ack
+      - apple-message:Reply.Observed
+      - apple-message:Reply.Stopped
+      - apple-message:Reply.Error
+      - apple-message:Reply.Unknown
+    checks:
+      - job: core/vm-driver
+        tests: [contract::apple_protocol_v1_frames]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testSharedWireFixtures
+          - CanaveralVMHelperTests::ProtocolTests.testFutureRequestAndSpecAreUnknownWithoutClosingTheChannel
+  - capabilities:
+      - apple-state:configured
+      - apple-state:running
+      - apple-state:paused
+      - apple-state:stopping
+      - apple-state:stopped
+      - apple-state:unknown
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
+          - CanaveralVMHelperTests::SupervisorTests.testParentDeathReportsOnlyProvedStop
+          - CanaveralVMHelperTests::SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically
+          - CanaveralVMHelperTests::SupervisorTests.testUnknownGuestStateDoesNotProveStop
+  - capabilities:
+      - apple-refusal:staleEpoch
+      - apple-refusal:expired
+      - apple-refusal:unarmed
+      - apple-refusal:transition
+      - apple-refusal:unproven
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
+          - CanaveralVMHelperTests::SupervisorTests.testWakeStaysPausedAndExpiredWakeStops
+          - CanaveralVMHelperTests::SupervisorTests.testRefusesConcurrentTransitionAndUnprovedPause
+  - capabilities:
+      - feature:vm-apple-driver-lifecycle
+      - feature:vm-apple-driver-refusals
+      - feature:vm-apple-helper-exit-uncertainty
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::apple_driver_conforms
+          - apple_driver::prepare_refuses_unsupported_boot_specs_and_conflicting_owners
+          - apple_driver::faults_cannot_confirm_a_running_or_stale_guest_stopped
+          - apple_driver::helper_exit_cannot_authorize_stop_acknowledgement_or_destroy
+  - capabilities:
+      - feature:vm-apple-instance-locks
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::configuring_one_instance_does_not_block_observe_or_stop_of_another
+          - apple_driver::destroy_reclaims_lock_and_old_handle_cannot_touch_recreated_instance
+          - apple_driver::held_instance_lock_reports_uncertainty
+          - canaveral_vm::apple::tests::unknown_handles_do_not_allocate_locks_or_session_entries
+  - capabilities:
+      - feature:vm-apple-recovered-helper-identity
+      - feature:vm-apple-native-descriptor-cleanup
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_recovery_and_descriptor_cleanup
+          - canaveral_vm::apple::native::tests::recovered_termination_does_not_signal_a_reused_pid
+  - capabilities:
+      - feature:vm-apple-independent-deadline
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testIndependentDeadlineAndParentFallbackWhileActorIsBlocked
+          - CanaveralVMHelperTests::WatchdogProcessTests.testRealHardExitWithBlockedActor
+  - capabilities:
+      - feature:vm-apple-parent-loss
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::parent_loss_recovery_follows_the_helpers_proof]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically
+          - CanaveralVMHelperTests::WatchdogProcessTests.testRealParentExitReachesBlockedActorWatchdog
+  - capabilities:
+      - feature:vm-apple-sleep-wake
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testSleepAcknowledgementWaitsForPause
+          - CanaveralVMHelperTests::SupervisorTests.testUnacknowledgedWakeFencesRunningGuest
+          - CanaveralVMHelperTests::SupervisorTests.testWakeDuringPausePreventsResumeAndStopsAfterPauseCompletes
+          - CanaveralVMHelperTests::SupervisorTests.testWakeStaysPausedAndExpiredWakeStops
+  - capabilities:
+      - feature:vm-apple-attach-tickets-fifos
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testAttachTicketCanOnlyBeUsedOnce
+          - CanaveralVMHelperTests::ProtocolTests.testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected
+  - capabilities:
+      - feature:vm-apple-overlay-identity
+    checks:
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testExistingOverlayRejectsReplacement]
+  - capabilities:
+      - feature:vm-apple-agent-relay
+    checks:
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::SupervisorTests.testRelaySwitchesAnInheritedNonblockingSocket]
+
+  - capabilities:
+      - supervisor-event:Authority
+      - supervisor-outcome:Accepted
+      - supervisor-outcome:Replay
+      - supervisor-outcome:NoOutstandingRequest
+      - supervisor-outcome:Expired
+      - feature:supervisor-send-time-replay-and-reordering
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::uses_registered_send_time_and_refuses_reordered_or_modified_requests]
+  - capabilities:
+      - supervisor-outcome:ForeignOrigin
+      - feature:supervisor-durable-challenge-before-send
+      - feature:supervisor-process-counter-recovery
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::crash_between_send_and_reply_rotates_the_durable_process_counter]
+  - capabilities:
+      - feature:supervisor-new-boot-invalidates-authority
+      - feature:supervisor-restart-placement-floors
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::restart_and_reboot_require_new_requests_and_preserve_placement_floors]
+  - capabilities:
+      - supervisor-event:Wake
+      - supervisor-outcome:StalePlacement
+      - supervisor-outcome:RevocationsMissing
+      - supervisor-outcome:StartRefused
+      - feature:supervisor-revocation-catch-up
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::wake_needs_fresh_authority_and_revocations_and_rejects_all_stale_placement_fields]
+  - capabilities:
+      - supervisor-outcome:Unmanaged
+      - feature:supervisor-protected-multi-node-only
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::unprotected_and_single_machine_workloads_are_not_armed_or_stopped]
+  - capabilities:
+      - supervisor-event:Unsupported
+      - supervisor-outcome:NotSupportedYet
+      - supervisor-unsupported-authority:Promise
+      - supervisor-unsupported-authority:Membership
+      - supervisor-unsupported-authority:Recovery
+      - supervisor-unsupported-authority:Maintenance
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::promises_membership_recovery_and_maintenance_leave_the_deadline_unchanged]
+  - capabilities:
+      - supervisor-outcome:WrongTarget
+      - supervisor-outcome:InvalidDeadline
+      - supervisor-outcome:NonForwardDeadline
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::rejects_foreign_and_unusable_grants_and_stops_on_a_shorter_renewal]
+  - capabilities:
+      - supervisor-outcome:InvalidPlacementEvidence
+      - supervisor-condition:UnexpectedExecution
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::authenticated_grant_does_not_replace_applied_placement_evidence]
+  - capabilities:
+      - supervisor-outcome:AdmissionNotCurrent
+      - feature:supervisor-admission-watermark-recovery
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::admission_and_revocation_watermarks_survive_restart]
+  - capabilities:
+      - supervisor-event:PrepareSleep
+      - supervisor-command:Pause
+      - feature:supervisor-planned-sleep-and-overdue-wake
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::planned_and_unannounced_overdue_wakes_stay_physically_fenced]
+  - capabilities:
+      - supervisor-condition:LatePause
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::late_pause_escalates_to_force_stop]
+  - capabilities:
+      - supervisor-condition:UnannouncedWake
+      - supervisor-condition:InventoryUnknown
+      - supervisor-condition:StopBoundUnproven
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::reports_unannounced_wake_unknown_inventory_and_late_halt_proof]
+  - capabilities:
+      - supervisor-command:ForceStop
+      - supervisor-completion:Stopped
+      - feature:supervisor-blocked-watchdog-expiry
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::expiry_is_enforced_by_supervisor_if_driver_timer_is_blocked]
+  - capabilities:
+      - feature:supervisor-independent-watchdog-model
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::no_daemon_or_supervisor_progress_is_needed_for_the_independent_watchdog]
+  - capabilities:
+      - supervisor-event:Tick
+      - supervisor-command:Observe
+      - supervisor-completion:Observed
+      - supervisor-condition:StopUnconfirmed
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::hung_stop_and_cross_instance_lock_never_count_as_absence]
+  - capabilities:
+      - supervisor-condition:ExitWithoutHaltProof
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::missing_helper_is_reported_as_possible_execution]
+  - capabilities:
+      - supervisor-completion:Failed
+      - supervisor-condition:DriverOperationFailed
+      - feature:supervisor-arm-acknowledgement-uncertainty
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::arm_with_unknown_ack_fences_and_cannot_replay_into_execution]
+  - capabilities:
+      - supervisor-event:Start
+      - supervisor-command:StartPaused
+      - supervisor-command:Arm
+      - supervisor-command:Resume
+      - supervisor-completion:Started
+      - supervisor-completion:Acknowledged
+      - feature:supervisor-arm-before-execution
+      - feature:supervisor-placement-change-fences-old-run
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::placement_change_fences_the_old_run_before_new_admission]
+  - capabilities:
+      - feature:supervisor-equal-deadline-run-and-epoch
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::equal_due_reuses_only_the_current_run_and_epoch]
+  - capabilities:
+      - supervisor-command:Persist
+      - supervisor-completion:Persisted
+      - feature:supervisor-crash-after-authority-write
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::durable_request_precedes_arming_and_survives_write_then_crash]
+  - capabilities:
+      - supervisor-outcome:ClockUncertain
+      - supervisor-outcome:DurableStateUnavailable
+      - supervisor-condition:DurableStateUnavailable
+      - supervisor-condition:ClockUncertain
+      - supervisor-command:EmergencyStop
+      - supervisor-emergency-stop:Driver
+      - feature:supervisor-store-write-failure
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::failed_durable_write_and_unreadable_clock_force_fencing]
+  - capabilities:
+      - trait:SupervisorStore.load
+      - supervisor-record-error:Io
+      - feature:supervisor-missing-record-fences
+      - feature:supervisor-foreign-record-fences
+      - feature:supervisor-first-placement-one-shot
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::file_recovery_fences_on_every_load_failure]
+  - capabilities:
+      - trait:SupervisorStore.save
+      - supervisor-record-error:Malformed
+      - supervisor-record-error:UnsupportedVersion
+      - supervisor-record-error:Checksum
+      - feature:supervisor-durable-record-atomic-replacement
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::record_roundtrip_detects_torn_older_and_corrupt_state]
+  - capabilities:
+      - supervisor-outcome:DriverTimedOut
+      - feature:supervisor-driver-timeout-isolation-and-retry
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::blocked_driver_times_out_while_the_other_instance_stops]
+  - capabilities:
+      - supervisor-emergency-stop:DriverError
+      - supervisor-emergency-stop:GenerationUnknown
+      - supervisor-emergency-stop:TimedOut
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::emergency_reports_driver_error_unknown_generation_and_timeout]
+  - capabilities:
+      - supervisor-timing-limit:fast_rate_ppm
+      - supervisor-timing-limit:max_duration_ns
+      - supervisor-timing-limit:initiation_real_ns
+      - supervisor-timing-limit:completion_host_ns
+      - supervisor-timing-limit:lost_host_ns
+      - supervisor-timing-limit:timer_quantum_ns
+      - feature:supervisor-deadline-overflow-and-rounding
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::lost_elapsed_time_and_timer_resolution_only_shorten_authority]
+  - capabilities:
+      - feature:supervisor-generated-physical-and-command-oracles
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::generated_histories_validate_physical_runs_and_commands_without_interlocks]
+  - capabilities:
+      - trait:Driver.for_supervisor
+      - error:VmErrorCode.SupervisorTokenRequired
+      - error:VmErrorCode.SupervisorTokenMismatch
+      - feature:vm-supervised-instance-ownership
+      - feature:vm-supervised-instance-recovery
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::apple::tests::apple_owner_record_roundtrips_with_legacy_compatibility
+          - apple_driver::apple_driver_conforms
+          - contract::complete_wire_vocabulary_roundtrips
+      - job: core/vm-linux
+        tests:
+          - linux_driver::driver conformance
+          - canaveral_vm::qemu_owner::tests::qemu_owner_record_roundtrips_with_legacy_compatibility
+  - capabilities:
+      - feature:vm-apple-supervised-protocol-v2
+    checks:
+      - job: core/vm-driver
+        tests: [contract::apple_protocol_v2_frames, apple_driver::protected_start_never_configures_a_legacy_helper]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testSharedWireFixtures
+          - CanaveralVMHelperTests::ProtocolTests.testProtectedFramesRequireNegotiatedOwnership
+  - capabilities:
+      - feature:supervisor-durable-owner-recovery
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::durable_owner_round_trips_and_legacy_record_cannot_admit
+          - supervision::placement_receipt_commits_the_v3_token_without_storing_it
+          - supervision::file_recovery_fences_on_every_load_failure
+          - supervision::durable_request_precedes_arming_and_survives_write_then_crash
+  - capabilities:
+      - supervisor-record-error:ReceiptMismatch
+      - feature:supervisor-authority-record-rollback-fences
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::restored_authority_cannot_lower_the_receipt_floor]
+  - capabilities:
+      - supervisor-emergency-stop:MutationPending
+      - feature:supervisor-late-driver-generation-reconciliation
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::late_start_requires_fresh_inventory_before_a_definitive_stop]
+  - capabilities:
+      - feature:supervisor-detached-worker-blocks-replacement
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::abandoned_worker_lease_prevents_replacement_until_it_returns]
+  - capabilities:
+      - feature:supervisor-oracle-rejects-omitted-admission-stop
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_rejects_a_machine_that_omits_stop_after_admission_denial]
+  - capabilities:
+      - error:VmErrorCode.ProtectedHelperProtocolUnsupported
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::protected_start_never_configures_a_legacy_helper
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - feature:vm-protected-attach-requires-token
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::observing_a_detached_protected_helper_does_not_claim_it
+          - canaveral_vm::tests::supervisor_token_verifier_matches_shared_apple_golden
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testRefusedProtectedAttachPreservesParentFenceAndTicket
+          - apple_native::native_recovery_and_descriptor_cleanup
+  - capabilities:
+      - feature:vm-qemu-portable-owner-encoding
+    checks:
+      - job: core/vm-driver
+        tests: [canaveral_vm::qemu_owner::tests::qemu_owner_record_roundtrips_with_legacy_compatibility]
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu_owner::tests::qemu_owner_record_roundtrips_with_legacy_compatibility]
+  - capabilities:
+      - feature:vm-protected-survivor-without-token
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - apple_driver::apple_driver_conforms
+      - job: core/vm-linux
+        tests: [linux_driver::driver conformance]
+      - job: core/host-supervisor
+        tests: [supervision::file_recovery_fences_on_every_load_failure]
+  - capabilities:
+      - feature:supervisor-authority-receipt-crash-recovery
+      - feature:supervisor-legacy-empty-receipt-refusal
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::authority_save_crash_points_recover_without_accepting_older_records
+          - supervision::legacy_empty_receipt_blocks_supervisor_admission
+
+unhosted:
+  - capability: vm-native-kvm-boot
+    reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
+  - capability: vm-native-firmware-tap-cgroup
+    reason: Requires native firmware, networking and delegated cgroup trials on approved hosts
+  - capability: vm-apple-native-boot-and-guest-relay
+    reason: Requires an authorized physical Mac, an entitled helper, and pinned Linux boot inputs
+  - capability: vm-apple-native-fencing-sleep-and-failover
+    reason: Requires physical host sleep, Virtualization XPC lifetime measurements, and guest and disk progress evidence from the Apple trial
+  - capability: supervisor-native-suspend-and-physical-stop
+    reason: Requires authorized hosts and measured pre-wake inhibition and watchdog stop deadlines under driver or daemon stalls
+  - capability: supervisor-native-replacement-worker-containment
+    reason: Requires daemon wiring and approved host trials proving lingering workers cannot mutate an instance after binding replacement

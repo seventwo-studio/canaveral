@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, swiftTestNames } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, rustMembers, swiftTestNames } from './check-coverage.mjs';
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -139,4 +139,31 @@ test('platform inventory must run in its job and rejects missing tests there', (
 test('platform test inventory honors the selected Swift target and filter', () => {
   const output = 'Canaveral.DriverTests/boots\nCanaveral.DriverTests/ignores\nOther.DriverTests/boots';
   assert.deepEqual(swiftTestNames(output, 'Canaveral', 'boots$'), ['Canaveral::DriverTests.boots']);
+});
+test('supervisor registration derives the Rust surface and requires mapped proofs', async () => {
+  const { derive } = await import('./supervisor.coverage.mjs');
+  const sources = {};
+  derive((kind, names) => {
+    sources[kind] = names.map(name => `${kind}:${name}`);
+  }, rustMembers);
+  assert.ok(sources['supervisor-command'].includes('supervisor-command:Arm'));
+  assert.ok(sources['supervisor-outcome'].includes('supervisor-outcome:DriverTimedOut'));
+  assert.ok(sources['supervisor-record-error'].includes('supervisor-record-error:UnsupportedVersion'));
+  assert.ok(sources.trait.includes('trait:SupervisorStore.load'));
+  const data = fixture();
+  data.sources = { ...data.sources, ...sources };
+  assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
+});
+test('Swift inventory selects the workflow filter within the registered target', () => {
+  const inventory = [
+    'CanaveralVMHelperTests.ProtocolTests/testWire',
+    'CanaveralVMHelperTests.WatchdogProcessTests/testProcess',
+    'CanaveralVMHelperTests.UnselectedTests/testAbsent',
+    'OtherTarget.ProtocolTests/testOtherTarget',
+    'warning: SwiftPM diagnostic',
+  ].join('\n');
+  assert.deepEqual(swiftTestNames(inventory, 'CanaveralVMHelperTests', 'ProtocolTests|WatchdogProcessTests'), [
+    'CanaveralVMHelperTests::ProtocolTests.testWire',
+    'CanaveralVMHelperTests::WatchdogProcessTests.testProcess',
+  ]);
 });
