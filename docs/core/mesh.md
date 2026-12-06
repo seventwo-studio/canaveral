@@ -381,6 +381,14 @@ host-prefix set in bounded netlink batches, and publishing its stamp. Read-back
 compares the native device identity, listen port, disabled fwmark, preshared
 keys and persistent keepalive, the allowed addresses and exact overlay routes.
 `apply` and grant updates detect out-of-band changes through these reads.
+An external peer edit can take effect under the previous grant until the
+adapter detects the drift and fences it, or until that grant expires. Read-back
+does not bound the number of packets or the detection latency during that
+interval. On a failed grant update the adapter detaches the permit links, clears
+the deadline and advances the generation before returning the error. From
+that fence onward, the managed release hook admits zero new packets until
+the adapter verifies a repaired configuration and grants fresh admission.
+Frames already past the managed release hook can still arrive at the uplink.
 An independent endpoint read reports each peer's one roaming endpoint. Path
 installation confirms the chosen endpoint, and WireGuard can update it on
 authenticated traffic.
@@ -398,10 +406,14 @@ availability, first-grant and revision fencing, ten live renewals with traffic
 in both directions, removal and rotation, refusal to reopen after drift, a
 stopped and killed daemon, restart, relayed UDP, deadline and generation drops
 with an ordinary WireGuard datagram held in netem, ownership and uninstall.
-Far-uplink captures check fenced egress independently of the reply path.
+Far-uplink captures check fenced egress independently of the reply path. The
+drift check starts an empty capture after the adapter acknowledges the failed
+renewal and the new fence generation. It then sends a new overlay probe and
+requires zero WireGuard datagrams at the far uplink.
 Test binaries repeat selected scenarios with the egress, revision or release
-deadline check disabled individually and require the corresponding assertion
-to fail. The required mesh-control matrix also runs the pure netlink codec
+deadline check disabled individually, or with the grant left live after the
+same native drift rejection. Each mutation must fail its corresponding wire
+assertion. The required mesh-control matrix also runs the pure netlink codec
 and instruction tests on Ubuntu, macOS and Windows. The hosted runner
 cannot establish physical suspend behavior or downstream NIC buffering.
 For trial 3, put an authorized physical Linux test node to sleep with
