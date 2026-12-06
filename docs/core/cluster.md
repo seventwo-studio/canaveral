@@ -44,7 +44,7 @@ default of 900. Lists expose metadata and the consuming node ID.
 | Token state | Entry | Redeemer response |
 | --- | --- | --- |
 | Available | Operator creation before the deadline. | Enrol the node and atomically bind the token to its node ID and public mesh key. |
-| Used | Successful enrolment. | While the bound incarnation remains joining and the token is unexpired, the same node ID and key permit recovery. The same operation ID still requires the original fingerprint. An active node or a different claim returns invalid credentials. |
+| Used | Successful enrolment. | An unexpired, unrevoked token can replay its original claim while the same incarnation remains joining or active with the enrolled key. The same operation ID still requires the original fingerprint. An active replay has no side effects. Other claims return invalid credentials. |
 | Expired | The deadline passes. Expiry is derived from read time for lists. | Invalid credentials. |
 | Revoked | Operator revocation, with the current version. | Invalid credentials, including on an otherwise matching retry. |
 
@@ -60,11 +60,13 @@ the trust bundle. A mismatch returns `untrusted_certificate_issuer`. A node
 or operator can rotate the mesh key and endpoints. The certificate
 fingerprint and issuer stay fixed during rotation. A certificate fingerprint
 or mesh key already held by another non-removed node is refused.
-Enrolment can be retried after a lost reply using the same token, UUID and key
-while the bound incarnation remains joining and the token is unexpired and
-unrevoked. Reusing the original operation ID with a different fingerprint
-returns operation conflict. A fresh operation ID for the same node and key can
-recover the bound result. Reject an unknown token, a
+Enrolment can be retried after a lost reply using the same token, UUID and keys
+while the bound incarnation remains joining or active and the token is unexpired
+and unrevoked. Reusing the original operation ID with a different fingerprint
+returns operation conflict. A receipt can contain the earlier joining outcome,
+so the transport reads the current node before activation. After activation it
+can reissue a certificate for the enrolled public key without a second
+activation. Reject an unknown token, a
 revoked or expired token, or a token used by another claim with the same
 invalid-credentials response. A valid claim can separately fail due to
 incarnation, control-role, reservation, or inventory and budget constraints.
@@ -83,6 +85,11 @@ management, node records and placement previews.
 | Assign | An active control node supplies the request and target revision. Only a permanent failover can charge the configured failover reserve, and only for the part that exceeds free permanent budget. The borrowed part consumes ephemeral capacity. |
 | Reduction | Lowering a budget or reporting lower physical capacity can put the ledger over commitment. Existing allocations remain. New reservations return `node_over_committed` until usage fits. |
 | Unassign | After confirmed stop or fencing, an active control node releases the allocation. Releasing an absent allocation at the current revision is a no-op. |
+
+Each node can hold up to 1,024 reservations. The operator node resource
+advertises this limit as `cluster.reservationLimit`. At the limit, admission
+returns `reservation_limit_exceeded`. A fencing commit therefore clears at
+most 1,024 assignment indexes for that node.
 
 The ledger and node summary update in the same transaction. The internal
 `CapacityLedger` query returns the assignments and revision for one current
@@ -176,6 +183,16 @@ and distributes bundle updates before peers can accept a new control CA or
 reject a removed one. Once peers remove a trust entry, they reject certificates
 signed by that CA. The signing key was held only by the removed control node.
 
+The enrolled TLS public key is independent of the WireGuard mesh key. A
+mutual-TLS connection requires a certificate issued by a CA in the current
+bundle and the active node's enrolled key, installation ID and incarnation.
+Renewal signs that key again. The fingerprint and issuer recorded at
+activation describe first issuance. A control node may replace the TLS key
+with `ReplaceNodeEnrolmentKey` after authenticating the old key and verifying
+possession of the replacement. The change retains issuance history and
+rejects duplicate enrolled keys. `LocalCluster` is an internal query for the
+installation ID and current node records, including the public trust entries.
+
 Encrypted replication of a shared CA key was rejected because it copies the
 key and requires separately recoverable wrapping authority. Keeping a single
 CA on the bootstrap node was rejected because loss of that node could halt
@@ -194,7 +211,8 @@ package must settle how shared physical memory is reported on unified-memory
 hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
-The scheduler prototype writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 8. Raft format 5 identifies
-the scheduler's persisted values. The store rejects older prototypes at open.
+The cluster integration writes command envelope version 2 and outcome envelope
+version 1. SQLite schema and state format are both 10. Raft format 7 identifies
+the combined scheduler, enrolment and replication state. The store rejects
+the parent formats and older prototypes at open.
 For development, use a fresh state directory.

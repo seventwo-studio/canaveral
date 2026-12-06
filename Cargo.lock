@@ -475,12 +475,16 @@ dependencies = [
  "canaveral-domain",
  "futures-util",
  "openraft",
+ "rcgen",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
@@ -512,12 +516,14 @@ dependencies = [
  "serde_yaml_ng",
  "sha2",
  "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
