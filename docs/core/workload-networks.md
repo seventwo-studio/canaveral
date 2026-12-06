@@ -94,10 +94,15 @@ controller idle.
 
 ## Integration seams
 
-- `canaveral-container` supplies the owned replica's empty network namespace
-  descriptor before releasing tasks and keeps the returned attachment handle.
-  Feed readiness changes into the network controller and prove retirement of
-  that exact handle before detach.
+- The container integration needs to supply an owned, empty Linux network
+  namespace descriptor before releasing tasks and retain the returned
+  attachment handle. The current containerd adapter creates an isolated OCI
+  network namespace per member and exposes a network placeholder. Wiring must
+  bind the namespace descriptor and attachment handle to the member and exact
+  execution in its organisation-scoped runtime. Supply each controller's committed
+  authority floors independently, use explicit readiness for DNS, and
+  prove retirement of the exact handle before detach. A `Degraded` replica
+  observation supplies neither readiness nor retirement proof.
 - `canaveral-vm` needs a driver-owned namespace or a future TAP adapter that
   binds the virtual NIC to the attachment. Keep the identity with the VM
   generation and drain the attachment before releasing the driver resource.

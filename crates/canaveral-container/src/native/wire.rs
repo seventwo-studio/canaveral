@@ -39,6 +39,12 @@ pub(super) struct NamespaceReply {
     pub namespace: Option<Namespace>,
 }
 
+#[derive(Message)]
+pub(super) struct Namespaces {
+    #[prost(message, repeated, tag = "1")]
+    pub namespaces: Vec<Namespace>,
+}
+
 #[derive(Clone, Message)]
 pub(super) struct Any {
     #[prost(string, tag = "1")]
@@ -213,6 +219,8 @@ pub(super) struct Kill {
 pub(super) struct Image {
     #[prost(string, tag = "1")]
     pub name: String,
+    #[prost(btree_map = "string, string", tag = "2")]
+    pub labels: BTreeMap<String, String>,
     #[prost(message, optional, tag = "3")]
     pub target: Option<Descriptor>,
 }
@@ -245,4 +253,14 @@ pub(super) struct SnapshotList {
 pub(super) struct Tasks {
     #[prost(message, repeated, tag = "1")]
     pub tasks: Vec<Task>,
+}
+
+#[derive(Message)]
+pub(super) struct DeleteImage {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(bool, tag = "2")]
+    pub sync: bool,
+    #[prost(message, optional, tag = "3")]
+    pub target: Option<Descriptor>,
 }

@@ -4,31 +4,62 @@ mod linux {
     use std::collections::BTreeMap;
     use std::env;
     use std::num::NonZeroU64;
-    use std::path::PathBuf;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::{Duration, Instant};
     use uuid::Uuid;
 
     const CASE: &str = "pinned_containerd_replica_lifecycle";
     const FIXTURE: &str = "CNV_CONTAINER_FIXTURE";
     const IMAGE: &str =
         "docker.io/library/busybox@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478";
+    const NAMESPACE: &str = "org-00000000000000000000000000000001";
 
-    fn check_isolation(root: &std::path::Path) {
+    fn ctr(root: &Path, args: &[&str]) -> String {
         let listing = Command::new(root.join("bin/ctr"))
+            .env_clear()
             .arg("--address")
             .arg(root.join("run/containerd.sock"))
-            .args([
-                "--namespace",
-                "org-00000000000000000000000000000001",
-                "tasks",
-                "list",
-            ])
+            .args(["--namespace", NAMESPACE, "--timeout", "8s"])
+            .args(args)
             .output()
             .unwrap();
-        assert!(listing.status.success(), "task inventory unavailable");
-        let text = std::str::from_utf8(&listing.stdout).unwrap();
+        assert!(
+            listing.status.success(),
+            "native fixture inventory command failed: {args:?}"
+        );
+        String::from_utf8(listing.stdout).unwrap()
+    }
+
+    fn inject_probes(root: &Path, count: usize) {
+        let inventory = ctr(root, &["containers", "list", "--quiet"]);
+        let members: Vec<_> = inventory
+            .lines()
+            .filter(|row| row.starts_with("cnv-"))
+            .collect();
+        assert_eq!(members.len(), count);
+        let snapshots = root.join("root/io.containerd.snapshotter.v1.overlayfs/snapshots");
+        for member in members {
+            let mount = ctr(root, &["snapshots", "mounts", "--", "/unused", member]);
+            let upper = mount
+                .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+                .find_map(|field| field.strip_prefix("upperdir="))
+                .expect("fixture overlay upperdir");
+            let upper = Path::new(upper).canonicalize().unwrap();
+            assert!(upper.starts_with(&snapshots) && upper.ends_with("fs"));
+            std::fs::copy(root.join("isolation"), upper.join("isolation")).unwrap();
+        }
+    }
+
+    fn check_isolation(root: &Path, parent: &Path) {
+        let listing = ctr(root, &["tasks", "list"]);
         let mut count = 0;
-        for row in text.lines().skip(1).filter(|line| !line.trim().is_empty()) {
+        for row in listing
+            .lines()
+            .skip(1)
+            .filter(|line| !line.trim().is_empty())
+        {
             let fields: Vec<_> = row.split_whitespace().collect();
             let [id, pid, "RUNNING"] = fields.as_slice() else {
                 panic!("unexpected task inventory row")
@@ -39,6 +70,8 @@ mod linux {
             for pair in [
                 ("Uid:", "65534	65534	65534	65534"),
                 ("CapEff:", "0000000000000000"),
+                ("CapPrm:", "0000000000000000"),
+                ("CapBnd:", "0000000000000000"),
                 ("NoNewPrivs:", "1"),
                 ("Seccomp:", "2"),
             ] {
@@ -50,6 +83,12 @@ mod linux {
                     pair.0
                 );
             }
+            assert_eq!(
+                std::fs::read_to_string(task.join("oom_score_adj"))
+                    .unwrap()
+                    .trim(),
+                "1000"
+            );
             for kind in ["pid", "net", "ipc", "uts", "mnt", "cgroup"] {
                 assert_ne!(
                     std::fs::read_link(task.join("ns").join(kind)).unwrap(),
@@ -57,10 +96,17 @@ mod linux {
                     "task reused the host {kind} namespace"
                 );
             }
-            let cgroup = PathBuf::from("/sys/fs/cgroup").join(id);
+            let membership = std::fs::read_to_string(task.join("cgroup")).unwrap();
+            let cgroup = PathBuf::from(format!(
+                "/sys/fs/cgroup{}",
+                membership.trim().strip_prefix("0::").unwrap()
+            ));
+            assert!(cgroup.starts_with(parent) && cgroup.ends_with(id));
+            assert_ne!(cgroup.parent(), Some(parent), "replica level missing");
             for (file, expected) in [
                 ("cpu.max", "50000 100000"),
                 ("memory.max", "33554432"),
+                ("memory.swap.max", "0"),
                 ("pids.max", "32"),
             ] {
                 assert_eq!(
@@ -68,9 +114,73 @@ mod linux {
                     expected
                 );
             }
+            let mounts = std::fs::read_to_string(task.join("mountinfo")).unwrap();
+            for path in [
+                "/",
+                "/proc/asound",
+                "/proc/bus",
+                "/proc/fs",
+                "/proc/irq",
+                "/proc/sys",
+                "/proc/sysrq-trigger",
+            ] {
+                if task
+                    .join("root")
+                    .join(path.trim_start_matches('/'))
+                    .exists()
+                {
+                    assert!(
+                        mounts.lines().any(|record| {
+                            let record: Vec<_> = record.split_whitespace().collect();
+                            record[4] == path && record[5].split(',').any(|value| value == "ro")
+                        }),
+                        "missing read-only mount {path}"
+                    );
+                }
+            }
+            let guest_root = task.join("root");
+            let null = std::fs::metadata(guest_root.join("dev/null")).unwrap();
+            for path in [
+                "proc/acpi",
+                "proc/kcore",
+                "proc/keys",
+                "proc/latency_stats",
+                "proc/timer_list",
+                "proc/scsi",
+                "proc/sched_debug",
+                "proc/timer_stats",
+                "proc/interrupts",
+                "proc/uptime",
+                "sys/firmware",
+            ] {
+                if let Ok(masked) = std::fs::metadata(guest_root.join(path)) {
+                    assert!(
+                        masked.is_dir()
+                            && mounts.lines().any(|record| {
+                                let record: Vec<_> = record.split_whitespace().collect();
+                                record[4].strip_prefix('/') == Some(path)
+                                    && record[5].split(',').any(|value| value == "ro")
+                            })
+                            || masked.file_type().is_char_device() && masked.rdev() == null.rdev(),
+                        "unmasked {path}"
+                    );
+                }
+            }
             count += 1;
         }
         assert_eq!(count, 2);
+        for (file, value) in [
+            ("cpu.max", "100000 100000"),
+            ("memory.max", "268435456"),
+            ("memory.swap.max", "0"),
+            ("pids.max", "128"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(parent.join(file)).unwrap().trim(),
+                value
+            );
+        }
+        println!("native read-back: aggregate and per-member cgroups, swap, capability sets, OOM score and read-only mounts");
     }
 
     pub fn run() {
@@ -79,7 +189,11 @@ mod linux {
             println!("{CASE}: test");
             return;
         }
-        let root = PathBuf::from(env::var(FIXTURE).expect("CNV_CONTAINER_FIXTURE is required"));
+        let Some(root) = env::var_os(FIXTURE).filter(|path| !path.is_empty()) else {
+            eprintln!("native containerd fixture requires {FIXTURE}");
+            std::process::exit(2);
+        };
+        let root = PathBuf::from(root);
         if arguments != ["--privileged"] {
             let status = Command::new("sudo")
                 .args(["-n", "env"])
@@ -96,10 +210,30 @@ mod linux {
             let digest = std::fs::read_to_string(root.join(format!("{name}.sha256"))).unwrap();
             VerifiedTool::new(binary, digest.trim().into()).unwrap()
         };
+        let id = |value| Id::try_from(Uuid::from_u128(value)).unwrap();
+        let n = |value| NonZeroU64::new(value).unwrap();
+        let floors =
+            AuthorityFloors::new(None, BTreeMap::new(), Default::default(), BTreeMap::new());
+        let cgroup = PathBuf::from(std::fs::read_to_string(root.join("cgroup")).unwrap().trim());
         let open = || {
             Containerd::open(
                 &root.join("journal"),
                 ContainerdConfig {
+                    organisation: id(1),
+                    supervisor_key: None,
+                    cgroups: CgroupBudget {
+                        parent: cgroup.clone(),
+                        limits: Limits {
+                            cpu_millis: 1000,
+                            memory_bytes: 256 << 20,
+                            processes: 128,
+                        },
+                    },
+                    image_disk: ImageDiskBudget {
+                        root: root.join("root"),
+                        max_cache_bytes: 256 << 20,
+                        max_image_bytes: 32 << 20,
+                    },
                     socket: root.join("run/containerd.sock"),
                     version: std::fs::read_to_string(root.join("version"))
                         .unwrap()
@@ -109,57 +243,77 @@ mod linux {
                     shim: tool("containerd-shim-runc-v2"),
                     runc: tool("runc"),
                 },
+                &floors,
             )
             .unwrap()
         };
-        let id = |value| Id::try_from(Uuid::from_u128(value)).unwrap();
-        let n = |value| NonZeroU64::new(value).unwrap();
-        let request = |operation| Request {
+        let request = |operation, generation| Request {
             operation: n(operation),
             execution: Execution {
                 organisation: id(1),
                 workload: id(2),
-                generation: n(1),
+                generation: n(generation),
                 slot: 0,
                 node_incarnation: n(1),
-                permit: id(3),
+                permit: id(u128::from(generation) + 2),
             },
         };
-        let member = |name: &str| ContainerSpec {
+        let member = |name: &str| {
+            ContainerSpec {
             name: name.to_owned().try_into().unwrap(),
             image: IMAGE.to_owned().try_into().unwrap(),
-            command: vec!["/bin/sleep".into(), "90".into()],
+            command: ["/bin/sh", "-ec",
+                "mkdir /tmp/ordinary; echo ready >/tmp/ordinary/file; rm /tmp/ordinary/file; rmdir /tmp/ordinary; exec /bin/sleep 120"]
+                .into_iter().map(str::to_owned).collect(),
             environment: BTreeMap::new(),
-            limits: Limits {
-                cpu_millis: 500,
-                memory_bytes: 32 << 20,
-                processes: 32,
-            },
-            ports: Vec::new(),
-            volumes: Vec::new(),
-            secrets: Vec::new(),
+            limits: Limits { cpu_millis: 500, memory_bytes: 32 << 20, processes: 32 },
+            ports: Vec::new(), volumes: Vec::new(), secrets: Vec::new(),
+        }
         };
         let mut runtime = open();
         assert_eq!(
             runtime
                 .create(
-                    request(1),
+                    request(1, 1),
                     ReplicaSpec {
                         containers: vec![member("web"), member("sidecar")],
-                    }
+                    },
+                    &floors
                 )
                 .unwrap(),
             Outcome::Applied(Effect::Create)
         );
+        let ids = ctr(&root, &["containers", "list", "--quiet"]);
+        assert_eq!(ids.lines().count(), 2);
+        for id in ids.lines() {
+            let info = ctr(&root, &["snapshots", "info", id]);
+            let snapshot: serde_json::Value = serde_json::from_str(&info).unwrap();
+            assert_eq!(snapshot["Labels"]["containerd.io/gc.root"], "canaveral");
+        }
+        std::fs::write(root.join("fail-runc-create"), b"1\n").unwrap();
         assert_eq!(
-            runtime.start(request(2)).unwrap(),
+            runtime.start(request(2, 1), &floors).unwrap(),
+            Outcome::Failed(Effect::Start)
+        );
+        assert!(ctr(&root, &["tasks", "list", "--quiet"]).trim().is_empty());
+        drop(runtime);
+        let mut runtime = open();
+        assert_eq!(
+            runtime.start(request(2, 1), &floors).unwrap(),
+            Outcome::Failed(Effect::Start)
+        );
+        println!("native recovery: staged sibling removed after runc rejected create");
+        assert_eq!(
+            runtime.start(request(3, 1), &floors).unwrap(),
             Outcome::Applied(Effect::Start)
         );
         drop(runtime);
         let mut runtime = open();
-        let Outcome::Observed(running) = runtime.observe(request(3), Readiness::Ready).unwrap()
+        let Outcome::Observed(running) = runtime
+            .observe(request(4, 1), Readiness::Ready, &floors)
+            .unwrap()
         else {
-            panic!("running observation refused");
+            panic!("running observation refused")
         };
         assert_eq!(running.replica, Lifecycle::Running, "{running:?}");
         assert_eq!(running.members.len(), 2);
@@ -167,33 +321,112 @@ mod linux {
             .members
             .iter()
             .all(|member| member.lifecycle == Lifecycle::Running));
-        check_isolation(&root);
+        check_isolation(&root, &cgroup);
+        let cache = member("web").image;
         assert_eq!(
-            runtime.stop(request(4)).unwrap(),
+            runtime
+                .prune_cached_image(request(5, 1), cache.clone(), &floors)
+                .unwrap(),
+            Outcome::Refused(Refusal::WrongPhase)
+        );
+        assert_eq!(
+            runtime.stop(request(6, 1), &floors).unwrap(),
             Outcome::Applied(Effect::Stop)
         );
-        let Outcome::Observed(stopped) = runtime.observe(request(5), Readiness::Unknown).unwrap()
+        let Outcome::Observed(stopped) = runtime
+            .observe(request(7, 1), Readiness::Unknown, &floors)
+            .unwrap()
         else {
-            panic!("stop evidence refused");
+            panic!("stop evidence refused")
         };
         assert!(
             matches!(stopped.replica, Lifecycle::Absent { sequence: 1.. }),
             "{stopped:?}"
         );
         assert_eq!(
-            runtime.destroy(request(6)).unwrap(),
+            runtime.destroy(request(8, 1), &floors).unwrap(),
             Outcome::Applied(Effect::Destroy)
         );
-        let Outcome::Observed(destroyed) = runtime.observe(request(7), Readiness::Unknown).unwrap()
+        let Outcome::Observed(destroyed) = runtime
+            .observe(request(9, 1), Readiness::Unknown, &floors)
+            .unwrap()
         else {
-            panic!("destroy evidence refused");
+            panic!("destroy evidence refused")
         };
         assert!(
             matches!(destroyed.replica, Lifecycle::Absent { sequence: 1.. }),
             "{destroyed:?}"
         );
         assert!(destroyed.foreign.is_empty());
-        println!("Real containerd and runc ran two digest-pinned OCI tasks; task and cgroup stop proof and owned cleanup passed");
+
+        let mut probe = member("probe");
+        probe.command = vec!["/isolation".into()];
+        probe.limits.memory_bytes = 96 << 20;
+        assert_eq!(
+            runtime
+                .create(
+                    request(10, 2),
+                    ReplicaSpec {
+                        containers: vec![probe]
+                    },
+                    &floors
+                )
+                .unwrap(),
+            Outcome::Applied(Effect::Create)
+        );
+        inject_probes(&root, 1);
+        assert_eq!(
+            runtime.start(request(11, 2), &floors).unwrap(),
+            Outcome::Applied(Effect::Start)
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for operation in 12..1000 {
+            let Outcome::Observed(probe) = runtime
+                .observe(request(operation, 2), Readiness::Unknown, &floors)
+                .unwrap()
+            else {
+                panic!("probe observation refused")
+            };
+            if let Lifecycle::Exited { status, .. } = probe.replica {
+                assert_eq!(status, 0, "native isolation probe failed, stage {status}");
+                for name in [
+                    "unshare",
+                    "mount",
+                    "socket(AF_VSOCK)",
+                    "rootfs write",
+                    "/proc/kcore read",
+                    "mknod",
+                    "PID limit",
+                    "tmpfs limit",
+                    "unprivileged socket(AF_NETLINK, NETLINK_ROUTE)",
+                    "/proc/uptime mask",
+                ] {
+                    println!("native in-task denial confirmed: {name}");
+                }
+                break;
+            }
+            assert!(
+                operation < 999 && Instant::now() < deadline,
+                "probe failed to exit before its deadline"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            runtime.stop(request(1000, 2), &floors).unwrap(),
+            Outcome::Applied(Effect::Stop)
+        );
+        assert_eq!(
+            runtime.destroy(request(1001, 2), &floors).unwrap(),
+            Outcome::Applied(Effect::Destroy)
+        );
+        assert_eq!(
+            runtime
+                .prune_cached_image(request(1002, 2), cache, &floors)
+                .unwrap(),
+            Outcome::CachePruned
+        );
+        assert!(ctr(&root, &["images", "list", "--quiet"]).trim().is_empty());
+        println!("Real containerd and runc ran the pinned OCI fixture; task, cgroup stop proof and owned cache cleanup passed");
     }
 }
 

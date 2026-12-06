@@ -4,25 +4,37 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[cfg(any(target_os = "linux", test))]
+mod image;
+#[cfg(any(target_os = "linux", test))]
 mod journal;
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(any(target_os = "linux", test))]
+#[path = "native/oci.rs"]
+mod oci;
+#[cfg(any(target_os = "linux", test))]
 mod runtime;
 mod spec;
+mod stop_proof;
+#[cfg(any(target_os = "linux", test))]
+mod unpack;
 
 #[cfg(target_os = "linux")]
-pub use native::{Containerd, ContainerdConfig, VerifiedTool};
+pub use native::{CgroupBudget, Containerd, ContainerdConfig, ImageDiskBudget, VerifiedTool};
 #[cfg(any(target_os = "linux", test))]
 pub use runtime::Runtime;
 pub use spec::*;
+pub use stop_proof::{StopChallenge, SupervisorStopProof};
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Lifecycle {
     Running,
+    Degraded,
     Exited { status: u32, sequence: u64 },
     Absent { sequence: u64 },
     Unknown,
@@ -62,6 +74,10 @@ pub enum Effect {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Outcome {
     Applied(Effect),
+    Failed(Effect),
+    Superseded,
+    ExclusionRecorded,
+    CachePruned,
     Observed(Observation),
     Held,
     Refused(Refusal),
@@ -75,8 +91,11 @@ pub enum Refusal {
     OperationSealed,
     StaleExecution,
     WrongPhase,
+    InvalidProof,
     Ownership,
     Capacity,
+    PruneInFlight,
+    ExclusionVisible,
 }
 
 #[derive(Debug)]
@@ -85,6 +104,14 @@ pub enum Error {
     Journal,
     PrivateDirectory,
     EngineUnavailable,
+    EngineRejected,
+    ImageUnpackBudget,
+    NoEffect,
+    ReceiptCapacity,
+    AuthorityFloor,
+    DestroyFloorConflict(Execution),
+    UncommittedSeal,
+    UnacknowledgedOperation,
 }
 
 impl From<io::Error> for Error {
@@ -109,15 +136,103 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Authority read from committed state independently of the runtime's disk.
+#[derive(Clone, Debug)]
+pub struct AuthorityFloors {
+    pub sealed_through: Option<OperationId>,
+    pub sealed: BTreeMap<Execution, OperationId>,
+    pub destroyed: BTreeSet<Execution>,
+    pub slot_floors: BTreeMap<ExecutionSlot, SlotFloor>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ExecutionSlot {
+    pub organisation: Id,
+    pub workload: Id,
+    pub slot: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SlotFloor {
+    pub minimum_generation: NonZeroU64,
+    pub minimum_node_incarnation: NonZeroU64,
+}
+
+impl AuthorityFloors {
+    pub fn new(
+        sealed_through: Option<OperationId>,
+        sealed: BTreeMap<Execution, OperationId>,
+        destroyed: BTreeSet<Execution>,
+        slot_floors: BTreeMap<ExecutionSlot, SlotFloor>,
+    ) -> Self {
+        Self {
+            sealed_through,
+            sealed,
+            destroyed,
+            slot_floors,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn retired(&self, execution: Execution) -> bool {
+        let slot = ExecutionSlot {
+            organisation: execution.organisation,
+            workload: execution.workload,
+            slot: execution.slot,
+        };
+        self.destroyed.contains(&execution)
+            || self.slot_floors.get(&slot).is_some_and(|floor| {
+                execution.generation < floor.minimum_generation
+                    || execution.node_incarnation < floor.minimum_node_incarnation
+            })
+    }
+
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self::new(None, BTreeMap::new(), BTreeSet::new(), BTreeMap::new())
+    }
+}
+
 /// Only a trusted local reconciler may invoke this interface. A readiness
 /// sample is carried in the response and supplies no lifecycle authority.
 pub trait ContainerRuntime {
-    fn create(&mut self, request: Request, spec: ReplicaSpec) -> Result<Outcome, Error>;
-    fn start(&mut self, request: Request) -> Result<Outcome, Error>;
-    fn stop(&mut self, request: Request) -> Result<Outcome, Error>;
-    fn destroy(&mut self, request: Request) -> Result<Outcome, Error>;
-    fn observe(&mut self, request: Request, readiness: Readiness) -> Result<Outcome, Error>;
+    fn create(
+        &mut self,
+        request: Request,
+        spec: ReplicaSpec,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error>;
+    fn start(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error>;
+    fn stop(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error>;
+    fn destroy(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error>;
+    fn observe(
+        &mut self,
+        request: Request,
+        readiness: Readiness,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error>;
+    fn record_attested_exclusion(
+        &mut self,
+        request: Request,
+        proof: Option<SupervisorStopProof>,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error>;
+    fn exclusion_challenge(
+        &mut self,
+        execution: Execution,
+        floors: &AuthorityFloors,
+    ) -> Result<Option<StopChallenge>, Error>;
+    fn prune_cached_image(
+        &mut self,
+        request: Request,
+        image: ImageDigest,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error>;
     /// Retire an acknowledged prefix permanently. The reconciler must keep
     /// operation IDs monotonically assigned within this journal.
-    fn seal_operations_through(&mut self, through: OperationId) -> Result<(), Error>;
+    fn seal_operations_through(
+        &mut self,
+        through: OperationId,
+        floors: &AuthorityFloors,
+    ) -> Result<(), Error>;
 }

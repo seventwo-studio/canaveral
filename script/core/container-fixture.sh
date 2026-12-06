@@ -9,6 +9,9 @@ fixture=$CNV_CONTAINER_FIXTURE
 namespace=org-00000000000000000000000000000001
 socket=$fixture/run/containerd.sock
 engine=
+cgroup="/sys/fs/cgroup/canaveral-${fixture##*.}"
+cgroup=${cgroup,,}
+
 
 fixture_ctr() {
   sudo -n "$fixture/bin/ctr" --address "$socket" --timeout 5s --namespace "$namespace" "$@"
@@ -19,17 +22,23 @@ cleanup_container_fixture() {
   if [[ -n "$engine" ]]; then
     # In failure cases only, clean tasks from this throwaway engine.
     if (( result != 0 )); then
+      # Collect the shim and runc logs before removing failed tasks.
+      sudo find "$fixture/state" -type f \( -name log.json -o -name log \) \
+        -print -exec tail -c 8192 -- {} \; >&2 || true
+      sudo tail -c 8192 -- "$fixture/runc.stderr" >&2 || true
       local task
       while IFS= read -r task; do
         [[ -n "$task" ]] || continue
-        fixture_ctr tasks kill --signal SIGKILL --all "$task" || true
-        fixture_ctr tasks delete --force "$task" || true
+        fixture_ctr tasks kill --signal SIGKILL --all -- "$task" || true
+        fixture_ctr tasks delete --force -- "$task" || true
       done < <(fixture_ctr tasks list --quiet || true)
       cat "$downloads/engine.log" >&2
     fi
     sudo -n kill -TERM "$engine" 2>/dev/null || true
     wait "$engine" 2>/dev/null || true
   fi
+  sudo umount -- "$fixture/root" 2>/dev/null || true
+  sudo find "$cgroup" -depth -type d -exec rmdir -- {} + 2>/dev/null || true
   sudo rm -rf -- "$fixture"
   rm -rf -- "$downloads"
   exit "$result"
@@ -49,9 +58,40 @@ fetch_pin() {
 }
 fetch_pin containerd
 fetch_pin runc
-sudo install -d -m 0700 "$fixture"/{run,journal,state,root}
+sudo install -d -m 0700 -- "$fixture"/{run,journal,state,root}
+# The engine's fixed-size ext4 image and the journal use different devices.
+truncate -s 256M -- "$downloads/cache.ext4"
+mkfs.ext4 -q -F "$downloads/cache.ext4"
+sudo mount -o loop,nodev,nosuid -- "$downloads/cache.ext4" "$fixture/root"
+sudo chmod 0700 -- "$fixture/root"
+printf '%s\n' '+cpu +memory +pids' | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+sudo mkdir -- "$cgroup"
+printf '%s\n' "$cgroup" | sudo tee "$fixture/cgroup" >/dev/null
+cc -std=c17 -O2 -Wall -Wextra -Werror -static -o "$downloads/isolation" crates/canaveral-container/tests/fixtures/isolation.c
+"$downloads/isolation" --baseline
+sudo install -m 0755 -- "$downloads/isolation" "$fixture/isolation"
 sudo tar -xzf "$downloads/containerd" --no-same-owner -C "$fixture"
-sudo install -m 0755 "$downloads/runc" "$fixture/bin/runc"
+sudo install -m 0755 "$downloads/runc" "$fixture/bin/runc.real"
+cat >"$downloads/diagnostic-runc" <<'RUNC'
+#!/usr/bin/env bash
+set -euo pipefail
+bin=${BASH_SOURCE[0]%/*}
+fault=$bin/../fail-runc-create
+for arg in "$@"; do
+  if [[ $arg == create && -f $fault ]]; then
+    read -r remaining < "$fault"
+    if (( remaining == 0 )); then
+      rm -- "$fault"
+      printf '%s\n' 'fixture rejected runc create before execution' | tee -a "$bin/../runc.stderr" >&2
+      exit 1
+    fi
+    printf '%d\n' "$((remaining - 1))" > "$fault"
+    break
+  fi
+done
+exec "$bin/runc.real" "$@" 2> >(tee -a "$bin/../runc.stderr" >&2)
+RUNC
+sudo install -m 0755 "$downloads/diagnostic-runc" "$fixture/bin/runc"
 for tool in ctr containerd-shim-runc-v2 runc; do
   sudo sha256sum "$fixture/bin/$tool" | cut -d ' ' -f1 | sudo tee "$fixture/$tool.sha256" >/dev/null
 done
@@ -65,10 +105,15 @@ disabled_plugins = ["io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime
 
 [grpc]
   address = "$socket"
+
+[debug]
+  level = "debug"
 CONFIG
+# Snapshot root directories need to be traversable by the OCI workload UID.
+# The fixture root and socket directory enforce the outer host boundary.
 # The unprivileged runner owns the diagnostic log, so it opens the redirect.
 # shellcheck disable=SC2024
-sudo -n bash -c 'umask 077; exec "$1/bin/containerd" --config "$1/config.toml"' bash "$fixture"   >"$downloads/engine.log" 2>&1 &
+sudo -n bash -c 'umask 022; export PATH="$1/bin:$PATH"; exec "$1/bin/containerd" --config "$1/config.toml"' bash "$fixture"   >"$downloads/engine.log" 2>&1 &
 engine=$!
 deadline=$((SECONDS + 30))
 until fixture_ctr version >/dev/null 2>&1; do

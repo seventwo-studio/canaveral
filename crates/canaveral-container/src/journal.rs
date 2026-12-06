@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use uuid::Uuid;
 
-const MAGIC: &[u8] = b"CNVREPL2";
+const MAGIC: &[u8] = b"CNVREPL4";
 pub(crate) const NAME: &str = ".replicas";
 const STAGING: &str = ".replicas-next";
 const ANCHOR: &str = "user.canaveral.replica-v2";
@@ -210,13 +210,12 @@ impl Journal {
         Ok(Some(bytes))
     }
 
-    pub(crate) fn load<T: Default + DeserializeOwned + Serialize>(&mut self) -> Result<T, Error> {
+    pub(crate) fn load<T: DeserializeOwned + Serialize>(&mut self, initial: T) -> Result<T, Error> {
         let current = self.read(NAME)?;
         let Some(anchor) = &self.anchor else {
             if current.is_some() {
                 return Err(Error::Journal);
             }
-            let initial = T::default();
             self.store(&initial)?;
             return Ok(initial);
         };

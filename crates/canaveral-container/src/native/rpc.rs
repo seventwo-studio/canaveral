@@ -12,7 +12,7 @@ const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 pub(super) struct Socket<'a> {
     pub path: &'a std::path::Path,
     pub uid: u32,
-    pub hierarchy: (u64, u64),
+    pub cgroups: &'a super::cgroup::Cgroups,
 }
 
 impl Socket<'_> {
@@ -56,9 +56,12 @@ impl Socket<'_> {
                 return Err(Error::EngineUnavailable);
             }
             let hierarchy = std::fs::metadata(format!("/proc/{pid}/root/sys/fs/cgroup"))?;
-            if (hierarchy.dev(), hierarchy.ino()) != self.hierarchy {
+            let expected = self.cgroups.hierarchy.metadata()?;
+            if (hierarchy.dev(), hierarchy.ino()) != (expected.dev(), expected.ino()) {
                 return Err(Error::EngineUnavailable);
             }
+            self.cgroups.require_outside(&pid.to_string())?;
+            self.cgroups.require_outside("self")?;
             let (mut client, connection) =
                 http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
                     .await
@@ -118,6 +121,8 @@ async fn call<T: Message + Default>(
         return Err(Error::EngineUnavailable);
     }
     let mut status = response.headers().get("grpc-status").cloned();
+    #[cfg(feature = "native-fixture")]
+    let mut diagnostic = response.headers().get("grpc-message").cloned();
     let mut stream = response.into_body();
     let mut received = Vec::new();
     while let Some(frame) = stream.frame().await {
@@ -130,6 +135,10 @@ async fn call<T: Message + Default>(
         }
         if let Some(trailers) = frame.trailers_ref() {
             status = trailers.get("grpc-status").cloned();
+            #[cfg(feature = "native-fixture")]
+            {
+                diagnostic = trailers.get("grpc-message").cloned();
+            }
         }
     }
     match status.as_ref().map(|status| status.as_bytes()) {
@@ -153,6 +162,25 @@ async fn call<T: Message + Default>(
             }
             Ok(Some(messages))
         }
-        _ => Err(Error::EngineUnavailable),
+        _ => {
+            #[cfg(feature = "native-fixture")]
+            if std::env::var_os("CNV_CONTAINER_FIXTURE").is_some() {
+                let message = diagnostic
+                    .as_ref()
+                    .map_or(&[][..], hyper::header::HeaderValue::as_bytes);
+                let message = String::from_utf8_lossy(&message[..message.len().min(4096)]);
+                eprintln!("{service}/{method} failed with {status:?}: {message:?}");
+            }
+            if status.as_ref().is_some_and(|code| {
+                matches!(
+                    code.as_bytes(),
+                    b"2" | b"3" | b"7" | b"9" | b"11" | b"12" | b"13"
+                )
+            }) {
+                Err(Error::EngineRejected)
+            } else {
+                Err(Error::EngineUnavailable)
+            }
+        }
     }
 }
