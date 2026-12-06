@@ -46,6 +46,7 @@ pub enum MembershipError {
     StaleRevision,
     InProgress,
     InvalidConfiguration,
+    LearnerBehind,
 }
 
 impl Replication {
@@ -100,6 +101,7 @@ impl Replication {
             .map_err(|_| MembershipError::InvalidConfiguration)?;
         let entries = [GateEntry {
             index: None,
+            position: None,
             command: None,
             voter_sets: Some(&voters),
         }];
@@ -230,6 +232,29 @@ impl SqliteStore {
             .collect::<BTreeMap<_, _>>();
         let joint = match observed.get_joint_config().as_slice() {
             [_] => {
+                let tail = deadline(cluster.clock(), RPC_TIMEOUT, async {
+                    cluster
+                        .node()?
+                        .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
+                        .await
+                        .map_err(|_| super::unavailable())
+                })
+                .await
+                .map_err(|_| MembershipError::Unavailable)?;
+                for id in target.difference(&old_voters) {
+                    let peer = members[id].peer(cluster.local);
+                    let response = cluster
+                        .rpc(&peer, super::Request::Progress, RPC_TIMEOUT)
+                        .await;
+                    let Ok(super::Response::Progress(Some(position))) = response else {
+                        return Err(MembershipError::LearnerBehind);
+                    };
+                    if position.index < expected_revision.index
+                        || tail.is_some_and(|last| position.index.saturating_add(64) < last)
+                    {
+                        return Err(MembershipError::LearnerBehind);
+                    }
+                }
                 let revision = cluster
                     .append_config(
                         &observed,

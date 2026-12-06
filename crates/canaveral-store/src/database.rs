@@ -38,6 +38,12 @@ struct Connections {
     writer: Mutex<Option<Handle>>,
     snapshot_limits: Mutex<SnapshotLimits>,
     snapshot_build: snapshot::BuildQueue,
+    gate: std::sync::OnceLock<(
+        crate::replication::PeerIdentity,
+        Arc<dyn crate::replication::ConsensusGate>,
+    )>,
+    vote_context:
+        Mutex<std::collections::VecDeque<(crate::raft::Vote, Option<crate::raft::LogId>)>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
 }
@@ -234,6 +240,18 @@ impl Database {
                 matches!(mode, OpenMode::Bootstrap(_)),
             )?;
         }
+        let directory = path.parent().ok_or_else(unavailable)?;
+        for entry in fs::read_dir(directory).map_err(|_| unavailable())? {
+            let entry = entry.map_err(|_| unavailable())?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".snapshot-receive-"))
+                && entry.file_type().map_err(|_| unavailable())?.is_file()
+            {
+                fs::remove_file(entry.path()).map_err(|_| unavailable())?;
+            }
+        }
         let reader = || {
             Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(open_sql)
@@ -256,6 +274,8 @@ impl Database {
                 writer: Mutex::new(Some(handle)),
                 snapshot_limits: Mutex::default(),
                 snapshot_build: snapshot::BuildQueue::default(),
+                gate: Default::default(),
+                vote_context: Default::default(),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
             }),
@@ -360,6 +380,53 @@ impl Database {
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
+    }
+
+    pub(crate) fn set_gate(
+        &self,
+        local: crate::replication::PeerIdentity,
+        gate: Arc<dyn crate::replication::ConsensusGate>,
+    ) {
+        let _ = self.connections.gate.set((local, gate));
+    }
+
+    pub(crate) fn gate(
+        &self,
+    ) -> Option<&(
+        crate::replication::PeerIdentity,
+        Arc<dyn crate::replication::ConsensusGate>,
+    )> {
+        self.connections.gate.get()
+    }
+
+    pub(crate) fn remember_candidate(
+        &self,
+        vote: crate::raft::Vote,
+        position: Option<crate::raft::LogId>,
+    ) {
+        let mut recent = self.connections.vote_context.lock().unwrap();
+        recent.retain(|(candidate, _)| *candidate != vote);
+        if recent.len() >= 64 {
+            recent.pop_front();
+        }
+        recent.push_back((vote, position));
+    }
+
+    pub(crate) fn candidate_last(
+        &self,
+        vote: crate::raft::Vote,
+    ) -> Option<Option<crate::raft::LogId>> {
+        self.connections
+            .vote_context
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(candidate, _)| *candidate == vote)
+            .map(|(_, position)| *position)
+    }
+
+    pub(crate) fn directory(&self) -> PathBuf {
+        self.path.parent().expect("store directory").to_owned()
     }
 
     pub(crate) async fn snapshot_io<T: Send + 'static>(

@@ -76,3 +76,18 @@ jobs:
         with:
           name: canaverald-${{ matrix.runner }}
           path: "${{ runner.temp }}/canaverald-evidence.json"
+
+  store-replication-soak:
+    name: Store replication soak (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: cargo test -p canaveral-store --release --all-features --locked seeded_replication_soak -- --ignored --nocapture

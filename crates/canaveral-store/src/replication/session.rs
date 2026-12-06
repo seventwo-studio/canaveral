@@ -201,18 +201,27 @@ impl Session {
                 loop {
                     let frame = tokio::select! {
                         _ = stop_reader.wait_for(|closed| *closed) => break,
-                        result = deadline(clock.as_ref(), FRAME_TIMEOUT, receive.receive()) => result?,
+                        result = receive.receive_frame(clock.as_ref(), FRAME_TIMEOUT) => result?,
                     };
                     let envelope = Envelope::parse(&frame)?;
                     if let Err(error) = envelope.check(reader.peer, local) {
                         if envelope.is_response() {
-                            if let Some(reply) = reader.replies.lock().unwrap().remove(&envelope.id) {
+                            if let Some(reply) = reader.replies.lock().unwrap().remove(&envelope.id)
+                            {
                                 let _ = reply.send(Err(error));
                             }
                         } else {
-                            let response = Envelope::encode_response(envelope.id, local, reader.peer, Response::Refused)?;
+                            let response = Envelope::encode_response(
+                                envelope.id,
+                                local,
+                                reader.peer,
+                                Response::Refused,
+                            )?;
                             reader.tx.try_send(response).map_err(|_| unavailable())?;
                         }
+                        continue;
+                    }
+                    if envelope.is_keepalive() {
                         continue;
                     }
                     if envelope.is_response() {
@@ -220,11 +229,14 @@ impl Session {
                             let _ = reply.send(envelope.response(&frame));
                         }
                     } else {
-                        requests.try_send((envelope, frame)).map_err(|_| unavailable())?;
+                        requests
+                            .try_send((envelope, frame))
+                            .map_err(|_| unavailable())?;
                     }
                 }
                 Ok::<_, io::Error>(())
-            }.await;
+            }
+            .await;
             reader.stop();
         });
         let clock = lane.options.clock.clone();
@@ -234,6 +246,7 @@ impl Session {
                 let frame = tokio::select! {
                     _ = stop_writer.wait_for(|closed| *closed) => break,
                     result = output.recv() => result,
+                    _ = clock.sleep(FRAME_TIMEOUT / 3) => Some(Envelope::keepalive(local, writer.peer)),
                 };
                 let Some(frame) = frame else {
                     break;
@@ -256,47 +269,58 @@ impl Session {
     }
 
     async fn serve(
-        &self,
+        self: &Arc<Self>,
         owner: Weak<Replication>,
         mut stop: watch::Receiver<bool>,
         mut requests: mpsc::Receiver<(Envelope, Vec<u8>)>,
     ) {
-        let mut snapshot = None;
+        let snapshot = Arc::new(tokio::sync::Mutex::new(None));
+        let mut active = tokio::task::JoinSet::new();
         loop {
-            let request = tokio::select! {
+            let item = tokio::select! {
                 _ = stop.wait_for(|closed| *closed) => break,
-                request = requests.recv() => request,
+                _ = active.join_next(), if !active.is_empty() => continue,
+                item = requests.recv(), if active.len() < MAX_IN_FLIGHT => item,
             };
-            let (Some((envelope, frame)), Some(lane)) = (request, owner.upgrade()) else {
+            let (Some((envelope, frame)), Some(lane)) = (item, owner.upgrade()) else {
                 break;
             };
-            let id = envelope.id;
-            let response = match envelope.request(frame) {
-                Ok(request) => {
-                    let timeout = if matches!(request, Request::SnapshotFinish) {
-                        SNAPSHOT_TIMEOUT
-                    } else {
-                        RPC_TIMEOUT
-                    };
-                    tokio::select! {
-                        _ = stop.wait_for(|closed| *closed) => break,
-                        response = deadline(lane.clock(), timeout, lane.dispatch(self.peer, request, &mut snapshot)) => response,
+            let session = self.clone();
+            let snapshot = snapshot.clone();
+            active.spawn(async move {
+                let response = match envelope.request(frame) {
+                    Ok(request) => {
+                        let timeout = if matches!(request, Request::SnapshotFinish) {
+                            SNAPSHOT_TIMEOUT
+                        } else {
+                            RPC_TIMEOUT
+                        };
+                        deadline(lane.clock(), timeout, async {
+                            if request.is_snapshot() {
+                                lane.dispatch(session.peer, request, &mut *snapshot.lock().await)
+                                    .await
+                            } else {
+                                lane.dispatch(session.peer, request, &mut None).await
+                            }
+                        })
+                        .await
                     }
-                }
-                Err(error) => Err(error),
-            };
-            let response = response.unwrap_or_else(|error| {
-                if error.kind() == io::ErrorKind::PermissionDenied {
-                    Response::Refused
-                } else {
-                    Response::Failed
+                    Err(error) => Err(error),
+                };
+                let response = response.unwrap_or_else(|error| {
+                    if error.kind() == io::ErrorKind::PermissionDenied {
+                        Response::Refused
+                    } else {
+                        Response::Failed
+                    }
+                });
+                let sent =
+                    Envelope::encode_response(envelope.id, lane.local, session.peer, response)
+                        .and_then(|bytes| session.tx.try_send(bytes).map_err(|_| unavailable()));
+                if sent.is_err() {
+                    session.stop();
                 }
             });
-            let sent = Envelope::encode_response(id, lane.local, self.peer, response)
-                .and_then(|bytes| self.tx.try_send(bytes).map_err(|_| unavailable()));
-            if sent.is_err() {
-                break;
-            }
         }
     }
 

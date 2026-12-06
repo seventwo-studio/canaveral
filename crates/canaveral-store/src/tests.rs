@@ -1314,7 +1314,7 @@ async fn snapshots_round_trip_conformance() {
         for boundary in (65_536..length).step_by(65_536) {
             snapshot.snapshot.rewind().unwrap();
             let mut prefix = tempfile::tempfile().unwrap();
-            std::io::copy(&mut (&mut snapshot.snapshot).take(boundary), &mut prefix).unwrap();
+            std::io::copy(&mut (&mut *snapshot.snapshot).take(boundary), &mut prefix).unwrap();
             assert!(
                 snapshot::install(&receiver.database, snapshot.meta.clone(), prefix)
                     .await

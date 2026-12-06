@@ -32,35 +32,32 @@ struct TestGate {
 }
 
 impl ConsensusGate for TestGate {
-    fn check<'a>(&'a self, request: GateRequest<'a>) -> Task<'a, GateDecision> {
-        Box::pin(async move {
-            if matches!(request, GateRequest::Campaign { .. })
-                && self.postpone_campaign.load(Ordering::Acquire)
-            {
-                return GateDecision::Defer;
+    fn check(&self, request: GateRequest<'_>) -> GateDecision {
+        if matches!(request, GateRequest::Campaign { .. })
+            && self.postpone_campaign.load(Ordering::Acquire)
+        {
+            return GateDecision::Refuse;
+        }
+        if matches!(request, GateRequest::Vote { .. }) && self.refuse_votes.load(Ordering::Acquire)
+        {
+            return GateDecision::Refuse;
+        }
+        if let GateRequest::Append { entries, .. } = request {
+            if entries.iter().any(|entry| entry.command.is_some()) {
+                self.saw_command.store(true, Ordering::Release);
             }
-            if matches!(request, GateRequest::Vote { .. })
-                && self.refuse_votes.load(Ordering::Acquire)
+            if self.refuse_appends.load(Ordering::Acquire) {
+                return GateDecision::Refuse;
+            }
+            if self.postpone_uniform.load(Ordering::Acquire)
+                && entries
+                    .iter()
+                    .any(|entry| entry.voter_sets.is_some_and(|sets| sets.len() == 1))
             {
                 return GateDecision::Refuse;
             }
-            if let GateRequest::Append { entries, .. } = request {
-                if entries.iter().any(|entry| entry.command.is_some()) {
-                    self.saw_command.store(true, Ordering::Release);
-                }
-                if self.refuse_appends.load(Ordering::Acquire) {
-                    return GateDecision::Refuse;
-                }
-                if self.postpone_uniform.load(Ordering::Acquire)
-                    && entries
-                        .iter()
-                        .any(|entry| entry.voter_sets.is_some_and(|sets| sets.len() == 1))
-                {
-                    return GateDecision::Defer;
-                }
-            }
-            GateDecision::Allow
-        })
+        }
+        GateDecision::Allow
     }
 }
 
@@ -140,6 +137,9 @@ impl Group {
             .effective
             .revision
             .unwrap();
+        for index in 1..count {
+            group.applied(index, rev.index).await;
+        }
         let target = group
             .identities
             .iter()
@@ -445,7 +445,7 @@ async fn one_way_schedule(seed: u64) {
     group
         .network
         .cut(group.id(new_leader), group.id(lagging), true);
-    group
+    let second = group
         .node(new_leader)
         .propose(edit(2))
         .await
@@ -474,7 +474,56 @@ async fn one_way_schedule(seed: u64) {
     for node in 1..5 {
         group.network.cut(group.id(0), group.id(node), false);
     }
-    group.converge(new_leader).await;
+    let mut receipts = vec![lost, second];
+    for sequence in 3..=5 {
+        let target = ((seed as usize).wrapping_add(sequence as usize)) % 5;
+        let other = (target + 1) % 5;
+        group.network.set_seeded_faults(true);
+        group.network.cut(group.id(target), group.id(other), true);
+        let attempted = group.node(new_leader).propose(edit(sequence)).await;
+        group.network.cut(group.id(target), group.id(other), false);
+        group.network.set_seeded_faults(false);
+        let receipt = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                for index in 0..5 {
+                    if let Ok(receipt) = group.node(index).propose(edit(sequence)).await {
+                        return receipt;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {seed}: write {sequence} never recovered"));
+        if let Ok(acknowledged) = attempted {
+            assert_eq!(
+                acknowledged, receipt,
+                "seed {seed}: acknowledged receipt {sequence} changed"
+            );
+        }
+        let Outcome::V1(canaveral_domain::Applied::Resource(
+            canaveral_domain::Resource::Installation(installation),
+        )) = receipt.clone()
+        else {
+            panic!("seed {seed}: write {sequence} was not applied");
+        };
+        assert_eq!(installation.version, sequence + 1, "seed {seed}");
+        receipts.push(receipt);
+    }
+    let final_leader = group.leader(usize::MAX).await;
+    for (offset, receipt) in receipts.into_iter().enumerate() {
+        let sequence = offset as u64 + 1;
+        assert_eq!(
+            group
+                .node(final_leader)
+                .propose(edit(sequence))
+                .await
+                .unwrap(),
+            receipt,
+            "seed {seed}: lost receipt {sequence}"
+        );
+    }
+    group.converge(final_leader).await;
     group.close().await;
 }
 
@@ -817,7 +866,7 @@ async fn authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote()
         leader_commit: None,
     };
     let reply = lane
-        .dispatch(source, Request::Append(append), &mut incoming)
+        .dispatch(source, Request::Append(append, false), &mut incoming)
         .await;
     assert_eq!(
         reply.err().unwrap().to_string(),
@@ -833,6 +882,7 @@ async fn authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote()
         vote,
         meta: image.meta.clone(),
         size: SnapshotLimits::default().total_bytes + 1,
+        admit_learner: false,
     };
     assert!(
         lane.dispatch(source, too_large, &mut incoming)
@@ -848,6 +898,7 @@ async fn authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote()
         vote,
         meta: image.meta,
         size: 8,
+        admit_learner: false,
     };
     assert!(
         lane.dispatch(source, start, &mut incoming).await.is_ok(),
@@ -927,6 +978,595 @@ async fn local_campaign_can_defer_bootstrap() {
         store.marker(),
         marker,
         "seed {seed}: resumed bootstrap identity"
+    );
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_voter_cannot_elect_with_a_wiped_incarnation() {
+    let seed = 173;
+    let mut group = Group::start(seed, 3).await;
+    group.network.cut(group.id(0), group.id(2), true);
+    let acknowledged = group
+        .node(0)
+        .propose(edit(1))
+        .await
+        .expect("seed 173: commit with nodes 0 and 1");
+    let index = group.node(0).health().await.unwrap().last_applied.unwrap();
+    group.applied(1, index).await;
+    assert!(
+        group.node(2).health().await.unwrap().last_applied < Some(index),
+        "seed {seed}: node 2 is stale"
+    );
+    group.stop(1).await;
+    let old = group.path(1);
+    let durable = old.parent().unwrap().with_file_name("previous");
+    std::fs::rename(old.parent().unwrap(), &durable).unwrap();
+    group.stop(0).await;
+
+    let mut options = group.options(1);
+    options.seed_peers.push(group.peer(2));
+    let wiped = SqliteStore::create_replicated_learner(group.path(1), group.marker(1), options)
+        .await
+        .unwrap();
+    let lane = wiped.replication.as_ref().unwrap();
+    let stale = group.identities[2];
+    let last = group
+        .node(2)
+        .raft
+        .with_raft_state(|state| state.log_ids.last().copied())
+        .await
+        .unwrap();
+    let request = VoteRequest {
+        vote: Vote::new(900, stale.node_id),
+        last_log_id: last,
+        leadership_transfer_from: None,
+    };
+    assert!(
+        lane.dispatch(
+            stale,
+            Request::Vote {
+                request,
+                pre_vote: false
+            },
+            &mut None
+        )
+        .await
+        .is_err(),
+        "seed {seed}: empty voter gave away the majority"
+    );
+    let request = AppendEntriesRequest {
+        vote: Vote::new_committed(900, stale.node_id),
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    };
+    assert!(
+        matches!(
+            lane.dispatch(stale, Request::Append(request, false), &mut None)
+                .await,
+            Ok(Response::MissingHistory)
+        ),
+        "seed {seed}"
+    );
+    assert!(
+        wiped.health().await.unwrap().last_applied.is_none(),
+        "seed {seed}: wiped voter has no applied state"
+    );
+
+    wiped.shutdown().await.unwrap();
+    std::fs::remove_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::rename(durable, old.parent().unwrap()).unwrap();
+    group.restart(1).await;
+    group.restart(0).await;
+    group.network.cut(group.id(0), group.id(2), false);
+    let leader = group.leader(usize::MAX).await;
+    assert_eq!(
+        group.node(leader).propose(edit(1)).await.unwrap(),
+        acknowledged,
+        "seed {seed}: lost committed receipt"
+    );
+    group.converge(leader).await;
+    group.close().await;
+}
+
+#[derive(Default)]
+struct DurableHold {
+    persisted_self_vote: AtomicBool,
+    persisted_command: AtomicBool,
+}
+
+impl ConsensusGate for DurableHold {
+    fn authorize(
+        &self,
+        change: &DurableChange<'_>,
+        state: &mut GateState<'_>,
+    ) -> io::Result<GateDecision> {
+        if let Some(hold) = state.get("hold")? {
+            let index = u64::from_be_bytes(hold.try_into().map_err(|_| invalid())?);
+            if state.applied_index()?.is_none_or(|applied| applied < index) {
+                return Ok(GateDecision::Refuse);
+            }
+            state.remove("hold")?;
+        }
+        if let DurableChange::Append { entries, .. } = change {
+            if let Some(entry) = entries.last().filter(|entry| entry.command.is_some()) {
+                state.put("hold", &entry.position.unwrap().index.to_be_bytes())?;
+            }
+        }
+        Ok(GateDecision::Allow)
+    }
+
+    fn persisted(&self, change: &DurableChange<'_>) {
+        match change {
+            DurableChange::Vote {
+                local,
+                candidate,
+                candidate_last,
+                committed: false,
+                ..
+            } if local.node_id == *candidate && candidate_last.is_some() => {
+                self.persisted_self_vote.store(true, Ordering::Release);
+            }
+            DurableChange::Append {
+                entries, previous, ..
+            } if entries.last().is_some_and(|entry| entry.command.is_some()) => {
+                assert_eq!(
+                    entries[0].position.unwrap().index,
+                    previous.unwrap().index + 1,
+                    "seed 175"
+                );
+                self.persisted_command.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn durable_gate_records_self_vote_and_holds_through_apply() {
+    let seed = 175;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let network = MemoryNetwork::new(seed, Arc::new(TokioClock));
+    let marker = StoreMarker {
+        installation_id: Uuid::from_u128(175),
+        node_id: Uuid::from_u128(176),
+        epoch: 1,
+    };
+    let transport = network
+        .attach(PeerIdentity::from_marker(marker, 1))
+        .unwrap();
+    let gate = Arc::new(DurableHold::default());
+    let mut options = ReplicationOptions::new(transport.clone());
+    options.gate = gate.clone();
+    let store = SqliteStore::create_replicated(&path, OpenOptions::default(), options)
+        .await
+        .unwrap();
+    assert!(
+        gate.persisted_self_vote.load(Ordering::Acquire),
+        "seed {seed}: candidate did not persist its self-vote through the gate"
+    );
+    bootstrap(&store).await;
+    let outcome = store.propose(edit(1)).await.unwrap();
+    assert!(
+        gate.persisted_command.load(Ordering::Acquire),
+        "seed {seed}"
+    );
+    let applied = store.health().await.unwrap().last_applied.unwrap();
+    store
+        .update_gate_state(move |state| {
+            assert_eq!(
+                state.get("hold")?,
+                Some(applied.to_be_bytes().to_vec()),
+                "seed {seed}"
+            );
+            assert_eq!(state.applied_index()?, Some(applied), "seed {seed}");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+
+    let mut options = ReplicationOptions::new(transport);
+    options.gate = gate;
+    let store = SqliteStore::open_replicated(&path, marker, options)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.propose(edit(1)).await.unwrap(),
+        outcome,
+        "seed {seed}: receipt changed"
+    );
+    store.shutdown().await.unwrap();
+}
+
+#[test]
+fn replication_has_no_clock_lease_authority() {
+    let source = [
+        include_str!("mod.rs").to_owned(),
+        include_str!("membership.rs").to_owned(),
+        include_str!("../lib.rs").to_owned(),
+        include_str!("../raft.rs").replace("let metrics = raft.metrics();", ""),
+    ];
+    for text in source {
+        for forbidden in [
+            "LeaseRead",
+            "last_quorum_acked",
+            "millis_since_quorum_ack",
+            ".metrics()",
+            ".current_leader()",
+        ] {
+            assert!(!text.contains(forbidden), "authority path uses {forbidden}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn raft_applies_higher_vote_from_rejected_append() {
+    let seed = 179;
+    let group = Group::start(seed, 3).await;
+    let old = group.node(0);
+    let receiver = group.node(2).replication.as_ref().unwrap();
+    let next = group.identities[1];
+    let vote = Vote::new_committed(900, next.node_id);
+    let update = AppendEntriesRequest {
+        vote,
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    };
+    assert!(
+        matches!(
+            receiver
+                .dispatch(next, Request::Append(update, false), &mut None)
+                .await,
+            Ok(Response::Append(Ok(_)))
+        ),
+        "seed {seed}"
+    );
+    let rejected = VoteRequest {
+        vote: Vote::new(899, next.node_id),
+        last_log_id: None,
+        leadership_transfer_from: None,
+    };
+    let answer = receiver
+        .dispatch(
+            next,
+            Request::Vote {
+                request: rejected,
+                pre_vote: false,
+            },
+            &mut None,
+        )
+        .await
+        .unwrap();
+    let Response::Vote(answer) = answer else {
+        panic!("seed {seed}: lost higher vote reply");
+    };
+    assert_eq!(answer.vote, vote, "seed {seed}: higher vote discarded");
+    old.raft
+        .wait(Some(TEST_TIMEOUT))
+        .metrics(
+            |metrics| metrics.current_term >= 900,
+            "higher vote delivered by append rejection",
+        )
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+    let durable = crate::raft::Backend(old.database.clone())
+        .read_vote()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        durable.leader_id().term() >= 900,
+        "seed {seed}: old leader did not persist higher term"
+    );
+    group.close().await;
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Pause {
+    entered: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+pub(super) async fn pause(slot: &StateLock<Option<Pause>>) {
+    let point = slot.lock().unwrap().take();
+    if let Some(point) = point {
+        point.entered.notify_one();
+        point.resume.notified().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer() {
+    let seed = 181;
+    let group = Group::start(seed, 3).await;
+    let leader = group.node(0);
+    let receiver = group.node(2).replication.as_ref().unwrap();
+    let lane = leader.replication.as_ref().unwrap();
+    let peer = group.peer(2);
+    let before_install = Pause::default();
+    let before_reply = Pause::default();
+    *receiver.pause_install.lock().unwrap() = Some(before_install.clone());
+    *lane.pause_snapshot_reply.lock().unwrap() = Some(before_reply.clone());
+    let image = snapshot::build(&leader.database).await.unwrap();
+    let vote = leader
+        .raft
+        .with_raft_state(|state| *state.vote_ref())
+        .await
+        .unwrap();
+    let transfer = tokio::spawn({
+        let lane = lane.clone();
+        let peer = peer.clone();
+        async move { wire::send_snapshot(&lane, &peer, vote, image).await }
+    });
+    tokio::time::timeout(TEST_TIMEOUT, before_install.entered.notified())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            lane.rpc(&peer, Request::Progress, RPC_TIMEOUT).await,
+            Ok(Response::Progress(_))
+        ),
+        "seed {seed}: snapshot blocked unrelated RPC"
+    );
+    for _ in 0..(FRAME_TIMEOUT.as_secs() + 1) * 20 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+    }
+    before_install.resume.notify_one();
+    tokio::time::timeout(TEST_TIMEOUT, before_reply.entered.notified())
+        .await
+        .unwrap_or_else(|_| panic!("seed {seed}: slow snapshot response never arrived"));
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let revision = leader.view().await.unwrap().effective.revision.unwrap();
+        loop {
+            let removed = leader
+                .transition(vec![BTreeSet::from([group.id(0), group.id(1)])], revision)
+                .await;
+            if removed != Err(MembershipError::InProgress) {
+                removed
+                    .unwrap_or_else(|error| panic!("seed {seed}: remove snapshot peer: {error:?}"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    before_reply.resume.notify_one();
+    let response = transfer.await.unwrap();
+    assert_eq!(
+        response.err().unwrap().to_string(),
+        REFUSED,
+        "seed {seed}: accepted snapshot acknowledgement from removed peer"
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_lagging_promotion_and_serializes_leader_removal() {
+    let seed = 183;
+    let mut group = Group::start(seed, 3).await;
+    let leader = group.node(0);
+    let absent = Peer {
+        addresses: Vec::new(),
+        identity: PeerIdentity {
+            node_id: Uuid::from_u128(999),
+            ..group.identities[0]
+        },
+    };
+    let revision = leader.view().await.unwrap().effective.revision.unwrap();
+    let joined = leader.add_learner(absent.clone(), revision).await.unwrap();
+    let mut expanded = group
+        .identities
+        .iter()
+        .map(|identity| identity.node_id)
+        .collect::<BTreeSet<_>>();
+    expanded.insert(absent.identity.node_id);
+    assert_eq!(
+        leader.transition(vec![expanded], joined).await,
+        Err(MembershipError::LearnerBehind),
+        "seed {seed}"
+    );
+
+    let target = BTreeSet::from([group.id(1), group.id(2)]);
+    let other = BTreeSet::from([group.id(0), group.id(1)]);
+    let (remove_leader, concurrent) = tokio::join!(
+        biased;
+        leader.transition(vec![target.clone()], joined),
+        leader.transition(vec![other], joined),
+    );
+    assert_eq!(
+        concurrent,
+        Err(MembershipError::InProgress),
+        "seed {seed}: second caller acquired the same revision"
+    );
+    let completed =
+        remove_leader.unwrap_or_else(|error| panic!("seed {seed}: leader removal {error:?}"));
+    group.applied(1, completed.index).await;
+    group.applied(2, completed.index).await;
+    group.stop(0).await;
+    let leader = group.leader(0).await;
+    assert_eq!(
+        group
+            .node(leader)
+            .view()
+            .await
+            .unwrap()
+            .committed
+            .voter_sets,
+        vec![target],
+        "seed {seed}"
+    );
+    group.converge(leader).await;
+    group.close().await;
+}
+
+#[derive(Default)]
+struct BatchObserver(std::sync::atomic::AtomicUsize);
+
+impl ConsensusGate for BatchObserver {
+    fn persisted(&self, change: &DurableChange<'_>) {
+        if let DurableChange::Append { entries, .. } = change {
+            self.0.fetch_max(
+                entries
+                    .iter()
+                    .filter(|entry| entry.command.is_some())
+                    .count(),
+                Ordering::Release,
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_writes_share_one_full_log_commit() {
+    let seed = 185;
+    let temp = tempfile::tempdir().unwrap();
+    let marker = StoreMarker {
+        installation_id: Uuid::from_u128(185),
+        node_id: Uuid::from_u128(186),
+        epoch: 1,
+    };
+    let network = MemoryNetwork::new(seed, Arc::new(TokioClock));
+    let mut options = ReplicationOptions::new(
+        network
+            .attach(PeerIdentity::from_marker(marker, 1))
+            .unwrap(),
+    );
+    let observer = Arc::new(BatchObserver::default());
+    options.gate = observer.clone();
+    let store = SqliteStore::create_replicated(
+        temp.path().join("store.db"),
+        OpenOptions::default(),
+        options,
+    )
+    .await
+    .unwrap();
+    bootstrap(&store).await;
+    let expected = store.propose(edit(1)).await.unwrap();
+    let writes = (0..WRITE_BATCH).map(|_| store.propose(edit(1)));
+    for reply in futures_util::future::join_all(writes).await {
+        assert_eq!(
+            reply.unwrap(),
+            expected,
+            "seed {seed}: batched receipt changed"
+        );
+    }
+    assert!(
+        observer.0.load(Ordering::Acquire) > 1,
+        "seed {seed}: no append batched concurrent writes"
+    );
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn durable_log_replays_after_state_machine_checkpoint_loss() {
+    let seed = 187;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store.db");
+    let marker = StoreMarker {
+        installation_id: Uuid::from_u128(187),
+        node_id: Uuid::from_u128(188),
+        epoch: 1,
+    };
+    let network = MemoryNetwork::new(seed, Arc::new(TokioClock));
+    let transport = network
+        .attach(PeerIdentity::from_marker(marker, 1))
+        .unwrap();
+    let store = SqliteStore::create_replicated(
+        &path,
+        OpenOptions::default(),
+        ReplicationOptions::new(transport.clone()),
+    )
+    .await
+    .unwrap();
+    bootstrap(&store).await;
+    store
+        .database
+        .run(|handle| {
+            handle
+                .connection
+                .execute_batch(
+                    "
+            CREATE TABLE test_records AS SELECT * FROM records;
+            CREATE TABLE test_changes AS SELECT * FROM changes;
+            CREATE TABLE test_bounds AS SELECT * FROM change_bounds;
+            CREATE TABLE test_applied AS SELECT * FROM raft_state WHERE key = 'applied';",
+                )
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let reply = store.propose(edit(1)).await.unwrap();
+    store.shutdown().await.unwrap();
+
+    // Model losing the complete state-machine transaction while retaining
+    // the FULL-synced Raft log. No partly committed domain row is introduced.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "
+        BEGIN IMMEDIATE;
+        DELETE FROM records;
+        INSERT INTO records SELECT * FROM test_records;
+        DELETE FROM changes;
+        INSERT INTO changes SELECT * FROM test_changes;
+        DELETE FROM change_bounds;
+        INSERT INTO change_bounds SELECT * FROM test_bounds;
+        DELETE FROM raft_state WHERE key = 'applied';
+        INSERT INTO raft_state SELECT * FROM test_applied;
+        DROP TABLE test_records;
+        DROP TABLE test_changes;
+        DROP TABLE test_bounds;
+        DROP TABLE test_applied;
+        COMMIT;
+    ",
+    )
+    .unwrap();
+    drop(db);
+    let reopened = SqliteStore::open_replicated(&path, marker, ReplicationOptions::new(transport))
+        .await
+        .unwrap();
+    let restored = reopened.propose(edit(1)).await.unwrap();
+    assert_eq!(
+        restored, reply,
+        "seed {seed}: checkpoint recovery changed receipt"
+    );
+    let view = read_installation(&reopened).await;
+    assert!(
+        matches!(view.value, canaveral_domain::View::Resource(canaveral_domain::Resource::Installation(value)) if value.version == 2),
+        "seed {seed}: replay applied the operation more than once"
+    );
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reopen_cleans_only_reserved_snapshot_receive_files() {
+    let seed = 199;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store.db");
+    let store = SqliteStore::create(&path, OpenOptions::default())
+        .await
+        .unwrap();
+    let marker = store.marker();
+    store.shutdown().await.unwrap();
+
+    let interrupted = temp.path().join(".snapshot-receive-interrupted");
+    let unrelated = temp.path().join("fixture-file");
+    std::fs::write(&interrupted, []).unwrap();
+    std::fs::write(&unrelated, []).unwrap();
+    let store = SqliteStore::open(&path, marker).await.unwrap();
+    assert!(
+        !interrupted.exists(),
+        "seed {seed}: abandoned snapshot data survived reopen"
+    );
+    assert!(
+        unrelated.exists(),
+        "seed {seed}: reopen touched an unrelated file"
     );
     store.shutdown().await.unwrap();
 }

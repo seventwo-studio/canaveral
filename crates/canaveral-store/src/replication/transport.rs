@@ -47,6 +47,15 @@ pub trait SendFrames: Send {
 
 pub trait ReceiveFrames: Send {
     fn receive(&mut self) -> Task<'_, io::Result<Vec<u8>>>;
+
+    /// An idle reader must wait for the first byte before timing a frame.
+    fn receive_frame<'a>(
+        &'a mut self,
+        _clock: &'a dyn Clock,
+        _timeout: Duration,
+    ) -> Task<'a, io::Result<Vec<u8>>> {
+        self.receive()
+    }
 }
 
 /// Both halves belong to one ordered, authenticated channel. Implementations

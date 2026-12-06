@@ -15,7 +15,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::BTreeMap,
     fmt::Debug,
-    fs::File,
     io,
     ops::{Bound, RangeBounds},
     time::Duration,
@@ -191,6 +190,44 @@ impl Drop for SizeMonitor {
 #[derive(Clone)]
 pub(crate) struct Backend(pub(crate) Database);
 
+fn durable_tail(db: &Connection) -> StorageResult<Option<LogId>> {
+    let entry = db
+        .query_row(
+            "SELECT entry FROM raft_log ORDER BY position DESC LIMIT 1",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    match entry {
+        Some(entry) => Ok(Some(decode::<Entry>(&entry)?.log_id)),
+        None => raft_state(db, PURGED),
+    }
+}
+
+pub(crate) fn authorize_storage(
+    db: &Database,
+    tx: &Connection,
+    change: &crate::replication::DurableChange<'_>,
+) -> StorageResult<()> {
+    use crate::replication::{GateDecision, GateState};
+    if let Some((_, gate)) = db.gate() {
+        let decision = gate
+            .authorize(change, &mut GateState::new(tx))
+            .map_err(|_| StoreError::Unavailable)?;
+        if decision != GateDecision::Allow {
+            return Err(StoreError::Unavailable);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn notify_storage(db: &Database, change: &crate::replication::DurableChange<'_>) {
+    if let Some((_, gate)) = db.gate() {
+        gate.persisted(change);
+    }
+}
+
 pub(crate) fn last_applied(db: &Connection) -> StorageResult<Option<LogId>> {
     raft_state(db, APPLIED)
 }
@@ -302,8 +339,43 @@ impl RaftLogStorage<Types> for Backend {
 
     async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         let vote = *vote;
+        let db = self.0.clone();
         self.0
-            .run(move |handle| save_raft_state(&handle.connection, VOTE, &vote))
+            .run(move |handle| {
+                let tx = handle.connection.transaction().map_err(sql_error)?;
+                let change = if let Some((local, _)) = db.gate() {
+                    let candidate = vote.leader_id().node_id;
+                    let candidate_last = if candidate == local.node_id {
+                        Some(
+                            durable_tail(&tx)?
+                                .as_ref()
+                                .map(crate::replication::LogPosition::from_log_id),
+                        )
+                    } else {
+                        db.candidate_last(vote).map(|id| {
+                            id.as_ref()
+                                .map(crate::replication::LogPosition::from_log_id)
+                        })
+                    };
+                    let change = crate::replication::DurableChange::Vote {
+                        local: *local,
+                        candidate,
+                        term: vote.leader_id().term,
+                        committed: vote.is_committed(),
+                        candidate_last,
+                    };
+                    authorize_storage(&db, &tx, &change)?;
+                    Some(change)
+                } else {
+                    None
+                };
+                save_raft_state(&tx, VOTE, &vote)?;
+                tx.commit().map_err(sql_error)?;
+                if let Some(change) = change {
+                    notify_storage(&db, &change);
+                }
+                Ok(())
+            })
             .await
             .map_err(io_error)
     }
@@ -314,6 +386,7 @@ impl RaftLogStorage<Types> for Backend {
         I::IntoIter: Send,
     {
         let entries: Vec<_> = entries.into_iter().collect();
+        let db = self.0.clone();
         let written = self
             .0
             .run(move |handle| {
@@ -328,6 +401,42 @@ impl RaftLogStorage<Types> for Backend {
                     fault.reach(crate::tests::Point::BeforeAppend);
                 }
                 let tx = handle.connection.transaction().map_err(sql_error)?;
+                let gate_entries = db.gate().map(|_| {
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            let (command, voter_sets) = match &entry.payload {
+                                EntryPayload::Normal(prepared) => (Some(&prepared.0), None),
+                                EntryPayload::Membership(membership) => {
+                                    (None, Some(membership.get_joint_config().as_slice()))
+                                }
+                                EntryPayload::Blank => (None, None),
+                            };
+                            crate::replication::GateEntry {
+                                index: Some(entry.log_id.index),
+                                position: Some(crate::replication::LogPosition::from_log_id(
+                                    &entry.log_id,
+                                )),
+                                command,
+                                voter_sets,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let change =
+                    if let Some(((local, _), entries)) = db.gate().zip(gate_entries.as_ref()) {
+                        let change = crate::replication::DurableChange::Append {
+                            local: *local,
+                            previous: durable_tail(&tx)?
+                                .as_ref()
+                                .map(crate::replication::LogPosition::from_log_id),
+                            entries,
+                        };
+                        authorize_storage(&db, &tx, &change)?;
+                        Some(change)
+                    } else {
+                        None
+                    };
                 let tail: Option<i64> = tx
                     .query_row("SELECT max(position) FROM raft_log", [], |row| row.get(0))
                     .map_err(sql_error)?;
@@ -338,17 +447,20 @@ impl RaftLogStorage<Types> for Backend {
                     let mut statement = tx
                         .prepare("INSERT INTO raft_log VALUES (?1, ?2)")
                         .map_err(sql_error)?;
-                    for entry in entries {
+                    for entry in &entries {
                         if entry.log_id.index != next {
                             return Err(StoreError::Corrupt);
                         }
                         statement
-                            .execute(params![crate::database::sql_index(next)?, encode(&entry)?])
+                            .execute(params![crate::database::sql_index(next)?, encode(entry)?])
                             .map_err(sql_error)?;
                         next += 1;
                     }
                 }
                 tx.commit().map_err(sql_error)?;
+                if let Some(change) = change {
+                    notify_storage(&db, &change);
+                }
                 #[cfg(test)]
                 if let Some(fault) = fault {
                     fault.reach(crate::tests::Point::AfterAppend);
@@ -362,6 +474,7 @@ impl RaftLogStorage<Types> for Backend {
     }
 
     async fn truncate_after(&mut self, keep: Option<LogId>) -> io::Result<()> {
+        let db = self.0.clone();
         self.0
             .run(move |handle| {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
@@ -369,6 +482,12 @@ impl RaftLogStorage<Types> for Backend {
                 if last_applied(&tx)?.map(|id| id.index) > boundary {
                     return Err(StoreError::Corrupt);
                 }
+                let change = crate::replication::DurableChange::Truncate {
+                    keep: keep
+                        .as_ref()
+                        .map(crate::replication::LogPosition::from_log_id),
+                };
+                authorize_storage(&db, &tx, &change)?;
                 if let Some(index) = boundary {
                     tx.execute(
                         "DELETE FROM raft_log WHERE position > ?1",
@@ -378,13 +497,16 @@ impl RaftLogStorage<Types> for Backend {
                 } else {
                     tx.execute("DELETE FROM raft_log", []).map_err(sql_error)?;
                 }
-                tx.commit().map_err(sql_error)
+                tx.commit().map_err(sql_error)?;
+                notify_storage(&db, &change);
+                Ok(())
             })
             .await
             .map_err(io_error)
     }
 
     async fn purge(&mut self, through: LogId) -> io::Result<()> {
+        let db = self.0.clone();
         self.0
             .run(move |handle| {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
@@ -416,6 +538,10 @@ impl RaftLogStorage<Types> for Backend {
                         return Err(StoreError::Corrupt);
                     }
                 }
+                let change = crate::replication::DurableChange::Purge {
+                    through: crate::replication::LogPosition::from_log_id(&through),
+                };
+                authorize_storage(&db, &tx, &change)?;
                 tx.execute(
                     "DELETE FROM raft_log WHERE position <= ?1",
                     [crate::database::sql_index(through.index)?],
@@ -436,7 +562,7 @@ impl RaftLogStorage<Types> for Backend {
 }
 
 impl RaftStateMachine<Types> for Backend {
-    type SnapshotData = File;
+    type SnapshotData = snapshot::SnapshotFile;
     type SnapshotBuilder = snapshot::Builder;
 
     async fn applied_state(&mut self) -> io::Result<(Option<LogId>, Membership)> {
@@ -462,9 +588,21 @@ impl RaftStateMachine<Types> for Backend {
         if entries.is_empty() {
             return Ok(());
         }
+        let replayable = self.0.gate().is_some()
+            && entries
+                .iter()
+                .all(|(entry, _)| matches!(entry.payload, EntryPayload::Normal(_)));
         let responses = self
             .0
             .run(move |handle| {
+                if replayable {
+                    let through = entries.last().expect("nonempty apply").0.log_id;
+                    if durable_tail(&handle.connection)?.is_none_or(|tail| tail.index < through.index || tail < through) {
+                        return Err(StoreError::Corrupt);
+                    }
+                    handle.connection.pragma_update(None, "synchronous", "NORMAL").map_err(sql_error)?;
+                }
+                let result = (|| {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
                 let mut previous = last_applied(&tx)?;
                 let mut responses = Vec::with_capacity(entries.len());
@@ -505,6 +643,13 @@ impl RaftStateMachine<Types> for Backend {
                     fault.reach(crate::tests::Point::AfterApply);
                 }
                 Ok(responses)
+                })();
+                if replayable {
+                    // The writer is still held. Votes, log, membership, purge
+                    // and snapshot transactions can only start after FULL.
+                    handle.connection.pragma_update(None, "synchronous", "FULL").map_err(sql_error)?;
+                }
+                result
             })
             .await
             .map_err(io_error)?;
@@ -534,7 +679,7 @@ impl RaftStateMachine<Types> for Backend {
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMetaOf<Types>,
-        data: File,
+        data: snapshot::SnapshotFile,
     ) -> io::Result<()> {
         snapshot::install(&self.0, meta.clone(), data).await
     }
@@ -545,7 +690,7 @@ impl RaftStateMachine<Types> for Backend {
 }
 
 impl RaftSnapshotBuilder<Types> for snapshot::Builder {
-    type SnapshotData = File;
+    type SnapshotData = snapshot::SnapshotFile;
 
     async fn build_snapshot(&mut self) -> io::Result<snapshot::Snapshot> {
         match self {

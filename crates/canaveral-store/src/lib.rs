@@ -355,7 +355,6 @@ impl SqliteStore {
                 config.enable_tick = false;
                 config.enable_elect = false;
                 config.enable_leader_restore = Some(false);
-                config.allow_log_reversion = Some(true);
                 config.max_payload_entries = replication::MAX_APPEND_ENTRIES as u64;
                 config.install_snapshot_timeout = 180_000;
             }

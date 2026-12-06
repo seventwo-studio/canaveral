@@ -21,6 +21,7 @@ const HEADER_BYTES: usize = 4 + 1 + 8 + 48 * 2;
 const REQUEST: u8 = 0;
 const RESPONSE: u8 = 1;
 const SNAPSHOT_BYTES: u8 = 2;
+const KEEPALIVE: u8 = 3;
 
 #[derive(Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
@@ -29,13 +30,15 @@ pub(super) enum Request {
         request: VoteRequest<Types>,
         pre_vote: bool,
     },
-    Append(AppendEntriesRequest<Types>),
+    Append(AppendEntriesRequest<Types>, bool),
     Barrier,
+    Progress,
     Propose(Command),
     SnapshotBegin {
         vote: Vote,
         meta: Meta,
         size: u64,
+        admit_learner: bool,
     },
     #[serde(skip)]
     SnapshotChunk {
@@ -45,16 +48,27 @@ pub(super) enum Request {
     SnapshotFinish,
 }
 
+impl Request {
+    pub fn is_snapshot(&self) -> bool {
+        matches!(
+            self,
+            Self::SnapshotBegin { .. } | Self::SnapshotChunk { .. } | Self::SnapshotFinish
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Response {
     Vote(VoteResponse<Types>),
     Append(StreamAppendResult<Types>),
     Boundary(LogId),
+    Progress(Option<LogId>),
     Outcome(Outcome),
     Snapshot(SnapshotResponse<Types>),
     Unit,
     Refused,
+    MissingHistory,
     Failed,
 }
 
@@ -80,7 +94,9 @@ impl Envelope {
             return Err(invalid());
         }
         let kind = bytes[4];
-        if !matches!(kind, REQUEST | RESPONSE | SNAPSHOT_BYTES) {
+        if !matches!(kind, REQUEST | RESPONSE | SNAPSHOT_BYTES | KEEPALIVE)
+            || (kind == KEEPALIVE && bytes.len() != HEADER_BYTES)
+        {
             return Err(invalid());
         }
         let id = number(&bytes[5..13]);
@@ -97,6 +113,14 @@ impl Envelope {
             return Err(refused());
         }
         Ok(())
+    }
+
+    pub fn is_keepalive(&self) -> bool {
+        self.kind == KEEPALIVE
+    }
+
+    pub fn keepalive(local: PeerIdentity, peer: PeerIdentity) -> Vec<u8> {
+        Self::new(0, local, peer, KEEPALIVE).header(0)
     }
 
     pub fn is_response(&self) -> bool {
@@ -119,7 +143,7 @@ impl Envelope {
             });
         }
         let request = decode(body)?;
-        if let Request::Append(request) = &request {
+        if let Request::Append(request, _) = &request {
             if body.len() > MAX_APPEND_BYTES || request.entries.len() > MAX_APPEND_ENTRIES {
                 return Err(invalid());
             }
@@ -155,10 +179,10 @@ impl Envelope {
             }
             other => {
                 let bound = match &other {
-                    Request::Append(request) if request.entries.len() > MAX_APPEND_ENTRIES => {
+                    Request::Append(request, _) if request.entries.len() > MAX_APPEND_ENTRIES => {
                         return Err(invalid())
                     }
-                    Request::Append(_) => MAX_APPEND_BYTES,
+                    Request::Append(..) => MAX_APPEND_BYTES,
                     _ => MAX_FRAME_BYTES - HEADER_BYTES,
                 };
                 (REQUEST, encode(&other, bound)?)
@@ -261,10 +285,21 @@ pub(super) struct ReceiveSnapshot {
 }
 
 impl ReceiveSnapshot {
-    pub async fn begin(vote: Vote, meta: Meta, size: u64, started: Instant) -> io::Result<Self> {
-        let file = tokio::task::spawn_blocking(tempfile::tempfile)
-            .await
-            .map_err(io::Error::other)??;
+    pub async fn begin(
+        directory: std::path::PathBuf,
+        vote: Vote,
+        meta: Meta,
+        size: u64,
+        started: Instant,
+    ) -> io::Result<Self> {
+        let file = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix(".snapshot-receive-")
+                .tempfile_in(directory)
+                .map(tempfile::NamedTempFile::into_file)
+        })
+        .await
+        .map_err(io::Error::other)??;
         Ok(Self {
             vote,
             meta,
@@ -300,7 +335,7 @@ impl ReceiveSnapshot {
         let mut file = self.file.into_std().await;
         tokio::task::spawn_blocking(move || {
             use std::io::Seek;
-            let (header, _) = snapshot::validate(&mut file, marker, limits)?;
+            let (header, body) = snapshot::validate(&mut file, marker, limits)?;
             if self.meta != header.meta
                 || !super::valid_members(header.meta.last_membership.nodes())
             {
@@ -311,7 +346,7 @@ impl ReceiveSnapshot {
                 self.vote,
                 Snapshot {
                     meta: self.meta,
-                    snapshot: file,
+                    snapshot: snapshot::SnapshotFile::verified(file, header, body, limits),
                 },
             ))
         })
@@ -328,12 +363,13 @@ pub(super) async fn send_snapshot(
 ) -> io::Result<SnapshotResponse<Types>> {
     let session = lane.sessions.connect(lane, peer).await?;
     let size = snapshot.snapshot.metadata()?.len();
-    let mut input = tokio::fs::File::from_std(snapshot.snapshot);
+    let mut input = tokio::fs::File::from_std(snapshot.snapshot.into_file());
     input.rewind().await?;
     let begin = Request::SnapshotBegin {
         vote,
         meta: snapshot.meta,
         size,
+        admit_learner: lane.admits_learner(peer.identity).await?,
     };
     unit(session.call(lane, begin, RPC_TIMEOUT).await?)?;
     let mut offset = 0;
@@ -352,7 +388,12 @@ pub(super) async fn send_snapshot(
         .call(lane, Request::SnapshotFinish, SNAPSHOT_TIMEOUT)
         .await?
     {
-        Response::Snapshot(response) => Ok(response),
+        Response::Snapshot(response) => {
+            #[cfg(test)]
+            super::tests::pause(&lane.pause_snapshot_reply).await;
+            lane.authorize(peer.identity).await?;
+            Ok(response)
+        }
         _ => Err(invalid()),
     }
 }
