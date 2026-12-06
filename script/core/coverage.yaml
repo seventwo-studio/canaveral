@@ -1322,6 +1322,12 @@ coverage:
       - job: core/vm-firecracker
         tests: [firecracker_native::directory_transaction_recovery]
   - capabilities:
+      - feature:firecracker-directory-identity
+      - feature:firecracker-jail-teardown-containment
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::directory_substitution_is_refused, firecracker_native::jail_teardown_stays_inside_the_instance, firecracker_native::directory_transaction_recovery]
+  - capabilities:
       - feature:firecracker-daemon-independent-deadline
       - feature:firecracker-recovers-watchdog-cgroup-after-launcher-loss
     checks:

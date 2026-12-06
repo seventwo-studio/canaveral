@@ -13,6 +13,9 @@ pub(crate) struct Record {
     pub(crate) firmware_code: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) base_stamp: Option<BaseStamp>,
+    /// Identity of the instance directory the Firecracker driver created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) directory: Option<OwnedDirectory>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -22,6 +25,18 @@ pub(crate) struct BaseStamp {
     pub(crate) size: u64,
     pub(crate) modified: (i64, i64),
     pub(crate) changed: (i64, i64),
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub(crate) struct OwnedPath {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub(crate) struct OwnedDirectory {
+    pub(crate) path: OwnedPath,
+    pub(crate) marker: uuid::Uuid,
 }
 
 #[cfg(test)]

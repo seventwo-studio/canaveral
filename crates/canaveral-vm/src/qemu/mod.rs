@@ -1,12 +1,18 @@
 //! Linux QEMU/KVM driver. The caller supplies host-owned paths and a private
 //! per-installation state directory on a local filesystem.
-use crate::{authorize_supervisor, qemu_owner::Record, OwnerFile, SupervisorToken};
+use crate::{
+    authorize_supervisor,
+    qemu_owner::{OwnedDirectory, Record},
+    OwnerFile, SupervisorToken,
+};
 use crate::{ContinuousInstant, ErrorCode, Prepared, RunRef, StopOutcome, VmState};
 
 mod args;
 mod disk;
 mod firecracker_adapter;
 mod firecracker_ids;
+mod owned_dir;
+use firecracker_ids::path_present;
 pub(crate) use firecracker_ids::FirecrackerPool;
 mod process;
 mod serial;
@@ -23,7 +29,7 @@ use std::{
     io,
     os::fd::AsRawFd,
     os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
+        fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -54,6 +60,7 @@ const SERIAL_LOG: &str = "serial.log";
 const AGENT_SOCKET: &str = "agent.sock";
 const FIRECRACKER_STAGE: &str = ".fc-stage";
 const FIRECRACKER_REAP: &str = ".fc-reap";
+const FIRECRACKER_PENDING: &str = ".fc-pending";
 
 const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const QMP_TIMEOUT: Duration = Duration::from_millis(125);
@@ -734,50 +741,49 @@ impl QemuDriver {
             };
         }
         authorize_supervisor(Some(reserved.verifier), self.supervisor)?;
-        let record = match self.record(&path) {
-            Ok(Some(record)) => record,
-            Ok(None) => return self.release_identity(id),
-            Err(DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord))
-                if disk::private_directory(&path).is_ok() =>
-            {
-                // The separate reservation proves this detached directory's
-                // ownership even after its inner receipt was unlinked.
-                fs::remove_dir(&path).map_err(|_| {
-                    DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles)
-                })?;
-                return self.release_identity(id);
-            }
-            Err(error) => return Err(error),
+        // The retiring reservation, outside the directory, records the
+        // identity of the directory that the detach moved here. Nothing
+        // else at this path is removed.
+        let Some(directory) = reserved.directory.as_ref() else {
+            return if path_present(&path)? {
+                Err(owned_dir::directory_mismatch())
+            } else {
+                self.release_identity(id)
+            };
         };
-        if record.handle != reserved.handle || !self.runtime_matches(&record) {
-            return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
-        }
-        authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
-        // Keep ownership proof through cleanup. Once only the receipt is
-        // left, remove it and the empty scratch directory under the same lock.
-        let remove = || -> io::Result<()> {
-            for entry in fs::read_dir(&path)? {
-                let entry = entry?;
-                if entry.file_name() == RECORD {
-                    continue;
+        match self.record(&path) {
+            Ok(Some(record)) => {
+                if record.handle != reserved.handle || !self.runtime_matches(&record) {
+                    return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
                 }
-                if entry.file_type()?.is_dir() {
-                    fs::remove_dir_all(entry.path())?;
-                } else {
-                    fs::remove_file(entry.path())?;
-                }
+                authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
             }
-            disk::sync(&path)?;
-            fs::remove_file(path.join(RECORD))?;
+            // A crash during removal leaves the reservation as the only proof.
+            Ok(None) | Err(DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord)) => {}
+            Err(error) => return Err(error),
+        }
+        let root = owned_dir::open_root(&self.config.root)
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord))?;
+        let name = path.file_name().expect("reap name");
+        owned_dir::remove_owned(&root, name, directory, || {
             #[cfg(feature = "testing")]
             if self.config.root.join("fixture-firecracker-reap").exists() {
                 std::process::exit(86);
             }
-            fs::remove_dir(&path)?;
-            disk::sync(&self.config.root)
-        };
-        remove().map_err(|_| DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles))?;
+        })?;
         self.release_identity(id)
+    }
+
+    /// Removes a staged directory and its unpublished predecessor, both only
+    /// while they match the receipt's recorded identity.
+    fn remove_stage(&self, id: Uuid, intent: &owned_dir::StageIntent) -> Result<()> {
+        let root = owned_dir::open_root(&self.config.root)
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord))?;
+        let stage = format!("{FIRECRACKER_STAGE}-{id}");
+        owned_dir::remove_owned(&root, stage.as_ref(), &intent.directory, || {})?;
+        // The receipt may reach disk before the pending directory is renamed.
+        let pending = owned_dir::pending_name(FIRECRACKER_PENDING, intent.directory.marker);
+        owned_dir::remove_owned(&root, pending.as_ref(), &intent.directory, || {})
     }
 
     fn stage(
@@ -789,33 +795,16 @@ impl QemuDriver {
         mut base: File,
         runtime: Option<crate::firecracker::Runtime>,
     ) -> Result<()> {
+        let staged = if self.firecracker.is_some() {
+            Some(self.prepare_firecracker_stage(handle)?)
+        } else {
+            None
+        };
         let mut create = || -> io::Result<()> {
             let stage = self.firecracker_scratch(FIRECRACKER_STAGE, handle.id);
             let receipt = stage.with_extension("owner");
             let temporary;
-            let dir = if self.firecracker.is_some() {
-                // The receipt precedes every staged artifact. A retry can
-                // discard that generation only on the same supervisor scope.
-                let verifier = self.supervisor.as_ref().map(SupervisorToken::verifier);
-                if let Some((installation, previous)) =
-                    read_optional::<(Uuid, Option<[u8; 32]>)>(&receipt)?
-                {
-                    if installation != self.config.installation
-                        || previous.is_none()
-                        || authorize_supervisor(previous, self.supervisor).is_err()
-                    {
-                        return Err(io::ErrorKind::PermissionDenied.into());
-                    }
-                    match disk::private_directory(&stage) {
-                        Ok(()) => fs::remove_dir_all(&stage)?,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                        Err(error) => return Err(error),
-                    }
-                } else if stage.symlink_metadata().is_ok() {
-                    return Err(io::ErrorKind::AlreadyExists.into());
-                }
-                disk::write(&receipt, &(self.config.installation, verifier))?;
-                fs::DirBuilder::new().mode(0o700).create(&stage)?;
+            let dir = if staged.is_some() {
                 &stage
             } else {
                 temporary = tempfile::Builder::new()
@@ -880,12 +869,20 @@ impl QemuDriver {
                     base_stamp: Some(base_stamp),
                     firecracker: runtime.clone(),
                     supervisor_verifier: self.supervisor.as_ref().map(SupervisorToken::verifier),
+                    directory: staged.clone(),
                 },
             )?;
-            fs::rename(dir, directory)?;
-            if self.firecracker.is_some() {
-                disk::sync(&self.config.root)?;
+            if staged.is_some() {
+                let root = owned_dir::open_root(&self.config.root)?;
+                owned_dir::rename_new(
+                    &root,
+                    format!("{FIRECRACKER_STAGE}-{}", handle.id),
+                    directory.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+                )?;
+                root.sync_all()?;
                 fs::remove_file(receipt)?;
+            } else {
+                fs::rename(dir, directory)?;
             }
             Ok(())
         };
@@ -893,6 +890,51 @@ impl QemuDriver {
         disk::sync(&self.config.root).map_err(|_| {
             DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDirectory)
         })
+    }
+
+    /// Creates the Firecracker staging directory and records its identity in
+    /// the stage receipt before any content. A retry first removes the
+    /// previous attempt, refusing anything that is not that directory.
+    fn prepare_firecracker_stage(&self, handle: &InstanceHandle) -> Result<OwnedDirectory> {
+        let stage = self.firecracker_scratch(FIRECRACKER_STAGE, handle.id);
+        let receipt = stage.with_extension("owner");
+        let failed = |_| DriverError::Failed(ErrorCode::CannotStageInstanceDiskOrBootFiles);
+        let verifier = self.supervisor.as_ref().map(SupervisorToken::verifier);
+        // A retry can discard a previous attempt only on the same scope.
+        match read_optional::<owned_dir::StageIntent>(&receipt) {
+            Ok(Some(intent)) => {
+                if intent.installation != self.config.installation || intent.verifier.is_none() {
+                    return Err(owned_dir::directory_mismatch());
+                }
+                authorize_supervisor(intent.verifier, self.supervisor)?;
+                self.remove_stage(handle.id, &intent)?;
+            }
+            Ok(None) if path_present(&stage)? => return Err(owned_dir::directory_mismatch()),
+            Ok(None) => {}
+            Err(_) => return Err(owned_dir::directory_mismatch()),
+        }
+        let root = owned_dir::open_root(&self.config.root).map_err(failed)?;
+        let (pending, directory) =
+            owned_dir::create_stage(&root, FIRECRACKER_PENDING).map_err(failed)?;
+        let intent = owned_dir::StageIntent {
+            installation: self.config.installation,
+            verifier,
+            directory,
+        };
+        disk::write(&receipt, &intent).map_err(failed)?;
+        #[cfg(feature = "testing")]
+        if self
+            .config
+            .root
+            .join("fixture-firecracker-pending")
+            .exists()
+        {
+            std::process::exit(86);
+        }
+        owned_dir::rename_new(&root, &pending, stage.file_name().expect("stage name"))
+            .map_err(|_| owned_dir::directory_mismatch())?;
+        root.sync_all().map_err(failed)?;
+        Ok(intent.directory)
     }
 }
 
@@ -1315,11 +1357,22 @@ impl Driver for QemuDriver {
             }
         }
         if self.firecracker.is_some() {
-            self.retire_identity(handle.id)?;
-            let detached = self.firecracker_scratch(FIRECRACKER_REAP, handle.id);
-            fs::rename(&dir, detached)
+            // Detach only the directory this driver created; the retiring
+            // reservation records its identity for the reap.
+            let directory = owner
+                .directory
+                .as_ref()
+                .ok_or_else(owned_dir::directory_mismatch)?;
+            let root = owned_dir::open_root(&self.config.root)
                 .map_err(|_| DriverError::Failed(ErrorCode::CannotDetachInstanceDirectory))?;
-            disk::sync(&self.config.root).map_err(|_| {
+            let name = dir.file_name().expect("instance name");
+            owned_dir::open_verified(&root, name, directory)?;
+            self.retire_identity(handle.id, directory)?;
+            let detached = self.firecracker_scratch(FIRECRACKER_REAP, handle.id);
+            let detached = detached.file_name().expect("reap name");
+            owned_dir::rename_new(&root, name, detached)
+                .map_err(|_| DriverError::Failed(ErrorCode::CannotDetachInstanceDirectory))?;
+            root.sync_all().map_err(|_| {
                 DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDeletion)
             })?;
             #[cfg(feature = "testing")]

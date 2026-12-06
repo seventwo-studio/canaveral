@@ -58,6 +58,14 @@ can reclaim an interrupted prepare once it owns that instance's lock and
 finds no published or detached directory. A same-ID retry can keep its
 receipt if it has not been reclaimed. A retry of destroy can use the separate
 identity receipt after the detached directory's inner record is gone.
+Preparation creates the staging directory itself with an ownership
+marker and records its device, inode and marker in the receipt, the
+owner record and, at destroy, the identity receipt. Reclaim, retried
+preparation and destroy open that directory without following links,
+check the identity and remove contents relative to the descriptor,
+without crossing into another mount. Jail teardown removes links and
+device nodes themselves, never their targets. A directory that does not
+match is refused with `instance_not_owned` and left untouched.
 Drain instances created by the earlier fixed-identity driver before
 enabling the range. [Firecracker v1.18.0 production guidance](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/prod-host-setup.md)
 

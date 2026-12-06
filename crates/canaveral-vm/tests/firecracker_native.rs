@@ -700,8 +700,9 @@ mod native {
     ) {
         let scoped = driver.for_supervisor(owner);
         for destroy_stage in ["destroy", "reap"] {
+            let pending = Uuid::new_v4();
             let id = Uuid::new_v4();
-            for operation in ["prepare", destroy_stage] {
+            for (id, operation) in [(pending, "pending"), (id, "prepare"), (id, destroy_stage)] {
                 let marker = root.join(format!("fixture-firecracker-{operation}"));
                 fs::write(&marker, b"").unwrap();
                 let mut child = Launcher(
@@ -723,11 +724,15 @@ mod native {
                 let reserved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
                 let handle = serde_json::from_value(reserved["handle"].clone()).unwrap();
                 assert!(driver.list().unwrap().is_empty());
-                if operation == "prepare" {
+                if matches!(operation, "pending" | "prepare") {
                     let wrong = driver.for_supervisor(&SupervisorToken::issue());
                     assert!(wrong.prepare(id, &spec()).is_err());
                     assert_eq!(scoped.prepare(id, &spec()).unwrap().instance, handle);
                     assert_eq!(fs::read(&reservation).unwrap(), saved);
+                    if operation == "pending" {
+                        scoped.destroy(&handle).unwrap();
+                        assert!(!reservation.exists());
+                    }
                 } else {
                     let detached = root.join(format!(".fc-reap-{id}"));
                     assert!(detached.is_dir());
@@ -737,15 +742,200 @@ mod native {
                     assert!(!reservation.exists());
                 }
             }
-            assert!(!root.join(format!(".fc-stage-{id}.owner")).exists());
+            for id in [pending, id] {
+                assert!(!root.join(format!(".fc-stage-{id}.owner")).exists());
+            }
         }
+        assert_no_pending(root);
+    }
+
+    fn assert_no_pending(root: &Path) {
+        for entry in fs::read_dir(root).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".fc-pending-"),
+                "unpublished staging directory left behind: {name:?}"
+            );
+        }
+    }
+
+    /// Crashes `operation` in a child, then puts a service-owned 0700
+    /// directory with copies of the ownership records and a sentinel at
+    /// `path`. Returns where the original was moved.
+    fn substitute_after_cut(
+        root: &Path,
+        installation: Uuid,
+        owner: &SupervisorToken,
+        id: Uuid,
+        operation: &str,
+        path: &Path,
+    ) -> PathBuf {
+        let marker = root.join(format!("fixture-firecracker-{operation}"));
+        fs::write(&marker, b"").unwrap();
+        let mut child = Launcher(
+            Command::new(env::current_exe().unwrap())
+                .arg("fixture-directory")
+                .arg(root)
+                .arg(installation.to_string())
+                .arg(id.to_string())
+                .arg(operation)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        serde_json::to_writer(child.0.stdin.take().unwrap(), owner).unwrap();
+        assert_eq!(child.0.wait().unwrap().code(), Some(86));
+        fs::remove_file(marker).unwrap();
+        let original = root.join(format!("saved-{id}"));
+        fs::rename(path, &original).unwrap();
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        // Copied markers prove that only device and inode can authenticate.
+        for name in ["owner.json", ".directory-owner.json"] {
+            if original.join(name).exists() {
+                fs::copy(original.join(name), path.join(name)).unwrap();
+            }
+        }
+        fs::write(path.join("sentinel"), b"must survive").unwrap();
+        original
+    }
+
+    fn restore_original(path: &Path, original: &Path) {
+        assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"must survive");
+        fs::remove_dir_all(path).unwrap();
+        fs::rename(original, path).unwrap();
+    }
+
+    fn directory_substitution(
+        root: &Path,
+        installation: Uuid,
+        driver: &FirecrackerDriver,
+        owner: &SupervisorToken,
+    ) {
+        let scoped = driver.for_supervisor(owner);
+        let refused = Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
+
+        // Stage recovery on a retried prepare.
+        let id = Uuid::new_v4();
+        let stage = root.join(format!(".fc-stage-{id}"));
+        let original = substitute_after_cut(root, installation, owner, id, "prepare", &stage);
+        assert_eq!(scoped.prepare(id, &spec()).map(|_| ()), refused);
+        restore_original(&stage, &original);
+        let prepared = scoped.prepare(id, &spec()).unwrap();
+        scoped.destroy(&prepared.instance).unwrap();
+
+        // Reclaim of an abandoned stage while reserving another identity.
+        let id = Uuid::new_v4();
+        let stage = root.join(format!(".fc-stage-{id}"));
+        let original = substitute_after_cut(root, installation, owner, id, "prepare", &stage);
+        assert_eq!(scoped.prepare(Uuid::new_v4(), &spec()).map(|_| ()), refused);
+        restore_original(&stage, &original);
+        let other = scoped.prepare(Uuid::new_v4(), &spec()).unwrap();
+        assert!(!stage.exists());
+        scoped.destroy(&other.instance).unwrap();
+
+        // Reap after a crash that followed the detach.
+        let prepared = scoped.prepare(Uuid::new_v4(), &spec()).unwrap();
+        let id = prepared.instance.id;
+        let reap = root.join(format!(".fc-reap-{id}"));
+        let original = substitute_after_cut(root, installation, owner, id, "destroy", &reap);
+        assert_eq!(scoped.destroy(&prepared.instance), refused);
+        restore_original(&reap, &original);
+        scoped.destroy(&prepared.instance).unwrap();
+        assert!(!reap.exists());
+        assert!(!root.join(format!(".fc-identity-{id}")).exists());
+        assert_no_pending(root);
+    }
+
+    struct BindMount(PathBuf);
+
+    impl Drop for BindMount {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(&self.0).status();
+        }
+    }
+
+    fn settle(scoped: &dyn Driver, run: &RunRef) {
+        await_condition(
+            "generation did not settle to a proven exit",
+            || match scoped.force_stop(run) {
+                Ok(StopOutcome::Stopped | StopOutcome::ExitedUnverified) => Some(()),
+                _ => None,
+            },
+        );
+        scoped.acknowledge_exit(run).unwrap();
+    }
+
+    fn jail_teardown_stays_inside(
+        root: &Path,
+        installation: Uuid,
+        original: &FirecrackerDriver,
+        owner: &SupervisorToken,
+    ) {
+        let scoped = original.for_supervisor(owner);
+        let prepared = scoped.prepare(Uuid::new_v4(), &spec()).unwrap();
+        let dir = root.join(prepared.instance.id.to_string());
+        fs::write(dir.join("fixture-firecracker-cut"), "jail").unwrap();
+        assert!(scoped.start_paused(&prepared.instance).is_err());
+        drop(scoped);
+        let reloaded = driver(root, installation);
+        let scoped = reloaded.for_supervisor(owner);
+        settle(scoped.as_ref(), &read_run(root, &prepared.instance));
+        fs::remove_file(dir.join("fixture-firecracker-cut")).unwrap();
+
+        // Entries the jail user could have swapped: a link out of the jail
+        // and a mount of a directory outside the instance.
+        let outside = root.join(format!("outside-{}", prepared.instance.id));
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"outside the jail").unwrap();
+        let jail = dir.join("j/firecracker/microvm/root");
+        assert!(jail.is_dir(), "the jail cut did not stage a jail");
+        std::os::unix::fs::symlink(&outside, jail.join("escape")).unwrap();
+        let bound = jail.join("bound");
+        fs::create_dir(&bound).unwrap();
+        assert!(Command::new("mount")
+            .arg("--bind")
+            .arg(&outside)
+            .arg(&bound)
+            .status()
+            .unwrap()
+            .success());
+        let mut mount = BindMount(bound.clone());
+
+        // The next generation tears down the old jail first and stops at
+        // the mount without entering it.
+        assert!(scoped.start_paused(&prepared.instance).is_err());
+        settle(scoped.as_ref(), &read_run(root, &prepared.instance));
+        assert_eq!(
+            fs::read(outside.join("sentinel")).unwrap(),
+            b"outside the jail"
+        );
+        assert!(bound.join("sentinel").exists(), "the mount was removed");
+        // The reap also refuses to cross it, and completes once it is gone.
+        assert!(scoped.destroy(&prepared.instance).is_err());
+        assert!(outside.join("sentinel").exists());
+        // The detach moved the mount point with the instance directory.
+        mount.0 = root
+            .join(format!(".fc-reap-{}", prepared.instance.id))
+            .join("j/firecracker/microvm/root/bound");
+        assert!(mount.0.join("sentinel").exists());
+        drop(mount);
+        scoped.destroy(&prepared.instance).unwrap();
+        assert!(!root
+            .join(format!(".fc-reap-{}", prepared.instance.id))
+            .exists());
+        assert_eq!(
+            fs::read(outside.join("sentinel")).unwrap(),
+            b"outside the jail"
+        );
+        fs::remove_dir_all(outside).unwrap();
     }
 
     fn directory_cut(root: &Path, installation: Uuid, id: Uuid, operation: &str) {
         let owner = serde_json::from_reader(io::stdin().lock()).unwrap();
         let driver = driver(root, installation);
         let scoped = driver.for_supervisor(&owner);
-        if matches!(operation, "prepare" | "reserve") {
+        if matches!(operation, "pending" | "prepare" | "reserve") {
             scoped.prepare(id, &spec()).unwrap();
         } else {
             let prepared = driver
@@ -1000,6 +1190,12 @@ mod native {
         }),
         ("directory_transaction_recovery", |f| {
             directory_recovery(f.root, f.installation, f.driver, f.owner)
+        }),
+        ("directory_substitution_is_refused", |f| {
+            directory_substitution(f.root, f.installation, f.driver, f.owner)
+        }),
+        ("jail_teardown_stays_inside_the_instance", |f| {
+            jail_teardown_stays_inside(f.root, f.installation, f.driver, f.owner)
         }),
         ("watchdog_kill_contains_guest", |f| {
             watchdog_loss(f.root, f.driver, f.owner, false)
