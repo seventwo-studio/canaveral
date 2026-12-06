@@ -591,7 +591,7 @@ impl Store for SqliteStore {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
         }
         if let Some(lane) = &self.replication {
-            if !replication::bounded_command(&command) {
+            if !replication::bounded_command(&command) || lane.requires_leader_proof(&command) {
                 return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
             }
             return Box::pin(async move {

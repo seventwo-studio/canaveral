@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
 use canaveral_domain::{
     Change, Collection, ErrorCode, Object, Record, RecordKey, Resource, StorageResult, StoreError,
     Subject, Transaction,
@@ -86,14 +87,12 @@ fn local_membership_authority(
     match barrier {
         Ok(barrier) if barrier.leader.node_id != local => Err(MembershipRefusal {
             code: ErrorCode::ControlLeaderRequired,
-            leader: Some(barrier.api_address),
+            leader: barrier.api_address,
         }),
         Err(LeaderBarrierError::QuorumUnavailable) => {
             Err(ErrorCode::ControlQuorumUnavailable.into())
         }
-        // The store's local membership submit checks current leadership before
-        // appending. This also lets a leader commit its missing API address.
-        Ok(_) | Err(LeaderBarrierError::MissingApiAddress) => Ok(()),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -177,7 +176,6 @@ async fn validate_learner(
     store: &SqliteStore,
     change: &MembershipChange,
 ) -> Result<(), MembershipRefusal> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     let (identity, pin) = match change {
         MembershipChange::AddLearner {
             peer, leaf_spki, ..
@@ -215,6 +213,23 @@ pub struct ControlDomainEffect;
 impl MembershipDomainEffect for ControlDomainEffect {
     fn version(&self) -> &str {
         "canaveral-control-role/1"
+    }
+
+    fn eligible_learner(
+        &self,
+        node: Option<&canaveral_domain::Node>,
+        peer: &canaveral_store::replication::Peer,
+        _: &canaveral_domain::PublicControlCa,
+        leaf_spki: Option<&[u8]>,
+    ) -> bool {
+        node.zip(leaf_spki).is_some_and(|(node, leaf_spki)| {
+            node.id == peer.identity.node_id
+                && node.cluster.incarnation == peer.identity.incarnation
+                && node.cluster.state == canaveral_domain::NodeState::Active
+                && node.cluster.roles.control
+                && node.cluster.identity.enrolment_public_key.as_ref()
+                    == Some(&STANDARD.encode(leaf_spki))
+        })
     }
 
     fn remove_control_authority(

@@ -306,7 +306,7 @@ async fn acknowledged_cli_writes_survive_sigkill() {
     .expect("running daemon did not report store health");
     assert_eq!(local["storePresent"], true);
     assert_eq!(local["formatVersion"], 2);
-    assert_eq!(local["schemaVersion"], 14);
+    assert_eq!(local["schemaVersion"], 16);
     assert_eq!(local["daemonRunning"], true);
     assert!(local["lastApplied"].is_u64());
     assert!(local["sizeBytes"].as_u64().unwrap() > 0);
@@ -812,7 +812,7 @@ fn state_format_version_is_a_standalone_probe() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let expected = canaveral_store::STATE_FORMAT_VERSION;
-    assert_eq!(expected, 14);
+    assert_eq!(expected, 16);
     assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
@@ -907,7 +907,7 @@ async fn join_material_requires_an_advertised_endpoint() {
 #[tokio::test]
 async fn addressless_leader_can_commit_its_api_address() {
     use canaveral_store::replication::{
-        ControlEndpoints, LeaderBarrierError, MembershipChange, MembershipIntent, PeerIdentity,
+        ControlEndpoints, MembershipChange, MembershipIntent, PeerIdentity,
     };
 
     let work = WorkingDirectory::new();
@@ -935,10 +935,7 @@ async fn addressless_leader_can_commit_its_api_address() {
         .apply_membership(operation_id, revision)
         .await
         .unwrap();
-    assert_eq!(
-        store.leader_barrier().await,
-        Err(LeaderBarrierError::MissingApiAddress)
-    );
+    assert_eq!(store.leader_barrier().await.unwrap().api_address, None);
     store.shutdown().await.unwrap();
 
     let daemon = Daemon::start(&work, address.port()).await;
@@ -966,7 +963,10 @@ async fn addressless_leader_can_commit_its_api_address() {
     daemon.cli(&work, &args).await;
     daemon.stop("-TERM").await;
     let store = open_fixture_replica(&work).await;
-    assert_eq!(store.leader_barrier().await.unwrap().api_address, address);
+    assert_eq!(
+        store.leader_barrier().await.unwrap().api_address,
+        Some(address)
+    );
     store.shutdown().await.unwrap();
 }
 
@@ -1001,6 +1001,23 @@ async fn join_replication_fixture(
     );
     let joined: Value = serde_json::from_slice(&joined.stdout).unwrap();
     joined["nodeId"].as_str().unwrap().to_owned()
+}
+
+async fn learner_request(host: &WorkingDirectory, address: SocketAddr) -> Value {
+    let request = Command::new(BIN)
+        .args(["--output", "json", "control-request", "--state-dir"])
+        .arg(host.path().join("state"))
+        .args(["--replication-address", &address.to_string()])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        request.status.success(),
+        "control request failed: {}",
+        String::from_utf8_lossy(&request.stderr)
+    );
+    serde_json::from_slice(&request.stdout).unwrap()
 }
 
 #[tokio::test]
@@ -1170,20 +1187,7 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
         let raft = unused_port().await;
         // Learner admission must commit its Raft address before it can start.
         // The API and enrolment listeners can use the ports they actually bind.
-        let request = Command::new(BIN)
-            .args(["--output", "json", "control-request", "--state-dir"])
-            .arg(host.path().join("state"))
-            .args(["--replication-address", &format!("127.0.0.1:{raft}")])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            request.status.success(),
-            "control request failed: {}",
-            String::from_utf8_lossy(&request.stderr)
-        );
-        let change: Value = serde_json::from_slice(&request.stdout).unwrap();
+        let change = learner_request(host, ([127, 0, 0, 1], raft).into()).await;
         let expected = revision(control_set(leader.address).await);
         if replicas.is_empty() {
             let mut foreign_pin = change.clone();
@@ -1207,7 +1211,7 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
             assert_eq!(prepared.status(), 200);
             let prepared: Value = prepared.json().await.unwrap();
             let shown = leader.cli(&control, &["node", "show", id]).await;
-            let updated = client
+            let refused = client
                 .patch(format!("{}/api/v1/nodes/{id}", leader.origin()))
                 .bearer_auth(token)
                 .header("If-Match", format!("\"{}\"", shown["version"]))
@@ -1216,16 +1220,9 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(updated.status(), 200, "{}", updated.text().await.unwrap());
-            let updated: Value = updated.json().await.unwrap();
-            let refused = submit(
-                leader.address,
-                probe,
-                json!({"action":"apply","expectedRevision":expected}),
-            )
-            .await
-            .unwrap();
-            assert_eq!(refused.status(), 404);
+            assert_eq!(refused.status(), 403, "{}", refused.text().await.unwrap());
+            assert_eq!(refused.json::<Value>().await.unwrap()["code"], "forbidden");
+            assert_eq!(leader.cli(&control, &["node", "show", id]).await, shown);
             let cancelled = submit(
                 leader.address,
                 probe,
@@ -1234,21 +1231,6 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
             .await
             .unwrap();
             assert_eq!(cancelled.status(), 200);
-            let version = updated["version"].as_u64().unwrap().to_string();
-            leader
-                .cli(
-                    &control,
-                    &[
-                        "node",
-                        "update",
-                        id,
-                        "--version",
-                        &version,
-                        "--roles-file",
-                        roles.to_str().unwrap(),
-                    ],
-                )
-                .await;
         }
         let op = Uuid::new_v4();
         let prepared = submit(
@@ -1710,9 +1692,9 @@ async fn open_fixture_replica(control: &WorkingDirectory) -> canaveral_store::Sq
 // Stage a real intent without changing the voter set.
 async fn prepare_fixture_learner(
     control: &WorkingDirectory,
+    change: Value,
 ) -> canaveral_store::replication::MembershipIntent {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use canaveral_store::replication::{MembershipChange, MembershipIntent, Peer, PeerIdentity};
+    use canaveral_store::replication::MembershipIntent;
     let store = open_fixture_replica(control).await;
     let revision = store
         .read_control_snapshot()
@@ -1720,28 +1702,10 @@ async fn prepare_fixture_learner(
         .unwrap()
         .unwrap()
         .membership;
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut params = rcgen::CertificateParams::default();
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
-    let cert = params.self_signed(&key).unwrap();
     let intent = MembershipIntent {
         operation_id: Uuid::new_v4(),
         expected_revision: revision,
-        change: MembershipChange::AddLearner {
-            peer: Peer {
-                identity: PeerIdentity {
-                    node_id: Uuid::new_v4(),
-                    ..PeerIdentity::from_marker(store.marker(), 1)
-                },
-                addresses: Vec::new(),
-            },
-            ca: canaveral_domain::PublicControlCa::from_base64(&STANDARD.encode(cert.der()))
-                .unwrap(),
-            endpoints: Vec::new(),
-            leaf_spki: Some(rcgen::PublicKeyData::subject_public_key_info(
-                &rcgen::KeyPair::generate().unwrap(),
-            )),
-        },
+        change: serde_json::from_value(change).unwrap(),
     };
     store.prepare_membership(intent.clone()).await.unwrap();
     store.shutdown().await.unwrap();
@@ -1973,12 +1937,33 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     );
 
     let mut staged_position = None;
+    let learner = WorkingDirectory::new();
+    let learner_address = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     for round in 0..3 {
         if round == 1 {
+            let learner_id = join_replication_fixture(&daemon, &control, &learner).await;
+            let shown = daemon.cli(&control, &["node", "show", &learner_id]).await;
+            let version = shown["version"].as_u64().unwrap().to_string();
+            std::fs::write(&roles, br#"{"control":true,"host":[]}"#).unwrap();
+            daemon
+                .cli(
+                    &control,
+                    &[
+                        "node",
+                        "update",
+                        &learner_id,
+                        "--version",
+                        &version,
+                        "--roles-file",
+                        roles.to_str().unwrap(),
+                    ],
+                )
+                .await;
+            let change = learner_request(&learner, learner_address.local_addr().unwrap()).await;
             let api_port = daemon.address.port();
             let enrolment_port = daemon.enrolment.unwrap().port();
             daemon.stop("-TERM").await;
-            let intent = prepare_fixture_learner(&control).await;
+            let intent = prepare_fixture_learner(&control, change).await;
             daemon = Daemon::from_child(start_control(api_port, enrolment_port)).await;
             let status = daemon.cli(&control, &["node", "control-set"]).await;
             assert_eq!(
