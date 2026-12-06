@@ -59,7 +59,6 @@ pub(crate) async fn get<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<R
                 operator: me.account.operator,
                 organisation: None,
                 project: None,
-                pending_first_owner: false,
             },
             _ => return Err(ErrorCode::Internal.into()),
         },
