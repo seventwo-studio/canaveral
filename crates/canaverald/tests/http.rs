@@ -60,15 +60,26 @@ fn deref(schema: &Value) -> &Value {
     }
 }
 
-const CONTRACT_ROUTES_NOT_YET_SERVED: &[(&str, &str)] = &[
-    ("DELETE", "/nodes/{nodeId}"),
-    ("PATCH", "/nodes/{nodeId}/identity"),
-    ("GET", "/installation/node-defaults"),
-    ("PATCH", "/installation/node-defaults"),
-    ("GET", "/join-tokens"),
-    ("PUT", "/join-tokens/{joinTokenId}"),
-    ("DELETE", "/join-tokens/{joinTokenId}"),
-];
+fn uncovered_operations() -> &'static BTreeSet<String> {
+    static OPERATIONS: OnceLock<BTreeSet<String>> = OnceLock::new();
+    OPERATIONS.get_or_init(|| {
+        let map: Value =
+            serde_yaml_ng::from_str(include_str!("../../../script/core/coverage.yaml")).unwrap();
+        map.get("uncovered")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                entry["capability"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("api:")
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    })
+}
 
 fn operations() -> impl Iterator<Item = (&'static str, &'static str, &'static Value)> {
     contract()["paths"]
@@ -976,10 +987,13 @@ async fn openapi_conformance() {
         .iter()
         .map(|(method, path)| ((*method).to_owned(), *path))
         .collect();
-    let pending: BTreeSet<_> = CONTRACT_ROUTES_NOT_YET_SERVED
-        .iter()
-        .map(|(method, path)| ((*method).to_owned(), *path))
+    let pending: BTreeSet<_> = operations()
+        .filter(|(_, _, operation)| {
+            uncovered_operations().contains(operation["operationId"].as_str().unwrap())
+        })
+        .map(|(method, path, _)| (method.to_ascii_uppercase(), path))
         .collect();
+    assert_eq!(pending.len(), uncovered_operations().len());
     assert!(router.is_disjoint(&pending));
     assert_eq!(openapi, router.union(&pending).cloned().collect());
     let domain: BTreeSet<_> = HTTP_ROUTES
@@ -1291,12 +1305,7 @@ async fn first_owner_setup_receipt_replays_after_redemption() {
 #[tokio::test]
 async fn tenant_matrix() {
     for (method, template, operation) in operations() {
-        if CONTRACT_ROUTES_NOT_YET_SERVED
-            .iter()
-            .any(|(pending_method, pending_path)| {
-                method.eq_ignore_ascii_case(pending_method) && template == *pending_path
-            })
-        {
+        if uncovered_operations().contains(operation["operationId"].as_str().unwrap()) {
             continue;
         }
         let f = Fixture::build().await;
@@ -3447,5 +3456,99 @@ async fn hidden_nested_objects_are_indistinguishable_from_missing() {
         .await
         .json();
     assert!(list["items"][0]["version"].as_u64().unwrap() > 0);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn edit_node_budget_refusal_matches_contract() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let path = format!("/nodes/{}", f.node);
+    let operator = f.auth("operator");
+    let before = server.send(Method::GET, &path, operator, None, None).await;
+    before.assert_status(200);
+    let version = before.json()["version"].as_u64().unwrap();
+    let zero = Resources::default();
+    let cases = [
+        (
+            Resources {
+                cpu_millicores: MAX_API_INTEGER,
+                ..zero
+            },
+            None,
+            ErrorCode::BudgetCpuExceeded,
+        ),
+        (
+            Resources {
+                memory_bytes: MAX_API_INTEGER,
+                ..zero
+            },
+            None,
+            ErrorCode::BudgetMemoryExceeded,
+        ),
+        (
+            Resources {
+                disk_bytes: MAX_API_INTEGER,
+                ..zero
+            },
+            None,
+            ErrorCode::BudgetDiskExceeded,
+        ),
+        (
+            Resources {
+                gpu_memory_bytes: MAX_API_INTEGER,
+                ..zero
+            },
+            None,
+            ErrorCode::BudgetGpuMemoryExceeded,
+        ),
+        (
+            zero,
+            Some(Resources {
+                cpu_millicores: 1,
+                ..zero
+            }),
+            ErrorCode::InvalidFailoverReserve,
+        ),
+    ];
+    let problem = &contract()["components"]["responses"]["Problem422"]["content"]
+        ["application/problem+json"]["schema"];
+    for (permanent, failover_reserve, reason) in cases {
+        let budgets = NodeBudgets {
+            permanent,
+            failover_reserve,
+            ..NodeBudgets::default()
+        };
+        let rejected = server
+            .send(
+                Method::PATCH,
+                &path,
+                operator,
+                Some(json!({"budgets": budgets})),
+                Some(version),
+            )
+            .await;
+        rejected.code(reason);
+        check_schema("editNode/422".to_owned(), problem, &rejected.json());
+        assert_eq!(
+            rejected.json(),
+            serde_json::to_value(Problem::from(reason)).unwrap()
+        );
+    }
+    let unchanged = server.send(Method::GET, &path, operator, None, None).await;
+    assert_eq!(unchanged.bytes, before.bytes);
+    assert_eq!(unchanged.headers["etag"], before.headers["etag"]);
+
+    let updated = server.send(Method::PATCH, &path, operator,
+        Some(json!({"budgets": NodeBudgets::default(), "roles": {"control": true, "host": ["vm"]}})), Some(version)).await;
+    updated.assert_status(200);
+    assert_eq!(
+        updated.json()["cluster"]["roles"],
+        json!({"control": true, "host": ["vm"]})
+    );
+    assert_eq!(
+        updated.json()["cluster"]["budgets"],
+        serde_json::to_value(NodeBudgets::default()).unwrap()
+    );
     server.stop().await;
 }

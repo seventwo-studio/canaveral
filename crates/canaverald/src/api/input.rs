@@ -74,6 +74,11 @@ input!(ProjectMemberPut {
     role: ProjectRole
 });
 input!(KeyPut { name: String, actions: Vec<KeyAction>, token: String });
+input!(NodePatch {
+    name: Option<String>,
+    roles: Option<NodeRoles>,
+    budgets: Option<NodeBudgets>
+});
 
 impl Grant {
     fn prepare(self) -> ApiResult<SetupGrant> {
@@ -186,11 +191,28 @@ pub(super) async fn mutation(
         (Installation, &Method::PATCH) => Mutation::EditInstallation {
             name: name(body::<Name>(request).await?.name)?,
         },
-        (Node, &Method::PATCH) => Mutation::EditNode {
-            node_id: required(ids.node_id)?,
-            incarnation: node_incarnation.ok_or(ErrorCode::Internal)?,
-            name: name(body::<Name>(request).await?.name)?,
-        },
+        (Node, &Method::PATCH) => {
+            let input: NodePatch = body(request).await?;
+            let node_id = required(ids.node_id)?;
+            let incarnation = node_incarnation.ok_or(ErrorCode::Internal)?;
+            let label = input.name.map(name).transpose()?;
+            match (label, input.roles, input.budgets) {
+                (Some(name), None, None) => Mutation::EditNode {
+                    node_id,
+                    incarnation,
+                    name,
+                },
+                (name, roles, budgets) => Mutation::ConfigureNode {
+                    node: NodeActor {
+                        node_id,
+                        incarnation,
+                    },
+                    name,
+                    roles,
+                    budgets,
+                },
+            }
+        }
         (Me, &Method::PATCH) => Mutation::EditMe {
             display_name: name(body::<DisplayName>(request).await?.display_name)?,
         },

@@ -503,6 +503,7 @@ fn generated_cluster_commands_preserve_capacity() {
         .map(|s| s.parse::<u64>().unwrap());
     let mut observed = [false; 5];
     for seed in requested.map_or_else(|| (72_001..72_129).collect::<Vec<_>>(), |seed| vec![seed]) {
+        eprintln!("cluster ledger seed {seed}");
         let mut sequence = generate(seed);
         match std::panic::catch_unwind(|| check_sequence(&sequence)) {
             Ok(found) => {
@@ -1571,4 +1572,135 @@ fn public_ca_requires_a_single_x509_ca_and_matching_fingerprint() {
     let mut wire = serde_json::to_value(ca).unwrap();
     wire["fingerprint"] = serde_json::Value::String(fixture_ca(2).fingerprint().to_owned());
     assert!(serde_json::from_value::<PublicControlCa>(wire).is_err());
+}
+
+#[test]
+fn node_admission_rejections_leave_capacity_and_changes_unchanged() {
+    let (base, operator) = fixture();
+    let request = ReservationRequest {
+        workload_id: id(90),
+        bucket: Bucket::Permanent,
+        architecture: "aarch64".into(),
+        role: HostRole::Vm,
+        resources: amounts([101, 2, 3, 4]),
+        borrowed: Resources::default(),
+    };
+    for (state, request, reason) in [
+        (
+            NodeState::Joining,
+            request.clone(),
+            ErrorCode::NodeNotActive,
+        ),
+        (
+            NodeState::Active,
+            ReservationRequest {
+                role: HostRole::Container,
+                ..request.clone()
+            },
+            ErrorCode::NoRole,
+        ),
+        (
+            NodeState::Active,
+            ReservationRequest {
+                architecture: "x86_64".into(),
+                ..request.clone()
+            },
+            ErrorCode::ArchitectureMismatch,
+        ),
+        (
+            NodeState::Active,
+            ReservationRequest {
+                borrowed: amounts([101, 0, 0, 0]),
+                ..request
+            },
+            ErrorCode::InsufficientFailoverReserve,
+        ),
+    ] {
+        let mut tx = base.clone();
+        let mut node = fixture_node(&tx, HOST);
+        node.cluster.state = state;
+        put_node(&mut tx, node.clone());
+        let before = tx.change_bounds().unwrap();
+        let allocation = RecordKey::AssignmentNode(request.workload_id);
+        assert_eq!(
+            run(
+                &mut tx,
+                command(
+                    Actor::Internal,
+                    1,
+                    None,
+                    Mutation::Reserve {
+                        node: HOST,
+                        expected_revision: 1,
+                        request
+                    }
+                )
+            ),
+            Applied::Rejected(reason)
+        );
+        assert_eq!(fixture_node(&tx, HOST), node);
+        assert_eq!(
+            mutation::node_ledger(&tx, HOST.node_id).unwrap(),
+            CapacityLedger::default()
+        );
+        assert_eq!(tx.get(&allocation).unwrap(), None);
+        assert_eq!(tx.change_bounds().unwrap(), before);
+    }
+
+    let mut tx = base;
+    let node = fixture_node(&tx, HOST);
+    let before = tx.change_bounds().unwrap();
+    let limits = dimensions(node.inventory.capacity());
+    let mut invalid = Vec::new();
+    for (dimension, reason) in [
+        ErrorCode::BudgetCpuExceeded,
+        ErrorCode::BudgetMemoryExceeded,
+        ErrorCode::BudgetDiskExceeded,
+        ErrorCode::BudgetGpuMemoryExceeded,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut values = [0; 4];
+        values[dimension] = limits[dimension] + 1;
+        invalid.push((
+            NodeBudgets {
+                permanent: amounts(values),
+                ..NodeBudgets::default()
+            },
+            reason,
+        ));
+    }
+    invalid.push((
+        NodeBudgets {
+            failover_reserve: Some(amounts([1, 0, 0, 0])),
+            ..NodeBudgets::default()
+        },
+        ErrorCode::InvalidFailoverReserve,
+    ));
+    for (index, (budgets, reason)) in invalid.into_iter().enumerate() {
+        assert_eq!(
+            run(
+                &mut tx,
+                command(
+                    operator,
+                    2 + index as u64,
+                    Some(node.version),
+                    Mutation::ConfigureNode {
+                        node: HOST,
+                        name: None,
+                        roles: None,
+                        budgets: Some(budgets)
+                    }
+                )
+            ),
+            Applied::Rejected(reason)
+        );
+        assert_eq!(fixture_node(&tx, HOST), node);
+        assert_eq!(
+            mutation::node_ledger(&tx, HOST.node_id).unwrap(),
+            CapacityLedger::default()
+        );
+        assert_eq!(tx.change_bounds().unwrap(), before);
+    }
 }
