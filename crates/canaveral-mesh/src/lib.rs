@@ -33,6 +33,12 @@ pub const MAX_PEERS: usize = 1024;
 pub const MAX_ADDRESSES: usize = 32;
 pub const MAX_ENDPOINTS: usize = 16;
 pub const MAX_ROTATION_OVERLAP: Duration = Duration::from_secs(30);
+/// Inner packet MTU of the overlay interface on every platform, so a packet one
+/// node accepts fits every peer. It is the IPv6 minimum. The encrypted datagram
+/// is at most 80 bytes larger over an IPv6 underlay, so any underlay path of
+/// 1,360 bytes or more carries it. Adapters set it and refuse to grant
+/// admission while their interface reports another value.
+pub const MESH_MTU: u16 = 1280;
 
 /// Time since this machine booted, including suspend. Deadlines are local to
 /// this clock and must be discarded on reboot.

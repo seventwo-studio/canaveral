@@ -95,7 +95,7 @@ if [[ ${MESH_FIXTURE_SUITE_CHILD:-0} == 0 ]]; then
   MESH_FIXTURE_SUITE_CHILD=1 bash "$0" "$fixture"
   mutation_log=$(mktemp)
   trap 'rm -f "$mutation_log"' EXIT
-  for mutation in default revision removal rotation drift egress deadline generation relay-deadline killed restart; do
+  for mutation in default revision removal rotation drift egress deadline generation late-renewal downstream-qdisc relay-deadline killed restart missing-pin; do
     if MESH_FIXTURE_SUITE_CHILD=1 MESH_FIXTURE_MUTATION="$mutation" bash "$0" "$fixture" >"$mutation_log" 2>&1; then
       echo "FAILED: $mutation mutation: expected its wire assertion to fail / fixture passed" >&2
       exit 1
@@ -493,7 +493,6 @@ command_to 2 'gate 1 60000' '^OK gate '
 
 stage "default drop and required revision ahead"
 # A leaked WireGuard handshake would reach B even if B cannot reply.
-if [[ ${MESH_FIXTURE_MUTATION:-} == default ]]; then gate_applied 1 60000; fi
 assert_closed_wire default
 stage "grant requiring a newer revision blocks egress"
 command_to 1 'gate 2 60000' '^OK gate '
@@ -504,6 +503,25 @@ stage "two peers exchange encrypted overlay traffic"
 command_to 1 'gate 1 60000' '^OK gate '
 expect_ping "$a" 10.123.42.2
 expect_ping "$b" 10.123.42.1
+
+stage "mesh MTU is enforced in both directions"
+for ns in "$a" "$b"; do
+  ip -n "$ns" -o link show mesh-wg | grep -E ' mtu 1280 ' >/dev/null
+done
+ip netns exec "$a" ping -n -c1 -W1 -w1 -M 'do' -s1252 10.123.42.2 >/dev/null
+ip netns exec "$b" ping -n -c1 -W1 -w1 -M 'do' -s1252 10.123.42.1 >/dev/null
+# One byte over the mesh MTU (1253 + 28 = 1281) must be refused at the sender.
+for pair in "$a 10.123.42.2" "$b 10.123.42.1"; do
+  read -r ns address <<<"$pair"
+  if ip netns exec "$ns" ping -n -c1 -W1 -w1 -M 'do' -s1253 "$address" >"$scratch/mtu-over.log" 2>&1 ||
+    ! grep -qi 'message too long' "$scratch/mtu-over.log"; then
+    failure="expected a 1281-byte DF probe from $ns refused by the 1280-byte mesh MTU"
+    failure_command="ip netns exec $ns ping -M do -s1253 $address"
+    failure_status=0
+    failure_output="$scratch/mtu-over.log"
+    exit 1
+  fi
+done
 
 if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
   stage "ten live 5-second gate renewals preserve sessions and bidirectional flows"
@@ -622,11 +640,34 @@ capture=''
 assert_netem_released
 ip netns exec "$a" tc qdisc del dev g-in root
 
+stage "renewal stalled past the old deadline cannot release its queued datagram"
+expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+# Shorten the live grant so the stall below crosses it while the datagram waits.
+live_before=$(grep -c "^GATE_UPDATE " "$scratch/1.log" || true)
+gate_applied 1 2500
+[[ $(grep -c "^GATE_UPDATE " "$scratch/1.log") == $((live_before + 1)) ]]
+ip netns exec "$a" tc qdisc add dev g-in root netem delay 4500ms
+start_capture "$scratch/late-renewal-wire.log" "$b" uplink 7 "$wire_a and $transport_672"
+ip netns exec "$a" ping -n -c1 -W1 -w1 -s601 10.123.42.2 >/dev/null || [[ $? == 1 ]]
+assert_netem_backlog
+# The adapter's own clock says the renewal is live; it then stalls until the
+# boot clock is past the old deadline before committing the extension.
+command_to 1 'pause-renewal' '^OK pause-renewal$'
+gate_applied 1 60000
+grep -Fx 'RENEWAL_PAUSE crossed old deadline before publication' "$scratch/1.log" >/dev/null
+assert_netem_backlog
+# Publishing a later deadline under the same generation would release it.
+assert_capture late-renewal "$scratch/late-renewal-wire.log" "$capture" 0
+capture=''
+assert_netem_released
+grep -Fx 'RENEWAL_COMMIT refused expired' "$scratch/1.log" >/dev/null
+ip netns exec "$a" tc qdisc del dev g-in root
+
 stage "downstream qdisc is refused before grant opens"
 command_to 1 'close' '^OK close$'
 ip netns exec "$a" tc qdisc add dev uplink root netem delay 3000ms
 # A queued transmission after acceptance would make the release check insufficient.
-command_to 1 'reject-gate' '^OK reject-gate$'
+command_to 1 'reject-downstream' '^OK reject-downstream$'
 ip netns exec "$a" tc qdisc del dev uplink root
 command_to 1 "apply 6 2 $key_rotated 3 $key_spare" '^OK apply 6$'
 command_to 1 'path 2' '^OK path$'
@@ -671,11 +712,18 @@ pida=
 assert_closed_wire killed
 
 stage "restarted adapter stays closed through apply and path selection"
+start_capture "$scratch/restart-wire.log" "$b" uplink 6 "$wire_a"
+# Exercise traffic through startup as well as after the new endpoint is ready.
+ip netns exec "$a" ping -n -i .1 -w 4 10.123.42.2 >"$scratch/restart-probe.log" 2>&1 &
+flow_a=$!
 start "$a" 1 11
 command_to 1 "apply 7 2 $key_rotated 3 $key_spare" '^OK apply 7$'
 command_to 1 'path 2' '^OK path$'
-if [[ ${MESH_FIXTURE_MUTATION:-} == restart ]]; then gate_applied 1 60000; fi
-assert_closed_wire restart
+ip netns exec "$a" ping -n -c1 -W1 -w1 10.123.42.2 >/dev/null || [[ $? == 1 ]]
+wait "$flow_a" || [[ $? == 1 ]]
+flow_a=''
+assert_capture restart "$scratch/restart-wire.log" "$capture" 0
+capture=''
 gate_applied 1 60000
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 
@@ -684,8 +732,16 @@ pin_dir="$pins/$installation-00000000-0000-0000-0000-000000000001"
 # With both pins missing even a surviving daemon must refuse renewal and bring the boundary down.
 rm "$pin_dir/overlay-in" "$pin_dir/overlay-out"
 command_to 1 'reject-gate' '^OK reject-gate$'
-ip -n "$a" -o link show mesh-wg | awk '$0 ~ /<[^>]*[,<]UP[,>]/ {exit 1}'
-ip -n "$a" -o link show g-in | awk '$0 ~ /<[^>]*[,<]UP[,>]/ {exit 1}'
+for device in mesh-wg g-in; do
+  link=$(ip -n "$a" -o link show "$device")
+  if [[ $link =~ [\<,]UP[,\>] ]]; then
+    echo 'WIRE_ASSERT_FAIL missing-pin' >&2
+    failure="expected fenced link $device down / $link"
+    failure_command="ip -n $a -o link show $device"
+    failure_status=0
+    exit 1
+  fi
+done
 
 stage "interrupted uninstall is retryable after device removal"
 # An extra directory blocks final rmdir; a fresh process must finish cleanup without the veth.

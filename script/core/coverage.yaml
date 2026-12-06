@@ -885,6 +885,11 @@ coverage:
       - feature:linux-mesh-egress-mutation-checks
       - feature:linux-mesh-event-bounded-wire-captures
       - feature:linux-mesh-pin-integrity
+      - feature:linux-mesh-downstream-qdisc-refusal
+      - feature:linux-mesh-restart-capture-before-start
+      - feature:linux-mesh-kernel-renewal-commit
+      - feature:linux-mesh-adapter-level-wire-mutations
+      - feature:linux-mesh-overlay-mtu
     checks:
       - job: core/linux-mesh-wire
         tests:
@@ -894,6 +899,9 @@ coverage:
         tests:
           - canaveral_mesh::linux::wire::tests::renews_only_across_continuous_admission
           - canaveral_mesh::linux::wire::tests::downstream_accepts_only_one_owned_queue_free_uplink
+          - canaveral_mesh::linux::wire::tests::sets_and_reads_back_the_mesh_mtu
+          - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
+          - canaveral_mesh::linux::program::tests::paused_renewal_cannot_revive_a_queued_packet_of_an_expired_grant
   - capabilities:
       - mesh-linux-operation:LinuxAdapter.bind_relay
       - mesh-linux-operation:LinuxAdapter.receive_relay
@@ -914,6 +922,7 @@ coverage:
           - canaveral_mesh::linux::wire::tests::decodes_wireguard_dump_and_rejects_wider_native_prefix
           - canaveral_mesh::linux::program::tests::gate_program_checks_deadline_revision_epoch_generation_and_relay_permit
           - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
+          - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
 
 unhosted:
   - capability: linux-mesh-physical-suspend

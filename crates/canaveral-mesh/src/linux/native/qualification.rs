@@ -64,6 +64,11 @@ fn linux_kernel_preflight() {
                 })();
                 passed &=
                     preflight("TCX permit ordering and BPF boot-time helper", grant).is_some();
+                passed &= preflight(
+                    "BPF_PROG_RUN renewal commit reads the kernel boot clock",
+                    renewal_commit(&gate),
+                )
+                .is_some();
             }
             passed &= preflight("remove preflight BPF pins and links", gate.remove()).is_some();
         }
@@ -76,6 +81,54 @@ fn linux_kernel_preflight() {
         passed,
         "Linux kernel preflight failed. See the named checks above."
     );
+}
+
+// Runs the verifier-loaded commit program directly: an in-time renewal and a
+// shortening commit, a renewal after the boot clock passed the deadline is
+// refused with the state unchanged, and a stale expected state is refused.
+fn renewal_commit(gate: &KernelGate) -> io::Result<()> {
+    let now = || boot_time().map(|time| time.as_nanos() as u64);
+    let current = gate.state()?;
+    let next = super::super::gate::State {
+        deadline: now()? + 3_000_000_000,
+        ..current
+    };
+    if !gate.commit(current, next)? || gate.state()? != next {
+        return Err(invalid("in-time renewal was not committed"));
+    }
+    let short = super::super::gate::State {
+        deadline: now()? + 20_000_000,
+        ..next
+    };
+    if !gate.commit(next, short)? {
+        return Err(invalid("in-time shortening was refused"));
+    }
+    let limit = std::time::Instant::now() + Duration::from_secs(2);
+    while now()? < short.deadline {
+        if std::time::Instant::now() >= limit {
+            return Err(invalid("boot clock did not pass the preflight deadline"));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let late = super::super::gate::State {
+        deadline: now()? + 3_000_000_000,
+        ..short
+    };
+    if gate.commit(short, late)? || gate.state()? != short {
+        return Err(invalid("renewal after expiry revived the grant"));
+    }
+    let stale = super::super::gate::State {
+        generation: short.generation + 1,
+        ..short
+    };
+    match gate.commit(stale, late) {
+        Err(error) if error.to_string().contains("changed during renewal") => {}
+        _ => return Err(invalid("renewal from a stale state was not refused")),
+    }
+    if gate.state()? != short {
+        return Err(invalid("refused renewal changed the state"));
+    }
+    Ok(())
 }
 
 fn preflight<T>(name: &str, result: io::Result<T>) -> Option<T> {
@@ -341,6 +394,10 @@ fn linux_wire_fixture() {
                 mesh.set_gate(None).unwrap();
                 println!("OK close");
             }
+            ["pause-renewal"] => {
+                mesh.adapter.gate.pause_renewal.set(true);
+                println!("OK pause-renewal");
+            }
             ["keep-permits-on-death"] => {
                 assert_eq!(
                     std::env::var("MESH_FIXTURE_MUTATION").as_deref(),
@@ -350,7 +407,7 @@ fn linux_wire_fixture() {
                 mesh.adapter.gate.keep_permits_on_death().unwrap();
                 println!("OK keep-permits-on-death");
             }
-            ["reject-gate" | "reject-live-gate"] => {
+            ["reject-gate" | "reject-live-gate" | "reject-downstream"] => {
                 let stamp = mesh.enforced().unwrap();
                 let before = mesh.adapter.gate.state().unwrap();
                 let next = Gate {
@@ -369,9 +426,15 @@ fn linux_wire_fixture() {
                         next,
                     ));
                 }
-                let error = mesh
-                    .set_gate(Some(next))
-                    .expect_err("out-of-band Linux changes must deny admission");
+                let result = mesh.set_gate(Some(next));
+                if line == "reject-downstream" && result.is_ok() {
+                    eprintln!("WIRE_ASSERT_FAIL downstream-qdisc");
+                }
+                let error = result.expect_err("out-of-band Linux changes must deny admission");
+                if line == "reject-downstream" {
+                    assert!(matches!(&error, crate::MeshError::Adapter(error)
+                        if error.to_string().contains("mesh downstream interface uplink requires noqueue")));
+                }
                 let after = mesh.adapter.gate.state().unwrap();
                 if live {
                     println!(
