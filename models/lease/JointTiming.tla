@@ -12,7 +12,10 @@ Roster == IF view = "old" THEN Old ELSE New
    end ticks. Voter clocks have independent fixed rates and wake jumps. *)
 Clock(v) == rate[v] * time + (IF v \in stepped THEN 1 ELSE 0)
 OrdinaryWait == 7
-PromiseWait == IF Mutation = "unscaled" THEN 3 ELSE 9
+PromiseWait ==
+    CASE Mutation = "unscaled" -> 3
+      [] Mutation = "one-short" -> 8
+      [] OTHER -> 9
 Block == 2 * Cardinality(signers) >= Cardinality(Roster)
 OldExecuting == time < 3 \/ (Block /\ time < 4)
 Guarantee == ~(OldExecuting /\ loss)

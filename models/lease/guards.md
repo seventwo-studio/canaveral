@@ -61,7 +61,7 @@ Some protocol guards still lack a concrete `Guarantee` mutation. The [review led
 
 | Guard or mechanism | Evidence or why an independent mutant is not present |
 | --- | --- |
-| Committed result and scope belong to the same epoch/index | `DecisionRefinement` projects arbitrary local commit, abort and apply. The selected key is constant for one step. A wrong-key commit mutant needs adjacent indexes and exact-entry wire evidence. |
+| Committed result and scope belong to the same epoch/index | `DecisionRefinement` projects arbitrary local commit, abort and apply. `wrong-key-apply` violates retention. A wrong-key commit mutant still needs exact-entry wire evidence. |
 | Local overwrite alone does not retire the logical decision | `OverwrittenMinority` now passes projection. `forget-on-overwrite` checks physical retention. The logical-abort guard is tied to committed evidence, with full wire certification still open. |
 | Joint commit counts both lists | `JointBlocking/joint-old-only` and `JointTiming/only-old` reach `Guarantee`. Final sealing in the wire remains open. |
 | Joint reservation covers physical time on independent clocks | `JointTiming/unscaled` reaches `Guarantee`; repeated signatures and changes of clock origin require a further composition. |
@@ -92,4 +92,24 @@ count as passed guard checks.
 | Exact recovery candidate identity, genuine fencing and union snapshot currency | Recovery mutations isolate durability, exclusivity, complete survivor evidence and elapsed drain. The authenticated union and genuine physical fence are protocol inputs. Test independently that snapshot provenance matches the old epoch and committed union. |
 | Rejoin phase, one installed revocation position, and immutable admitted identity | `EpochAdmission` distinguishes the four receiver rules. Re-enrollment authority, cleanup, durable rollback resistance and real workload generation uniqueness are assumptions with named supervisor/store tests. |
 | Controller or host clock bound, watchdog scheduling, sleep counting and stop latency | Timing sweeps and mutants cover reduced domains. Hardware must validate rate, wake error, clock origin, physical stop, and progress during process failure. A false measured bound is an environmental violation rather than a controller guard. |
-| Local matching key before abort/apply and exact already-covered snapshot identity | The one-slot proof has one selected key per step, so an unrelated key cannot reach the action. The next refinement needs adjacent slots and actual duplicated snapshot responses. The adapter checks authority after fencing, not payload/index identity. |
+| Local matching key before abort/apply and exact already-covered snapshot identity | The selected-slot proof now admits unrelated-key apply attempts and checks refusal. The adapter checks authority after fencing. Actual duplicated snapshot payload/index evidence still needs an integration test. |
+
+## Iteration 7 evidence corrections
+
+- Recovery now checks the cut at self-surrender. Old activity depends on a
+  separate renewal action whose signers exclude durably pledged and truly
+  fenced voters. In `RecoveryWeakCut/ignore-cut`, enough old signers
+  remain to extend the lease and violate `Guarantee` after the drain.
+  The false-list mutant leaves a listed voter alive, and the unknown-joint
+  mutant bypasses refusal with an omitted roster. Neither changes the
+  definition of physical execution. The on-wire roster certificate is open.
+- `DecisionRefinement/wrong-key-apply` violates `Persistence` when an apply
+  at an unrelated key releases the selected pin. Exact matching-prefix
+  acknowledgements remain assumptions in this local abstraction.
+- `RetryLaterIndex` checks abort, renewal and a later replacement while the
+  first voter's pin persists. `UnsealedFinal` witnesses a missing seal
+  refusal and stores from a new-only quorum. No final activation path is
+  implemented, so a mutant of wire seal verification cannot be claimed.
+- One-short diagnostics pass both promise clocks. Unscaled holds fail.
+  The chosen bound is sufficient at this resolution and has no demonstrated
+  tightness. Reducing the real bound is outside the checked contract.

@@ -18,7 +18,9 @@ Issue ==
     /\ issued' = s.controller /\ UNCHANGED s
 
 Hold ==
-    IF Mutation = "unscaled-promise" THEN D + S ELSE Timing!Wait
+    CASE Mutation = "unscaled-promise" -> D + S
+      [] Mutation = "one-short" -> Timing!Wait - 1
+      [] OTHER -> Timing!Wait
 
 StoreAndAuthorise(h) ==
     /\ h \in Hosts \ {s.original} /\ s.owner = s.original

@@ -86,6 +86,7 @@ proofs() {
     check KernelRun ReservationKernel none NoPendingMembership NoPendingMembership
     check StoreRefinement StoreRefinement none pass
     check DecisionRefinement DecisionRefinement none pass
+    check DecisionRefinement DecisionRefinement wrong-key-apply Persistence
     check AdapterAdmission AdapterAdmission none pass
     check AdapterAdmission AdapterAdmission serialize-probe IndependentProgress
     check AdapterAdmission AdapterAdmission write-held Exclusion
@@ -100,6 +101,7 @@ proofs() {
     check JointTiming JointTiming none pass
     check JointTiming JointTiming unscaled Guarantee
     check JointTiming JointTiming only-old Guarantee
+    check JointTiming JointTiming one-short pass
     for mutation in reserve-over-pin timed-pin store-over-reserve unsealed insufficient-blockers \
         no-seal early-append expire-support old-only untagged carry-starts; do
         check KernelInduction ReservationKernel "$mutation" Inv
@@ -121,6 +123,8 @@ proofs() {
         check "$name" RecoveryProof none pass
     done
     check RecoveryJointRun RecoveryProof none NoJointStart NoJointStart
+    check RecoveryWeakCut RecoveryProof none pass
+    check RecoveryWeakCut RecoveryProof ignore-cut Guarantee
     for mutation in repeat-surrender forget-surrender missing-reply skip-recovery-wait joint-recovery false-list; do
         check RecoveryProofSafety RecoveryProof "$mutation" Guarantee
     done
@@ -128,6 +132,7 @@ proofs() {
         check "$name" PromiseTiming none pass
     done
     check PromiseTimingSafety PromiseTiming unscaled-promise Guarantee
+    check PromiseTimingSafety PromiseTiming one-short pass
     check PromiseTimingRun PromiseTiming none NoRelease NoRelease
 
     for name in TimingWide4 TimingReal4; do
@@ -164,6 +169,12 @@ regressions() {
     check JointAbort RaftLease none NoJointAbort NoJointAbort
     check JointBlocking RaftLease none pass
     check JointBlocking RaftLease joint-old-only Guarantee
+    for name in JointBlockingProjection RetryLaterIndex UnsealedFinal JointLeaderLoss; do
+        check "$name" RaftLease none pass
+    done
+    check RetryLaterIndex RaftLease none NoRetryAfterAbort NoRetryAfterAbort
+    check UnsealedFinal RaftLease none NoUnsealedFinalAttempt NoUnsealedFinalAttempt
+    check JointLeaderLoss RaftLease none NoReplaced NoReplaced
     check TargetPin RaftLease none NoUnrelatedCarry NoUnrelatedCarry
     check TargetPin RaftLease global-pin pass NoUnrelatedCarry
     check TargetPin RaftLease none NoTargetStopped NoTargetStopped
@@ -212,6 +223,7 @@ case "${1:-fast}" in
     full)
         run_suite positive
         check RaftProjectionFree RaftLease none pass
+        check RaftProjectionPair RaftLease none pass
         ;;
     mutations|witnesses) run_suite "$1" ;;
     one)

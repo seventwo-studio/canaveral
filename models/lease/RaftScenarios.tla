@@ -106,4 +106,28 @@ JointBlocking ==
     A("view",1,4) \o A("hear-view",1,4) \o T \o PromiseFor(3,4) \o
     Ticks2 \o A("loss",1,0) \o Replicate(1,2) \o O("commit",1,0) \o
     O("apply",1,0) \o O("start",0,0)
+
+RetryLaterIndex ==
+    A("barrier",1,0) \o Replicate(1,2) \o A("commit",1,0) \o
+    A("apply",1,0) \o Replicate(1,2) \o A("apply",2,0) \o Replicate(1,3) \o
+    VoteFor(2,1) \o T \o PromiseFor(1,4) \o PromiseFor(3,4) \o Ticks2 \o
+    A("loss",2,0) \o VoteFor(1,3) \o A("barrier",1,0) \o Replicate(1,3) \o
+    A("commit",1,0) \o A("apply",1,0) \o
+    A("heartbeat",1,0) \o A("request",1,0) \o A("grant-entry",1,0) \o
+    Replicate(1,3) \o A("commit",1,0) \o A("apply",1,0) \o A("grant",1,0) \o
+    Ticks3 \o A("loss",1,0) \o Replicate(1,3) \o
+    A("commit",1,0) \o A("apply",1,0) \o A("start",0,0)
+
+UnsealedFinal ==
+    T \o PromiseFor(2,5) \o PromiseFor(3,5) \o Ticks2 \o A("loss",1,0) \o
+    VoteFor(3,2) \o A("joint",3,0) \o Replicate(3,2) \o Replicate(3,4) \o
+    A("commit",3,0) \o A("apply",3,0) \o Replicate(3,1) \o A("apply",1,0) \o
+    A("final-refused",3,5) \o T \o PromiseFor(1,5) \o PromiseFor(2,5) \o
+    Ticks2 \o A("loss",3,0) \o Replicate(3,4) \o O("commit",3,0)
+
+JointLeaderLoss ==
+    A("joint",1,0) \o Replicate(1,2) \o Replicate(1,3) \o A("commit",1,0) \o
+    A("apply",1,0) \o Replicate(1,2) \o A("apply",2,0) \o
+    VoteFor(2,3) \o Ticks3 \o A("loss",2,0) \o Replicate(2,3) \o
+    A("commit",2,0) \o A("apply",2,0) \o A("start",0,0)
 =============================================================================

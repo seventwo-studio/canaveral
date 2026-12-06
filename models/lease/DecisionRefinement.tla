@@ -1,12 +1,13 @@
 -------------------------- MODULE DecisionRefinement ------------------------
 EXTENDS Integers, FiniteSets, LossPins
 CONSTANTS Old, New, Mutation
-VARIABLES base, key, outcome, applied, retained, lossMatches, conflictMatches, checking
+VARIABLES base, outcome, applied, retained, lossMatches, conflictMatches, checking
 
-vars == <<base,key,outcome,applied,retained,lossMatches,conflictMatches,checking>>
+vars == <<base,outcome,applied,retained,lossMatches,conflictMatches,checking>>
 KernelState == INSTANCE ReservationKernel WITH s <- base
 Members == Old \cup New
 Keys == (1..2) \X (1..2)
+SelectedKey == <<1,1>>
 Stage == SlotStage(base.stage # "open",outcome,applied # {})
 
 Projected ==
@@ -20,7 +21,6 @@ Kernel == INSTANCE ReservationKernel WITH s <- Projected
    physical pin after the kernel retires the logical decision. *)
 Init ==
     /\ KernelState!InvStates
-    /\ key \in Keys
     /\ outcome = CASE base.stage = "aborted" -> "conflict"
                     [] base.stage \in {"chosen","applied"} -> "loss"
                     [] OTHER -> "pending"
@@ -40,24 +40,25 @@ CommitLoss ==
     /\ \A view \in KernelState!Scopes(base.phase):
            MajorityOf(lossMatches[view],KernelState!Members(view))
     /\ outcome' = "loss"
-    /\ UNCHANGED <<base,key,applied,retained,lossMatches,conflictMatches>>
+    /\ UNCHANGED <<base,applied,retained,lossMatches,conflictMatches>>
 
 CommitConflict ==
     /\ Stage = "pending"
     /\ IF base.phase = "new" THEN MajorityOf(conflictMatches,New)
        ELSE CommitQuorum(conflictMatches,Old,New,base.phase = "joint")
     /\ outcome' = "conflict"
-    /\ UNCHANGED <<base,key,applied,retained,lossMatches,conflictMatches>>
+    /\ UNCHANGED <<base,applied,retained,lossMatches,conflictMatches>>
 
 ApplyAt(v,position) ==
-    /\ outcome # "pending" /\ position = key /\ v \notin applied
-    /\ applied' = applied \cup {v}
+    /\ outcome # "pending" /\ v \notin applied
+    /\ position = SelectedKey \/ Mutation = "wrong-key-apply"
+    /\ applied' = IF position = SelectedKey THEN applied \cup {v} ELSE applied
     /\ retained' = retained \ {v}
-    /\ UNCHANGED <<base,key,outcome,lossMatches,conflictMatches>>
+    /\ UNCHANGED <<base,outcome,lossMatches,conflictMatches>>
 
 Next ==
     /\ checking
-    /\ CommitLoss \/ CommitConflict \/ (\E v \in Members: ApplyAt(v,key))
+    /\ CommitLoss \/ CommitConflict \/ (\E v \in Members, position \in Keys: ApplyAt(v,position))
     /\ checking' = FALSE
 
 Spec == Init /\ [][Next]_vars

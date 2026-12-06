@@ -126,6 +126,17 @@ AppendAndStore(view,v) ==
     /\ s' = [s EXCEPT !.stage = "pending",
                        !.stored[view] = @ \cup {v}, !.pin[view] = @ \cup {v}]
 
+(* A joint replica can attest to the same entry in both lists in
+   one durable write. The two scoped exclusions hold independently. *)
+StoreJoint(v) ==
+    LET fresh == {view \in Views: v \in Members(view) \ s.stored[view]} IN
+    /\ s.phase = "joint" /\ fresh # {}
+    /\ s.stage = "pending" \/ MayAppendLoss
+    /\ \A view \in fresh: MayStoreLoss(view,v)
+    /\ s' = [s EXCEPT !.stage = "pending",
+                       !.stored = [view \in Views |-> s.stored[view] \cup (IF view \in fresh THEN {v} ELSE {})],
+                       !.pin = [view \in Views |-> s.pin[view] \cup (IF view \in fresh THEN {v} ELSE {})]]
+
 (* Losing a local copy does not revoke a historical acknowledgement.
    This action exists only for variants that incorrectly release here. *)
 LosePin(view,v) ==
@@ -158,9 +169,22 @@ Next ==
           Reserve(view,v) \/ Expire(view,v) \/ StoreLoss(view,v) \/
           AppendAndStore(view,v) \/ LosePin(view,v)
     \/ \E view \in Views: \E vs \in SUBSET Members(view): Carry(view,vs)
+    \/ \E v \in Old \cup New: StoreJoint(v)
     \/ \E v \in Old: Seal(v)
     \/ EndCarry \/ OrdinaryStopped \/ RenewOrdinary \/ EnterJoint \/ EnterNew
     \/ AppendLoss \/ ChooseLoss \/ ApplyLoss \/ ApplyAbort \/ StartReplacement
+
+(* One wire tick can expire several reservations plus physical authority.
+   This relation is a batch of expiry operations only: retire the expired
+   physical certificate first, then each unsupported reservation. *)
+ExpiryBatch ==
+    /\ \A view \in Views: s'.reserve[view] \subseteq s.reserve[view]
+    /\ s'.ordinary => s.ordinary
+    /\ s'.certificate \in {s.certificate,NoCertificate}
+    /\ s'.certificate \in Certificates(s.phase,s'.reserve)
+    /\ s'.live = (s.live /\ (s'.ordinary \/ s'.certificate # NoCertificate))
+    /\ s' = [s EXCEPT !.reserve = s'.reserve, !.ordinary = s'.ordinary,
+                       !.certificate = s'.certificate, !.live = s'.live]
 
 Init == ProtocolInit /\ checking = FALSE
 Run == Init /\ [][Next /\ UNCHANGED checking]_<<s,checking>>
