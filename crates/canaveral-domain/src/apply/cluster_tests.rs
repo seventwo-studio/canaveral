@@ -2904,7 +2904,7 @@ fn scheduler_quota_is_separate_from_node_actions() {
     let (mut tx, _) = fixture();
     let actor = Actor::Node(CONTROL);
     tx.put(
-        RecordKey::ReceiptCount(ReceiptPrincipal::Scheduler(CONTROL)),
+        RecordKey::ReceiptCount(ReceiptBudget::Scheduler(CONTROL)),
         Record::ReceiptCount(super::maintenance::SCHEDULER_RECEIPT_QUOTA),
     )
     .unwrap();

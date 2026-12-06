@@ -346,6 +346,27 @@ fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Dec
     Ok(())
 }
 
+pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutation) -> Decision<()> {
+    use Mutation::*;
+    match mutation {
+        PermitPermanentReport { .. }
+        | FencePermanentExecution { .. }
+        | ConfirmPermanentRemoval { .. } => scheduler_control(reader, identity),
+        ReportPermanent { .. } => {
+            let Identity::Node(actor) = identity else {
+                return Err(ErrorCode::PermanentReportAuthority.into());
+            };
+            mutation::current_node(reader, actor)
+                .map(|_| ())
+                .map_err(|error| match error {
+                    Failure::Rejected(_) => Failure::Rejected(ErrorCode::PermanentReportAuthority),
+                    other => other,
+                })
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn prepare(
     reader: &impl Reader,
     identity: Identity,
@@ -420,6 +441,22 @@ pub(super) fn prepare(
         redact_write(&mut plan, identity);
         return Ok(plan);
     }
+    // A different host must get the same refusal for a missing object.
+    let report_authority = match (&command.mutation, identity) {
+        (ReportPermanent { report, .. }, Identity::Node(actor)) => {
+            if report.state != ReplicaState::Stopped {
+                active_host(reader, actor)?;
+            }
+            let Some(permit) = report_permit(reader, object, report.replica)? else {
+                return Err(ErrorCode::PermanentReportAuthority.into());
+            };
+            if permit.node != actor || permit.id != report.permit_id {
+                return Err(ErrorCode::PermanentReportAuthority.into());
+            }
+            Some((actor, permit))
+        }
+        _ => None,
+    };
     let mut value = row(reader, object)?;
     if matches!(
         command.mutation,
@@ -487,7 +524,6 @@ pub(super) fn prepare(
             node,
             ..
         } => {
-            scheduler_control(reader, identity)?;
             if value.state != PermanentState::Desired
                 || *generation != value.generation
                 || *replica >= value.spec.replica_count()
@@ -533,24 +569,8 @@ pub(super) fn prepare(
             return Ok(plan);
         }
         ReportPermanent { report, .. } => {
-            let Identity::Node(actor) = identity else {
-                return Err(ErrorCode::PermanentReportAuthority.into());
-            };
+            let (actor, permit) = report_authority.ok_or(StoreError::Corrupt)?;
             let stopped = report.state == ReplicaState::Stopped;
-            if stopped {
-                mutation::current_node(reader, actor).map_err(|error| match error {
-                    Failure::Rejected(_) => Failure::Rejected(ErrorCode::PermanentReportAuthority),
-                    other => other,
-                })?;
-            } else {
-                active_host(reader, actor)?;
-            }
-            let Some(permit) = report_permit(reader, object, report.replica)? else {
-                return Err(ErrorCode::PermanentReportAuthority.into());
-            };
-            if permit.node != actor || permit.id != report.permit_id {
-                return Err(ErrorCode::PermanentReportAuthority.into());
-            }
             if report.generation != permit.generation
                 || report.replica >= value.spec.replica_count()
                 || !(1..=MAX_API_INTEGER).contains(&report.sequence)
@@ -602,7 +622,6 @@ pub(super) fn prepare(
         FencePermanentExecution {
             replica, permit_id, ..
         } => {
-            scheduler_control(reader, identity)?;
             let permit = report_permit(reader, object, *replica)?
                 .ok_or(ErrorCode::PermanentReportAuthority)?;
             if permit.id != *permit_id {
@@ -615,7 +634,6 @@ pub(super) fn prepare(
             return Ok(plan);
         }
         ConfirmPermanentRemoval { .. } => {
-            scheduler_control(reader, identity)?;
             if value.state != PermanentState::Deleting {
                 return Err(ErrorCode::PermanentBusy.into());
             }

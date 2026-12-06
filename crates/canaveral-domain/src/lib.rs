@@ -16,8 +16,8 @@ mod wire;
 
 pub use apply::{
     apply, read_view, scan_changes, validate_setup_note, Maintenance, PruneTarget, Reader,
-    ReceiptKey, ReceiptPrincipal, Record, RecordKey, SetupRecord, Transaction, PRUNE_LIMIT,
-    RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    ReceiptBudget, ReceiptKey, ReceiptPrincipal, Record, RecordKey, SetupRecord, Transaction,
+    PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 pub use authorization::*;
 pub use cluster::*;

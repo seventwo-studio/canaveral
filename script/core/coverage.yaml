@@ -1487,3 +1487,27 @@ coverage:
           - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
           - contract_lint::permanent_additive_responses_and_architecture_principle
           - canaverald-bin::cli::permanent::tests::cli_requires_resource_id_and_validates_known_response_types
+
+  - capabilities:
+      - feature:permanent-budget-independent-operation-identity
+      - feature:permanent-terminal-progress-at-capacity
+      - feature:permanent-internal-target-privacy
+      - feature:permanent-same-incarnation-permit-replacement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_receipt_conflicts_ignore_every_pair_of_accounting_classes
+          - canaveral_domain::apply::cluster_tests::permanent_tests::ready_and_stopped_share_operation_identity_in_both_directions
+          - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
+          - canaveral_domain::apply::cluster_tests::permanent_tests::internal_permanent_commands_refuse_authority_before_existence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::same_host_replacement_rejects_stale_reports_and_foreign_stop_evidence
+
+  - capabilities:
+      - feature:permanent-cli-future-response-fields
+      - feature:permanent-cli-future-intent-preservation
+      - feature:permanent-cli-conflict-etag
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
+          - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag

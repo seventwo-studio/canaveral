@@ -1481,12 +1481,20 @@ fn routine_observations_leave_receipts_for_stop_and_release_needs_unassign() {
             seq + 3,
         ));
     }
-    // Saturate the observation lane without creating 60,000 fixture rows.
-    tx.put(
-        RecordKey::ReceiptCount(ReceiptPrincipal::SchedulerObservation(HOST)),
-        Record::ReceiptCount(maintenance::SCHEDULER_RECEIPT_QUOTA),
-    )
-    .unwrap();
+    // Saturate every metered node budget without creating 60,000 fixture rows.
+    for node in [HOST, CONTROL] {
+        for budget in [
+            ReceiptBudget::Ordinary(ReceiptPrincipal::Node(node)),
+            ReceiptBudget::Scheduler(node),
+            ReceiptBudget::Observation(node),
+        ] {
+            tx.put(
+                RecordKey::ReceiptCount(budget),
+                Record::ReceiptCount(maintenance::quota(budget).unwrap()),
+            )
+            .unwrap();
+        }
+    }
     assert_eq!(
         observe(&mut tx, vm, grant, 0, 257, ReplicaState::Ready, 269),
         Applied::Rejected(ErrorCode::ReceiptQuotaExceeded)
@@ -1508,6 +1516,22 @@ fn routine_observations_leave_receipts_for_stop_and_release_needs_unassign() {
             Some(258),
             Mutation::DeletePermanent { object: vm },
         ),
+    );
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                270,
+                None,
+                Mutation::FencePermanentExecution {
+                    object: vm,
+                    replica: 0,
+                    permit_id: grant.id,
+                },
+            ),
+        ),
+        Applied::Empty
     );
     let confirm = |tx: &mut MemoryTransaction, op| {
         run(
@@ -1536,6 +1560,12 @@ fn routine_observations_leave_receipts_for_stop_and_release_needs_unassign() {
                 workload_id,
             },
         ),
+    );
+    assert_eq!(maintenance::quota(ReceiptBudget::Terminal), None);
+    assert_eq!(
+        tx.get(&RecordKey::ReceiptCount(ReceiptBudget::Terminal))
+            .unwrap(),
+        None
     );
     assert_eq!(confirm(&mut tx, 264), Applied::Empty);
 }
@@ -2038,4 +2068,304 @@ fn fenced_scale_down_clears_the_retired_replica_and_its_uncertainty() {
         .conditions
         .iter()
         .any(|condition| condition.kind == PermanentConditionType::HostUncertain));
+}
+
+#[test]
+fn same_host_replacement_rejects_stale_reports_and_foreign_stop_evidence() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let route = object(project, PermanentKind::Route, 1010);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    );
+    let first = permit(&mut tx, route, HOST, 0, 1, 2);
+    let stopped = resource_reply(observe(
+        &mut tx,
+        route,
+        first,
+        0,
+        1,
+        ReplicaState::Stopped,
+        3,
+    ));
+    let second = permit(&mut tx, route, HOST, 0, 1, 4);
+    assert_ne!(first.id, second.id);
+    assert_eq!(
+        observe(&mut tx, route, first, 0, 2, ReplicaState::Stopped, 5),
+        Applied::Rejected(ErrorCode::PermanentReportAuthority)
+    );
+    let View::Resource(Resource::Permanent(mut current)) =
+        read_resource(&tx, owner, route).unwrap()
+    else {
+        panic!("route missing");
+    };
+    // Inject persisted evidence independently of replacement's observation clearing.
+    current.observed = stopped.observed;
+    tx.put(
+        RecordKey::Subject(Subject::Object(route)),
+        Record::Resource(Resource::Permanent(current.clone())),
+    )
+    .unwrap();
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            6,
+            Some(current.version),
+            Mutation::DeletePermanent { object: route },
+        ),
+    ));
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                7,
+                None,
+                Mutation::ConfirmPermanentRemoval { object: route }
+            )
+        ),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+}
+
+#[test]
+fn internal_permanent_commands_refuse_authority_before_existence() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let existing = object(project, PermanentKind::Route, 1011);
+    let missing = object(project, PermanentKind::Route, 1012);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                existing,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    );
+    let permit = permit(&mut tx, existing, HOST, 0, 1, 2);
+    let report = |state| ReplicaReport {
+        permit_id: permit.id,
+        replica: 0,
+        sequence: 1,
+        generation: 1,
+        state,
+        exits: 0,
+        restarts: 0,
+        stop_evidence: (state == ReplicaState::Stopped).then_some(StopEvidence::AbsenceConfirmed),
+    };
+    for object in [existing, missing] {
+        for (index, mutation) in [
+            Mutation::PermitPermanentReport {
+                object,
+                replica: 0,
+                generation: 1,
+                node: HOST,
+            },
+            Mutation::FencePermanentExecution {
+                object,
+                replica: 0,
+                permit_id: permit.id,
+            },
+            Mutation::ConfirmPermanentRemoval { object },
+            Mutation::ReportPermanent {
+                object,
+                report: report(ReplicaState::Ready),
+            },
+            Mutation::ReportPermanent {
+                object,
+                report: report(ReplicaState::Stopped),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let code = if index < 3 {
+                ErrorCode::Unauthenticated
+            } else {
+                ErrorCode::PermanentReportAuthority
+            };
+            assert_eq!(
+                run(
+                    &mut tx,
+                    command(Actor::Anonymous, 10 + index as u64, None, mutation.clone())
+                ),
+                Applied::Rejected(code)
+            );
+            let code = if index < 3 {
+                ErrorCode::Forbidden
+            } else {
+                ErrorCode::PermanentReportAuthority
+            };
+            assert_eq!(
+                run(
+                    &mut tx,
+                    command(Actor::Node(SECOND), 20 + index as u64, None, mutation)
+                ),
+                Applied::Rejected(code)
+            );
+        }
+    }
+}
+
+#[test]
+fn ready_and_stopped_share_operation_identity_in_both_directions() {
+    for state in [ReplicaState::Ready, ReplicaState::Stopped] {
+        let (mut tx, _, owner, project) = fixture_with_project();
+        route_hosts(&mut tx);
+        let route = object(project, PermanentKind::Route, 1013);
+        run(
+            &mut tx,
+            command(
+                owner,
+                1,
+                None,
+                create(
+                    route,
+                    spec(PermanentKind::Route, 0),
+                    PermanentManager::Direct,
+                ),
+            ),
+        );
+        let permit = permit(&mut tx, route, HOST, 0, 1, 2);
+        let first = observe(&mut tx, route, permit, 0, 1, state, 3);
+        resource_reply(first.clone());
+        let next = if state == ReplicaState::Ready {
+            ReplicaState::Stopped
+        } else {
+            ReplicaState::Ready
+        };
+        let mut changed = command(
+            Actor::Node(HOST),
+            4,
+            None,
+            Mutation::ReportPermanent {
+                object: route,
+                report: ReplicaReport {
+                    permit_id: permit.id,
+                    replica: 0,
+                    sequence: 2,
+                    generation: 1,
+                    state: next,
+                    exits: 0,
+                    restarts: 0,
+                    stop_evidence: (next == ReplicaState::Stopped)
+                        .then_some(StopEvidence::AbsenceConfirmed),
+                },
+            },
+        );
+        changed.operation.as_mut().unwrap().id = id(3);
+        assert_eq!(
+            run(&mut tx, changed),
+            Applied::Rejected(ErrorCode::OperationConflict)
+        );
+        assert_eq!(observe(&mut tx, route, permit, 0, 1, state, 3), first);
+    }
+}
+
+#[test]
+fn node_receipt_conflicts_ignore_every_pair_of_accounting_classes() {
+    let principal = ReceiptPrincipal::Node(CONTROL);
+    let rows = |route| {
+        let report = |state| Mutation::ReportPermanent {
+            object: route,
+            report: ReplicaReport {
+                permit_id: 1,
+                replica: 0,
+                sequence: 1,
+                generation: 1,
+                state,
+                exits: 0,
+                restarts: 0,
+                stop_evidence: None,
+            },
+        };
+        [
+            (
+                ReceiptBudget::Ordinary(principal),
+                Mutation::RotateNodeIdentity {
+                    node: CONTROL,
+                    identity: node_fixture_identity(CONTROL),
+                },
+            ),
+            (
+                ReceiptBudget::Scheduler(CONTROL),
+                Mutation::PermitPermanentReport {
+                    object: route,
+                    replica: 0,
+                    generation: 1,
+                    node: CONTROL,
+                },
+            ),
+            (
+                ReceiptBudget::Observation(CONTROL),
+                report(ReplicaState::Ready),
+            ),
+            (ReceiptBudget::Terminal, report(ReplicaState::Stopped)),
+        ]
+    };
+    let route = object(fixture_with_project().3, PermanentKind::Route, 1014);
+    for (incoming, mutation) in rows(route) {
+        for (prior, _) in rows(route) {
+            if prior == incoming {
+                continue;
+            }
+            let (mut tx, _, _, _) = fixture_with_project();
+            assert_eq!(receipt_budget(principal, &mutation), incoming);
+            let caller = command(Actor::Node(CONTROL), 2, None, mutation.clone());
+            let access = mutation_access(&mutation).unwrap_or_else(|_| panic!("missing scope"));
+            // Ready and Stopped exercise a shared scope directly. Seed the
+            // other pairings under one scope to test accounting independence.
+            let key = ReceiptKey {
+                principal,
+                method: access.method.unwrap().into(),
+                path: access.path,
+                operation_id: caller.operation.as_ref().unwrap().id,
+            };
+            tx.put(
+                RecordKey::Receipt(key.clone()),
+                Record::Receipt {
+                    at: AT,
+                    fingerprint: Fingerprint::of(b"previous intent"),
+                    outcome: Applied::Empty.into(),
+                },
+            )
+            .unwrap();
+            if maintenance::quota(prior).is_some() {
+                tx.put(RecordKey::ReceiptCount(prior), Record::ReceiptCount(1))
+                    .unwrap();
+            }
+            maintenance::schedule(
+                &mut tx,
+                vec![PruneTarget::Receipt {
+                    key: key.clone(),
+                    budget: prior,
+                }],
+                AT,
+            )
+            .unwrap();
+            assert_eq!(
+                run(&mut tx, caller),
+                Applied::Rejected(ErrorCode::OperationConflict)
+            );
+            maintenance::advance(&mut tx, AT + maintenance::RECEIPT_REPLAY_WINDOW).unwrap();
+            assert!(tx.get(&RecordKey::Receipt(key)).unwrap().is_none());
+            assert_eq!(maintenance::count(&tx, prior).unwrap(), 0);
+        }
+    }
 }

@@ -303,4 +303,184 @@ mod tests {
             Err(Failure::Network)
         ));
     }
+
+    fn response_fixture(workload: Value) -> Value {
+        let id = Uuid::from_u128(1);
+        json!({
+            "id": id, "project":{"organisationId":id,"projectId":id},
+            "version":1,"generation":1,"state":"desired",
+            "managedBy":{"kind":"stack","id":id},"drift":{"kind":"direct"},
+            "observed":[{"permitId":1,"replica":0,"generation":1,"sequence":1,
+                "state":"ready","exits":0,"restarts":0,"stopEvidence":null}],
+            "conditions":[{"type":"not_ready","reason":"replica_unready","message":"pending","choices":["retry"]}],
+            "spec":{"schemaVersion":1,"name":"fixture","workload":workload},
+        })
+    }
+
+    fn vm_fixture(boot: Value) -> Value {
+        let reference = json!({"id":Uuid::from_u128(2)});
+        json!({"kind":"vm","config":{"architecture":"aarch64",
+            "resources":canaveral_domain::Resources::default(),"boot":boot,
+            "volumes":[reference],"secrets":[reference]}})
+    }
+
+    fn add_field_at_each_level(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                for value in object.values_mut() {
+                    add_field_at_each_level(value);
+                }
+                object.insert("firmwareVersion".into(), json!("future"));
+            }
+            Value::Array(values) => values.iter_mut().for_each(add_field_at_each_level),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn all_permanent_cli_responses_accept_additive_fields_at_each_level() {
+        let reference = json!({"id":Uuid::from_u128(2)});
+        let service = json!({"kind":"service","config":{"architecture":"aarch64","replicas":1,
+            "containers":[{"name":"web","image":reference,"resources":canaveral_domain::Resources::default(),
+                "ports":[{"name":"http","port":8080}],"healthCheck":{"port":"http","intervalSeconds":10,
+                "timeoutSeconds":1,"failureThreshold":3},"restartPolicy":"on_failure",
+                "volumes":[reference],"secrets":[reference]}]}});
+        let route = |listener, backend| {
+            json!({"kind":"route","config":{
+            "listener":listener,"backend":backend,"audience":"mesh_only"}})
+        };
+        for (kind, workload, known_field) in [
+            (
+                Kind::Vm,
+                vm_fixture(json!({"platform":"linux","image":reference})),
+                "/boot/image/id",
+            ),
+            (
+                Kind::Vm,
+                vm_fixture(json!({"platform":"macos","image":reference})),
+                "/boot/image/id",
+            ),
+            (
+                Kind::Vm,
+                vm_fixture(
+                    json!({"platform":"windows","installMedia":reference,"uefi":true,"vtpm":true}),
+                ),
+                "/boot/uefi",
+            ),
+            (
+                Kind::Service,
+                service,
+                "/containers/0/healthCheck/timeoutSeconds",
+            ),
+            (
+                Kind::Route,
+                route(
+                    json!({"kind":"https","hostname":"example.test"}),
+                    json!({"kind":"service","serviceId":Uuid::from_u128(3),"port":"http"}),
+                ),
+                "/backend/serviceId",
+            ),
+            (
+                Kind::Route,
+                route(
+                    json!({"kind":"tcp","port":80}),
+                    json!({"kind":"environment","requestId":Uuid::from_u128(3),"port":80}),
+                ),
+                "/backend/port",
+            ),
+        ] {
+            let mut resource = response_fixture(workload);
+            add_field_at_each_level(&mut resource);
+            assert!(validate_response(&resource, kind, false).is_ok());
+            let mut page = json!({"items":[resource],"nextCursor":null,"watchCursor":"0"});
+            page["future"] = json!(true);
+            assert!(validate_response(&page, kind, true).is_ok());
+            assert!(PermanentSpec::decode_write(resource["spec"].clone()).is_err());
+            *resource
+                .pointer_mut(&format!("/spec/workload/config{known_field}"))
+                .unwrap() = json!({});
+            assert!(matches!(
+                validate_response(&resource, kind, false),
+                Err(Failure::Network)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+        let id = Uuid::from_u128(1);
+        let path = format!("/api/v1/organisations/{id}/projects/{id}/vms/{id}");
+        let mut fixture =
+            response_fixture(vm_fixture(json!({"platform":"linux","image":{"id":id}})));
+        add_field_at_each_level(&mut fixture);
+        let shown = fixture.clone();
+        let routes = Router::new().route(
+            &path,
+            get(move || async { Json(shown) }).patch(
+                move |headers: HeaderMap, Json(patch): Json<Value>| async move {
+                    assert_eq!(patch, json!({"spec":{"name":"edited"}}));
+                    if headers["if-match"] != "\"1\"" {
+                        return (
+                            StatusCode::PRECONDITION_FAILED,
+                            [("etag", "\"2\"")],
+                            Json(json!({"code":"version_conflict"})),
+                        );
+                    }
+                    let mut after = fixture;
+                    after["spec"]["name"] = patch["spec"]["name"].clone();
+                    after["version"] = json!(2);
+                    (StatusCode::OK, [("etag", "\"2\"")], Json(after))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown, stopping) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, routes)
+                .with_graceful_shutdown(async {
+                    let _ = stopping.await;
+                })
+                .await
+                .unwrap();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let api = Api::open(
+            format!("http://{address}").parse().unwrap(),
+            directory.path().join("session"),
+            None,
+            None,
+        )
+        .unwrap();
+        let token = canaveral_domain::CredentialKind::Session
+            .generate()
+            .unwrap();
+        api.save_session(&token).unwrap();
+        let before = Command::Show { id }
+            .run(&api, id, id, Kind::Vm)
+            .await
+            .unwrap();
+        let spec = directory.path().join("edit.json");
+        std::fs::write(&spec, r#"{"name":"edited"}"#).unwrap();
+        let edit = |version| Command::Edit {
+            id,
+            version,
+            spec: spec.clone(),
+        };
+        let after = edit(1).run(&api, id, id, Kind::Vm).await.unwrap();
+        assert_eq!(after["spec"]["name"], "edited");
+        assert_eq!(before["spec"]["workload"], after["spec"]["workload"]);
+        let failure = edit(0).run(&api, id, id, Kind::Vm).await.unwrap_err();
+        assert_eq!(failure.exit_code(), 5);
+        assert_eq!(failure.json()["code"], "version_conflict");
+        assert_eq!(failure.json()["etag"], "\"2\"");
+        assert!(failure.to_string().ends_with(r#"Current ETag: "2""#));
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
 }

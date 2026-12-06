@@ -70,8 +70,7 @@ pub struct SecretRef {
 #[serde(
     tag = "platform",
     rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
+    rename_all_fields = "camelCase"
 )]
 pub enum VmBoot {
     Linux {
@@ -153,8 +152,7 @@ pub enum RouteListener {
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
+    rename_all_fields = "camelCase"
 )]
 pub enum RouteBackend {
     Service { service_id: Uuid, port: String },
@@ -178,12 +176,7 @@ pub struct RouteSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    content = "config",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[serde(tag = "kind", content = "config", rename_all = "snake_case")]
 pub enum PermanentConfig {
     Vm(VmSpec),
     Service(ServiceSpec),

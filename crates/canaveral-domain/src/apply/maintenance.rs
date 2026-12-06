@@ -6,16 +6,13 @@ pub const PRUNE_LIMIT: usize = 32;
 pub const SCHEDULER_RECEIPT_WINDOW: Timestamp = 5 * 60;
 pub const SCHEDULER_RECEIPT_QUOTA: u16 = 60_000;
 
-pub(super) fn quota(principal: ReceiptPrincipal) -> u16 {
-    if matches!(
-        principal,
-        ReceiptPrincipal::Scheduler(_)
-            | ReceiptPrincipal::SchedulerTerminal(_)
-            | ReceiptPrincipal::SchedulerObservation(_)
-    ) {
-        SCHEDULER_RECEIPT_QUOTA
-    } else {
-        RECEIPT_QUOTA
+pub(super) fn quota(budget: ReceiptBudget) -> Option<u16> {
+    match budget {
+        ReceiptBudget::Ordinary(_) => Some(RECEIPT_QUOTA),
+        ReceiptBudget::Scheduler(_) | ReceiptBudget::Observation(_) => {
+            Some(SCHEDULER_RECEIPT_QUOTA)
+        }
+        ReceiptBudget::Terminal => None,
     }
 }
 
@@ -28,6 +25,7 @@ pub(super) fn quota(principal: ReceiptPrincipal) -> u16 {
 pub enum PruneTarget {
     Receipt {
         key: ReceiptKey,
+        budget: ReceiptBudget,
     },
     Session {
         verifier: Verifier,
@@ -51,8 +49,8 @@ pub(super) fn clock(reader: &impl Reader) -> StorageResult<Maintenance> {
     queue_state(reader, &RecordKey::Maintenance)
 }
 
-pub(super) fn count(reader: &impl Reader, principal: ReceiptPrincipal) -> StorageResult<u16> {
-    match reader.get(&RecordKey::ReceiptCount(principal))? {
+pub(super) fn count(reader: &impl Reader, budget: ReceiptBudget) -> StorageResult<u16> {
+    match reader.get(&RecordKey::ReceiptCount(budget))? {
         None => Ok(0),
         Some(Record::ReceiptCount(count)) => Ok(count),
         _ => Err(StoreError::Corrupt),
@@ -61,15 +59,18 @@ pub(super) fn count(reader: &impl Reader, principal: ReceiptPrincipal) -> Storag
 
 fn prune(tx: &mut impl Transaction, target: PruneTarget) -> StorageResult<()> {
     match target {
-        PruneTarget::Receipt { key } => {
-            let count = count(tx, key.principal)?;
-            let previous = count.checked_sub(1).ok_or(StoreError::Corrupt)?;
-            let counter = if previous == 0 {
-                Record::Pruned
-            } else {
-                Record::ReceiptCount(previous)
-            };
-            tx.put(RecordKey::ReceiptCount(key.principal), counter)?;
+        PruneTarget::Receipt { key, budget } => {
+            if quota(budget).is_some() {
+                let previous = count(tx, budget)?
+                    .checked_sub(1)
+                    .ok_or(StoreError::Corrupt)?;
+                let counter = if previous == 0 {
+                    Record::Pruned
+                } else {
+                    Record::ReceiptCount(previous)
+                };
+                tx.put(RecordKey::ReceiptCount(budget), counter)?;
+            }
             tx.put(RecordKey::Receipt(key), Record::Pruned)?;
         }
         PruneTarget::Session {
@@ -167,8 +168,8 @@ pub(super) fn schedule(
     at: Timestamp,
 ) -> StorageResult<()> {
     for target in targets {
-        let scheduler = matches!(&target, PruneTarget::Receipt { key }
-            if matches!(key.principal, ReceiptPrincipal::Scheduler(_) | ReceiptPrincipal::SchedulerTerminal(_) | ReceiptPrincipal::SchedulerObservation(_)));
+        let scheduler = matches!(&target, PruneTarget::Receipt { budget, .. }
+            if !matches!(budget, ReceiptBudget::Ordinary(_)));
         let state_key = queue_state_key(scheduler);
         let mut state = queue_state(tx, &state_key)?;
         let next = state.tail.checked_add(1).ok_or(StoreError::Corrupt)?;

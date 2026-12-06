@@ -169,6 +169,7 @@ enum Operation {
 #[derive(Debug)]
 pub enum Failure {
     Api(ErrorCode),
+    CurrentVersion { code: ErrorCode, version: u64 },
     Local(&'static str),
     Startup(String),
     Network,
@@ -179,7 +180,7 @@ impl Failure {
         match self {
             Self::Local(_) | Self::Startup(_) => 2,
             Self::Network => 7,
-            Self::Api(code) => match code.status() {
+            Self::Api(code) | Self::CurrentVersion { code, .. } => match code.status() {
                 401 | 403 => 3,
                 404 | 410 => 4,
                 409 | 412 | 428 => 5,
@@ -193,6 +194,11 @@ impl Failure {
     pub fn json(&self) -> Value {
         match self {
             Self::Api(code) => json!(canaveral_domain::Problem::from(*code)),
+            Self::CurrentVersion { code, version } => {
+                let mut problem = json!(canaveral_domain::Problem::from(*code));
+                problem["etag"] = json!(format!("\"{version}\""));
+                problem
+            }
             Self::Network => json!({"code": "network_error", "title": self.to_string()}),
             _ => json!({"code": "local_error", "title": self.to_string()}),
         }
@@ -203,6 +209,12 @@ impl fmt::Display for Failure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Api(code) => write!(out, "{} ({})", code.title(), code.code()),
+            Self::CurrentVersion { code, version } => write!(
+                out,
+                "{} ({}). Current ETag: \"{version}\"",
+                code.title(),
+                code.code()
+            ),
             Self::Local(message) => out.write_str(message),
             Self::Startup(message) => out.write_str(message),
             Self::Network => out.write_str("could not complete request to Canaveral"),
@@ -326,22 +338,29 @@ impl Api {
             req = req.json(&body);
         }
         let res = req.send().await.map_err(|_| Failure::Network)?;
-        if !res.status().is_success() {
-            #[derive(Deserialize)]
-            struct Code {
-                code: ErrorCode,
-            }
-            let problem = res.json::<Code>().await.map_err(|_| Failure::Network)?;
-            return Err(Failure::Api(problem.code));
-        }
-        if res.status() == reqwest::StatusCode::NO_CONTENT {
-            return Ok(json!({}));
-        }
         let version = res
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix('"')?.strip_suffix('"')?.parse::<u64>().ok());
+        if !res.status().is_success() {
+            let conflict = res.status() == reqwest::StatusCode::PRECONDITION_FAILED;
+            #[derive(Deserialize)]
+            struct Code {
+                code: ErrorCode,
+            }
+            let problem = res.json::<Code>().await.map_err(|_| Failure::Network)?;
+            if let (true, Some(version)) = (conflict, version) {
+                return Err(Failure::CurrentVersion {
+                    code: problem.code,
+                    version,
+                });
+            }
+            return Err(Failure::Api(problem.code));
+        }
+        if res.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(json!({}));
+        }
         let mut value = res.json::<Value>().await.map_err(|_| Failure::Network)?;
         // Organisation versions are transport metadata. Make them available to
         // CLI callers, which supply the version when they edit an organisation.

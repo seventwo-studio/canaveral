@@ -73,7 +73,8 @@ permanent intent or pending removals exist.
 The CLI uses `permanent --organisation ID --project ID vm|service|route`
 with `create`, `list`, `show`, `edit`, `delete`, `adopt`, `release` and
 `watch`. Create requires the client-chosen ID, which is returned, and a JSON
-spec. Edit reads a JSON merge patch. Watch reads one matching
+spec. Edit reads a JSON merge patch. When a write fails with 412, the CLI
+prints the current ETag if the server provided it. Watch reads one matching
 event or checkpoint and returns its cursor for the next call.
 
 ## Quota and placement
@@ -117,13 +118,19 @@ A running reservation prevents quota release even with a stop report. An
 unpermitted slot with no reservation counts as stopped. Reconciliation must
 make the permit a prerequisite to execution, including ingress, and must
 prove stop or fencing before releasing a reservation. Routine observations
-and terminal progress have separate five-minute receipt budgets. Same-shape
+have their own five-minute receipt budget. Terminal commands for stops,
+fencing, unassignment and removal use the same replay window with no
+receipt quota. Operation identity is independent of receipt accounting. Same-shape
 scale-up needs no stop. Scale-down clears the removed slots and their
 observations after evidence. Placement shape edits require the old slots to
 be clear. Above-limit components may stay flat or shrink, and new replicas
 must fit current policy. The reconciler must couple assignment, permit and
 generation to its supervised execution, and release the ledger only after
 verified stop or fencing. It must keep capacity while a run is uncertain.
+A replay can return a superseded grant. Before any execution, the reconciler
+must verify the permit ID and desired generation against the current grant.
+The reconciliation package must expose a current-grant check for the node
+to use, including after a delayed reply or restart.
 
 Stack apply and export reuse this API. File format, transfer and prune
 semantics, automatic spread and rolling updates remain open. No default
@@ -131,7 +138,7 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 13 and Raft format 10. Open refuses
+The store uses schema and state format 14 and Raft format 11. Open refuses
 earlier stores before replay. Snapshots include intent, observations,
 report permits, quota totals, live-list indexes and final tombstones.
 
