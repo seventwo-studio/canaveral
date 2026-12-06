@@ -86,80 +86,145 @@ one local view for that certificate.
 
 ## Heartbeats and ordinary lease renewal
 
-This package operates in one established epoch with one pinned, applied
-voter configuration. Its inputs are a verified existing placement,
-current admission, and the supervisor's outstanding heartbeat. Refuse
-promises, loss declarations, new placement or restart authority,
-maintenance grants, and recovery. Each has a separate protocol.
+Build ordinary renewal for an execution that already has verified placement
+and admission in one established epoch with one pinned, applied roster.
+The heartbeat worker exposes only heartbeat submission and ordinary grant
+delivery. It has no API for promises, loss, placement, maintenance, or
+recovery. The supervisor rejects every non-ordinary authority envelope.
 
-1. The host durably records its outstanding request ID, clock origin and
-   monotonic send stamp before sending. The heartbeat binds installation,
-   epoch, roster revision, host, incarnation, workload and its existing
-   placement generation to that request. Retries reuse the original
-   identity and stamp. A request received out of order cannot retarget
-   the workload or change its original stamp.
-2. The leader checks the committed placement and admission/revocation
-   position in the pinned roster and proposes the exact renewal record.
-   The signed grant contains that record: installation and epoch,
-   roster log ID, issuer and current term, exact committed renewal log
-   ID, host/incarnation, workload/placement generation, required
-   admission/revocation position, request ID, original send stamp and
-   clock origin, and bounded duration. Authenticate the entire envelope.
-3. Before signing, the issuer must have committed and applied a
-   current-term leadership entry and this renewal in the same term and
-   pinned configuration, using durable storage by that configuration's
-   majority. Revalidate leadership and effective membership locally
-   before emitting the reply. A cached leader flag, last-quorum-contact
-   timestamp, elapsed timer, or inherited uncommitted record supplies
-   no authority. The proof is of this exact commit. It makes no claim
-   about how long leadership persists after signing.
-4. The host verifies identity, request, origin, applied admission and
-   placement independently of the signature. A matching grant lets the
-   supervisor extend only the same still-authorised execution to the
-   original send stamp plus duration. It does not authorise starting,
-   resuming a fenced execution, or resetting a timer on receipt. Replays
-   reproduce the same deadline. Expired, mismatched and rollback replies
-   are discarded. During a failure the host retains only its already
-   installed deadline and stops at that deadline if no valid grant arrives.
-5. On election or term loss, stop issuing under the old term. The new
-   leader establishes its current-term commit and commits any renewal it
-   grants under that term. It can reuse a still-outstanding *request*
-   with its original stamp, never turn an inherited reply into a new
-   lease. An already committed grant retains exactly its original
-   authority until expiry or a locally applied fence. Never extend it
-   solely because the term changed. Reject lower-term replies once a
-   higher-term authority floor is durably installed.
-6. Refuse to grant if joint membership appears or the effective/applied
-   roster differs from the pinned roster. Persist the refusal across
-   restart. Keep this epoch disabled for renewals until the authority
-   layer establishes a new epoch with verified fixed membership. This
-   worker cannot change membership or establish that epoch. Hosts stop
-   renewing under the old epoch and stop at their installed deadline,
-   or fence earlier on learning a revocation. A new epoch requires
-   authenticated admission and matching placement; no silent carry.
-7. After controller restart, refuse until durable epoch, roster,
-   membership restriction, term and applied authority have been
-   recovered, and normal current-term leadership and fresh commitment
-   have been established. A restarted follower cannot grant. Crash
-   recovery never substitutes a controller clock for the host's origin.
+### Host requests and deadlines
 
-Release the single-epoch/fixed-membership restriction only after an
-unrestricted grant-cutoff and replay check across incarnations. Until
-then the implementation may serve ordinary renewal within this contract.
+1. Use the host's monotonic clock that counts through suspend. Use
+   `CLOCK_BOOTTIME` on Linux and `mach_continuous_time` on macOS.
+   Persist its origin identity and bind every request and deadline to
+   it. A machine reboot establishes a new origin. Reject grants tied
+   to an old origin.
+2. Before sending each heartbeat, durably record its unique request ID
+   and local send stamp. The default heartbeat interval is five seconds.
+   Bind the request to installation, epoch, roster,
+   host, incarnation, workload, placement generation, and clock origin.
+   Keep a persisted set of outstanding requests. A new request leaves
+   earlier requests eligible until their individual send stamp plus
+   `D` expires or the execution is fenced. Retry with the same ID and
+   stamp. The controller rejects an ID reused with different contents.
+   An exact duplicate shares the same renewal record in a term. A new
+   term can commit a new record for the same request and original stamp.
+3. Authenticate the whole reply. Verify installation, epoch, host,
+   incarnation, workload, placement generation, roster, required
+   admission/revocation position, issuer, term, committed renewal log
+   ID, request ID, clock origin, echoed send stamp, and duration. Reject
+   any term below the durable authority floor. Reject any duration other
+   than the installation's fixed `D`, defined in the
+   [architecture](../../docs/architecture.md#leases-and-timing) and
+   covered by the future loss wait [`W`](README.md#timing).
+4. Read the send stamp from the host's persisted record for that request
+   ID. Reject a reply with a different stamp or at or after the stamp
+   plus `D`. For the same still-authorised execution, set the deadline
+   to the maximum of the installed deadline and that request's send
+   stamp plus `D`. Duplicate or reordered replies cannot move it backward
+   or extend it from the receipt time.
+5. The supervisor fences the execution during a supervisor restart.
+   Even if its previous deadline is still in the future, that fenced
+   execution is ineligible for in-flight renewal. A grant cannot start
+   or resume it. Expiry and stop initiation are also irreversible for
+   this execution. On wake, verify the existing deadline before allowing
+   any instruction. A workload left down by expiry reports the named
+   condition `ProtectedLeaseExpired` in the API and dashboard.
+6. Every other placement or restart path, including reconciliation,
+   ordinary driver start, and automatic driver restart, refuses
+   lease-protected workloads. Ordinary renewal can only extend an
+   execution through the supervisor that already controls it.
+
+### Commit and signing
+
+1. Verify the committed placement and applied admission/revocation
+   position. Propose the exact request with its original send stamp.
+   Before signing, require a current-term leadership entry and that
+   renewal entry committed and locally applied in the same term and
+   pinned configuration, with durable storage by that configuration's
+   majority. Include the issuer, term, exact committed renewal log ID,
+   pinned roster log ID, required admission/revocation position, and
+   fixed `D` in the signed reply. Carry the original request fields
+   through commit and reply.
+2. Every replica that applies a grant persists its own local elapsed
+   clock cut-off atomically with the applied authority and index. Use
+   its own suspend-counting clock with the same platform clock choices
+   as the host. Persist the cut-off's clock-origin identity. On reboot
+   or uncertain elapsed time, keep
+   loss disabled until a fresh origin and cut-off are durable. Treat any
+   previously applied grant as if applied at that fresh cut-off, so a
+   future loss must wait a full `W` from it. Neither side uses OpenRaft's
+   Tokio clock for execution or loss cut-offs. The store documents that
+   it stops during suspend on the target platforms.
+3. Revalidate local leadership, term, and effective configuration when
+   signing. A cached leadership flag, a quorum-contact time, or an
+   inherited uncommitted record confers no signing authority. After
+   election, commit and apply the new term's leadership entry and an
+   exact renewal in that term before replying to a retried request.
+   Never re-sign the inherited entry. An earlier grant already installed
+   on the host retains its deadline until expiry or a locally applied
+   fence. After controller restart, refuse until durable epoch, roster,
+   restriction state, term, and applied authority have been recovered
+   and the signing requirements are satisfied. A restarted follower
+   cannot grant.
+4. Compare the consensus library's effective configuration, including a
+   possibly uncommitted last membership entry, with the pinned
+   configuration by exact equality. Include the membership log ID,
+   voter sets, all peer metadata and learners, and the membership
+   metadata from any installed snapshot. Require the applied roster to
+   agree too. Any observed difference, including adding a learner,
+   durably disables signing for this epoch before further replies.
+   Recover that refusal across restart, including after overwrite of
+   the changed entry. If the effective or snapshot configuration cannot
+   be verified on restart, refuse signing. Report
+   `RenewalMembershipChanged` on refusal for a configuration change.
+   Already installed deadlines still apply. The test for equality
+   suffices here because every difference disables renewal. This
+   package needs no membership-at-index rule for a changing roster.
+5. In `check`, refuse entries with voter sets for both local proposals
+   and authenticated inbound dispatch. The authenticated request
+   wrapper supplies the envelope and store epochs to the gate policy
+   because `GateRequest` does not expose them both. The pre-dispatch
+   screen and its durable admission path refuse any epoch other than the
+   pinned one. If an external membership path or inherited state
+   introduces a different effective configuration, apply the durable
+   refusal even for a request already in flight. Only the later
+   membership and admission packages may establish a new epoch with
+   authenticated admission and matching placement.
+
+### Required implementation tests
+
+| Scenario | Required observation |
+| --- | --- |
+| Deposed leader | A host reaching only the old leader sends a heartbeat after the election and gets no signature for it. It stops at the deadline from the last valid send stamp. |
+| Delayed, duplicated, and reordered grants | The deadline is the maximum of valid send stamps plus `D`. Reject a reply that reaches the host at or after its own stamp plus `D`. A deadline based on receipt time fails the test. |
+| Controller crashes between commit and reply | The new leader grants in its own term for the retried ID and original send stamp. It never signs the old entry again. |
+| Inherited uncommitted renewal | No reply before the new leader's barrier commits and applies. Only a fresh renewal committed and applied in its own term can be signed. |
+| Membership in flight | Inject a joint entry and, separately, a learner-only entry behind the request via the Raft test seam. Refuse the reply even before that entry commits. Refusal survives restart. The host stops at its installed deadline and the API and dashboard report the conditions above. Separately test that the normal gate rejects each proposal. |
+| Controller restart and cut-off | Refuse before recovering term, roster, refusal state, and applied authority. A restarted follower never signs. Interrupt grant application across the durable write on each replica. Show that the applied authority and cut-off recover together and that an uncertain origin requires a fresh full wait. |
+| Mismatched replies | Independently change epoch, incarnation, generation, roster, request ID, origin, stamp, or duration, or supply a term below the authority floor. The installed deadline stays the same. |
+| Supervisor restart, reboot, and suspend | A pending grant cannot resume an execution fenced by supervisor restart. Reject an old-origin grant after reboot. Sleep past expiry and verify no guest instruction executes on wake. |
+| Alternate start and envelope paths | Exercise each reconciler or driver path that can start a workload and each unsupported envelope kind. Protected workloads stay down and the supervisor consumes only ordinary grants. |
 
 ## Store adapter contract
 
 ### Firm now
 
-- The store interface at `444c74ad` supports four boundaries.
+- The store interface at `3907d144` supports four boundaries. The lease
+  gate must return true from `requires_durable_admission()`. Returning
+  false skips durable admission and the persistence hooks.
   `check` is the coarse pre-Raft screen for campaign, local proposal
   and authenticated inbound dispatch. Refuse loss, promise, membership
   activation and recovery operations from the initial lease integration.
   `authorize` is the decision on the exact `DurableChange`; use only
   that change and durable `GateState`. Inbound preflight runs it under
   the writer in a rollback transaction and persistence re-evaluates it.
-  A local proposal is screened before Raft assigns an index; exact
-  assigned-index handling belongs to durable authorization.
+  For local command batches, `admit_local` preflights the exact proposed
+  indexes under the shared authority lock. The Raft submission binds
+  the expected leader and last log ID. The lock is held through the
+  durable append or engine rejection. Storage rechecks the admitted
+  change and fails stop on refusal. Membership proposals still pass
+  through the coarse `check` path without assigned-index preflight.
 - Both evaluations must return the same decision for the same change
   and guarded state. Do not read a live clock, network status, queues or
   other mutable state inside `authorize`. Represent any eligibility
@@ -180,7 +245,10 @@ then the implementation may serve ordinary renewal within this contract.
   the **old host being declared lost** from each newly written loss.
 - While a same-host reservation is live, defer the write. Revalidate
   the request against the live term, log and reservation at retry.
-  A pre-dispatch deferral emits no Raft decision and changes no term.
+  Pre-dispatch deferral changes no local term. It emits no append
+  success, conflict reply, or vote grant. For an authenticated stale
+  candidate, the held node may send a denial containing its existing
+  durable vote.
   Once Raft handles the higher term, persist it before a response
   that attests to the new term, including a rejected vote. A future
   path that must learn a higher term despite a deferred suffix needs
@@ -207,17 +275,18 @@ then the implementation may serve ordinary renewal within this contract.
 
 ### Depends on open parts
 
-- The interface needs demonstrated effective membership-at-index and
-  matching committed-application evidence to retire lease pins. Exact
-  suffix/vote authorization alone does not prove that the local domain
-  apply and pin retirement commit together. The review must identify
-  how snapshots carry authority and retain unresolved local pins.
-  For index-sensitive local proposals, require an admission token or
-  an equivalent proof that no conflicting durable update can intervene
-  between `check` and the assigned-index write. The documented
-  screen by itself gives no such token. Require independently
-  progressing prefix probes and durable, authenticated epoch fences on
-  repeated votes and covered-snapshot fast paths.
+- `GateEntry.voter_sets` is populated only for membership entries.
+  Neither `DurableChange` nor `GateState` supplies the effective
+  configuration at an arbitrary index. Membership proposals still
+  need a demonstrated assigned-index admission path and the
+  membership-at-index evidence used by lease-sensitive writes.
+- Retiring a pin when the applied index reaches it could share the local
+  domain apply transaction. At `3907d144`, apply never calls the gate
+  and no test demonstrates atomic retirement. Verify the release on a
+  committed conflict too. Snapshot installation must carry applied
+  authority and retain all unresolved local pins. Require durable,
+  authenticated epoch fences on repeated votes and covered-snapshot
+  fast paths.
 - Put retryable admission **before Raft consumes the suffix**. Keep
   pending writes keyed by target and ordering dependencies, and recheck
   them immediately before durable admission. Prefix-only probes and
@@ -230,11 +299,12 @@ then the implementation may serve ordinary renewal within this contract.
   storage call and treats errors as storage failures. Returning the
   store gate's refusal there currently stops local Raft. Blocking that
   call while the same core must service probes can also stall progress.
-  This contract requires a demonstrated retryable seam and independent
-  probe progress. `AdapterAdmission` checks bounded enabledness and
-  bypass safety, not a stock OpenRaft integration. Unrelated requests
-  can enter the adapter while a target is deferred. Once a loss is
-  in the Raft log, later entries still obey prefix ordering.
+  At `3907d144`, store tests exercise pre-dispatch suffix deferral and
+  independent matching-prefix replies with a held command. Exercise
+  the same paths end to end with the actual lease policy and a held
+  loss before enabling loss decisions. `AdapterAdmission` checks
+  bounded enabledness and bypass safety. Once a loss is in the Raft
+  log, later entries still obey prefix ordering.
 - Membership-at-index certificates and old-list seals, full commit /
   abort / application refinement, repeated-clock composition, and
   cross-epoch admission remain separate obligations. Exercise leader

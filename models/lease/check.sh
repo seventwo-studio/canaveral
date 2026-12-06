@@ -19,18 +19,20 @@ verify() {
     fi
 }
 
-mkdir -p "$cache" .runs
-run=$(mktemp -d .runs/check.XXXXXXXX)
-trap 'rm -rf "$run"' 0
-trap 'exit 1' HUP INT TERM
-if [ ! -f "$jar" ]; then
-    curl -q --fail --location --retry 2 -H 'Accept: application/octet-stream' \
-        -o "$run/tla2tools.jar" \
-        "https://api.github.com/repos/tlaplus/tlaplus/releases/assets/$asset"
-    verify "$run/tla2tools.jar"
-    mv "$run/tla2tools.jar" "$jar"
-fi
-verify "$jar"
+prepare() {
+    mkdir -p "$cache" .runs
+    run=$(mktemp -d .runs/check.XXXXXXXX)
+    trap 'rm -rf "$run"' 0
+    trap 'exit 1' HUP INT TERM
+    if [ ! -f "$jar" ]; then
+        curl -q --fail --location --retry 2 -H 'Accept: application/octet-stream' \
+            -o "$run/tla2tools.jar" \
+            "https://api.github.com/repos/tlaplus/tlaplus/releases/assets/$asset"
+        verify "$run/tla2tools.jar"
+        mv "$run/tla2tools.jar" "$jar"
+    fi
+    verify "$jar"
+}
 
 check() (
     name=$1
@@ -43,6 +45,14 @@ check() (
         mutations) [ "$mutation" != none ] || return 0 ;;
         witnesses) [ "$mutation" = none ] && [ "$expected" != pass ] || return 0 ;;
     esac
+    if [ ! -f "$name.cfg" ] || [ ! -f "$module.tla" ]; then
+        printf 'Missing TLC configuration or module: %s.cfg / %s.tla\n' "$name" "$module" >&2
+        return 1
+    fi
+    if [ "${inventory:-false}" = true ]; then
+        printf 'lease-model::%s/%s/%s/%s%s\n' "$mode" "$name" "$mutation" "$expected" "${extra:+/$extra}"
+        return 0
+    fi
     cfg="$run/$name.cfg"
     log="$run/$name.log"
     rm -rf "$run/states"
@@ -124,6 +134,7 @@ proofs() {
     done
     check RecoveryJointRun RecoveryProof none NoJointStart NoJointStart
     check RecoveryWeakCut RecoveryProof none pass
+    check RecoverySingleFence RecoveryProof none pass
     check RecoveryWeakCut RecoveryProof ignore-cut Guarantee
     for mutation in repeat-surrender forget-surrender missing-reply skip-recovery-wait joint-recovery false-list; do
         check RecoveryProofSafety RecoveryProof "$mutation" Guarantee
@@ -164,6 +175,9 @@ regressions() {
     check InheritedGrant RaftLease none NoReplaced NoReplaced
     check DeposedHeartbeat RaftLease none NoDeposedAttempt NoDeposedAttempt
     check RaftSmallFree RaftLease none pass
+    check HigherTermOnly RaftLease none NoTermRiseWithoutVote NoTermRiseWithoutVote
+    check RaftProjectionPair RaftLease none NoSecondLeader NoSecondLeader
+    check RaftProjectionPairSix RaftLease none NoFollowerLossStore NoFollowerLossStore
     check OverwrittenMinority RaftLease none pass
     check JointAbort RaftLease none pass
     check JointAbort RaftLease none NoJointAbort NoJointAbort
@@ -218,19 +232,38 @@ run_suite() (
     regressions
 )
 
+dispatch() {
+    mode=$1
+    case "$mode" in
+        fast) run_suite positive; run_suite mutations; run_suite witnesses ;;
+        full)
+            run_suite positive
+            check RaftProjectionFree RaftLease none pass
+            check RaftProjectionPair RaftLease none pass
+            check RaftProjectionPairSix RaftLease none pass
+            ;;
+        mutations|witnesses) run_suite "$mode" ;;
+        one) shift; check "$@" ;;
+    esac
+}
+
+inventory=false
 case "${1:-fast}" in
-    fast) run_suite positive; run_suite mutations; run_suite witnesses ;;
-    full)
-        run_suite positive
-        check RaftProjectionFree RaftLease none pass
-        check RaftProjectionPair RaftLease none pass
+    inventory)
+        inventory=true
+        dispatch full
+        dispatch mutations
+        dispatch witnesses
         ;;
-    mutations|witnesses) run_suite "$1" ;;
+    fast|full|mutations|witnesses)
+        prepare
+        dispatch "${1:-fast}"
+        ;;
     one)
         [ "$#" -ge 5 ] && [ "$#" -le 6 ] || exit 2
-        shift
-        check "$@"
+        prepare
+        dispatch "$@"
         ;;
-    *) printf 'Usage: %s [fast|full|mutations|witnesses|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
+    *) printf 'Usage: %s [fast|full|mutations|witnesses|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
        exit 2 ;;
 esac

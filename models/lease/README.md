@@ -430,6 +430,15 @@ heap. Full runs passing configurations only, including the
 unrestricted one- and two-voter step checks. Mutations check intentionally broken guards.
 Witnesses check reachability by negating the target predicate. Fast
 runs the CI proof, mutation, and witness groups explicitly.
+
+The required `core/lease-protocol-model` job uses Linux, Java 21,
+two workers and a 2 GiB heap. It runs `full`, `mutations` and
+`witnesses` separately. The runner verifies the artifact checksum
+on both cache hits and downloads. `check.sh inventory` lists the
+exact check IDs without Java or a download. In the
+[coverage map](../../script/core/coverage.yaml), bounded model
+evidence is grouped by capability and outstanding runtime proof
+obligations are listed separately.
 The optional `HigherTermOnly` check reached the higher term without
 recording a vote in four states (six generated, four distinct, <1 s).
 The two-voter free configuration also reaches a second leader with
@@ -440,7 +449,9 @@ single-fence roster has no eligible candidate under
 (one distinct state, 00s). The `RecoveryWeakCut` mutation separately
 demonstrates the unsafe renewal that the cut veto excludes.
 
-The largest unrestricted two-voter instance completed separately:
+The largest unrestricted two-voter instance now runs in `full`
+and its follower-storage trace runs in `witnesses`. To run them
+individually:
 
 ```sh
 models/lease/check.sh one RaftProjectionPairSix RaftLease none pass
@@ -530,7 +541,9 @@ local checks do not replace the required Mac and Linux trials.
 
 ## Measured results
 
-Pinned TLC, Java 21, two workers, 1 GiB heap, local arm64 Mac.
+Iteration 7 baseline on a local arm64 Mac with pinned TLC, Java 21,
+two workers and a 1 GiB heap. The hosted inventory also includes the
+six-step pair check and the focused cases documented above.
 Wall times were `full` 59 checks in 296.27 s, `mutations` 85 checks in 62.52 s, `witnesses` 20 checks in 14.44 s. Full contains passing
 configurations only. Negative counts are the explored prefix of the
 mutation or witness search. TLC rounds elapsed time to seconds.
