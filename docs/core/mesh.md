@@ -248,7 +248,7 @@ TLS lane owns that restriction, proof of identity, lease validation and
 admission to that separate traffic path.
 
 Portable tests exercise revision, identity, path and gate decisions and an
-in-memory wire. The required `Rust execution` matrix in `validate.yaml` runs
+in-memory wire. The required `core/mesh-control` matrix in `core.yaml` runs
 the mesh crate's unit tests and seeded integration tests on Ubuntu 24.04,
 macOS 15 and Windows Server 2025 on every pull request. Adapters and real
 machines must establish all of the following before claiming native enforcement.
