@@ -23,7 +23,7 @@ pub enum Output {
 }
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, arg_required_else_help = true)]
 pub struct Args {
     #[arg(long, global = true, value_enum, default_value = "text")]
     pub output: Output,
@@ -49,8 +49,20 @@ pub struct Args {
         help = "Reuse the ID only with the same method, path and intent"
     )]
     operation_id: Option<Uuid>,
+    #[arg(
+        long,
+        exclusive = true,
+        help = "Print the state format version and exit"
+    )]
+    state_format_version: bool,
     #[command(subcommand)]
-    command: Operation,
+    command: Option<Operation>,
+}
+
+impl Args {
+    pub fn has_command(&self) -> bool {
+        self.command.is_some() && !self.state_format_version
+    }
 }
 
 #[derive(Subcommand)]
@@ -70,6 +82,13 @@ enum Operation {
         account_id: Uuid,
         #[arg(long)]
         password_file: Option<PathBuf>,
+    },
+    #[command(about = "Read the pending operator setup credential from its private state file")]
+    SetupCredential {
+        #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        system: bool,
     },
     Logout,
     Whoami,
@@ -340,7 +359,10 @@ fn expires_at() -> u64 {
 }
 
 pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
-    if let Operation::Serve(serve) = args.command {
+    let command = args
+        .command
+        .expect("subcommand validated before starting the runtime");
+    if let Operation::Serve(serve) = command {
         serve.run(args.output).await?;
         return Ok(None);
     }
@@ -350,17 +372,21 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         config,
         state_dir,
         runtime_dir,
-    } = args.command
+    } = command
     {
         return config::inspect_local(system, config, state_dir, runtime_dir).map(Some);
+    }
+    if let Operation::SetupCredential { state_dir, system } = command {
+        let token = config::setup_credential(state_dir, system)?;
+        return Ok(Some(json!({"setupCredential": token})));
     }
     let file = match args.session_file {
         Some(file) => file,
         None => config::session_path()?,
     };
     let api = Api::open(args.api, file, args.operation_id, args.ca_cert.as_deref())?;
-    let result = match args.command {
-        Operation::Serve(_) => unreachable!(),
+    let result = match command {
+        Operation::Serve(_) | Operation::SetupCredential { .. } => unreachable!(),
         Operation::Setup {
             credential_file,
             password_file,

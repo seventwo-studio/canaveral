@@ -1,7 +1,8 @@
 use canaveral_domain::*;
 use canaveral_store::StoreHealth;
 use canaverald::{
-    initialise, serve, serve_with_diagnostics, BoundListener, Diagnostics, ListenConfig, API_ROUTES,
+    initialise, serve, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
+    API_ROUTES,
 };
 use futures_util::StreamExt;
 use reqwest::{header::HeaderMap, Client, Method};
@@ -217,13 +218,19 @@ impl Server {
         dashboard: Option<PathBuf>,
         addr: std::net::SocketAddr,
     ) -> Self {
-        let listener = BoundListener::bind(ListenConfig {
-            bind: addr,
-            dashboard,
-            ..ListenConfig::default()
-        })
+        Self::start_with(
+            store,
+            ListenConfig {
+                bind: addr,
+                dashboard,
+                ..ListenConfig::default()
+            },
+        )
         .await
-        .unwrap();
+    }
+
+    async fn start_with<S: Store + 'static>(store: Arc<S>, config: ListenConfig) -> Self {
+        let listener = BoundListener::bind(config).await.unwrap();
         let node = store
             .read(Query {
                 actor: Actor::Internal,
@@ -408,16 +415,26 @@ async fn frame(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Value {
     value
 }
 
+async fn watch_refusal(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    reason: WatchRefusal,
+) -> Vec<u8> {
+    // Includes both required frames. Any upsert, checkpoint or extra frame fails.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let msg = ws.next().await.unwrap().unwrap();
+        let Message::Text(body) = msg else { panic!("expected exactly one refusal problem") };
+        let value: Value = serde_json::from_str(&body).unwrap();
+        check_schema("watch".into(), &json!({"$ref": "#/components/schemas/WatchMessage"}), &value);
+        assert_eq!(body.as_bytes(), serde_json::to_vec(&WatchMessage::problem(reason)).unwrap());
+        let next = ws.next().await.unwrap().unwrap();
+        assert!(matches!(next, Message::Close(Some(frame)) if u16::from(frame.code) == reason.close_code()));
+        assert!(ws.next().await.is_none(), "traffic followed the watch close");
+        body.as_bytes().to_vec()
+    }).await.expect("watch refusal did not close within two seconds")
+}
+
 async fn revoked(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) {
-    let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(msg, Message::Close(Some(frame)) if u16::from(frame.code) == 4403),
-        "revocation must close with 4403 before another event"
-    );
+    watch_refusal(ws, WatchRefusal::NoAccess).await;
 }
 
 struct Fixture {
@@ -1017,6 +1034,33 @@ async fn tenant_matrix() {
             actors.sort_by_key(|actor| (is_allowed(*actor), *actor));
             for (index, actor) in actors.into_iter().enumerate() {
                 let mut case = route_case(template, name, actor, &f);
+                for param in operation["parameters"].as_array().into_iter().flatten() {
+                    if param["in"] == "query"
+                        && param["required"] == true
+                        && param["name"] == "organisationId"
+                    {
+                        case.path.push_str(&format!("?organisationId={}", f.org));
+                    }
+                }
+                if produces_watch {
+                    let path = watch_path(policy["scope"].as_str().unwrap(), &f);
+                    let mut stream = server.watch(&path, f.auth(actor)).await;
+                    if is_allowed(actor) {
+                        assert_eq!(
+                            frame(&mut stream).await["type"],
+                            "checkpoint",
+                            "watch denied for {actor}"
+                        );
+                    } else {
+                        let refusal = match actor {
+                            "unauthenticated" | "revoked_session" | "expired_setup"
+                            | "used_setup" | "usable_setup" => WatchRefusal::Unauthenticated,
+                            _ => WatchRefusal::NoAccess,
+                        };
+                        watch_refusal(&mut stream, refusal).await;
+                    }
+                    continue;
+                }
                 if matches!(method, Method::PATCH | Method::DELETE) && name != "signOut" {
                     // Confirm the current version independently using the correct
                     // actor to avoid baking state changes into the matrix.
@@ -1048,10 +1092,7 @@ async fn tenant_matrix() {
                         case.version = Some(1);
                     }
                 }
-                let reply = if produces_watch {
-                    case.path = watch_path(policy["scope"].as_str().unwrap(), &f);
-                    server.watch_request(&case.path, f.auth(actor), None).await
-                } else {
+                let reply = {
                     let anonymous = Auth::default();
                     let mut auth = f.auth(actor);
                     if let Some((org, issuer)) = &signup {
@@ -1100,7 +1141,9 @@ async fn tenant_matrix() {
                     policy["scope"],
                     reply.status,
                 );
-                if name == "getInstallationDiagnostics" && !is_allowed(actor) {
+                if matches!(name, "getInstallationDiagnostics" | "listGrantCandidates")
+                    && !is_allowed(actor)
+                {
                     reply.code(ErrorCode::NotFound);
                 }
                 if !is_allowed(actor) {
@@ -1259,6 +1302,20 @@ async fn revoke_during_watch() {
         .await
         .assert_status(204);
     revoked(&mut key_watch).await;
+
+    let mut role_watch = server.watch(&path, f.auth("multi_org_member")).await;
+    assert_eq!(frame(&mut role_watch).await["type"], "checkpoint");
+    server
+        .send(
+            Method::PATCH,
+            &format!("{}/members/{}", f.project_path(), id(55)),
+            project_owner,
+            Some(json!({"role": "viewer"})),
+            Some(1),
+        )
+        .await
+        .assert_status(200);
+    revoked(&mut role_watch).await;
     server.stop().await;
 }
 
@@ -1281,6 +1338,19 @@ async fn origin_checks() {
         .code(ErrorCode::OriginRejected);
     server
         .watch_request("/watch?scope=installation", op, Some(foreign))
+        .await
+        .code(ErrorCode::OriginRejected);
+    let watch = "/watch?scope=installation";
+    let host = server
+        .request(Method::GET, watch, op)
+        .header("Host", "foreign.invalid")
+        .header("Connection", "upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Protocol", PROTOCOL);
+    server
+        .checked(host, Method::GET, watch)
         .await
         .code(ErrorCode::OriginRejected);
 
@@ -1710,14 +1780,10 @@ async fn static_hosting_and_cursor_isolation() {
         )
         .await
         .code(ErrorCode::CursorExpired);
-    server
-        .watch_request(
-            &format!("/watch?scope=installation&cursor={next}"),
-            op,
-            None,
-        )
-        .await
-        .code(ErrorCode::CursorExpired);
+    let mut invalid_watch = server
+        .watch(&format!("/watch?scope=installation&cursor={next}"), op)
+        .await;
+    watch_refusal(&mut invalid_watch, WatchRefusal::CursorExpired).await;
     server
         .watch_request(
             &format!("/watch?scope=installation&cursor={cursor}"),
@@ -1728,14 +1794,10 @@ async fn static_hosting_and_cursor_isolation() {
         .assert_status(101);
     server.stop().await;
     let server = f.serve().await;
-    server
-        .watch_request(
-            &format!("/watch?scope=installation&cursor={cursor}"),
-            op,
-            None,
-        )
-        .await
-        .code(ErrorCode::CursorExpired);
+    let mut expired_watch = server
+        .watch(&format!("/watch?scope=installation&cursor={cursor}"), op)
+        .await;
+    watch_refusal(&mut expired_watch, WatchRefusal::CursorExpired).await;
     server.stop().await;
 }
 
@@ -2212,5 +2274,430 @@ async fn watch_survives_project_creation_and_unrelated_membership_removal() {
         "Still visible"
     );
     // Open watches must not keep the transport or store alive at shutdown.
+    server.stop().await;
+}
+
+struct ObservedStore {
+    inner: Arc<MemoryStore>,
+    polls: std::sync::atomic::AtomicUsize,
+    refuse_watch: bool,
+    delay_installation: bool,
+}
+
+impl Store for ObservedStore {
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        if self.refuse_watch && matches!(query.kind, QueryKind::WatchCheckpoint(_)) {
+            return Err(StoreError::Unavailable);
+        }
+        if self.delay_installation && query.kind == QueryKind::Get(Subject::Installation) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.read(query).await
+    }
+
+    async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        self.inner.propose(command).await
+    }
+
+    async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
+        self.polls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.changes(scope, cursor).await
+    }
+}
+
+fn observed(f: &Fixture, refuse_watch: bool, delay_installation: bool) -> Arc<ObservedStore> {
+    Arc::new(ObservedStore {
+        inner: Arc::clone(&f.s),
+        polls: std::sync::atomic::AtomicUsize::new(0),
+        refuse_watch,
+        delay_installation,
+    })
+}
+
+#[tokio::test]
+async fn watch_refusals_are_bounded_and_identical() {
+    let f = Fixture::build().await;
+    let store = observed(&f, false, false);
+    let server = Server::start_with(
+        store,
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            limits: Limits {
+                watch_streams: 1,
+                watches_per_principal: 1,
+                ..Limits::default()
+            },
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let missing = format!(
+        "/watch?scope=project&organisationId={}&projectId={}",
+        f.foreign_org,
+        id(99)
+    );
+    let foreign = format!(
+        "/watch?scope=project&organisationId={}&projectId={}",
+        f.foreign_org,
+        id(30)
+    );
+    let actor = f.auth("member");
+    let mut ws = server.watch(&foreign, actor).await;
+    let foreign_body = watch_refusal(&mut ws, WatchRefusal::NoAccess).await;
+    let mut ws = server.watch(&missing, actor).await;
+    let missing_body = watch_refusal(&mut ws, WatchRefusal::NoAccess).await;
+    assert_eq!(foreign_body, missing_body);
+
+    let mut ws = server
+        .watch("/watch?scope=installation", &Auth::default())
+        .await;
+    watch_refusal(&mut ws, WatchRefusal::Unauthenticated).await;
+    let bad_key = Auth::key(&credential(CredentialKind::ProjectKey));
+    let mut ws = server.watch(&watch_path("project", &f), &bad_key).await;
+    watch_refusal(&mut ws, WatchRefusal::Unauthenticated).await;
+    let mut ws = server
+        .watch("/watch?scope=installation", f.auth("operator"))
+        .await;
+    assert_eq!(frame(&mut ws).await["type"], "checkpoint");
+    drop(ws);
+    server.stop().await;
+
+    let server = Server::start_with(
+        observed(&f, true, false),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let mut ws = server
+        .watch("/watch?scope=installation", f.auth("operator"))
+        .await;
+    watch_refusal(&mut ws, WatchRefusal::StoreUnavailable).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn four_hundred_watches_are_bounded_and_idle_watches_do_not_poll() {
+    use std::sync::atomic::Ordering;
+    let f = Fixture::build().await;
+    let store = observed(&f, false, false);
+    let limits = Limits {
+        watch_streams: 9,
+        watches_per_principal: 8,
+        ..Limits::default()
+    };
+    let server = Server::start_with(
+        Arc::clone(&store),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            limits,
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let path = "/watch?scope=installation";
+    let op = f.auth("operator");
+    let same_account = f.auth("operator_member");
+    let mut idle = Vec::new();
+    for _ in 0..limits.watches_per_principal {
+        let mut stream = server.watch(path, op).await;
+        assert_eq!(frame(&mut stream).await["type"], "checkpoint");
+        idle.push(stream);
+    }
+    for _ in limits.watches_per_principal..400 {
+        let refused = server.watch_request(path, same_account, None).await;
+        refused.code(ErrorCode::RateLimited);
+        assert_eq!(refused.headers["retry-after"], "60");
+    }
+    let project = watch_path("project", &f);
+    let mut ninth = server.watch(&project, f.auth("member")).await;
+    assert_eq!(frame(&mut ninth).await["type"], "checkpoint");
+    server
+        .watch_request(&project, f.auth("viewer"), None)
+        .await
+        .code(ErrorCode::RateLimited);
+    let cpu_time = || {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-p", &std::process::id().to_string(), "-o", "time="])
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    let before = store.polls.load(Ordering::Relaxed);
+    let cpu_before = cpu_time();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let cpu_after = cpu_time();
+    println!("Idle test process CPU time: {cpu_before:?} -> {cpu_after:?}");
+    assert_eq!(store.polls.load(Ordering::Relaxed), before);
+    println!(
+        "400 attempts: 8 admitted, 392 refused; 0 idle change reads across 9 streams in 400ms"
+    );
+    drop(idle);
+    drop(ninth);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn request_deadlines_connection_and_header_limits() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = Fixture::build().await;
+    let limits = Limits {
+        connections: 2,
+        watch_streams: 2,
+        watches_per_principal: 2,
+        body_timeout: Duration::from_millis(300),
+        request_timeout: Duration::from_millis(700),
+    };
+    let server = Server::start_with(
+        observed(&f, false, true),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            limits,
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let address = &server.base[7..];
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let headers = format!(
+        "PUT /api/v1/auth/sessions/{} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nOperation-Id: {}\r\n\r\n{{",
+        Uuid::new_v4(), Uuid::new_v4(),
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = String::from_utf8(reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 408"));
+    assert!(reply.contains("connection: close"));
+    assert!(reply.contains("request_timeout"));
+
+    // A held idle connection and a live request can coexist at this cap.
+    let first = TcpStream::connect(address).await.unwrap();
+    let second = TcpStream::connect(address).await.unwrap();
+    let mut denied = TcpStream::connect(address).await.unwrap();
+    let mut probe = [0];
+    let rejected = tokio::time::timeout(Duration::from_secs(2), denied.read(&mut probe))
+        .await
+        .unwrap();
+    assert!(matches!(rejected, Ok(0) | Err(_)));
+    drop(first);
+    drop(second);
+    drop(denied);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    for headers in [
+        "X-Filler: foo\r\n".repeat(65),
+        format!("X-Filler: {}\r\n", "a".repeat(20 * 1024)),
+    ] {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        let request = format!("GET /api/v1/me HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut output = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut output))
+            .await
+            .unwrap();
+        assert!(
+            closed.is_ok() || closed.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset
+        );
+        assert!(output.starts_with(b"HTTP/1.1 431"));
+    }
+
+    server
+        .send(Method::GET, "/installation", f.auth("operator"), None, None)
+        .await
+        .code(ErrorCode::RequestTimeout);
+    server
+        .send(Method::GET, "/me", f.auth("operator"), None, None)
+        .await
+        .assert_status(200);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn setup_source_budget_is_independent_of_sign_in() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let body = Some(setup_body(&credential(CredentialKind::Setup)));
+    for _ in 0..30 {
+        server
+            .send(
+                Method::PUT,
+                "/auth/setup",
+                &Auth::default(),
+                body.clone(),
+                None,
+            )
+            .await
+            .code(ErrorCode::InvalidCredentials);
+    }
+    let limited = server
+        .send(Method::PUT, "/auth/setup", &Auth::default(), body, None)
+        .await;
+    limited.code(ErrorCode::RateLimited);
+    assert_eq!(limited.headers["retry-after"], "60");
+    let path = format!("/auth/sessions/{}", Uuid::new_v4());
+    server
+        .send(
+            Method::PUT,
+            &path,
+            &Auth::default(),
+            Some(login_body(f.operator_account, PASSWORD)),
+            None,
+        )
+        .await
+        .assert_status(201);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn hidden_nested_objects_are_indistinguishable_from_missing() {
+    let f = Fixture::build().await;
+    let owner = f
+        .auth("organisation_owner")
+        .0
+        .as_deref()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    let owner = Actor::Session(verifier(CredentialKind::Session, owner));
+    key(
+        &f.s,
+        owner,
+        f.empty_project,
+        72,
+        vec![KeyAction::ProjectRead],
+    )
+    .await;
+    let member = f.auth("member");
+    let server = f.serve().await;
+    let org = format!("/organisations/{}", f.org);
+    let hidden = format!("{org}/projects/{}", f.empty_project.project_id);
+    let missing = format!("{org}/projects/{}", id(99));
+    server
+        .send(Method::GET, &org, member, None, None)
+        .await
+        .assert_status(200);
+    for suffix in [
+        String::new(),
+        format!("/members/{}", id(50)),
+        format!("/keys/{}", id(72)),
+    ] {
+        let hidden = server
+            .send(
+                Method::GET,
+                &format!("{hidden}{suffix}"),
+                member,
+                None,
+                None,
+            )
+            .await;
+        let missing = server
+            .send(
+                Method::GET,
+                &format!("{missing}{suffix}"),
+                member,
+                None,
+                None,
+            )
+            .await;
+        hidden.identical_missing(&missing);
+    }
+    let visible = f.project_path();
+    for (project, collection, existing) in [
+        (hidden.as_str(), "members", id(50)),
+        (hidden.as_str(), "keys", id(72)),
+        (visible.as_str(), "members", id(53)),
+        (visible.as_str(), "keys", id(70)),
+    ] {
+        let foreign = server
+            .send(
+                Method::GET,
+                &format!("{project}/{collection}/{existing}"),
+                member,
+                None,
+                None,
+            )
+            .await;
+        let absent = server
+            .send(
+                Method::GET,
+                &format!("{project}/{collection}/{}", id(99)),
+                member,
+                None,
+                None,
+            )
+            .await;
+        foreign.identical_missing(&absent);
+    }
+    let candidates = |project| {
+        format!(
+            "/projects/{project}/grant-candidates?organisationId={}",
+            f.org
+        )
+    };
+    let hidden = server
+        .send(
+            Method::GET,
+            &candidates(f.empty_project.project_id),
+            member,
+            None,
+            None,
+        )
+        .await;
+    let missing = server
+        .send(Method::GET, &candidates(id(99)), member, None, None)
+        .await;
+    hidden.identical_missing(&missing);
+    let allowed = candidates(f.project.project_id);
+    let page = server
+        .send(
+            Method::GET,
+            &format!("{allowed}&limit=1"),
+            f.auth("project_owner"),
+            None,
+            None,
+        )
+        .await;
+    page.assert_status(200);
+    let page = page.json();
+    let next = page["nextCursor"].as_str().unwrap();
+    let page_two = server
+        .send(
+            Method::GET,
+            &format!("{allowed}&limit=1&cursor={next}"),
+            f.auth("project_owner"),
+            None,
+            None,
+        )
+        .await;
+    page_two.assert_status(200);
+    assert_ne!(
+        page["items"][0]["membershipId"],
+        page_two.json()["items"][0]["membershipId"]
+    );
+    server
+        .send(
+            Method::GET,
+            &format!("{allowed}&cursor={next}"),
+            f.auth("organisation_owner"),
+            None,
+            None,
+        )
+        .await
+        .code(ErrorCode::CursorExpired);
+
+    let list = server
+        .send(Method::GET, "/organisations", member, None, None)
+        .await
+        .json();
+    assert!(list["items"][0]["version"].as_u64().unwrap() > 0);
     server.stop().await;
 }

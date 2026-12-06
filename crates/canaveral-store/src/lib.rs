@@ -27,6 +27,11 @@ pub struct OpenOptions {
     pub node_id: Option<Uuid>,
 }
 
+/// The on-disk format this build reads and writes. It changes only when an
+/// older build could no longer open the state, independently of the release
+/// version, so an installer can refuse an upgrade that would strand state.
+pub const STATE_FORMAT_VERSION: u32 = database::SCHEMA_VERSION;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
     pub installation_id: Uuid,

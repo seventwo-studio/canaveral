@@ -192,7 +192,7 @@ async fn installation_status(store: &SqliteStore, setup_file: Option<&Path>) -> 
     if !setup_active {
         if let Some((path, token, _)) = candidate {
             if private_file::read(path).is_ok_and(|current| current == token) {
-                let _ = private_file::remove(path);
+                let _ = private_file::remove_durable(path);
             }
         }
     }

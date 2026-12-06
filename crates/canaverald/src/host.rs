@@ -1,4 +1,4 @@
-use crate::{auth, now, ApiResult};
+use crate::{auth, now, ApiResult, ChangeSignal};
 use canaveral_domain::*;
 use canaveral_store::{Identity, SqliteStore};
 use std::{path::Path, process::Command as Process, time::Duration};
@@ -146,7 +146,12 @@ async fn propose(store: &impl Store, mutation: Mutation) -> ApiResult<Applied> {
 
 impl NodeIdentity {
     /// Supervised local host role. The identity can report only its own inventory.
-    pub async fn report(self, store: &impl Store, state_directory: &Path) {
+    pub async fn report(
+        self,
+        store: &impl Store,
+        state_directory: &Path,
+        changes: Option<ChangeSignal>,
+    ) {
         let mut timer = tokio::time::interval(HEARTBEAT);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -163,8 +168,14 @@ impl NodeIdentity {
                 .await
             }
             .await;
-            if let Err(error) = result {
-                tracing::warn!(code = error.0.code(), "node inventory report failed");
+            match result {
+                Ok(Applied::Resource(_)) => {
+                    if let Some(signal) = &changes {
+                        signal.notify();
+                    }
+                }
+                Err(error) => tracing::warn!(code = error.0.code(), "node inventory report failed"),
+                _ => {}
             }
         }
     }
