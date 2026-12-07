@@ -128,7 +128,7 @@ test('failure footer identifies the assertion command status and stderr', () => 
   ].join('\n'));
 });
 
-function provisioning({ mode = 'prepare', probe = 'ready', args = [] } = {}) {
+function provisioning({ mode = 'prepare', probe = 'ready', dryRun = true, args = [] } = {}) {
   const values = [
     '--namespace', 'cnv-fixture-ns', '--host-link', 'cnv-fixt-host',
     '--installation', '00000000-0000-0000-0000-000000000001',
@@ -164,9 +164,23 @@ function provisioning({ mode = 'prepare', probe = 'ready', args = [] } = {}) {
     sysctl() {
       if [[ $PROBE == disabled ]]; then echo 0; else echo 1; fi
     }
-    export -f ip ss sysctl
+    nft() {
+      [[ $* == '-j list ruleset' && $PROBE != unknown ]] || return 66
+      if [[ $PROBE == unfiltered ]]; then printf '%s\n' '{"nftables":[]}'; return; fi
+      printf '%s\n' '{"nftables":[
+        {"chain":{"family":"inet","table":"host","name":"transit","hook":"forward","prio":0,"policy":"drop"}},
+        {"chain":{"family":"ip6","table":"other","name":"transit","hook":"forward","prio":0,"policy":"drop"}},
+        {"chain":{"family":"ip","table":"host","name":"inputs","hook":"input","prio":0,"policy":"drop"}}
+      ]}'
+    }
+    iptables-legacy-save() {
+      [[ $# == 0 && $PROBE != unknown ]] || return 66
+      if [[ $PROBE == unfiltered ]]; then return; fi
+      printf '%s\n' '*filter' ':FORWARD ACCEPT [0:0]' 'COMMIT'
+    }
+    export -f ip ss sysctl nft iptables-legacy-save
     exec bash script/provision_mesh_linux.sh "$@"
-  `, 'fixture', mode, '--dry-run', ...values], {
+  `, 'fixture', mode, ...(dryRun ? ['--dry-run'] : []), ...values], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
     encoding: 'utf8',
     env: { ...process.env, PROBE: probe },
@@ -235,7 +249,13 @@ test('mesh provisioning dry run plans only owned links and exact routes', () => 
   assert.equal(noCarrier.status, 1, noCarrier.stderr);
   assert.match(noCarrier.stderr, /mesh link did not reach carrier: ip -n test-net -j link show dev test-link/);
   assert.doesNotMatch(noCarrier.stderr, routeFailure);
-  assert.equal(provisioning({mode: 'teardown'}).stdout, 'mesh topology is already absent\n');
+  assert.match(provisioning({mode: 'teardown'}).stdout, /mesh topology is already absent/);
+  assert.match(dryRun.stdout, /Host IPv4 forwarding setting: 1/);
+  assert.match(dryRun.stdout, /"family":"inet","table":"host","chain":"transit","priority":0,"policy":"drop"/);
+  assert.match(dryRun.stdout, /Legacy iptables IPv4 FORWARD policies: filter ACCEPT/);
+  assert.doesNotMatch(dryRun.stdout, /"family":"ip6"|"chain":"inputs"/);
+  assert.match(provisioning({probe: 'unfiltered'}).stdout, /nftables IPv4\/inet forward base chains: none/);
+  assert.match(provisioning({probe: 'unknown'}).stdout, /nftables IPv4\/inet forward base chains: unknown/);
 });
 
 test('mesh provisioning rejects malformed and overlapping arguments', () => {
@@ -271,6 +291,11 @@ test('mesh provisioning refuses to replace management routes or foreign devices'
     assert.match(result.stderr, expected);
     assert.doesNotMatch(result.stdout, /ip (netns|link|route)/);
   }
+  const missingAcknowledgement = provisioning({ dryRun: false, probe: 'unfiltered' });
+  assert.ifError(missingAcknowledgement.error);
+  assert.equal(missingAcknowledgement.status, 1, missingAcknowledgement.stderr);
+  assert.match(missingAcknowledgement.stderr, /--acknowledge-host-forwarding/);
+  assert.equal(missingAcknowledgement.stdout, '');
   const teardown = provisioning({ mode: 'teardown', probe: 'namespace' });
   assert.equal(teardown.status, 1);
   assert.match(teardown.stderr, /namespace exists without an ownership marker/);

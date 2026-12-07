@@ -457,10 +457,19 @@ deployment, reserve routable endpoint addresses and pass an existing
 on-link router as the next hop where needed. That router needs reciprocal
 host routes to the three endpoint addresses.
 
-The host needs IPv4 forwarding and a firewall that permits forwarding
-WireGuard UDP 51820 between the reserved endpoints. Check these under
-the host's existing network policy. The script leaves sysctls and the
-firewall as configured.
+The host operator owns IPv4 forwarding and the host firewall. Enable
+forwarding only after the firewall limits this topology to WireGuard UDP
+51820 between the owned host veth and the uplink, with the reserved local
+and peer addresses in each direction. With forwarding enabled and a
+permissive firewall, the host can forward other routable IPv4 transit.
+The mesh gate fences overlay traffic. The host firewall controls transit
+in the host namespace.
+
+The dry run reports the forwarding setting and visible nftables and
+legacy iptables forward-chain policies. Review the complete rules with
+`sudo nft list ruleset` and `sudo iptables-legacy-save` where available. Pass
+`--acknowledge-host-forwarding` after reviewing the policy.
+The script leaves sysctls and firewall rules as configured.
 
 ~~~bash
 # Use 1 for the control, 2 and 3 for the joined hosts.
@@ -483,7 +492,7 @@ for peer in 1 2 3; do
   fi
 done
 sudo bash script/provision_mesh_linux.sh prepare --dry-run "${provision[@]}"
-sudo bash script/provision_mesh_linux.sh prepare "${provision[@]}"
+sudo bash script/provision_mesh_linux.sh prepare --acknowledge-host-forwarding "${provision[@]}"
 ~~~
 
 Use the installation and node UUIDs from the enrolment output or operator
@@ -514,6 +523,11 @@ Wait for the gate to open and both other members to show
 `directPathVerified: true`. Test overlay traffic with
 `sudo ip netns exec cnv-mesh ping -6 PEER_OVERLAY_ADDRESS`, using the
 peer address from local status.
+
+The hosted `core/foundation` job tests plan fetches over mTLS in
+[`mesh_plans_follow_committed_rotation_and_removal_over_mtls`](src/node_enrolment/control.rs).
+It also sends a plan request through the visitor TLS lane without an
+enrolled client certificate and expects `invalid_credentials`.
 
 To remove the topology, stop the worker and any other process inside
 `cnv-mesh`, then run on the same host.

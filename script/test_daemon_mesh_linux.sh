@@ -142,7 +142,9 @@ prepare_topology() {
   local mode=$1 host=$2 namespace=$3 id=$4 number=$5 peer=$6 next_hop=$7
   # Enter only the network namespace. The provisioner publishes its
   # named mesh namespace in this fixture's shared mount namespace.
-  nsenter --net="/run/netns/$host" bash "$provision" "$mode" --namespace "$namespace" --host-link cnvhost0 \
+  local -a approval=()
+  if [[ $mode == prepare ]]; then approval=(--acknowledge-host-forwarding); fi
+  nsenter --net="/run/netns/$host" bash "$provision" "$mode" "${approval[@]}" --namespace "$namespace" --host-link cnvhost0 \
     --installation "$installation" --node "$id" --gateway 169.254.241.1 \
     --endpoint "198.18.124.$number" --peer "198.18.124.$peer=$next_hop"
 }

@@ -8,17 +8,20 @@ source "$(dirname "$0")/lib/mesh_linux_links.sh"
 usage() {
   cat <<'HELP'
 Usage: provision_mesh_linux.sh prepare|teardown [--dry-run]
+       [--acknowledge-host-forwarding]
        --namespace NAME --host-link NAME --installation UUID --node UUID
        --endpoint IPV4 --gateway IPV4 --peer IPV4=NEXT_HOP [--peer ...]
 
 Endpoint and gateway addresses must be reserved for this mesh. Each peer
 address needs an on-link next hop in the current host namespace. The script
 adds exact IPv4 host routes and creates its own veth, bridges and namespace.
-Run teardown with the same arguments after stopping the mesh worker.
+Review the host firewall before acknowledging host forwarding for prepare.
+Run teardown with the same topology arguments after stopping the mesh worker.
 HELP
 }
 fail() { printf 'mesh provisioning: %s\n' "$*" >&2; exit 1; }
 dry_run=false
+acknowledge_host_forwarding=false
 mode=${1:-}
 case "$mode" in
   --help|-h) usage; exit 0 ;;
@@ -47,6 +50,7 @@ uuid() { [[ $1 =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ && $1 != 00000000-
 while (($#)); do
   case "$1" in
     --dry-run) dry_run=true; shift; continue ;;
+    --acknowledge-host-forwarding) acknowledge_host_forwarding=true; shift; continue ;;
     --namespace) field=namespace ;;
     --host-link) field=host_link ;;
     --installation) field=installation ;;
@@ -81,8 +85,45 @@ for peer in $peers; do
   [[ $address != "$endpoint" && $address != "$gateway" && $hop != "$endpoint" && $hop != "$gateway" && -z $(peer_hop "$hop") ]] ||
     fail 'an endpoint or gateway overlaps a peer or a next hop'
 done
+if [[ $mode == prepare && $dry_run == false && $acknowledge_host_forwarding == false ]]; then
+  fail 'review the host IPv4 forwarding policy with --dry-run, then pass --acknowledge-host-forwarding'
+fi
 if [[ $dry_run == false && $EUID != 0 ]]; then fail 'prepare and teardown require root'; fi
 for program in ip jq ss sysctl; do command -v "$program" >/dev/null || fail "missing $program"; done
+
+describe_forwarding() {
+  local forwarding=$1 rules summary
+  printf 'Host IPv4 forwarding setting: %s\n' "$forwarding"
+  if rules=$(nft -j list ruleset 2>/dev/null) &&
+    summary=$(jq -er '
+      .nftables | if type != "array" then error("missing nftables rules") else . end |
+      [ .[] | .chain? // empty | select(.hook == "forward" and (.family == "ip" or .family == "inet")) |
+        {family, table, chain: .name, priority: .prio, policy: (.policy // "accept")} ] |
+      if length == 0 then "none"
+      else (sort_by(.priority) | map(@json) | join("\n")) end
+    ' <<<"$rules" 2>/dev/null); then
+    printf 'nftables IPv4/inet forward base chains: %s\n' "$summary"
+  else
+    printf 'nftables IPv4/inet forward base chains: unknown (inspection unavailable)\n'
+  fi
+  if rules=$(iptables-legacy-save 2>/dev/null); then
+    summary=$(awk '
+      /^\*/ { table = substr($0, 2) }
+      /^:FORWARD / { print table " " $2; found = 1 }
+      END { if (!found) print "none" }
+    ' <<<"$rules")
+    printf 'Legacy iptables IPv4 FORWARD policies: %s\n' "$summary"
+  else
+    printf 'Legacy iptables IPv4 FORWARD policies: unknown (inspection unavailable)\n'
+  fi
+  printf 'Forwarding rules and allowed traffic require operator review. Without a restricting policy, other routable IPv4 transit can pass.\n'
+}
+
+if [[ $mode == prepare || $dry_run == true ]]; then
+  forwarding=$(sysctl -n net.ipv4.ip_forward) || fail 'cannot inspect host IPv4 forwarding'
+  if [[ $dry_run == true ]]; then describe_forwarding "$forwarding"; fi
+  if [[ $mode == prepare && $forwarding != 1 ]]; then fail 'host IPv4 forwarding must already be enabled'; fi
+fi
 
 owner="canaveral/$installation/$node"
 state_dir=/run/canaveral-mesh
@@ -158,7 +199,6 @@ if jq -e --arg name "$host_link" 'any(.[]; .ifname == $name)' <<<"$links" >/dev/
 fi
 if [[ $mode == teardown ]]; then printf 'mesh topology is already absent\n'; exit 0; fi
 
-[[ $(sysctl -n net.ipv4.ip_forward) == 1 ]] || fail 'host IPv4 forwarding must already be enabled'
 route_table=$(ip -j -4 route show table all | jq -er '[.[] | .dst // "default"] | .[]') || fail 'cannot inspect host routes'
 sockets=$(ss -H -ntu) || fail 'cannot inspect host sockets'
 ipv4_number() {
