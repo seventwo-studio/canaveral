@@ -244,6 +244,16 @@ pub fn set_link_mtu(index: u32, mtu: u32) -> Vec<u8> {
     bytes
 }
 
+pub fn disable_ipv6_autoconfiguration(index: u32) -> Vec<u8> {
+    let mut bytes = link_request(index, None);
+    let mut ipv6 = Vec::new();
+    attr(&mut ipv6, 8, &[1]); // IFLA_INET6_ADDR_GEN_MODE = IN6_ADDR_GEN_MODE_NONE
+    let mut families = Vec::new();
+    nested(&mut families, INET6, &ipv6);
+    nested(&mut bytes, 26, &families); // IFLA_AF_SPEC
+    bytes
+}
+
 pub fn create_link(name: &str) -> Vec<u8> {
     let mut bytes = named_link(name);
     let mut info = Vec::new();
@@ -327,8 +337,8 @@ fn ip(family: u16, bytes: &[u8]) -> io::Result<IpAddr> {
     }
 }
 
-pub fn address_request(index: u32, address: IpAddr) -> Vec<u8> {
-    let (family, length, value) = prefix(address);
+pub fn address_request(index: u32, address: IpAddr, length: u8) -> Vec<u8> {
+    let (family, _, value) = prefix(address);
     let mut bytes = vec![family as u8, length, 0, 0];
     bytes.extend(index.to_ne_bytes());
     attr(&mut bytes, 1, &value);
@@ -336,7 +346,18 @@ pub fn address_request(index: u32, address: IpAddr) -> Vec<u8> {
     bytes
 }
 
-pub fn address(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
+pub fn overlay_address_request(index: u32, address: IpAddr) -> Vec<u8> {
+    let (_, length, _) = prefix(address);
+    let mut bytes = address_request(index, address, length);
+    if address.is_ipv6() {
+        // IFA_FLAGS: no DAD on the isolated tunnel, and no kernel prefix
+        // route. The reconciler owns all unicast routes through this link.
+        attr(&mut bytes, 8, &0x202u32.to_ne_bytes());
+    }
+    bytes
+}
+
+pub fn address(data: &[u8], index: u32) -> io::Result<Option<(IpAddr, u8)>> {
     if u32_at(data, 4)? != index {
         return Ok(None);
     }
@@ -345,7 +366,7 @@ pub fn address(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
     raw.iter()
         .find(|field| field.0 == 2)
         .or_else(|| raw.iter().find(|field| field.0 == 1))
-        .map(|field| ip(family, field.1))
+        .map(|field| ip(family, field.1).map(|address| (address, data[1])))
         .transpose()
 }
 
@@ -393,6 +414,72 @@ pub fn route(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
             Ok(address)
         })
         .transpose()
+}
+
+pub fn overlay_route(
+    data: &[u8],
+    index: u32,
+    local_addresses: &std::collections::BTreeSet<IpAddr>,
+) -> io::Result<Option<IpAddr>> {
+    let header = data.get(..12).ok_or_else(malformed)?;
+    let fields = attrs(&data[12..])?;
+    if !fields
+        .iter()
+        .any(|field| field.0 == 4 && u32_at(field.1, 0).ok() == Some(index))
+    {
+        return Ok(None);
+    }
+    let table = fields
+        .iter()
+        .find(|field| field.0 == 15)
+        .map_or_else(|| Ok(u32::from(header[4])), |field| u32_at(field.1, 0))?;
+    let destination = fields
+        .iter()
+        .find(|field| field.0 == 1)
+        .map(|field| ip(header[0].into(), field.1))
+        .transpose()?;
+    let protocol = header[5];
+    let scope = header[6];
+    let kind = header[7];
+
+    // The local table holds the address itself for local delivery. Linux
+    // also installs the IPv6 multicast route there on interface startup.
+    // Neither entry is a unicast path. Admit only those exact kernel forms.
+    if table == 255
+        && protocol == 2
+        && header[2..4] == [0, 0]
+        && !fields
+            .iter()
+            .any(|field| matches!(field.0, 5 | 9 | 18 | 21 | 22 | 30))
+    {
+        let local = kind == 2
+            && destination.is_some_and(|address| {
+                local_addresses.contains(&address)
+                    && header[1] == prefix(address).1
+                    && scope == if address.is_ipv6() { 0 } else { 254 }
+            });
+        let multicast = kind == 5
+            && scope == 0
+            && header[1] == 8
+            && destination == Some(Ipv6Addr::from(0xff00u128 << 112).into());
+        if local || multicast {
+            return Ok(None);
+        }
+    }
+
+    let unexpected = || {
+        let destination =
+            destination.map_or_else(|| "default".into(), |address| address.to_string());
+        format!("unmanaged route through Linux WireGuard interface: destination={destination}/{} table={table} protocol={protocol} scope={scope} type={kind}", header[1])
+    };
+    match route(data, index) {
+        Ok(Some(address)) => Ok(Some(address)),
+        Ok(None) => Err(io::Error::new(io::ErrorKind::InvalidData, unexpected())),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", unexpected()),
+        )),
+    }
 }
 
 pub fn family_request() -> Vec<u8> {
@@ -969,6 +1056,47 @@ mod tests {
         assert!(route(&gateway, 7).is_err());
         frame[1] = 64;
         assert!(route(&frame, 7).is_err());
+    }
+
+    #[test]
+    fn configures_only_explicit_ipv6_overlay_addresses_and_routes() {
+        let index = 7;
+        let local: IpAddr = "fd00::7".parse().unwrap();
+        let link = disable_ipv6_autoconfiguration(index);
+        let families = attrs(&link[16..]).unwrap();
+        assert_eq!(families[0].0, 26);
+        let ipv6 = attrs(families[0].1).unwrap();
+        assert_eq!(ipv6[0].0, 10);
+        let mode = attrs(ipv6[0].1).unwrap();
+        assert_eq!((mode[0].0, mode[0].1), (8, [1].as_slice()));
+
+        let add = overlay_address_request(index, local);
+        let flags = attrs(&add[8..])
+            .unwrap()
+            .into_iter()
+            .find(|attribute| attribute.0 == 8)
+            .unwrap();
+        assert_eq!(u32_at(flags.1, 0).unwrap(), 0x202);
+
+        let owned = [local].into();
+        let mut kernel_local = route_request(index, local);
+        kernel_local[4..8].copy_from_slice(&[255, 2, 0, 2]);
+        assert_eq!(overlay_route(&kernel_local, index, &owned).unwrap(), None);
+        assert!(overlay_route(&kernel_local, index, &Default::default()).is_err());
+        let mut multicast = route_request(index, "ff00::".parse().unwrap());
+        multicast[1] = 8;
+        multicast[4..8].copy_from_slice(&[255, 2, 0, 5]);
+        assert_eq!(overlay_route(&multicast, index, &owned).unwrap(), None);
+        multicast[7] = 1;
+        assert!(overlay_route(&multicast, index, &owned).is_err());
+
+        let mut automatic_prefix = route_request(index, "fe80::".parse().unwrap());
+        automatic_prefix[1] = 64;
+        automatic_prefix[5] = 2;
+        let error = overlay_route(&automatic_prefix, index, &owned).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("destination=fe80::/64 table=254 protocol=2 scope=0 type=1"));
     }
 
     #[test]

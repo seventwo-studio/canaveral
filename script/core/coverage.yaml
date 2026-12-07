@@ -4626,6 +4626,7 @@ coverage:
           - canaveral_mesh::linux::wire::tests::peer_batches_replace_once_and_preserve_every_host_route
           - canaveral_mesh::linux::wire::tests::decodes_wireguard_dump_and_rejects_wider_native_prefix
           - canaveral_mesh::linux::wire::tests::reads_linux_ipv6_universe_scope_host_route
+          - canaveral_mesh::linux::wire::tests::configures_only_explicit_ipv6_overlay_addresses_and_routes
           - canaveral_mesh::linux::program::tests::gate_program_checks_deadline_revision_epoch_generation_and_relay_permit
           - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
           - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
