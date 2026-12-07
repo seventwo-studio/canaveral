@@ -5,6 +5,7 @@ use serde_json::json;
 pub(crate) const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 pub(super) const OWNER: &str = "canaveral.execution";
 const CLONE_NAMESPACE_MASK: u64 = 0x7e02_0080;
+const LINUX_ENOSYS: u32 = 38;
 
 // Moby default allows these x86-64 ABI entries. Each row names the
 // unfiltered equivalent already in our common allowlist.
@@ -44,6 +45,7 @@ const X86_FIXED_CLONES: &[(&str, u64)] = &[
 enum Profile {
     Previous,
     BeforeFork,
+    BeforeSendfile,
     Current,
 }
 
@@ -90,8 +92,9 @@ pub(super) fn matches_spec(
     };
     Ok(matches(Profile::Current)?
         || (!require_current
-            && architecture == "x86_64"
-            && (matches(Profile::Previous)? || matches(Profile::BeforeFork)?)))
+            && (matches(Profile::BeforeSendfile)?
+                || (architecture == "x86_64"
+                    && (matches(Profile::Previous)? || matches(Profile::BeforeFork)?)))))
 }
 
 fn render(
@@ -200,9 +203,11 @@ fn render_with_annotation(
         "poll",
         "ppoll",
         "pread64",
+        "preadv",
         "prlimit64",
         "pselect6",
         "pwrite64",
+        "pwritev",
         "read",
         "readlink",
         "readlinkat",
@@ -221,6 +226,8 @@ fn render_with_annotation(
         "sched_getaffinity",
         "sched_yield",
         "select",
+        // Transfer between already-open readable and writable descriptors.
+        "sendfile",
         "sendmmsg",
         "sendmsg",
         "sendto",
@@ -257,12 +264,15 @@ fn render_with_annotation(
         "unlink",
         "unlinkat",
     ];
+    if profile != Profile::Current {
+        syscalls.retain(|name| !matches!(*name, "preadv" | "pwritev" | "sendfile"));
+    }
     // Keep the historical ordering for exact OCI ownership checks. Names
     // without an ARM64 syscall number have no effect on that architecture.
     if arch == "x86_64" {
         if profile == Profile::Previous {
             syscalls.push("fork");
-        } else if profile == Profile::Current {
+        } else if matches!(profile, Profile::BeforeSendfile | Profile::Current) {
             let aliases: Vec<_> = X86_ALIASES
                 .iter()
                 .filter(|(legacy, modern)| syscalls.contains(modern) && !syscalls.contains(legacy))
@@ -296,7 +306,7 @@ fn render_with_annotation(
             "options":["bind","ro","nosuid","nodev","noexec"]
         }));
     }
-    let value = json!({
+    let mut value = json!({
         "ociVersion": "1.1.0",
         "process": {
             "terminal": false, "user": {"uid": 65534, "gid": 65534},
@@ -329,7 +339,7 @@ fn render_with_annotation(
                     {"names":syscalls,"action":"SCMP_ACT_ALLOW"},
                     {"names":["clone"],"action":"SCMP_ACT_ALLOW",
                      "args":[{"index":0,"value":CLONE_NAMESPACE_MASK,"valueTwo":0,"op":"SCMP_CMP_MASKED_EQ"}]},
-                    {"names":["clone3"],"action":"SCMP_ACT_ERRNO","errnoRet":38},
+                    {"names":["clone3"],"action":"SCMP_ACT_ERRNO","errnoRet":LINUX_ENOSYS},
                     {"names":["socket","socketpair"],"action":"SCMP_ACT_ALLOW",
                      "args":[{"index":0,"value":1,"op":"SCMP_CMP_EQ"}]},
                     {"names":["socket"],"action":"SCMP_ACT_ALLOW",
@@ -347,6 +357,11 @@ fn render_with_annotation(
         },
         "annotations": {OWNER: owner, "canaveral.network": annotation}
     });
+    if profile == Profile::Current {
+        // Libc can retry newer syscalls such as pwritev2 through allowed
+        // older interfaces when the kernel reports ENOSYS.
+        value["linux"]["seccomp"]["defaultErrnoRet"] = json!(LINUX_ENOSYS);
+    }
     serde_json::to_vec(&value).map_err(|_| Error::EngineUnavailable)
 }
 
@@ -600,6 +615,72 @@ mod tests {
                 !unfiltered(&x86, name),
                 "unexpected x86-64 admission of {name}"
             );
+        }
+    }
+
+    #[test]
+    fn seccomp_unlisted_calls_return_enosys() {
+        for arch in ["x86_64", "aarch64"] {
+            let value = actual_for(arch);
+            let seccomp = &value["linux"]["seccomp"];
+            assert_eq!(seccomp["defaultAction"], "SCMP_ACT_ERRNO");
+            assert_eq!(seccomp["defaultErrnoRet"], 38);
+            let rules = seccomp["syscalls"].as_array().unwrap();
+            for name in [
+                "preadv2",
+                "pwritev2",
+                "openat2",
+                "unshare",
+                "mount",
+                "setns",
+                "init_module",
+                "ptrace",
+                "add_key",
+                "bpf",
+                "perf_event_open",
+                "clock_settime",
+            ] {
+                assert!(
+                    !rules
+                        .iter()
+                        .any(|rule| rule["names"].as_array().unwrap().contains(&json!(name))),
+                    "{arch}: {name} must use the default denial"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn previous_seccomp_profile_remains_owned_on_both_architectures() {
+        let project = crate::Id::try_from(uuid::Uuid::from_u128(4)).unwrap();
+        let execution = crate::Execution {
+            organisation: crate::Id::try_from(uuid::Uuid::from_u128(1)).unwrap(),
+            workload: crate::Id::try_from(uuid::Uuid::from_u128(2)).unwrap(),
+            generation: std::num::NonZeroU64::MIN,
+            slot: 0,
+            node_incarnation: std::num::NonZeroU64::MIN,
+            permit: crate::Id::try_from(uuid::Uuid::from_u128(3)).unwrap(),
+        };
+        let attached = crate::attached_network::fixture_network(project, execution, 5);
+        let member = member();
+        let group = "/canaveral-fixture/r-fixture/member";
+        for arch in ["x86_64", "aarch64"] {
+            for network in [None, Some(&attached)] {
+                let old = render(
+                    &member,
+                    group,
+                    "owner",
+                    network,
+                    arch,
+                    Profile::BeforeSendfile,
+                )
+                .unwrap();
+                assert!(matches_spec(&member, group, "owner", network, &old, arch, false).unwrap());
+                assert!(!matches_spec(&member, group, "owner", network, &old, arch, true).unwrap());
+                assert!(
+                    !matches_spec(&member, group, "foreign", network, &old, arch, false).unwrap()
+                );
+            }
         }
     }
 

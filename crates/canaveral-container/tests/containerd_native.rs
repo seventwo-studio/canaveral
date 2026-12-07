@@ -529,7 +529,13 @@ mod linux {
 
         let pulled = crate::native_registry::external(&root, project, IMAGE);
         let mut probe = member("probe");
-        probe.command = vec!["/isolation".into()];
+        probe.command = [
+            "/bin/sh",
+            "-ec",
+            "printf '%s\\n' stdout; printf '%s\\n' stderr >&2; exec /isolation",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         probe.limits.memory_bytes = 96 << 20;
         assert_eq!(
             runtime
@@ -559,6 +565,9 @@ mod linux {
                 assert_eq!(status, 0, "native isolation probe failed, stage {status}");
                 #[cfg(target_arch = "x86_64")]
                 println!("native in-task x86-64 fork, creat and open syscalls confirmed");
+                println!("native shell writes to stdout and stderr under set -e");
+                println!("native libc positional writes and sendfile response bytes confirmed");
+                println!("native preadv2, pwritev2 and clone3 syscalls return ENOSYS");
                 for name in [
                     "unshare",
                     "mount",

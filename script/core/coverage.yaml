@@ -2758,9 +2758,20 @@ coverage:
       - feature:containerd-aggregate-cgroup-budget
       - feature:containerd-owned-image-disk-budget
       - feature:containerd-in-task-denials
+      - feature:containerd-libc-positional-io-and-sendfile
+      - feature:containerd-shell-stdout-and-stderr-writable
     checks:
       - job: core/container-native
         tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
+      - feature:container-seccomp-enosys-default
+      - feature:container-previous-seccomp-ownership
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::oci::tests::oci_golden
+          - canaveral_container::oci::tests::seccomp_unlisted_calls_return_enosys
+          - canaveral_container::oci::tests::previous_seccomp_profile_remains_owned_on_both_architectures
   - capabilities:
       - container-operation:Runtime.create_with_registry_images_and_network
       - feature:container-attached-network-intent-and-replay

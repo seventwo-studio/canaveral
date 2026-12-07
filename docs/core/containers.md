@@ -119,10 +119,30 @@ execution must serve one organisation. Running this adapter directly on a
 shared host would share the kernel and that host identity across tenants.
 
 The policy drops all capabilities, sets no-new-privileges and installs a
-fixed default-deny seccomp allowlist. x86-64 admits legacy syscall forms
+fixed default-deny seccomp allowlist. Unlisted calls return `ENOSYS` so
+libc can fall back to allowed interfaces. This lets musl retry positional
+writes through `pwrite64`, and lets glibc use `preadv` and `pwritev` for
+unflagged calls to the newer variants. Those vector calls operate on
+already-open descriptors and caller buffers. `sendfile` uses the caller's
+readable input and writable output descriptors directly.
+
+The policy already admits `statx`, `faccessat2`, `epoll_pwait2`, `rseq`,
+`membarrier` and `close_range`. It keeps `copy_file_range`, `splice` and
+`tee` off the allowlist. Applications can use buffered I/O for file and
+pipe transfers. `openat2` and `clone3` return `ENOSYS`. `openat` is
+available, and ordinary process creation uses the restricted `clone` path.
+File advice, locks and explicit mapped writeback (`fadvise64`, `flock` and
+`msync`) stay outside this profile. It also excludes anonymous file creation
+with `memfd_create`, directory changes by descriptor with `fchdir`, and
+file timestamp, mode and owner changes through `utimensat`, `fchmod`,
+`fchmodat`, `fchown` and `fchownat`. Thread signalling uses `tgkill`.
+Timed waits can use `nanosleep` or an event poll timeout. The profile keeps
+`tkill`, interval timer signals and process priority controls unavailable.
+
+x86-64 admits legacy syscall forms
 with an unfiltered equivalent in the common policy. Its argumentless
 `fork` and `vfork` use fixed flags that satisfy the namespace mask on
-`clone`. Existing x86-64 objects with a previous exact profile can be
+`clone`. Existing objects with a previous exact profile can be
 observed and removed. Recreate them to start with the updated policy.
 Socket operations allow UNIX, IPv4 and
 IPv6. Socketpair permits UNIX. NETLINK, VSOCK, namespace changes, mounts,
@@ -144,8 +164,9 @@ Compatibility reference for the independently maintained syscall list is the
 licensed under [Apache-2.0](https://github.com/moby/profiles/blob/main/LICENSE).
 The required Linux job pulls an image from a loopback HTTPS registry using a
 fixture CA, starts it in containerd, and checks its running state and cleanup.
-The job also runs the ordinary image and in-task denial probe and reads back
-resource and isolation settings from the kernel. A separate comparison
+The job also verifies shell writes to stdout and stderr, positional I/O,
+file-to-socket transfer, syscall denials and kernel resource and isolation
+settings. A separate comparison
 shows that Go classifies the ambiguous entry as a directory and the
 scanner refuses the layer before containerd receives it. This comparison
 ends at the scanner and leaves containerd’s unpack behavior untested.
@@ -289,9 +310,16 @@ Every tool entry has a `path` and a hexadecimal `sha256`. The current native
 adapter needs root-owned trusted paths, namespace mount administration and
 network administration. The worker writes a stub resolver configuration for
 the project gateway on port 53. It uses no external workload egress.
+Query project DNS from a workload attached to that project's bridge.
+A query from the host network namespace is outside the bridge and times
+out by design.
 The host and control process need DNS and HTTPS access to the named registry
-for image resolution and pull. Image size limits apply independently to the
-compressed and expanded bytes.
+for image resolution and pull. `imageBytes` independently caps each image's
+compressed transfer and expanded unpack budget, including archive framing
+and filesystem allocation. Size it for the expanded layers. The example
+uses 128 MiB to accommodate images such as the ARM64 nginx image with
+57.2 MiB of regular files before unpack overhead. Its 64-process limit
+leaves room for an nginx master and two auto workers on a two-vCPU host.
 
 A dedicated host may have both VM and container roles. Container admission
 still requires the dedicated tenancy and an exact committed container
@@ -501,7 +529,7 @@ jq -n --arg org "$ORG" --arg root "$root" --arg version "$VERSION" \
    registryStaging:($root+"/registry-staging"),imageRoot:($root+"/images"),
    containerdSocket:($root+"/run/containerd.sock"),containerdVersion:$version,
    cgroupParent:"/sys/fs/cgroup/canaveral-executor",cpuMillis:1000,
-   memoryBytes:268435456,processLimit:64,imageCacheBytes:536870912,imageBytes:33554432,
+   memoryBytes:268435456,processLimit:64,imageCacheBytes:536870912,imageBytes:134217728,
    range:{base:"10.80.0.0",prefix:24,project_prefix:28},
    ctr:$ctr,shim:$shim,runc:$runc,ip:$ip,nft:$nft,nsenter:$nsenter,conntrack:$conntrack}' \
   > "$root/executor.json"

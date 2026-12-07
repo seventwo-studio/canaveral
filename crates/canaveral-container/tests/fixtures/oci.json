@@ -71,6 +71,7 @@
         "SCMP_ARCH_X86_64"
       ],
       "defaultAction": "SCMP_ACT_ERRNO",
+      "defaultErrnoRet": 38,
       "syscalls": [
         {
           "action": "SCMP_ACT_ALLOW",
@@ -140,9 +141,11 @@
             "poll",
             "ppoll",
             "pread64",
+            "preadv",
             "prlimit64",
             "pselect6",
             "pwrite64",
+            "pwritev",
             "read",
             "readlink",
             "readlinkat",
@@ -161,6 +164,7 @@
             "sched_getaffinity",
             "sched_yield",
             "select",
+            "sendfile",
             "sendmmsg",
             "sendmsg",
             "sendto",
