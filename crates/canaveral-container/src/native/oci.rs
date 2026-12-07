@@ -664,23 +664,37 @@ mod tests {
         let attached = crate::attached_network::fixture_network(project, execution, 5);
         let member = member();
         let group = "/canaveral-fixture/r-fixture/member";
-        for arch in ["x86_64", "aarch64"] {
-            for network in [None, Some(&attached)] {
-                let old = render(
-                    &member,
-                    group,
-                    "owner",
-                    network,
-                    arch,
-                    Profile::BeforeSendfile,
-                )
-                .unwrap();
-                assert!(matches_spec(&member, group, "owner", network, &old, arch, false).unwrap());
-                assert!(!matches_spec(&member, group, "owner", network, &old, arch, true).unwrap());
-                assert!(
-                    !matches_spec(&member, group, "foreign", network, &old, arch, false).unwrap()
-                );
-            }
+        // Spec bytes exactly as 7dca8eb7 rendered them, before sendfile,
+        // preadv and pwritev joined the allowlist.
+        let goldens: [(&str, Option<&AttachedNetwork>, &[u8]); 4] = [
+            (
+                "x86_64",
+                None,
+                include_bytes!("../../tests/fixtures/oci-7dca8eb7-x86_64-isolated.json"),
+            ),
+            (
+                "x86_64",
+                Some(&attached),
+                include_bytes!("../../tests/fixtures/oci-7dca8eb7-x86_64-attached.json"),
+            ),
+            (
+                "aarch64",
+                None,
+                include_bytes!("../../tests/fixtures/oci-7dca8eb7-aarch64-isolated.json"),
+            ),
+            (
+                "aarch64",
+                Some(&attached),
+                include_bytes!("../../tests/fixtures/oci-7dca8eb7-aarch64-attached.json"),
+            ),
+        ];
+        for (arch, network, golden) in goldens {
+            let old = golden.trim_ascii_end();
+            let current = render(&member, group, "owner", network, arch, Profile::Current).unwrap();
+            assert_ne!(old, current.as_slice(), "{arch}");
+            assert!(matches_spec(&member, group, "owner", network, old, arch, false).unwrap());
+            assert!(!matches_spec(&member, group, "owner", network, old, arch, true).unwrap());
+            assert!(!matches_spec(&member, group, "foreign", network, old, arch, false).unwrap());
         }
     }
 
