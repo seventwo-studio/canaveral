@@ -509,7 +509,7 @@ mod linux {
             if let Lifecycle::Exited { status, .. } = probe.replica {
                 assert_eq!(status, 0, "native isolation probe failed, stage {status}");
                 #[cfg(target_arch = "x86_64")]
-                println!("native in-task x86-64 fork syscall confirmed");
+                println!("native in-task x86-64 fork, creat and open syscalls confirmed");
                 for name in [
                     "unshare",
                     "mount",
