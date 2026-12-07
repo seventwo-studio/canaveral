@@ -220,6 +220,46 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
   - capabilities:
+      - feature:service-endpoint-continuous-resolution
+      - feature:service-endpoint-consumer-margin
+      - feature:service-probe-result-refreshes-running-observation
+      - feature:service-probe-lifetime-floor
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::a_healthy_replica_stays_resolvable_at_every_host_report_cadence
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::a_healthy_replica_resolves_continuously_and_withdraws_within_bounds
+  - capabilities:
+      - feature:host-executor-endpoint-withdrawal-bounds
+      - feature:host-executor-endpoint-read-loss-keeps-bounded-answer
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::a_healthy_replica_resolves_continuously_and_withdraws_within_bounds
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::only_a_failure_in_transit_keeps_the_last_bounded_answer
+  - capabilities:
+      - feature:project-dns-existing-name-servfail-not-nxdomain
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::an_existing_name_without_a_current_endpoint_is_unavailable_not_absent
+  - capabilities:
+      - feature:host-executor-probe-report-window
+      - feature:host-executor-uncommitted-report-sends-running-sample
+      - feature:host-executor-probe-report-fairness
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::probes::tests::every_report_can_carry_a_probe_result_within_interval_plus_timeout
+          - canaverald-bin::node_enrolment::executor::probes::tests::a_report_control_did_not_commit_is_followed_by_a_running_sample
+          - canaverald-bin::node_enrolment::executor::probes::tests::checked_containers_take_turns_by_unreported_results
+  - capabilities:
+      - feature:host-member-report-cadence
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::every_running_execution_reports_within_seven_seconds_inside_its_budget
+  - capabilities:
       - cli:host-executor
       - feature:host-executor-exact-durable-handoff
       - feature:host-executor-observation-freshness

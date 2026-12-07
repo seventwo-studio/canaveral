@@ -141,26 +141,18 @@ impl Networks {
         self.controller
             .poll_committed_dns(&self.floors, |network, name, clock| {
                 let now = Instant(clock.millis.get().saturating_mul(1_000_000));
-                let mut fresh = false;
-                let mut handles = Vec::new();
-                for entry in publications
+                let handles: Vec<_> = publications
                     .values()
-                    .filter(|entry| entry.network == network)
-                {
-                    let object = entry.work.object.id;
-                    if name.as_str() != format!("svc-{object}")
-                        && name.as_str() != format!("svc-{object}-{}", entry.work.replica)
-                    {
-                        continue;
-                    }
-                    if let Some(ready) = entry.evidence.current(now) {
-                        fresh = true;
-                        if ready {
-                            handles.push(entry.handle);
-                        }
-                    }
-                }
-                fresh.then_some(handles)
+                    .filter(|entry| {
+                        let object = entry.work.object.id;
+                        entry.network == network
+                            && (name.as_str() == format!("svc-{object}")
+                                || name.as_str() == format!("svc-{object}-{}", entry.work.replica))
+                            && entry.evidence.current(now) == Some(true)
+                    })
+                    .map(|entry| entry.handle)
+                    .collect();
+                endpoints::answer(handles)
             })
             .map_err(engine_unavailable)?;
         Ok(())
@@ -567,9 +559,9 @@ impl Host {
                             request = "service_endpoints",
                             path = "placement_v1/service_endpoints",
                             %error,
-                            "withdrawing endpoint evidence after request failed"
+                            "endpoint evidence read failed"
                         );
-                        publication.evidence.withdraw();
+                        publication.evidence.failed(&error);
                     }
                 }
             }

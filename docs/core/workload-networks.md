@@ -114,13 +114,30 @@ one-second window. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
 The resolver worker calls `poll_dns` to service local and upstream queries. The enrolled
 executor supplies a separate live projection of committed endpoint handles.
-An expired or unavailable projection yields SERVFAIL. A fresh empty result
-yields NXDOMAIN. A valid cached answer still requires the live attachment
+For a name of a service the host runs, the answer is its current addresses
+or SERVFAIL. It is never NXDOMAIN: clients treat NXDOMAIN as final, stop
+retrying and may cache it, while an unready replica, lapsed evidence, a
+fenced attachment or an unavailable projection can recover within seconds.
+`poll_dns` without the committed projection keeps answering NXDOMAIN for an
+empty local result. A valid cached answer still requires the live attachment
 in the project's local journal and expires on the host boot clock. The
 executor requests one service at a time using a current consumer permit in
 that project. A read scans at most four 64-row pages at one committed revision
 and clock. Control admits up to 64 endpoint reads from an enrolled node in a
 five-second window on a budget separate from placement.
+
+A continuously healthy replica resolves continuously, and an answer never
+outlives control's own withdrawal. The executor reads its endpoint page every
+700 ms and serves each read until the earliest of three bounds, all counted
+from the read's send time on the boot clock: three seconds; one tick cap
+(five seconds) after the last read that saw the committed clock advance; and
+`validUntil - clock` less the consumer margin of eleven seconds. A read lost
+in transit keeps the previous bound; a refusal withdraws at once. Hence a
+committed probe failure, fence or retirement stops answers within three
+seconds, a stopped committed clock within six, and a supervision loop that
+ends with its lease within three, before the kernel's attachment deadline.
+See [service readiness](containers.md#service-readiness-timing) for the
+report cadence that keeps `validUntil` ahead of these bounds.
 Upstream sockets are nonblocking. Up to 64 requests are in flight across
 projects for up to 300 ms each. A reply is delivered only while its exact
 client attachment still has outbound authority.

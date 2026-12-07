@@ -900,22 +900,24 @@ impl<E: Engine> ProjectNetworks<E> {
         now: Deadline,
         handles: &[AttachmentHandle],
     ) -> Option<Vec<Ipv4Addr>> {
-        Some(
-            self.active_project(network, now)?
-                .endpoints
-                .values()
-                .filter(|endpoint| {
-                    endpoint.state != EndpointState::Fenced
-                        && (&endpoint.spec.service == name || &endpoint.spec.replica == name)
-                        && handles.contains(&endpoint.handle)
-                        && endpoint
-                            .spec
-                            .deadline
-                            .is_some_and(|deadline| deadline.valid_at(now))
-                })
-                .map(|endpoint| endpoint.address)
-                .collect(),
-        )
+        let addresses: Vec<_> = self
+            .active_project(network, now)?
+            .endpoints
+            .values()
+            .filter(|endpoint| {
+                endpoint.state != EndpointState::Fenced
+                    && (&endpoint.spec.service == name || &endpoint.spec.replica == name)
+                    && handles.contains(&endpoint.handle)
+                    && endpoint
+                        .spec
+                        .deadline
+                        .is_some_and(|deadline| deadline.valid_at(now))
+            })
+            .map(|endpoint| endpoint.address)
+            .collect();
+        // Committed evidence named these endpoints, so the service exists.
+        // A fenced or expired attachment is unavailable, not absent.
+        (!addresses.is_empty()).then_some(addresses)
     }
 
     #[cfg(any(target_os = "linux", test))]

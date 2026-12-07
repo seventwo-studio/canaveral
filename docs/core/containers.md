@@ -405,8 +405,50 @@ thread in the replica's pinned network namespace. A failed probe withdraws
 readiness through the committed report path. The project resolver publishes
 addresses only while both the exact attachment and committed endpoint
 evidence are current. Its stub listens at the project gateway on UDP port 53.
-The stub publishes IPv4 A records. An AAAA query for an existing service
-returns an empty answer.
+The stub publishes IPv4 A records. An AAAA query for an existing ready
+service returns an empty answer. While no endpoint of an existing service is
+current, both return SERVFAIL, never NXDOMAIN.
+
+### Service readiness timing
+
+Each value below protects one thing; together they keep two promises. A
+continuously healthy replica resolves continuously on its project network.
+An answer never outlives the moment control would withdraw the endpoint, nor
+the host's own authority.
+
+| Interval | Value | What it protects |
+| --- | --- | --- |
+| Committed clock tick | every second, at most 5 s charged (`CLOCK_TICK_CAP`) | Logical time cannot jump far |
+| Issuer margin | 10 s added to every control grant | A deadline survives one in-flight tick and one accumulated interval |
+| Running grant | commit + 15 + 10 s | Readiness lapses without reports |
+| Probe grant | commit + max(3 × interval + timeout, 15) + 10 s | A probe that stops reporting lapses |
+| Consumer margin | 11 s (1 + 2 × tick cap) | A consumer stops before control's clock can reach `validUntil` |
+| Host endpoint read | every 700 ms, cached at most 3 s | A committed withdrawal reaches DNS in 3 s |
+| Stopped clock | 5 s after the last read that saw it advance | Answers stop when logical time stops |
+| Report cadence | 2 s between scans, 250 ms between requests | Each execution reports in about 3 s alone and at most 7 s with eight |
+| Probe report window | interval + timeout | A probe result is not lost to phase between probes and reports |
+| DNS answer TTL | 0 | No resolver extends an answer |
+| Local running receipt | 3 s after the loop's last running sample | Lease loss or a dead loop stops answers in 3 s |
+| Attachment deadline | renewed every 4 s from the lease | The kernel cuts traffic without the executor |
+
+A report carries a probe result when one is unreported and inside its window,
+otherwise a running sample. Control counts an accepted probe result as a
+running sample too, because the host sends one only while its running receipt
+is current. A result cannot revive a lapsed observation: after a report that
+control did not commit, the host sends a running sample. Checked containers
+share their execution's report channel. The one with the most results control
+has not seen goes first, older result first on a tie. An unreported result
+holds back its container's next probe for at most one interval.
+
+The invariant is that every report leaves at least `grant - 11 s` of serving
+time, and the next report of the same kind arrives first. A running sample
+leaves 14 s; a probe at least 14 s. With one checked container and a cadence
+of up to 7 s, at least 7 s of serving time remains at the worst read, which
+is the slack for a slow host or lost reads. Two checked containers each get a
+result at most every other report, which holds with at least 5 s of slack up
+to a 5 s cadence, about five executions on one host. More checked containers
+or more executions need a faster report channel. Control admits 32 placement
+requests per node in five seconds; the report loop uses at most 20.
 
 The kernel continues to enforce the installed network deadline while the
 supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the

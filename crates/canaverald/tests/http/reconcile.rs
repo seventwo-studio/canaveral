@@ -4892,11 +4892,6 @@ async fn assert_resumed_service_evidence_advances_revision(with_probe: bool) {
         success_threshold: 1,
         failure_threshold: 1,
     });
-    let lifetime = if with_probe {
-        4
-    } else {
-        SERVICE_OBSERVATION_STALE_SECONDS
-    };
     f.create(spec).await;
     f.passes(&mut f.reconciler(), 16).await;
     let run = f.view().await.unwrap().runs[0];
@@ -4910,20 +4905,39 @@ async fn assert_resumed_service_evidence_advances_revision(with_probe: bool) {
             passed: true,
         },
     };
-    if with_probe {
-        commit(&f.store, Actor::Node(f.node), probe(1), None).await;
-    }
+    let observe = |sequence| Mutation::UpdatePermanentRun {
+        work: run.work,
+        update: PermanentRunUpdate::Observe(PermanentObservation { sequence, ..last }),
+    };
     let query = QueryKind::ServiceEndpoints {
         object: f.object,
         consumer: None,
         after: None,
         limit: 1,
     };
+    let mut last_sequence = last.sequence;
+    let mut evidence_at = None;
+    if with_probe {
+        // A probe result refreshes the running observation and both share a
+        // lifetime, so the probe can lapse first only when a later running
+        // sample keeps the observation current.
+        commit(&f.store, Actor::Node(f.node), probe(1), None).await;
+        let View::ServiceEndpoints(probed) = f.read(query.clone()).await.unwrap() else {
+            panic!("no endpoint view");
+        };
+        testing::tick_to(&f.store, probed.clock + 5).await;
+        last_sequence += 1;
+        commit(&f.store, Actor::Node(f.node), observe(last_sequence), None).await;
+        evidence_at = Some(probed.clock);
+    }
     let View::ServiceEndpoints(ready) = f.read(query.clone()).await.unwrap() else {
         panic!("no endpoint view");
     };
     assert_eq!(ready.items.len(), 1);
-    assert_eq!(ready.items[0].valid_until, ready.clock + lifetime + 10);
+    assert_eq!(
+        ready.items[0].valid_until,
+        evidence_at.unwrap_or(ready.clock) + SERVICE_OBSERVATION_STALE_SECONDS + 10
+    );
     testing::tick_to(&f.store, ready.items[0].valid_until).await;
     let View::ServiceEndpoints(expired) = f.read(query.clone()).await.unwrap() else {
         panic!("no endpoint view");
@@ -4936,13 +4950,7 @@ async fn assert_resumed_service_evidence_advances_revision(with_probe: bool) {
     let resume = if with_probe {
         probe(2)
     } else {
-        Mutation::UpdatePermanentRun {
-            work: run.work,
-            update: PermanentRunUpdate::Observe(PermanentObservation {
-                sequence: last.sequence + 1,
-                ..last
-            }),
-        }
+        observe(last_sequence + 1)
     };
     commit(&f.store, Actor::Node(f.node), resume, None).await;
     let View::ServiceEndpoints(resumed) = f.read(query).await.unwrap() else {
@@ -4954,13 +4962,7 @@ async fn assert_resumed_service_evidence_advances_revision(with_probe: bool) {
         resumed.revision > expired.revision,
         "with probe: {with_probe}"
     );
-    // A fresh probe does not refresh the original running observation.
-    let expected_deadline = if with_probe {
-        ready.clock + 25
-    } else {
-        resumed.clock + 25
-    };
-    assert_eq!(resumed.items[0].valid_until, expected_deadline);
+    assert_eq!(resumed.items[0].valid_until, resumed.clock + 25);
 }
 
 #[tokio::test]
