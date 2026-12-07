@@ -11,6 +11,7 @@ Usage: script/lab/lab create NAME [--no-nested]
        script/lab/lab run NAME [--root] -- COMMAND [ARG...]
        script/lab/lab forward NAME HOST_PORT GUEST_PORT
        script/lab/lab container-runtime NAME
+       script/lab/lab networks-native NAME WORKTREE REF
        script/lab/lab cluster
        script/lab/lab --help
 
@@ -25,6 +26,7 @@ CANAVERAL_LAB_HOME overrides the dedicated Lima home (~/.lima-canaveral).
 CANAVERAL_LAB_PROFILE=cluster enables three smaller guests in a dedicated home.
 Forward runs until stopped and binds only to 127.0.0.1 on the Mac.
 Cluster prints the rehearsal recipe without creating guests.
+Networks-native syncs a trusted ref and runs the packet fixture in a running guest.
 HELP
 }
 
@@ -49,7 +51,7 @@ if [[ $verb == cluster && ( $# == 1 || ( $# == 2 && $2 == --help ) ) ]]; then
   exit
 fi
 case "$verb" in
-  create|start|stop|destroy|sync|run|forward|container-runtime)
+  create|start|stop|destroy|sync|run|forward|container-runtime|networks-native)
     if [[ $# == 2 && $2 == --help ]]; then usage; exit 0; fi ;;
   *) bad_usage "unknown verb: $verb" ;;
 esac
@@ -64,6 +66,7 @@ case "$verb" in
     ;;
   start|stop|destroy|container-runtime) [[ $# == 2 ]] || bad_usage "$verb requires NAME" ;;
   sync) [[ $# == 3 || $# == 4 ]] || bad_usage 'sync requires NAME WORKTREE [REF]' ;;
+  networks-native) [[ $# == 4 && -n $4 ]] || bad_usage 'networks-native requires NAME WORKTREE REF' ;;
   run) [[ $# -ge 4 ]] || bad_usage 'run requires NAME [--root] -- COMMAND [ARG...]' ;;
   forward) [[ $# == 4 ]] || bad_usage 'forward requires NAME HOST_PORT GUEST_PORT' ;;
 esac
@@ -283,5 +286,10 @@ case "$verb" in
     ;;
   container-runtime)
     limactl shell --workdir "$guest_lab/source" "$name" bash -s < "$script_dir/container-runtime.sh"
+    ;;
+  networks-native)
+    "$script_dir/lab" sync "$name" "$1" "$2"
+    exec "$script_dir/lab" run "$name" -- env CNV_NETWORK_FIXTURE=1 \
+      cargo test -p canaveral-network --features native-fixture --test project_network_native --locked
     ;;
 esac

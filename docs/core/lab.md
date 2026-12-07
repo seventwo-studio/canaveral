@@ -88,6 +88,17 @@ script/lab/lab run cnv-lab-a -- node --test script/core/linux-mesh-fixture.test.
 script/lab/lab run cnv-lab-a -- bash script/test_mesh_linux.sh
 ```
 
+For the hosted **Project network packets (Ubuntu)** fixture, use a running
+cluster-profile guest with `iproute2`, `nftables`, `conntrack`,
+`iputils-ping`, `iputils-arping` and `tcpdump`. Run one fixture at a time
+per guest and select a trusted ref. The command replaces the guest source
+with a Git archive, reuses the guest-only Cargo cache and lets the fixture
+enter its privileged namespaces inside the guest.
+
+```sh
+script/lab/lab networks-native cnv-lab-c1 /path/to/networks-worktree REF
+```
+
 For QEMU, follow the verification section in
 `crates/canaveral-vm/README.md` on the driver ref. Build the helper and
 native test as the Lima user. Run the native test with a KVM-capable

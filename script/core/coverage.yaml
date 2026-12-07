@@ -22,6 +22,7 @@ coverage:
       - feature:lab_linux_cluster_guest_provisioning
       - feature:lab_linux_loopback_forward
       - feature:lab_linux_cluster_recipe
+      - feature:lab_linux_networks_native
     checks:
       - job: core/lab
         tests:
@@ -46,6 +47,7 @@ coverage:
           - "lab::cluster provisioning requests the mesh and project network tools"
           - "lab::HTTP forwarding uses only an owned guest and one foreground loopback tunnel"
           - "lab::cluster recipe is read-only and runtime installation is sent only to an owned guest"
+          - "lab::networks-native runs the hosted packet fixture on a pinned guest snapshot"
   - capabilities:
       - api:getInstallation
       - api:editInstallation
