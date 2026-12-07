@@ -23,6 +23,7 @@ use uuid::Uuid;
 mod control;
 mod member;
 pub(crate) mod mesh;
+pub(crate) mod placement;
 mod renewal;
 pub(crate) use control::replica::BootstrapReplica;
 pub(crate) use control::{listen, run_local_mesh, Listener};
@@ -146,6 +147,23 @@ impl SubjectId {
         )
     }
 
+    fn from_uri(uri: &str) -> Result<Self, Failure> {
+        let mut fields = uri
+            .strip_prefix("urn:canaveral:node:")
+            .ok_or_else(crypto_error)?
+            .split(':');
+        let mut next = || fields.next().ok_or_else(crypto_error);
+        let subject = Self {
+            installation_id: next()?.parse().map_err(|_| crypto_error())?,
+            node_id: next()?.parse().map_err(|_| crypto_error())?,
+            incarnation: next()?.parse().map_err(|_| crypto_error())?,
+        };
+        if fields.next().is_some() || subject.incarnation == 0 {
+            return Err(crypto_error());
+        }
+        Ok(subject)
+    }
+
     fn replication_identity(self) -> PeerIdentity {
         PeerIdentity {
             installation_id: self.installation_id,
@@ -193,6 +211,9 @@ enum Request {
     MeshV1 {
         request: mesh::Request,
     },
+    PlacementV1 {
+        request: placement::Request,
+    },
 }
 
 impl Request {
@@ -202,7 +223,8 @@ impl Request {
             Self::Report { .. }
             | Self::Checkpoint { .. }
             | Self::Heartbeat { .. }
-            | Self::MeshV1 { .. } => Err(crypto_error()),
+            | Self::MeshV1 { .. }
+            | Self::PlacementV1 { .. } => Err(crypto_error()),
         }
     }
 
@@ -258,6 +280,9 @@ enum Reply {
     },
     MeshV1 {
         plan: mesh::Plan,
+    },
+    PlacementV1 {
+        reply: placement::Reply,
     },
 }
 
@@ -349,17 +374,8 @@ fn decode_claim(cert: &CertificateDer<'_>) -> Result<(SubjectId, String, u64), F
     let [GeneralName::URI(uri), other @ ..] = field.value.general_names.as_slice() else {
         return Err(crypto_error());
     };
-    let mut fields = uri
-        .strip_prefix("urn:canaveral:node:")
-        .ok_or_else(crypto_error)?
-        .split(':');
-    let mut next = || fields.next().ok_or_else(crypto_error);
-    let subject = SubjectId {
-        installation_id: next()?.parse().map_err(|_| crypto_error())?,
-        node_id: next()?.parse().map_err(|_| crypto_error())?,
-        incarnation: next()?.parse().map_err(|_| crypto_error())?,
-    };
-    if !tail.is_empty() || fields.next().is_some() || cert.is_ca() || subject.incarnation == 0 {
+    let subject = SubjectId::from_uri(uri)?;
+    if !tail.is_empty() || cert.is_ca() {
         return Err(crypto_error());
     }
     let replication = subject.replication_identity();

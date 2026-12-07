@@ -487,9 +487,30 @@ impl RegistryClient {
     }
 
     pub async fn resolve(&self, reference: &RegistryReference) -> Result<ResolvedImage, PullError> {
+        self.resolve_platform(reference, Platform::native()?).await
+    }
+
+    /// Resolve the selected image on behalf of a host of this architecture.
+    pub async fn resolve_for_architecture(
+        &self,
+        reference: &RegistryReference,
+        architecture: &str,
+    ) -> Result<ResolvedImage, PullError> {
+        let platform = match architecture {
+            "x86_64" => Platform::Amd64,
+            "aarch64" => Platform::Arm64,
+            _ => return Err(PullError::Platform),
+        };
+        self.resolve_platform(reference, platform).await
+    }
+
+    async fn resolve_platform(
+        &self,
+        reference: &RegistryReference,
+        platform: Platform,
+    ) -> Result<ResolvedImage, PullError> {
         let _permit = self.reserve()?;
         self.bounded(async {
-            let platform = Platform::native()?;
             let mut session = Session::new(self, &reference.name)?;
             let (root, bytes) = session.manifest(&reference.selector, None).await?;
             let manifest = match Document::parse(&root, &bytes)? {

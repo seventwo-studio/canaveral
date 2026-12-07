@@ -150,8 +150,8 @@ quota charge until a tenant finishes deleting the volume. A stale copy
 cannot receive reports from the former or replacement incarnation.
 
 Recovery audit records, terminal report reasons, dispatch sizes and
-the updated engine floor records use SQLite schema and state format 27
-and Raft format 24.
+the updated engine floor records use SQLite schema and state format 29
+and Raft format 26.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and

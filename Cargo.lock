@@ -564,6 +564,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "canaveral-container",
  "canaveral-domain",
  "canaveral-mesh",
  "canaveral-store",

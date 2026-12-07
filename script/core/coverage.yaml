@@ -1,6 +1,38 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - command:RemotePlacement
+      - query:ServicePlacement
+      - query:RemoteDispatch
+      - config-limit:registry_imports
+      - trait:RemoteExecutor.start
+      - trait:RemoteExecutor.observe
+      - state:RemoteResult.Accepted
+      - state:RemoteResult.Started
+      - state:RemoteResult.Probe
+      - state:RemoteResult.Exited
+      - state:RemoteResult.Refused
+      - state:RemoteResult.Unknown
+      - state:RemoteRefusal.NoExecutor
+      - state:RemoteRefusal.ExecutorRefused
+      - feature:remote-service-image-pins
+      - feature:remote-service-placement-and-mesh-admission
+      - feature:remote-service-enrolment-dispatch
+      - feature:remote-service-restart-and-exact-reports
+    checks:
+      - job: core/foundation
+        tests:
+          - command_roundtrip::command_roundtrip
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::pin_precedes_every_permit_and_resolution_failure_holds
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::only_current_committed_qualified_host_is_chosen
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_outcome_replays_bind_permit_incarnation_and_enrolled_key
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_exit_evidence_and_no_executor_refusals_are_durable
+          - canaverald-bin::node_enrolment::control::tests::two_hosts_pull_durable_service_placement_over_mtls
+          - canaverald-bin::node_enrolment::placement::tests::dispatch_journal_restarts_at_each_cut_and_retries_lost_receipts
+          - canaverald-bin::node_enrolment::placement::tests::rejects_stale_and_foreign_dispatch_before_acceptance
+          - canaverald-bin::node_enrolment::placement::tests::uncertain_execution_reopens_for_observation_only
+          - canaverald-bin::remote_placement::tests::imports_are_private_scoped_and_digest_pinned
+  - capabilities:
       - cli:mesh-rotate-local
       - feature:daemon-mesh-durable-key
     checks:
@@ -2608,6 +2640,11 @@ coverage:
     checks:
       - job: core/container
         tests: [canaveral_container::registry::tests::moved_tag_and_index_remain_pinned_to_native_linux_bytes]
+  - capabilities:
+      - registry-operation:RegistryClient.resolve_for_architecture
+    checks:
+      - job: core/container
+        tests: [canaveral_container::registry::tests::resolves_digest_for_requested_remote_linux_architecture]
   - capabilities:
       - feature:container-image-manifest-budget
       - registry-limit:manifest_bytes

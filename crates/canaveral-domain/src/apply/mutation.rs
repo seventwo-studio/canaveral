@@ -59,6 +59,14 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
+        RemotePlacement { .. } => {
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            })
+        }
         CreateVolume { object, .. } => return storage::access(object, CREATE_VOLUME, true),
         GrowVolume { object, .. } => return storage::access(object, GROW_VOLUME, false),
         DeleteVolume { object } => return storage::access(object, DELETE_VOLUME, false),
@@ -378,6 +386,11 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::RemotePlacement {
+            controller,
+            time,
+            action,
+        } => remote_service::prepare(reader, identity, command, *controller, *time, action),
         Mutation::AdmitProtectedExecution { admission } => {
             crate::lease::check_admission(reader, admission)?
                 .map_err(|_| ErrorCode::InvalidRequest)?;

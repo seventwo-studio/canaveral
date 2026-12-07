@@ -601,3 +601,13 @@ observation, proposal delivery and confirmation held across a leadership
 change. It also checks that a roster edit cannot take effect between pin
 and signing. Native controller clock jumps and reboot during signing
 remain untested.
+
+## Remote service placement
+
+Pass `serve --registry-imports PATH` on control.
+The file is owner-only JSON. Each entry has a `project` object with
+`organisationId` and `projectId`, an `imageId` matching the service spec, and
+a `reference` of the form `registry.example/repository@sha256:<digest>`.
+Control resolves the reference only for that project and only when its
+effective policy permits registry images. This path uses anonymous registry
+access.

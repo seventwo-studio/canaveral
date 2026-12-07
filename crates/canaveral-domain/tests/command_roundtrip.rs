@@ -66,7 +66,111 @@ fn samples() -> Golden {
         boot_origin: id,
         supervisor_origin: 1,
     };
+    let remote_service = Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Service,
+        },
+        id,
+    };
+    let controller = NodeActor {
+        node_id: id,
+        incarnation: 1,
+    };
+    let remote_node = NodeActor {
+        node_id: Uuid::from_u128(2),
+        incarnation: 2,
+    };
+    let image = RegistryBlob {
+        digest: format!("sha256:{}", "ab".repeat(32)),
+        size: 1337,
+        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+    };
+    let time = PlacementTime {
+        boot: id,
+        elapsed_nanos: 1_500,
+    };
+    let remote = |action| {
+        (
+            Actor::Internal,
+            Mutation::RemotePlacement {
+                controller,
+                time,
+                action: Box::new(action),
+            },
+        )
+    };
+    let remote_report = |result| {
+        remote(RemotePlacement::Report {
+            progress: RemoteProgress {
+                work: PermanentWork {
+                    object: remote_service,
+                    replica: 0,
+                    permit: ReportPermit {
+                        id: 9,
+                        generation: 1,
+                        reservation_revision: Some(5),
+                        node: remote_node,
+                        protection: PermanentProtection::Local,
+                    },
+                },
+                sequence: 3,
+                result,
+            },
+            enrolment_key: "fixture-enrolled-public-key".into(),
+        })
+    };
     let mutations = [
+        remote(RemotePlacement::AttestMesh {
+            node: remote_node,
+            identity_revision: 3,
+            expires_at: 105,
+            observed: time,
+        }),
+        remote(RemotePlacement::ResolveImages {
+            object: remote_service,
+            generation: 1,
+            images: Some(
+                [(
+                    id,
+                    RegistryImageDescriptor {
+                        name: RegistryRepository {
+                            registry: "registry.example".into(),
+                            repository: "fixture/hello".into(),
+                        },
+                        root: image.clone(),
+                        manifest: image,
+                        platform: RegistryPlatform::Arm64,
+                    },
+                )]
+                .into(),
+            ),
+        }),
+        remote(RemotePlacement::Reserve {
+            object: remote_service,
+            replica: 0,
+            generation: 1,
+            node: remote_node,
+            ledger_revision: 4,
+        }),
+        remote(RemotePlacement::Offer {
+            object: remote_service,
+            replica: 0,
+            generation: 1,
+            node: remote_node,
+        }),
+        remote_report(RemoteResult::Exited {
+            container: 0,
+            exit_status: 2,
+        }),
+        remote_report(RemoteResult::Probe {
+            sample: ServiceProbeReport {
+                version: 1,
+                container: 0,
+                sequence: 1,
+                passed: true,
+            },
+        }),
         (
             Actor::Internal,
             Mutation::AdmitProtectedExecution {

@@ -1631,6 +1631,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::CancelEphemeralPreemption { .. }
         | Mutation::FinishEphemeralPreemption { .. }
         | Mutation::FailEphemeral { .. }
+        | Mutation::RemotePlacement { .. }
         | Mutation::DestroyEphemeral { .. } => return None,
     })
 }

@@ -538,11 +538,52 @@ pub(crate) fn clear_status(runtime: &Path) -> Result<(), Failure> {
         .map_err(|_| local("could not clear the previous mesh status report"))
 }
 
+type ProbeRequest = (Uuid, tokio::sync::oneshot::Sender<Option<u64>>);
+pub(super) type Probe = tokio::sync::mpsc::Sender<ProbeRequest>;
+
+pub(super) fn probe_channel() -> (Probe, tokio::sync::mpsc::Receiver<ProbeRequest>) {
+    tokio::sync::mpsc::channel(1)
+}
+
+pub(super) async fn probe_grant(probe: &Probe, controller: Uuid) -> Option<u64> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    probe.try_send((controller, reply)).ok()?;
+    tokio::time::timeout(Duration::from_secs(2), result)
+        .await
+        .ok()?
+        .ok()?
+}
+
+impl Status {
+    fn grant_remaining(&self, controller: Uuid) -> Option<u64> {
+        if !matches!(self.gate, GateState::Open)
+            || !self
+                .peers
+                .iter()
+                .any(|peer| peer.node_id == controller && peer.direct_path_verified)
+        {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (boot, until) = self.kernel_deadline?;
+            let clock = canaveral_mesh::linux::LinuxClock::open().ok()?;
+            if clock.boot_id() != boot {
+                return None;
+            }
+            until.checked_sub(clock.now())?.as_millis().try_into().ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+}
+
 pub(super) async fn drive<F, Fut>(
     config: Config,
     directory: &Path,
     runtime: &Path,
     subject: SubjectId,
+    mut probes: Option<tokio::sync::mpsc::Receiver<ProbeRequest>>,
     mut fetch: F,
 ) where
     F: FnMut(Request) -> Fut,
@@ -562,11 +603,30 @@ pub(super) async fn drive<F, Fut>(
     };
     let mut interval = tokio::time::interval(CONTACT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut client = None;
+    let mut client: Option<worker::Client> = None;
     let mut unavailable_logged = false;
     let mut previous_fetch_error = None;
     loop {
-        interval.tick().await;
+        tokio::select! {
+            _ = interval.tick() => {}
+            request = async {
+                match &mut probes {
+                    Some(probes) => probes.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some((controller, reply)) = request {
+                    let remain = match &mut client {
+                        Some(client) => client.status().await.ok().and_then(|status| status.grant_remaining(controller)),
+                        None => None,
+                    };
+                    let _ = reply.send(remain);
+                } else {
+                    probes = None;
+                }
+                continue;
+            }
+        }
         let update = async {
             if client.is_none() {
                 client = Some(worker::Client::open(&config, &identity, &canonical_state).await?);

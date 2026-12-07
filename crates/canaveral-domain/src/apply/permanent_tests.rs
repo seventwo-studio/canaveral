@@ -3440,3 +3440,6 @@ fn frozen_clock_probe_failures_can_withdraw_but_cannot_flap() {
     }
     assert!(tx == before_repeats);
 }
+
+#[path = "remote_service_tests.rs"]
+mod remote_service_tests;

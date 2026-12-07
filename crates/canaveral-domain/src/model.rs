@@ -492,6 +492,11 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    RemotePlacement {
+        controller: NodeActor,
+        time: crate::PlacementTime,
+        action: Box<crate::RemotePlacement>,
+    },
     CreateVolume {
         object: Object,
         spec: crate::VolumeSpec,

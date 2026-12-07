@@ -904,6 +904,8 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP16",
         b"CNVSNP17",
         b"CNVSNP18",
+        b"CNVSNP19",
+        b"CNVSNP20",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(magic).unwrap();
@@ -1418,7 +1420,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         })
         .await
         .unwrap();
-    for predecessor in [8, 18, 19, 20, 21, 22, 23] {
+    for predecessor in [8, 18, 19, 20, 21, 22, 23, 24, 25] {
         header.raft_format = predecessor;
         let mut wrong = tempfile::tempfile().unwrap();
         wrong.write_all(MAGIC).unwrap();

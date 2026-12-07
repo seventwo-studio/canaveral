@@ -142,7 +142,7 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 27 and Raft format 24. Open refuses
+The store uses schema and state format 29 and Raft format 26. Open refuses
 earlier stores before replay. Snapshots include intent, observations, report
 permits, execution runs and restart deadlines, quota totals, live-list indexes
 and final tombstones. This format also includes incomplete service retirements,
@@ -416,3 +416,43 @@ The engine must never restart an individual component on its own.
 A service with any writable volume reference accepts a single desired
 replica. The stable refusal is `volume_writer_busy`. Actual volume
 attachment remains a prerequisite to replica dispatch.
+
+## Remote service dispatch
+
+The control daemon reconciles remote service replicas on enrolled Linux
+container hosts dedicated to the service's organisation. It reads the
+committed host roles, incarnation, tenancy, capacity ledger, holds and mesh
+admission. It prefers a fit that uses no failover reserve, then the lowest
+node UUID. An enrolled host cannot issue assignments or permits.
+
+Before reserving a replica, control resolves every image ID under that
+service's project and commits the immutable descriptors for its generation.
+The control daemon's private `--registry-imports` file binds a project and
+image ID to a digest-pinned repository reference. The lookup is exact and
+registry access must also be allowed by the effective project policy. This
+path uses anonymous reads of public repositories. A missing binding or
+uncertain resolution leaves `registry_resolution_unconfirmed` and issues
+no permit. Later replicas of the same generation reuse the committed pins.
+
+The host pulls one current offer over enrolment mTLS. The request proves
+that the host's local mesh worker still has a verified direct path to the
+answering control node and a live gate. Control commits a short admission
+bound to the host's exact mesh identity revision and the answering control
+node's boot clock. The admission expires after five committed seconds or
+five seconds on the same suspend-counting boot clock, whichever comes first.
+A multi-voter cluster refuses these writes while the committed clock is
+frozen. A permit and its reservation identify the replica, exact node
+incarnation and service generation. The host checks both before accepting.
+It records intent durably before reporting acceptance and records the
+execution boundary before calling the executor. A lost response retries the
+same result. After crossing the execution boundary, a restart only observes
+that execution. A confirmed exit carries the container index and exit
+status. Uncertainty holds the execution until observation can establish the
+result. The same lane carries readiness probes for the current permit.
+Observations of running tasks refresh the committed service health watermark.
+
+The current host reports `no_executor` when no supervised service executor
+is configured. The executor receives the exact dispatch, including project
+scope, spec, permit and immutable image descriptors. It is responsible for
+launching under the permit and for obtaining observations through its own
+runtime journal. It does not choose placement or modify the offer.

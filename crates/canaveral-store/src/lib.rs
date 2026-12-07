@@ -668,6 +668,9 @@ fn matches_identity(Command::V2(command): &Command, identity: Identity) -> bool 
     match (command.actor, &command.mutation) {
         // Forwarded proposals use the same identity check.
         (_, Mutation::AdvanceClock { .. }) => false,
+        (Actor::Internal, Mutation::RemotePlacement { controller, .. }) => {
+            controller.node_id == identity.node_id
+        }
         (
             Actor::Internal,
             Mutation::Initialise {

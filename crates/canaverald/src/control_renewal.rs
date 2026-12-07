@@ -103,7 +103,10 @@ impl ConsensusGate for ControlRenewalGate {
     }
 
     fn requires_single_voter(&self, Command::V2(body): &Command) -> bool {
-        matches!(body.mutation, Mutation::AdvanceClock { .. })
+        matches!(
+            body.mutation,
+            Mutation::AdvanceClock { .. } | Mutation::RemotePlacement { .. }
+        )
     }
 
     fn renewal_execution_key(&self, command: &Command) -> Option<uuid::Uuid> {
@@ -120,7 +123,8 @@ impl ConsensusGate for ControlRenewalGate {
     }
 
     fn requires_leader_proof(&self, command: &Command) -> bool {
-        admission_command(command)
+        let Command::V2(body) = command;
+        admission_command(command) || matches!(body.mutation, Mutation::RemotePlacement { .. })
     }
 
     fn renewal_clock(&self) -> Option<RenewalInstant> {

@@ -6,6 +6,7 @@ mod ephemeral;
 mod maintenance;
 mod mutation;
 mod permanent;
+mod remote_service;
 mod storage;
 pub use maintenance::{
     Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
@@ -17,6 +18,9 @@ use mutation::{mutation_access, prepare, Plan};
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
+    MeshPlacementAdmission(Uuid),
+    PinnedServiceImages(Object),
+    RemoteProgress(Object, u16),
     CapacityLedger(Uuid),
     AssignmentNode(Uuid),
     EphemeralAssignment(Uuid),
@@ -177,6 +181,9 @@ pub struct SetupRecord {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
+    MeshPlacementAdmission(MeshPlacementAdmission),
+    PinnedServiceImages(PinnedServiceImages),
+    RemoteProgress(RemoteProgress),
     CapacityLedger(CapacityLedger),
     AssignmentNode(Uuid),
     EphemeralObject(Object),
@@ -1246,6 +1253,17 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             request.validate()?;
             View::Placement(placement_explanation(reader, &request, at, None)?)
         }
+        QueryKind::ServicePlacement {
+            object,
+            replica,
+            time,
+        } => remote_service::placement(reader, identity, object, replica, time)?,
+        QueryKind::RemoteDispatch {
+            after,
+            ref enrolment_key,
+            controller,
+            time,
+        } => remote_service::dispatch(reader, identity, after, enrolment_key, controller, time)?,
         QueryKind::PlanPlacement {
             workload_id,
             request,

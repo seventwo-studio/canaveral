@@ -52,6 +52,8 @@ pub struct Settings {
     pub mesh_interface: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_MESH_SOCKET")]
     pub mesh_socket: Option<PathBuf>,
+    #[arg(long, env = "CANAVERAL_CORE_REGISTRY_IMPORTS")]
+    pub registry_imports: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_ORIGIN")]
     pub origin: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_TLS_CERT")]
@@ -266,6 +268,11 @@ impl Serve {
         if !control {
             return Err(local("a host-only daemon must enrol before starting"));
         }
+        let imports = flags
+            .registry_imports
+            .or(file.registry_imports)
+            .map(|path| crate::remote_placement::ImportCatalogue::open(&path, &state))
+            .transpose()?;
         let defaults = Limits::default();
         let listen = ListenConfig {
             bind: flags
@@ -481,6 +488,7 @@ impl Serve {
                     result = control_plane => result,
                     _ = inventory => Err(local("host role stopped")),
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
+                    _ = crate::remote_placement::run(&store, bootstrap.node.actor(), replication.is_some(), imports, change_signal.as_ref()), if control => Err(local("remote placement controller stopped")),
                     _ = node_enrolment::run_local_mesh(&store, &state, &runtime, mesh, replication.is_some(), change_signal.as_ref()) => Err(local("local mesh supervision stopped")),
                     () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };

@@ -115,7 +115,10 @@ struct Image {
 
 impl Image {
     fn new(contents: &[u8], docker: bool) -> Self {
-        let platform = Platform::native().unwrap();
+        Self::for_platform(contents, docker, Platform::native().unwrap())
+    }
+
+    fn for_platform(contents: &[u8], docker: bool, platform: Platform) -> Self {
         let mut archive = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_ustar();
         header.set_mode(0o644);
@@ -293,6 +296,51 @@ fn moved_tag_and_index_remain_pinned_to_native_linux_bytes() {
             substituted.manifest.size += 1;
             error(client.pull(&substituted).await, PullError::InvalidDocument);
         }
+    });
+}
+
+#[test]
+fn resolves_digest_for_requested_remote_linux_architecture() {
+    run(async {
+        let amd = Image::for_platform(b"amd", false, Platform::Amd64);
+        let arm = Image::for_platform(b"arm", false, Platform::Arm64);
+        let amd_manifest = serde_json::to_vec(&amd.leaf).unwrap();
+        let arm_manifest = serde_json::to_vec(&arm.leaf).unwrap();
+        let mut amd_descriptor = descriptor(MANIFEST, &amd_manifest);
+        amd_descriptor["platform"] = json!({"os":"linux","architecture":"amd64"});
+        let mut arm_descriptor = descriptor(MANIFEST, &arm_manifest);
+        arm_descriptor["platform"] = json!({"os":"linux","architecture":"arm64"});
+        let media = document::OCI_INDEX;
+        let root = serde_json::to_vec(&json!({
+            "schemaVersion":2,"mediaType":media,"manifests":[arm_descriptor,amd_descriptor],
+        }))
+        .unwrap();
+        let root_digest = digest(&root);
+        let mut routes = amd.routes();
+        routes.extend(arm.routes());
+        routes.insert(manifest_path(&root_digest), (media, root));
+        let registry = serve(routes);
+        let source =
+            RegistryReference::parse(&format!("{}/acme/app@{root_digest}", registry.address))
+                .unwrap();
+        let dir = stage();
+        let client = client(1, &dir, PullLimits::default());
+        for (architecture, manifest) in [("aarch64", arm_manifest), ("x86_64", amd_manifest)] {
+            let pin = client
+                .resolve_for_architecture(&source, architecture)
+                .await
+                .unwrap();
+            assert!(pin.root_digest().unwrap().as_str().ends_with(&root_digest));
+            assert!(pin
+                .image_digest()
+                .unwrap()
+                .as_str()
+                .ends_with(&digest(&manifest)));
+        }
+        error(
+            client.resolve_for_architecture(&source, "riscv64").await,
+            PullError::Platform,
+        );
     });
 }
 

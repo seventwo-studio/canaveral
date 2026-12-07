@@ -13,6 +13,7 @@ installer = []
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+canaveral-container = { path = "../canaveral-container" }
 canaveral-domain = { path = "../canaveral-domain" }
 canaveral-mesh = { path = "../canaveral-mesh" }
 canaveral-store = { path = "../canaveral-store" }

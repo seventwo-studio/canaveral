@@ -7,6 +7,7 @@ mod install_cli;
 mod local_status;
 mod node_enrolment;
 mod private_file;
+mod remote_placement;
 
 use clap::{CommandFactory, Parser};
 use cli::{Args, Failure, Output};
