@@ -144,6 +144,13 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::executor::liveness::tests::a_stopped_task_under_a_current_lease_is_not_a_lease_expiry
   - capabilities:
+      - feature:host-executor-documented-condition-names
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::liveness::tests::condition_names_are_pinned
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
       - feature:host-executor-named-authority-loss
     checks:
       - job: core/foundation

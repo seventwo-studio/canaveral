@@ -185,6 +185,67 @@ mod tests {
     }
 
     #[test]
+    fn condition_names_are_pinned() {
+        for (loss, name) in [
+            (AuthorityLoss::LeaseExpired, "host_executor_lease_expired"),
+            (
+                AuthorityLoss::AttachmentCutoff,
+                "host_executor_attachment_cutoff_reached",
+            ),
+            (
+                AuthorityLoss::AttachmentRenewalUnconfirmed,
+                "host_executor_attachment_renewal_unconfirmed",
+            ),
+            (
+                AuthorityLoss::AssignmentFenced,
+                "host_executor_assignment_fenced",
+            ),
+            (
+                AuthorityLoss::ClockUnavailable,
+                "host_executor_boot_clock_unavailable",
+            ),
+        ] {
+            assert_eq!(loss.condition(), name);
+        }
+        assert_eq!(TASK_NOT_RUNNING, "host_executor_task_not_running");
+    }
+
+    /// Every executor condition the runbook names exists as that exact
+    /// literal in the executor's sources, so renaming one in code alone fails.
+    #[test]
+    fn documented_condition_names_exist_in_the_executor() {
+        let runbook = include_str!("../../../../../docs/core/containers.md");
+        let sources = [
+            include_str!("../executor.rs"),
+            include_str!("worker.rs"),
+            include_str!("liveness.rs"),
+            include_str!("recovery.rs"),
+            include_str!("../host_executor_native.rs"),
+            include_str!("../member.rs"),
+        ];
+        // Only production code counts, not the literals these tests pin.
+        let sources = sources.map(|source| source.split("mod tests {").next().unwrap());
+        let mut names = std::collections::BTreeSet::new();
+        let mut rest = runbook;
+        while let Some(start) = rest.find("host_executor_") {
+            let tail = &rest[start..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+                .unwrap_or(tail.len());
+            names.insert(&tail[..end]);
+            rest = &tail[end..];
+        }
+        assert!(names.len() >= 20, "{names:?}");
+        for name in names {
+            let literal = format!("\"{name}\"");
+            assert!(
+                sources.iter().any(|source| source.contains(&literal)),
+                "{name} is documented but not used"
+            );
+        }
+    }
+
+    #[test]
     fn a_stopped_task_under_a_current_lease_is_not_a_lease_expiry() {
         let before = Instant(10 * SEC);
         let current = Some(Instant(20 * SEC));
