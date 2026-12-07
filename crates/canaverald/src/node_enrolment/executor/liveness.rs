@@ -61,10 +61,44 @@ pub(super) fn observation_anchor(reported: Option<Instant>, sampled_before: Inst
     reported.map_or(sampled_before, |reported| reported.min(sampled_before))
 }
 
+/// What one supervisor tick says about a running execution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TickVerdict {
+    /// The lease is armed and current until this due time and the task runs.
+    Running(Instant),
+    /// The lease is missing, recorded as expired or past due.
+    LeaseExpired,
+    /// The task stopped under a current lease, such as a natural exit. This
+    /// is not a loss of authority; cleanup decides the result.
+    TaskNotRunning,
+}
+
+/// Names the tick's outcome. A lease that is missing, that the supervisor
+/// recorded as expired for this execution, or whose due time is not after a
+/// clock sample taken before the tick, expired. Only a current lease lets a
+/// stopped task count as stopped rather than expired.
+pub(super) fn after_tick(
+    armed_due: Option<Instant>,
+    recorded_expired: bool,
+    running: bool,
+    sampled_before: Instant,
+) -> TickVerdict {
+    match armed_due {
+        None => TickVerdict::LeaseExpired,
+        Some(due) if recorded_expired || due <= sampled_before => TickVerdict::LeaseExpired,
+        Some(_) if !running => TickVerdict::TaskNotRunning,
+        Some(due) => TickVerdict::Running(due),
+    }
+}
+
+/// Logged when a task stops under a current lease. It is not an authority
+/// loss and is never recorded in the receipt.
+pub(super) const TASK_NOT_RUNNING: &str = "host_executor_task_not_running";
+
 /// Why a running execution lost its authority to keep running.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AuthorityLoss {
-    /// The supervisor lease is no longer armed or the replica stopped.
+    /// The supervisor lease is missing, recorded as expired or past due.
     LeaseExpired,
     /// The installed network attachment deadline passed.
     AttachmentCutoff,
@@ -108,6 +142,34 @@ mod tests {
                 after_unconfirmed_renewal(transient, cutoff, now),
                 expected,
                 "transient {transient} at {now:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_task_under_a_current_lease_is_not_a_lease_expiry() {
+        let before = Instant(10 * SEC);
+        let current = Some(Instant(20 * SEC));
+        assert_eq!(
+            after_tick(current, false, true, before),
+            TickVerdict::Running(Instant(20 * SEC))
+        );
+        assert_eq!(
+            after_tick(current, false, false, before),
+            TickVerdict::TaskNotRunning
+        );
+        for running in [true, false] {
+            assert_eq!(
+                after_tick(None, false, running, before),
+                TickVerdict::LeaseExpired
+            );
+            assert_eq!(
+                after_tick(current, true, running, before),
+                TickVerdict::LeaseExpired
+            );
+            assert_eq!(
+                after_tick(Some(before), false, running, before),
+                TickVerdict::LeaseExpired
             );
         }
     }

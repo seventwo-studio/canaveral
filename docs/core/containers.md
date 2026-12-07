@@ -395,7 +395,12 @@ records the condition in its local receipt: `host_executor_lease_expired`,
 `host_executor_attachment_cutoff_reached`,
 `host_executor_attachment_renewal_unconfirmed`,
 `host_executor_assignment_fenced` or `host_executor_boot_clock_unavailable`.
-Cleanup keeps that condition. Control still observes `unknown`. A renewal
+Cleanup keeps that condition. Control still observes `unknown`.
+The lease expired when the supervisor has none armed, recorded its expiry
+for this execution, or its due time has passed. A task that stops under a
+current lease, such as a natural exit, is not a loss of authority: the
+worker logs `host_executor_task_not_running` at info level and rewrites the
+receipt as unknown without a condition, and cleanup records the exit. A renewal
 the supervisor refuses logs `host_executor_renewal_refused`.
 If the supervisor refuses to record a renewal request, the worker logs
 `host_executor_renewal_recording_failed` and records that condition and the
@@ -720,7 +725,8 @@ A warning names the cause: `host_executor_lease_expired`,
 `host_executor_attachment_renewal_unconfirmed`,
 `host_executor_assignment_fenced`, `host_executor_boot_clock_unavailable`
 or `host_executor_renewal_refused`. The same condition is in the replica's
-`<permit>-receipt.json` in the private queue. A renewal held by another
+`<permit>-receipt.json` in the private queue. A task that exits by itself logs
+`host_executor_task_not_running` at info level instead. A renewal held by another
 execution's fence is retried and logs no warning unless the deadline margin
 runs out. A refusal with `ordinary_renewal_requires_single_voter` means
 control has a second voter or a learner.

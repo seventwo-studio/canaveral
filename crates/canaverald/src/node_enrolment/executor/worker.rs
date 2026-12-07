@@ -1149,25 +1149,46 @@ impl Host {
             let before = self.queue.sample().map_or(Instant(0), |(_, now)| now);
             let tick = binding.dispatch(ss::Event::Tick);
             let report = tick.report;
-            let Some(armed) = report
-                .armed
-                .filter(|_| report.inventory.state == VmState::Running)
-            else {
-                self.queue.record_authority_loss(
-                    intent,
-                    liveness::AuthorityLoss::LeaseExpired,
-                    &(
-                        tick.outcome,
-                        report.inventory.state,
-                        last_renewal,
-                        installed.millis.get(),
-                    ),
-                )?;
-                return Ok(());
+            let recorded_expired = report
+                .protected_lease_expired
+                .is_some_and(|expiry| Some(expiry.execution) == report.armed_generation);
+            let detail = (
+                tick.outcome,
+                report.inventory.state,
+                last_renewal,
+                installed.millis.get(),
+            );
+            let due = match liveness::after_tick(
+                report.armed.map(|armed| armed.due),
+                recorded_expired,
+                report.inventory.state == VmState::Running,
+                before,
+            ) {
+                liveness::TickVerdict::Running(due) => due,
+                liveness::TickVerdict::LeaseExpired => {
+                    self.queue.record_authority_loss(
+                        intent,
+                        liveness::AuthorityLoss::LeaseExpired,
+                        &detail,
+                    )?;
+                    return Ok(());
+                }
+                liveness::TickVerdict::TaskNotRunning => {
+                    // A natural exit under a current lease. Stop asserting
+                    // Started without naming a loss; cleanup proves the exit.
+                    tracing::info!(
+                        condition = liveness::TASK_NOT_RUNNING,
+                        permit = work.permit.id,
+                        ?detail,
+                        "container task stopped under a current lease"
+                    );
+                    self.write_receipt(intent, Uuid::nil(), Instant(0), RemoteResult::Unknown)?;
+                    return Ok(());
+                }
             };
             let observed = liveness::observation_anchor(report.observed_at, before);
-            lease = Some((report.origin.boot, armed.due, observed));
-            let certified = attachment_deadline(report.origin.boot, armed.due)?;
+            lease = Some((report.origin.boot, due, observed));
+            let certified = attachment_deadline(report.origin.boot, due)?;
             if certified.millis > installed.millis {
                 let mut managed = self.networks()?;
                 let Networks {
@@ -1182,7 +1203,7 @@ impl Host {
                 };
                 tracing::debug!(
                     permit = work.permit.id,
-                    lease_due_ns = armed.due.0,
+                    lease_due_ns = due.0,
                     previous_attachment_due_ms = installed.millis.get(),
                     requested_attachment_due_ms = certified.millis.get(),
                     installed_attachment_due_ms = after,
@@ -1230,12 +1251,12 @@ impl Host {
                 self.queue.record_authority_loss(
                     intent,
                     liveness::AuthorityLoss::AttachmentCutoff,
-                    &(armed.due.0, installed.millis.get(), now.0),
+                    &(due.0, installed.millis.get(), now.0),
                 )?;
                 return Ok(());
             }
             let boot = report.origin.boot;
-            self.keep_started(intent, boot, observed, armed.due, cutoff, Duration::ZERO)?;
+            self.keep_started(intent, boot, observed, due, cutoff, Duration::ZERO)?;
             if let Err(error) = probes.pass(&self.queue, intent) {
                 tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
                 if let Some(publication) = self.networks()?.publications.get_mut(&intent.generation)
@@ -1243,19 +1264,12 @@ impl Host {
                     publication.evidence.withdraw();
                 }
             } else if std::time::Instant::now() >= next_endpoints {
-                self.keep_started(
-                    intent,
-                    boot,
-                    observed,
-                    armed.due,
-                    cutoff,
-                    endpoints::READ_BOUND,
-                )?;
+                self.keep_started(intent, boot, observed, due, cutoff, endpoints::READ_BOUND)?;
                 self.refresh_endpoints(intent, probes.publication_expiry(now));
                 next_endpoints = std::time::Instant::now() + Duration::from_millis(700);
             }
             if std::time::Instant::now() >= next {
-                self.keep_started(intent, boot, observed, armed.due, cutoff, DEADLINE)?;
+                self.keep_started(intent, boot, observed, due, cutoff, DEADLINE)?;
                 if self.refresh_floor(vec![intent.generation]).is_ok()
                     && self
                         .networks()?
@@ -1278,7 +1292,7 @@ impl Host {
                         intent,
                         boot,
                         observed,
-                        armed.due,
+                        due,
                         cutoff,
                         super::super::renewal::contact_budget(),
                     )?;
@@ -1294,7 +1308,7 @@ impl Host {
                         tracing::debug!(
                             permit = work.permit.id,
                             challenge = heartbeat.request.challenge,
-                            lease_due_before_ns = armed.due.0,
+                            lease_due_before_ns = due.0,
                             lease_due_after_ns = renewed.report.armed.map(|lease| lease.due.0),
                             outcome = ?renewed.outcome,
                             "supervisor processed lease renewal"
@@ -1306,7 +1320,7 @@ impl Host {
                                 condition = "host_executor_renewal_refused",
                                 permit = work.permit.id,
                                 outcome = ?renewed.outcome,
-                                lease_due_ns = armed.due.0,
+                                lease_due_ns = due.0,
                                 "supervisor refused a lease renewal"
                             );
                         }
