@@ -14,6 +14,14 @@ fi
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
 
+if [[ ${1:-default} == cluster ]]; then
+  # The routed mesh needs forwarding between the guest NIC and its owned veth.
+  mesh_sysctl=/etc/sysctl.d/90-canaveral-lab-mesh.conf
+  printf 'net.ipv4.ip_forward = 1\n' | sudo -n tee "$mesh_sysctl" >/dev/null
+  sudo -n chmod 0644 "$mesh_sysctl"
+  sudo -n sysctl -p "$mesh_sysctl"
+fi
+
 sudo -n install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$lab"
 mkdir -p "$lab/bin" "$lab/source" "$lab/target" "$lab/cargo" "$lab/rustup"
 

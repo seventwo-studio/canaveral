@@ -169,27 +169,31 @@ test('cluster profile sizes three guests and reserves host resources', t => {
   assert.match(create('cnv-lab-c4').stderr, /dedicated Lima home/);
 });
 
-test('cluster provisioning requests the mesh and project network tools', t => {
+test('cluster provisioning supplies network tools and persists IPv4 forwarding', t => {
   const lab = fixture(t);
   const provision = fileURLToPath(new URL('./provision.sh', import.meta.url));
   lab.executable('sudo', `#!/bin/bash
-for arg in "$@"; do
-  if [[ $arg == install ]]; then
-    printf '%s\\n' "$@"
-    exit 47
-  fi
-done
+printf '%s\\n' "$@" >> "$LAB_TEST_PROVISION"
+case "$2" in
+  tee) cat >> "$LAB_TEST_PROVISION" ;;
+  install) exit 47 ;;
+esac
 `);
-  const packages = profile => {
+  const provisionCalls = profile => {
+    const calls = join(lab.root, profile);
     const result = spawnSync('bash', [provision, profile], {
-      env: { ...process.env, PATH: `${join(lab.root, 'bin')}:${process.env.PATH}` },
+      env: {
+        ...process.env,
+        PATH: `${join(lab.root, 'bin')}:${process.env.PATH}`,
+        LAB_TEST_PROVISION: calls,
+      },
       encoding: 'utf8',
     });
     assert.equal(result.status, 47, result.stderr);
-    return result.stdout.trim().split('\n');
+    return readFileSync(calls, 'utf8').trim().split('\n');
   };
-  const cluster = packages('cluster');
-  const standard = packages('default');
+  const cluster = provisionCalls('cluster');
+  const standard = provisionCalls('default');
   for (const name of ['iproute2', 'iputils-ping', 'kmod', 'tcpdump', 'wireguard-tools', 'xxd']) {
     assert.ok(cluster.includes(name));
     assert.ok(standard.includes(name));
@@ -198,6 +202,14 @@ done
     assert.ok(cluster.includes(name));
     assert.ok(!standard.includes(name));
   }
+  const sysctl = '/etc/sysctl.d/90-canaveral-lab-mesh.conf';
+  const tee = cluster.indexOf('tee');
+  assert.ok(tee >= 0);
+  assert.deepEqual(cluster.slice(tee, tee + 3), ['tee', sysctl, 'net.ipv4.ip_forward = 1']);
+  const apply = cluster.indexOf('sysctl');
+  assert.ok(apply > tee);
+  assert.deepEqual(cluster.slice(apply, apply + 3), ['sysctl', '-p', sysctl]);
+  assert.ok(!standard.includes(sysctl));
 });
 
 test('HTTP forwarding uses only an owned guest and one foreground loopback tunnel', t => {

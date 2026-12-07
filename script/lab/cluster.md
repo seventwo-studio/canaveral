@@ -76,7 +76,7 @@ done
 
 ## Verify guest and network prerequisites
 
-Mesh uses kernel WireGuard and nftables. Project networks also need
+Mesh uses kernel WireGuard and TCX. Project networks need
 network namespaces, bridges, veth pairs, nftables bridge rules and
 `nsenter` from `util-linux`. The daemon wiring must supply the trusted
 artifact digests for `ip`, `nsenter` and `nft`.
@@ -262,18 +262,95 @@ done
 
 ## Qualify the managed mesh
 
-The membership rehearsal reached three active nodes. The mesh remains
-pending a documented cross-guest uplink setup. At the daemon ref,
-`docs/core/mesh.md` requires a managed outside bridge with an owned uplink
-and a permanent local ingress deny hook. The native fixture connects two
-namespaces within one guest with a veth. Before starting mesh workers across
-guests, provision the corresponding cross-guest uplinks with separate
-authority traffic, private bpffs and adapter lock directories as required by
-the operator documentation.
+Cluster provisioning persists `net.ipv4.ip_forward = 1` inside the guest
+because the routed mesh forwards packets between the Lima interface and
+the owned mesh veth. For retained cluster guests, apply the same setting
+in each guest before preparing routes.
 
-Collect an open gate, peer revisions, handshake ages and verified direct
-paths from each node. Ping over the managed interface in all six directions.
-Restart the c2 daemon with its existing state and capture its mesh status again.
+```sh
+for guest in cnv-lab-c1 cnv-lab-c2 cnv-lab-c3; do
+  "$lab" run "$guest" --root -- bash -ec '
+    sysctl -n net.ipv4.ip_forward
+    printf "net.ipv4.ip_forward = 1\n" >/etc/sysctl.d/90-canaveral-lab-mesh.conf
+    chmod 0644 /etc/sysctl.d/90-canaveral-lab-mesh.conf
+    sysctl -p /etc/sysctl.d/90-canaveral-lab-mesh.conf
+  '
+done
+```
+
+Inspect the guest's forward chains before and after the change. The
+provisioner leaves the firewall as configured. A guest without a forwarding
+filter can now forward any routable IPv4 transit traffic.
+
+Sync the daemon's exact ref into each guest so the route provisioner and
+its helper come from the same trusted source. Use the existing installation
+and node UUIDs, recorded at enrolment. In each guest, set `THIS` to its
+number (1, 2, or 3), `INSTALLATION` to the installation UUID, and `NODE`
+to its node UUID. Replace the three example `LAN` entries with the guests'
+management IPs. Run the dry-run on all three guests before running prepare.
+Check the dry-run output and compare the `eth0` address, link settings,
+and default route before and after prepare.
+
+```sh
+LAN=(unused 192.0.2.11 192.0.2.12 192.0.2.13)
+: "${THIS:?}" "${INSTALLATION:?}" "${NODE:?}"
+endpoint="198.18.124.$THIS"
+provision=(
+  --namespace cnv-mesh --host-link cnv-mesh-host
+  --installation "$INSTALLATION" --node "$NODE"
+  --endpoint "$endpoint" --gateway 169.254.241.1
+)
+for peer in 1 2 3; do
+  if [[ $peer != "$THIS" ]]; then
+    provision+=(--peer "198.18.124.$peer=${LAN[$peer]}")
+  fi
+done
+sudo bash script/provision_mesh_linux.sh prepare --dry-run "${provision[@]}"
+# After all three dry-runs have been reviewed:
+sudo bash script/provision_mesh_linux.sh prepare "${provision[@]}"
+```
+
+Still inside each guest, set `base` to its existing formation directory
+and `binary` to the copied daemon. The worker runs in a transient systemd
+unit under the same UID as the daemon, with the documented mesh capabilities.
+
+```sh
+state=$base/state
+runtime=$base/runtime
+uid=$(stat -c %u "$state")
+gid=$(stat -c %g "$state")
+sudo install -d -m 0700 -o "$uid" -g "$gid" "$state/mesh-adapter" "$runtime/mesh-bpffs"
+mountpoint -q "$runtime/mesh-bpffs" ||
+  sudo mount -t bpf -o mode=0700 bpf "$runtime/mesh-bpffs"
+sudo chown "$uid:$gid" "$runtime/mesh-bpffs"
+sudo systemd-run --unit=canaveral-lab-mesh-worker --uid="$uid" --gid="$gid" \
+  -p NetworkNamespacePath=/run/netns/cnv-mesh \
+  -p 'AmbientCapabilities=CAP_NET_ADMIN CAP_BPF' \
+  -p 'CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF' \
+  "$binary" --output json mesh-worker --socket "$runtime/mesh.sock" \
+  --bpffs "$runtime/mesh-bpffs" --adapter-runtime "$state/mesh-adapter" \
+  --inside g-in --outside g-out --underlay mesh-lan
+```
+
+Wait for the worker unit to be active and for `$runtime/mesh.sock` to
+exist. Restart each daemon with its existing serve arguments, changing
+only `--mesh-advertise` to `"$endpoint:51820"`. Keep the same state and
+runtime directories and authority listeners. Before sending a signal to
+a saved PID, confirm that it still refers to this daemon.
+
+Use the local status command above to record an open gate and two verified
+direct paths per guest, including each peer's revision and handshake age.
+Use the member inventory to map each peer's node ID to its overlay address.
+In each guest, test both peer addresses over the managed interface.
+
+```sh
+sudo ip netns exec cnv-mesh ping -6 -n -I cnvwg0 -c 3 -W 2 -w 8 "$peer_overlay_address"
+```
+
+Restart c2's daemon with the same state, runtime, and routed endpoint.
+Leave the worker running. Record c2's local status after the gate reopens
+and both verified paths return. Confirm the three node IDs and incarnations
+are still active in the control inventory.
 
 ## Prove HTTP reachability
 

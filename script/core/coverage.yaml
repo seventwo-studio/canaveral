@@ -45,7 +45,7 @@ coverage:
           - "lab::macOS slot provisioning keeps the full supplied root inventory"
           - "lab::Apple evidence keeps only helper lifecycle events for the requested PID"
           - "lab::cluster profile sizes three guests and reserves host resources"
-          - "lab::cluster provisioning requests the mesh and project network tools"
+          - "lab::cluster provisioning supplies network tools and persists IPv4 forwarding"
           - "lab::HTTP forwarding uses only an owned guest and one foreground loopback tunnel"
           - "lab::cluster recipe is read-only and runtime installation is sent only to an owned guest"
           - "lab::networks-native runs the hosted packet fixture on a pinned guest snapshot"
