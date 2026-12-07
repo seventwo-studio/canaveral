@@ -515,6 +515,23 @@ pub(super) fn prepare(
     Ok(plan)
 }
 
+fn retire_admission(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    work: PermanentWork,
+) -> StorageResult<()> {
+    if let Some(mut admission) =
+        crate::lease::container_admission(reader, work)?.filter(|entry| !entry.retired)
+    {
+        admission.retired = true;
+        plan.put(
+            RecordKey::LeaseAdmission(admission.admission.execution.execution_generation),
+            Record::LeaseLedger(Box::new(admission)),
+        );
+    }
+    Ok(())
+}
+
 fn report(
     reader: &impl Reader,
     command: &CommandV2,
@@ -535,7 +552,9 @@ fn report(
             RemoteResult::Exited { .. } | RemoteResult::Refused { .. } | RemoteResult::Absent
         )
     {
-        return Ok(Plan::new(Applied::Empty));
+        let mut plan = Plan::new(Applied::Empty);
+        retire_admission(&mut plan, reader, work)?;
+        return Ok(plan);
     }
     let identity = Identity::Node(work.node());
     let view = permanent::execution(reader, identity, work.object, work.replica)?;
@@ -635,6 +654,7 @@ fn report(
             )? {
                 permanent::publish(&mut plan, work.object, value)?;
             }
+            retire_admission(&mut plan, reader, work)?;
             plan.put(
                 RecordKey::RemoteProgress(work.object, work.replica),
                 Record::RemoteProgress(next),
@@ -667,6 +687,7 @@ fn report(
             });
             let mut plan = Plan::new(Applied::Empty);
             permanent::retire_refused_remote_run(&mut plan, reader, &mut value, work)?;
+            retire_admission(&mut plan, reader, work)?;
             permanent::publish(&mut plan, work.object, value)?;
             plan.put(
                 RecordKey::RemoteProgress(work.object, work.replica),
@@ -677,6 +698,9 @@ fn report(
         _ => return Err(ErrorCode::PermanentReportStale.into()),
     };
     let mut plan = permanent::prepare(reader, identity, &nested(command, mutation))?;
+    if matches!(next.result, Exited { .. }) {
+        retire_admission(&mut plan, reader, work)?;
+    }
     plan.put(
         RecordKey::RemoteProgress(work.object, work.replica),
         Record::RemoteProgress(next),

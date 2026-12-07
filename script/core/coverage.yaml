@@ -16,6 +16,7 @@ coverage:
         tests:
           - canaveral_container::registry::tests::pull_exposes_process_defaults_from_pinned_config
           - canaveral_container::registry::tests::process_projection_refuses_ambiguous_or_unsupported_defaults
+          - canaveral_container::registry::tests::nginx_unprivileged_linux_config_preserves_the_exact_argument_vector
       - job: core/host-executor-native
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
@@ -36,6 +37,7 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_proven_absence_clears_the_hold_and_releases_the_permit
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_proven_absence_is_not_committed_container_work
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::committed_terminal_report_retires_only_the_exact_container_admission
           - canaverald-bin::node_enrolment::executor::tests::proven_absence_is_terminal_and_bound_to_the_exact_intent
           - canaverald-bin::node_enrolment::placement::tests::committed_proven_absence_is_never_started_or_observed_again
       - job: core/host-executor-native
@@ -2836,12 +2838,15 @@ coverage:
         tests: [canaveral_container::registry::tests::resolves_digest_for_requested_remote_linux_architecture]
   - capabilities:
       - registry-operation:PulledImage.process
+      - registry-operation:PulledImage.checked_process
       - feature:registry-verified-process-defaults
+      - feature:registry-linux-args-escaped-argv
     checks:
       - job: core/container
         tests:
           - canaveral_container::registry::tests::pull_exposes_process_defaults_from_pinned_config
           - canaveral_container::registry::tests::process_projection_refuses_ambiguous_or_unsupported_defaults
+          - canaveral_container::registry::tests::nginx_unprivileged_linux_config_preserves_the_exact_argument_vector
   - capabilities:
       - feature:container-image-manifest-budget
       - registry-limit:manifest_bytes
@@ -3678,6 +3683,25 @@ coverage:
           - canaverald::control_renewal::tests::fixed_epoch_rejects_both_voter_changes_and_learner_only_entries
           - canaverald::control_renewal::tests::proposal_switch_does_not_change_follower_admission
           - canaverald-bin::node_enrolment::control::renewal_replication_tests::disabled_voter_applies_renewal_and_refuses_heartbeat_authority
+  - capabilities:
+      - config-limit:ordinary_renewal
+      - feature:lease-control-production-ordinary-renewal
+      - feature:lease-control-production-fixed-roster-refusal
+      - feature:host-executor-enrolment-persists-verified-checkpoint
+      - feature:host-executor-node-tenancy-cli
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::serve_explicitly_enables_ordinary_renewal_on_the_committed_sole_voter
+          - durable::serve_refuses_ordinary_renewal_without_the_control_store_and_listener
+          - canaverald-bin::node_enrolment::renewal::ordinary_renewal_refuses_unsupported_rosters_and_latches_membership_changes
+          - canaverald-bin::node_enrolment::control::renewal_tests::production_renewal_refuses_heartbeats_after_a_committed_membership_intent
+  - capabilities:
+      - feature:host-executor-terminal-report-retires-exact-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::committed_terminal_report_retires_only_the_exact_container_admission
   - capabilities:
       - feature:lease-control-bounded-concurrent-renewal
       - feature:lease-control-store-queue-overflow-not-submitted

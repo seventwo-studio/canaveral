@@ -99,6 +99,8 @@ impl RegistryCredentials for Anonymous {
 pub(crate) struct ImportCatalogue {
     imports: BTreeMap<(ProjectScope, Uuid), RegistryReference>,
     staging: PathBuf,
+    #[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
+    pub(crate) fixture_ca: Option<Vec<u8>>,
 }
 
 impl ImportCatalogue {
@@ -145,7 +147,32 @@ impl ImportCatalogue {
         let staging = state.join("registry-resolution");
         private_file::private_state_dir(&staging)
             .map_err(|_| local("could not open private registry resolution directory"))?;
-        Ok(Self { imports, staging })
+        Ok(Self {
+            imports,
+            staging,
+            #[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
+            fixture_ca: None,
+        })
+    }
+
+    fn client(&self, scope: RegistryProject) -> Result<RegistryClient, PullError> {
+        let anonymous = std::sync::Arc::new(Anonymous(scope));
+        #[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
+        if let Some(ca) = &self.fixture_ca {
+            return RegistryClient::native_fixture(
+                scope,
+                anonymous,
+                self.staging.clone(),
+                PullLimits::default(),
+                Some(ca),
+            );
+        }
+        RegistryClient::new(
+            scope,
+            anonymous,
+            self.staging.clone(),
+            PullLimits::default(),
+        )
     }
 
     async fn resolve(
@@ -163,13 +190,9 @@ impl ImportCatalogue {
                 .try_into()
                 .map_err(|_| local("invalid registry project identity"))?,
         };
-        let client = RegistryClient::new(
-            scope,
-            std::sync::Arc::new(Anonymous(scope)),
-            self.staging.clone(),
-            PullLimits::default(),
-        )
-        .map_err(|_| local("registry resolver is unavailable"))?;
+        let client = self
+            .client(scope)
+            .map_err(|_| local("registry resolver is unavailable"))?;
         let mut pinned = BTreeMap::new();
         for container in &spec.containers {
             if pinned.contains_key(&container.image.id) {

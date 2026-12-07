@@ -460,6 +460,7 @@ pub(crate) struct Listener {
     retry_at: Instant,
     replicated: bool,
     renewal: OrdinaryRenewal,
+    renewal_lane: Option<Arc<renewal::Lane>>,
     #[cfg(test)]
     fail_once: bool,
     #[cfg(test)]
@@ -483,6 +484,7 @@ impl Listener {
             retry_at: Instant::now(),
             replicated: false,
             renewal: OrdinaryRenewal::default(),
+            renewal_lane: None,
             #[cfg(test)]
             fail_once: false,
             #[cfg(test)]
@@ -512,6 +514,24 @@ impl Listener {
 
     pub(crate) fn bound_address(&self) -> Option<SocketAddr> {
         self.socket.as_ref()?.local_addr().ok()
+    }
+
+    pub(crate) async fn enable_ordinary_renewal(
+        &mut self,
+        store: &SqliteStore,
+    ) -> Result<(), Failure> {
+        if !self.replicated {
+            return Err(local("ordinary_renewal_requires_replicated_store"));
+        }
+        if self.bound_address().is_none() {
+            return Err(local("ordinary_renewal_requires_enrolment_listener"));
+        }
+        let lane = renewal::Lane::for_single_voter(store)
+            .await
+            .map_err(|error| local(error.condition()))?;
+        self.renewal = OrdinaryRenewal::FixedEpoch;
+        self.renewal_lane = Some(Arc::new(lane));
+        Ok(())
     }
 
     pub(crate) fn set_replicated(&mut self) {
@@ -595,7 +615,10 @@ pub(crate) async fn listen(
     let members = Arc::new(Semaphore::new(512));
     let visitors = Arc::new(Semaphore::new(16));
     let issuance = Arc::new(Mutex::new(()));
-    let renewal_lane = Arc::new(renewal::Lane::new(listener.renewal));
+    let renewal_lane = listener
+        .renewal_lane
+        .take()
+        .unwrap_or_else(|| Arc::new(renewal::Lane::new(listener.renewal)));
     #[cfg(test)]
     let renewal_lane = listener.test_renewal_lane.take().unwrap_or(renewal_lane);
     let mut connections = JoinSet::new();
@@ -1322,6 +1345,17 @@ async fn placement_reply(
                 services.signal,
             )
             .await?;
+            if let RemoteResult::Exited {
+                container,
+                exit_status,
+            } = progress.result
+            {
+                tracing::info!(
+                    service = %progress.work.object.id, permit = progress.work.permit.id,
+                    node = %subject.node_id, container, exit_status,
+                    "committed remote container exit"
+                );
+            }
             placement::Reply::Reported {
                 nonce,
                 recipient: subject,

@@ -454,6 +454,17 @@ registry access must also be allowed by the effective project policy. This
 path uses anonymous reads of public repositories. A missing binding or
 uncertain resolution leaves `registry_resolution_unconfirmed` and issues
 no permit. Later replicas of the same generation reuse the committed pins.
+The generic `resolver_pending` condition can remain visible after image
+descriptors are committed. Check node usage for a reservation and the
+selected host's executor journal for launch refusals.
+
+The operator `GET /api/v1/placement` endpoint explains the supplied capacity
+request. `workloadKind=isolated_service` asks for a VM-backed runtime and
+checks hypervisor capabilities. For a budget check on a dedicated Linux
+container host, use `workloadKind=general`, `role=container`,
+`bucket=permanent`, the service organisation and resource requirements,
+and `requiredNode` set to that host's ID. This preview leaves live mesh
+admission, image resolution and execution authority to remote placement.
 
 The host pulls one current offer over enrolment mTLS. The request proves
 that the host's local mesh worker still has a verified direct path to the

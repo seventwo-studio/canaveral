@@ -3,25 +3,12 @@ use crate::{
     node_enrolment::{executor, member::contact_placement, placement::Executor},
     registry_fixture::{reply, request, Registry},
 };
-use canaveral_container::registry::{self, RegistryCredentials, RegistryProject};
+use clap::Parser;
 use std::{collections::BTreeMap, path::PathBuf};
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
-
-struct Anonymous;
-impl RegistryCredentials for Anonymous {
-    fn bearer_login(
-        &self,
-        _: RegistryProject,
-        _: &str,
-        _: &str,
-        _: &reqwest::Url,
-    ) -> Result<Option<registry::RegistryLogin>, registry::PullError> {
-        Ok(None)
-    }
-}
 
 fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex(bytes))
@@ -35,7 +22,7 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn fixture_registry(root: &Path) -> Registry {
+fn fixture_registry(root: &Path) -> (Registry, [String; 2]) {
     use serde_json::json;
     let layer = std::process::Command::new(root.join("tar-header"))
         .arg("write-pax")
@@ -52,16 +39,18 @@ fn fixture_registry(root: &Path) -> Registry {
     let mut routes = BTreeMap::new();
     let descriptor =
         |kind, bytes: &[u8]| json!({"digest":digest(bytes),"size":bytes.len(),"mediaType":kind});
-    // The client image defaults to serving. Only the service spec's declared
-    // command and arguments make it fetch, so a dropped override times out.
-    for (tag, entrypoint) in [
-        ("server", vec!["/hello".to_owned(), "serve".to_owned()]),
-        ("client", vec!["/hello".to_owned(), "serve".to_owned()]),
-    ] {
+    // The client image defaults to serving, with a config distinct from the
+    // server's. Only the service spec's declared command and arguments make
+    // it fetch, so a dropped override times out.
+    let digests = [
+        json!({"Entrypoint": ["/hello", "serve"]}),
+        json!({"Entrypoint": ["/hello"], "Cmd": ["serve"]}),
+    ]
+    .map(|process| {
         let config = serde_json::to_vec(&json!({
             "architecture": architecture, "os": "linux",
             "rootfs": {"type":"layers","diff_ids":[digest(&layer)]},
-            "config": {"Entrypoint":entrypoint},
+            "config": process,
         }))
         .unwrap();
         let manifest = serde_json::to_vec(&json!({
@@ -69,19 +58,17 @@ fn fixture_registry(root: &Path) -> Registry {
             "config": descriptor(CONFIG, &config), "layers":[descriptor(LAYER, &layer)]
         }))
         .unwrap();
+        let manifest_digest = digest(&manifest);
         routes.insert(
-            format!("/v2/host/fixture/manifests/{tag}"),
-            (MANIFEST, manifest.clone()),
-        );
-        routes.insert(
-            format!("/v2/host/fixture/manifests/{}", digest(&manifest)),
+            format!("/v2/host/fixture/manifests/{manifest_digest}"),
             (MANIFEST, manifest),
         );
         routes.insert(
             format!("/v2/host/fixture/blobs/{}", digest(&config)),
             ("application/octet-stream", config),
         );
-    }
+        manifest_digest
+    });
     routes.insert(
         format!("/v2/host/fixture/blobs/{}", digest(&layer)),
         ("application/octet-stream", layer),
@@ -98,7 +85,7 @@ fn fixture_registry(root: &Path) -> Registry {
             .with_single_cert(vec![cert], key)
             .unwrap(),
     );
-    Registry::spawn(move |socket| {
+    let registry = Registry::spawn(move |socket| {
         let server = rustls::ServerConnection::new(config.clone()).unwrap();
         let mut stream = rustls::StreamOwned::new(server, socket);
         let Some(request) = request(&mut stream) else {
@@ -112,7 +99,8 @@ fn fixture_registry(root: &Path) -> Registry {
         }
         stream.conn.send_close_notify();
         let _ = stream.conn.write_tls(&mut stream.sock);
-    })
+    });
+    (registry, digests)
 }
 
 fn tool(path: PathBuf) -> serde_json::Value {
@@ -339,28 +327,90 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let endpoint = fixture.listener.local_addr().unwrap();
     let controller = fixture.subject.actor();
     let trusted = [fixture.authority.certificate.clone()];
-    let (stop, server) = serve_renewal_listener(
-        fixture.listener,
-        fixture.store.clone(),
-        fixture.directory.path().to_owned(),
-        Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch)),
-    );
-    let mut inventory = canaverald::inventory(fixture.directory.path(), true)
+    let mut listener = Listener {
+        socket: Some(fixture.listener),
+        ..Listener::new(None)
+    };
+    listener.set_replicated();
+    listener
+        .enable_ordinary_renewal(&fixture.store)
         .await
         .unwrap();
-    inventory.platform = HostPlatform::Linux;
-    inventory.architecture = std::env::consts::ARCH.into();
-    let (key, issued) = tests::enrol_host(
-        &fixture.store,
+    let (stop, receiver) = tokio::sync::watch::channel(());
+    let control_store = fixture.store.clone();
+    let control_state = fixture.directory.path().to_owned();
+    let server = tokio::spawn(async move {
+        listen(
+            listener,
+            control_store,
+            &control_state,
+            true,
+            600,
+            None,
+            receiver,
+        )
+        .await;
+    });
+    let executor_root = root.join("host-executor");
+    private_file::private_state_dir(&executor_root).unwrap();
+    let local = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(&executor_root)
+        .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(local.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    private_file::private_state_dir(local.path()).unwrap();
+    let queue_path = local.path().join("queue");
+    let daemon = local.path().join("daemon");
+    let offer_file = local.path().join("offer");
+    let token = CredentialKind::Join.generate().unwrap();
+    propose(
+        fixture.store.as_ref(),
+        None,
         fixture.operator,
-        &inventory,
-        endpoint,
-        &trusted,
-        [33; 32],
-        (HostRole::Container, None),
+        Mutation::CreateJoinToken {
+            id: Uuid::new_v4(),
+            verifier: CredentialKind::Join.verifier(&token).unwrap(),
+            ttl_seconds: None,
+            name: None,
+            roles: Some(NodeRoles {
+                control: false,
+                host: [HostRole::Container].into(),
+            }),
+        },
+        Some(Operation {
+            id: Uuid::new_v4(),
+            fingerprint: Fingerprint::of(b"native host join"),
+        }),
     )
-    .await;
-    let subject = issued.subject;
+    .await
+    .unwrap();
+    let offer = Offer {
+        installation_id: fixture.subject.installation_id,
+        endpoints: vec![endpoint],
+        authorities: trusted.to_vec(),
+        token,
+    };
+    private_file::write_durable(&offer_file, offer.encode().unwrap().as_bytes(), false).unwrap();
+    crate::cli::run(
+        crate::cli::Args::try_parse_from([
+            "canaverald",
+            "join",
+            "--state-dir",
+            daemon.to_str().unwrap(),
+            "--offer-file",
+            offer_file.to_str().unwrap(),
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let state = MemberState::read(&daemon).unwrap().unwrap();
+    let (subject, key) = state.local_identity().unwrap();
+    assert_eq!(
+        state.verified_checkpoint().unwrap(),
+        &control_proof::current(&fixture.store).await.unwrap()
+    );
     let project = ProjectScope {
         organisation_id: Uuid::from_u128(1),
         project_id: Uuid::new_v4(),
@@ -376,7 +426,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         id: Uuid::new_v4(),
         ..object
     };
-    let registry = fixture_registry(&root);
+    let (registry, [server_digest, client_digest]) = fixture_registry(&root);
     let clock_store = fixture.store.clone();
     let clock_worker = tokio::spawn(async move {
         crate::config::drive_clock(&clock_store, true, None).await;
@@ -395,6 +445,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         .unwrap()
         .version;
     let image_id = Uuid::new_v4();
+    let client_image = Uuid::new_v4();
     for (mutation, if_match) in [
         (
             Mutation::CreateOrganisation {
@@ -441,7 +492,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                     schema_version: 1,
                     name: "hello".into(),
                     workload: PermanentConfig::Service(ServiceSpec {
-                        architecture: inventory.architecture.clone(),
+                        architecture: std::env::consts::ARCH.into(),
                         replicas: 1,
                         containers: vec![ServiceContainer {
                             name: "hello".into(),
@@ -491,6 +542,16 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         );
     }
     let current = cluster_for(&fixture.store, true).await.unwrap();
+    let enrolled = current
+        .nodes
+        .iter()
+        .find(|node| node.id == subject.node_id)
+        .unwrap();
+    let public_key = STANDARD
+        .decode(&enrolled.cluster.identity.mesh_public_key)
+        .unwrap()
+        .try_into()
+        .unwrap();
     publish_mesh(
         &fixture.store,
         true,
@@ -499,7 +560,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         subject,
         &mesh::Request {
             nonce: Uuid::new_v4(),
-            public_key: [33; 32],
+            public_key,
             endpoint: "192.0.2.33:51820".parse().unwrap(),
             publish_new_key: true,
             previous_public: None,
@@ -510,54 +571,28 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     .await
     .unwrap();
 
-    let executor_root = root.join("host-executor");
-    private_file::private_state_dir(&executor_root).unwrap();
-    let local = tempfile::Builder::new()
-        .prefix("run-")
-        .tempdir_in(&executor_root)
-        .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(local.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    private_file::private_state_dir(local.path()).unwrap();
-    let queue_path = local.path().join("queue");
-    let daemon = local.path().join("daemon");
-    private_file::private_state_dir(&daemon).unwrap();
-    let checkpoint = control_proof::current(&fixture.store).await.unwrap();
-    let state = MemberState::placement_fixture(endpoint, trusted[0].clone(), issued)
-        .persist_executor_fixture(&daemon, checkpoint, &key);
-
-    let staging = local.path().join("resolve");
-    private_file::private_state_dir(&staging).unwrap();
     let ca = std::fs::read(root.join("registry-ca.pem")).unwrap();
-    let image_client = registry::RegistryClient::native_fixture(
-        RegistryProject {
-            organisation: project.organisation_id.try_into().unwrap(),
-            project: project.project_id.try_into().unwrap(),
-        },
-        Arc::new(Anonymous),
-        staging,
-        registry::PullLimits::default(),
-        Some(&ca),
+    let catalogue = local.path().join("imports.json");
+    save(
+        &catalogue,
+        &serde_json::json!([
+            {
+                "project": project,
+                "imageId": image_id,
+                "reference": format!("{}/host/fixture@{server_digest}", registry.address),
+            },
+            {
+                "project": project,
+                "imageId": client_image,
+                "reference": format!("{}/host/fixture@{client_digest}", registry.address),
+            },
+        ]),
+        false,
     )
     .unwrap();
-    let reference =
-        registry::RegistryReference::parse(&format!("{}/host/fixture:server", registry.address))
-            .unwrap();
-    let pinned = image_client.resolve(&reference).await.unwrap();
-    let pinned = serde_json::from_value(serde_json::to_value(pinned).unwrap()).unwrap();
-    crate::remote_placement::submit(
-        &fixture.store,
-        true,
-        controller,
-        RemotePlacement::ResolveImages {
-            object,
-            generation: 1,
-            images: Some(BTreeMap::from([(image_id, pinned)])),
-        },
-        None,
-    )
-    .await
-    .unwrap();
+    let mut imports =
+        crate::remote_placement::ImportCatalogue::open(&catalogue, local.path()).unwrap();
+    imports.fixture_ca = Some(ca.clone());
     let (probe, mut probes) = mesh::probe_channel();
     let _admission = tokio::spawn(async move {
         while let Some((_, reply)) = probes.recv().await {
@@ -580,7 +615,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                 break dispatch;
             }
             planner
-                .step(&fixture.store, true, None, None)
+                .step(&fixture.store, true, Some(&imports), None)
                 .await
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -759,7 +794,6 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         .await,
         Err(Failure::Api(ErrorCode::PermanentReportAuthority))
     ));
-    let client_image = Uuid::new_v4();
     let mutation = Mutation::CreatePermanent {
         object: client,
         manager: PermanentManager::Direct,
@@ -767,7 +801,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
             schema_version: 1,
             name: "http-client".into(),
             workload: PermanentConfig::Service(ServiceSpec {
-                architecture: inventory.architecture.clone(),
+                architecture: std::env::consts::ARCH.into(),
                 replicas: 1,
                 containers: vec![ServiceContainer {
                     name: "client".into(),
@@ -802,32 +836,12 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         matches!(result, Outcome::V1(Applied::Resource(_))),
         "{result:?}"
     );
-    let reference =
-        registry::RegistryReference::parse(&format!("{}/host/fixture:client", registry.address))
-            .unwrap();
-    let image = image_client.resolve(&reference).await.unwrap();
-    crate::remote_placement::submit(
-        &fixture.store,
-        true,
-        controller,
-        RemotePlacement::ResolveImages {
-            object: client,
-            generation: 1,
-            images: Some(BTreeMap::from([(
-                client_image,
-                serde_json::from_value(serde_json::to_value(image).unwrap()).unwrap(),
-            )])),
-        },
-        None,
-    )
-    .await
-    .unwrap();
 
     let mut client_dispatch = None;
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             planner
-                .step(&fixture.store, true, None, None)
+                .step(&fixture.store, true, Some(&imports), None)
                 .await
                 .unwrap();
             let _ = host_member.pass(&probe, Some(&queue), &mut exchange).await;

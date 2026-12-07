@@ -1,4 +1,4 @@
-use super::{digest, valid_digest, ImageProcess, PullError, PullLimits};
+use super::{digest, valid_digest, ImageProcess, ImageProcessRefusal, PullError, PullLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -299,9 +299,12 @@ impl ImageConfiguration {
 
 /// This projection controls only the process defaults and environment. The caller still
 /// supplies the sandbox policy, including user, mounts and readiness probes.
-pub(super) fn image_process(bytes: &[u8]) -> Option<ImageProcess> {
+pub(super) fn image_process(bytes: &[u8]) -> Result<ImageProcess, ImageProcessRefusal> {
+    use ImageProcessRefusal as Refusal;
+
     #[derive(Deserialize)]
     struct Config {
+        os: String,
         config: Process,
     }
 
@@ -312,44 +315,83 @@ pub(super) fn image_process(bytes: &[u8]) -> Option<ImageProcess> {
         cmd: Option<Vec<String>>,
         env: Option<Vec<String>>,
         working_dir: Option<String>,
-        args_escaped: Option<bool>,
+        // A Docker compatibility field for Windows command lines. Linux
+        // executes the stored argument vector regardless of the marker.
+        #[serde(rename = "ArgsEscaped")]
+        _args_escaped: Option<bool>,
+        volumes: Option<std::collections::BTreeMap<String, Value>>,
+        #[serde(rename = "Healthcheck")]
+        healthcheck: Option<DockerHealthcheck>,
     }
 
-    let view: Value = serde_json::from_slice(bytes).ok()?;
-    check_keys(&view, &["config"]).ok()?;
+    #[derive(Deserialize)]
+    struct DockerHealthcheck {
+        #[serde(rename = "Test")]
+        test: Option<Vec<String>>,
+    }
+
+    let view: Value = serde_json::from_slice(bytes).map_err(|_| Refusal::Config)?;
+    check_keys(&view, &["os", "config"]).map_err(|_| Refusal::Config)?;
     check_keys(
         &view["config"],
-        &["Entrypoint", "Cmd", "Env", "WorkingDir", "ArgsEscaped"],
+        &[
+            "Entrypoint",
+            "Cmd",
+            "Env",
+            "WorkingDir",
+            "ArgsEscaped",
+            "Volumes",
+            "Healthcheck",
+        ],
     )
-    .ok()?;
-    let Config { config } = serde_json::from_slice(bytes).ok()?;
-    if config.args_escaped == Some(true)
-        || !matches!(config.working_dir.as_deref(), None | Some("" | "/"))
+    .map_err(|_| Refusal::Config)?;
+    if let Some(healthcheck) = view["config"]
+        .get("Healthcheck")
+        .filter(|field| !field.is_null())
     {
-        return None;
+        check_keys(healthcheck, &["Test"]).map_err(|_| Refusal::Healthcheck)?;
+    }
+    let Config { os, config } = serde_json::from_slice(bytes).map_err(|_| Refusal::Config)?;
+    if os != "linux" {
+        return Err(Refusal::Platform);
+    }
+    if !matches!(config.working_dir.as_deref(), None | Some("" | "/")) {
+        return Err(Refusal::WorkingDirectory);
+    }
+    if config.volumes.is_some_and(|volumes| !volumes.is_empty()) {
+        return Err(Refusal::Volumes);
+    }
+    if config
+        .healthcheck
+        .and_then(|check| check.test)
+        .is_some_and(|test| !test.is_empty() && test != ["NONE"])
+    {
+        return Err(Refusal::Healthcheck);
     }
     let entrypoint = config.entrypoint.unwrap_or_default();
     let cmd = config.cmd.unwrap_or_default();
     if !canaveral_domain::process_items_valid(&entrypoint)
         || !canaveral_domain::process_items_valid(&cmd)
     {
-        return None;
+        return Err(Refusal::Command);
     }
     let mut environment = std::collections::BTreeMap::new();
     for pair in config.env.unwrap_or_default() {
-        let (key, value) = pair.split_once('=')?;
+        let (key, value) = pair.split_once('=').ok_or(Refusal::Environment)?;
         if environment
             .insert(key.to_owned(), value.to_owned())
             .is_some()
         {
-            return None;
+            return Err(Refusal::Environment);
         }
     }
-    crate::spec::environment_valid(&environment).then_some(ImageProcess {
-        entrypoint,
-        cmd,
-        environment,
-    })
+    crate::spec::environment_valid(&environment)
+        .then_some(ImageProcess {
+            entrypoint,
+            cmd,
+            environment,
+        })
+        .ok_or(Refusal::Environment)
 }
 
 pub(super) fn check_digest(bytes: &[u8], expected: &str) -> Result<(), PullError> {
