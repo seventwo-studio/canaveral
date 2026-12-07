@@ -2570,6 +2570,7 @@ coverage:
         tests:
           - canaveral_container::registry::tests::rejects_bad_media_documents_platforms_external_data_and_digests
           - canaveral_container::registry::tests::rejects_containerd_json_aliases_before_staging
+          - canaveral_container::registry::document::tests::refuses_docker_layer_type_with_unspecified_compression
           - canaveral_container::registry::tests::rejects_empty_layer_list_at_config_boundary
           - canaveral_container::registry::tests::rejects_empty_manifest_and_mismatched_digest_header
   - capabilities:
@@ -2689,6 +2690,7 @@ coverage:
           - canaveral_container::unpack::tests::ambiguous_destination_invalidates_hardlink_provenance
           - canaveral_container::unpack::tests::unpack_diagnostic_keeps_code_and_escapes_bounded_entry
           - canaveral_container::unpack::tests::refuses_ambiguous_regular_name_ending_in_slash
+          - canaveral_container::unpack::tests::refuses_entry_after_tar_end_marker
           - canaveral_container::unpack::tests::accepts_local_pax_mtime_for_regular_file
           - canaveral_container::unpack::tests::pax_and_gnu_metadata_are_bounded_and_apply_to_one_entry
           - canaveral_container::unpack::tests::refuses_ambiguous_format_encoding_and_checksum

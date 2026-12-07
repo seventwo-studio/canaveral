@@ -11,10 +11,19 @@ import (
 
 func main() {
 	var err error
-	if len(os.Args) == 2 && os.Args[1] == "write-pax" {
-		err = writePAX()
+	if len(os.Args) != 2 {
+		err = fmt.Errorf("expected a framing case or write-pax")
 	} else {
-		err = checkDirectory()
+		switch os.Args[1] {
+		case "write-pax":
+			err = writePAX()
+		case "legacy-directory", "sized-directory":
+			err = checkFraming(tar.TypeDir, "d/")
+		case "repeated-pax":
+			err = checkFraming(tar.TypeReg, "p")
+		default:
+			err = fmt.Errorf("unknown framing case %q", os.Args[1])
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -22,13 +31,23 @@ func main() {
 	}
 }
 
-func checkDirectory() error {
-	header, err := tar.NewReader(os.Stdin).Next()
+func checkFraming(kind byte, name string) error {
+	reader := tar.NewReader(os.Stdin)
+	header, err := reader.Next()
 	if err != nil {
 		return err
 	}
-	if header.Typeflag != tar.TypeDir {
-		return fmt.Errorf("expected a directory, got tar type %q", header.Typeflag)
+	if header.Typeflag != kind || header.Name != name {
+		return fmt.Errorf("first entry was %q of type %q, want %q of type %q",
+			header.Name, header.Typeflag, name, kind)
+	}
+	header, err = reader.Next()
+	if err != nil {
+		return err
+	}
+	if header.Typeflag != tar.TypeReg || header.Name != "marker" {
+		return fmt.Errorf("expected a separate marker file, got %q of type %q",
+			header.Name, header.Typeflag)
 	}
 	return nil
 }

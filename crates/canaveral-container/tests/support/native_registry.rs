@@ -1,3 +1,6 @@
+#[path = "tar_framing.rs"]
+mod tar_framing;
+
 use super::registry_fixture::{reply, request, Registry};
 use canaveral_container::registry::{
     PullError, PullLimits, PulledImage, RegistryClient, RegistryCredentials, RegistryLogin,
@@ -104,26 +107,26 @@ pub fn loopback(root: &Path, project: RegistryProject) -> PulledImage {
 }
 
 pub fn refuses_ambiguous_tar(root: &Path, project: RegistryProject) {
-    let mut archive = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_ustar();
-    header.set_path("ambiguous/").unwrap();
-    header.set_mode(0o644);
-    header.set_size(512);
-    header.as_mut_bytes()[156] = 0;
-    header.set_cksum();
-    archive.append(&header, &[0; 512][..]).unwrap();
-    let archive = archive.into_inner().unwrap();
-    // Go classifies this harmless header as a directory. The scanner
-    // must refuse it before the real engine can receive any bytes.
-    let mut go = Command::new(root.join("tar-header"))
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    go.stdin.take().unwrap().write_all(&archive).unwrap();
-    assert!(go.wait().unwrap().success());
-    let result = serve_layer(root, project, archive);
-    assert!(matches!(result, Err(PullError::UnpackBudget(ref refusal))
-        if refusal.rule == "ambiguous-trailing-slash"));
+    for case in tar_framing::cases() {
+        let mut go = Command::new(root.join("tar-header"))
+            .arg(case.name)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        go.stdin.take().unwrap().write_all(&case.bytes).unwrap();
+        assert!(
+            go.wait().unwrap().success(),
+            "Go framing case: {}",
+            case.name
+        );
+        let result = serve_layer(root, project, case.bytes);
+        assert!(
+            matches!(result, Err(PullError::UnpackBudget(ref refusal))
+            if refusal.rule == case.rule),
+            "scanner framing case: {}",
+            case.name
+        );
+    }
 }
 
 fn serve_layer(

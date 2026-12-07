@@ -144,7 +144,10 @@ licensed under [Apache-2.0](https://github.com/moby/profiles/blob/main/LICENSE).
 The required Linux job pulls an image from a loopback HTTPS registry using a
 fixture CA, starts it in containerd, and checks its running state and cleanup.
 The job also runs the ordinary image and in-task denial probe and reads back
-resource and isolation settings from the kernel.
+resource and isolation settings from the kernel. A separate comparison
+shows that Go classifies the ambiguous entry as a directory and the
+scanner refuses the layer before containerd receives it. This comparison
+ends at the scanner and leaves containerd’s unpack behavior untested.
 
 A shared host needs one Linux execution VM per organisation (A4). Every Mac
 needs that Linux kernel, including a dedicated Mac. Shared-host isolation,
@@ -198,7 +201,10 @@ the total transfer and the expanded archive. It verifies compressed digests
 and declared sizes, then checks each uncompressed layer digest against the
 verified config. Accepted layers use plain tar or gzip tar. Pull refuses
 foreign URLs, inline descriptors, ambiguous platforms and JSON field aliases
-that containerd could interpret differently.
+that containerd could interpret differently. Pull also refuses Docker’s
+`application/vnd.docker.image.rootfs.diff.tar` media type because containerd
+detects its compression by magic bytes, which could send a different tar to
+the unpacker than the scanner validated.
 
 Tar entries must have one unambiguous reading or the whole layer is refused.
 The scanner checks the unsigned checksum, framing and format before it

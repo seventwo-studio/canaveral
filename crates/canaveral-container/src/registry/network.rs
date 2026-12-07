@@ -124,6 +124,7 @@ mod tests {
             "2002:a00:1::",
             "fe80::1",
             "2001:db8::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo
             "ff00::1",
         ] {
             let address = address.parse().unwrap();

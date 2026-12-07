@@ -319,3 +319,20 @@ fn check_keys(value: &Value, fields: &[&str]) -> Result<(), PullError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_docker_layer_type_with_unspecified_compression() {
+        let blob = Blob {
+            digest: format!("sha256:{}", "a".repeat(64)),
+            size: 1024,
+            media_type: "application/vnd.docker.image.rootfs.diff.tar".into(),
+            urls: Vec::new(),
+            data: None,
+        };
+        assert!(matches!(blob.layer(), Err(PullError::MediaType)));
+    }
+}

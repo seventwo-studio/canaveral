@@ -506,6 +506,10 @@ fn pax_time(value: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/tar_framing.rs"]
+mod tar_framing;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use flate2::{write::GzEncoder, Compression};
@@ -575,11 +579,23 @@ mod tests {
 
     #[test]
     fn refuses_ambiguous_regular_name_ending_in_slash() {
-        let mut bytes = archive(0, 512);
-        bytes[..TAR_BLOCK].copy_from_slice(&test_header("d/", 0, 512));
-        let layer = descriptor(&bytes, false);
-        let mut budget = LayerBudget::new(&layer, 32_768, 4096, 0);
-        assert!(budget.push(&bytes).is_err());
+        for case in tar_framing::cases() {
+            assert!(
+                matches!(scan(&case.bytes), Err(PullError::UnpackBudget(reason))
+                if reason.rule == case.rule),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_entry_after_tar_end_marker() {
+        let mut bytes = vec![0; 2 * TAR_BLOCK];
+        bytes.extend_from_slice(&test_header("after-end", b'0', 0));
+        bytes.extend_from_slice(&[0; 2 * TAR_BLOCK]);
+        assert!(matches!(scan(&bytes), Err(PullError::UnpackBudget(reason))
+            if reason.rule == "entry-after-tar-end" && reason.entry == "after-end"));
     }
 
     #[test]
