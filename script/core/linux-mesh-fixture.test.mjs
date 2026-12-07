@@ -275,3 +275,61 @@ test('mesh provisioning refuses to replace management routes or foreign devices'
   assert.equal(teardown.status, 1);
   assert.match(teardown.stderr, /namespace exists without an ownership marker/);
 });
+
+test('mesh provisioning checks numeric route ownership and reports drift', () => {
+  function verify(routes, field = 'dev', value = 'cnv-fixt-host') {
+    return spawnSync('bash', ['-c', String.raw`
+      set -euo pipefail
+      source script/lib/mesh_linux_links.sh
+      ip() {
+        [[ $* == '-N -j -d -4 route show table main exact 198.18.124.1/32' ]] || return 66
+        printf '%s\n' "$ROUTES"
+      }
+      mesh_verify_ipv4_route 198.18.124.1 99 "$@"
+    `, 'fixture', field, value], {
+      cwd: fileURLToPath(new URL('../..', import.meta.url)),
+      encoding: 'utf8',
+      env: { ...process.env, ROUTES: JSON.stringify(routes) },
+      timeout: 5000,
+    });
+  }
+
+  const owned = { dst: '198.18.124.1', dev: 'cnv-fixt-host', protocol: '99', scope: '253', type: 'unicast' };
+  const variations = [
+    verify([owned]),
+    verify([{ metric: 20, ...owned, flags: ['onlink'], scope: 'link', type: 1,
+      dst: '198.18.124.1/32', prefsrc: '169.254.241.1', pref: 'medium', protocol: 99 }]),
+    verify([{ dst: owned.dst, gateway: '192.0.2.2', protocol: '99', dev: 'lab0' }], 'gateway', '192.0.2.2'),
+  ];
+  for (const result of variations) {
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+  }
+
+  for (const routes of [
+    [],
+    [owned, { ...owned, protocol: 4 }],
+    [{ ...owned, dst: '198.18.124.0/24' }],
+    [{ ...owned, protocol: 4 }],
+    [{ ...owned, dev: 'lab0' }],
+    [{ ...owned, scope: 0 }],
+    [{ ...owned, type: 'blackhole' }],
+    [{ ...owned, gateway: '192.0.2.2' }],
+    [{ ...owned, nhid: 20 }],
+    [{ ...owned, nexthops: [{ dev: 'lab0' }] }],
+  ]) {
+    const result = verify(routes);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /expected: one main-table unicast 198\.18\.124\.1\/32, protocol 99, dev cnv-fixt-host/);
+    assert.ok(result.stderr.includes('observed: ' + JSON.stringify(routes)), result.stderr);
+  }
+
+  const wrongGateway = verify(
+    [{ dst: owned.dst, gateway: '192.0.2.6', protocol: '99' }], 'gateway', '192.0.2.2',
+  );
+  assert.ifError(wrongGateway.error);
+  assert.equal(wrongGateway.status, 1, wrongGateway.stderr);
+  assert.match(wrongGateway.stderr, /expected: .*gateway 192\.0\.2\.2/);
+  assert.match(wrongGateway.stderr, /observed: .*"gateway":"192\.0\.2\.6"/);
+});

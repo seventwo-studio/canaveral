@@ -119,14 +119,6 @@ owned_link() {
       length == 1 and .[0].ifalias == $owner and .[0].linkinfo.info_kind == $kind
     ' >/dev/null
 }
-managed_route() {
-  local target=$1 field=$2 value=$3
-  ip -j -4 route show table main exact "$target/32" |
-    jq -e --arg target "$target" --arg field "$field" --arg value "$value" --arg proto "$route_protocol" '
-      length == 1 and (.[0] | (.dst == $target or .dst == ($target + "/32")) and
-      (.[ $field ] == $value) and (.protocol | tostring) == $proto)
-    ' >/dev/null
-}
 verify_owned() {
   if ! namespace_exists || ! owned_link "$host_link" veth; then fail 'owned namespace or host link is missing'; fi
   for link in mesh-lan mesh-wan; do owned_link "$link" bridge -n "$namespace" || fail "foreign or missing $link"; done
@@ -137,9 +129,9 @@ verify_owned() {
         (["mesh-lan", "mesh-wan", "g-in", "g-out", "uplink", "cnvwg0"] | index($link.ifname) != null) and
         ($link.ifname != "cnvwg0" or $link.linkinfo.info_kind == "wireguard")))' >/dev/null ||
     fail 'namespace contains an unowned interface'
-  managed_route "$endpoint" dev "$host_link" || fail 'endpoint route differs from the owned route'
+  mesh_verify_ipv4_route "$endpoint" "$route_protocol" dev "$host_link" || fail 'endpoint route differs from the owned route'
   for peer in $peers; do
-    managed_route "${peer%%=*}" gateway "${peer#*=}" || fail "peer route differs for ${peer%%=*}"
+    mesh_verify_ipv4_route "${peer%%=*}" "$route_protocol" gateway "${peer#*=}" || fail "peer route differs for ${peer%%=*}"
   done
 }
 

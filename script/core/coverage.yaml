@@ -97,6 +97,7 @@ coverage:
           - linux-mesh-fixture::mesh provisioning dry run plans only owned links and exact routes
           - linux-mesh-fixture::mesh provisioning rejects malformed and overlapping arguments
           - linux-mesh-fixture::mesh provisioning refuses to replace management routes or foreign devices
+          - linux-mesh-fixture::mesh provisioning checks numeric route ownership and reports drift
           - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
   - capabilities:
       - api:getInstallation
