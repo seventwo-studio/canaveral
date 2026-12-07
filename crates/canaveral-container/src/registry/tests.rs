@@ -242,7 +242,12 @@ fn pull_exposes_process_defaults_from_pinned_config() {
         let image = client.pull(&pin).await.unwrap();
         assert_eq!(image.image_digest(), &pin.image_digest().unwrap());
         let process = image.process().unwrap();
-        assert_eq!(process.command, ["/bin/app", "serve", "--port", "8080"]);
+        assert_eq!(process.entrypoint, ["/bin/app", "serve"]);
+        assert_eq!(process.cmd, ["--port", "8080"]);
+        assert_eq!(
+            process.command().unwrap(),
+            ["/bin/app", "serve", "--port", "8080"]
+        );
         assert_eq!(
             process.environment,
             BTreeMap::from([("FLAG".into(), "".into()), ("LINE".into(), "a=b".into())])
@@ -254,14 +259,30 @@ fn pull_exposes_process_defaults_from_pinned_config() {
 fn process_projection_refuses_ambiguous_or_unsupported_defaults() {
     let cmd_only = br#"{"config":{"Entrypoint":null,"Cmd":["/bin/app",""]}}"#;
     assert_eq!(
-        document::image_process(cmd_only).unwrap().command,
+        document::image_process(cmd_only)
+            .unwrap()
+            .command()
+            .unwrap(),
         ["/bin/app", ""]
     );
+    // These defaults project, but the image's own process is not launchable.
+    // A declared command can still replace the entrypoint.
     for fields in [
         json!({}),
         json!({"Cmd":["app"]}),
         json!({"Cmd":["/foo/../app"]}),
+        json!({"Entrypoint":["nginx"],"Cmd":["-g"]}),
+        json!({"Cmd":vec!["x".repeat(4096); 4]}),
+    ] {
+        let bytes = serde_json::to_vec(&json!({"config":fields})).unwrap();
+        let process = document::image_process(&bytes).unwrap();
+        assert!(process.command().is_none(), "{fields}");
+    }
+    for fields in [
         json!({"Cmd":["/bin/app","nul\0arg"]}),
+        json!({"Entrypoint":["/bin/app","nul\0arg"]}),
+        json!({"Cmd":["/bin/app", "x".repeat(4097)]}),
+        json!({"Entrypoint":vec!["/bin/app"; 65]}),
         json!({"Cmd":["/bin/app"],"WorkingDir":"/app"}),
         json!({"Cmd":["/bin/app"],"ArgsEscaped":true}),
         json!({"Cmd":["/bin/app"],"Env":["A=B","A=C"]}),

@@ -318,7 +318,9 @@ impl Queue {
                 );
                 RemoteResult::Unknown
             }
-            RemoteResult::Refused { .. } | RemoteResult::Exited { .. } => receipt.result,
+            RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent => {
+                receipt.result
+            }
             _ => RemoteResult::Unknown,
         }
     }
@@ -607,5 +609,52 @@ pub(super) mod tests {
             RemoteResult::Unknown
         );
         assert!(queue.enqueue(&dispatch).is_err());
+    }
+
+    #[tokio::test]
+    async fn proven_absence_is_terminal_and_bound_to_the_exact_intent() {
+        let (subject, dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue =
+            Queue::open_with_clock(directory.path().join("private"), subject, None).unwrap();
+        assert_eq!(queue.start(&dispatch).await, RemoteResult::Unknown);
+        let intent = queue.intent(&dispatch).unwrap().unwrap();
+        let path = queue.path(dispatch.work, "receipt");
+        let mut receipt = Receipt {
+            work: dispatch.work,
+            generation: intent.generation,
+            boot: Uuid::nil(),
+            valid_through: Instant(0),
+            result: RemoteResult::Absent,
+            condition: None,
+        };
+        save(&path, &receipt, false).unwrap();
+        // Absence needs no live clock, unlike a running receipt.
+        assert_eq!(queue.result(&dispatch, None), RemoteResult::Absent);
+        assert_eq!(queue.observe(&dispatch).await, RemoteResult::Absent);
+        receipt.generation = Uuid::from_u128(77);
+        save(&path, &receipt, true).unwrap();
+        assert_eq!(queue.result(&dispatch, None), RemoteResult::Unknown);
+        // A dispatch that carries a different command conflicts with the
+        // queued intent instead of replacing it.
+        let mut substituted = dispatch.clone();
+        let PermanentConfig::Service(service) = &mut substituted.spec.workload else {
+            unreachable!()
+        };
+        service.containers.push(ServiceContainer {
+            name: "client".into(),
+            image: ImageRef {
+                id: Uuid::from_u128(5),
+            },
+            resources: Resources::default(),
+            ports: Vec::new(),
+            health_check: None,
+            restart_policy: RestartPolicy::Never,
+            volumes: Vec::new(),
+            secrets: Vec::new(),
+            command: Some(vec!["/bin/sh".into()]),
+            args: None,
+        });
+        assert!(queue.intent(&substituted).is_err());
     }
 }

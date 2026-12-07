@@ -35,7 +35,7 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn fixture_registry(root: &Path, service: Uuid) -> Registry {
+fn fixture_registry(root: &Path) -> Registry {
     use serde_json::json;
     let layer = std::process::Command::new(root.join("tar-header"))
         .arg("write-pax")
@@ -52,16 +52,11 @@ fn fixture_registry(root: &Path, service: Uuid) -> Registry {
     let mut routes = BTreeMap::new();
     let descriptor =
         |kind, bytes: &[u8]| json!({"digest":digest(bytes),"size":bytes.len(),"mediaType":kind});
+    // The client image defaults to serving. Only the service spec's declared
+    // command and arguments make it fetch, so a dropped override times out.
     for (tag, entrypoint) in [
         ("server", vec!["/hello".to_owned(), "serve".to_owned()]),
-        (
-            "client",
-            vec![
-                "/hello".to_owned(),
-                "fetch".to_owned(),
-                format!("svc-{service}.cnv"),
-            ],
-        ),
+        ("client", vec!["/hello".to_owned(), "serve".to_owned()]),
     ] {
         let config = serde_json::to_vec(&json!({
             "architecture": architecture, "os": "linux",
@@ -381,7 +376,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         id: Uuid::new_v4(),
         ..object
     };
-    let registry = fixture_registry(&root, object.id);
+    let registry = fixture_registry(&root);
     let clock_store = fixture.store.clone();
     let clock_worker = tokio::spawn(async move {
         crate::config::drive_clock(&clock_store, true, None).await;
@@ -466,6 +461,8 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                             restart_policy: RestartPolicy::Never,
                             volumes: vec![],
                             secrets: vec![],
+                            command: None,
+                            args: None,
                         }],
                     }),
                 }),
@@ -595,6 +592,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let premature = crate::node_enrolment::first_placement::Claim {
         nonce: Uuid::new_v4(),
         work: dispatch.work,
+        launch: container_launch_digest(&dispatch.spec, &dispatch.images),
         heartbeat: Heartbeat {
             execution: Execution {
                 target: LeaseTarget {
@@ -780,6 +778,8 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                     restart_policy: RestartPolicy::Never,
                     volumes: Vec::new(),
                     secrets: Vec::new(),
+                    command: Some(vec!["/hello".into()]),
+                    args: Some(vec!["fetch".into(), format!("svc-{}.cnv", object.id)]),
                 }],
             }),
         }),
@@ -977,7 +977,8 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         .expect("host did not contain workload after control stopped")
         .unwrap()
         .unwrap();
-    assert_eq!(queue.observe(&dispatch).await, RemoteResult::Unknown);
+    // Stop, destroy, detach and namespace removal were each proven.
+    assert_eq!(queue.observe(&dispatch).await, RemoteResult::Absent);
     assert!(!namespace_pin.exists());
     let namespace = format!("org-{}", project.organisation_id.simple());
     for command in ["tasks", "containers"] {

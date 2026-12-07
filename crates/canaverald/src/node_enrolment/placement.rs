@@ -198,7 +198,7 @@ impl Member {
         }
         if matches!(
             tokio::time::timeout(DEADLINE, executor.observe(&dispatch)).await,
-            Ok(RemoteResult::Exited { .. } | RemoteResult::Refused { .. })
+            Ok(RemoteResult::Exited { .. } | RemoteResult::Refused { .. } | RemoteResult::Absent)
         ) {
             self.forget_observation(dispatch.work)?;
         }
@@ -296,7 +296,7 @@ impl Member {
         let progress = dispatch.progress;
         if matches!(
             progress.map(|progress| progress.result),
-            Some(RemoteResult::Refused { .. } | RemoteResult::Exited { .. })
+            Some(RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent)
         ) {
             return Ok(());
         }
@@ -1033,6 +1033,44 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn committed_proven_absence_is_never_started_or_observed_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let dispatch = dispatch();
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let (probe, _) = mesh::probe_channel();
+        let executor = FakeExecutor::new(RemoteResult::Started);
+        let mut exchange = |request, _: mesh::Probe| {
+            let Request::Poll { nonce, .. } = request else {
+                panic!("expected poll");
+            };
+            ready(Ok(Reply::Dispatch {
+                nonce,
+                controller: control(),
+                recipient: subject,
+                epoch: EPOCH,
+                revision: 5,
+                dispatch: Some(Box::new(RemoteDispatch {
+                    progress: Some(RemoteProgress {
+                        work: dispatch.work,
+                        sequence: 3,
+                        result: RemoteResult::Absent,
+                    }),
+                    ..dispatch.clone()
+                })),
+                next_after: None,
+            }))
+        };
+        member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .unwrap();
+        assert!(member.journal.active.is_none());
+        assert_eq!(executor.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.observes.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

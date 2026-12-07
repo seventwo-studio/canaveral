@@ -1,6 +1,58 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:service-container-command-arguments
+      - feature:service-process-shared-argument-rule
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::permanent::process_tests::declared_process_bounds_are_enforced_at_the_api
+          - canaveral_domain::permanent::process_tests::overrides_follow_the_oci_entrypoint_and_cmd_rule
+          - canaveral_domain::permanent::process_tests::absent_overrides_are_omitted_and_null_is_not_a_write_value
+          - http::service_command_and_arguments_are_bounded_and_merge_patched
+          - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
+          - command_roundtrip::command_roundtrip
+      - job: core/container
+        tests:
+          - canaveral_container::registry::tests::pull_exposes_process_defaults_from_pinned_config
+          - canaveral_container::registry::tests::process_projection_refuses_ambiguous_or_unsupported_defaults
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
+  - capabilities:
+      - feature:container-admission-launch-digest
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::container_lease_binds_accepted_work_without_vm_fallback
+          - canaverald-bin::node_enrolment::first_placement::tests::first_placement_checks_signed_horizon_and_full_committed_binding
+          - canaverald-bin::node_enrolment::executor::tests::proven_absence_is_terminal_and_bound_to_the_exact_intent
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - feature:host-executor-proven-absence
+      - state:RemoteResult.Absent
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_proven_absence_clears_the_hold_and_releases_the_permit
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_proven_absence_is_not_committed_container_work
+          - canaverald-bin::node_enrolment::executor::tests::proven_absence_is_terminal_and_bound_to_the_exact_intent
+          - canaverald-bin::node_enrolment::placement::tests::committed_proven_absence_is_never_started_or_observed_again
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
+  - capabilities:
+      - feature:container-launch-store-format-fence
+    checks:
+      - job: core/foundation
+        tests:
+          - command_roundtrip::command_roundtrip
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::formats_refuse_both_format_seven_layouts_before_replay
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+          - canaveral_store::replication::wire::frame_parser_refuses_predecessor_magic_with_valid_header
+          - canaveral_store::replication::tests::tls_processes::obsolete_alpn_is_refused_as_a_version_mismatch
+  - capabilities:
       - feature:host-executor-scoped-service-endpoint-read
       - feature:host-executor-queue-probes-over-control-mtls
     checks:

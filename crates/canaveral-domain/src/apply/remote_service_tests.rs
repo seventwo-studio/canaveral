@@ -334,14 +334,16 @@ fn container_lease_binds_accepted_work_without_vm_fallback() {
         },
     );
     assert_eq!(place_replica(&mut tx, object, 0), HOST);
-    let work = dispatch(&tx, HOST, None).0.unwrap().work;
+    let offered = dispatch(&tx, HOST, None).0.unwrap();
+    let work = offered.work;
+    let launch = container_launch_digest(&offered.spec, &offered.images);
     let position = LeasePosition {
         term: 1,
         index: 20,
         leader: CONTROL.node_id,
     };
     let admission = LeaseAdmission {
-        binding: LeaseBinding::Container { work },
+        binding: LeaseBinding::Container { work, launch },
         execution: ProtectedExecution {
             installation_id: id(90),
             workload_id: permanent_assignment(work.object, work.replica),
@@ -412,12 +414,53 @@ fn container_lease_binds_accepted_work_without_vm_fallback() {
         assert!(check(
             &tx,
             &LeaseAdmission {
-                binding: LeaseBinding::Container { work: changed },
+                binding: LeaseBinding::Container {
+                    work: changed,
+                    launch,
+                },
                 ..admission
             }
         )
         .is_err());
     }
+    // A lane that substitutes the command, arguments or image pins cannot
+    // obtain or keep the container admission.
+    let substituted = |change: &dyn Fn(&mut ServiceContainer)| {
+        let mut spec = offered.spec.clone();
+        let PermanentConfig::Service(service) = &mut spec.workload else {
+            unreachable!()
+        };
+        change(&mut service.containers[0]);
+        container_launch_digest(&spec, &offered.images)
+    };
+    let mut pins = offered.images.clone();
+    pins.values_mut().next().unwrap().manifest.size += 1;
+    for other in [
+        substituted(&|container| container.command = Some(vec!["/bin/sh".into()])),
+        substituted(&|container| container.args = Some(vec!["-c".into()])),
+        substituted(&|container| container.args = Some(Vec::new())),
+        container_launch_digest(&offered.spec, &pins),
+    ] {
+        assert_ne!(other, launch);
+        assert_eq!(
+            check(
+                &tx,
+                &LeaseAdmission {
+                    binding: LeaseBinding::Container {
+                        work,
+                        launch: other
+                    },
+                    ..admission
+                }
+            ),
+            Err(LeaseRefusal::NotAdmitted)
+        );
+    }
+    // The replica count is not launch content and keeps the generation.
+    assert_eq!(
+        container_launch_digest(&offered.spec.with_replica_count(7), &offered.images),
+        launch
+    );
 
     let mut dual = original;
     dual.cluster.roles.host.insert(HostRole::Vm);
@@ -902,5 +945,168 @@ fn an_unobserved_start_can_be_refused_after_a_pending_handoff() {
             assert_ne!(fresh.work.permit.id, work.permit.id);
             assert!(fresh.progress.is_none());
         }
+    }
+}
+
+#[test]
+fn a_proven_absence_clears_the_hold_and_releases_the_permit() {
+    // started: Accepted, Started, Unknown (held), Absent.
+    // unstarted: Accepted, Unknown (held), Absent.
+    for started in [false, true] {
+        let (mut tx, object, _, _) = fixture_with_service();
+        attest(&mut tx, HOST);
+        let _ = remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(images()),
+            },
+        );
+        assert_eq!(place_replica(&mut tx, object, 0), HOST);
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        let report = |sequence, result| RemotePlacement::Report {
+            progress: RemoteProgress {
+                work,
+                sequence,
+                result,
+            },
+            enrolment_key: HOST_KEY.into(),
+        };
+        let execution = |tx: &MemoryTransaction| {
+            let View::PermanentExecution(view) = read_as(
+                tx,
+                Actor::Node(HOST),
+                QueryKind::PermanentExecution { object, replica: 0 },
+            )
+            .unwrap() else {
+                panic!("expected execution");
+            };
+            view
+        };
+        // Absence needs an accepted dispatch first.
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(1, RemoteResult::Absent)),
+            Applied::Rejected(ErrorCode::PermanentReportStale)
+        );
+        let mut sequence = 1;
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(sequence, RemoteResult::Accepted)),
+            Applied::Empty
+        );
+        if started {
+            sequence += 1;
+            assert!(matches!(
+                remote(&mut tx, CONTROL, report(sequence, RemoteResult::Started)),
+                Applied::Resource(_)
+            ));
+        }
+        sequence += 1;
+        let _ = remote(&mut tx, CONTROL, report(sequence, RemoteResult::Unknown));
+        assert_eq!(execution(&tx).runs[0].hold, Some(PermanentHold::Start));
+        // An unproven cleanup reports nothing new and the run stays held.
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(sequence, RemoteResult::Unknown)),
+            Applied::Empty
+        );
+        assert_eq!(execution(&tx).runs[0].hold, Some(PermanentHold::Start));
+        sequence += 1;
+        let absent = report(sequence, RemoteResult::Absent);
+        let resource = resource_reply(remote(&mut tx, CONTROL, absent.clone()));
+        assert!(!resource
+            .conditions
+            .iter()
+            .any(|entry| entry.reason == PermanentHold::Start.reason()));
+        if started {
+            let replica = resource
+                .observed
+                .iter()
+                .find(|report| report.permit_id == work.permit.id)
+                .unwrap();
+            assert_eq!(replica.state, ReplicaState::Stopped);
+            assert_eq!(replica.stop_evidence, Some(StopEvidence::AbsenceConfirmed));
+        }
+        let view = execution(&tx);
+        let run = view.runs.iter().find(|run| run.work == work).unwrap();
+        assert_eq!(run.hold, None);
+        assert_eq!(run.resolution, Some(PermanentResolution::Absent));
+        assert!(run.retiring);
+        assert!(!view.runnable);
+        // The exact receipt replays without a new transition.
+        assert_eq!(remote(&mut tx, CONTROL, absent), Applied::Empty);
+        assert!(
+            matches!(tx.get(&RecordKey::RemoteProgress(object, 0)).unwrap(),
+            Some(Record::RemoteProgress(progress)) if progress.result == RemoteResult::Absent)
+        );
+        let offer = RemotePlacement::Offer {
+            object,
+            replica: 0,
+            generation: work.generation(),
+            node: HOST,
+        };
+        let _ = remote(&mut tx, CONTROL, offer.clone());
+        let View::PermanentExecution(cleared) = read_as(
+            &tx,
+            Actor::Node(CONTROL),
+            QueryKind::PermanentExecution { object, replica: 0 },
+        )
+        .unwrap() else {
+            panic!("expected execution");
+        };
+        assert!(cleared.permit.is_none() && cleared.runs.is_empty());
+        assert!(matches!(
+            remote(&mut tx, CONTROL, offer),
+            Applied::PermanentPermit(_)
+        ));
+        let fresh = dispatch(&tx, HOST, None).0.unwrap();
+        assert_ne!(fresh.work.permit.id, work.permit.id);
+        assert!(fresh.progress.is_none());
+    }
+}
+
+#[test]
+fn a_proven_absence_is_not_committed_container_work() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    let offered = dispatch(&tx, HOST, None).0.unwrap();
+    let work = offered.work;
+    let launch = container_launch_digest(&offered.spec, &offered.images);
+    let node = fixture_node(&tx, HOST);
+    let Collection::Permanent { project, .. } = object.collection else {
+        unreachable!()
+    };
+    for (sequence, result, committed) in [
+        (1, RemoteResult::Accepted, true),
+        (2, RemoteResult::Started, true),
+        (3, RemoteResult::Absent, false),
+    ] {
+        let _ = remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::Report {
+                progress: RemoteProgress {
+                    work,
+                    sequence,
+                    result,
+                },
+                enrolment_key: HOST_KEY.into(),
+            },
+        );
+        assert_eq!(
+            committed_container_work(&tx, &node, project, work, launch).unwrap(),
+            committed,
+            "{result:?}"
+        );
     }
 }

@@ -386,6 +386,8 @@ mod tests {
             restart_policy: RestartPolicy::Never,
             volumes: Vec::new(),
             secrets: Vec::new(),
+            command: None,
+            args: None,
         });
         let path = tempfile::tempdir().unwrap();
         let queue = Queue::open_with_clock(path.path().join("queue"), subject, None).unwrap();

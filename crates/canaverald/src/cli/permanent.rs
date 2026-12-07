@@ -364,6 +364,9 @@ mod tests {
                 "ports":[{"name":"http","port":8080}],"healthCheck":{"port":"http","intervalSeconds":10,
                 "timeoutSeconds":1,"failureThreshold":3},"restartPolicy":"on_failure",
                 "volumes":[reference],"secrets":[reference]}]}});
+        let mut client = service.clone();
+        client["config"]["containers"][0]["command"] = json!(["/bin/wget"]);
+        client["config"]["containers"][0]["args"] = json!(["-q", "-O-", "http://svc.cnv:8080/"]);
         let route = |listener, backend| {
             json!({"kind":"route","config":{
             "listener":listener,"backend":backend,"audience":"mesh_only"}})
@@ -391,6 +394,7 @@ mod tests {
                 service,
                 "/containers/0/healthCheck/timeoutSeconds",
             ),
+            (Kind::Service, client, "/containers/0/args"),
             (
                 Kind::Route,
                 route(

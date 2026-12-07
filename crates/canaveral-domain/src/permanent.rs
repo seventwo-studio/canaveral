@@ -179,6 +179,73 @@ pub struct ServiceContainer {
     pub restart_policy: RestartPolicy,
     pub volumes: Vec<VolumeRef>,
     pub secrets: Vec<SecretRef>,
+    /// Replaces the image's `Entrypoint`. Absent keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// Replaces the image's `Cmd`. Absent keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+}
+
+/// Most items in one process argument vector, including the executable.
+pub const PROCESS_MAX_ITEMS: usize = 64;
+/// Most bytes in one argument.
+pub const PROCESS_MAX_ITEM_BYTES: usize = 4096;
+/// Most bytes in all arguments of one process together.
+pub const PROCESS_MAX_BYTES: usize = 16 * 1024;
+/// Most bytes in an absolute executable or guest path.
+pub const GUEST_PATH_MAX_BYTES: usize = 256;
+
+/// An absolute, normalized guest path without NUL.
+pub fn absolute_guest_path(value: &str) -> bool {
+    value.len() <= GUEST_PATH_MAX_BYTES
+        && value.strip_prefix('/').is_some_and(|segments| {
+            segments.split('/').all(|segment| {
+                !segment.is_empty() && segment != "." && segment != ".." && !segment.contains('\0')
+            })
+        })
+}
+
+/// Bounds shared by every list of process arguments: count, each item and
+/// the total, with no NUL.
+pub fn process_items_valid(items: &[String]) -> bool {
+    items.len() <= PROCESS_MAX_ITEMS
+        && items
+            .iter()
+            .all(|item| item.len() <= PROCESS_MAX_ITEM_BYTES && !item.contains('\0'))
+        && items.iter().map(String::len).sum::<usize>() <= PROCESS_MAX_BYTES
+}
+
+/// The launch rule for a complete argument vector, whether it comes from a
+/// verified image config, a declared override or both: an absolute
+/// executable followed by bounded arguments.
+pub fn process_arguments_valid(argv: &[String]) -> bool {
+    argv.first()
+        .is_some_and(|executable| absolute_guest_path(executable))
+        && process_items_valid(argv)
+}
+
+impl ServiceContainer {
+    /// The OCI rule. `command` replaces `Entrypoint` and `args` replaces
+    /// `Cmd`; each absent field keeps the image's value. The process is the
+    /// resulting `Entrypoint` followed by `Cmd`.
+    pub fn launch_arguments(&self, entrypoint: &[String], cmd: &[String]) -> Vec<String> {
+        let mut argv = self.command.as_deref().unwrap_or(entrypoint).to_vec();
+        argv.extend_from_slice(self.args.as_deref().unwrap_or(cmd));
+        argv
+    }
+
+    /// A declared command names the executable. Arguments alone continue
+    /// the image's `Entrypoint`, so the host checks the merged vector again.
+    fn process_valid(&self) -> bool {
+        let args = self.args.as_deref().unwrap_or_default();
+        match &self.command {
+            Some(command) => {
+                !command.is_empty() && process_arguments_valid(&[command.as_slice(), args].concat())
+            }
+            None => process_items_valid(args),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -740,6 +807,7 @@ impl PermanentSpec {
                                 && numbers.insert(port.port)
                         })
                         && attachments(&container.volumes, &container.secrets)
+                        && container.process_valid()
                         && container.health_check.as_ref().is_none_or(|check| {
                             (1..=3600).contains(&check.interval_seconds)
                                 && (1..=check.interval_seconds).contains(&check.timeout_seconds)
@@ -811,4 +879,143 @@ fn label(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn service(command: Option<Vec<&str>>, args: Option<Vec<&str>>) -> PermanentSpec {
+        let owned = |items: Vec<&str>| items.into_iter().map(String::from).collect();
+        PermanentSpec {
+            schema_version: 1,
+            name: "client".into(),
+            workload: PermanentConfig::Service(ServiceSpec {
+                architecture: "aarch64".into(),
+                replicas: 1,
+                containers: vec![ServiceContainer {
+                    name: "fetch".into(),
+                    image: ImageRef {
+                        id: Uuid::from_u128(1),
+                    },
+                    resources: Resources {
+                        cpu_millicores: 100,
+                        ..Default::default()
+                    },
+                    ports: Vec::new(),
+                    health_check: None,
+                    restart_policy: RestartPolicy::OnFailure,
+                    volumes: Vec::new(),
+                    secrets: Vec::new(),
+                    command: command.map(owned),
+                    args: args.map(owned),
+                }],
+            }),
+        }
+    }
+
+    #[test]
+    fn declared_process_bounds_are_enforced_at_the_api() {
+        let item = "x".repeat(PROCESS_MAX_ITEM_BYTES);
+        let long = "x".repeat(PROCESS_MAX_ITEM_BYTES + 1);
+        let path = format!("/{}", "p".repeat(GUEST_PATH_MAX_BYTES - 1));
+        let too_long_path = format!("/{}", "p".repeat(GUEST_PATH_MAX_BYTES));
+        let full = vec![item.as_str(); PROCESS_MAX_BYTES / PROCESS_MAX_ITEM_BYTES - 1];
+        let over = vec![item.as_str(); PROCESS_MAX_BYTES / PROCESS_MAX_ITEM_BYTES];
+        let many = vec!["a"; PROCESS_MAX_ITEMS - 1];
+        let too_many = vec!["a"; PROCESS_MAX_ITEMS];
+        for (command, args, valid) in [
+            (None, None, true),
+            (
+                Some(vec!["/bin/wget"]),
+                Some(vec!["-q", "-O-", "http://a/"]),
+                true,
+            ),
+            (Some(vec!["/bin/wget"]), None, true),
+            (Some(vec![path.as_str()]), Some(Vec::new()), true),
+            (None, Some(vec!["relative-continues-entrypoint"]), true),
+            (None, Some(Vec::new()), true),
+            (Some(vec!["/bin/sh"]), Some(many), true),
+            (Some(vec!["/bin/sh"]), Some(full), true),
+            (Some(Vec::new()), None, false),
+            (Some(Vec::new()), Some(vec!["/bin/wget"]), false),
+            (Some(vec!["wget"]), None, false),
+            (Some(vec!["/bin/../wget"]), None, false),
+            (Some(vec!["/bin//wget"]), None, false),
+            (Some(vec!["/bin/wget/"]), None, false),
+            (Some(vec![too_long_path.as_str()]), None, false),
+            (Some(vec!["/bin/wget"]), Some(vec!["nul\0arg"]), false),
+            (Some(vec!["/bin/w\0get"]), None, false),
+            (Some(vec!["/bin/wget"]), Some(vec![long.as_str()]), false),
+            (None, Some(vec![long.as_str()]), false),
+            (Some(vec!["/bin/sh"]), Some(too_many.clone()), false),
+            (None, Some([too_many, vec!["a"]].concat()), false),
+            (Some(vec!["/bin/sh"]), Some(over.clone()), false),
+            (None, Some([over, vec!["a"]].concat()), false),
+        ] {
+            let spec = service(command.clone(), args.clone());
+            assert_eq!(spec.validate().is_ok(), valid, "{command:?} {args:?}");
+        }
+    }
+
+    #[test]
+    fn overrides_follow_the_oci_entrypoint_and_cmd_rule() {
+        let entrypoint = vec!["/docker-entrypoint.sh".to_owned()];
+        let cmd = vec!["nginx".to_owned(), "-g".to_owned()];
+        let launch = |command: Option<Vec<&str>>, args: Option<Vec<&str>>| {
+            let PermanentConfig::Service(service) = service(command, args).workload else {
+                unreachable!()
+            };
+            service.containers[0].launch_arguments(&entrypoint, &cmd)
+        };
+        assert_eq!(launch(None, None), ["/docker-entrypoint.sh", "nginx", "-g"]);
+        assert_eq!(
+            launch(Some(vec!["/bin/wget"]), None),
+            ["/bin/wget", "nginx", "-g"]
+        );
+        assert_eq!(
+            launch(None, Some(vec!["-v"])),
+            ["/docker-entrypoint.sh", "-v"]
+        );
+        assert_eq!(
+            launch(Some(vec!["/bin/wget"]), Some(Vec::new())),
+            ["/bin/wget"]
+        );
+        assert!(process_arguments_valid(&launch(None, None)));
+        assert!(!process_arguments_valid(
+            &launch(None, Some(Vec::new()))[1..]
+        ));
+    }
+
+    #[test]
+    fn absent_overrides_are_omitted_and_null_is_not_a_write_value() {
+        let spec = service(None, None);
+        let encoded = serde_json::to_value(&spec).unwrap();
+        let container = &encoded["workload"]["config"]["containers"][0];
+        assert!(container.get("command").is_none() && container.get("args").is_none());
+        assert_eq!(PermanentSpec::decode_write(encoded.clone()).unwrap(), spec);
+
+        let empty = service(Some(vec!["/bin/true"]), Some(Vec::new()));
+        let encoded = serde_json::to_value(&empty).unwrap();
+        assert_eq!(
+            encoded["workload"]["config"]["containers"][0]["args"],
+            json!([])
+        );
+        assert_eq!(PermanentSpec::decode_write(encoded).unwrap(), empty);
+
+        for field in ["command", "args"] {
+            let mut value = serde_json::to_value(&spec).unwrap();
+            value["workload"]["config"]["containers"][0][field] = json!(null);
+            assert_eq!(
+                PermanentSpec::decode_write(value.clone()),
+                Err(ErrorCode::InvalidRequest)
+            );
+            value["workload"]["config"]["containers"][0][field] = json!("/bin/sh");
+            assert_eq!(
+                PermanentSpec::decode_write(value),
+                Err(ErrorCode::InvalidRequest)
+            );
+        }
+    }
 }

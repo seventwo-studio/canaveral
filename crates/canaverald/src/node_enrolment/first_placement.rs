@@ -11,6 +11,9 @@ use canaverald::control_renewal::roster_from_verified_checkpoint;
 pub(super) struct Claim {
     pub nonce: Uuid,
     pub work: PermanentWork,
+    /// `container_launch_digest` of the supervisor's own intent. Control
+    /// admits it only if it matches the committed spec and image pins.
+    pub launch: Fingerprint,
     pub heartbeat: Heartbeat,
     pub retry: bool,
 }
@@ -46,7 +49,11 @@ impl Claim {
 
     fn matches(self, admission: LeaseAdmission) -> bool {
         admission.execution == renewal::execution(self.heartbeat)
-            && admission.binding == (LeaseBinding::Container { work: self.work })
+            && admission.binding
+                == (LeaseBinding::Container {
+                    work: self.work,
+                    launch: self.launch,
+                })
             && admission.permit_id == self.work.permit.id
             && admission.voter_keys_digest == self.heartbeat.policy.voter_keys_digest
             && admission.roster == position(self.heartbeat.policy.roster)
@@ -184,7 +191,10 @@ pub(super) async fn issue(
         }
         let admission = LeaseAdmission {
             execution: renewal::execution(claim.heartbeat),
-            binding: LeaseBinding::Container { work: claim.work },
+            binding: LeaseBinding::Container {
+                work: claim.work,
+                launch: claim.launch,
+            },
             permit_id: claim.work.permit.id,
             admission: applied(barrier.through),
             required_revocation: 0,
@@ -334,6 +344,7 @@ mod tests {
         let claim = Claim {
             nonce: Uuid::from_u128(10),
             work,
+            launch: container_launch_digest(&dispatch.spec, &dispatch.images),
             heartbeat,
             retry: false,
         };
@@ -354,7 +365,10 @@ mod tests {
             recipient: subject,
             admission: LeaseAdmission {
                 execution: renewal::execution(heartbeat),
-                binding: LeaseBinding::Container { work },
+                binding: LeaseBinding::Container {
+                    work,
+                    launch: claim.launch,
+                },
                 permit_id: work.permit.id,
                 admission: LeasePosition {
                     index: 11,
@@ -407,7 +421,34 @@ mod tests {
         assert!(grant.verify(claim, subject, issuer, &checkpoint).is_err());
         let mut changed = work;
         changed.permit.reservation_revision = Some(19);
-        grant.admission.binding = LeaseBinding::Container { work: changed };
+        grant.admission.binding = LeaseBinding::Container {
+            work: changed,
+            launch: claim.launch,
+        };
+        assert!(grant.verify(claim, subject, issuer, &checkpoint).is_err());
+        // An admission for a different spec, such as another command, or pins.
+        let mut substituted = dispatch.spec.clone();
+        let PermanentConfig::Service(service) = &mut substituted.workload else {
+            unreachable!()
+        };
+        service.containers.push(ServiceContainer {
+            name: "client".into(),
+            image: ImageRef {
+                id: Uuid::from_u128(5),
+            },
+            resources: Resources::default(),
+            ports: Vec::new(),
+            health_check: None,
+            restart_policy: RestartPolicy::Never,
+            volumes: Vec::new(),
+            secrets: Vec::new(),
+            command: Some(vec!["/bin/sh".into()]),
+            args: None,
+        });
+        grant.admission.binding = LeaseBinding::Container {
+            work,
+            launch: container_launch_digest(&substituted, &dispatch.images),
+        };
         assert!(grant.verify(claim, subject, issuer, &checkpoint).is_err());
         grant.admission.binding = exact;
         grant.signature = STANDARD.encode([1; 64]);

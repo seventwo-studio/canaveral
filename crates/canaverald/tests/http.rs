@@ -1470,6 +1470,8 @@ fn permanent_spec(kind: PermanentKind) -> PermanentSpec {
                 restart_policy: RestartPolicy::Never,
                 volumes: vec![],
                 secrets: vec![],
+                command: None,
+                args: None,
             }],
         }),
         PermanentKind::Route => PermanentConfig::Route(RouteSpec {
@@ -5169,6 +5171,84 @@ async fn permanent_partial_writes_require_versions_and_redact_write_only_receipt
         .await
         .code(ErrorCode::InvalidRequest);
 
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn service_command_and_arguments_are_bounded_and_merge_patched() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let owner = f.auth("project_owner");
+    let path = format!("{}/services/{}", f.project_path(), id(497));
+    let mut spec = serde_json::to_value(permanent_spec(PermanentKind::Service)).unwrap();
+    let container = "/workload/config/containers/0";
+    for (command, args) in [
+        (json!(["wget"]), json!([])),
+        (json!([]), json!(["/bin/wget"])),
+        (json!(["/bin/../wget"]), json!([])),
+        (json!(["/bin/wget"]), json!(["nul\u{0}"])),
+        (json!(["/bin/wget"]), json!(vec!["a"; 64])),
+        (json!(["/bin/wget"]), json!(["x".repeat(4097)])),
+        (json!(null), json!([])),
+    ] {
+        let mut refused = spec.clone();
+        let target = refused.pointer_mut(container).unwrap();
+        target["command"] = command;
+        target["args"] = args;
+        server
+            .send(
+                Method::PUT,
+                &path,
+                owner,
+                Some(json!({"spec":refused})),
+                None,
+            )
+            .await
+            .code(ErrorCode::InvalidRequest);
+    }
+    let target = spec.pointer_mut(container).unwrap();
+    target["command"] = json!(["/bin/wget"]);
+    target["args"] = json!(["-q", "-O-", "http://svc.cnv:8080/"]);
+    let created = server
+        .send(Method::PUT, &path, owner, Some(json!({"spec":spec})), None)
+        .await;
+    created.assert_status(201);
+    let shown = server
+        .send(Method::GET, &path, owner, None, None)
+        .await
+        .json();
+    let shown_container = shown["spec"].pointer(container).unwrap().clone();
+    assert_eq!(shown_container["command"], json!(["/bin/wget"]));
+    assert_eq!(shown["generation"], 1);
+    // Containers is an array, so a merge patch replaces it whole and a null
+    // inside it is not a removal.
+    let patch = |container| json!({"spec":{"workload":{"config":{"containers":[container]}}}});
+    let mut without = shown_container;
+    without["command"] = json!(null);
+    without["args"] = json!([]);
+    server
+        .send(
+            Method::PATCH,
+            &path,
+            owner,
+            Some(patch(without.clone())),
+            Some(1),
+        )
+        .await
+        .code(ErrorCode::InvalidRequest);
+    without.as_object_mut().unwrap().remove("command");
+    let edited = server
+        .send(Method::PATCH, &path, owner, Some(patch(without)), Some(1))
+        .await;
+    edited.assert_status(200);
+    let current = server
+        .send(Method::GET, &path, owner, None, None)
+        .await
+        .json();
+    let current_container = current["spec"].pointer(container).unwrap();
+    assert!(current_container.get("command").is_none());
+    assert_eq!(current_container["args"], json!([]));
+    assert_eq!(current["generation"], 2);
     server.stop().await;
 }
 

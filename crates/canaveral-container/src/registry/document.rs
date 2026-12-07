@@ -297,7 +297,7 @@ impl ImageConfiguration {
     }
 }
 
-/// This projection controls only command and environment. The caller still
+/// This projection controls only the process defaults and environment. The caller still
 /// supplies the sandbox policy, including user, mounts and readiness probes.
 pub(super) fn image_process(bytes: &[u8]) -> Option<ImageProcess> {
     #[derive(Deserialize)]
@@ -328,9 +328,11 @@ pub(super) fn image_process(bytes: &[u8]) -> Option<ImageProcess> {
     {
         return None;
     }
-    let mut command = config.entrypoint.unwrap_or_default();
-    command.extend(config.cmd.unwrap_or_default());
-    if !crate::spec::command_valid(&command) {
+    let entrypoint = config.entrypoint.unwrap_or_default();
+    let cmd = config.cmd.unwrap_or_default();
+    if !canaveral_domain::process_items_valid(&entrypoint)
+        || !canaveral_domain::process_items_valid(&cmd)
+    {
         return None;
     }
     let mut environment = std::collections::BTreeMap::new();
@@ -344,7 +346,8 @@ pub(super) fn image_process(bytes: &[u8]) -> Option<ImageProcess> {
         }
     }
     crate::spec::environment_valid(&environment).then_some(ImageProcess {
-        command,
+        entrypoint,
+        cmd,
         environment,
     })
 }

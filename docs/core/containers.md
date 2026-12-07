@@ -194,12 +194,16 @@ reserved capacity, and an implementation of `RegistryCredentials`.
    bundle returns `ImageNotPrepared` before dispatch and leaves the operation
    ID available. A successful create still needs a separate start command.
 
-For service declarations that rely on image defaults, `PulledImage::process`
-projects the verified selected image config into an argument vector and
-environment. It appends `Cmd` to `Entrypoint`, requires an absolute
-executable and accepts the runtime's fixed working directory `/`. Missing
-or unsupported launch defaults leave the projection unavailable. The
-runtime sets the user, mounts and other sandbox settings independently.
+`PulledImage::process` projects the verified selected image config into
+its `Entrypoint`, `Cmd` and environment. It accepts only the runtime's fixed
+working directory `/` and bounded arguments, and unsupported launch
+defaults leave the projection unavailable. A service container's declared
+`command` replaces `Entrypoint` and its `args` replace `Cmd`; the process is
+`Entrypoint` followed by `Cmd`. The host refuses a merged process that
+fails the control API's argument rule (absolute executable, at most 64
+items of at most 4096 bytes each, 16384 bytes in total, no NUL) with
+`host_executor_process_invalid`. The runtime sets the user, mounts and
+other sandbox settings independently.
 
 Pull enforces a deadline and per-project concurrency for transfers and
 staged archives. The client reserves `staging_bytes` for the whole OCI
@@ -273,6 +277,7 @@ canaverald host-executor --state-dir /var/lib/canaveral/node \
 | `range` with `base`, `prefix` and `project_prefix`, plus `ip`, `nft`, `nsenter`, `conntrack` | Reserved RFC1918 range and verified networking tools, in the managed network namespace | `host_executor_network_engine_unavailable` or `host_executor_network_tool_unverified` |
 | Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
 | Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
+| Process | The declared `command` and `args` over the image's `Entrypoint` and `Cmd` give an absolute executable within the argument bounds | `host_executor_process_invalid` |
 
 Every tool entry has a `path` and a hexadecimal `sha256`. The current native
 adapter needs root-owned trusted paths, namespace mount administration and
@@ -284,7 +289,13 @@ still requires the dedicated tenancy and an exact committed container
 permit. A VM role supplies no alternative authority for that permit.
 
 The control service commits the container admission and an issuer obligation
-before answering the first challenge. The worker checks the signed horizon
+before answering the first challenge. The admission binds the work and a
+launch digest of the committed spec, including each container's command and
+arguments, and the pinned images at that generation; the replica count is
+excluded. The worker sends the digest of its own queued intent and accepts
+only an admission with the same digest, and every renewal checks it against
+committed state again, so a daemon or lane that substitutes a command,
+argument or pin cannot obtain or keep authority. The worker checks the signed horizon
 against the verified roster and the original suspend-counting send time.
 The supervisor persists that authority before pulling or preparing tasks.
 Linux releases an attached replica only after the cgroup watchdog is armed.
@@ -292,7 +303,9 @@ The watchdog freezes and kills the owned cgroup without a containerd RPC.
 Cleanup requires physical and journal evidence. When an interrupted start
 can be proven unreleased from its prepared inventory and cgroup state, the
 executor reports a refusal. A start that may have run stays held for its
-slot after cleanup until control reports a committed fence.
+slot after cleanup until control reports a committed fence. When cleanup
+proves stop, destroy, detach and namespace removal and no natural exit was
+recorded, the receipt becomes `absent`; otherwise it stays unknown.
 
 An enrolled host supervises up to eight executions concurrently. Each uses
 its own binding and watchdog. The container and network journals serialize

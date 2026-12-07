@@ -195,6 +195,7 @@ pub(crate) fn committed_container_work(
     node: &Node,
     project: ProjectScope,
     work: PermanentWork,
+    launch: Fingerprint,
 ) -> StorageResult<bool> {
     if !eligible(node, project) {
         return Ok(false);
@@ -218,8 +219,10 @@ pub(crate) fn committed_container_work(
             && view.reservation_revision == work.permit.reservation_revision
             && view.resource.project == project
             && view.volumes.access == VolumeAccess::Ready
-            && pinned(reader, work.object, work.generation())?.is_some()
             && registry_allowed(reader, project)?
+            && pinned(reader, work.object, work.generation())?.is_some_and(|images| {
+                container_launch_digest(&view.resource.spec, &images) == launch
+            })
             && progress(reader, work)?.is_some_and(|entry| {
                 matches!(
                     entry.result,
@@ -464,7 +467,10 @@ pub(super) fn prepare(
                 if permit.node == node
                     && permit.generation == generation
                     && progress(reader, work)?.is_some_and(|progress| {
-                        matches!(progress.result, RemoteResult::Refused { .. })
+                        matches!(
+                            progress.result,
+                            RemoteResult::Refused { .. } | RemoteResult::Absent
+                        )
                     })
                 {
                     permanent::clean_retired_remote_run(&mut plan, reader, value, work)?;
@@ -526,7 +532,7 @@ fn report(
     if previous == Some(next)
         && matches!(
             next.result,
-            RemoteResult::Exited { .. } | RemoteResult::Refused { .. }
+            RemoteResult::Exited { .. } | RemoteResult::Refused { .. } | RemoteResult::Absent
         )
     {
         return Ok(Plan::new(Applied::Empty));
@@ -613,6 +619,27 @@ fn report(
         }
         (Some(Accepted | Started | Probe { .. }), Unknown) => {
             update(PermanentRunUpdate::Hold(PermanentHold::Start))
+        }
+        (Some(Accepted | Started | Probe { .. } | Unknown), Absent) => {
+            // Only a cleanup that proved stop, destroy and detach reports
+            // absence. It clears a start hold and releases the permit for a
+            // fresh offer through the same path as a refused launch.
+            let mut value = view.resource;
+            let mut plan = Plan::new(Applied::Empty);
+            if permanent::retire_absent_remote_run(
+                &mut plan,
+                reader,
+                &mut value,
+                work,
+                next.sequence,
+            )? {
+                permanent::publish(&mut plan, work.object, value)?;
+            }
+            plan.put(
+                RecordKey::RemoteProgress(work.object, work.replica),
+                Record::RemoteProgress(next),
+            );
+            return Ok(plan);
         }
         (Some(Accepted), Refused { reason })
         | (

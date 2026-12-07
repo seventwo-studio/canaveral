@@ -890,6 +890,7 @@ impl Host {
             let challenge = first_placement::Claim {
                 nonce: Uuid::new_v4(),
                 work,
+                launch: container_launch_digest(&intent.dispatch.spec, &intent.dispatch.images),
                 heartbeat: wire::Heartbeat {
                     execution: wire::Execution {
                         target,
@@ -1324,10 +1325,16 @@ impl Host {
             let launch = image
                 .process()
                 .ok_or_else(|| local("host_executor_image_process_unsupported"))?;
+            // The OCI rule over the verified image config. The merged vector
+            // is checked again with the rule the control API applies.
+            let command = member.launch_arguments(&launch.entrypoint, &launch.cmd);
+            if !canaveral_domain::process_arguments_valid(&command) {
+                return Err(local("host_executor_process_invalid"));
+            }
             containers.push(containers::ContainerSpec {
                 name: member.name.clone().try_into().map_err(engine_unavailable)?,
                 image: image.image_digest().clone(),
-                command: launch.command.clone(),
+                command,
                 environment: launch.environment.clone(),
                 limits: containers::Limits {
                     cpu_millis: member
@@ -1510,6 +1517,12 @@ impl Host {
                     exit_status,
                 },
             )?;
+        } else if cut.may_have_started && cut.refusal.is_none() {
+            // Every step above returns early unless it is proven: stop and
+            // destroy applied, the attachment detached or never present, and
+            // the namespace removed. On any early return the receipt written
+            // before cleanup keeps this execution unknown and held.
+            self.write_receipt(intent, Uuid::nil(), Instant(0), RemoteResult::Absent)?;
         }
         cut.done = true;
         save(cut_file, cut, true)?;

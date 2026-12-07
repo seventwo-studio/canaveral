@@ -466,6 +466,9 @@ async fn foreign_or_newer_store_refused() {
         (29, 26),
         (database::SCHEMA_VERSION, 26),
         (29, database::RAFT_FORMAT),
+        (30, 27),
+        (database::SCHEMA_VERSION, 27),
+        (30, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
@@ -3291,6 +3294,7 @@ async fn formats_refuse_both_format_seven_layouts_before_replay() {
         (27, 24, true),
         (28, 25, true),
         (29, 26, true),
+        (30, 27, true),
         (22, 18, true),
         (15, 11, true),
     ] {

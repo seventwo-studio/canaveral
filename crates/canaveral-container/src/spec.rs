@@ -228,14 +228,8 @@ pub struct ReplicaSpec {
     pub containers: Vec<ContainerSpec>,
 }
 
-fn absolute_guest_path(value: &str) -> bool {
-    value.len() <= 256
-        && value.strip_prefix('/').is_some_and(|segments| {
-            segments.split('/').all(|segment| {
-                !segment.is_empty() && segment != "." && segment != ".." && !segment.contains('\0')
-            })
-        })
-}
+#[cfg(any(target_os = "linux", test))]
+use canaveral_domain::absolute_guest_path;
 
 fn env_key(key: &str) -> bool {
     !key.is_empty()
@@ -245,14 +239,9 @@ fn env_key(key: &str) -> bool {
         })
 }
 
+/// The control API checks declared commands with this same rule.
 pub(crate) fn command_valid(command: &[String]) -> bool {
-    command
-        .first()
-        .is_some_and(|executable| absolute_guest_path(executable))
-        && command.len() <= 64
-        && command
-            .iter()
-            .all(|arg| arg.len() <= 4096 && !arg.contains('\0'))
+    canaveral_domain::process_arguments_valid(command)
 }
 
 pub(crate) fn environment_valid(environment: &BTreeMap<String, String>) -> bool {

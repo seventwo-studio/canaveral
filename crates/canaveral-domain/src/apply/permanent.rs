@@ -862,12 +862,46 @@ fn unobserved(run: &PermanentRun, resource: &PermanentResource) -> bool {
             .any(|report| report.permit_id == run.work.permit.id)
 }
 
+/// A remote host proved stop, destroy and detach of this exact execution
+/// without a natural exit. One plan retires the run and records its absence,
+/// the same transitions as a local retiring `Track` followed by `Observe`.
+pub(super) fn retire_absent_remote_run(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    value: &mut PermanentResource,
+    work: PermanentWork,
+    sequence: Version,
+) -> Decision<bool> {
+    change_run(
+        plan,
+        reader,
+        value,
+        work,
+        RunChange::RetireAbsent { sequence },
+    )
+}
+
+enum RunChange {
+    Update(PermanentRunUpdate),
+    RetireAbsent { sequence: Version },
+}
+
 fn update_run(
     plan: &mut Plan,
     reader: &impl Reader,
     value: &mut PermanentResource,
     work: PermanentWork,
     update: PermanentRunUpdate,
+) -> Decision<bool> {
+    change_run(plan, reader, value, work, RunChange::Update(update))
+}
+
+fn change_run(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    value: &mut PermanentResource,
+    work: PermanentWork,
+    change: RunChange,
 ) -> Decision<bool> {
     let key = RecordKey::PermanentRuns(work.object);
     let mut runs = runs(reader, work.object)?;
@@ -876,7 +910,7 @@ fn update_run(
         if run.work != work {
             return Err(ErrorCode::PermanentReportAuthority.into());
         }
-    } else if !matches!(update, PermanentRunUpdate::Track { .. })
+    } else if !matches!(change, RunChange::Update(PermanentRunUpdate::Track { .. }))
         || report_permit(reader, work.object, work.replica)? != Some(work.permit)
     {
         return Err(ErrorCode::PermanentReportAuthority.into());
@@ -892,6 +926,30 @@ fn update_run(
         sample: None,
         exit: None,
     });
+    let update = match change {
+        RunChange::Update(update) => update,
+        RunChange::RetireAbsent { sequence } => {
+            let reported = value
+                .observed
+                .iter()
+                .find(|report| report.permit_id == work.permit.id);
+            run.retiring = true;
+            run.resolution = None;
+            PermanentRunUpdate::Observe(PermanentObservation {
+                sequence,
+                exits: run
+                    .sample
+                    .map_or(0, |last| last.exits)
+                    .max(reported.map_or(0, |last| last.exits)),
+                restarts: run
+                    .sample
+                    .map_or(0, |last| last.restarts)
+                    .max(reported.map_or(0, |last| last.restarts)),
+                state: PermanentObservationState::Absent,
+                uncertain_if_live: false,
+            })
+        }
+    };
     let after = match update {
         PermanentRunUpdate::Track { retiring } => {
             if before.is_none() {

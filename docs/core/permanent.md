@@ -39,6 +39,19 @@ leaves firmware and TPM capability unset until a driver can report them.
 A service has one to eight containers and one to 32 whole replicas.
 Zero replicas returns `invalid_request`. Container names, named TCP ports
 and port numbers are unique within the service.
+A container may declare `command` and `args` under the OCI rule: `command`
+replaces the image's `Entrypoint`, `args` replaces its `Cmd`, and the
+process is the resulting `Entrypoint` followed by `Cmd`. An omitted field
+keeps the image's value, so `command` alone still receives the image's
+`Cmd`; set `args` to an empty list to drop it. A declared `command` starts
+with an absolute, normalized executable of at most 256 bytes. Together
+with `args` it has at most 64 items, each at most 4096 bytes without NUL,
+and at most 16384 bytes in total. Arguments alone continue the image's
+`Entrypoint`. The API refuses a violation with `invalid_request`, and the
+host checks the merged process again with the same rule. Omit a field to
+keep the image default; `null` is not a write value. A merge patch replaces
+the whole `containers` array, so leave the field out of the patched
+container to restore the image default. Environment is not part of this extension.
 Health-check intervals and timeouts are durations in seconds. A route
 has one HTTPS hostname or TCP port, one backend (a service's named port or
 an ephemeral request's numbered port) and one audience (public, project
@@ -154,8 +167,8 @@ and choices. Reconcilers can supply detail as they learn more.
 ## Additive extensions
 
 Storage adds volume mount targets and access modes. The secret and container
-packages add injection names and typed command, argument and environment
-fields. Windows integration adds operator media authority while preserving the
+packages add injection names and typed environment fields. Typed command and
+argument fields are part of the service container spec. Windows integration adds operator media authority while preserving the
 project image reference for other guests. Ingress ties an environment route
 to a concrete lease so request lifetime and garbage collection cannot change
 its target. These extensions add fields under the API compatibility rule.
@@ -456,7 +469,11 @@ execution boundary before calling the executor. A lost response retries the
 same result. After crossing the execution boundary, a restart only observes
 that execution. A confirmed exit carries the container index and exit
 status. Uncertainty holds the execution until observation can establish the
-result. The same lane carries readiness probes for the current permit.
+result. After a cleanup in which stop, destroy and detach are each proven
+without a natural exit, the host reports `absent`. Control records the
+replica as stopped with `absence_confirmed`, clears the start hold and
+releases the permit before a fresh offer. Any unproven cleanup step leaves
+the report unknown and the execution held. The same lane carries readiness probes for the current permit.
 Observations of running tasks refresh the committed service health watermark.
 
 The current host reports `no_executor` when no supervised service executor

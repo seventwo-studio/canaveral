@@ -104,6 +104,17 @@ impl RegistryImageDescriptor {
 
 pub type ServiceImages = BTreeMap<Uuid, RegistryImageDescriptor>;
 
+/// Digest of everything a container host launches from at one generation:
+/// the committed spec, including each container's command and arguments,
+/// and the pinned images. A count-only replica change keeps the generation,
+/// so the replica count is excluded.
+pub fn container_launch_digest(spec: &PermanentSpec, images: &ServiceImages) -> crate::Fingerprint {
+    // All fields are infallibly JSON serializable with string map keys.
+    let bytes = serde_json::to_vec(&("container-launch-v1", spec.with_replica_count(0), images))
+        .expect("launch identity");
+    crate::Fingerprint::of(&bytes)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinnedServiceImages {
@@ -123,9 +134,19 @@ pub enum RemoteRefusal {
 pub enum RemoteResult {
     Accepted,
     Started,
-    Probe { sample: crate::ServiceProbeReport },
-    Exited { container: u16, exit_status: u32 },
-    Refused { reason: RemoteRefusal },
+    Probe {
+        sample: crate::ServiceProbeReport,
+    },
+    Exited {
+        container: u16,
+        exit_status: u32,
+    },
+    Refused {
+        reason: RemoteRefusal,
+    },
+    /// Stop, destroy and detach of this exact execution were each proven
+    /// after it may have started, without a natural exit.
+    Absent,
     Unknown,
 }
 

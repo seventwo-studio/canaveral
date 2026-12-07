@@ -172,6 +172,7 @@ fn samples() -> Golden {
                 passed: true,
             },
         }),
+        remote_report(RemoteResult::Absent),
         (
             Actor::Internal,
             Mutation::AdmitProtectedExecution {
@@ -195,7 +196,10 @@ fn samples() -> Golden {
                         node: remote_work.node(),
                         ..execution
                     },
-                    binding: LeaseBinding::Container { work: remote_work },
+                    binding: LeaseBinding::Container {
+                        work: remote_work,
+                        launch: Fingerprint::of(b"fixture-launch"),
+                    },
                     permit_id: remote_work.permit.id,
                     admission: position,
                     required_revocation: 1,
@@ -786,28 +790,51 @@ fn samples() -> Golden {
         workload: PermanentConfig::Service(ServiceSpec {
             architecture: "aarch64".into(),
             replicas: 3,
-            containers: vec![ServiceContainer {
-                name: "web".into(),
-                image: ImageRef { id },
-                resources: Resources {
-                    cpu_millicores: 100,
-                    ..Default::default()
+            containers: vec![
+                ServiceContainer {
+                    name: "web".into(),
+                    image: ImageRef { id },
+                    resources: Resources {
+                        cpu_millicores: 100,
+                        ..Default::default()
+                    },
+                    ports: vec![ServicePort {
+                        name: "http".into(),
+                        port: 8080,
+                    }],
+                    health_check: Some(HealthCheck {
+                        port: "http".into(),
+                        interval_seconds: 10,
+                        timeout_seconds: 2,
+                        failure_threshold: 3,
+                        success_threshold: 2,
+                    }),
+                    restart_policy: RestartPolicy::OnFailure,
+                    volumes: vec![],
+                    secrets: vec![],
+                    command: None,
+                    args: None,
                 },
-                ports: vec![ServicePort {
-                    name: "http".into(),
-                    port: 8080,
-                }],
-                health_check: Some(HealthCheck {
-                    port: "http".into(),
-                    interval_seconds: 10,
-                    timeout_seconds: 2,
-                    failure_threshold: 3,
-                    success_threshold: 2,
-                }),
-                restart_policy: RestartPolicy::OnFailure,
-                volumes: vec![],
-                secrets: vec![],
-            }],
+                ServiceContainer {
+                    name: "client".into(),
+                    image: ImageRef { id },
+                    resources: Resources {
+                        cpu_millicores: 100,
+                        ..Default::default()
+                    },
+                    ports: vec![],
+                    health_check: None,
+                    restart_policy: RestartPolicy::Never,
+                    volumes: vec![],
+                    secrets: vec![],
+                    command: Some(vec!["/bin/wget".into()]),
+                    args: Some(vec![
+                        "-q".into(),
+                        "-O-".into(),
+                        "http://svc.cnv:8080/".into(),
+                    ]),
+                },
+            ],
         }),
     };
     let route_spec = PermanentSpec {
@@ -1391,6 +1418,31 @@ fn command_roundtrip() {
         .iter()
         .cloned()
     {
+        let result = &command["command"]["mutation"]["action"]["progress"]["result"];
+        if !result.is_null() {
+            let absent = result["state"] == "absent";
+            assert_eq!(
+                serde_json::from_value::<PredecessorResult>(result.clone()).is_err(),
+                absent
+            );
+        }
+        let binding = command["command"]["mutation"]["admission"]["binding"].clone();
+        if !binding.is_null() {
+            let container = binding["kind"] == "container";
+            assert_eq!(
+                serde_json::from_value::<PredecessorBinding>(binding).is_err(),
+                container
+            );
+            if container {
+                let mut predecessor = command.clone();
+                predecessor["command"]["mutation"]["admission"]["binding"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("launch")
+                    .unwrap();
+                assert!(serde_json::from_value::<Command>(predecessor).is_err());
+            }
+        }
         let admission = &mut command["command"]["mutation"]["admission"];
         if let Some(fields) = admission.as_object_mut() {
             assert!(fields.remove("binding").is_some());
@@ -1399,4 +1451,28 @@ fn command_roundtrip() {
     }
     assert!(serde_json::from_str::<Command>(r#"{"version":"1","command":{}}"#).is_err());
     assert!(serde_json::from_str::<Outcome>(r#"{"version":"2","outcome":{}}"#).is_err());
+}
+
+/// Raft format 27 decoders for content that format 28 changed. They must
+/// refuse the new absent result and the launch-bound container admission.
+/// The additive service `command` and `args` fields have no such content
+/// refusal, so the snapshot, frame and ALPN identities change with them.
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(dead_code)]
+enum PredecessorResult {
+    Accepted,
+    Started,
+    Probe { sample: serde_json::Value },
+    Exited { container: u16, exit_status: u32 },
+    Refused { reason: serde_json::Value },
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(dead_code)]
+enum PredecessorBinding {
+    Vm,
+    Container { work: serde_json::Value },
 }

@@ -337,10 +337,22 @@ pub struct PulledImage {
 }
 
 /// Launch defaults derived from the verified config of the selected manifest.
+/// `Entrypoint` and `Cmd` stay separate so a declared command or argument
+/// list can replace either one under the OCI rule.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImageProcess {
-    pub command: Vec<String>,
+    pub entrypoint: Vec<String>,
+    pub cmd: Vec<String>,
     pub environment: std::collections::BTreeMap<String, String>,
+}
+
+impl ImageProcess {
+    /// The image's own process, `Entrypoint` followed by `Cmd`, if it is
+    /// launchable under the shared argument rule.
+    pub fn command(&self) -> Option<Vec<String>> {
+        let command = [self.entrypoint.as_slice(), &self.cmd].concat();
+        crate::spec::command_valid(&command).then_some(command)
+    }
 }
 
 impl PulledImage {
@@ -352,8 +364,9 @@ impl PulledImage {
         self.project
     }
 
-    /// Returns None if this image has no command representable by the
-    /// runtime's absolute-executable and fixed working-directory policy.
+    /// Returns None if this image's launch defaults are not representable
+    /// by the runtime's fixed working directory, bounded arguments and
+    /// environment. The executable is checked on the final process.
     pub fn process(&self) -> Option<&ImageProcess> {
         self.process.as_ref()
     }

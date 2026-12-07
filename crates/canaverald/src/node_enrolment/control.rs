@@ -2378,6 +2378,8 @@ mod tests {
                     restart_policy: RestartPolicy::Never,
                     volumes: vec![],
                     secrets: vec![],
+                    command: None,
+                    args: None,
                 }],
             }),
         };

@@ -26,6 +26,8 @@ fn spec(kind: PermanentKind, cpu: u64) -> PermanentSpec {
                     restart_policy: RestartPolicy::OnFailure,
                     volumes: vec![],
                     secrets: vec![],
+                    command: None,
+                    args: None,
                 })
                 .collect(),
         }),

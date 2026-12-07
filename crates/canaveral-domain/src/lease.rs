@@ -57,7 +57,12 @@ pub struct LeaseAdmission {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LeaseBinding {
     Vm,
-    Container { work: PermanentWork },
+    /// `launch` is [`crate::container_launch_digest`] of the committed spec
+    /// and pinned images at the permit's generation.
+    Container {
+        work: PermanentWork,
+        launch: Fingerprint,
+    },
 }
 
 /// All fields of the canonical v1 request, with the applied authority
@@ -177,7 +182,7 @@ pub(crate) fn container_fence_floor(
         let Some(ledger) = lease_ledger(reader, id)? else {
             continue;
         };
-        let LeaseBinding::Container { work } = ledger.admission.binding else {
+        let LeaseBinding::Container { work, .. } = ledger.admission.binding else {
             continue;
         };
         if work.node() != node {
@@ -250,7 +255,7 @@ pub(crate) fn check_admission(
     match admission.binding {
         LeaseBinding::Vm if node.cluster.roles.host.contains(&HostRole::Vm) => Ok(Ok(())),
         LeaseBinding::Vm => Ok(Err(LeaseRefusal::NotAdmitted)),
-        LeaseBinding::Container { work } => {
+        LeaseBinding::Container { work, launch } => {
             let Collection::Permanent {
                 project,
                 resource_kind: PermanentKind::Service,
@@ -270,7 +275,7 @@ pub(crate) fn check_admission(
             if node.cluster.tenancy == crate::NodeTenancy::Shared {
                 return Ok(Err(LeaseRefusal::SharedContainerHost));
             }
-            if crate::apply::committed_container_work(&reader, &node, project, work)? {
+            if crate::apply::committed_container_work(&reader, &node, project, work, launch)? {
                 Ok(Ok(()))
             } else {
                 Ok(Err(LeaseRefusal::NotAdmitted))
