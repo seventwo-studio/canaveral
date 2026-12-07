@@ -270,6 +270,7 @@ async fn admit_with_permit(
     let through = store.leader_barrier().await.unwrap().through;
     let roster = heartbeat.policy.roster;
     let admission = LeaseAdmission {
+        binding: canaveral_domain::LeaseBinding::Vm,
         execution: ProtectedExecution {
             installation_id: subject.installation_id,
             workload_id: heartbeat.execution.target.workload,
@@ -1563,3 +1564,7 @@ async fn signing_rechecks_retired_admission_after_confirmation() {
         .await
         .unwrap();
 }
+
+#[cfg(all(target_os = "linux", feature = "native-host-fixture"))]
+#[path = "host_executor_native.rs"]
+mod host_executor_native;

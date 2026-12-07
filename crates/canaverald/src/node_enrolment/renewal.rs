@@ -212,7 +212,7 @@ fn log_id(id: LeasePosition) -> LogId {
     }
 }
 
-fn execution(heartbeat: Heartbeat) -> ProtectedExecution {
+pub(super) fn execution(heartbeat: Heartbeat) -> ProtectedExecution {
     let Execution {
         target,
         placement,

@@ -241,3 +241,56 @@ milestone. A shared storage image cache can reduce later transfers once
 it can establish an equivalent project access proof and supply verified,
 immutable bytes for local import. The daemon still needs per-project
 staging reservations and admission within the engine's shared disk budget.
+
+## Enrolled Linux host supervisor
+
+Direct execution uses an enrolled Linux node with the container role and
+dedicated tenancy for the service organisation. The control node needs a
+replicated single-voter store and ordinary renewal enabled. This follows the
+lead's restrictive reading of A4 and Fencing. Shared nodes need the separate
+organisation runtime VM.
+
+Run the supervisor as a separate service, outside both the daemon's lifetime
+and the workload cgroup. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
+daemon and the supervisor to the same absolute private directory. The daemon
+durably queues the exact accepted dispatch. An observation reads receipts and
+never pulls or launches. Run the supervisor with the same enrolled state
+directory and its own private configuration file.
+
+```sh
+canaverald host-executor --state-dir /var/lib/canaveral/node \
+  --queue /var/lib/canaveral/host-executor \
+  --config /etc/canaveral/host-executor.json
+```
+
+| Configuration | Requirement | Condition |
+| --- | --- | --- |
+| `organisation` and the node's committed tenancy | Match the dedicated organisation | `host_executor_organisation_mismatch` or `host_executor_shared_container_host` |
+| `containerdSocket`, `containerdVersion`, `ctr`, `shim`, `runc` | Private socket and exact installed versions and hashes | `host_executor_containerd_unavailable` or `host_executor_container_tool_unverified` |
+| `cgroupParent`, `cpuMillis`, `memoryBytes`, `processLimit` | Delegated cgroup v2 with freeze and kill, outside the daemon, supervisor and engine cgroups | `host_executor_containerd_unavailable` |
+| `runtimeRoot`, `networkRoot`, `registryStaging`, `imageRoot`, `imageCacheBytes`, `imageBytes` | Private local state and a separate bounded containerd cache filesystem | `host_executor_engine_unavailable` or `host_executor_network_journal_unavailable` |
+| `range` with `base`, `prefix` and `project_prefix`, plus `ip`, `nft`, `nsenter`, `conntrack` | Reserved RFC1918 range and verified networking tools, in the managed network namespace | `host_executor_network_engine_unavailable` or `host_executor_network_tool_unverified` |
+| `unshare` | Verified absolute path and authority to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
+| Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
+
+Every tool entry has a `path` and a hexadecimal `sha256`. The current native
+adapter needs root-owned trusted paths, namespace mount administration and
+network administration. The worker writes a stub resolver configuration for
+the project gateway on port 53. It uses no external workload egress.
+
+The control service commits the container admission and an issuer obligation
+before answering the first challenge. The worker checks the signed horizon
+against the verified roster and the original suspend-counting send time.
+The supervisor persists that authority before pulling or preparing tasks.
+Linux releases an attached replica only after the cgroup watchdog is armed.
+The watchdog freezes and kills the owned cgroup without a containerd RPC.
+Cleanup requires physical and journal evidence. A start whose completion
+remains uncertain retains its fence and stays held.
+
+The current worker processes one execution at a time. A timed attachment
+bounds the run to its first network cutoff. Extended network horizons,
+readiness publication and project DNS convergence belong to the remaining
+integration. If the supervisor itself is killed, its in-process cgroup
+watchdog stops. Run the supervisor under an independent service manager so
+it can reopen the journal and reapply containment on restart. Qualify the
+kernel timing and supervisor recovery bound on the target host.

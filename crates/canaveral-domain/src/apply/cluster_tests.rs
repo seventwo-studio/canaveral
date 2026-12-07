@@ -247,6 +247,7 @@ fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution()
         supervisor_origin: 5,
     };
     let admission = LeaseAdmission {
+        binding: crate::LeaseBinding::Vm,
         execution,
         permit_id: 4,
         admission: LeasePosition {

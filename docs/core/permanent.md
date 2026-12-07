@@ -142,8 +142,8 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 29 and Raft format 26. Open refuses
-earlier stores before replay. Snapshots include intent, observations, report
+The [current store format](cluster.md#store-and-replication-formats) refuses earlier stores
+before replay. Snapshots include intent, observations, report
 permits, execution runs and restart deadlines, quota totals, live-list indexes
 and final tombstones. This format also includes incomplete service retirements,
 per-permit probe watermarks and per-slot restart counters.
@@ -306,6 +306,14 @@ A failover-protected class is committed alongside the resource and captured
 by every permit. Changing that class advances desired generation. Ordinary
 placement and dispatch refuse protected execution. No public protection
 write is exposed by this package.
+
+The lead's restrictive reading of A4 and Fencing requires a separate
+supervisor for a direct containerd execution on a dedicated Linux node.
+Its admission binds the exact committed project, service, replica, generation,
+node incarnation, reservation revision and permit. Ordinary renewal
+revalidates that binding against current committed state. Shared hosts need
+an organisation-specific runtime VM. A VM role on the node supplies no
+authority for a direct container execution.
 
 ### VM adapter specification
 

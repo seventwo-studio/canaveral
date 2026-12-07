@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 const CGROUP2: u32 = 0x6367_7270;
 const UNIFIED: &str = "/sys/fs/cgroup";
-const DIRECTORY: OFlags = OFlags::RDONLY
+pub(super) const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
@@ -126,7 +126,7 @@ impl Cgroups {
         format!("r-{:x}", hash.finalize())
     }
 
-    pub(super) fn prepare(&self, root: Uuid, execution: Execution) -> Result<(), Error> {
+    pub(super) fn prepare(&self, root: Uuid, execution: Execution) -> Result<File, Error> {
         self.verify()?;
         let name = Self::replica(root, execution);
         fs::mkdirat(&self.parent, name.as_str(), Mode::RWXU)?;
@@ -136,7 +136,8 @@ impl Cgroups {
             DIRECTORY,
             Mode::empty(),
         )?);
-        enable(&replica)
+        enable(&replica)?;
+        Ok(replica)
     }
 
     pub(super) fn remove(&self, root: Uuid, execution: Execution) -> Result<(), Error> {
@@ -176,6 +177,29 @@ impl Cgroups {
     pub(super) fn replica_empty(&self, root: Uuid, execution: Execution) -> Result<bool, Error> {
         self.verify()?;
         open(&self.parent, &Self::replica(root, execution))?.map_or(Ok(true), |group| empty(&group))
+    }
+
+    pub(super) fn owns_replica(
+        &self,
+        root: Uuid,
+        execution: Execution,
+        group: &File,
+    ) -> Result<bool, Error> {
+        self.verify()?;
+        let Some(named) = open(&self.parent, &Self::replica(root, execution))? else {
+            return Ok(false);
+        };
+        let (actual, expected) = (named.metadata()?, group.metadata()?);
+        Ok((actual.dev(), actual.ino()) == (expected.dev(), expected.ino()))
+    }
+
+    pub(super) fn fence_replica(&self, root: Uuid, execution: Execution) -> Result<(), Error> {
+        self.verify()?;
+        if let Some(group) = open(&self.parent, &Self::replica(root, execution))? {
+            write(&group, "cgroup.freeze", "1")?;
+            write(&group, "cgroup.kill", "1")?;
+        }
+        Ok(())
     }
 }
 
@@ -240,7 +264,7 @@ fn enable(parent: &File) -> Result<(), Error> {
     }
 }
 
-fn read(directory: &File, path: &str) -> Result<String, Error> {
+pub(super) fn read(directory: &File, path: &str) -> Result<String, Error> {
     let file = File::from(fs::openat(
         directory,
         path,
@@ -252,7 +276,7 @@ fn read(directory: &File, path: &str) -> Result<String, Error> {
     Ok(value)
 }
 
-fn write(directory: &File, path: &str, value: &str) -> Result<(), Error> {
+pub(super) fn write(directory: &File, path: &str, value: &str) -> Result<(), Error> {
     let mut file = File::from(fs::openat(
         directory,
         path,

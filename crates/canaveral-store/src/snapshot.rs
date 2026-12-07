@@ -906,6 +906,7 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP18",
         b"CNVSNP19",
         b"CNVSNP20",
+        b"CNVSNP21",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(magic).unwrap();

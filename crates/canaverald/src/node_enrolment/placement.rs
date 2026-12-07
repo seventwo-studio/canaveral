@@ -15,6 +15,13 @@ pub(super) enum Request {
         nonce: Uuid,
         progress: RemoteProgress,
     },
+    Authorize {
+        claim: Box<super::first_placement::Claim>,
+    },
+    FenceFloor {
+        nonce: Uuid,
+        executions: Vec<Uuid>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,6 +46,18 @@ pub(super) enum Reply {
         nonce: Uuid,
         recipient: SubjectId,
         progress: RemoteProgress,
+    },
+    Authority {
+        grant: Box<super::first_placement::Grant>,
+    },
+    SharedContainerHost {
+        nonce: Uuid,
+    },
+    FenceFloor {
+        nonce: Uuid,
+        controller: NodeActor,
+        recipient: SubjectId,
+        fenced: Vec<Uuid>,
     },
 }
 
@@ -460,6 +479,9 @@ mod tests {
                             progress,
                         })
                     }
+                }
+                Request::Authorize { .. } | Request::FenceFloor { .. } => {
+                    panic!("unexpected lease request")
                 }
             })
         };

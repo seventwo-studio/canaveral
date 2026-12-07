@@ -5,6 +5,9 @@ moving to: one program that links all your machines into a cluster for permanent
 and ephemeral compute. The rest of this README describes release 0.9, which
 predates that design.
 
+For the in-development cluster container supervisor, see the dedicated Linux
+host configuration and the native fixture in the [container runtime contract](docs/core/containers.md#enrolled-linux-host-supervisor).
+
 [Get started](docs/getting-started.md) to run the controller from source, choose
 a host backend or install a signed release.
 

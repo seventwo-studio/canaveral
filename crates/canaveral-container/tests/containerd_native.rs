@@ -23,6 +23,7 @@ mod linux {
     const CASE: &str = "pinned_containerd_replica_lifecycle";
     const REGISTRY_CASE: &str = "https_registry_pull_and_replica_start";
     const NETWORK_CASE: &str = "containerd_joins_pinned_project_network";
+    const DEADLINE_CASE: &str = "containerd_cgroup_watchdog_stops_without_engine_call";
     const FIXTURE: &str = "CNV_CONTAINER_FIXTURE";
     const IMAGE: &str =
         "registry-1.docker.io/library/busybox@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478";
@@ -47,6 +48,11 @@ mod linux {
             }
         }
         assert_eq!(outcome.unwrap(), Outcome::Applied(Effect::Start));
+    }
+
+    fn boottime_ns() -> u64 {
+        let value = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        u64::try_from(value.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(value.tv_nsec).unwrap()
     }
 
     struct PinnedNamespace(PathBuf);
@@ -253,6 +259,7 @@ mod linux {
             println!("{CASE}: test");
             println!("{REGISTRY_CASE}: test");
             println!("{NETWORK_CASE}: test");
+            println!("{DEADLINE_CASE}: test");
             return;
         }
         if let [option, reference] = arguments.as_slice() {
@@ -636,16 +643,35 @@ mod linux {
         );
         drop(runtime);
         let mut runtime = open();
-        let saved_resolver = resolver.with_extension("original");
-        std::fs::rename(&resolver, &saved_resolver).unwrap();
-        write_resolver(&resolver);
         assert_eq!(
             runtime.start(request(1201, 3), &floors).unwrap(),
             Outcome::Failed(Effect::Start)
         );
         assert!(ctr(&root, &["tasks", "list", "--quiet"]).trim().is_empty());
+        let watchdog = std::sync::Arc::new(
+            runtime
+                .arm_stop_watchdog(
+                    request(1201, 3).execution,
+                    boottime_ns() + 60_000_000_000,
+                    &floors,
+                )
+                .unwrap(),
+        );
+        let saved_resolver = resolver.with_extension("original");
+        std::fs::rename(&resolver, &saved_resolver).unwrap();
+        write_resolver(&resolver);
+        assert_eq!(
+            runtime
+                .start_guarded(request(1202, 3), &watchdog, &floors)
+                .unwrap(),
+            Outcome::Failed(Effect::Start)
+        );
+        assert!(ctr(&root, &["tasks", "list", "--quiet"]).trim().is_empty());
         std::fs::rename(&saved_resolver, &resolver).unwrap();
-        require_started(&root, runtime.start(request(1202, 3), &floors));
+        require_started(
+            &root,
+            runtime.start_guarded(request(1203, 3), &watchdog, &floors),
+        );
         let tasks = ctr(&root, &["tasks", "list"]);
         let pid = tasks
             .lines()
@@ -661,17 +687,28 @@ mod linux {
             std::fs::read(format!("/proc/{pid}/root/etc/resolv.conf")).unwrap(),
             contents
         );
+        watchdog.renew(boottime_ns() + 250_000_000).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while !watchdog.frozen_and_empty().unwrap() {
+            assert!(
+                Instant::now() < until,
+                "independent cgroup stop did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        watchdog.fence();
+        assert!(watchdog.renew(boottime_ns() + 60_000_000_000).is_err());
         assert_eq!(
-            runtime.stop(request(1203, 3), &floors).unwrap(),
+            runtime.stop(request(1204, 3), &floors).unwrap(),
             Outcome::Applied(Effect::Stop)
         );
         assert_eq!(
-            runtime.destroy(request(1204, 3), &floors).unwrap(),
+            runtime.destroy(request(1205, 3), &floors).unwrap(),
             Outcome::Applied(Effect::Destroy)
         );
         assert_eq!(
             runtime
-                .prune_cached_image(request(1205, 3), image, &floors)
+                .prune_cached_image(request(1206, 3), image, &floors)
                 .unwrap(),
             Outcome::CachePruned
         );

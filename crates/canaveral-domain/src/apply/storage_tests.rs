@@ -1503,6 +1503,7 @@ fn removed_copies_hold_their_bytes_until_audited_discard() {
         supervisor_origin: 1,
     };
     let admission = LeaseAdmission {
+        binding: crate::LeaseBinding::Vm,
         execution,
         permit_id: 4,
         admission: position,

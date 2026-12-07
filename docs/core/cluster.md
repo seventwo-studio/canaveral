@@ -226,14 +226,16 @@ package must settle how shared physical memory is reported on unified-memory
 hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
+### Store and replication formats
+
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 29, and Raft format is 26.
+version 1. SQLite schema and state format are both 30, and Raft format is 27.
 The merged tree combines permanent resources, volumes, the ephemeral queue
 and committed clock with the protected execution ledger, keyed renewal
 confirmations, loss-prefix holds, service replica health and retirement,
 and remote service placement, image pins and progress.
-Replication uses snapshot magic `CNVSNP21`, frame magic `CNVJ` and TLS ALPN
-`canaveral-store/19`.
+Replication uses snapshot magic `CNVSNP22`, frame magic `CNVK` and TLS ALPN
+`canaveral-store/20`.
 
 Predecessor identities require fresh state and a uniform protocol across
 the cluster:
@@ -249,6 +251,7 @@ the cluster:
 | Joined permanent resources, volumes, queue and renewal | 26 / 23 | `CNVSNP18` | `CNVG` | `canaveral-store/16` |
 | Joined service replica health and retirement | 27 / 24 | `CNVSNP19` | `CNVH` | `canaveral-store/17` |
 | Reserved for the separate loss-record line | 28 / 25 | `CNVSNP20` | `CNVI` | `canaveral-store/18` |
+| Joined remote service placement and progress | 29 / 26 | `CNVSNP21` | `CNVJ` | `canaveral-store/19` |
 
 Earlier permanent-line prototypes at 11 / 8, 12 / 9, 13 / 10, 14 / 11,
 15 / 12, 16 / 13, 17 / 14, 19 / 16 and 20 / 17 shared the original

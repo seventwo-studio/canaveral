@@ -1,6 +1,54 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - cli:host-executor
+      - feature:host-executor-exact-durable-handoff
+      - feature:host-executor-observation-freshness
+      - feature:host-executor-verified-first-authority
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::tests::subcommand_inventory
+          - canaverald-bin::node_enrolment::executor::tests::executor_observes_exact_durable_work_without_launching
+          - canaverald-bin::node_enrolment::first_placement::tests::first_placement_checks_signed_horizon_and_full_committed_binding
+  - capabilities:
+      - container-operation:Runtime.fence_execution
+      - container-operation:Runtime.observe_current
+      - feature:host-executor-enrolled-linux-start-and-lease-loss
+    checks:
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
+  - capabilities:
+      - container-operation:Runtime.arm_stop_watchdog
+      - container-operation:Runtime.start_guarded
+      - container-operation:StopWatchdog.renew
+      - container-operation:StopWatchdog.fence
+      - container-operation:StopWatchdog.frozen_and_empty
+      - feature:containerd-independent-cgroup-stop-deadline
+    checks:
+      - job: core/container-native
+        tests: [containerd_native::containerd_cgroup_watchdog_stops_without_engine_call]
+  - capabilities:
+      - feature:lease-exact-committed-container-binding
+      - feature:lease-dedicated-linux-container-admission
+      - feature:lease-refuse-shared-container-host
+      - query:ContainerFenceFloor
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::container_lease_binds_accepted_work_without_vm_fallback
+  - capabilities:
+      - feature:container-admission-store-format-fence
+    checks:
+      - job: core/foundation
+        tests:
+          - command_roundtrip::command_roundtrip
+          - canaveral_store::tests::formats_refuse_both_format_seven_layouts_before_replay
+          - canaveral_store::tests::combined_layout_can_snapshot_and_restore
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+          - canaveral_store::replication::wire::frame_parser_refuses_predecessor_magic_with_valid_header
+  - capabilities:
       - command:RemotePlacement
       - query:ServicePlacement
       - query:RemoteDispatch

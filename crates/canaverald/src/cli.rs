@@ -130,6 +130,8 @@ enum Operation {
     Whoami,
     #[command(about = "Run the native mesh worker inside its provisioned Linux network namespace")]
     MeshWorker(crate::node_enrolment::mesh::Worker),
+    #[command(about = "Run the independent supervisor for dedicated Linux container executions")]
+    HostExecutor(crate::node_enrolment::executor::Worker),
     #[command(about = "Replace this node's local mesh key while the daemon is stopped")]
     MeshRotateLocal {
         #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
@@ -498,6 +500,10 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         worker.run().await?;
         return Ok(None);
     }
+    if let Operation::HostExecutor(worker) = command {
+        worker.run().await?;
+        return Ok(None);
+    }
     if let Operation::MeshRotateLocal { state_dir, system } = command {
         let state = config::state_path(system, state_dir)?;
         crate::node_enrolment::mesh::IdentityFile::rotate(&state)?;
@@ -510,6 +516,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     let api = Api::open(args.api, file, args.operation_id, args.ca_cert.as_deref())?;
     let result = match command {
         Operation::Serve(_)
+        | Operation::HostExecutor(_)
         | Operation::Join(_)
         | Operation::MeshWorker(_)
         | Operation::MeshRotateLocal { .. }

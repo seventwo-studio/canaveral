@@ -190,6 +190,53 @@ fn progress(reader: &impl Reader, work: PermanentWork) -> StorageResult<Option<R
     }
 }
 
+pub(crate) fn committed_container_work(
+    reader: &impl Reader,
+    node: &Node,
+    project: ProjectScope,
+    work: PermanentWork,
+) -> StorageResult<bool> {
+    if !eligible(node, project) {
+        return Ok(false);
+    }
+    let check = || -> Decision<bool> {
+        let view = permanent::execution(
+            reader,
+            Identity::Node(work.node()),
+            work.object,
+            work.replica,
+        )?;
+        Ok(view.runnable
+            && view.permit == Some(work.permit)
+            && view.reservation
+                == Some(PermanentReservation {
+                    object: work.object,
+                    replica: work.replica,
+                    generation: work.generation(),
+                    node: work.node(),
+                })
+            && view.reservation_revision == work.permit.reservation_revision
+            && view.resource.project == project
+            && view.volumes.access == VolumeAccess::Ready
+            && pinned(reader, work.object, work.generation())?.is_some()
+            && registry_allowed(reader, project)?
+            && progress(reader, work)?.is_some_and(|entry| {
+                matches!(
+                    entry.result,
+                    RemoteResult::Accepted
+                        | RemoteResult::Started
+                        | RemoteResult::Probe { .. }
+                        | RemoteResult::Unknown
+                )
+            }))
+    };
+    match check() {
+        Ok(result) => Ok(result),
+        Err(Failure::Rejected(_)) => Ok(false),
+        Err(Failure::Store(error)) => Err(error),
+    }
+}
+
 pub(super) fn dispatch(
     reader: &impl Reader,
     identity: Identity,

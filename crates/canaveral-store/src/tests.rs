@@ -462,6 +462,9 @@ async fn foreign_or_newer_store_refused() {
         (26, 23),
         (27, 24),
         (28, 25),
+        (29, 26),
+        (database::SCHEMA_VERSION, 26),
+        (29, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
@@ -2198,13 +2201,13 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 29 is newer than supported schema 2"
+        format!("store schema {version} is newer than supported schema 2")
     );
-    for supported in [21, 22, 23, 24, 25, 26, 27, 28] {
+    for supported in 21..database::SCHEMA_VERSION {
         assert_eq!(
             database::require_supported_schema(version, supported).unwrap_err(),
             OpenError::NewerSchema {
-                found: 29,
+                found: database::SCHEMA_VERSION,
                 supported
             }
         );
@@ -2273,6 +2276,7 @@ async fn snapshot_install_preserves_renewal_identity_and_retirement() {
             supervisor_origin: 1,
         };
         let admission = LeaseAdmission {
+            binding: canaveral_domain::LeaseBinding::Vm,
             execution,
             permit_id,
             admission: position,
@@ -3281,6 +3285,7 @@ async fn formats_refuse_both_format_seven_layouts_before_replay() {
         (26, 23, true),
         (27, 24, true),
         (28, 25, true),
+        (29, 26, true),
         (22, 18, true),
         (15, 11, true),
     ] {

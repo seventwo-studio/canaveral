@@ -1,7 +1,8 @@
 //! Committed admission for an already placed, lease-protected execution.
 use crate::{
-    Collection, ErrorCode, Fingerprint, HostRole, NodeActor, NodeState, Object, Reader, Record,
-    RecordKey, Resource, StorageResult, StoreError, Subject, Version,
+    permanent_assignment, Collection, ErrorCode, Fingerprint, HostRole, NodeActor, NodeState,
+    Object, PermanentKind, PermanentProtection, PermanentWork, Reader, Record, RecordKey, Resource,
+    StorageResult, StoreError, Subject, Version,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -44,11 +45,19 @@ pub struct ProtectedExecution {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LeaseAdmission {
     pub execution: ProtectedExecution,
+    pub binding: LeaseBinding,
     pub permit_id: Version,
     pub admission: LeasePosition,
     pub required_revocation: u64,
     pub roster: LeasePosition,
     pub voter_keys_digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LeaseBinding {
+    Vm,
+    Container { work: PermanentWork },
 }
 
 /// All fields of the canonical v1 request, with the applied authority
@@ -125,6 +134,7 @@ pub enum LeaseRefusal {
     ExecutionMismatch,
     RosterMismatch,
     InvalidRequest,
+    SharedContainerHost,
 }
 
 pub fn lease_admission(
@@ -141,10 +151,43 @@ pub(crate) fn lease_ledger(
     execution_generation: Uuid,
 ) -> StorageResult<Option<LeaseLedger>> {
     match reader.get(&RecordKey::LeaseAdmission(execution_generation))? {
-        Some(Record::LeaseLedger(ledger)) => Ok(Some(ledger)),
+        Some(Record::LeaseLedger(ledger)) => Ok(Some(*ledger)),
         None => Ok(None),
         _ => Err(StoreError::Corrupt),
     }
+}
+
+pub(crate) fn container_fence_floor(
+    reader: &dyn Reader,
+    node: NodeActor,
+    executions: &[Uuid],
+) -> StorageResult<Vec<Uuid>> {
+    let node_floor = match reader.get(&RecordKey::PermanentFence(node))? {
+        Some(Record::ExecutionRevision(revision)) => revision,
+        None => 0,
+        _ => return Err(StoreError::Corrupt),
+    };
+    let mut fenced = Vec::new();
+    for &id in executions {
+        let Some(ledger) = lease_ledger(reader, id)? else {
+            continue;
+        };
+        let LeaseBinding::Container { work } = ledger.admission.binding else {
+            continue;
+        };
+        if work.node() == node
+            && (ledger.retired
+                || node_floor >= work.permit.id
+                || reader
+                    .get(&RecordKey::PermanentExecutionFence(work.permit.id))?
+                    .is_some())
+        {
+            fenced.push(id);
+        }
+    }
+    fenced.sort_unstable();
+    fenced.dedup();
+    Ok(fenced)
 }
 
 pub(crate) fn check_admission(
@@ -173,19 +216,51 @@ pub(crate) fn check_admission(
         reader.get(&RecordKey::Subject(Subject::Installation))?,
         Some(Record::Resource(Resource::Installation(installation)))
             if installation.id == execution.installation_id
-    ) || !matches!(
-        reader.get(&RecordKey::Subject(Subject::Object(Object {
-            collection: Collection::Nodes,
-            id: execution.node.node_id,
-        })))?,
-        Some(Record::Resource(Resource::Node(node)))
-            if node.cluster.state == NodeState::Active
-                && node.cluster.roles.host.contains(&HostRole::Vm)
-                && node.cluster.incarnation == execution.node.incarnation
     ) {
         return Ok(Err(LeaseRefusal::NotAdmitted));
     }
-    Ok(Ok(()))
+    let node = match reader.get(&RecordKey::Subject(Subject::Object(Object {
+        collection: Collection::Nodes,
+        id: execution.node.node_id,
+    })))? {
+        Some(Record::Resource(Resource::Node(node)))
+            if node.cluster.state == NodeState::Active
+                && node.cluster.incarnation == execution.node.incarnation =>
+        {
+            node
+        }
+        _ => return Ok(Err(LeaseRefusal::NotAdmitted)),
+    };
+    match admission.binding {
+        LeaseBinding::Vm if node.cluster.roles.host.contains(&HostRole::Vm) => Ok(Ok(())),
+        LeaseBinding::Vm => Ok(Err(LeaseRefusal::NotAdmitted)),
+        LeaseBinding::Container { work } => {
+            let Collection::Permanent {
+                project,
+                resource_kind: PermanentKind::Service,
+            } = work.object.collection
+            else {
+                return Ok(Err(LeaseRefusal::ExecutionMismatch));
+            };
+            if permanent_assignment(work.object, work.replica) != execution.workload_id
+                || work.node() != execution.node
+                || work.generation() != execution.generation
+                || work.permit.id != admission.permit_id
+                || work.permit.protection != PermanentProtection::Local
+                || work.permit.reservation_revision.is_none()
+            {
+                return Ok(Err(LeaseRefusal::ExecutionMismatch));
+            }
+            if node.cluster.tenancy == crate::NodeTenancy::Shared {
+                return Ok(Err(LeaseRefusal::SharedContainerHost));
+            }
+            if crate::apply::committed_container_work(&reader, &node, project, work)? {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(LeaseRefusal::NotAdmitted))
+            }
+        }
+    }
 }
 
 /// Validate solely against rows from one applied transaction or snapshot.

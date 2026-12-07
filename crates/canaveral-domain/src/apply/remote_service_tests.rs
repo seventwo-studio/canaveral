@@ -315,6 +315,192 @@ fn only_current_committed_qualified_host_is_chosen() {
 }
 
 #[test]
+fn container_lease_binds_accepted_work_without_vm_fallback() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    let work = dispatch(&tx, HOST, None).0.unwrap().work;
+    let position = LeasePosition {
+        term: 1,
+        index: 20,
+        leader: CONTROL.node_id,
+    };
+    let admission = LeaseAdmission {
+        binding: LeaseBinding::Container { work },
+        execution: ProtectedExecution {
+            installation_id: id(90),
+            workload_id: permanent_assignment(work.object, work.replica),
+            node: work.node(),
+            generation: work.generation(),
+            execution_generation: id(33),
+            epoch: LEASE_EPOCH,
+            boot_origin: id(34),
+            supervisor_origin: 1,
+        },
+        permit_id: work.permit.id,
+        admission: position,
+        required_revocation: 0,
+        roster: position,
+        voter_keys_digest: [8; 32],
+    };
+    let check = |tx: &MemoryTransaction, admission: &LeaseAdmission| {
+        crate::lease::check_admission(tx, admission).unwrap()
+    };
+    assert_eq!(check(&tx, &admission), Err(LeaseRefusal::NotAdmitted));
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::Report {
+                enrolment_key: HOST_KEY.into(),
+                progress: RemoteProgress {
+                    work,
+                    sequence: 1,
+                    result: RemoteResult::Accepted
+                },
+            },
+        ),
+        Applied::Empty
+    );
+    let original = fixture_node(&tx, HOST);
+    let mut node = original.clone();
+    node.cluster.roles.host.remove(&HostRole::Vm);
+    put_node(&mut tx, node);
+    assert_eq!(check(&tx, &admission), Ok(()));
+    assert_eq!(
+        check(
+            &tx,
+            &LeaseAdmission {
+                binding: LeaseBinding::Vm,
+                ..admission
+            }
+        ),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    for changed in [
+        PermanentWork { replica: 1, ..work },
+        PermanentWork {
+            permit: ReportPermit {
+                reservation_revision: Some(999),
+                ..work.permit
+            },
+            ..work
+        },
+        PermanentWork {
+            permit: ReportPermit {
+                id: 999,
+                ..work.permit
+            },
+            ..work
+        },
+    ] {
+        assert!(check(
+            &tx,
+            &LeaseAdmission {
+                binding: LeaseBinding::Container { work: changed },
+                ..admission
+            }
+        )
+        .is_err());
+    }
+
+    let mut dual = original;
+    dual.cluster.roles.host.insert(HostRole::Vm);
+    put_node(&mut tx, dual.clone());
+    assert_eq!(
+        apply(
+            &mut tx,
+            Command::V2(CommandV2 {
+                actor: Actor::Internal,
+                at: 0,
+                operation: None,
+                if_match: None,
+                mutation: Mutation::AdmitProtectedExecution { admission },
+            })
+        )
+        .unwrap(),
+        Applied::Empty.into()
+    );
+    let renewal = LeaseRenewal {
+        execution: admission.execution,
+        challenge: 15,
+        sent_nanos: 100,
+        roster: admission.roster,
+        voter_keys_digest: admission.voter_keys_digest,
+        duration_nanos: LEASE_DURATION_NS,
+        term_floor: 1,
+        permit_id: admission.permit_id,
+        admission: admission.admission,
+        required_revocation: admission.required_revocation,
+    };
+    assert_eq!(check_lease_renewal(&tx, &renewal).unwrap(), Ok(()));
+
+    let mut shared = dual.clone();
+    shared.cluster.tenancy = NodeTenancy::Shared;
+    put_node(&mut tx, shared);
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::SharedContainerHost)
+    );
+    let mut foreign = dual.clone();
+    foreign.cluster.tenancy = NodeTenancy::Dedicated {
+        organisation_id: id(99),
+    };
+    put_node(&mut tx, foreign);
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    let mut mac = dual.clone();
+    mac.inventory.platform = HostPlatform::Macos;
+    put_node(&mut tx, mac);
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+
+    put_node(&mut tx, dual);
+    tx.put(
+        RecordKey::PermanentReservation(admission.execution.workload_id),
+        Record::Pruned,
+    )
+    .unwrap();
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    let id = admission.execution.execution_generation;
+    let floor = |tx: &MemoryTransaction, node| {
+        read_as(
+            tx,
+            Actor::Internal,
+            QueryKind::ContainerFenceFloor {
+                node,
+                executions: vec![id, id, Uuid::nil()],
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(Vec::new()));
+    tx.put(
+        RecordKey::PermanentExecutionFence(work.permit.id),
+        Record::ExecutionRevision(work.permit.id),
+    )
+    .unwrap();
+    assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(vec![id]));
+    assert_eq!(floor(&tx, SECOND), View::ContainerFenceFloor(Vec::new()));
+}
+
+#[test]
 fn remote_outcome_replays_bind_permit_incarnation_and_enrolled_key() {
     let (mut tx, object, owner, _) = fixture_with_service();
     attest(&mut tx, HOST);

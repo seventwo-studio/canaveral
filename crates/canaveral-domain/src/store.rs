@@ -204,6 +204,10 @@ pub enum QueryKind {
     LeaseAdmission {
         execution_generation: Uuid,
     },
+    ContainerFenceFloor {
+        node: crate::NodeActor,
+        executions: Vec<Uuid>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -288,6 +292,7 @@ pub enum View {
     Session(Session),
     WatchCheckpoint(WatchGrant),
     LeaseAdmission(Option<crate::LeaseAdmission>),
+    ContainerFenceFloor(Vec<Uuid>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

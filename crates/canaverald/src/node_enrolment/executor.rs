@@ -1,0 +1,285 @@
+use super::*;
+#[cfg(any(target_os = "linux", test))]
+use canaveral_supervisor::{BootClock, Instant};
+use std::path::PathBuf;
+#[cfg(any(target_os = "linux", test))]
+use std::{future::Future, pin::Pin};
+
+#[cfg(any(target_os = "linux", test))]
+/// Durable handoff between the enrolment daemon and the separate supervisor.
+/// The daemon can queue committed work and observe results.
+#[derive(Clone)]
+pub(crate) struct Queue {
+    root: PathBuf,
+    subject: SubjectId,
+    clock: Option<Arc<BootClock>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Intent {
+    installation: Uuid,
+    pub(super) generation: Uuid,
+    dispatch: RemoteDispatch,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    work: PermanentWork,
+    generation: Uuid,
+    boot: Uuid,
+    valid_through: Instant,
+    result: RemoteResult,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Queue {
+    #[cfg(target_os = "linux")]
+    pub(super) fn open(root: PathBuf, subject: SubjectId) -> Result<Self, Failure> {
+        let clock =
+            BootClock::open().ok_or_else(|| local("host_executor_boot_clock_unavailable"))?;
+        Self::open_with_clock(root, subject, Some(Arc::new(clock)))
+    }
+
+    fn open_with_clock(
+        root: PathBuf,
+        subject: SubjectId,
+        clock: Option<Arc<BootClock>>,
+    ) -> Result<Self, Failure> {
+        private_file::private_state_dir(&root)
+            .map_err(|_| local("host_executor_private_queue_unavailable"))?;
+        Ok(Self {
+            root,
+            subject,
+            clock,
+        })
+    }
+
+    fn sample(&self) -> Option<(Uuid, Instant)> {
+        self.clock.as_ref()?.sample_non_decreasing()
+    }
+
+    fn path(&self, work: PermanentWork, suffix: &str) -> PathBuf {
+        self.root.join(format!("{}-{suffix}.json", work.permit.id))
+    }
+
+    pub(super) fn intent(&self, dispatch: &RemoteDispatch) -> Result<Option<Intent>, Failure> {
+        if dispatch.work.node() != self.subject.actor()
+            || dispatch.work.permit.reservation_revision.is_none()
+            || dispatch.assignment_id
+                != permanent_assignment(dispatch.work.object, dispatch.work.replica)
+            || !matches!(dispatch.spec.workload, PermanentConfig::Service(_))
+        {
+            return Err(local("host_executor_wrong_work"));
+        }
+        let intent: Option<Intent> = load(&self.path(dispatch.work, "intent"))?;
+        match intent {
+            Some(intent)
+                if intent.installation == self.subject.installation_id
+                    && intent.dispatch.work == dispatch.work
+                    && intent.dispatch.assignment_id == dispatch.assignment_id
+                    && intent.dispatch.spec == dispatch.spec
+                    && intent.dispatch.images == dispatch.images
+                    && !intent.generation.is_nil() =>
+            {
+                Ok(Some(intent))
+            }
+            None => Ok(None),
+            Some(_) => Err(local("host_executor_work_conflict")),
+        }
+    }
+
+    fn enqueue(&self, dispatch: &RemoteDispatch) -> Result<(), Failure> {
+        if self.intent(dispatch)?.is_some() {
+            return Ok(());
+        }
+        let intent = Intent {
+            installation: self.subject.installation_id,
+            generation: Uuid::new_v4(),
+            dispatch: RemoteDispatch {
+                progress: None,
+                ..dispatch.clone()
+            },
+        };
+        save(&self.path(dispatch.work, "intent"), &intent, false)
+    }
+
+    fn result(&self, dispatch: &RemoteDispatch, clock: Option<(Uuid, Instant)>) -> RemoteResult {
+        let Ok(Some(intent)) = self.intent(dispatch) else {
+            return RemoteResult::Unknown;
+        };
+        let Ok(Some(receipt)) = load::<Receipt>(&self.path(dispatch.work, "receipt")) else {
+            return RemoteResult::Unknown;
+        };
+        if receipt.work != dispatch.work || receipt.generation != intent.generation {
+            return RemoteResult::Unknown;
+        }
+        match receipt.result {
+            RemoteResult::Started
+                if clock.is_some_and(|(boot, now)| {
+                    boot == receipt.boot && now < receipt.valid_through
+                }) =>
+            {
+                RemoteResult::Started
+            }
+            RemoteResult::Refused { .. } | RemoteResult::Exited { .. } => receipt.result,
+            _ => RemoteResult::Unknown,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl placement::Executor for Queue {
+    fn start<'a>(
+        &'a self,
+        dispatch: &'a RemoteDispatch,
+    ) -> Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
+        let queue = self.clone();
+        let dispatch = dispatch.clone();
+        Box::pin(async move {
+            let result = tokio::task::spawn_blocking(move || queue.enqueue(&dispatch)).await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::warn!(
+                    condition = "host_executor_intent_unconfirmed",
+                    "executor dispatch held"
+                );
+            }
+            RemoteResult::Unknown
+        })
+    }
+
+    fn observe<'a>(
+        &'a self,
+        dispatch: &'a RemoteDispatch,
+    ) -> Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
+        let queue = self.clone();
+        let dispatch = dispatch.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || queue.result(&dispatch, queue.sample()))
+                .await
+                .unwrap_or(RemoteResult::Unknown)
+        })
+    }
+}
+
+#[derive(clap::Args)]
+pub(crate) struct Worker {
+    #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
+    state_dir: PathBuf,
+    #[arg(long, env = "CANAVERAL_HOST_EXECUTOR_QUEUE")]
+    queue: PathBuf,
+    #[arg(long)]
+    config: PathBuf,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Worker {
+    pub(crate) async fn run(self) -> Result<(), Failure> {
+        Err(local("host_executor_requires_linux"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod worker;
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::node_enrolment::placement::Executor;
+
+    pub(in crate::node_enrolment) fn fixture() -> (SubjectId, RemoteDispatch) {
+        let subject = SubjectId {
+            installation_id: Uuid::from_u128(1),
+            node_id: Uuid::from_u128(2),
+            incarnation: 4,
+        };
+        let work = PermanentWork {
+            object: Object {
+                id: Uuid::from_u128(3),
+                collection: Collection::Permanent {
+                    project: ProjectScope {
+                        organisation_id: Uuid::from_u128(5),
+                        project_id: Uuid::from_u128(6),
+                    },
+                    resource_kind: PermanentKind::Service,
+                },
+            },
+            replica: 0,
+            permit: ReportPermit {
+                id: 8,
+                reservation_revision: Some(12),
+                protection: PermanentProtection::Local,
+                node: subject.actor(),
+                generation: 1,
+            },
+        };
+        (
+            subject,
+            RemoteDispatch {
+                work,
+                assignment_id: permanent_assignment(work.object, work.replica),
+                spec: PermanentSpec {
+                    schema_version: 1,
+                    name: "fixture".into(),
+                    workload: PermanentConfig::Service(ServiceSpec {
+                        architecture: "aarch64".into(),
+                        containers: vec![],
+                        replicas: 1,
+                    }),
+                },
+                images: Default::default(),
+                progress: None,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn executor_observes_exact_durable_work_without_launching() {
+        let (subject, mut dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue =
+            Queue::open_with_clock(directory.path().join("private"), subject, None).unwrap();
+        assert_eq!(queue.observe(&dispatch).await, RemoteResult::Unknown);
+        assert!(queue.intent(&dispatch).unwrap().is_none());
+        assert_eq!(queue.start(&dispatch).await, RemoteResult::Unknown);
+        let intent = queue.intent(&dispatch).unwrap().unwrap();
+        let restarted = Queue::open_with_clock(queue.root.clone(), subject, None).unwrap();
+        dispatch.progress = Some(RemoteProgress {
+            work: dispatch.work,
+            sequence: 2,
+            result: RemoteResult::Unknown,
+        });
+        assert_eq!(restarted.start(&dispatch).await, RemoteResult::Unknown);
+        assert_eq!(restarted.intent(&dispatch).unwrap(), Some(intent.clone()));
+        let boot = Uuid::from_u128(33);
+        let receipt = Receipt {
+            work: dispatch.work,
+            generation: intent.generation,
+            boot,
+            valid_through: Instant(50),
+            result: RemoteResult::Started,
+        };
+        save(&queue.path(dispatch.work, "receipt"), &receipt, false).unwrap();
+        assert_eq!(
+            queue.result(&dispatch, Some((boot, Instant(49)))),
+            RemoteResult::Started
+        );
+        assert_eq!(
+            queue.result(&dispatch, Some((boot, Instant(50)))),
+            RemoteResult::Unknown
+        );
+        assert_eq!(
+            queue.result(&dispatch, Some((Uuid::nil(), Instant(49)))),
+            RemoteResult::Unknown
+        );
+        dispatch.work.permit.reservation_revision = Some(13);
+        assert_eq!(
+            queue.result(&dispatch, Some((boot, Instant(49)))),
+            RemoteResult::Unknown
+        );
+        assert!(queue.enqueue(&dispatch).is_err());
+    }
+}

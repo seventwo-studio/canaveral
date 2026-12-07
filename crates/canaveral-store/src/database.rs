@@ -14,12 +14,12 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 29;
-pub(crate) const RAFT_FORMAT: u32 = 26;
+pub(crate) const SCHEMA_VERSION: u32 = 30;
+pub(crate) const RAFT_FORMAT: u32 = 27;
 
 // An incompatible apply format needs fresh snapshot and transport identities.
 const FORMAT_IDENTITIES: (&[u8; 8], &[u8; 4], &[u8]) = match RAFT_FORMAT {
-    26 => (b"CNVSNP21", b"CNVJ", b"canaveral-store/19"),
+    27 => (b"CNVSNP22", b"CNVK", b"canaveral-store/20"),
     _ => panic!("assign new snapshot and wire identities for this Raft format"),
 };
 pub(crate) const SNAPSHOT_MAGIC: &[u8; 8] = FORMAT_IDENTITIES.0;
@@ -952,7 +952,7 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            5..=19 | 23..=28 => {}
+            5..=19 | 23..=29 => {}
             20 => {
                 tx.execute_batch(include_str!("schema_v20.sql"))
                     .map_err(open_sql)?;

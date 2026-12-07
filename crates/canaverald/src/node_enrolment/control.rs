@@ -1258,6 +1258,68 @@ async fn placement_reply(
                 progress,
             }
         }
+        placement::Request::Authorize { claim } => {
+            if !services.replicated || !services.renewal.enabled() {
+                return Err(Failure::Api(ErrorCode::Unavailable));
+            }
+            let checkpoint = current
+                .checkpoint
+                .as_ref()
+                .ok_or(Failure::Api(ErrorCode::Unavailable))?;
+            let grant = super::first_placement::issue(
+                store,
+                checkpoint,
+                subject,
+                (&services.ca.certificate, &services.ca.private_key),
+                services.renewal_lane,
+                *claim,
+            )
+            .await;
+            match grant {
+                Ok(grant) => placement::Reply::Authority {
+                    grant: Box::new(grant),
+                },
+                Err(Failure::Api(ErrorCode::NoEligibleNode)) => {
+                    placement::Reply::SharedContainerHost { nonce: claim.nonce }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        placement::Request::FenceFloor { nonce, executions } => {
+            if !services.replicated || nonce.is_nil() || executions.len() > 1024 {
+                return Err(Failure::Api(ErrorCode::InvalidRequest));
+            }
+            let barrier = store
+                .leader_barrier()
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+            if barrier.leader.node_id != controller.node_id
+                || barrier.leader.incarnation != controller.incarnation
+            {
+                return Err(Failure::Api(ErrorCode::Unavailable));
+            }
+            let snapshot = store
+                .read(Query {
+                    actor: Actor::Internal,
+                    at: 0,
+                    kind: QueryKind::ContainerFenceFloor {
+                        node: subject.actor(),
+                        executions,
+                    },
+                })
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+                .map_err(Failure::Api)?;
+            let View::ContainerFenceFloor(fenced) = snapshot.value else {
+                return Err(crypto_error());
+            };
+            placement::Reply::FenceFloor {
+                nonce,
+                controller,
+                recipient: subject,
+                fenced,
+            }
+        }
     };
     Ok(result)
 }
@@ -1741,7 +1803,7 @@ mod tests {
     use super::*;
     use crate::node_enrolment::member::{connect, exchange};
 
-    async fn enrol_host(
+    pub(super) async fn enrol_host(
         store: &SqliteStore,
         operator: Actor,
         inventory: &NodeInventory,

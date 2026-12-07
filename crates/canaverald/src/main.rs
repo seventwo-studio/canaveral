@@ -7,6 +7,9 @@ mod install_cli;
 mod local_status;
 mod node_enrolment;
 mod private_file;
+#[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
+#[path = "../../canaveral-container/tests/support/registry.rs"]
+mod registry_fixture;
 mod remote_placement;
 
 use clap::{CommandFactory, Parser};

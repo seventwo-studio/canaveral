@@ -7,7 +7,9 @@ use crate::registry::PulledImage;
 pub use cgroup::CgroupBudget;
 use cgroup::Cgroups;
 mod rpc;
+mod stop_watchdog;
 mod wire;
+pub use stop_watchdog::StopWatchdog;
 
 use crate::runtime::{Engine, EngineMember, ExclusionInventory, Probe, Target};
 use crate::{spec, AttachedNetwork, AuthorityFloors, ContainerSpec, Effect, Error, Id, Runtime};
@@ -154,6 +156,18 @@ fn verify_socket(path: &Path, uid: u32) -> Result<(), Error> {
 }
 
 impl Engine for Native {
+    fn fence_execution(&mut self, target: &Target<'_>) -> Result<(), Error> {
+        self.cgroups.fence_replica(target.root, target.execution)
+    }
+    fn arm_stop_watchdog(
+        &mut self,
+        target: &Target<'_>,
+        deadline: u64,
+    ) -> Result<StopWatchdog, Error> {
+        let group = self.cgroups.prepare(target.root, target.execution)?;
+        StopWatchdog::arm(group, target.root, target.execution, deadline)
+    }
+
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error> {
         self.executor.block_on(self.inspect(target))
     }
@@ -896,7 +910,20 @@ impl Native {
         let org = target.execution.namespace();
         self.config.runc.verify().map_err(|_| Error::NoEffect)?;
         self.config.shim.verify().map_err(|_| Error::NoEffect)?;
-        self.cgroups.prepare(target.root, target.execution)?;
+        if let Some(watchdog) = target.watchdog {
+            let group = watchdog.release_group(target.root, target.execution)?;
+            if target.network.is_none()
+                || !self
+                    .cgroups
+                    .owns_replica(target.root, target.execution, group)?
+            {
+                return Err(Error::NoEffect);
+            }
+        } else if target.network.is_some() {
+            return Err(Error::NoEffect);
+        } else {
+            self.cgroups.prepare(target.root, target.execution)?;
+        }
         let mut containers = containers;
         // Stamp every engine object that can dispatch a task before releasing
         // any member. A crash or mixed stamp holds the entire replica.
@@ -929,6 +956,11 @@ impl Native {
             }
         }
         for container in &containers {
+            if let Some(watchdog) = target.watchdog {
+                watchdog
+                    .release_group(target.root, target.execution)
+                    .map_err(|_| Error::EngineUnavailable)?;
+            }
             self.start_task(target, &org, &container.id).await?;
         }
         Ok(())
@@ -971,7 +1003,9 @@ impl Native {
         if !self.cgroups.replica_empty(target.root, target.execution)? {
             return Err(Error::EngineUnavailable);
         }
-        self.cgroups.remove(target.root, target.execution)?;
+        if target.watchdog.is_none() {
+            self.cgroups.remove(target.root, target.execution)?;
+        }
         let prepared = Target {
             stamp: prior,
             ..*target
@@ -1084,7 +1118,9 @@ impl Native {
                 return Err(Error::EngineUnavailable);
             }
         }
-        self.cgroups.remove(target.root, target.execution)?;
+        if target.network.is_none() || effect == Effect::Destroy {
+            self.cgroups.remove(target.root, target.execution)?;
+        }
         Ok(())
     }
 

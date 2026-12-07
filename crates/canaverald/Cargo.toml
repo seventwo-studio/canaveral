@@ -9,6 +9,7 @@ publish = false
 embedded-dashboard = ["dep:flate2", "dep:sha2"]
 # Integration adds the optional canaveral-install path dependency.
 installer = []
+native-host-fixture = ["canaveral-container/native-fixture"]
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -47,6 +48,9 @@ uuid = { workspace = true, features = ["v4"] }
 zeroize = { version = "1.9", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+canaveral-network = { path = "../canaveral-network" }
+canaveral-vm = { path = "../canaveral-vm" }
+rustix = { version = "1", features = ["mount"] }
 socket2 = { version = "0.6", features = ["all"] }
 
 [build-dependencies]

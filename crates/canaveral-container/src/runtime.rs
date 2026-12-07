@@ -45,11 +45,21 @@ pub(crate) struct Target<'a> {
     pub(crate) network: Option<&'a AttachedNetwork>,
     pub(crate) stamp: Uuid,
     pub(crate) images: Option<&'a [PulledImage]>,
+    #[cfg(target_os = "linux")]
+    pub(crate) watchdog: Option<&'a StopWatchdog>,
 }
 
 pub(crate) trait Engine: Send {
     fn needs_registry_images(&self) -> bool {
         true
+    }
+    #[cfg(target_os = "linux")]
+    fn arm_stop_watchdog(&mut self, _: &Target<'_>, _: u64) -> Result<StopWatchdog, Error> {
+        Err(Error::EngineUnavailable)
+    }
+    #[cfg(target_os = "linux")]
+    fn fence_execution(&mut self, _: &Target<'_>) -> Result<(), Error> {
+        Err(Error::EngineUnavailable)
     }
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error>;
     fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error>;
@@ -121,6 +131,8 @@ impl Entry {
             network: self.network.as_ref(),
             stamp: self.pending.map_or(self.stamp, |pending| pending.stamp),
             images: None,
+            #[cfg(target_os = "linux")]
+            watchdog: None,
         }
     }
 
@@ -173,6 +185,8 @@ pub struct Runtime {
     execution_floors: BTreeMap<Execution, OperationId>,
     supervisor_key: Option<[u8; 32]>,
     prepared_images: Option<Vec<PulledImage>>,
+    #[cfg(target_os = "linux")]
+    watchdog: Option<std::sync::Arc<StopWatchdog>>,
 }
 
 impl Runtime {
@@ -206,6 +220,8 @@ impl Runtime {
             execution_floors: BTreeMap::new(),
             supervisor_key,
             prepared_images: None,
+            #[cfg(target_os = "linux")]
+            watchdog: None,
         };
         runtime.refresh_floors(floors)?;
         Ok(runtime)
@@ -259,6 +275,71 @@ impl Runtime {
         let result = self.create_inner(request, spec, network, floors);
         self.prepared_images = None;
         result
+    }
+
+    /// Arm forced stop for an owned, prepared project-network replica. This
+    /// creates the exact cgroup before any task can enter it.
+    #[cfg(target_os = "linux")]
+    pub fn arm_stop_watchdog(
+        &mut self,
+        execution: Execution,
+        stop_at_boottime_ns: u64,
+        floors: &AuthorityFloors,
+    ) -> Result<StopWatchdog, Error> {
+        self.journal.healthy()?;
+        self.refresh_floors(floors)?;
+        if self.reject_destroyed(execution, floors)? {
+            return Err(Error::NoEffect);
+        }
+        let index = self.find(execution).ok_or(Error::NoEffect)?;
+        let entry = &self.state.replicas[index];
+        if entry.phase != Phase::Created || entry.pending.is_some() || entry.network.is_none() {
+            return Err(Error::NoEffect);
+        }
+        let target = entry.target(self.root, self.namespace_owner(execution));
+        self.engine.arm_stop_watchdog(&target, stop_at_boottime_ns)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn start_guarded(
+        &mut self,
+        request: Request,
+        watchdog: &std::sync::Arc<StopWatchdog>,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        self.watchdog = Some(std::sync::Arc::clone(watchdog));
+        let result = self.start(request, floors);
+        self.watchdog = None;
+        result
+    }
+
+    /// Irreversibly inhibit an owned project execution through its local
+    /// cgroup, independently of containerd reachability. This issues a
+    /// containment request and supplies no definitive stop proof.
+    #[cfg(target_os = "linux")]
+    pub fn fence_execution(&mut self, execution: Execution) -> Result<(), Error> {
+        self.journal.healthy()?;
+        let index = self.find(execution).ok_or(Error::NoEffect)?;
+        let entry = &self.state.replicas[index];
+        if entry.network.is_none() {
+            return Err(Error::NoEffect);
+        }
+        let target = entry.target(self.root, self.namespace_owner(execution));
+        self.engine.fence_execution(&target)
+    }
+
+    /// Sample fresh owned inventory without allocating an operation receipt.
+    /// Reconcile pending effects and persist new observation sequences.
+    pub fn observe_current(
+        &mut self,
+        execution: Execution,
+        floors: &AuthorityFloors,
+    ) -> Result<Observation, Error> {
+        self.journal.healthy()?;
+        self.refresh_floors(floors)?;
+        let observation = self.inspect(execution, Readiness::Unknown)?;
+        self.journal.store(&self.state)?;
+        Ok(observation)
     }
 
     fn namespace_owner(&self, execution: Execution) -> Option<Execution> {
@@ -427,6 +508,10 @@ impl Runtime {
         let mut target = entry.target(self.root, namespace_owner);
         if effect == Effect::Create {
             target.images = self.prepared_images.as_deref();
+        }
+        #[cfg(target_os = "linux")]
+        if effect == Effect::Start {
+            target.watchdog = self.watchdog.as_deref();
         }
         match if pending.converging {
             self.engine.converge(&target, entry.stamp, effect)
@@ -634,6 +719,8 @@ impl Runtime {
                 network: None,
                 stamp: Uuid::nil(),
                 images: None,
+                #[cfg(target_os = "linux")]
+                watchdog: None,
             };
             let foreign = self.engine.probe(&target).map_or_else(
                 |_| Vec::new(),

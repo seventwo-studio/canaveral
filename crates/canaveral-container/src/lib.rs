@@ -24,7 +24,9 @@ pub use attached_network::AttachedNetwork;
 #[cfg(all(test, not(target_os = "linux")))]
 use attached_network::AttachedNetwork;
 #[cfg(target_os = "linux")]
-pub use native::{CgroupBudget, Containerd, ContainerdConfig, ImageDiskBudget, VerifiedTool};
+pub use native::{
+    CgroupBudget, Containerd, ContainerdConfig, ImageDiskBudget, StopWatchdog, VerifiedTool,
+};
 #[cfg(any(target_os = "linux", test))]
 pub use runtime::Runtime;
 pub use spec::*;

@@ -81,6 +81,17 @@ fn samples() -> Golden {
         node_id: Uuid::from_u128(2),
         incarnation: 2,
     };
+    let remote_work = PermanentWork {
+        object: remote_service,
+        replica: 0,
+        permit: ReportPermit {
+            id: 9,
+            generation: 1,
+            reservation_revision: Some(5),
+            node: remote_node,
+            protection: PermanentProtection::Local,
+        },
+    };
     let image = RegistryBlob {
         digest: format!("sha256:{}", "ab".repeat(32)),
         size: 1337,
@@ -103,17 +114,7 @@ fn samples() -> Golden {
     let remote_report = |result| {
         remote(RemotePlacement::Report {
             progress: RemoteProgress {
-                work: PermanentWork {
-                    object: remote_service,
-                    replica: 0,
-                    permit: ReportPermit {
-                        id: 9,
-                        generation: 1,
-                        reservation_revision: Some(5),
-                        node: remote_node,
-                        protection: PermanentProtection::Local,
-                    },
-                },
+                work: remote_work,
                 sequence: 3,
                 result,
             },
@@ -175,8 +176,27 @@ fn samples() -> Golden {
             Actor::Internal,
             Mutation::AdmitProtectedExecution {
                 admission: LeaseAdmission {
+                    binding: LeaseBinding::Vm,
                     execution,
                     permit_id: 1,
+                    admission: position,
+                    required_revocation: 1,
+                    roster: position,
+                    voter_keys_digest: [1; 32],
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::AdmitProtectedExecution {
+                admission: LeaseAdmission {
+                    execution: ProtectedExecution {
+                        workload_id: permanent_assignment(remote_work.object, remote_work.replica),
+                        node: remote_work.node(),
+                        ..execution
+                    },
+                    binding: LeaseBinding::Container { work: remote_work },
+                    permit_id: remote_work.permit.id,
                     admission: position,
                     required_revocation: 1,
                     roster: position,
@@ -1365,6 +1385,18 @@ fn command_roundtrip() {
     let golden = include_str!("command_v2.json");
     assert_eq!(encoded, golden);
     assert_eq!(serde_json::from_str::<Golden>(golden).unwrap(), fixture);
+    for mut command in serde_json::from_str::<serde_json::Value>(golden).unwrap()["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+    {
+        let admission = &mut command["command"]["mutation"]["admission"];
+        if let Some(fields) = admission.as_object_mut() {
+            assert!(fields.remove("binding").is_some());
+            assert!(serde_json::from_value::<Command>(command).is_err());
+        }
+    }
     assert!(serde_json::from_str::<Command>(r#"{"version":"1","command":{}}"#).is_err());
     assert!(serde_json::from_str::<Outcome>(r#"{"version":"2","outcome":{}}"#).is_err());
 }

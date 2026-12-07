@@ -149,9 +149,8 @@ and copy IDs and returns its node charge. The project keeps its logical
 quota charge until a tenant finishes deleting the volume. A stale copy
 cannot receive reports from the former or replacement incarnation.
 
-Recovery audit records, terminal report reasons, dispatch sizes and
-the updated engine floor records use SQLite schema and state format 29
-and Raft format 26.
+The [current store format](cluster.md#store-and-replication-formats) covers recovery audit
+records, terminal report reasons, dispatch sizes and engine floor records.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and

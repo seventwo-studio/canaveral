@@ -80,6 +80,19 @@ impl MemberState {
         }
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
+    pub(super) fn persist_executor_fixture(
+        mut self,
+        directory: &Path,
+        checkpoint: Checkpoint,
+        key: &KeyPair,
+    ) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self.private_key = STANDARD.encode(key.serialize_der());
+        self.write(directory, false).unwrap();
+        self
+    }
+
     pub fn read(directory: &Path) -> Result<Option<Self>, Failure> {
         load(&directory.join(FILE))
     }
@@ -113,6 +126,11 @@ impl MemberState {
         self.checkpoint
             .clone()
             .ok_or_else(|| local("no verified control admission"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn verified_checkpoint(&self) -> Result<&Checkpoint, Failure> {
+        self.checkpoint.as_ref().ok_or_else(crypto_error)
     }
 }
 
@@ -547,6 +565,22 @@ pub(crate) async fn run_member(
     let mesh_latest = latest.clone();
     let placement_latest = latest.clone();
     let (mesh_probe, probe_requests) = mesh::probe_channel();
+    #[cfg(target_os = "linux")]
+    let executor = std::env::var_os("CANAVERAL_HOST_EXECUTOR_QUEUE").and_then(|path| {
+        match super::executor::Queue::open(path.into(), subject) {
+            Ok(queue) => Some(queue),
+            Err(error) => {
+                tracing::error!(%error, "host executor queue unavailable");
+                None
+            }
+        }
+    });
+    #[cfg(target_os = "linux")]
+    let executor = executor
+        .as_ref()
+        .map(|queue| queue as &dyn placement::Executor);
+    #[cfg(not(target_os = "linux"))]
+    let executor = None;
     let key = &key;
     tokio::select! {
         _ = shutdown => Ok(()),
@@ -555,7 +589,7 @@ pub(crate) async fn run_member(
             let state = mesh_latest.borrow().clone();
             async move { contact_mesh(&state, key, request).await }
         }) => Ok(()),
-        _ = super::placement::run_member(directory, subject, mesh_probe, None, |request, probe| {
+        _ = super::placement::run_member(directory, subject, mesh_probe, executor, |request, probe| {
             let state = placement_latest.borrow().clone();
             async move { contact_placement(&state, key, request, probe).await }
         }) => Ok(()),
@@ -655,7 +689,7 @@ struct PendingHeartbeat {
 }
 
 #[derive(Default)]
-struct HeartbeatWorker {
+pub(super) struct HeartbeatWorker {
     pending: PendingHeartbeat,
     next_endpoint: usize,
     preferred: Option<SocketAddr>,
@@ -729,7 +763,7 @@ struct HeartbeatContact<'a> {
     envelope: String,
 }
 
-async fn submit_heartbeat(
+pub(super) async fn submit_heartbeat(
     state: &MemberState,
     key: &KeyPair,
     heartbeat: Heartbeat,
@@ -1181,6 +1215,16 @@ pub(super) async fn contact_placement(
             &state.authorities,
             state.checkpoint.as_ref(),
         )?;
+        let claim = match &request {
+            placement::Request::Authorize { claim } => Some(**claim),
+            _ => None,
+        };
+        let floor = match &request {
+            placement::Request::FenceFloor { nonce, executions } => {
+                Some((*nonce, executions.clone()))
+            }
+            _ => None,
+        };
         let poll = match request {
             placement::Request::Poll { nonce, .. } => Some(nonce),
             _ => None,
@@ -1236,7 +1280,46 @@ pub(super) async fn contact_placement(
                         controller: member, ..
                     },
             } if controller != Some(member) => Err(crypto_error()),
-            Reply::PlacementV1 { reply } => Ok(reply),
+            Reply::PlacementV1 {
+                reply: placement::Reply::Authority { grant },
+            } => {
+                grant.verify(
+                    claim.ok_or_else(crypto_error)?,
+                    certificate.subject,
+                    serving,
+                    state.checkpoint.as_ref().ok_or_else(crypto_error)?,
+                )?;
+                Ok(placement::Reply::Authority { grant })
+            }
+            Reply::PlacementV1 {
+                reply: placement::Reply::SharedContainerHost { nonce },
+            } if claim.is_some_and(|claim| claim.nonce == nonce) => {
+                Err(local("host_executor_shared_container_host"))
+            }
+            Reply::PlacementV1 {
+                reply:
+                    placement::Reply::FenceFloor {
+                        nonce,
+                        controller,
+                        recipient,
+                        fenced,
+                    },
+            } if floor.as_ref().is_some_and(|(request, executions)| {
+                *request == nonce
+                    && controller == serving
+                    && recipient == certificate.subject
+                    && fenced.len() <= executions.len()
+                    && fenced.iter().all(|id| executions.contains(id))
+            }) =>
+            {
+                Ok(placement::Reply::FenceFloor {
+                    nonce,
+                    controller,
+                    recipient,
+                    fenced,
+                })
+            }
+            Reply::PlacementV1 { reply } if claim.is_none() && floor.is_none() => Ok(reply),
             Reply::Rejected { code } => Err(Failure::Api(code)),
             _ => Err(crypto_error()),
         }

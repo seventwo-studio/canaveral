@@ -19,6 +19,16 @@ export const rustRuns = [
     targets: ['canaveral_container'],
     platformJob: true,
   },
+  {
+    job: 'core/host-executor-native',
+    command: 'bash script/core/host-executor-fixture.sh',
+    inventoryCommand: 'cargo test -p canaverald --features native-host-fixture --bin canaverald --locked',
+    targets: ['canaverald-bin'],
+    platformJob: true,
+    explicitIgnored: [
+      'node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end',
+    ],
+  },
 ];
 
 export function derive(add, rustMembers) {
@@ -28,12 +38,15 @@ export function derive(add, rustMembers) {
   const network = 'crates/canaveral-container/src/attached_network.rs';
   const publicMethods = /^    pub (?:async )?fn (\w+)\b/gm;
   const runtimeMethods = rustMembers(runtime, 'impl Runtime\\b', publicMethods);
+  const watchdog = 'crates/canaveral-container/src/native/stop_watchdog.rs';
   add('container-operation', [
     ...rustMembers(contract, 'pub trait ContainerRuntime', /^    fn (\w+)\b/gm),
     ...runtimeMethods.filter(method => method !== 'create_with_registry_images')
       .map(method => 'Runtime.' + method),
     ...rustMembers(network, 'mod linux\\b', /^        pub fn (\w+)\b/gm)
       .map(method => 'AttachedNetwork.' + method),
+    ...rustMembers(watchdog, 'impl StopWatchdog\\b', publicMethods)
+      .map(method => 'StopWatchdog.' + method),
   ]);
   for (const [kind, type] of [
     ['container-lifecycle', 'Lifecycle'],

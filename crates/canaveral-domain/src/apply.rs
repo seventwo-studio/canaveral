@@ -12,6 +12,7 @@ pub use maintenance::{
     Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use mutation::{mutation_access, prepare, Plan};
+pub(crate) use remote_service::committed_container_work;
 
 /// Keys define the storage indexes. Scoped IDs are always looked up with their
 /// complete collection key. Credential indexes are internal and never enumerated.
@@ -247,7 +248,7 @@ pub enum Record {
         fingerprint: Fingerprint,
         outcome: Outcome,
     },
-    LeaseLedger(LeaseLedger),
+    LeaseLedger(Box<LeaseLedger>),
     LeaseExecution(Uuid),
 }
 
@@ -282,6 +283,37 @@ pub trait Reader {
 
     /// At most `limit` retained rows strictly after the cursor, ascending.
     fn change_rows(&self, after: Cursor, limit: usize) -> StorageResult<Vec<ChangeRecord>>;
+}
+
+impl<T: Reader + ?Sized> Reader for &T {
+    fn get(&self, key: &RecordKey) -> StorageResult<Option<Record>> {
+        T::get(self, key)
+    }
+
+    fn objects(
+        &self,
+        collection: Collection,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> StorageResult<Vec<(Object, Record)>> {
+        T::objects(self, collection, after, limit)
+    }
+
+    fn next_object_id(
+        &self,
+        collection: Collection,
+        after: Option<Uuid>,
+    ) -> StorageResult<Option<Uuid>> {
+        T::next_object_id(self, collection, after)
+    }
+
+    fn change_bounds(&self) -> StorageResult<(Cursor, Cursor)> {
+        T::change_bounds(self)
+    }
+
+    fn change_rows(&self, after: Cursor, limit: usize) -> StorageResult<Vec<ChangeRecord>> {
+        T::change_rows(self, after, limit)
+    }
 }
 
 pub trait Transaction: Reader {
@@ -1242,6 +1274,18 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         } => {
             check(reader, identity, Action::Internal, Target::Public)?;
             View::LeaseAdmission(lease_admission(reader, execution_generation)?)
+        }
+        QueryKind::ContainerFenceFloor {
+            node,
+            ref executions,
+        } => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            if executions.len() > 1024 {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            View::ContainerFenceFloor(crate::lease::container_fence_floor(
+                reader, node, executions,
+            )?)
         }
         QueryKind::ExplainPlacement(request) => {
             check(
