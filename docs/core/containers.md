@@ -284,6 +284,11 @@ verified control checkpoint. With a second voter, including during a joint
 membership change, the supervisor refuses every launch with
 `ordinary_renewal_requires_single_voter` before it contacts control. The
 checkpoint does not list learners, so control alone enforces that part.
+Control answers a host's endpoint read from its own committed state with no
+leader barrier. That is sound only with this single voter: the eleven-second
+consumer margin assumes the clock in the page is the leader's committed
+clock. Before followers serve endpoint reads, add a barrier to that path or
+revisit the margin for a follower's lag.
 This follows the project's restrictive reading of A4 and Fencing. A dedicated
 node can also hold the VM role. Container executions always use the
 container admission binding. Shared nodes need a separate organisation
@@ -388,10 +393,18 @@ periodic fence check also reads that local floor before it asks control.
 Another execution whose extension is refused as held or stale keeps
 its installed deadline and retries while that deadline has at least four
 seconds left. Any other unconfirmed extension, or one without that margin,
-ends the execution and is fenced. The worker rewrites the `Started` receipt
-before each control call so it stays current for the call's bound, counted
-from the last tick that observed the task running and never past the lease
-or the installed attachment deadline. While another execution holds the
+ends the execution and is fenced. Each execution's loop observes its task
+every 200 ms and rewrites the `Started` receipt from that observation, never
+past the lease or the installed attachment deadline. It never waits for
+control itself: the periodic fence-floor read, then the renewal, run on
+threads of their own and the loop applies each result when it arrives, so
+its receipt and its DNS bound stay current however long control takes.
+Images are pulled and unpacked before the runtime is taken. The runtime
+offers a preparer once it owns the organisation's engine namespace; create
+then finds each image registered and unpacked to its committed top layer
+and does not import again, and one import lock keeps a preparer and a
+create from importing at once. The first replica of an organisation on a
+host still unpacks inside create. While another execution holds the
 runtime, no tick runs and the receipt lapses three seconds after the last
 observation.
 When a running execution loses its authority, the worker logs a warning and
@@ -448,12 +461,12 @@ the host's own authority.
 | Running grant | commit + 15 + 10 s | Readiness lapses without reports |
 | Probe grant | commit + max(3 × interval + timeout, 15) + 10 s | A probe that stops reporting lapses |
 | Consumer margin | 11 s (1 + 2 × tick cap) | A consumer stops before control's clock can reach `validUntil` |
-| Host endpoint read | every 700 ms, cached at most 3 s | A committed withdrawal reaches DNS in 3 s |
+| Host endpoint read | every 700 ms per replica on its own thread, one request, cached at most 3 s | A committed withdrawal reaches DNS in 3 s; no call of the execution loop delays it |
 | Stopped clock | 5 s after the last read that saw it advance | Answers stop when logical time stops |
 | Report cadence | 2 s between scans, 250 ms between requests | Each execution reports in about 3 s alone and at most 7 s with eight |
 | Probe report window | interval + timeout | A probe result is not lost to phase between probes and reports |
 | DNS answer TTL | 0 | No resolver extends an answer |
-| Local running receipt | 3 s after the loop's last running sample | Lease loss or a dead loop stops answers in 3 s |
+| Local DNS bound | 3 s after the loop's last running sample, or the probe lifetime | Lease loss, a failed probe pass or a dead loop stops answers in 3 s |
 | Attachment deadline | renewed every 4 s from the lease | The kernel cuts traffic without the executor |
 
 A report carries a probe result when one is unreported and inside its window,
@@ -474,6 +487,14 @@ result at most every other report, which holds with at least 5 s of slack up
 to a 5 s cadence, about five executions on one host. More checked containers
 or more executions need a faster report channel. Control admits 32 placement
 requests per node in five seconds; the report loop uses at most 20.
+
+Each replica reads only its own rows, in one request: the cursor starts
+after the previous replica, and a service has at most 64 ports, one page.
+Control admits 64 endpoint reads per node in five seconds, which eight
+replicas on one host use exactly at 700 ms. The host logs
+`host_executor_endpoint_reads_rate_limited` when control refuses a read for
+that budget and `host_executor_endpoint_page_overflow` if a page ever ends
+inside its own replica. A refused or lost read keeps the last bounded answer.
 
 The kernel continues to enforce the installed network deadline while the
 supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the
@@ -805,7 +826,9 @@ changed address and a resolver that stayed silent each exit with their own
 status. Task output is not collected, so a second resolver run from the
 client's namespace logs every lookup with its time and response code, and
 the executor logs each endpoint read, each local probe result, each
-SERVFAIL and each gap in DNS polling.
+SERVFAIL and each gap in DNS polling. DNS is polled on its own thread from
+the published network view, so a project attachment renewal holding the
+network controller no longer opens such a gap.
 
 The fixture requires a committed exit code of zero from the HTTP client
 after it has renewed its lease. The host opens a containerd task wait before

@@ -28,7 +28,7 @@ pub use native::{
     CgroupBudget, Containerd, ContainerdConfig, ImageDiskBudget, StopWatchdog, VerifiedTool,
 };
 #[cfg(any(target_os = "linux", test))]
-pub use runtime::Runtime;
+pub use runtime::{ImagePreparer, Runtime};
 pub use spec::*;
 pub use stop_proof::{StopChallenge, SupervisorStopProof};
 

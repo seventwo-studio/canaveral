@@ -112,8 +112,19 @@ OPT record. It ignores query AD and CD flags and returns FORMERR on invalid
 queries with a readable header. It admits up to 32 queries per project per
 one-second window. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
-The resolver worker calls `poll_dns` to service local and upstream queries. The enrolled
-executor supplies a separate live projection of committed endpoint handles.
+The resolver answers from a view the network controller publishes at every
+journal write and authority refresh, never from the controller itself, so a
+network operation in flight does not delay a lookup. A project with an
+operation in flight or a pending fence answers nothing, as before; a deadline
+renewal is the exception, because the committed deadline it replaces stays
+installed until the renewal commits and every lookup checks it against the
+boot clock. A caller floor that fences an assignment holds the resolver at
+once, before the controller refreshes with it. The enrolled executor polls a
+`DnsServer` every 20 ms on a thread of its own, which takes neither the
+controller lock nor the runtime lock, and supplies a separate live projection
+of committed endpoint handles. A lookup for a valid name is answered within
+one poll period while a renewal, an attachment, a pull or an unpack runs.
+`poll_dns` refreshes the floors and then serves the same way.
 For a name of a service the host runs, the answer is its current addresses
 or SERVFAIL. It is never NXDOMAIN: clients treat NXDOMAIN as final, stop
 retrying and may cache it, while an unready replica, lapsed evidence, a
@@ -121,21 +132,25 @@ fenced attachment or an unavailable projection can recover within seconds.
 `poll_dns` without the committed projection keeps answering NXDOMAIN for an
 empty local result. A valid cached answer still requires the live attachment
 in the project's local journal and expires on the host boot clock. The
-executor requests one service at a time using a current consumer permit in
-that project. A read scans at most four 64-row pages at one committed revision
-and clock. Control admits up to 64 endpoint reads from an enrolled node in a
+executor reads each replica's own rows with that replica's current consumer
+permit, in one request: its cursor starts after the previous replica and one
+64-row page holds every port of a service. Control admits up to 64 endpoint reads from an enrolled node in a
 five-second window on a budget separate from placement.
 
 A continuously healthy replica resolves continuously, and an answer never
-outlives control's own withdrawal. The executor reads its endpoint page every
-700 ms and serves each read until the earliest of three bounds, all counted
-from the read's send time on the boot clock: three seconds; one tick cap
-(five seconds) after the last read that saw the committed clock advance; and
-`validUntil - clock` less the consumer margin of eleven seconds. A read lost
-in transit keeps the previous bound; a refusal withdraws at once. Hence a
-committed probe failure, fence or retirement stops answers within three
-seconds, a stopped committed clock within six, and a supervision loop that
-ends with its lease within three, before the kernel's attachment deadline.
+outlives control's own withdrawal. Each replica's endpoint row is read every
+700 ms on a thread of its own, independent of the supervision loop's renewals,
+fence reads and runtime waits. The resolver serves a read until the earliest
+of three bounds, all counted from the read's send time on the boot clock:
+three seconds; one tick cap (five seconds) after the last read that saw the
+committed clock advance; and `validUntil - clock` less the consumer margin
+of eleven seconds. The supervision loop separately keeps a local bound of
+three seconds after its last running sample, or its probes' lifetime, and
+the resolver answers only while both hold. A read lost in transit keeps the
+previous bound; a refusal withdraws at once. Hence a committed probe failure,
+fence or retirement stops answers within three seconds, a stopped committed
+clock within six, and a supervision loop that ends with its lease within
+three, before the kernel's attachment deadline.
 See [service readiness](containers.md#service-readiness-timing) for the
 report cadence that keeps `validUntil` ahead of these bounds.
 Upstream sockets are nonblocking. Up to 64 requests are in flight across

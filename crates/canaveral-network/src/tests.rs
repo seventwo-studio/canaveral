@@ -45,6 +45,9 @@ struct Fixture {
     vanished: BTreeSet<AttachmentId>,
     partial_attach: bool,
     partial_port: Option<AttachmentId>,
+    /// Hold the next renewal inside the engine for this long, after
+    /// saying so on the channel.
+    stall: Option<(std::time::Duration, std::sync::mpsc::Sender<()>)>,
 }
 
 #[derive(Default, Clone)]
@@ -76,6 +79,13 @@ impl Engine for Fake {
         after: &Inventory,
         _: Option<&u64>,
     ) -> Result<Confirmation, Error> {
+        if matches!(effect, Effect::RenewDeadline(..)) {
+            let stall = self.0.lock().unwrap().stall.take();
+            if let Some((pause, started)) = stall {
+                started.send(()).unwrap();
+                std::thread::sleep(pause);
+            }
+        }
         let mut engine = self.0.lock().unwrap();
         if engine.unavailable
             || (!matches!(effect, Effect::Fence(..))
@@ -1512,4 +1522,154 @@ fn renewal_requires_the_old_deadline_to_cover_the_dispatch_margin() {
             "installed {installed}"
         );
     }
+}
+
+fn dns_query(labels: &[&str]) -> Vec<u8> {
+    let mut bytes = vec![1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in labels {
+        bytes.push(label.len() as u8);
+        bytes.extend(label.as_bytes());
+    }
+    bytes.push(0);
+    bytes.extend([0, 1, 0, 1]);
+    bytes
+}
+
+/// A renewal holds the controller for 1.5 s inside the engine, as a native
+/// rule rewrite with its read-backs can. Lookups read the published view
+/// instead and are answered at once, from the committed deadline the
+/// renewal is replacing; the uncommitted one is never served.
+#[test]
+fn dns_answers_from_the_published_view_while_a_renewal_holds_the_controller() {
+    use std::time::{Duration, Instant as Wall};
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    run(&mut driver, 1, Command::Ensure(network));
+    let deadline = Some(now(8_000));
+    let (server, server_address) = attach(
+        &mut driver,
+        2,
+        AttachmentSpec {
+            deadline,
+            ..spec(network, 11)
+        },
+    );
+    run(&mut driver, 3, Command::Ready(server, true));
+    // A project /30 holds one member, which asks for its own service.
+    let client_address = server_address;
+    let snapshot = driver.dns();
+    let query = dns_query(&["web", "cnv"]);
+    let answer = |at: u64| match snapshot.view().serve(
+        network,
+        client_address,
+        &query,
+        now(at),
+        false,
+        |view, network, name, now| view.committed(network, name, now, &[server]),
+    ) {
+        DnsServe::Reply(reply, until) => {
+            assert!(
+                until.is_some(),
+                "the querier's own deadline bounds the reply"
+            );
+            reply
+        }
+        _ => panic!("no reply at {at} ms"),
+    };
+    let addresses = |reply: Vec<u8>| -> Vec<u8> {
+        if reply[6..8] == [0, 1] {
+            reply[reply.len() - 4..].to_vec()
+        } else {
+            Vec::new()
+        }
+    };
+    let name = "web".to_owned().try_into().unwrap();
+    assert_eq!(
+        snapshot.view().ready(network, &name, now(1)),
+        [server_address]
+    );
+    assert_eq!(addresses(answer(1)), server_address.octets());
+
+    let (started, stalled) = std::sync::mpsc::channel();
+    engine.0.lock().unwrap().stall = Some((Duration::from_millis(1_500), started));
+    let controller = Arc::new(Mutex::new(driver));
+    let renewal = {
+        let controller = controller.clone();
+        std::thread::spawn(move || {
+            let mut driver = controller.lock().unwrap();
+            let floors = driver.floors.clone();
+            driver
+                .renew_deadline(server, now(8_000), now(10_000), &floors)
+                .unwrap()
+        })
+    };
+    stalled.recv().unwrap();
+    let held = Wall::now();
+    let mut lookups = 0;
+    while held.elapsed() < Duration::from_millis(1_000) {
+        assert!(
+            controller.try_lock().is_err(),
+            "the renewal holds the controller"
+        );
+        let asked = Wall::now();
+        assert_eq!(addresses(answer(1)), server_address.octets());
+        assert!(
+            asked.elapsed() < Duration::from_millis(250),
+            "lookup took {:?}",
+            asked.elapsed()
+        );
+        // The renewed deadline is not committed yet: past the installed one
+        // the service is unavailable, not answered.
+        assert!(snapshot
+            .view()
+            .committed(network, &name, now(8_500), &[server])
+            .is_none());
+        lookups += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(lookups >= 5, "{lookups} lookups during the renewal");
+    assert_eq!(renewal.join().unwrap(), Outcome::Updated);
+    assert_eq!(
+        snapshot
+            .view()
+            .committed(network, &name, now(8_500), &[server]),
+        Some(vec![server_address])
+    );
+
+    // A floor the controller has not refreshed with yet still holds DNS.
+    snapshot.fence(&BTreeSet::from([spec(network, 11).assignment]));
+    assert!(matches!(
+        snapshot.view().serve(
+            network,
+            client_address,
+            &query,
+            now(1),
+            false,
+            |_, _, _, _| None
+        ),
+        DnsServe::Drop
+    ));
+    snapshot.fence(&BTreeSet::new());
+    assert_eq!(addresses(answer(1)), server_address.octets());
+
+    // Any other operation in flight holds the project's DNS as before.
+    let mut driver = controller.lock().unwrap();
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        run(&mut driver, 4, Command::Ready(server, false)),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(matches!(
+        snapshot.view().serve(
+            network,
+            client_address,
+            &query,
+            now(1),
+            false,
+            |_, _, _, _| None
+        ),
+        DnsServe::Drop
+    ));
 }

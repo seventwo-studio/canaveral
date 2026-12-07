@@ -3029,6 +3029,28 @@ fn service_endpoints_page_stable_ports_and_require_exact_project_authority() {
         assert_eq!(endpoint.replica_name, format!("svc-{}-0", object.id));
     }
     assert!(second.next_after.is_none());
+    // A host reads its own rows in one request: a full page from the start
+    // of its replica holds them all, and a cursor at the previous replica's
+    // highest possible port skips every row of that replica.
+    let own = |after| QueryKind::ServiceEndpoints {
+        object,
+        consumer: Some(work),
+        after,
+        limit: 64,
+    };
+    let View::ServiceEndpoints(all) = read_as(&tx, host, own(None)).unwrap() else {
+        panic!("no endpoint view");
+    };
+    assert_eq!(all.items, [first.items[0].clone(), second.items[0].clone()]);
+    assert!(all.next_after.is_none());
+    let after_replica = Some(ServiceEndpointCursor {
+        replica: 0,
+        port: u16::MAX,
+    });
+    let View::ServiceEndpoints(past) = read_as(&tx, host, own(after_replica)).unwrap() else {
+        panic!("no endpoint view");
+    };
+    assert!(past.items.is_empty() && past.next_after.is_none());
 
     let unknown = PermanentWork {
         permit: ReportPermit {

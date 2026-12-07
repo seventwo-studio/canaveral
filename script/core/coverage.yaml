@@ -282,6 +282,24 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::a_healthy_replica_stays_resolvable_at_every_host_report_cadence
           - canaverald-bin::node_enrolment::executor::endpoints::tests::a_healthy_replica_resolves_continuously_and_withdraws_within_bounds
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::the_host_withdraws_before_control_expires_the_row_after_a_double_tick
+  - capabilities:
+      - feature:host-executor-endpoint-reads-off-supervision-loop
+      - feature:host-executor-endpoint-read-own-rows-one-request
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::a_healthy_replica_resolves_continuously_and_withdraws_within_bounds
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::one_page_from_the_own_replica_cursor_holds_every_own_row
+          - canaveral_domain::apply::cluster_tests::permanent_tests::service_endpoints_page_stable_ports_and_require_exact_project_authority
+      - job: core/host-executor-native
+        tests: [canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end]
+  - capabilities:
+      - container-operation:Runtime.image_preparer
+      - feature:container-image-unpack-outside-runtime-lock
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::images_unpack_outside_the_runtime_only_into_its_owned_namespace]
   - capabilities:
       - feature:host-executor-endpoint-withdrawal-bounds
       - feature:host-executor-endpoint-read-loss-keeps-bounded-answer
@@ -5298,6 +5316,16 @@ coverage:
           - canaveral_network::tests::queued_dns_reply_cannot_follow_a_reused_address
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-dns-answers-from-published-view-during-network-operations
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::dns_answers_from_the_published_view_while_a_renewal_holds_the_controller
+          - canaveral_network::tests::queued_dns_reply_cannot_follow_a_reused_address
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
   - capabilities:
       - feature:project-network-fences-survive-generation-change
     checks:
