@@ -25,7 +25,7 @@ pub(super) struct Intent {
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
     work: PermanentWork,
@@ -33,6 +33,8 @@ struct Receipt {
     boot: Uuid,
     valid_through: Instant,
     result: RemoteResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    condition: Option<String>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -58,7 +60,7 @@ impl Queue {
         })
     }
 
-    fn sample(&self) -> Option<(Uuid, Instant)> {
+    pub(super) fn sample(&self) -> Option<(Uuid, Instant)> {
         self.clock.as_ref()?.sample_non_decreasing()
     }
 
@@ -107,6 +109,23 @@ impl Queue {
         save(&self.path(dispatch.work, "intent"), &intent, false)
     }
 
+    #[cfg(target_os = "linux")]
+    fn refuse(&self, intent: &Intent, condition: &str) -> Result<(), Failure> {
+        let work = intent.dispatch.work;
+        save(
+            &self.path(work, "receipt"),
+            &Receipt {
+                work,
+                generation: intent.generation,
+                boot: Uuid::nil(),
+                valid_through: Instant(0),
+                result: refused(),
+                condition: Some(condition.to_owned()),
+            },
+            true,
+        )
+    }
+
     fn result(&self, dispatch: &RemoteDispatch, clock: Option<(Uuid, Instant)>) -> RemoteResult {
         let Ok(Some(intent)) = self.intent(dispatch) else {
             return RemoteResult::Unknown;
@@ -132,6 +151,13 @@ impl Queue {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn refused() -> RemoteResult {
+    RemoteResult::Refused {
+        reason: RemoteRefusal::ExecutorRefused,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 impl placement::Executor for Queue {
     fn start<'a>(
         &'a self,
@@ -140,14 +166,31 @@ impl placement::Executor for Queue {
         let queue = self.clone();
         let dispatch = dispatch.clone();
         Box::pin(async move {
-            let result = tokio::task::spawn_blocking(move || queue.enqueue(&dispatch)).await;
-            if !matches!(result, Ok(Ok(()))) {
+            tokio::task::spawn_blocking(move || {
+                if queue.enqueue(&dispatch).is_ok() {
+                    return RemoteResult::Unknown;
+                }
+                // A failed directory sync can leave an intent reachable.
+                // Never assert no launch while that handoff can still occur.
+                if queue
+                    .path(dispatch.work, "intent")
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    tracing::warn!(
+                        condition = "host_executor_enqueue_refused",
+                        "executor refused dispatch"
+                    );
+                    return refused();
+                }
                 tracing::warn!(
                     condition = "host_executor_intent_unconfirmed",
                     "executor dispatch held"
                 );
-            }
-            RemoteResult::Unknown
+                RemoteResult::Unknown
+            })
+            .await
+            .unwrap_or(RemoteResult::Unknown)
         })
     }
 
@@ -158,9 +201,19 @@ impl placement::Executor for Queue {
         let queue = self.clone();
         let dispatch = dispatch.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || queue.result(&dispatch, queue.sample()))
-                .await
-                .unwrap_or(RemoteResult::Unknown)
+            tokio::task::spawn_blocking(move || {
+                let clock = queue.sample();
+                let result = queue.result(&dispatch, clock);
+                if let (RemoteResult::Started, Some((boot, now))) = (result, clock) {
+                    if let Ok(Some(intent)) = queue.intent(&dispatch) {
+                        return probes::observed(&queue, &intent, dispatch.progress, boot, now)
+                            .unwrap_or(RemoteResult::Unknown);
+                    }
+                }
+                result
+            })
+            .await
+            .unwrap_or(RemoteResult::Unknown)
         })
     }
 }
@@ -182,8 +235,15 @@ impl Worker {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod endpoints;
+#[cfg(any(target_os = "linux", test))]
+mod probes;
+
 #[cfg(target_os = "linux")]
 mod worker;
+#[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
+pub(crate) use worker::FixtureControl;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -261,6 +321,7 @@ pub(super) mod tests {
             boot,
             valid_through: Instant(50),
             result: RemoteResult::Started,
+            condition: None,
         };
         save(&queue.path(dispatch.work, "receipt"), &receipt, false).unwrap();
         assert_eq!(

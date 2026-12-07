@@ -3,6 +3,10 @@ set -euo pipefail
 
 source script/core/container-fixture.sh
 
+cc -std=c17 -O2 -Wall -Wextra -Werror -static -o "$downloads/host-http" \
+  crates/canaveral-container/tests/fixtures/host_http.c
+sudo install -m 0755 -- "$downloads/host-http" "$fixture/host-http"
+
 case_name=node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
 test_bin=$(
   cargo test -p canaverald --features native-host-fixture --bin canaverald --locked --no-run --message-format=json |

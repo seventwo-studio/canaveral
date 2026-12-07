@@ -1225,6 +1225,10 @@ pub(super) async fn contact_placement(
             }
             _ => None,
         };
+        let endpoints = match &request {
+            placement::Request::ServiceEndpoints { nonce, object, .. } => Some((*nonce, *object)),
+            _ => None,
+        };
         let poll = match request {
             placement::Request::Poll { nonce, .. } => Some(nonce),
             _ => None,
@@ -1319,7 +1323,33 @@ pub(super) async fn contact_placement(
                     fenced,
                 })
             }
-            Reply::PlacementV1 { reply } if claim.is_none() && floor.is_none() => Ok(reply),
+            Reply::PlacementV1 {
+                reply:
+                    placement::Reply::Endpoints {
+                        nonce,
+                        controller,
+                        recipient,
+                        object,
+                        page,
+                    },
+            } if endpoints == Some((nonce, object))
+                && controller == serving
+                && recipient == certificate.subject
+                && page.items.len() <= usize::from(placement::ENDPOINT_PAGE_SIZE) =>
+            {
+                Ok(placement::Reply::Endpoints {
+                    nonce,
+                    controller,
+                    recipient,
+                    object,
+                    page,
+                })
+            }
+            Reply::PlacementV1 { reply }
+                if claim.is_none() && floor.is_none() && endpoints.is_none() =>
+            {
+                Ok(reply)
+            }
             Reply::Rejected { code } => Err(Failure::Api(code)),
             _ => Err(crypto_error()),
         }

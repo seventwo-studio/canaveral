@@ -316,6 +316,7 @@ pub enum Effect {
     Ensure(Network, Subnet),
     Attach(Endpoint, Subnet, TargetIdentity),
     Ready(Endpoint, bool),
+    RenewDeadline(Endpoint, Deadline),
     Detach(Endpoint),
     Remove(Network, Subnet),
     Fence(Network, AssignmentId, Vec<Endpoint>),
@@ -471,7 +472,7 @@ impl Project {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Pending {
-    id: OperationId,
+    id: Option<OperationId>,
     effect: Effect,
     committed: Project,
     success: Outcome,
@@ -633,7 +634,7 @@ impl<E: Engine> ProjectNetworks<E> {
                     .state
                     .pending
                     .values()
-                    .any(|pending| pending.id <= through)
+                    .any(|pending| pending.id.is_some_and(|id| id <= through))
                 || self.state.fences.keys().any(|id| *id <= through)
             {
                 return if self.state.receipts.len() >= MAX_RECEIPTS + RESERVED_REFUSALS {
@@ -739,7 +740,7 @@ impl<E: Engine> ProjectNetworks<E> {
         self.state.pending.insert(
             project_id,
             Pending {
-                id,
+                id: Some(id),
                 effect: effect.clone(),
                 committed,
                 success,
@@ -755,6 +756,99 @@ impl<E: Engine> ProjectNetworks<E> {
             return Ok(Outcome::Refused(Refusal::Held));
         }
         self.complete(project_id)
+    }
+
+    /// Read the installed subnet for a reusable, unheld project generation.
+    pub fn active_subnet(
+        &mut self,
+        network: Network,
+        floors: &AuthorityFloors,
+    ) -> Result<Option<Subnet>, Error> {
+        self.refresh(floors)?;
+        let now = self.engine.now()?;
+        Ok(self
+            .active_project(network, now)
+            .map(|project| project.subnet))
+    }
+
+    /// Replace the cutoff of one exact, still-live attachment. The trusted
+    /// caller supplies a new certified deadline. The prior cutoff is the CAS
+    /// token and no old renewal can revive the attachment on a replay.
+    pub fn renew_deadline(
+        &mut self,
+        handle: AttachmentHandle,
+        previous: Deadline,
+        deadline: Deadline,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        self.journal.healthy()?;
+        self.refresh(floors)?;
+        let now = self.engine.now()?;
+        let id = handle.network.project;
+        let Some(mut project) = self.active_project(handle.network, now).cloned() else {
+            return Ok(Outcome::Refused(Refusal::Held));
+        };
+        let endpoint = match find_endpoint(&mut project, handle) {
+            Ok(endpoint) => endpoint,
+            Err(refusal) => return Ok(Outcome::Refused(refusal)),
+        };
+        if endpoint.state == EndpointState::Fenced
+            || !previous.valid_at(now)
+            || deadline.clock != previous.clock
+            || deadline.millis <= previous.millis
+        {
+            return Ok(Outcome::Refused(Refusal::Expired));
+        }
+        if endpoint.spec.deadline == Some(deadline) {
+            return Ok(Outcome::Updated);
+        }
+        if endpoint.spec.deadline != Some(previous) {
+            return Ok(Outcome::Refused(Refusal::Stale));
+        }
+        // The old authority must cover the four-second preflight/dispatch window.
+        if previous.millis.get() - now.millis.get() < 4_000 {
+            return Ok(Outcome::Refused(Refusal::Expired));
+        }
+        endpoint.spec.deadline = Some(deadline);
+        let effect = Effect::RenewDeadline(endpoint.clone(), previous);
+        let before = self.before(id);
+        let after = project.installed();
+        self.state.pending.insert(
+            id,
+            Pending {
+                id: None,
+                effect: effect.clone(),
+                committed: project,
+                success: Outcome::Updated,
+            },
+        );
+        self.journal.save(&self.state)?;
+        self.journal.dispatch()?;
+        if !matches!(
+            self.engine
+                .apply(self.state.root, &effect, before.as_ref(), &after, None),
+            Ok(Confirmation::Confirmed)
+        ) {
+            return Ok(Outcome::Refused(Refusal::Held));
+        }
+        self.complete(id)
+    }
+
+    fn active_project(&self, network: Network, now: Deadline) -> Option<&Project> {
+        let project = self.state.projects.get(&network.project)?;
+        (self.journal.healthy().is_ok()
+            && !self.authority_held
+            && self.state.boot == now.clock
+            && project.network == network
+            && !project.removed
+            && !project.held
+            && !self.state.pending.contains_key(&network.project)
+            && !self
+                .state
+                .fences
+                .values()
+                .any(|(subject, _)| *subject == network))
+        .then_some(project)
     }
 
     fn attachment_is_live(&self, handle: AttachmentHandle) -> bool {
@@ -780,24 +874,9 @@ impl<E: Engine> ProjectNetworks<E> {
     /// Scoped, ready addresses for the local resolver. Expiry is evaluated at
     /// lookup even when the caller has not performed recovery.
     pub fn lookup(&self, network: Network, name: &EndpointName, now: Deadline) -> Vec<Ipv4Addr> {
-        let Some(project) = self.state.projects.get(&network.project) else {
+        let Some(project) = self.active_project(network, now) else {
             return Vec::new();
         };
-        if self.journal.healthy().is_err()
-            || self.authority_held
-            || self.state.boot != now.clock
-            || project.network != network
-            || project.removed
-            || project.held
-            || self.state.pending.contains_key(&network.project)
-            || self
-                .state
-                .fences
-                .values()
-                .any(|(subject, _)| *subject == network)
-        {
-            return Vec::new();
-        }
         project
             .endpoints
             .values()
@@ -811,6 +890,32 @@ impl<E: Engine> ProjectNetworks<E> {
             })
             .map(|endpoint| endpoint.address)
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn committed_addresses(
+        &self,
+        network: Network,
+        name: &EndpointName,
+        now: Deadline,
+        handles: &[AttachmentHandle],
+    ) -> Option<Vec<Ipv4Addr>> {
+        Some(
+            self.active_project(network, now)?
+                .endpoints
+                .values()
+                .filter(|endpoint| {
+                    endpoint.state != EndpointState::Fenced
+                        && (&endpoint.spec.service == name || &endpoint.spec.replica == name)
+                        && handles.contains(&endpoint.handle)
+                        && endpoint
+                            .spec
+                            .deadline
+                            .is_some_and(|deadline| deadline.valid_at(now))
+                })
+                .map(|endpoint| endpoint.address)
+                .collect(),
+        )
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -1003,16 +1108,18 @@ impl<E: Engine> ProjectNetworks<E> {
                     .map(|endpoint| endpoint.spec.attachment)
             }));
         if let Some(pending) = self.state.pending.remove(&id) {
-            let receipt = self
-                .state
-                .receipts
-                .get_mut(&pending.id)
-                .ok_or(Error::Journal)?;
-            receipt.outcome = if matches!(pending.effect, Effect::Remove(..)) {
-                Outcome::Removed
-            } else {
-                Outcome::Refused(Refusal::Retired)
-            };
+            if let Some(operation) = pending.id {
+                let receipt = self
+                    .state
+                    .receipts
+                    .get_mut(&operation)
+                    .ok_or(Error::Journal)?;
+                receipt.outcome = if matches!(pending.effect, Effect::Remove(..)) {
+                    Outcome::Removed
+                } else {
+                    Outcome::Refused(Refusal::Retired)
+                };
+            }
             self.state.projects.insert(id, pending.committed);
         }
         let project = self.state.projects.get_mut(&id).ok_or(Error::Journal)?;
@@ -1237,11 +1344,13 @@ impl<E: Engine> ProjectNetworks<E> {
                     let pending = self.state.pending.remove(&project).ok_or(Error::Journal)?;
                     // Attach needs a new, live namespace descriptor. The old ID
                     // keeps its receipt and the caller can retry with a fresh ID.
-                    self.state
-                        .receipts
-                        .get_mut(&pending.id)
-                        .ok_or(Error::Journal)?
-                        .outcome = Outcome::Refused(Refusal::InvalidTarget);
+                    if let Some(id) = pending.id {
+                        self.state
+                            .receipts
+                            .get_mut(&id)
+                            .ok_or(Error::Journal)?
+                            .outcome = Outcome::Refused(Refusal::InvalidTarget);
+                    }
                     self.journal.save(&self.state)?;
                 }
                 Ok(Confirmation::Unknown) | Err(_) => {}
@@ -1262,11 +1371,13 @@ impl<E: Engine> ProjectNetworks<E> {
         }
         self.state.projects.insert(project, pending.committed);
         self.prune();
-        self.state
-            .receipts
-            .get_mut(&pending.id)
-            .ok_or(Error::Journal)?
-            .outcome = pending.success.clone();
+        if let Some(id) = pending.id {
+            self.state
+                .receipts
+                .get_mut(&id)
+                .ok_or(Error::Journal)?
+                .outcome = pending.success.clone();
+        }
         self.journal.save(&self.state)?;
         Ok(pending.success)
     }

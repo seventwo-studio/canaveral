@@ -2,6 +2,7 @@ use super::*;
 use std::future::Future;
 
 pub(super) const REPLY_BYTES: usize = 512 * 1024;
+pub(super) const ENDPOINT_PAGE_SIZE: u16 = 64;
 const JOURNAL: &str = "remote-dispatch.json";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -21,6 +22,12 @@ pub(super) enum Request {
     FenceFloor {
         nonce: Uuid,
         executions: Vec<Uuid>,
+    },
+    ServiceEndpoints {
+        nonce: Uuid,
+        consumer: PermanentWork,
+        object: Object,
+        after: Option<ServiceEndpointCursor>,
     },
 }
 
@@ -58,6 +65,13 @@ pub(super) enum Reply {
         controller: NodeActor,
         recipient: SubjectId,
         fenced: Vec<Uuid>,
+    },
+    Endpoints {
+        nonce: Uuid,
+        controller: NodeActor,
+        recipient: SubjectId,
+        object: Object,
+        page: ServiceEndpointPage,
     },
 }
 
@@ -147,7 +161,6 @@ impl Member {
         let subject = self.journal.subject;
         if let Some(Stage::Report { progress }) = self.journal.active {
             send_report(subject, progress, probe, exchange).await?;
-            self.after = None;
             self.set(Journal {
                 active: None,
                 ..self.journal
@@ -480,7 +493,9 @@ mod tests {
                         })
                     }
                 }
-                Request::Authorize { .. } | Request::FenceFloor { .. } => {
+                Request::Authorize { .. }
+                | Request::FenceFloor { .. }
+                | Request::ServiceEndpoints { .. } => {
                     panic!("unexpected lease request")
                 }
             })

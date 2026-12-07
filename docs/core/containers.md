@@ -247,8 +247,9 @@ staging reservations and admission within the engine's shared disk budget.
 Direct execution uses an enrolled Linux node with the container role and
 dedicated tenancy for the service organisation. The control node needs a
 replicated single-voter store and ordinary renewal enabled. This follows the
-lead's restrictive reading of A4 and Fencing. Shared nodes need the separate
-organisation runtime VM.
+lead's restrictive reading of A4 and Fencing. A dedicated node can also
+hold the VM role. Container executions always use the container admission
+binding. Shared nodes need a separate organisation runtime VM.
 
 Run the supervisor as a separate service, outside both the daemon's lifetime
 and the workload cgroup. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
@@ -287,10 +288,24 @@ The watchdog freezes and kills the owned cgroup without a containerd RPC.
 Cleanup requires physical and journal evidence. A start whose completion
 remains uncertain retains its fence and stays held.
 
-The current worker processes one execution at a time. A timed attachment
-bounds the run to its first network cutoff. Extended network horizons,
-readiness publication and project DNS convergence belong to the remaining
-integration. If the supervisor itself is killed, its in-process cgroup
-watchdog stops. Run the supervisor under an independent service manager so
-it can reopen the journal and reapply containment on restart. Qualify the
-kernel timing and supervisor recovery bound on the target host.
+An enrolled host supervises up to eight executions concurrently. Each uses
+its own binding and watchdog. The container and network journals serialize
+native mutations. A signed renewal first advances the watchdog, then
+replaces the exact attachment's kernel deadline after checking its previous
+live deadline and committed fence floor. An unconfirmed extension is fenced.
+A full execution set reports `host_executor_execution_capacity`. Known
+pre-launch refusals retain a condition in the local receipt and use
+`executor_refused` in the control report. An ambiguous launch stays unknown.
+
+The host runs the declared named-port TCP probes from a disposable trusted
+thread in the replica's pinned network namespace. A failed probe withdraws
+readiness through the committed report path. The project resolver publishes
+addresses only while both the exact attachment and committed endpoint
+evidence are current. Its stub listens at the project gateway on UDP port 53.
+
+The kernel continues to enforce the installed network deadline while the
+supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the
+supervisor independently of the daemon. The current restart path must open
+containerd before it can reapply containment to its recorded running
+replicas. Independent restart containment and the full host crash-cut
+matrix are pending before tenant use.

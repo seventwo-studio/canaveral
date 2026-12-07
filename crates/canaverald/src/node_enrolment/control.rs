@@ -808,6 +808,7 @@ struct Admission {
     checkpoints: std::sync::Mutex<MemberWindow>,
     mesh: std::sync::Mutex<MemberWindow>,
     placement: std::sync::Mutex<MemberWindow>,
+    endpoints: std::sync::Mutex<MemberWindow>,
     mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
 }
 
@@ -820,6 +821,7 @@ impl Default for Admission {
             checkpoints: MemberWindow::new(control_proof::RETAINED_STEPS).into(),
             mesh: std::sync::Mutex::default(),
             placement: MemberWindow::new(32).into(),
+            endpoints: MemberWindow::new(64).into(),
             mesh_read_back: std::sync::Mutex::default(),
         }
     }
@@ -1154,7 +1156,12 @@ async fn placement_reply(
     let current = cluster_for(store, services.replicated).await?;
     let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
     let (subject, enrolment_key) = current.authenticate(leaf)?;
-    Admission::node_request(&services.limits.placement, subject.node_id)?;
+    let window = if matches!(request, placement::Request::ServiceEndpoints { .. }) {
+        &services.limits.endpoints
+    } else {
+        &services.limits.placement
+    };
+    Admission::node_request(window, subject.node_id)?;
     current
         .client_verifier()?
         .verify_client_cert(leaf, intermediates, UnixTime::now())
@@ -1283,6 +1290,46 @@ async fn placement_reply(
                     placement::Reply::SharedContainerHost { nonce: claim.nonce }
                 }
                 Err(error) => return Err(error),
+            }
+        }
+        placement::Request::ServiceEndpoints {
+            nonce,
+            consumer,
+            object,
+            after,
+        } => {
+            if nonce.is_nil()
+                || consumer.node() != subject.actor()
+                || consumer.object.collection.project().is_none()
+                || consumer.object.collection.project() != object.collection.project()
+            {
+                return Err(Failure::Api(ErrorCode::PermanentReportAuthority));
+            }
+            // Scope the read to the enrolled host. The domain query checks
+            // that its exact consumer permit is current and runnable.
+            let snapshot = store
+                .read(Query {
+                    actor: Actor::Node(subject.actor()),
+                    at: 0,
+                    kind: QueryKind::ServiceEndpoints {
+                        object,
+                        consumer: Some(consumer),
+                        after,
+                        limit: placement::ENDPOINT_PAGE_SIZE,
+                    },
+                })
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+                .map_err(Failure::Api)?;
+            let View::ServiceEndpoints(page) = snapshot.value else {
+                return Err(crypto_error());
+            };
+            placement::Reply::Endpoints {
+                nonce,
+                controller,
+                recipient: subject,
+                object,
+                page,
             }
         }
         placement::Request::FenceFloor { nonce, executions } => {
@@ -2519,6 +2566,66 @@ mod tests {
             matches!(readiness.value, View::ServiceEndpoints(page) if page.items.len() == 1
             && page.items[0].execution == dispatch.work && page.items[0].port == 8080)
         );
+
+        let endpoints = |object, consumer| placement::Request::ServiceEndpoints {
+            nonce: Uuid::new_v4(),
+            consumer,
+            object,
+            after: None,
+        };
+        let page = contact_placement(
+            &state,
+            first_key,
+            endpoints(object, dispatch.work),
+            probe.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(page, placement::Reply::Endpoints { page, .. }
+            if page.items.len() == 1 && page.items[0].execution == dispatch.work));
+        let other = MemberState::placement_fixture(endpoint, trusted[0].clone(), second.clone());
+        assert!(matches!(
+            contact_placement(
+                &other,
+                second_key,
+                endpoints(object, dispatch.work),
+                probe.clone()
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::PermanentReportAuthority))
+        ));
+        let mut obsolete = dispatch.work;
+        obsolete.permit.reservation_revision = None;
+        assert!(matches!(
+            contact_placement(
+                &state,
+                first_key,
+                endpoints(object, obsolete),
+                probe.clone()
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::NotFound))
+        ));
+        let cross_project = Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    project_id: Uuid::new_v4(),
+                    ..project
+                },
+                resource_kind: PermanentKind::Service,
+            },
+            ..object
+        };
+        assert!(matches!(
+            contact_placement(
+                &state,
+                first_key,
+                endpoints(cross_project, dispatch.work),
+                probe.clone()
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::PermanentReportAuthority))
+        ));
 
         probe_task.abort();
         let _ = probe_task.await;

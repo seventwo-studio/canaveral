@@ -10,6 +10,7 @@ placement and cross-node forwarding require separate wiring.
 | Ensure | Install the project generation on a subnet selected deterministically from the configured private range. Probe other subnets in a deterministic order when a live project already holds the first choice. |
 | Attach | Reserve an address and return a handle bound to the project, assignment and attachment. The Linux consumer supplies an open descriptor for a network namespace that contains only loopback. Outbound attachments need an uplink and timed attachments need at least four seconds remaining at admission. |
 | Ready | Add or withdraw the service and replica name from the project's `cnv` DNS zone. |
+| Renew deadline | Replace a live attachment's cutoff with a strictly later certified deadline in the same boot. The exact handle and previously installed cutoff bind the change. |
 | Fence | Withdraw all endpoints of the assignment and block their traffic. An optional deadline also fences the endpoints in the kernel. |
 | Detach | Require retirement proof for the exact handle, withdraw its rules and verify its veth and tracked flows are absent before releasing the address. The workload namespace may already be gone. |
 | Remove | Remove an empty network, verify its subnet has no tracked flows and retain the retired generation. |
@@ -111,7 +112,15 @@ OPT record. It ignores query AD and CD flags and returns FORMERR on invalid
 queries with a readable header. It admits up to 32 queries per project per
 one-second window. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
-The resolver worker calls `poll_dns` to service local and upstream queries.
+The resolver worker calls `poll_dns` to service local and upstream queries. The enrolled
+executor supplies a separate live projection of committed endpoint handles.
+An expired or unavailable projection yields SERVFAIL. A fresh empty result
+yields NXDOMAIN. A valid cached answer still requires the live attachment
+in the project's local journal and expires on the host boot clock. The
+executor requests one service at a time using a current consumer permit in
+that project. A read scans at most four 64-row pages at one committed revision
+and clock. Control admits up to 64 endpoint reads from an enrolled node in a
+five-second window on a budget separate from placement.
 Upstream sockets are nonblocking. Up to 64 requests are in flight across
 projects for up to 300 ms each. A reply is delivered only while its exact
 client attachment still has outbound authority.

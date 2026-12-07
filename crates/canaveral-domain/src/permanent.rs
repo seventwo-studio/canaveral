@@ -159,7 +159,8 @@ pub struct ServiceEndpointCursor {
     pub port: u16,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceEndpointPage {
     pub revision: crate::Cursor,
     pub clock: Timestamp,

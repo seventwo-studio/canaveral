@@ -4,7 +4,10 @@ use canaveral_vm::{
     ContinuousInstant, Driver, DriverError, ErrorCode as DriverCode, InstanceHandle, Observation,
     Prepared, Probe, RunRef, StopOutcome, SupervisorToken, VmSpec, VmState,
 };
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Mutex,
+};
 
 const UNSUPPORTED: DriverError = DriverError::Refused(DriverCode::DeadlineUnsupported);
 const UNKNOWN: DriverError = DriverError::OutcomeUnknown(DriverCode::RunContainmentUnverified);
@@ -17,8 +20,10 @@ pub(super) struct ContainerDriver {
     pub(super) runtime: Arc<Mutex<containers::Runtime>>,
     pub(super) owner: SupervisorToken,
     pub(super) watchdog: Mutex<Option<Arc<containers::StopWatchdog>>>,
-    pub(super) network_cutoff: Mutex<Option<u64>>,
     pub(super) phase: Mutex<Phase>,
+    pub(super) armed_until: AtomicU64,
+    pub(super) forced: AtomicBool,
+    pub(super) exit: Mutex<Option<(u16, u32)>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -53,6 +58,8 @@ impl ContainerDriver {
     }
 
     pub(super) fn fence(&self) {
+        self.forced.store(true, Ordering::Release);
+        self.armed_until.store(0, Ordering::Release);
         if let Ok(guard) = self.watchdog.lock() {
             if let Some(guard) = guard.as_ref() {
                 guard.fence();
@@ -76,10 +83,33 @@ impl ContainerDriver {
         }
         let observed = self
             .runtime
-            .try_lock()
+            .lock()
             .map_err(|_| UNKNOWN)?
             .observe_current(self.execution, &container_floors())
             .map_err(|_| UNKNOWN)?;
+        let authorized = self
+            .clock
+            .sample_non_decreasing()
+            .is_some_and(|(_, now)| now.0 < self.armed_until.load(Ordering::Acquire));
+        if authorized
+            && !self.forced.load(Ordering::Acquire)
+            && !observed.held
+            && observed.foreign.is_empty()
+        {
+            if let Some(exit) = observed
+                .members
+                .iter()
+                .enumerate()
+                .find_map(|(ordinal, member)| match member.lifecycle {
+                    Lifecycle::Exited { status, .. } => {
+                        Some((u16::try_from(ordinal).ok()?, status))
+                    }
+                    _ => None,
+                })
+            {
+                self.exit.lock().map_err(|_| UNKNOWN)?.get_or_insert(exit);
+            }
+        }
         let state = match observed.replica {
             Lifecycle::Running if !observed.held => VmState::Running,
             // Require explicit cgroup containment and task cleanup before
@@ -251,25 +281,21 @@ impl Driver for Binding<'_> {
             return Err(UNSUPPORTED);
         }
         let deadline = u64::try_from(instant.elapsed().as_nanos()).map_err(|_| UNSUPPORTED)?;
-        let cutoff = self
-            .0
-            .network_cutoff
-            .lock()
-            .map_err(|_| UNKNOWN)?
-            .ok_or(UNSUPPORTED)?;
-        let deadline = deadline.min(cutoff);
         let mut watchdog = self.0.watchdog.lock().map_err(|_| UNKNOWN)?;
         if let Some(guard) = watchdog.as_ref() {
-            return guard.renew(deadline).map_err(|_| UNKNOWN);
+            guard.renew(deadline).map_err(|_| UNKNOWN)?;
+            self.0.armed_until.store(deadline, Ordering::Release);
+            return Ok(());
         }
         let guard = self
             .0
             .runtime
-            .try_lock()
+            .lock()
             .map_err(|_| UNKNOWN)?
             .arm_stop_watchdog(self.0.execution, deadline, &container_floors())
             .map_err(|_| UNKNOWN)?;
         *watchdog = Some(Arc::new(guard));
+        self.0.armed_until.store(deadline, Ordering::Release);
         Ok(())
     }
     fn pause(&self, _: &RunRef) -> canaveral_vm::Result<()> {
@@ -294,7 +320,7 @@ impl Driver for Binding<'_> {
         match self
             .0
             .runtime
-            .try_lock()
+            .lock()
             .map_err(|_| UNKNOWN)?
             .start_guarded(self.0.operation(2), &guard, &container_floors())
             .map_err(|_| UNKNOWN)?
@@ -309,7 +335,7 @@ impl Driver for Binding<'_> {
     fn force_stop(&self, run: &RunRef) -> canaveral_vm::Result<StopOutcome> {
         self.exact(run)?;
         self.0.fence();
-        let mut runtime = self.0.runtime.try_lock().map_err(|_| UNKNOWN)?;
+        let mut runtime = self.0.runtime.lock().map_err(|_| UNKNOWN)?;
         match runtime
             .stop(self.0.operation(3), &container_floors())
             .map_err(|_| UNKNOWN)?

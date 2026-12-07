@@ -898,6 +898,25 @@ impl Engine for Linux {
                     })?;
             }
             Effect::Ready(..) => {}
+            Effect::RenewDeadline(endpoint, previous) => {
+                let now = self.now()?;
+                if !previous.valid_at(now)
+                    || previous.millis.get() - now.millis.get() < 4_000
+                    || !self.verified(
+                        &names,
+                        before.ok_or(Error::Engine)?,
+                        PortReadBack::Require(endpoint.handle),
+                    )?
+                {
+                    return Ok(Confirmation::Unknown);
+                }
+                // Compare again immediately before the bounded nft dispatch.
+                let now = self.now()?;
+                if !previous.valid_at(now) || previous.millis.get() - now.millis.get() < 4_000 {
+                    return Ok(Confirmation::Unknown);
+                }
+                self.rules(&names, after)?;
+            }
             Effect::Fence(..) => {
                 let links = self.links()?;
                 // An Ensure interrupted before setting the alias cannot have
@@ -1001,7 +1020,7 @@ impl Engine for Linux {
             Effect::Ready(..) => {
                 self.bridge_ready(&names, &self.links()?)? && self.rules_match(&names, after)?
             }
-            Effect::Attach(endpoint, ..) => {
+            Effect::Attach(endpoint, ..) | Effect::RenewDeadline(endpoint, _) => {
                 self.verified(&names, after, PortReadBack::Require(endpoint.handle))?
             }
             _ => self.verified(&names, after, PortReadBack::All)?,
@@ -1054,6 +1073,16 @@ impl Engine for Linux {
                 self.rules(&names, before)?;
                 if self.verified(&names, before, PortReadBack::AllowAbsent)? {
                     self.bind_resolver(before)?;
+                    Ok(Confirmation::Absent)
+                } else {
+                    Ok(Confirmation::Unknown)
+                }
+            }
+            // Confirm an already installed certified deadline by read-back.
+            // A restart never dispatches an unresolved deadline extension.
+            Effect::RenewDeadline(..) => {
+                let before = before.ok_or(Error::Engine)?;
+                if self.verified(&names, before, PortReadBack::All)? {
                     Ok(Confirmation::Absent)
                 } else {
                     Ok(Confirmation::Unknown)
@@ -1152,6 +1181,28 @@ impl ProjectNetworks<Linux> {
     /// Service at most one DNS datagram per bound project. A host worker
     /// should call this regularly. Kernel fencing does not depend on it.
     pub fn poll_dns(&mut self, floors: &AuthorityFloors) -> Result<usize, Error> {
+        self.poll_dns_using(floors, |this, network, name, now| {
+            Some(this.lookup(network, name, now))
+        })
+    }
+
+    /// Serve only current endpoints selected by the trusted committed
+    /// projection. None means unavailable evidence and returns SERVFAIL.
+    pub fn poll_committed_dns(
+        &mut self,
+        floors: &AuthorityFloors,
+        mut published: impl FnMut(Network, &EndpointName, Deadline) -> Option<Vec<AttachmentHandle>>,
+    ) -> Result<usize, Error> {
+        self.poll_dns_using(floors, |this, network, name, now| {
+            this.committed_addresses(network, name, now, &published(network, name, now)?)
+        })
+    }
+
+    fn poll_dns_using(
+        &mut self,
+        floors: &AuthorityFloors,
+        mut lookup: impl FnMut(&Self, Network, &EndpointName, Deadline) -> Option<Vec<Ipv4Addr>>,
+    ) -> Result<usize, Error> {
         self.refresh(floors)?;
         let now = self.engine.now()?;
         let networks: Vec<_> = self.engine.resolvers.keys().copied().collect();
@@ -1200,7 +1251,9 @@ impl ProjectNetworks<Linux> {
             let outbound =
                 endpoint.spec.egress == Egress::Outbound && self.engine.config.upstream.is_some();
             let query = &query[..length];
-            let reply = match resolve(query, outbound, |name| self.lookup(network, name, now)) {
+            let reply = match crate::resolver::resolve_checked(query, outbound, |name| {
+                lookup(self, network, name, now)
+            }) {
                 DnsAction::Reply(reply) => Some(reply),
                 DnsAction::Forward => {
                     if let Some(upstream) = self.engine.config.upstream {

@@ -144,6 +144,15 @@ impl Engine for Fake {
         if self.confirm(root, effect, after)? == Confirmation::Confirmed {
             return Ok(Confirmation::Confirmed);
         }
+        if matches!(effect, Effect::RenewDeadline(..)) {
+            return Ok(
+                if self.0.lock().unwrap().projects.get(&after.network) == before {
+                    Confirmation::Absent
+                } else {
+                    Confirmation::Unknown
+                },
+            );
+        }
         if let Effect::Attach(endpoint, ..) = effect {
             let mut engine = self.0.lock().unwrap();
             if engine.unavailable {
@@ -466,6 +475,93 @@ fn scoped_ready_names_withdraw_at_deadline_and_fence() {
         run(&mut driver, 9, Command::Ready(x, true)),
         Outcome::Refused(Refusal::Expired)
     );
+}
+
+#[test]
+fn renewal_flushes_intent_and_never_resurrects_an_attachment() {
+    use journal::Boundary::*;
+    let boundaries = [
+        StageCommitted,
+        WatermarkCommitted,
+        CheckpointCommitted,
+        Dispatch,
+        StageCommitted,
+        WatermarkCommitted,
+        CheckpointCommitted,
+    ];
+    let floors = AuthorityFloors::empty();
+    for cut in 0..=boundaries.len() {
+        let dir = directory();
+        let engine = Fake::default();
+        let mut driver = opened(&dir, &engine, &floors);
+        let id = network(1);
+        run(&mut driver, 1, Command::Ensure(id));
+        assert!(driver.active_subnet(id, &floors).unwrap().is_some());
+        let mut requested = spec(id, 12);
+        requested.deadline = Some(now(8_000));
+        let (handle, address) = attach(&mut driver, 2, requested.clone());
+        assert_eq!(
+            run(&mut driver, 3, Command::Ready(handle, true)),
+            Outcome::Updated
+        );
+        let other = AttachmentHandle {
+            token: Uuid::new_v4(),
+            ..handle
+        };
+        assert_eq!(
+            driver
+                .renew_deadline(other, now(8_000), now(10_000), &floors)
+                .unwrap(),
+            Outcome::Refused(Refusal::Stale)
+        );
+        let calls = engine.0.lock().unwrap().calls;
+        driver.journal.trace.clear();
+        driver.journal.cut = (cut < boundaries.len()).then_some(cut);
+        let result = driver.renew_deadline(handle, now(8_000), now(10_000), &floors);
+        assert_eq!(result.is_err(), cut < boundaries.len());
+        assert_eq!(
+            driver.journal.trace,
+            boundaries[..(cut + 1).min(boundaries.len())]
+        );
+        assert_eq!(
+            engine.0.lock().unwrap().calls,
+            calls + usize::from(cut >= 4)
+        );
+        drop(driver);
+        let mut driver = opened(&dir, &engine, &floors);
+        // Reopening first reads back the pending operation. The fake engine
+        // does not retry if the new deadline was never dispatched.
+        run(&mut driver, 4, Command::Recover);
+        let name = "web".to_owned().try_into().unwrap();
+        if cut >= 4 {
+            assert_eq!(driver.lookup(id, &name, now(8_001)), [address]);
+            assert_eq!(driver.state.receipts.len(), 4);
+        }
+        let mut fenced = floors.clone();
+        fenced.fenced_assignments.insert(requested.assignment);
+        assert!(matches!(
+            driver.renew_deadline(handle, now(10_000), now(12_000), &fenced),
+            Ok(Outcome::Refused(Refusal::Held))
+        ));
+        assert_eq!(
+            driver
+                .execute(
+                    n(5),
+                    Command::Fence(id, requested.assignment),
+                    None,
+                    &fenced
+                )
+                .unwrap(),
+            Outcome::Fenced
+        );
+        assert_eq!(
+            driver
+                .renew_deadline(handle, now(10_000), now(12_000), &fenced)
+                .unwrap(),
+            Outcome::Refused(Refusal::Expired)
+        );
+        assert!(driver.lookup(id, &name, now(9_000)).is_empty());
+    }
 }
 
 #[test]

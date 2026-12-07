@@ -598,7 +598,17 @@ fn report(
         (Some(Accepted | Started | Probe { .. }), Unknown) => {
             update(PermanentRunUpdate::Hold(PermanentHold::Start))
         }
-        (Some(Accepted), Refused { reason }) => {
+        (Some(Accepted), Refused { reason })
+        | (
+            Some(Unknown),
+            Refused {
+                reason: reason @ RemoteRefusal::ExecutorRefused,
+            },
+        ) if view
+            .runs
+            .iter()
+            .any(|run| run.work == work && run.sample.is_none()) =>
+        {
             let mut value = view.resource;
             value.conditions.push(PermanentCondition {
                 reason: match reason {

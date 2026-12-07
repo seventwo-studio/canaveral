@@ -1,6 +1,41 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:host-executor-scoped-service-endpoint-read
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::two_hosts_pull_durable_service_placement_over_mtls
+  - capabilities:
+      - feature:host-executor-committed-dns-expiry
+      - feature:host-executor-durable-probe-order
+      - feature:host-executor-definitive-prelaunch-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::an_unobserved_start_can_be_refused_after_a_pending_handoff
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::replay_cannot_extend_dns_and_another_permit_never_publishes
+          - canaverald-bin::node_enrolment::executor::probes::tests::durable_probe_waits_for_started_and_does_not_repeat_after_restart_or_unknown
+  - capabilities:
+      - network-effect:RenewDeadline
+      - feature:project-network-exact-deadline-renewal
+      - feature:project-network-stale-dns-distinct-from-empty
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::renewal_flushes_intent_and_never_resurrects_an_attachment
+          - canaveral_network::resolver::tests::unavailable_project_evidence_is_distinct_from_an_empty_answer
+  - capabilities:
+      - feature:host-executor-concurrent-project-workloads
+      - feature:host-executor-probed-http-200-through-project-dns
+      - feature:host-executor-probe-withdrawal-without-restart
+      - feature:host-executor-network-horizon-renewal
+      - feature:host-executor-watchdog-with-parked-executor
+    checks:
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
+  - capabilities:
       - cli:host-executor
       - feature:host-executor-exact-durable-handoff
       - feature:host-executor-observation-freshness

@@ -35,11 +35,11 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn fixture_registry(root: &Path) -> Registry {
+fn fixture_registry(root: &Path, service: Uuid) -> Registry {
     use serde_json::json;
     let layer = std::process::Command::new(root.join("tar-header"))
         .arg("write-pax")
-        .stdin(std::fs::File::open(root.join("registry-hello")).unwrap())
+        .stdin(std::fs::File::open(root.join("host-http")).unwrap())
         .output()
         .unwrap();
     assert!(layer.status.success());
@@ -49,37 +49,48 @@ fn fixture_registry(root: &Path) -> Registry {
         "x86_64" => "amd64",
         other => panic!("unsupported {other}"),
     };
-    let config = serde_json::to_vec(&json!({
-        "architecture": architecture, "os": "linux",
-        "rootfs": {"type":"layers","diff_ids":[digest(&layer)]},
-        "config": {"Entrypoint":["/hello"]},
-    }))
-    .unwrap();
+    let mut routes = BTreeMap::new();
     let descriptor =
         |kind, bytes: &[u8]| json!({"digest":digest(bytes),"size":bytes.len(),"mediaType":kind});
-    let manifest = serde_json::to_vec(&json!({
-        "schemaVersion": 2, "mediaType": MANIFEST,
-        "config": descriptor(CONFIG, &config), "layers":[descriptor(LAYER, &layer)]
-    }))
-    .unwrap();
-    let routes = BTreeMap::from([
+    for (tag, entrypoint) in [
+        ("server", vec!["/hello".to_owned(), "serve".to_owned()]),
         (
-            "/v2/host/fixture/manifests/initial".to_string(),
-            (MANIFEST, manifest.clone()),
+            "client",
+            vec![
+                "/hello".to_owned(),
+                "fetch".to_owned(),
+                format!("svc-{service}.cnv"),
+            ],
         ),
-        (
+    ] {
+        let config = serde_json::to_vec(&json!({
+            "architecture": architecture, "os": "linux",
+            "rootfs": {"type":"layers","diff_ids":[digest(&layer)]},
+            "config": {"Entrypoint":entrypoint},
+        }))
+        .unwrap();
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2, "mediaType": MANIFEST,
+            "config": descriptor(CONFIG, &config), "layers":[descriptor(LAYER, &layer)]
+        }))
+        .unwrap();
+        routes.insert(
+            format!("/v2/host/fixture/manifests/{tag}"),
+            (MANIFEST, manifest.clone()),
+        );
+        routes.insert(
             format!("/v2/host/fixture/manifests/{}", digest(&manifest)),
             (MANIFEST, manifest),
-        ),
-        (
+        );
+        routes.insert(
             format!("/v2/host/fixture/blobs/{}", digest(&config)),
             ("application/octet-stream", config),
-        ),
-        (
-            format!("/v2/host/fixture/blobs/{}", digest(&layer)),
-            ("application/octet-stream", layer),
-        ),
-    ]);
+        );
+    }
+    routes.insert(
+        format!("/v2/host/fixture/blobs/{}", digest(&layer)),
+        ("application/octet-stream", layer),
+    );
     let cert = CertificateDer::from(std::fs::read(root.join("registry-cert.der")).unwrap());
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(
         std::fs::read(root.join("registry-key.der")).unwrap(),
@@ -146,6 +157,60 @@ fn setup_worker(root: &Path, private: &Path, project: ProjectScope) -> PathBuf {
     path
 }
 
+struct FinishWorker(Arc<executor::FixtureControl>);
+
+impl Drop for FinishWorker {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.0.stop.store(true, Ordering::Release);
+        self.0.park.store(false, Ordering::Release);
+    }
+}
+
+fn owned_tasks(root: &Path) -> String {
+    let output = std::process::Command::new(root.join("bin/ctr"))
+        .arg("--address")
+        .arg(root.join("run/containerd.sock"))
+        .args([
+            "--timeout",
+            "5s",
+            "--namespace",
+            "org-00000000000000000000000000000001",
+            "tasks",
+            "list",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn server_cgroup(root: &Path) -> PathBuf {
+    let tasks = owned_tasks(root);
+    let mut tasks = tasks.lines().skip(1);
+    let server = tasks.next().expect("server task");
+    assert!(tasks.next().is_none(), "client task still present");
+    let pid = server
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let group = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .unwrap();
+    let replica = Path::new("/sys/fs/cgroup")
+        .join(group)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let parent = std::fs::read_to_string(root.join("cgroup")).unwrap();
+    assert_eq!(replica.parent().unwrap(), Path::new(parent.trim()));
+    replica
+}
+
 #[tokio::test]
 #[ignore = "requires the prepared Linux host executor fixture"]
 async fn enrolled_container_stops_when_its_control_grants_end() {
@@ -164,7 +229,6 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         fixture.directory.path().to_owned(),
         Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch)),
     );
-    let registry = fixture_registry(&root);
     let mut inventory = canaverald::inventory(fixture.directory.path(), true)
         .await
         .unwrap();
@@ -182,7 +246,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     .await;
     let subject = issued.subject;
     let project = ProjectScope {
-        organisation_id: Uuid::new_v4(),
+        organisation_id: Uuid::from_u128(1),
         project_id: Uuid::new_v4(),
     };
     let object = Object {
@@ -192,6 +256,15 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         },
         id: Uuid::new_v4(),
     };
+    let client = Object {
+        id: Uuid::new_v4(),
+        ..object
+    };
+    let registry = fixture_registry(&root, object.id);
+    let clock_store = fixture.store.clone();
+    let clock_worker = tokio::spawn(async move {
+        crate::config::drive_clock(&clock_store, true, None).await;
+    });
     let resources = Resources {
         cpu_millicores: 100,
         memory_bytes: 32 << 20,
@@ -222,7 +295,12 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                 name: None,
                 roles: None,
                 budgets: Some(NodeBudgets {
-                    permanent: resources,
+                    permanent: Resources {
+                        cpu_millicores: resources.cpu_millicores * 4,
+                        memory_bytes: resources.memory_bytes * 4,
+                        disk_bytes: resources.disk_bytes * 4,
+                        gpu_memory_bytes: 0,
+                    },
                     ..NodeBudgets::default()
                 }),
                 tenancy: Some(NodeTenancy::Dedicated {
@@ -253,8 +331,17 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                             name: "hello".into(),
                             image: ImageRef { id: image_id },
                             resources,
-                            ports: vec![],
-                            health_check: None,
+                            ports: vec![ServicePort {
+                                name: "http".into(),
+                                port: 8080,
+                            }],
+                            health_check: Some(HealthCheck {
+                                port: "http".into(),
+                                interval_seconds: 5,
+                                timeout_seconds: 1,
+                                success_threshold: 2,
+                                failure_threshold: 1,
+                            }),
                             restart_policy: RestartPolicy::Never,
                             volumes: vec![],
                             secrets: vec![],
@@ -331,7 +418,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     )
     .unwrap();
     let reference =
-        registry::RegistryReference::parse(&format!("{}/host/fixture:initial", registry.address))
+        registry::RegistryReference::parse(&format!("{}/host/fixture:server", registry.address))
             .unwrap();
     let pinned = image_client.resolve(&reference).await.unwrap();
     let pinned = serde_json::from_value(serde_json::to_value(pinned).unwrap()).unwrap();
@@ -373,7 +460,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                 .step(&fixture.store, true, None, None)
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     })
     .await
@@ -421,6 +508,47 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         .await,
         Err(Failure::Api(ErrorCode::InvalidRequest))
     ));
+    // Exercise the real worker's no-authority refusal. The disposable queue
+    // receives the still-unaccepted offer without going through the member.
+    // Its separate journal never launches the permit into the real queue.
+    let unaccepted = local.path().join("unaccepted");
+    private_file::private_state_dir(&unaccepted).unwrap();
+    let rejected_path = unaccepted.join("queue");
+    let refused_queue = executor::Queue::open(rejected_path.clone(), subject).unwrap();
+    let _ = refused_queue.start(&dispatch).await;
+    let rejected_config = setup_worker(&root, &unaccepted, project);
+    let rejected_control = Arc::new(executor::FixtureControl::default());
+    let refused_worker = {
+        let control = rejected_control.clone();
+        let daemon = daemon.clone();
+        let ca = ca.clone();
+        tokio::task::spawn_blocking(move || {
+            executor::Worker::run_fixture(daemon, rejected_path, rejected_config, ca, control)
+        })
+    };
+    let finish_rejected = FinishWorker(rejected_control);
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !matches!(
+            refused_queue.observe(&dispatch).await,
+            RemoteResult::Refused { .. }
+        ) {
+            assert!(
+                !refused_worker.is_finished(),
+                "unaccepted worker stopped before publishing refusal"
+            );
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await
+    .expect("unaccepted dispatch did not receive a definitive refusal");
+    assert_eq!(owned_tasks(&root).lines().skip(1).count(), 0);
+    drop(finish_rejected);
+    tokio::time::timeout(Duration::from_secs(8), refused_worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
     let mut host_member = placement::Member::open(&daemon, subject).unwrap();
     let queue = executor::Queue::open(queue_path.clone(), subject).unwrap();
     host_member
@@ -430,43 +558,286 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         .await
         .unwrap();
     let config = setup_worker(&root, local.path(), project);
+    let control = Arc::new(executor::FixtureControl::default());
+    let _finish_worker = FinishWorker(control.clone());
+    let finished_worker = control.clone();
     let worker = tokio::task::spawn_blocking(move || {
-        executor::Worker::run_fixture(daemon, queue_path, config, ca)
+        executor::Worker::run_fixture(daemon, queue_path, config, ca, finished_worker)
     });
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while queue.observe(&dispatch).await != RemoteResult::Started {
+    let mut exchange = |request, probe| contact_placement(&state, &key, request, probe);
+    let endpoint_page = |object, consumer| placement::Request::ServiceEndpoints {
+        nonce: Uuid::new_v4(),
+        consumer,
+        object,
+        after: None,
+    };
+    let ready = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
             assert!(
                 !worker.is_finished(),
-                "host executor ended before releasing the replica"
+                "host executor stopped during readiness"
             );
+            let _ = host_member.pass(&probe, Some(&queue), &mut exchange).await;
+            if let Ok(placement::Reply::Endpoints { page, .. }) = contact_placement(
+                &state,
+                &key,
+                endpoint_page(object, dispatch.work),
+                probe.clone(),
+            )
+            .await
+            {
+                if page
+                    .items
+                    .iter()
+                    .any(|row| row.execution == dispatch.work && row.port == 8080)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    })
+    .await;
+    ready.expect("the server never reported its actual probe into committed readiness");
+    let intent = queue.intent(&dispatch).unwrap().unwrap();
+    let namespace_pin = local
+        .path()
+        .join("queue")
+        .join(intent.generation.to_string())
+        .join("netns");
+    assert!(namespace_pin.exists());
+    let other_project = Object {
+        collection: Collection::Permanent {
+            project: ProjectScope {
+                project_id: Uuid::new_v4(),
+                ..project
+            },
+            resource_kind: PermanentKind::Service,
+        },
+        ..object
+    };
+    assert!(matches!(
+        contact_placement(
+            &state,
+            &key,
+            endpoint_page(other_project, dispatch.work),
+            probe.clone()
+        )
+        .await,
+        Err(Failure::Api(ErrorCode::PermanentReportAuthority))
+    ));
+    let client_image = Uuid::new_v4();
+    let mutation = Mutation::CreatePermanent {
+        object: client,
+        manager: PermanentManager::Direct,
+        spec: Box::new(PermanentSpec {
+            schema_version: 1,
+            name: "http-client".into(),
+            workload: PermanentConfig::Service(ServiceSpec {
+                architecture: inventory.architecture.clone(),
+                replicas: 1,
+                containers: vec![ServiceContainer {
+                    name: "client".into(),
+                    image: ImageRef { id: client_image },
+                    resources,
+                    ports: Vec::new(),
+                    health_check: None,
+                    restart_policy: RestartPolicy::Never,
+                    volumes: Vec::new(),
+                    secrets: Vec::new(),
+                }],
+            }),
+        }),
+    };
+    let result = fixture
+        .store
+        .propose(Command::V2(CommandV2 {
+            actor: fixture.operator,
+            at: 0,
+            if_match: None,
+            operation: Some(Operation {
+                id: Uuid::new_v4(),
+                fingerprint: Fingerprint::of(&serde_json::to_vec(&mutation).unwrap()),
+            }),
+            mutation,
+        }))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Outcome::V1(Applied::Resource(_))),
+        "{result:?}"
+    );
+    let reference =
+        registry::RegistryReference::parse(&format!("{}/host/fixture:client", registry.address))
+            .unwrap();
+    let image = image_client.resolve(&reference).await.unwrap();
+    crate::remote_placement::submit(
+        &fixture.store,
+        true,
+        controller,
+        RemotePlacement::ResolveImages {
+            object: client,
+            generation: 1,
+            images: Some(BTreeMap::from([(
+                client_image,
+                serde_json::from_value(serde_json::to_value(image).unwrap()).unwrap(),
+            )])),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut client_dispatch = None;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            planner
+                .step(&fixture.store, true, None, None)
+                .await
+                .unwrap();
+            let _ = host_member.pass(&probe, Some(&queue), &mut exchange).await;
+            if client_dispatch.is_none() {
+                if let Ok(placement::Reply::Dispatch {
+                    dispatch: Some(first),
+                    next_after,
+                    ..
+                }) = contact_placement(&state, &key, poll(), probe.clone()).await
+                {
+                    if first.work.object == client {
+                        client_dispatch = Some(first);
+                    } else if let Some(after) = next_after {
+                        let request = placement::Request::Poll {
+                            nonce: Uuid::new_v4(),
+                            after: Some(after),
+                        };
+                        if let Ok(placement::Reply::Dispatch {
+                            dispatch: Some(second),
+                            ..
+                        }) = contact_placement(&state, &key, request, probe.clone()).await
+                        {
+                            if second.work.object == client {
+                                client_dispatch = Some(second);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(client) = client_dispatch.as_ref() {
+                match queue.observe(client).await {
+                    RemoteResult::Exited {
+                        container: 0,
+                        exit_status: 0,
+                    } => break,
+                    RemoteResult::Exited { exit_status, .. } => {
+                        panic!("attached HTTP client failed with status {exit_status}")
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    })
+    .await
+    .expect("second attached workload did not resolve the name and verify HTTP 200");
+    println!("attached client received HTTP 200 and verified hello-canaveral");
+    let client = client_dispatch.as_ref().unwrap();
+    let client_pin = local
+        .path()
+        .join("queue")
+        .join(
+            queue
+                .intent(client)
+                .unwrap()
+                .unwrap()
+                .generation
+                .to_string(),
+        )
+        .join("netns");
+    assert!(!client_pin.exists());
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let mut withdrew = false;
+        loop {
+            let _ = host_member.pass(&probe, Some(&queue), &mut exchange).await;
+            assert!(
+                namespace_pin.exists(),
+                "health failure stopped or replaced the server"
+            );
+            if let Ok(placement::Reply::Endpoints { page, .. }) = contact_placement(
+                &state,
+                &key,
+                endpoint_page(object, dispatch.work),
+                probe.clone(),
+            )
+            .await
+            {
+                if page.items.is_empty() {
+                    withdrew = true;
+                } else if withdrew && page.items.iter().any(|row| row.execution == dispatch.work) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    })
+    .await
+    .expect("failed probes did not withdraw and restore the same committed endpoint");
+    use std::sync::atomic::Ordering;
+    let initial_cutoff = control.first_cutoff_ms.load(Ordering::Acquire);
+    assert!(initial_cutoff > 0);
+    tokio::time::timeout(Duration::from_secs(100), async {
+        while queue.sample().unwrap().1 .0 / 1_000_000 <= initial_cutoff {
+            let _ = host_member.pass(&probe, Some(&queue), &mut exchange).await;
+            assert!(namespace_pin.exists(), "server lost its project attachment");
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    })
+    .await
+    .expect("boot clock did not pass the first installed attachment cutoff");
+    assert!(matches!(
+        queue.observe(&dispatch).await,
+        RemoteResult::Started | RemoteResult::Probe { .. }
+    ));
+    println!("server remained attached beyond its first certified horizon");
+
+    let cgroup = server_cgroup(&root);
+    control.park.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !control.parked.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("host did not pull, attach and release the replica");
-    let intent = queue.intent(&dispatch).unwrap().unwrap();
-    for _ in 0..3 {
-        host_member
-            .pass(&probe, Some(&queue), &mut |request, probe| {
-                contact_placement(&state, &key, request, probe)
-            })
-            .await
-            .unwrap();
-    }
+    .expect("server worker did not park");
     drop(stop);
     server.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(100), worker)
+    clock_worker.abort();
+    tokio::time::timeout(Duration::from_secs(100), async {
+        loop {
+            let events = std::fs::read_to_string(cgroup.join("cgroup.events")).unwrap();
+            if events.lines().any(|line| line == "frozen 1")
+                && events.lines().any(|line| line == "populated 0")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("watchdog never finished containment while the worker was idle");
+    assert!(
+        namespace_pin.exists(),
+        "cleanup ran before independent containment was observed"
+    );
+    println!("watchdog froze and emptied the live cgroup with the executor parked");
+    control.stop.store(true, Ordering::Release);
+    control.park.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(15), worker)
         .await
         .expect("host did not contain workload after control stopped")
         .unwrap()
         .unwrap();
     assert_eq!(queue.observe(&dispatch).await, RemoteResult::Unknown);
-    assert!(!local
-        .path()
-        .join("queue")
-        .join(intent.generation.to_string())
-        .join("netns")
-        .exists());
+    assert!(!namespace_pin.exists());
     let namespace = format!("org-{}", project.organisation_id.simple());
     for command in ["tasks", "containers"] {
         let output = std::process::Command::new(root.join("bin/ctr"))
@@ -486,5 +857,24 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         assert!(output.status.success(), "fixture {command} inventory");
         assert!(output.stdout.is_empty(), "fixture left owned {command}");
     }
+    let links = std::process::Command::new("ip")
+        .args(["-j", "link", "show", "type", "veth"])
+        .output()
+        .unwrap();
+    assert!(links.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&links.stdout).unwrap(),
+        serde_json::json!([])
+    );
+    let rules = std::process::Command::new("nft")
+        .args(["list", "ruleset"])
+        .output()
+        .unwrap();
+    assert!(rules.status.success());
+    let rules = String::from_utf8(rules.stdout).unwrap();
+    assert!(
+        !rules.contains("iifname @live") && !rules.contains("oifname @live"),
+        "workload rules survived detach"
+    );
     println!("enrolled dedicated host verified authority, pulled, attached, started, fenced and detached");
 }

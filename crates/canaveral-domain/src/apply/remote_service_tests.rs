@@ -656,3 +656,61 @@ fn remote_exit_evidence_and_no_executor_refusals_are_durable() {
         }
     }
 }
+
+#[test]
+fn an_unobserved_start_can_be_refused_after_a_pending_handoff() {
+    for previously_started in [false, true] {
+        let (mut tx, object, _, _) = fixture_with_service();
+        attest(&mut tx, HOST);
+        let _ = remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(images()),
+            },
+        );
+        assert_eq!(place_replica(&mut tx, object, 0), HOST);
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        let mut sequence = 0;
+        let mut report = |result| {
+            sequence += 1;
+            RemotePlacement::Report {
+                progress: RemoteProgress {
+                    work,
+                    sequence,
+                    result,
+                },
+                enrolment_key: HOST_KEY.into(),
+            }
+        };
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(RemoteResult::Accepted)),
+            Applied::Empty
+        );
+        if previously_started {
+            assert!(matches!(
+                remote(&mut tx, CONTROL, report(RemoteResult::Started)),
+                Applied::Resource(_)
+            ));
+        }
+        let _ = remote(&mut tx, CONTROL, report(RemoteResult::Unknown));
+        let reply = remote(
+            &mut tx,
+            CONTROL,
+            report(RemoteResult::Refused {
+                reason: RemoteRefusal::ExecutorRefused,
+            }),
+        );
+        if previously_started {
+            assert_eq!(reply, Applied::Rejected(ErrorCode::PermanentReportStale));
+        } else {
+            let resource = resource_reply(reply);
+            assert!(resource
+                .conditions
+                .iter()
+                .any(|entry| entry.reason == "remote_executor_refused"));
+        }
+    }
+}

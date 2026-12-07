@@ -529,7 +529,7 @@ async fn clock_authority(store: &SqliteStore, replicated: bool) -> Option<ClockA
     matches!(store.ephemeral_clock_available().await, Ok(true)).then_some(ClockAuthority::Local)
 }
 
-async fn drive_clock(
+pub(crate) async fn drive_clock(
     store: &SqliteStore,
     replicated: bool,
     signal: Option<&canaverald::ChangeSignal>,

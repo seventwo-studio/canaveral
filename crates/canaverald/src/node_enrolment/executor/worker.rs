@@ -1,4 +1,4 @@
-use super::*;
+use super::{endpoints, *};
 use canaveral_container::{self as containers, registry, ContainerRuntime};
 use canaveral_network as network;
 use canaveral_supervisor::{self as ss, renewal as wire};
@@ -89,7 +89,7 @@ impl registry::RegistryCredentials for Anonymous {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cut {
     generation: Uuid,
@@ -97,7 +97,26 @@ struct Cut {
     attach_issued: bool,
     may_have_started: bool,
     start_confirmed: bool,
+    #[serde(default)]
+    natural_exit: Option<(u16, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refusal: Option<String>,
     done: bool,
+}
+
+impl Cut {
+    fn new(generation: Uuid) -> Self {
+        Self {
+            generation,
+            attachment: None,
+            attach_issued: false,
+            may_have_started: false,
+            start_confirmed: false,
+            natural_exit: None,
+            refusal: None,
+            done: false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,17 +126,77 @@ struct FenceFloor {
     fenced: BTreeSet<network::AssignmentId>,
 }
 
+#[derive(Clone)]
 struct Host {
     state_dir: PathBuf,
     queue: Queue,
     runtime: Arc<Mutex<containers::Runtime>>,
-    network: network::ProjectNetworks<network::Linux>,
-    network_floors: network::AuthorityFloors,
-    settings: Settings,
-    io: tokio::runtime::Runtime,
+    network: Arc<Mutex<Networks>>,
+    settings: Arc<Settings>,
+    io: Arc<tokio::runtime::Runtime>,
     #[cfg(all(test, feature = "native-host-fixture"))]
     registry_ca: Option<Vec<u8>>,
+    #[cfg(all(test, feature = "native-host-fixture"))]
+    fixture_control: Option<Arc<FixtureControl>>,
 }
+
+struct Networks {
+    controller: network::ProjectNetworks<network::Linux>,
+    floors: network::AuthorityFloors,
+    publications: BTreeMap<Uuid, Publication>,
+}
+
+struct Publication {
+    network: network::Network,
+    work: PermanentWork,
+    handle: network::AttachmentHandle,
+    evidence: endpoints::Evidence,
+}
+
+impl Networks {
+    fn execute(
+        &mut self,
+        id: NonZeroU64,
+        command: network::Command,
+        target: Option<&network::NetNamespace>,
+    ) -> Result<network::Outcome, Failure> {
+        self.controller
+            .execute(id, command, target, &self.floors)
+            .map_err(engine_unavailable)
+    }
+
+    fn poll_dns(&mut self) -> Result<(), Failure> {
+        let publications = &self.publications;
+        self.controller
+            .poll_committed_dns(&self.floors, |network, name, clock| {
+                let now = Instant(clock.millis.get().saturating_mul(1_000_000));
+                let mut fresh = false;
+                let mut handles = Vec::new();
+                for entry in publications
+                    .values()
+                    .filter(|entry| entry.network == network)
+                {
+                    let object = entry.work.object.id;
+                    if name.as_str() != format!("svc-{object}")
+                        && name.as_str() != format!("svc-{object}-{}", entry.work.replica)
+                    {
+                        continue;
+                    }
+                    if let Some(ready) = entry.evidence.current(now) {
+                        fresh = true;
+                        if ready {
+                            handles.push(entry.handle);
+                        }
+                    }
+                }
+                fresh.then_some(handles)
+            })
+            .map_err(engine_unavailable)?;
+        Ok(())
+    }
+}
+
+const ACTIVE_EXECUTIONS: usize = 8;
 
 pub(super) fn container_floors() -> containers::AuthorityFloors {
     containers::AuthorityFloors::new(
@@ -142,6 +221,15 @@ fn engine_unavailable(_: impl std::fmt::Debug) -> Failure {
     local("host_executor_engine_unavailable")
 }
 
+#[cfg(all(test, feature = "native-host-fixture"))]
+#[derive(Default)]
+pub(crate) struct FixtureControl {
+    pub(crate) stop: std::sync::atomic::AtomicBool,
+    pub(crate) park: std::sync::atomic::AtomicBool,
+    pub(crate) parked: std::sync::atomic::AtomicBool,
+    pub(crate) first_cutoff_ms: std::sync::atomic::AtomicU64,
+}
+
 impl Worker {
     pub(crate) async fn run(self) -> Result<(), Failure> {
         tokio::task::spawn_blocking(move || self.run_separately())
@@ -150,11 +238,8 @@ impl Worker {
     }
 
     fn run_separately(self) -> Result<(), Failure> {
-        let (mut host, _owner) = self.build_host()?;
-        loop {
-            host.pass()?;
-            std::thread::sleep(Duration::from_millis(250));
-        }
+        let (host, _owner) = self.build_host()?;
+        host.run_loop(|| false)
     }
 
     #[cfg(all(test, feature = "native-host-fixture"))]
@@ -163,6 +248,7 @@ impl Worker {
         queue: PathBuf,
         config: PathBuf,
         ca: Vec<u8>,
+        control: Arc<FixtureControl>,
     ) -> Result<(), Failure> {
         let (mut host, _owner) = Self {
             state_dir,
@@ -171,7 +257,8 @@ impl Worker {
         }
         .build_host()?;
         host.registry_ca = Some(ca);
-        host.pass()
+        host.fixture_control = Some(control.clone());
+        host.run_loop(|| control.stop.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn build_host(self) -> Result<(Host, File), Failure> {
@@ -250,23 +337,73 @@ impl Worker {
         let host = Host {
             state_dir: self.state_dir,
             queue,
-            settings,
-            io: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(engine_unavailable)?,
+            settings: Arc::new(settings),
+            io: Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .map_err(engine_unavailable)?,
+            ),
             runtime: Arc::new(Mutex::new(runtime)),
-            network,
-            network_floors,
+            network: Arc::new(Mutex::new(Networks {
+                controller: network,
+                floors: network_floors,
+                publications: BTreeMap::new(),
+            })),
             #[cfg(all(test, feature = "native-host-fixture"))]
             registry_ca: None,
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            fixture_control: None,
         };
         Ok((host, owner))
     }
 }
 
 impl Host {
-    fn pass(&mut self) -> Result<(), Failure> {
+    fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
+        let mut jobs = BTreeMap::new();
+        let mut next_scan = std::time::Instant::now();
+        loop {
+            let stopping = finished();
+            if std::time::Instant::now() >= next_scan {
+                if let Err(error) = self.pass(&mut jobs, stopping) {
+                    tracing::warn!(condition = "host_executor_queue_scan_failed", %error, "container queue held");
+                }
+                next_scan = std::time::Instant::now() + Duration::from_millis(250);
+            }
+            if stopping && jobs.is_empty() {
+                return Ok(());
+            }
+            // Native network effects retain their synchronous serialized
+            // journal. DNS does not queue behind an operation in flight.
+            if let Ok(mut network) = self.network.try_lock() {
+                if let Err(error) = network.poll_dns() {
+                    tracing::debug!(%error, "project DNS unavailable");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn pass(
+        &self,
+        jobs: &mut BTreeMap<u64, std::thread::JoinHandle<()>>,
+        stopping: bool,
+    ) -> Result<(), Failure> {
+        let finished: Vec<_> = jobs
+            .iter()
+            .filter(|(_, job)| job.is_finished())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in finished {
+            if jobs.remove(&id).expect("finished job").join().is_err() {
+                tracing::error!("host executor thread failed");
+            }
+        }
+        if stopping {
+            return Ok(());
+        }
         let mut paths = Vec::new();
         for row in fs::read_dir(&self.queue.root).map_err(engine_unavailable)? {
             let path = row.map_err(engine_unavailable)?.path();
@@ -283,7 +420,7 @@ impl Host {
         }
         paths.sort();
         let mut queued = Vec::new();
-        let mut held = false;
+        let mut held = BTreeSet::new();
         for path in paths {
             let intent: Intent =
                 load(&path)?.ok_or_else(|| local("host_executor_intent_missing"))?;
@@ -291,6 +428,9 @@ impl Host {
                 return Err(local("host_executor_intent_conflict"));
             }
             let work = intent.dispatch.work;
+            if jobs.contains_key(&work.permit.id) {
+                continue;
+            }
             let cut_file = self.queue.path(work, "execution");
             let Some(cut) = load::<Cut>(&cut_file)? else {
                 queued.push((intent, cut_file));
@@ -302,26 +442,126 @@ impl Host {
             if cut.done {
                 continue;
             }
-            if let Err(error) = self.run_intent(intent, cut_file, Some(cut)) {
-                held = true;
+            let assignment = intent.dispatch.assignment_id;
+            if let Err(error) = self.clone().run_intent(intent, cut_file, Some(cut)) {
+                held.insert(assignment);
                 tracing::warn!(condition = "host_executor_execution_held", %error, "container recovery held");
             }
         }
-        // Contain pre-existing work before a control call or a cold pull can
-        // block this worker. An unconfirmed run keeps the sole local slot.
-        if held {
-            return Ok(());
-        }
+        // A held execution prevents another start of its slot.
         for (intent, cut_file) in queued {
-            if self.refresh_floor(vec![intent.generation]).is_err() {
+            if jobs.len() >= ACTIVE_EXECUTIONS || held.contains(&intent.dispatch.assignment_id) {
+                let condition = if jobs.len() >= ACTIVE_EXECUTIONS {
+                    "host_executor_execution_capacity"
+                } else {
+                    "host_executor_slot_held"
+                };
+                let mut cut = Cut::new(intent.generation);
+                cut.refusal = Some(condition.to_owned());
+                save(&cut_file, &cut, false)?;
+                self.queue.refuse(&intent, condition)?;
+                cut.done = true;
+                save(&cut_file, &cut, true)?;
                 continue;
             }
-            if let Err(error) = self.run_intent(intent, cut_file, None) {
-                tracing::warn!(condition = "host_executor_execution_held", %error, "container execution held");
-            }
-            break;
+            let mut host = self.clone();
+            let id = intent.dispatch.work.permit.id;
+            let job = std::thread::Builder::new().name("host-execution".into()).spawn(move || {
+                if let Err(error) = host.run_intent(intent.clone(), cut_file.clone(), None) {
+                    if cut_file.symlink_metadata().is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+                        let condition = refusal_condition(&error);
+                        let mut cut = Cut::new(intent.generation);
+                        cut.refusal = Some(condition.to_owned());
+                        if save(&cut_file, &cut, false).is_ok() && host.queue.refuse(&intent, condition).is_ok() {
+                            cut.done = true;
+                            let _ = save(&cut_file, &cut, true);
+                        }
+                    }
+                    tracing::warn!(condition = "host_executor_execution_held", %error, "container execution held");
+                }
+            }).map_err(engine_unavailable)?;
+            jobs.insert(id, job);
         }
         Ok(())
+    }
+
+    fn networks(&self) -> Result<std::sync::MutexGuard<'_, Networks>, Failure> {
+        self.network.lock().map_err(engine_unavailable)
+    }
+
+    fn refresh_endpoints(&self, intent: &Intent, local_until: Option<Instant>) {
+        let work = intent.dispatch.work;
+        let result = self.read_endpoints(work);
+        if let Ok(mut network) = self.networks() {
+            if let Some(publication) = network.publications.get_mut(&intent.generation) {
+                match result {
+                    Ok((page, sent, received)) => {
+                        publication
+                            .evidence
+                            .set(work, &page, sent, received, local_until)
+                    }
+                    Err(_) => publication.evidence.withdraw(),
+                }
+            }
+        }
+    }
+
+    fn read_endpoints(
+        &self,
+        work: PermanentWork,
+    ) -> Result<(ServiceEndpointPage, Instant, Instant), Failure> {
+        let member = self.member()?;
+        let (subject, key) = member.local_identity()?;
+        if subject != self.queue.subject {
+            return Err(local("host_executor_enrolment_changed"));
+        }
+        let (boot, sent) = self.queue.sample().ok_or_else(crypto_error)?;
+        let (probe, _unused) = mesh::probe_channel();
+        let page = self.io.block_on(async {
+            tokio::time::timeout(endpoints::READ_BOUND, async {
+                let mut after = None;
+                let mut aggregate: Option<ServiceEndpointPage> = None;
+                for _ in 0..4 {
+                    let request = placement::Request::ServiceEndpoints {
+                        nonce: Uuid::new_v4(),
+                        consumer: work,
+                        object: work.object,
+                        after,
+                    };
+                    let placement::Reply::Endpoints { page, .. } =
+                        member::contact_placement(&member, &key, request, probe.clone()).await?
+                    else {
+                        return Err(crypto_error());
+                    };
+                    if let Some(result) = aggregate.as_mut() {
+                        if (page.revision, page.clock) != (result.revision, result.clock) {
+                            return Err(Failure::Api(ErrorCode::Unavailable));
+                        }
+                        result.items.extend(page.items);
+                        result.next_after = page.next_after;
+                    } else {
+                        aggregate = Some(page);
+                    }
+                    let next = aggregate.as_ref().and_then(|result| result.next_after);
+                    if next.is_none() {
+                        return aggregate.ok_or_else(crypto_error);
+                    }
+                    if next <= after {
+                        return Err(crypto_error());
+                    }
+                    after = next;
+                }
+                Err(Failure::Api(ErrorCode::Unavailable))
+            })
+            .await
+            .map_err(|_| Failure::Network)?
+        })?;
+        let (_, received) = self
+            .queue
+            .sample()
+            .filter(|(current, _)| *current == boot)
+            .ok_or_else(crypto_error)?;
+        Ok((page, sent, received))
     }
 
     fn member(&self) -> Result<member::MemberState, Failure> {
@@ -329,7 +569,7 @@ impl Host {
             .ok_or_else(|| local("host_executor_enrolment_missing"))
     }
 
-    fn refresh_floor(&mut self, executions: Vec<Uuid>) -> Result<(), Failure> {
+    fn refresh_floor(&self, executions: Vec<Uuid>) -> Result<(), Failure> {
         if executions.is_empty() {
             return Ok(());
         }
@@ -352,14 +592,15 @@ impl Host {
         else {
             return Err(crypto_error());
         };
-        let mut next = self.network_floors.fenced_assignments.clone();
+        let mut network = self.networks()?;
+        let mut next = network.floors.fenced_assignments.clone();
         for id in fenced {
             next.insert(id.try_into().map_err(engine_unavailable)?);
         }
         if next.len() > 1024 {
             return Err(local("host_executor_fence_floor_full"));
         }
-        if next != self.network_floors.fenced_assignments {
+        if next != network.floors.fenced_assignments {
             save(
                 &self.queue.root.join("fence-floor.json"),
                 &FenceFloor {
@@ -368,7 +609,7 @@ impl Host {
                 },
                 true,
             )?;
-            self.network_floors.fenced_assignments = next;
+            network.floors.fenced_assignments = next;
         }
         Ok(())
     }
@@ -416,162 +657,181 @@ impl Host {
         if work.permit.id > u64::MAX / 32 - 1 {
             return Err(local("host_executor_invalid_permit"));
         }
-        let mut cut = old.unwrap_or(Cut {
-            generation: intent.generation,
-            attachment: None,
-            attach_issued: false,
-            may_have_started: false,
-            start_confirmed: false,
-            done: false,
-        });
+        let recovering = old.is_some();
+        let mut cut = old.unwrap_or_else(|| Cut::new(intent.generation));
         let network_id = network::Network {
             project: project.project_id.try_into().map_err(engine_unavailable)?,
             generation: NonZeroU64::MIN,
         };
         let assignment = intent.generation.try_into().map_err(engine_unavailable)?;
         let private = self.queue.root.join(intent.generation.to_string());
-        if old.is_some() {
+        if recovering {
             return self.cleanup(
                 &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
             );
         }
-        if self.network_floors.fenced_assignments.contains(&assignment) {
-            return Err(local("host_executor_assignment_fenced"));
-        }
-        let member = self.member()?;
-        let (subject, key) = member.local_identity()?;
-        if subject != self.queue.subject {
-            return Err(local("host_executor_enrolment_changed"));
-        }
-        let checkpoint = member.verified_checkpoint()?;
-        let roster = roster_from_verified_checkpoint(checkpoint).ok_or_else(crypto_error)?;
-        let [(&control, _)] = roster.keys.iter().collect::<Vec<_>>().as_slice() else {
-            return Err(local("host_executor_requires_single_control_voter"));
-        };
-        let issuer = checkpoint
-            .peers
-            .get(&control)
-            .ok_or_else(crypto_error)?
-            .identity;
-        let target = ss::Target {
-            installation: subject.installation_id,
-            host: subject.node_id,
-            workload: intent.dispatch.assignment_id,
-        };
-        let placement = ss::Placement {
-            epoch: EPOCH,
-            incarnation: subject.incarnation,
-            generation: work.generation(),
-        };
-        let boot = self.queue.sample().ok_or_else(crypto_error)?.0;
-        let policy = roster.policy(wire::LeaseDuration(LEASE_DURATION_NS));
-        let config = wire::ConfigurationInput {
-            roster: &roster,
-            duration: policy.duration,
-            authenticated_digest: roster.configuration_digest(policy.duration),
-        };
-
-        // This receipt also fences a replaced or partially persisted worker.
-        // Never re-run a permit with a leftover execution marker.
+        // Once the cut exists, recovery only cleans up or publishes a refusal.
         save(&cut_file, &cut, false)?;
-        private_file::private_state_dir(&private).map_err(engine_unavailable)?;
-        let owner = SupervisorToken::issue();
-        let mut store = ss::FileStore::new(private.join("authority"));
-        let first = ss::FirstPlacement::from_verified_new_placement(
-            ss::AppliedPlacement { target, placement },
-            owner,
-        )
-        .with_renewal_configuration(config)
-        .map_err(engine_unavailable)?;
-        store.provision(first).map_err(engine_unavailable)?;
-        let instance = InstanceHandle::issue(target.installation, target.workload);
-        let driver = Arc::new(ContainerDriver {
-            instance: instance.clone(),
-            generation: intent.generation,
-            execution,
-            clock: BootClock::open().ok_or_else(crypto_error)?,
-            runtime: Arc::clone(&self.runtime),
-            owner,
-            watchdog: Mutex::new(None),
-            network_cutoff: Mutex::new(None),
-            phase: Mutex::new(Phase::Empty),
-        });
-        let mut binding = ss::DriverBinding::recover(
-            Arc::clone(&driver),
-            &mut store,
-            instance,
-            ss::Config {
-                target,
-                boot,
-                timing: timing()?,
-                protected: true,
-                has_other_node: true,
-            },
-            Duration::from_secs(8),
-        )
-        .map_err(engine_unavailable)?;
-        binding
-            .apply_renewal_configuration(Some(config))
-            .map_err(engine_unavailable)?;
-        let request = binding
-            .record_placement_request()
-            .map_err(engine_unavailable)?;
-        let challenge = first_placement::Claim {
-            nonce: Uuid::new_v4(),
-            work,
-            heartbeat: wire::Heartbeat {
-                execution: wire::Execution {
-                    target,
-                    placement,
-                    generation: intent.generation,
-                },
-                request,
-                policy,
-                term_floor: roster.id.term,
-            },
-            retry: false,
-        };
-        let (probe, _unused) = mesh::probe_channel();
-        let reply = self.io.block_on(member::contact_placement(
-            &member,
-            &key,
-            placement::Request::Authorize {
-                claim: Box::new(challenge),
-            },
-            probe,
-        ))?;
-        let placement::Reply::Authority { grant } = reply else {
-            return Err(crypto_error());
-        };
-        let authority = grant.verify(
-            challenge,
-            subject,
-            NodeActor {
-                node_id: control,
-                incarnation: issuer.incarnation,
-            },
-            checkpoint,
-        )?;
-        if !matches!(
-            binding.dispatch(ss::Event::Authority(&authority)).outcome,
-            Some(ss::Outcome::Accepted(_))
-        ) {
-            return Err(local("host_executor_first_placement_refused"));
-        }
+        let started = (|| {
+            self.refresh_floor(vec![intent.generation])?;
+            if self
+                .networks()?
+                .floors
+                .fenced_assignments
+                .contains(&assignment)
+            {
+                return Err(local("host_executor_assignment_fenced"));
+            }
+            let member = self.member()?;
+            let (subject, key) = member.local_identity()?;
+            if subject != self.queue.subject {
+                return Err(local("host_executor_enrolment_changed"));
+            }
+            let checkpoint = member.verified_checkpoint()?;
+            let roster = roster_from_verified_checkpoint(checkpoint).ok_or_else(crypto_error)?;
+            let [(&control, _)] = roster.keys.iter().collect::<Vec<_>>().as_slice() else {
+                return Err(local("host_executor_requires_single_control_voter"));
+            };
+            let issuer = checkpoint
+                .peers
+                .get(&control)
+                .ok_or_else(crypto_error)?
+                .identity;
+            let target = ss::Target {
+                installation: subject.installation_id,
+                host: subject.node_id,
+                workload: intent.dispatch.assignment_id,
+            };
+            let placement = ss::Placement {
+                epoch: EPOCH,
+                incarnation: subject.incarnation,
+                generation: work.generation(),
+            };
+            let boot = self.queue.sample().ok_or_else(crypto_error)?.0;
+            let policy = roster.policy(wire::LeaseDuration(LEASE_DURATION_NS));
+            let config = wire::ConfigurationInput {
+                roster: &roster,
+                duration: policy.duration,
+                authenticated_digest: roster.configuration_digest(policy.duration),
+            };
 
-        let started = self.prepare_and_run(
-            &intent,
-            scope,
-            network_id,
-            assignment,
-            &private,
-            &cut_file,
-            &mut cut,
-            &driver,
-            &mut binding,
-        );
-        drop(binding);
-        driver.fence();
+            private_file::private_state_dir(&private).map_err(engine_unavailable)?;
+            let owner = SupervisorToken::issue();
+            let mut store = ss::FileStore::new(private.join("authority"));
+            let first = ss::FirstPlacement::from_verified_new_placement(
+                ss::AppliedPlacement { target, placement },
+                owner,
+            )
+            .with_renewal_configuration(config)
+            .map_err(engine_unavailable)?;
+            store.provision(first).map_err(engine_unavailable)?;
+            let instance = InstanceHandle::issue(target.installation, target.workload);
+            let driver = Arc::new(ContainerDriver {
+                instance: instance.clone(),
+                generation: intent.generation,
+                execution,
+                clock: BootClock::open().ok_or_else(crypto_error)?,
+                runtime: Arc::clone(&self.runtime),
+                owner,
+                watchdog: Mutex::new(None),
+                phase: Mutex::new(Phase::Empty),
+                armed_until: Default::default(),
+                forced: Default::default(),
+                exit: Mutex::new(None),
+            });
+            let mut binding = ss::DriverBinding::recover(
+                Arc::clone(&driver),
+                &mut store,
+                instance,
+                ss::Config {
+                    target,
+                    boot,
+                    timing: timing()?,
+                    protected: true,
+                    has_other_node: true,
+                },
+                Duration::from_secs(8),
+            )
+            .map_err(engine_unavailable)?;
+            binding
+                .apply_renewal_configuration(Some(config))
+                .map_err(engine_unavailable)?;
+            let request = binding
+                .record_placement_request()
+                .map_err(engine_unavailable)?;
+            let challenge = first_placement::Claim {
+                nonce: Uuid::new_v4(),
+                work,
+                heartbeat: wire::Heartbeat {
+                    execution: wire::Execution {
+                        target,
+                        placement,
+                        generation: intent.generation,
+                    },
+                    request,
+                    policy,
+                    term_floor: roster.id.term,
+                },
+                retry: false,
+            };
+            let (probe, _unused) = mesh::probe_channel();
+            let reply = self.io.block_on(member::contact_placement(
+                &member,
+                &key,
+                placement::Request::Authorize {
+                    claim: Box::new(challenge),
+                },
+                probe,
+            ))?;
+            let placement::Reply::Authority { grant } = reply else {
+                return Err(crypto_error());
+            };
+            let authority = grant.verify(
+                challenge,
+                subject,
+                NodeActor {
+                    node_id: control,
+                    incarnation: issuer.incarnation,
+                },
+                checkpoint,
+            )?;
+            if !matches!(
+                binding.dispatch(ss::Event::Authority(&authority)).outcome,
+                Some(ss::Outcome::Accepted(_))
+            ) {
+                return Err(local("host_executor_first_placement_refused"));
+            }
+
+            let started = self.prepare_and_run(
+                &intent,
+                scope,
+                network_id,
+                assignment,
+                &private,
+                &cut_file,
+                &mut cut,
+                &driver,
+                &mut binding,
+            );
+            drop(binding);
+            driver.fence();
+            let exit = driver.exit.lock().ok().and_then(|exit| *exit);
+            if exit.is_some() {
+                cut.natural_exit = exit;
+                if save(&cut_file, &cut, true).is_err() {
+                    cut.natural_exit = None;
+                }
+            }
+            started
+        })();
+        if let Err(error) = &started {
+            if !cut.may_have_started {
+                cut.refusal = Some(refusal_condition(error).to_owned());
+                // Before publishing a terminal refusal, make the cause and
+                // the no-release cut independently recoverable.
+                save(&cut_file, &cut, true)?;
+            }
+        }
         let cleanup = self.cleanup(
             &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
         );
@@ -594,23 +854,31 @@ impl Host {
         let (spec, images) = self.io.block_on(self.pull(intent, scope))?;
         let work = intent.dispatch.work;
         let op = |offset| driver.operation(offset).operation;
-        let network::Outcome::Ensured(subnet) = self
-            .network
-            .execute(
-                op(6),
-                network::Command::Ensure(network_id),
-                None,
-                &self.network_floors,
-            )
-            .map_err(engine_unavailable)?
-        else {
-            return Err(local("host_executor_network_unavailable"));
+        let subnet = {
+            let mut managed = self.networks()?;
+            let Networks {
+                controller, floors, ..
+            } = &mut *managed;
+            if let Some(subnet) = controller
+                .active_subnet(network_id, floors)
+                .map_err(engine_unavailable)?
+            {
+                subnet
+            } else {
+                let network::Outcome::Ensured(subnet) =
+                    managed.execute(op(6), network::Command::Ensure(network_id), None)?
+                else {
+                    return Err(local("host_executor_network_unavailable"));
+                };
+                subnet
+            }
         };
         let namespace_path = private.join("netns");
         let resolver_path = private.join("resolv.conf");
         self.create_namespace(&namespace_path, &resolver_path, subnet.gateway())?;
+        let probe_namespace = File::open(&namespace_path).map_err(engine_unavailable)?;
         let namespace =
-            network::NetNamespace::new(File::open(&namespace_path).map_err(engine_unavailable)?)
+            network::NetNamespace::new(probe_namespace.try_clone().map_err(engine_unavailable)?)
                 .map_err(engine_unavailable)?;
         let pins = containers::AttachedNetwork::open(
             scope,
@@ -640,47 +908,54 @@ impl Host {
             .report()
             .authority
             .ok_or_else(|| local("host_executor_lease_unavailable"))?;
-        let network_deadline =
-            NonZeroU64::new(deadline.due.0 / 1_000_000).ok_or_else(crypto_error)?;
-        let cutoff = Instant(network_deadline.get() * 1_000_000);
+        let mut installed = attachment_deadline(binding.report().origin.boot, deadline.due)?;
         cut.attach_issued = true;
         save(cut_file, cut, true)?;
-        let network::Outcome::Attached(handle, _) = self
-            .network
-            .execute(
-                op(7),
-                network::Command::Attach(network::AttachmentSpec {
-                    network: network_id,
-                    assignment,
-                    attachment: intent.generation.try_into().map_err(engine_unavailable)?,
-                    service: format!("svc-{}", work.object.id)
-                        .try_into()
-                        .map_err(engine_unavailable)?,
-                    replica: format!("replica-{}", intent.generation)
-                        .try_into()
-                        .map_err(engine_unavailable)?,
-                    egress: network::Egress::None,
-                    deadline: Some(network::Deadline {
-                        clock: binding.report().origin.boot,
-                        millis: network_deadline,
-                    }),
-                }),
-                Some(&namespace),
-                &self.network_floors,
-            )
-            .map_err(engine_unavailable)?
+        let network::Outcome::Attached(handle, address) = self.networks()?.execute(
+            op(7),
+            network::Command::Attach(network::AttachmentSpec {
+                network: network_id,
+                assignment,
+                attachment: intent.generation.try_into().map_err(engine_unavailable)?,
+                service: format!("svc-{}", work.object.id)
+                    .try_into()
+                    .map_err(engine_unavailable)?,
+                replica: format!("svc-{}-{}", work.object.id, work.replica)
+                    .try_into()
+                    .map_err(engine_unavailable)?,
+                egress: network::Egress::None,
+                deadline: Some(installed),
+            }),
+            Some(&namespace),
+        )?
         else {
             return Err(local("host_executor_attachment_unconfirmed"));
         };
+        #[cfg(all(test, feature = "native-host-fixture"))]
+        if let Some(control) = &self.fixture_control {
+            use std::sync::atomic::Ordering;
+            let _ = control.first_cutoff_ms.compare_exchange(
+                0,
+                installed.millis.get(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
         cut.attachment = Some(handle);
         save(cut_file, cut, true)?;
         self.refresh_floor(vec![intent.generation])?;
-        if self.network_floors.fenced_assignments.contains(&assignment) {
+        if self
+            .networks()?
+            .floors
+            .fenced_assignments
+            .contains(&assignment)
+        {
             return Err(local("host_executor_assignment_fenced"));
         }
+        let mut probes =
+            super::probes::Probes::open(&self.queue, intent, probe_namespace, address)?;
         cut.may_have_started = true;
         save(cut_file, cut, true)?;
-        *driver.network_cutoff.lock().map_err(engine_unavailable)? = Some(cutoff.0);
         driver.set_phase(Phase::Prepared)?;
         let started = binding.dispatch(ss::Event::Start);
         if started.report.inventory.state != VmState::Running {
@@ -688,9 +963,34 @@ impl Host {
         }
         cut.start_confirmed = true;
         save(cut_file, cut, true)?;
+        self.networks()?.publications.insert(
+            intent.generation,
+            Publication {
+                network: network_id,
+                work,
+                handle,
+                evidence: endpoints::Evidence::default(),
+            },
+        );
+
         let mut renew = member::HeartbeatWorker::default();
+        let mut next_endpoints = std::time::Instant::now();
         let mut next = std::time::Instant::now();
         loop {
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            if let Some(control) = &self.fixture_control {
+                use std::sync::atomic::Ordering;
+                if control.park.load(Ordering::Acquire) {
+                    control.parked.store(true, Ordering::Release);
+                    while control.park.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+            if self.runtime.try_lock().is_err() {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             let report = binding.dispatch(ss::Event::Tick).report;
             let Some(armed) = report
                 .armed
@@ -698,20 +998,51 @@ impl Host {
             else {
                 return Ok(());
             };
-            // Until the network adapter can renew an exact attachment,
-            // keep runtime execution within its first kernel cutoff.
-            if self.queue.sample().is_none_or(|(_, now)| now >= cutoff) {
-                return Ok(());
+            let certified = attachment_deadline(report.origin.boot, armed.due)?;
+            if certified.millis > installed.millis {
+                let mut managed = self.networks()?;
+                let Networks {
+                    controller, floors, ..
+                } = &mut *managed;
+                if controller
+                    .renew_deadline(handle, installed, certified, floors)
+                    .map_err(engine_unavailable)?
+                    != network::Outcome::Updated
+                {
+                    return Err(local("host_executor_attachment_renewal_unconfirmed"));
+                }
+                installed = certified;
             }
+            let cutoff = Instant(installed.millis.get() * 1_000_000);
+            let Some((_, now)) = self.queue.sample().filter(|(_, now)| *now < cutoff) else {
+                return Ok(());
+            };
             self.write_receipt(
                 intent,
                 report.origin.boot,
-                armed.due.min(cutoff),
+                armed
+                    .due
+                    .min(cutoff)
+                    .min(Instant(now.0.saturating_add(3_000_000_000))),
                 RemoteResult::Started,
             )?;
+            if let Err(error) = probes.pass(&self.queue, intent) {
+                tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
+                if let Some(publication) = self.networks()?.publications.get_mut(&intent.generation)
+                {
+                    publication.evidence.withdraw();
+                }
+            } else if std::time::Instant::now() >= next_endpoints {
+                self.refresh_endpoints(intent, probes.publication_expiry(now));
+                next_endpoints = std::time::Instant::now() + Duration::from_millis(700);
+            }
             if std::time::Instant::now() >= next {
                 if self.refresh_floor(vec![intent.generation]).is_ok()
-                    && self.network_floors.fenced_assignments.contains(&assignment)
+                    && self
+                        .networks()?
+                        .floors
+                        .fenced_assignments
+                        .contains(&assignment)
                 {
                     return Ok(());
                 }
@@ -794,7 +1125,12 @@ impl Host {
                 let resolved =
                     serde_json::from_value(serde_json::to_value(pin).map_err(engine_unavailable)?)
                         .map_err(engine_unavailable)?;
-                slot.insert(client.pull(&resolved).await.map_err(engine_unavailable)?);
+                slot.insert(
+                    client
+                        .pull(&resolved)
+                        .await
+                        .map_err(|_| local("host_executor_registry_pull_refused"))?,
+                );
             }
             let image = &pulled[&member.image.id];
             let launch = image
@@ -872,6 +1208,7 @@ impl Host {
                 boot,
                 valid_through,
                 result,
+                condition: None,
             },
             true,
         )
@@ -906,17 +1243,23 @@ impl Host {
         } else {
             Ok(())
         };
-        let report = self.write_receipt(intent, Uuid::nil(), Instant(0), RemoteResult::Unknown);
+        self.networks()?.publications.remove(&intent.generation);
+        let report = if cut.may_have_started {
+            self.write_receipt(intent, Uuid::nil(), Instant(0), RemoteResult::Unknown)
+        } else {
+            self.queue.refuse(
+                intent,
+                cut.refusal
+                    .as_deref()
+                    .unwrap_or("host_executor_interrupted_before_start"),
+            )
+        };
         if cut.attach_issued {
-            let fence = self
-                .network
-                .execute(
-                    op(8),
-                    network::Command::Fence(network_id, assignment),
-                    None,
-                    &self.network_floors,
-                )
-                .map_err(engine_unavailable)?;
+            let fence = self.networks()?.execute(
+                op(8),
+                network::Command::Fence(network_id, assignment),
+                None,
+            )?;
             if fence != network::Outcome::Fenced {
                 return Err(local("host_executor_network_fence_unconfirmed"));
             }
@@ -949,21 +1292,17 @@ impl Host {
             (_, handle) => handle,
         };
         if let Some(handle) = attach {
-            let detached = self
-                .network
-                .execute(
-                    op(10),
-                    network::Command::Detach(
-                        handle,
-                        network::DetachProof {
-                            retired: handle,
-                            evidence: op(4),
-                        },
-                    ),
-                    None,
-                    &self.network_floors,
-                )
-                .map_err(engine_unavailable)?;
+            let detached = self.networks()?.execute(
+                op(10),
+                network::Command::Detach(
+                    handle,
+                    network::DetachProof {
+                        retired: handle,
+                        evidence: op(4),
+                    },
+                ),
+                None,
+            )?;
             if detached != network::Outcome::Detached {
                 return Err(local("host_executor_detach_unconfirmed"));
             }
@@ -976,6 +1315,17 @@ impl Host {
             }
             private_file::remove_durable(&namespace).map_err(engine_unavailable)?;
         }
+        if let Some((container, exit_status)) = cut.natural_exit {
+            self.write_receipt(
+                intent,
+                Uuid::nil(),
+                Instant(0),
+                RemoteResult::Exited {
+                    container,
+                    exit_status,
+                },
+            )?;
+        }
         cut.done = true;
         save(cut_file, cut, true)?;
         Ok(())
@@ -987,15 +1337,9 @@ impl Host {
         assignment: network::AssignmentId,
     ) -> Result<Option<network::AttachmentHandle>, Failure> {
         let unknown = || local("host_executor_attachment_inventory_unconfirmed");
-        let network::Outcome::Observed(inventory) = self
-            .network
-            .execute(
-                operation,
-                network::Command::Recover,
-                None,
-                &self.network_floors,
-            )
-            .map_err(engine_unavailable)?
+        let network::Outcome::Observed(inventory) =
+            self.networks()?
+                .execute(operation, network::Command::Recover, None)?
         else {
             return Err(unknown());
         };
@@ -1009,6 +1353,22 @@ impl Host {
             .find(|endpoint| endpoint.spec.assignment == assignment)
             .map(|endpoint| endpoint.handle))
     }
+}
+
+fn refusal_condition(error: &Failure) -> &'static str {
+    match error {
+        Failure::Local(condition) => condition,
+        Failure::Api(code) => code.code(),
+        Failure::Network | Failure::ControlLeader(_) => "host_executor_authority_unreachable",
+        _ => "host_executor_preparation_refused",
+    }
+}
+
+fn attachment_deadline(boot: Uuid, deadline: Instant) -> Result<network::Deadline, Failure> {
+    Ok(network::Deadline {
+        clock: boot,
+        millis: NonZeroU64::new(deadline.0 / 1_000_000).ok_or_else(crypto_error)?,
+    })
 }
 
 fn timing() -> Result<ss::Timing, Failure> {

@@ -298,7 +298,7 @@ pub(in crate::apply) fn endpoints(
     if node.cluster.state != NodeState::Active {
         return Err(ErrorCode::Forbidden.into());
     }
-    if !node.cluster.roles.control {
+    if !node.cluster.roles.control || consumer.is_some() {
         let work = consumer
             .filter(|work| {
                 work.node() == actor && work.object.collection.project() == Some(project)
