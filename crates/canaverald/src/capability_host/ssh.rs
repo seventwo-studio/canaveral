@@ -86,6 +86,29 @@ pub struct SshProvider {
     pending_publish: Arc<pending::Pending<1>>,
     limits: Limits,
     session: Mutex<Option<Session>>,
+    /// A shared lock on the execution's state for as long as this provider
+    /// exists, so removal cannot run while it is bound.
+    _bound: std::fs::File,
+}
+
+fn lock_name(execution: Uuid) -> String {
+    format!("ssh-{execution}.lock")
+}
+
+fn execution_lock(
+    directory: &std::fs::File,
+    execution: Uuid,
+    operation: rustix::fs::FlockOperation,
+) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::openat(
+        directory,
+        lock_name(execution).as_str(),
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    rustix::fs::flock(&fd, operation)?;
+    Ok(std::fs::File::from(fd))
 }
 
 impl SshProvider {
@@ -108,6 +131,11 @@ impl SshProvider {
         let pin = Pin::new(private_directory, binding.execution, binding.host_key)?;
         let pending_exec = pending::Pending::new(pin.directory(), binding.execution, "exec");
         let pending_publish = pending::Pending::new(pin.directory(), binding.execution, "publish");
+        let bound = execution_lock(
+            &pin.directory(),
+            binding.execution,
+            rustix::fs::FlockOperation::NonBlockingLockShared,
+        )?;
         Ok(Arc::new(Self {
             binding,
             endpoint,
@@ -126,17 +154,15 @@ impl SshProvider {
                 ..Limits::default()
             },
             session: Mutex::new(None),
+            _bound: bound,
         }))
     }
 
-    /// Remove an ended execution's host-key pin and pending records from the
-    /// private directory, returning the records no evidence resolved.
-    ///
-    /// Call it only after the supervisor has fenced the execution and dropped
-    /// every provider bound to it, and reconcile each returned record at that
-    /// boundary. Removing the records lifts the execution's command and file
-    /// holds, so a provider must never be bound to the execution again.
-    pub fn retire_execution(
+    /// Read the records no evidence resolved for an execution, changing
+    /// nothing. The execution supervisor calls it at execution end, after
+    /// fencing, and surfaces each record as a named condition before it
+    /// calls [`Self::remove_execution`].
+    pub fn unresolved_execution(
         private_directory: &Path,
         execution: Uuid,
     ) -> io::Result<Vec<SshUnresolved>> {
@@ -146,21 +172,52 @@ impl SshProvider {
         let pin = Pin::new(private_directory, execution, None)?;
         let directory = pin.directory();
         let mut unresolved = Vec::new();
-        for record in pending::retire(&directory, execution, "exec", MAX_SSH_JOBS)? {
+        for record in pending::read_all(&directory, execution, "exec", MAX_SSH_JOBS)? {
             let mutation = <[u8; 8]>::try_from(record.as_slice())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
             unresolved.push(SshUnresolved::Command {
                 mutation: u64::from_be_bytes(mutation),
             });
         }
-        for record in pending::retire(&directory, execution, "publish", 1)? {
+        for record in pending::read_all(&directory, execution, "publish", 1)? {
             unresolved.push(SshUnresolved::Publication {
                 record: serde_json::from_slice(&record)
                     .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?,
             });
         }
-        pin.retire()?;
         Ok(unresolved)
+    }
+
+    /// Remove an ended execution's host-key pin, pending records and lock.
+    ///
+    /// Call it only after the outcomes from [`Self::unresolved_execution`]
+    /// are recorded durably. It refuses with `WouldBlock` while a provider is
+    /// still bound to the execution. Removal lifts the execution's command and
+    /// file holds, so the execution ID must never be bound again. Leaving it
+    /// uncalled is safe: the records stay and keep holding that execution.
+    pub fn remove_execution(private_directory: &Path, execution: Uuid) -> io::Result<()> {
+        if execution.is_nil() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let pin = Pin::new(private_directory, execution, None)?;
+        let directory = pin.directory();
+        let _exclusive = execution_lock(
+            &directory,
+            execution,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )?;
+        pending::remove_all(&directory, execution, "exec", MAX_SSH_JOBS)?;
+        pending::remove_all(&directory, execution, "publish", 1)?;
+        pin.retire()?;
+        match rustix::fs::unlinkat(
+            &*directory,
+            lock_name(execution).as_str(),
+            rustix::fs::AtFlags::empty(),
+        ) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        directory.sync_all()
     }
 
     fn operations(&self) -> impl Iterator<Item = Operation> + '_ {

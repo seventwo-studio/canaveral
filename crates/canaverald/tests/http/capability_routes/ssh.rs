@@ -966,7 +966,7 @@ async fn ssh_sftp_lost_rename_reply_is_held_without_a_second_commit() {
 }
 
 #[tokio::test]
-async fn ssh_retired_execution_returns_unresolved_records_and_removes_its_state() {
+async fn ssh_unresolved_records_are_read_before_removal_and_removal_waits_for_providers() {
     let (key, credential) = key(54);
     let rig = FixtureSsh::new(key.public_key().clone(), true).await;
     std::fs::write(rig.root.join("existing"), b"old").unwrap();
@@ -983,31 +983,38 @@ async fn ssh_retired_execution_returns_unresolved_records_and_removes_its_state(
         .http_call(files.channel, write_request(2))
         .await
         .code(ErrorCode::CapabilityChannelLost);
-    routes.server.stop().await;
-
-    let private = routes._private.path();
-    let state = |dir: &Path| {
-        let mut names: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    };
     let execution = id(2702);
+    let private = routes._private.path().to_path_buf();
+    // The bound provider holds the execution; removal is refused.
     assert_eq!(
-        state(private),
-        [
-            format!("ssh-{execution}.exec-0.pending"),
-            format!("ssh-{execution}.host-key"),
-            format!("ssh-{execution}.publish-0.pending"),
-        ]
+        SshProvider::remove_execution(&private, execution)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
     );
+    let Routes {
+        server, _private, ..
+    } = routes;
+    server.stop().await;
+
+    let held = [
+        format!("ssh-{execution}.exec-0.pending"),
+        format!("ssh-{execution}.host-key"),
+        format!("ssh-{execution}.lock"),
+        format!("ssh-{execution}.publish-0.pending"),
+    ];
+    assert_eq!(private_state(&private), held);
     // Another execution's state in the same directory is left alone.
     let other = id(2703);
     std::fs::write(private.join(format!("ssh-{other}.host-key")), [0; 32]).unwrap();
 
-    let unresolved = SshProvider::retire_execution(private, execution).unwrap();
+    // Reading changes nothing, so a crash before the supervisor records the
+    // outcomes loses nothing.
+    let unresolved = SshProvider::unresolved_execution(&private, execution).unwrap();
+    assert_eq!(
+        SshProvider::unresolved_execution(&private, execution).unwrap(),
+        unresolved
+    );
     let [SshUnresolved::Command { mutation: 1 }, SshUnresolved::Publication { record }] =
         unresolved.as_slice()
     else {
@@ -1017,17 +1024,33 @@ async fn ssh_retired_execution_returns_unresolved_records_and_removes_its_state(
     assert_eq!(record["destination"], "existing");
     assert_eq!(record["replace"], true);
     assert!(record["staging"].is_string());
-    assert_eq!(state(private), [format!("ssh-{other}.host-key")]);
+    let mut unchanged = held.to_vec();
+    unchanged.push(format!("ssh-{other}.host-key"));
+    unchanged.sort();
+    assert_eq!(private_state(&private), unchanged);
+
+    SshProvider::remove_execution(&private, execution).unwrap();
+    assert_eq!(private_state(&private), [format!("ssh-{other}.host-key")]);
     assert_eq!(
-        SshProvider::retire_execution(private, execution).unwrap(),
+        SshProvider::unresolved_execution(&private, execution).unwrap(),
         []
     );
+    SshProvider::remove_execution(&private, execution).unwrap();
     assert_eq!(
-        SshProvider::retire_execution(private, Uuid::nil())
+        SshProvider::unresolved_execution(&private, Uuid::nil())
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::InvalidInput
     );
+}
+
+fn private_state(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 #[tokio::test]
@@ -1117,8 +1140,15 @@ async fn ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_
         .code(ErrorCode::CapabilityChannelLost);
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
     assert_eq!(rig.counts.auth.load(Ordering::SeqCst), 1);
-    let pins: Vec<_> = std::fs::read_dir(routes._private.path()).unwrap().collect();
-    assert_eq!(pins.len(), 2);
+    let execution = id(2702);
+    assert_eq!(
+        private_state(routes._private.path()),
+        [
+            format!("ssh-{execution}.exec-0.pending"),
+            format!("ssh-{execution}.host-key"),
+            format!("ssh-{execution}.lock"),
+        ]
+    );
     assert_eq!(
         std::fs::metadata(
             routes
@@ -1225,10 +1255,10 @@ async fn ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin() {
         .http_call(ad.channel, run_request(1))
         .await
         .code(ErrorCode::CapabilityPermissionDenied);
-    assert!(std::fs::read_dir(routes._private.path())
-        .unwrap()
-        .next()
-        .is_none());
+    assert_eq!(
+        private_state(routes._private.path()),
+        [format!("ssh-{}.lock", id(2702))]
+    );
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 0);
     routes.server.stop().await;
 
@@ -1241,10 +1271,10 @@ async fn ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin() {
         .http_call(ad.channel, run_request(1))
         .await
         .code(ErrorCode::CapabilitySshHostKeyChanged);
-    assert!(std::fs::read_dir(routes._private.path())
-        .unwrap()
-        .next()
-        .is_none());
+    assert_eq!(
+        private_state(routes._private.path()),
+        [format!("ssh-{}.lock", id(2702))]
+    );
     assert_eq!(rig.counts.auth.load(Ordering::SeqCst), 1);
     routes.server.stop().await;
 }

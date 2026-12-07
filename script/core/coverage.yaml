@@ -1583,7 +1583,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::capability_routes::ssh::ssh_retired_execution_returns_unresolved_records_and_removes_its_state
+          - http::capability_routes::ssh::ssh_unresolved_records_are_read_before_removal_and_removal_waits_for_providers
   - capabilities:
       - trait:TargetConnector.lifecycle
       - trait:CapabilityHop.invoke_lifecycle

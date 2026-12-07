@@ -101,9 +101,8 @@ fn name(execution: Uuid, kind: &str, slot: usize) -> String {
     format!("ssh-{execution}.{kind}-{slot}.pending")
 }
 
-/// Read, then remove, every pending record of one kind for an execution that
-/// has ended. A crash between the two steps leaves records for a later call.
-pub(super) fn retire(
+/// Read every pending record of one kind without changing anything.
+pub(super) fn read_all(
     directory: &File,
     execution: Uuid,
     kind: &str,
@@ -131,6 +130,16 @@ pub(super) fn retire(
         file.take(MAX_RECORD).read_to_end(&mut record)?;
         records.push(record);
     }
+    Ok(records)
+}
+
+/// Remove every pending record of one kind. The caller syncs the directory.
+pub(super) fn remove_all(
+    directory: &File,
+    execution: Uuid,
+    kind: &str,
+    slots: usize,
+) -> io::Result<()> {
     for slot in 0..slots {
         match unlinkat(
             directory,
@@ -141,6 +150,5 @@ pub(super) fn retire(
             Err(error) => return Err(error.into()),
         }
     }
-    directory.sync_all()?;
-    Ok(records)
+    Ok(())
 }
