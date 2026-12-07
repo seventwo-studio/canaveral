@@ -380,3 +380,106 @@ fn mesh_settings_refuse_invalid_names_and_endpoints() {
         assert!(config.validate().is_err());
     }
 }
+
+fn plan_node(identity: SubjectId, public_key: [u8; 32], endpoint: &str) -> Node {
+    Node {
+        id: identity.node_id,
+        name: "Fixture node".into(),
+        created_at: 1,
+        version: 1,
+        inventory: NodeInventory {
+            platform: HostPlatform::Linux,
+            architecture: "aarch64".into(),
+            logical_cpus: 1,
+            memory_bytes: 1024,
+            gpu_memory_bytes: None,
+            reported_at: 1,
+            disk: None,
+            os_name: None,
+            os_version: None,
+            virtualisation: None,
+            health: None,
+        },
+        cluster: Box::new(NodeCluster {
+            incarnation: identity.incarnation,
+            identity: PublicNodeIdentity {
+                mesh_public_key: STANDARD.encode(public_key),
+                endpoints: vec![format!("wg://{endpoint}")],
+                ..PublicNodeIdentity::default()
+            },
+            ..NodeCluster::default()
+        }),
+    }
+}
+
+#[test]
+fn malformed_legacy_peer_cannot_withdraw_other_nodes_plans() {
+    let own = subject();
+    let peer = SubjectId {
+        node_id: Uuid::from_u128(3),
+        ..own
+    };
+    let invalid = SubjectId {
+        node_id: Uuid::from_u128(4),
+        ..own
+    };
+    let scope = Scope {
+        installation: own.installation_id,
+        epoch: EPOCH,
+    };
+    let nodes = [
+        plan_node(own, [16; 32], "192.0.2.2:51820"),
+        plan_node(peer, [17; 32], "192.0.2.3:51820"),
+        plan_node(invalid, [18; 32], "127.0.0.1:51820"),
+    ];
+    let request = Request {
+        nonce: Uuid::new_v4(),
+        public_key: [16; 32],
+        endpoint: "192.0.2.2:51820".parse().unwrap(),
+        publish_new_key: false,
+        previous_public: None,
+        floor: None,
+        applied: None,
+    };
+    let plan = Plan::project(own, scope, 1, &nodes, &request).unwrap();
+    assert_eq!(
+        plan.peers.iter().map(|peer| peer.node).collect::<Vec<_>>(),
+        [peer.node_id]
+    );
+    let previous = SubjectId {
+        incarnation: own.incarnation + 1,
+        ..own
+    };
+    assert!(Plan::project(previous, scope, 1, &nodes, &request).is_err());
+}
+
+#[test]
+fn mesh_key_replacement_requires_exact_predecessor() {
+    let own = subject();
+    let endpoint = "192.0.2.2:51820";
+    let node = plan_node(own, [16; 32], endpoint);
+    let mut request = Request {
+        nonce: Uuid::new_v4(),
+        public_key: [17; 32],
+        endpoint: endpoint.parse().unwrap(),
+        publish_new_key: true,
+        previous_public: None,
+        floor: None,
+        applied: None,
+    };
+    for previous in [None, Some([17; 32]), Some([18; 32])] {
+        request.previous_public = previous;
+        assert!(matches!(
+            replacement(&node, &request),
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+    }
+    request.previous_public = Some([16; 32]);
+    assert_eq!(
+        replacement(&node, &request)
+            .unwrap()
+            .unwrap()
+            .mesh_public_key,
+        STANDARD.encode([17; 32])
+    );
+}

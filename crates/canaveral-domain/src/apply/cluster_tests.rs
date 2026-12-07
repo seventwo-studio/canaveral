@@ -3547,3 +3547,131 @@ mod permanent_tests;
 
 #[path = "storage_tests.rs"]
 mod storage_tests;
+
+#[test]
+fn operator_cannot_commit_a_malformed_or_conflicting_mesh_endpoint() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (mut tx, operator) = fixture();
+    let original = fixture_node(&tx, HOST);
+    let common = "192.0.2.90:51820";
+    let key = STANDARD.encode([96; 32]);
+    let first = PublicNodeIdentity {
+        endpoints: vec![format!("wg://{common}")],
+        mesh_public_key: key.clone(),
+        ..original.cluster.identity.clone()
+    };
+    for (serial, invalid) in [
+        (
+            31,
+            PublicNodeIdentity {
+                endpoints: vec!["wg://127.0.0.1:51820".into()],
+                ..first.clone()
+            },
+        ),
+        (
+            32,
+            PublicNodeIdentity {
+                endpoints: vec![format!("wg://{common}"), "wg://192.0.2.91:51820".into()],
+                ..first.clone()
+            },
+        ),
+        (
+            33,
+            PublicNodeIdentity {
+                mesh_public_key: "not-a-wireguard-key".into(),
+                ..first.clone()
+            },
+        ),
+        (
+            34,
+            PublicNodeIdentity {
+                mesh_public_key: STANDARD.encode([0; 32]),
+                ..first.clone()
+            },
+        ),
+        (
+            35,
+            PublicNodeIdentity {
+                endpoints: vec![format!("wg://{common}"), common.into()],
+                ..first.clone()
+            },
+        ),
+    ] {
+        assert_eq!(
+            run(
+                &mut tx,
+                command(
+                    operator,
+                    serial,
+                    Some(original.version),
+                    Mutation::RotateNodeIdentity {
+                        node: HOST,
+                        identity: invalid,
+                    }
+                )
+            ),
+            Applied::Rejected(ErrorCode::InvalidRequest),
+            "malformed identity {serial}"
+        );
+        assert_eq!(fixture_node(&tx, HOST), original);
+    }
+    let replacement = PublicNodeIdentity {
+        endpoints: vec!["192.0.2.92:51820".into()],
+        ..original.cluster.identity.clone()
+    };
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(HOST),
+                36,
+                Some(original.version),
+                Mutation::RotateNodeIdentity {
+                    node: HOST,
+                    identity: replacement
+                }
+            )
+        ),
+        Applied::Rejected(ErrorCode::Forbidden)
+    );
+
+    let mut other = fixture_node(&tx, SECOND);
+    for (serial, endpoint) in [(37, format!("wg://{common}")), (38, common.to_string())] {
+        other.cluster.identity.endpoints = vec![endpoint];
+        other.cluster.identity.mesh_public_key = STANDARD.encode([97; 32]);
+        put_node(&mut tx, other.clone());
+        assert_eq!(
+            run(
+                &mut tx,
+                command(
+                    operator,
+                    serial,
+                    Some(original.version),
+                    Mutation::RotateNodeIdentity {
+                        node: HOST,
+                        identity: first.clone()
+                    },
+                ),
+            ),
+            Applied::Rejected(ErrorCode::NodeIdentityInUse)
+        );
+    }
+
+    other.cluster.state = NodeState::Removed;
+    put_node(&mut tx, other);
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                operator,
+                39,
+                Some(original.version),
+                Mutation::RotateNodeIdentity {
+                    node: HOST,
+                    identity: first
+                }
+            )
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+}

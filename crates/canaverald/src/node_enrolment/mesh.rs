@@ -72,6 +72,13 @@ pub(super) struct LocalKey {
     previous_public: Option<[u8; 32]>,
 }
 
+impl Drop for LocalKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.private.zeroize();
+    }
+}
+
 impl LocalKey {
     pub(super) fn generate() -> Result<Self, Failure> {
         let mut private = [0; 32];
@@ -232,11 +239,11 @@ pub(super) fn replacement(
     Ok((&next != before).then_some(next))
 }
 
-fn planned(node: &Node) -> Result<Option<PlannedPeer>, Failure> {
+fn planned(node: &Node) -> Option<PlannedPeer> {
     if node.cluster.state != NodeState::Active
         || (!node.cluster.roles.control && node.cluster.roles.host.is_empty())
     {
-        return Ok(None);
+        return None;
     }
     let identity = &node.cluster.identity;
     if !identity
@@ -244,15 +251,18 @@ fn planned(node: &Node) -> Result<Option<PlannedPeer>, Failure> {
         .iter()
         .any(|value| value.starts_with(MESH_ENDPOINT_PREFIX))
     {
-        return Ok(None);
+        return None;
     }
-    let endpoint = identity.mesh_endpoint().ok_or_else(unavailable)?;
-    Ok(Some(PlannedPeer {
+    let Some(endpoint) = identity.mesh_endpoint() else {
+        tracing::warn!(node_id = %node.id, condition = "mesh_endpoint_invalid", "ignoring invalid mesh publication");
+        return None;
+    };
+    Some(PlannedPeer {
         node: node.id,
         incarnation: node.cluster.incarnation,
         public_key: identity.mesh_public_key.clone(),
         endpoint,
-    }))
+    })
 }
 
 fn mesh_key(value: &str) -> Option<[u8; 32]> {
@@ -273,7 +283,7 @@ impl Plan {
         let mut peers = Vec::new();
         let mut admitted = false;
         for node in nodes {
-            let Some(peer) = planned(node)? else { continue };
+            let Some(peer) = planned(node) else { continue };
             if peer.node == recipient.node_id {
                 admitted = peer.incarnation == recipient.incarnation
                     && mesh_key(&peer.public_key) == Some(request.public_key)
@@ -394,13 +404,13 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
             self.mesh.enforced() == Some(previous.stamp()) && plan.peers == previous.peers
         });
         if !can_renew {
-            if self.floor.is_some_and(|floor| plan.revision <= floor)
-                || self.observed_revision == Some(plan.revision)
-            {
+            if self.observed_revision == Some(plan.revision) {
                 return Err(unavailable());
             }
             self.close()?;
-            self.floor = Some(plan.revision);
+            // Mesh::apply enforces the durable floor. Keep the advertised
+            // watermark monotonic even if that apply fails.
+            self.floor = Some(self.floor.unwrap_or_default().max(plan.revision));
             let applied = self
                 .mesh
                 .apply(plan.clone())

@@ -29,6 +29,10 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::control::tests::mesh_plans_follow_committed_rotation_and_removal_over_mtls
           - http::forwarded_write_replays_after_lost_raft_reply
+          - canaveral_domain::apply::cluster_tests::operator_cannot_commit_a_malformed_or_conflicting_mesh_endpoint
+          - canaverald-bin::node_enrolment::mesh::tests::malformed_legacy_peer_cannot_withdraw_other_nodes_plans
+          - canaverald::control_membership::tests::mesh_relay_is_bound_to_the_node_and_conditional_version
+          - canaverald-bin::node_enrolment::mesh::tests::mesh_key_replacement_requires_exact_predecessor
   - capabilities:
       - feature:daemon-mesh-request-binding-and-replay
       - feature:daemon-mesh-journal-floor-and-acknowledgement

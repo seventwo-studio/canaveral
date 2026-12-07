@@ -287,7 +287,9 @@ peers can renew an already verified local stamp, but the worker needs a
 fresh challenge and cannot extend an earlier response. A restarted worker
 needs a higher revision than the journal floor, even if the peers match.
 The worker returns its durable read-back watermark on its next control
-request. That report is a diagnostic and gives no authority to another
+request. The control node keeps the latest reported watermark in memory for deduplicating
+its diagnostic log. The report is neither persisted by control nor included in
+control status, and gives no authority to another
 node. Membership and existing store formats did not change.
 
 The direct-path fixture stages only exact committed candidates for probes.

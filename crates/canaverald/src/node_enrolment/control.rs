@@ -1146,13 +1146,8 @@ async fn mesh_reply(
         request,
     )
     .await?;
-    // A concurrent key replacement or removal can invalidate the client
-    // during the write. Never issue against the earlier authentication result.
-    current.check_identity(subject, &key)?;
-    if !current.authorities().contains(&services.ca.certificate) {
-        return Err(Failure::Api(ErrorCode::Unavailable));
-    }
-    let plan = issue_mesh(&current, subject, request)?;
+    let plan =
+        issue_authenticated_mesh(&current, subject, &key, &services.ca.certificate, request)?;
     if let Some(applied) = request.applied {
         let mut acknowledgements = services
             .limits
@@ -1222,6 +1217,21 @@ async fn publish_mesh(
         signal.notify();
     }
     cluster_for(store, replicated).await
+}
+
+fn issue_authenticated_mesh(
+    current: &Cluster,
+    subject: SubjectId,
+    enrolled_key: &str,
+    authority: &PublicControlCa,
+    request: &mesh::Request,
+) -> Result<mesh::Plan, Failure> {
+    // The enrolment key or control CA can change during publication.
+    current.check_identity(subject, enrolled_key)?;
+    if !current.authorities().contains(authority) {
+        return Err(Failure::Api(ErrorCode::Unavailable));
+    }
+    issue_mesh(current, subject, request)
 }
 
 fn issue_mesh(
@@ -1723,6 +1733,58 @@ mod tests {
         .await
         .unwrap();
         b_mesh.receive(reply).unwrap();
+
+        // Model the snapshot read after publish racing a committed change
+        // of enrollment key, while preserving the original TLS identity.
+        let current = cluster(&*store).await.unwrap();
+        let leaf = leaf_der(&b.certificate).unwrap();
+        let (subject, enrolled) = current.authenticate(&leaf).unwrap();
+        let mut request = b_mesh.request([15; 32], b_addr);
+        request.floor = Some(current.mesh_revision);
+        assert!(issue_authenticated_mesh(
+            &current,
+            subject,
+            &enrolled,
+            &authority.certificate,
+            &request
+        )
+        .is_ok());
+        request.floor = Some(current.mesh_revision + 1);
+        assert!(matches!(
+            issue_mesh(&current, subject, &request),
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        request.floor = Some(current.mesh_revision);
+        let mut changed = cluster(&*store).await.unwrap();
+        let current_node = changed
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == subject.node_id)
+            .unwrap();
+        current_node.cluster.identity.enrolment_public_key = Some(public_key(&key().unwrap()));
+        assert!(matches!(
+            issue_authenticated_mesh(
+                &changed,
+                subject,
+                &enrolled,
+                &authority.certificate,
+                &request
+            ),
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+        assert!(issue_mesh(&changed, subject, &request).is_ok());
+        changed
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == subject.node_id)
+            .unwrap()
+            .cluster
+            .state = NodeState::Removed;
+        assert!(matches!(
+            publish_mesh(&store, false, None, changed, subject, &request).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+
         let reply = fetch(
             endpoint,
             &trusted,
