@@ -276,6 +276,29 @@ fn owned_tasks(root: &Path) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn client_verified_http(root: &Path, namespace: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(pin) = std::fs::metadata(namespace) else {
+        return false;
+    };
+    owned_tasks(root).lines().skip(1).any(|line| {
+        let Some(pid) = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        let Ok(netns) = std::fs::metadata(format!("/proc/{pid}/ns/net")) else {
+            return false;
+        };
+        netns.dev() == pin.dev()
+            && netns.ino() == pin.ino()
+            && std::fs::read(format!("/proc/{pid}/root/tmp/cnv-http-verified"))
+                .is_ok_and(|bytes| bytes == b"HTTP 200 hello-canaveral\n")
+    })
+}
+
 fn server_cgroup(root: &Path) -> PathBuf {
     let tasks = owned_tasks(root);
     let mut tasks = tasks.lines().skip(1);
@@ -731,16 +754,21 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
             executor::Worker::run_fixture(daemon, queue_path, config, ca, finished_worker)
         })
     };
-    let client_exit = std::cell::Cell::new(None);
+    let client_terminal = std::cell::Cell::new(None);
     let mut exchange = |request, probe| {
-        let (state, key, client_exit) = (&state, &key, &client_exit);
+        let (state, key, client_terminal) = (&state, &key, &client_terminal);
         async move {
             let reply = contact_placement(state, key, request, probe).await?;
             if let placement::Reply::Reported { progress, .. } = &reply {
                 if progress.work.object == client
-                    && matches!(progress.result, RemoteResult::Exited { .. })
+                    && matches!(
+                        progress.result,
+                        RemoteResult::Exited { .. }
+                            | RemoteResult::Absent
+                            | RemoteResult::Refused { .. }
+                    )
                 {
-                    client_exit.set(Some(*progress));
+                    client_terminal.set(Some(*progress));
                 }
             }
             Ok(reply)
@@ -853,14 +881,19 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
 
     let mut client_dispatch = None;
     let mut client_generation = None;
+    let mut verified_http = false;
     let server_permit = dispatch.work.permit.id;
     let mut server_renewals_at_client_start = 0;
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            planner
-                .step(&fixture.store, true, Some(&imports), None)
-                .await
-                .unwrap();
+            // Qualify one client permit. A second attempt would run during
+            // the deliberately unready window caused by the first GET.
+            if client_dispatch.is_none() {
+                planner
+                    .step(&fixture.store, true, Some(&imports), None)
+                    .await
+                    .unwrap();
+            }
             let _ = host_member.pass(&probe, Some(&queue), &mut exchange).await;
             if client_dispatch.is_none() {
                 if let Ok(placement::Reply::Dispatch {
@@ -902,17 +935,29 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                         .copied()
                         .unwrap_or(0);
                 }
+                if let Some(generation) = client_generation {
+                    if !verified_http {
+                        let namespace = queue_path.join(generation.to_string()).join("netns");
+                        verified_http = client_verified_http(&root, &namespace);
+                    }
+                }
             }
-            if let Some(progress) = client_exit.get() {
+            if let Some(progress) = client_terminal.get() {
+                assert_eq!(
+                    Some(progress.work),
+                    client_dispatch.as_ref().map(|dispatch| dispatch.work),
+                    "terminal report belongs to an unexpected client permit"
+                );
                 match progress.result {
                     RemoteResult::Exited {
                         container: 0,
                         exit_status: 0,
                     } => break,
-                    RemoteResult::Exited { exit_status, .. } => {
-                        panic!("attached HTTP client failed with status {exit_status}")
-                    }
-                    _ => {}
+                    RemoteResult::Absent if verified_http => break,
+                    RemoteResult::Exited { exit_status: 6, .. } => panic!("attached HTTP client never got a usable DNS answer"),
+                    RemoteResult::Exited { exit_status: 7, .. } => panic!("attached HTTP client resolved DNS but could not connect"),
+                    RemoteResult::Exited { exit_status: 8, .. } => panic!("attached HTTP client connected but never verified the response"),
+                    other => panic!("attached HTTP client outcome {other:?}, verified response during execution: {verified_http}"),
                 }
             }
             tokio::time::sleep(Duration::from_millis(750)).await;
@@ -921,7 +966,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     .await
     .expect("second attached workload did not resolve the name and verify HTTP 200");
     println!("attached client received HTTP 200 and verified hello-canaveral");
-    let progress = client_exit.get().unwrap();
+    let progress = client_terminal.get().unwrap();
     {
         let renewals = control.extended_leases.lock().unwrap();
         assert!(
@@ -966,7 +1011,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         }
     })
     .await
-    .expect("committed exit did not prune the client execution");
+    .expect("committed terminal report did not prune the client execution");
     if let Some(generation) = client_generation {
         assert!(!queue_path.join(generation.to_string()).exists());
     }

@@ -1150,7 +1150,10 @@ impl Host {
                 .filter(|_| report.inventory.state == VmState::Running)
             else {
                 let exited = driver.exit.lock().is_ok_and(|exit| exit.is_some());
-                if let Some(loss) = liveness::observation_loss(report.armed.is_some(), exited) {
+                let expired = report
+                    .protected_lease_expired
+                    .is_some_and(|expiry| expiry.execution == intent.generation);
+                if let Some(loss) = liveness::observation_loss(expired, exited) {
                     self.queue.record_authority_loss(
                         intent,
                         loss,
@@ -1285,9 +1288,11 @@ impl Host {
                             // Dispatch checks inventory before applying a grant.
                             // A workload can exit while the reply is in flight.
                             let exited = driver.exit.lock().is_ok_and(|exit| exit.is_some());
-                            if let Some(loss) =
-                                liveness::observation_loss(renewed.report.armed.is_some(), exited)
-                            {
+                            let expired = renewed
+                                .report
+                                .protected_lease_expired
+                                .is_some_and(|expiry| expiry.execution == intent.generation);
+                            if let Some(loss) = liveness::observation_loss(expired, exited) {
                                 self.queue.record_authority_loss(
                                     intent,
                                     loss,

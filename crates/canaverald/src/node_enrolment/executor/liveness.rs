@@ -51,9 +51,9 @@ pub(super) fn started_until(
 /// Why a running execution lost its authority to keep running.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AuthorityLoss {
-    /// The supervisor lease is no longer armed.
+    /// The supervisor confirmed expiry of this execution's lease.
     LeaseExpired,
-    /// The inventory stopped reporting Running while a lease was armed.
+    /// The supervisor lost running evidence without confirming lease expiry.
     TaskNotRunning,
     /// The installed network attachment deadline passed.
     AttachmentCutoff,
@@ -80,13 +80,13 @@ impl AuthorityLoss {
 
 /// Classify why the loop ended after an observation that cannot continue
 /// running. Positive natural-exit evidence survives a later supervisor stop.
-pub(super) fn observation_loss(armed: bool, natural_exit: bool) -> Option<AuthorityLoss> {
+pub(super) fn observation_loss(expired: bool, natural_exit: bool) -> Option<AuthorityLoss> {
     if natural_exit {
         None
-    } else if armed {
-        Some(AuthorityLoss::TaskNotRunning)
-    } else {
+    } else if expired {
         Some(AuthorityLoss::LeaseExpired)
+    } else {
+        Some(AuthorityLoss::TaskNotRunning)
     }
 }
 
@@ -102,11 +102,11 @@ mod tests {
         assert_eq!(observation_loss(true, true), None);
         assert_eq!(
             observation_loss(false, false),
-            Some(AuthorityLoss::LeaseExpired)
+            Some(AuthorityLoss::TaskNotRunning)
         );
         assert_eq!(
             observation_loss(true, false),
-            Some(AuthorityLoss::TaskNotRunning)
+            Some(AuthorityLoss::LeaseExpired)
         );
     }
 
