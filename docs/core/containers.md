@@ -177,7 +177,7 @@ the Mac execution path and physical recovery require authorized native trials.
 
 ## Registry resolution and pull
 
-The lead's reading of the architecture is that the registry is an import
+The project's reading of the architecture is that the registry is an import
 source for a project image. The daemon must enforce the project's allowed
 image sources before resolving or pulling. The authenticated reconciler
 supplies a locally applied project, its private staging directory with
@@ -284,7 +284,7 @@ verified control checkpoint. With a second voter, including during a joint
 membership change, the supervisor refuses every launch with
 `ordinary_renewal_requires_single_voter` before it contacts control. The
 checkpoint does not list learners, so control alone enforces that part.
-This follows the lead's restrictive reading of A4 and Fencing. A dedicated
+This follows the project's restrictive reading of A4 and Fencing. A dedicated
 node can also hold the VM role. Container executions always use the
 container admission binding. Shared nodes need a separate organisation
 runtime VM.
@@ -296,6 +296,16 @@ the same owner as both processes. Keep state and queue directories
 root-owned with mode 0700 and their files with mode 0600. For a host
 enrolled as another user, follow the re-enrolment procedure with a fresh
 root-owned state directory and the prior node ID and incarnation.
+Running `serve` as root gives the network-facing daemon full root. It
+parses control replies and mesh traffic and holds the enrolment key, so a
+flaw there is no longer contained by an unprivileged account. It needs root
+only because the queue and the enrolment identity must have the
+supervisor's owner, and the supervisor needs root for containerd, cgroups
+and namespaces. A group-owned queue would remove that need: a root-owned
+queue directory with mode 2770 and files with mode 0660, shared with an
+unprivileged daemon through a dedicated group. That is not built. Both
+processes currently require owner equality and mode 0600 on every queue and
+identity file, and the change would need its own review.
 The control bootstrap node uses a separate identity and cannot use its
 control state to start this executor. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
 daemon and the supervisor to the same absolute private directory. The daemon

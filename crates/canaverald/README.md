@@ -581,7 +581,9 @@ authorisation commits a leader-proven admission for that exact permit and
 execution before returning its signed horizon. Control retires the admission
 when it commits a confirmed exit, a definitive pre-launch refusal or a
 proven absence after cleanup. An uncertain execution retains its hold. The
-optional supervisor mailbox for other execution paths remains unwired. A
+member loop accepts an optional supervisor mailbox for other execution
+paths, but `serve` attaches none, so container supervisors use only their
+own enrolment connection. A
 replica with renewal off can apply committed admissions and renewals. The production setup is in
 [Enrolled Linux host supervisor](../../docs/core/containers.md#enrolled-linux-host-supervisor).
 
