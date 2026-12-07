@@ -444,6 +444,9 @@ mod linux {
         ip(&["route", "del", "10.161.0.0/25", "dev", "wanlab"]);
         println!("native packet proof: overlapping host route rejected before bridge creation");
         probe(&mut lab, network);
+        println!(
+            "native packet proof: first Ensure read back a labeled bridge and both nft tables"
+        );
         let guest = Guest::new("fixture-preflight");
         assert_eq!(
             lab.try_attach(

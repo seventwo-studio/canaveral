@@ -1717,6 +1717,13 @@ coverage:
           - canaveral_network::tests::held_project_rejects_attach_even_when_engine_is_back
           - canaveral_network::resolver::tests::rejects_non_query_flags
   - capabilities:
+      - feature:project-network-link-ownership-read-back
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::link::pending_creation_requires_a_down_unlabelled_link_with_the_expected_mac]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
       - network-error:Engine
       - feature:project-network-linux-packet-isolation
       - feature:project-network-linux-verified-teardown

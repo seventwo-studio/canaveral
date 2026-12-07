@@ -73,8 +73,11 @@ at 32 MiB.
 The adapter uses pinned `ip`, `nsenter`, `nft` and `conntrack` executables with absolute
 paths, explicit argument vectors, and an empty tool environment. The
 installation supplies digests from its trusted artifact inventory. The adapter
-checks ownership labels before changing a bridge, port, or table and reads
-back teardown. Use a dedicated managed network namespace and keep host-level
+sets and reads back link aliases before allowing traffic. Recovery uses the
+journaled name and creation MAC to identify a down, unlabelled bridge or
+host veth whose creation was interrupted. Subsequent changes require the
+ownership label, and teardown requires read-back. Use a dedicated managed
+network namespace and keep host-level
 network administration with trusted processes. The range must avoid configured
 denied addresses, existing nondefault routes and interface prefixes. The
 adapter allows only the expected kernel routes and addresses for its own

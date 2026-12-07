@@ -1,6 +1,6 @@
+use crate::link::Link;
 use crate::policy::{self, Filter, Port};
 use crate::*;
-use serde::Deserialize;
 use std::ffi::{c_int, c_ulong};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
@@ -16,6 +16,16 @@ const MAX_CAPTURES: u64 = 4 * 1024 * 1024;
 const NSFS_MAGIC: u32 = 0x6e73_6673;
 const NS_GET_NSTYPE: c_ulong = 0xb703;
 const CLONE_NEWNET: c_int = 0x4000_0000;
+
+fn fixture_diagnostics() -> bool {
+    cfg!(feature = "native-fixture") && std::env::var_os("CNV_NETWORK_FIXTURE").is_some()
+}
+
+fn fixture_note(message: std::fmt::Arguments<'_>) {
+    if fixture_diagnostics() {
+        eprintln!("project network fixture: {message}");
+    }
+}
 
 extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -69,36 +79,42 @@ impl Tool {
             }
             None => Stdio::null(),
         };
+        let tool = self.path.file_name().unwrap_or_default();
         let mut child = Process::new(&self.path)
             .env_clear()
             .args(args)
             .stdin(stdin)
             .stdout(Stdio::from(output.try_clone()?))
-            .stderr(
-                if cfg!(feature = "native-fixture")
-                    && std::env::var_os("CNV_NETWORK_FIXTURE").is_some()
-                {
-                    Stdio::inherit()
-                } else {
-                    Stdio::null()
-                },
-            )
-            .spawn()?;
+            .stderr(if fixture_diagnostics() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .inspect_err(|error| {
+                fixture_note(format_args!("{tool:?} spawn failed: {:?}", error.kind()))
+            })?;
         let until = Instant::now() + TOOL_BUDGET;
-        let result = loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
+                Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                _ => {
+                result => {
+                    fixture_note(format_args!("{tool:?} wait failed or expired: {result:?}"));
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(Error::Engine);
                 }
             }
         };
-        if !result || output.metadata()?.len() > MAX_CAPTURES {
+        if !status.success() {
+            fixture_note(format_args!("{tool:?} exited with {status}"));
+            return Err(Error::Engine);
+        }
+        if output.metadata()?.len() > MAX_CAPTURES {
+            fixture_note(format_args!("{tool:?} output exceeded capture bound"));
             return Err(Error::Engine);
         }
         output.rewind()?;
@@ -177,23 +193,10 @@ struct Listener {
     queries: u8,
 }
 
-#[derive(Deserialize)]
-struct Link {
-    ifname: String,
-    ifalias: Option<String>,
-    master: Option<String>,
-    flags: Vec<String>,
-    linkinfo: Option<LinkKind>,
-}
-
-#[derive(Deserialize)]
-struct LinkKind {
-    info_kind: String,
-}
-
 #[derive(Clone)]
 struct Names {
     bridge: String,
+    creation_mac: String,
     label: String,
     table_owner: String,
 }
@@ -207,6 +210,7 @@ impl Names {
         let hash = format!("{:x}", hash.finalize());
         Self {
             bridge: format!("cb{}", &hash[..12]),
+            creation_mac: creation_mac(&hash),
             label: format!("canaveral-network:{root}:{hash}"),
             table_owner: format!("cnvn:{}", &hash[..32]),
         }
@@ -232,6 +236,24 @@ impl Names {
     fn port_label(&self, port: &Port) -> String {
         format!("{}:{}", self.label, port.endpoint.handle.token)
     }
+}
+
+fn creation_mac(hash: &str) -> String {
+    format!(
+        "02:{}:{}:{}:{}:{}",
+        &hash[12..14],
+        &hash[14..16],
+        &hash[16..18],
+        &hash[18..20],
+        &hash[20..22]
+    )
+}
+
+fn port_creation_mac(endpoint: &Endpoint) -> String {
+    creation_mac(&format!(
+        "{:x}",
+        Sha256::digest(endpoint.handle.token.as_bytes())
+    ))
 }
 
 fn name_ok(name: &str) -> bool {
@@ -302,7 +324,10 @@ impl Linux {
     }
 
     fn links(&self) -> Result<Vec<Link>, Error> {
-        serde_json::from_slice(&self.ip(&["-j", "-d", "link", "show"])?).map_err(|_| Error::Engine)
+        serde_json::from_slice(&self.ip(&["-j", "-d", "link", "show"])?).map_err(|error| {
+            fixture_note(format_args!("ip link read-back invalid JSON: {error}"));
+            Error::Engine
+        })
     }
 
     fn bridge(&self, names: &Names, links: &[Link]) -> Result<bool, Error> {
@@ -315,12 +340,10 @@ impl Linux {
             }
             return Ok(false);
         };
-        if link.ifalias.as_deref() != Some(&names.label)
-            || link
-                .linkinfo
-                .as_ref()
-                .is_none_or(|kind| kind.info_kind != "bridge")
-        {
+        if link.ifalias.as_deref() != Some(&names.label) || !link.is_kind("bridge") {
+            fixture_note(format_args!(
+                "bridge {} read-back: expected bridge with matching alias; kind matches={}, alias present={}, alias matches={}",
+                names.bridge, link.is_kind("bridge"), link.ifalias.is_some(), link.ifalias.as_deref() == Some(&names.label)));
             return Err(Error::Engine);
         }
         Ok(true)
@@ -338,11 +361,12 @@ impl Linux {
         };
         if link.ifalias.as_deref() != Some(&names.port_label(port))
             || link.master.as_deref() != Some(&names.bridge)
-            || link
-                .linkinfo
-                .as_ref()
-                .is_none_or(|kind| kind.info_kind != "veth")
+            || !link.is_kind("veth")
         {
+            fixture_note(format_args!(
+                "port {} read-back: expected owned veth on {}; kind matches={}, alias present={}, alias matches={}, master matches={}",
+                port.name, names.bridge, link.is_kind("veth"), link.ifalias.is_some(),
+                link.ifalias.as_deref() == Some(&names.port_label(port)), link.master.as_deref() == Some(&names.bridge)));
             return Err(Error::Engine);
         }
         Ok(true)
@@ -350,18 +374,43 @@ impl Linux {
 
     fn tables(&self, names: &Names) -> Result<BTreeMap<String, String>, Error> {
         let data = self.config.nft.run(&["-j", "list", "ruleset"], None)?;
-        let json: serde_json::Value = serde_json::from_slice(&data).map_err(|_| Error::Engine)?;
-        let items = json["nftables"].as_array().ok_or(Error::Engine)?;
+        let json: serde_json::Value = serde_json::from_slice(&data).map_err(|error| {
+            fixture_note(format_args!(
+                "nft ruleset read-back invalid JSON ({} bytes): {error}",
+                data.len()
+            ));
+            Error::Engine
+        })?;
+        let items = json["nftables"].as_array().ok_or_else(|| {
+            fixture_note(format_args!("nft ruleset read-back missing nftables array"));
+            Error::Engine
+        })?;
         let mut tables = BTreeMap::new();
         for table in items.iter().filter_map(|item| item.get("table")) {
             if table["name"].as_str() == Some(&names.bridge) {
-                let family = table["family"].as_str().ok_or(Error::Engine)?;
-                let comment = table["comment"].as_str().ok_or(Error::Engine)?;
+                let family = table["family"].as_str().ok_or_else(|| {
+                    fixture_note(format_args!(
+                        "nft read-back for {} missing table family",
+                        names.bridge
+                    ));
+                    Error::Engine
+                })?;
+                let comment = table["comment"].as_str().ok_or_else(|| {
+                    fixture_note(format_args!(
+                        "nft read-back for {} missing ownership comment",
+                        names.bridge
+                    ));
+                    Error::Engine
+                })?;
                 if !matches!(family, "bridge" | "inet")
                     || !comment
                         .strip_prefix(&names.table_owner)
                         .is_some_and(|suffix| suffix.starts_with(':'))
                 {
+                    fixture_note(format_args!(
+                        "nft read-back for {} has unexpected family or ownership comment",
+                        names.bridge
+                    ));
                     return Err(Error::Engine);
                 }
                 tables.insert(family.to_owned(), comment.to_owned());
@@ -429,19 +478,42 @@ impl Linux {
             }
             .render(false),
         );
-        self.config
-            .nft
-            .run(&["-f", "-"], Some(content.as_bytes()))?;
-        if !self.rules_match(names, inventory)? {
-            return Err(Error::Engine);
+        let install = self.config.nft.run(&["-f", "-"], Some(content.as_bytes()));
+        let verified = install.and_then(|_| self.rules_match(names, inventory));
+        if !matches!(verified, Ok(true)) && fixture_diagnostics() {
+            // Generated syntax only. Never dump a foreign ruleset or the tool environment.
+            let prefix = String::from_utf8_lossy(&content.as_bytes()[..content.len().min(8192)]);
+            fixture_note(format_args!("nft apply or verification failed for {}; rendered ({} bytes, up to 8192 shown):\n{prefix}", names.bridge, content.len()));
         }
-        Ok(())
+        if verified? {
+            Ok(())
+        } else {
+            Err(Error::Engine)
+        }
     }
 
     fn rules_match(&self, names: &Names, inventory: &Inventory) -> Result<bool, Error> {
         let tables = self.tables(names)?;
         let signature = self.signature(names, inventory)?;
-        Ok(tables.len() == 2 && tables.values().all(|actual| actual == &signature))
+        let verified = tables.len() == 2 && tables.values().all(|actual| actual == &signature);
+        if !verified && fixture_diagnostics() {
+            let observed: Vec<_> = tables
+                .iter()
+                .map(|(family, actual)| {
+                    let value = actual
+                        .rsplit_once(':')
+                        .map(|(_, digest)| digest)
+                        .filter(|digest| {
+                            digest.len() == 64
+                                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                        .unwrap_or("<invalid digest>");
+                    (family, value)
+                })
+                .collect();
+            fixture_note(format_args!("nft {} read-back: expected bridge and inet signature {signature}; read family and digest {observed:?}", names.bridge));
+        }
+        Ok(verified)
     }
 
     fn bind_resolver(&mut self, inventory: &Inventory) -> Result<(), Error> {
@@ -451,7 +523,10 @@ impl Linux {
             let socket = UdpSocket::bind(SocketAddrV4::new(
                 inventory.subnet.gateway(),
                 self.config.dns_port,
-            ))?;
+            ))
+            .inspect_err(|error| {
+                fixture_note(format_args!("resolver bind failed: {:?}", error.kind()))
+            })?;
             socket.set_nonblocking(true)?;
             slot.insert(Listener {
                 socket,
@@ -465,6 +540,10 @@ impl Linux {
     fn add_bridge(&mut self, names: &Names, after: &Inventory) -> Result<(), Error> {
         let links = self.links()?;
         if self.bridge(names, &links)? || !self.tables(names)?.is_empty() {
+            fixture_note(format_args!(
+                "Ensure cannot create {}: bridge or tables already present",
+                names.bridge
+            ));
             return Err(Error::Engine);
         }
         let bridge = &names.bridge;
@@ -473,13 +552,22 @@ impl Linux {
             "add",
             "name",
             bridge,
-            "alias",
-            &names.label,
+            "address",
+            &names.creation_mac,
             "type",
             "bridge",
             "stp_state",
             "0",
         ])?;
+        // RTM_NEWLINK creation accepts the address but does not apply IFLA_IFALIAS.
+        self.ip(&["link", "set", "dev", bridge, "alias", &names.label])?;
+        if !self.bridge(names, &self.links()?)? {
+            fixture_note(format_args!(
+                "Ensure created {} but bridge read-back is absent",
+                names.bridge
+            ));
+            return Err(Error::Engine);
+        }
         self.ip(&[
             "-4",
             "addr",
@@ -519,13 +607,21 @@ impl Linux {
             "add",
             "name",
             &port.name,
-            "alias",
-            &names.port_label(&port),
+            "address",
+            &port_creation_mac(endpoint),
             "type",
             "veth",
             "peer",
             "name",
             &peer,
+        ])?;
+        self.ip(&[
+            "link",
+            "set",
+            "dev",
+            &port.name,
+            "alias",
+            &names.port_label(&port),
         ])?;
         self.ip(&[
             "link",
@@ -538,6 +634,13 @@ impl Linux {
             &port.mac,
         ])?;
         self.ip(&["link", "set", "dev", &port.name, "master", &names.bridge])?;
+        if !self.port(names, &port, &self.links()?)? {
+            fixture_note(format_args!(
+                "Attach created {} but port read-back is absent",
+                port.name
+            ));
+            return Err(Error::Engine);
+        }
         self.ip(&["link", "set", "dev", &peer, "netns", &target.proc_path()])?;
         let address = format!("{}/{}", endpoint.address, after.subnet.prefix);
         self.guest(target, &["-4", "addr", "add", &address, "dev", &peer])?;
@@ -578,7 +681,7 @@ impl Linux {
         )
     }
 
-    fn remove_bridge(&mut self, names: &Names) -> Result<(), Error> {
+    fn remove_bridge(&mut self, names: &Names, pending_creation: bool) -> Result<(), Error> {
         let links = self.links()?;
         if links
             .iter()
@@ -587,7 +690,11 @@ impl Linux {
             return Err(Error::Engine);
         }
         let tables = self.tables(names)?;
-        if self.bridge(names, &links)? {
+        let partial = pending_creation
+            && links
+                .iter()
+                .any(|link| link.matches_creation(&names.bridge, "bridge", &names.creation_mac));
+        if partial || self.bridge(names, &links)? {
             self.ip(&["link", "delete", "dev", &names.bridge])?;
         }
         let mut commands = String::new();
@@ -607,15 +714,13 @@ impl Linux {
         let label = names.port_label(&port);
         let links = self.links()?;
         if let Some(link) = links.iter().find(|link| link.ifname == port.name) {
-            if link.ifalias.as_deref() != Some(&label)
-                || link
-                    .linkinfo
-                    .as_ref()
-                    .is_none_or(|kind| kind.info_kind != "veth")
-                || link
+            let labelled = link.ifalias.as_deref() == Some(&label)
+                && link.is_kind("veth")
+                && link
                     .master
                     .as_ref()
-                    .is_some_and(|master| *master != names.bridge)
+                    .is_none_or(|master| *master == names.bridge);
+            if !labelled && !link.matches_creation(&port.name, "veth", &port_creation_mac(endpoint))
             {
                 return Err(Error::Engine);
             }
@@ -635,9 +740,9 @@ impl Linux {
     fn verified(&self, names: &Names, inventory: &Inventory) -> Result<bool, Error> {
         let links = self.links()?;
         if !self.bridge(names, &links)?
-            || !links.iter().any(|link| {
-                link.ifname == names.bridge && link.flags.iter().any(|flag| flag == "UP")
-            })
+            || !links
+                .iter()
+                .any(|link| link.ifname == names.bridge && link.is_up())
             || !self.rules_match(names, inventory)?
             || links
                 .iter()
@@ -717,18 +822,40 @@ impl Engine for Linux {
             }
         }
         match effect {
-            Effect::Ensure(..) => self.add_bridge(&names, after)?,
+            Effect::Ensure(..) => self.add_bridge(&names, after).inspect_err(|error| {
+                fixture_note(format_args!(
+                    "Ensure {} held during bridge installation: {error}",
+                    names.bridge
+                ));
+            })?,
             Effect::Attach(endpoint, _, identity) => {
                 let target = target.ok_or(Error::Engine)?;
                 if target.identity()? != *identity {
                     return Err(Error::Engine);
                 }
-                self.add_port(&names, after, endpoint, target)?;
+                self.add_port(&names, after, endpoint, target)
+                    .inspect_err(|error| {
+                        fixture_note(format_args!(
+                            "Attach on {} held during port installation: {error}",
+                            names.bridge
+                        ));
+                    })?;
             }
             Effect::Ready(..) => {}
             Effect::Fence(..) => {
-                if self.bridge(&names, &self.links()?)? {
-                    let links = self.links()?;
+                let links = self.links()?;
+                // An Ensure interrupted before setting the alias cannot have
+                // brought the bridge up or admitted a port.
+                if links
+                    .iter()
+                    .any(|link| link.matches_creation(&names.bridge, "bridge", &names.creation_mac))
+                    && !links
+                        .iter()
+                        .any(|link| link.master.as_deref() == Some(&names.bridge))
+                {
+                    return Ok(Confirmation::Confirmed);
+                }
+                if self.bridge(&names, &links)? {
                     let mut restricted = after.clone();
                     restricted.endpoints.retain(|endpoint| {
                         matches!(self.port(&names, &names.port(endpoint), &links), Ok(true))
@@ -758,10 +885,24 @@ impl Engine for Linux {
                 if !after.endpoints.is_empty() {
                     return Err(Error::Engine);
                 }
-                self.remove_bridge(&names)?;
+                self.remove_bridge(&names, false)?;
             }
         }
-        self.confirm(root, effect, after)
+        let confirmation = self.confirm(root, effect, after);
+        if matches!(effect, Effect::Ensure(..)) {
+            match &confirmation {
+                Ok(Confirmation::Confirmed) => (),
+                Ok(_) => fixture_note(format_args!(
+                    "Ensure {} held during final read-back",
+                    names.bridge
+                )),
+                Err(error) => fixture_note(format_args!(
+                    "Ensure {} held during final read-back: {error}",
+                    names.bridge
+                )),
+            }
+        }
+        confirmation
     }
 
     fn confirm(
@@ -797,6 +938,7 @@ impl Engine for Linux {
             return Ok(Confirmation::Confirmed);
         }
         if !self.verified(&names, after)? {
+            fixture_note(format_args!("{} held: expected an up, owned bridge, the intended nft tables, and {} up, owned ports", names.bridge, after.endpoints.len()));
             return Ok(Confirmation::Unknown);
         }
         self.bind_resolver(after)?;
@@ -819,7 +961,7 @@ impl Engine for Linux {
         let names = Names::new(root, after.network);
         match effect {
             Effect::Ensure(..) => {
-                self.remove_bridge(&names)?;
+                self.remove_bridge(&names, true)?;
                 self.resolvers.remove(&after.network);
                 self.apply(root, effect, before, after, None)
             }
@@ -885,7 +1027,7 @@ impl Engine for Linux {
         )?;
         // Owned rules may outlive a vanished bridge. Sweep only after
         // checking every current and pending port name for this generation.
-        self.remove_bridge(&names)?;
+        self.remove_bridge(&names, false)?;
         Ok(
             self.confirm(root, &Effect::Remove(first.network, first.subnet), first)?
                 == Confirmation::Confirmed,

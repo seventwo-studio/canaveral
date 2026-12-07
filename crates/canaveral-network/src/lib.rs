@@ -6,6 +6,9 @@ mod flows;
 #[cfg(any(target_os = "linux", test))]
 mod forwarder;
 mod journal;
+#[cfg(any(target_os = "linux", test))]
+#[path = "linux/link.rs"]
+mod link;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
