@@ -12,6 +12,10 @@ reserves four logical CPUs and 8 GiB for a host build worker, keeps
 Set `SOURCE` to the trusted source worktree and `REF` to the full daemon
 commit SHA. Run the following in Bash with the lab profile and home
 exported. Start c1 first, archive the ref into it, and build there.
+For an enrolled executor rehearsal, run
+`script/lab/lab executor-native cnv-lab-c1 "$SOURCE" "$REF"` after starting
+c1 and before rebuilding or replacing any live daemon. Continue only
+after the isolated fixture passes.
 
 ```sh
 set -euo pipefail
@@ -290,6 +294,9 @@ to its node UUID. Replace the three example `LAN` entries with the guests'
 management IPs. Run the dry-run on all three guests before running prepare.
 Check the dry-run output and compare the `eth0` address, link settings,
 and default route before and after prepare.
+On refs that require `--acknowledge-host-forwarding`, review the complete
+guest policy with `sudo nft list ruleset` and `sudo iptables-legacy-save`
+where available before passing the acknowledgment.
 
 ```sh
 LAN=(unused 192.0.2.11 192.0.2.12 192.0.2.13)
@@ -307,7 +314,7 @@ for peer in 1 2 3; do
 done
 sudo bash script/provision_mesh_linux.sh prepare --dry-run "${provision[@]}"
 # After all three dry-runs have been reviewed:
-sudo bash script/provision_mesh_linux.sh prepare "${provision[@]}"
+sudo bash script/provision_mesh_linux.sh prepare --acknowledge-host-forwarding "${provision[@]}"
 ```
 
 Still inside each guest, set `base` to its existing formation directory
@@ -353,6 +360,14 @@ and both verified paths return. Confirm the three node IDs and incarnations
 are still active in the control inventory.
 
 ## Prove HTTP reachability
+
+Before preparing enrolled execution hosts, confirm that the pinned daemon
+has a documented way to enable ordinary renewal in its single-voter
+control store. At `ca7774b2`, the containers operator guide requires
+ordinary renewal, while the daemon README says it is disabled in production.
+The native executor fixture enables a fixed roster internally. The live
+rehearsal at that ref ended after the six overlay checks, before starting
+host executors or deploying either workload.
 
 1. **DAEMON PLACEHOLDER** Deploy the digest-pinned service and a distinct
    HTTP client workload in the same project on the service's host.
