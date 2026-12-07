@@ -670,9 +670,14 @@ execution record through daemon restarts.
 
 The node uses `russh` with the workspace's `ring` backend and `russh-sftp`.
 The client requires strict key exchange and offers Curve25519, Ed25519,
-AES-GCM, and no compression. The client closes the transport at rekey because
-the library exposes the server key only during the initial exchange. Reopen
-the capability channel to authenticate against the existing pin. SSH messages
+AES-GCM, and no compression. The library exposes the server key only during
+the initial exchange, so any key re-exchange retires the transport. The node
+never rekeys on elapsed time. It keeps the AES-GCM limit of 1 GiB in each
+direction, and reaching it retires the transport as a server-initiated
+rekey does. Reopen the capability channel to authenticate against the
+existing pin. A command running when its transport retires has no exit
+report. It becomes unknown, and its pending record holds new commands for
+the rest of that execution. SSH messages
 advertise a 32 KiB maximum channel packet and window, with a four-message
 channel queue. The library bounds identification lines at 255 bytes and
 accepts at most 20 preceding lines. It rejects transport packet lengths above

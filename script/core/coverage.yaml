@@ -1487,6 +1487,13 @@ coverage:
           - http::capability_routes::ssh::ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin
           - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
   - capabilities:
+      - feature:ssh-no-time-rekey-and-byte-retirement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::ssh::transport::tests::the_client_never_rekeys_on_time_and_keeps_the_byte_limits
+          - http::capability_routes::ssh::ssh_rekey_closes_the_unverified_transport
+  - capabilities:
       - feature:ssh-refuses-server-opened-channels
     checks:
       - job: core/foundation

@@ -1325,6 +1325,22 @@ async fn ssh_rekey_closes_the_unverified_transport() {
     .await
     .expect("server-initiated rekey must close the transport");
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
+    // The retired transport ends the channel. The command had no exit
+    // report, so the next channel stays held instead of running again.
+    drop(h);
+    rig.mode.send_replace(Mode::Ready);
+    let lost = target(&routes.server, &routes.base, &routes.key).await;
+    routes
+        .http_call(lost.channel, run_request(2))
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    let retry = target(&routes.server, &routes.base, &routes.key).await;
+    assert_ne!(retry.channel, lost.channel);
+    routes
+        .http_call(retry.channel, run_request(2))
+        .await
+        .code(ErrorCode::CapabilityUnavailable);
+    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
     routes.server.stop().await;
 }
 

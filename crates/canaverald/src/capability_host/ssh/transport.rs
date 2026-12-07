@@ -29,6 +29,10 @@ use uuid::Uuid;
 pub(super) const SSH_WINDOW: u32 = 32 * 1024;
 pub(super) const SSH_PACKET: u32 = 32 * 1024;
 pub(super) const PHASE: Duration = Duration::from_secs(5);
+/// The node cannot verify the server key on a later exchange, so any rekey
+/// retires the transport. AES-GCM keeps the library's 1 GiB byte limits;
+/// time alone never forces a rekey of a healthy transport.
+pub(super) const REKEY_TIME_LIMIT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
 trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
@@ -400,6 +404,33 @@ pub(super) struct Connection {
     _proxy: Proxy,
 }
 
+fn client_config() -> client::Config {
+    client::Config {
+        window_size: SSH_WINDOW,
+        maximum_packet_size: SSH_PACKET,
+        channel_buffer_size: 4,
+        keepalive_interval: Some(Duration::from_secs(10)),
+        keepalive_max: 2,
+        inactivity_timeout: Some(Duration::from_secs(300)),
+        limits: russh::Limits {
+            rekey_time_limit: REKEY_TIME_LIMIT,
+            ..russh::Limits::default()
+        },
+        preferred: Preferred {
+            kex: Cow::Borrowed(&[
+                russh::kex::CURVE25519,
+                russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+            ]),
+            key: Cow::Borrowed(&[Algorithm::Ed25519]),
+            host_key_certificates: Cow::Borrowed(&[]),
+            cipher: Cow::Borrowed(&[russh::cipher::AES_256_GCM, russh::cipher::AES_128_GCM]),
+            mac: Cow::Borrowed(&[russh::mac::HMAC_SHA256]),
+            compression: Cow::Borrowed(&[russh::compression::NONE]),
+        },
+        ..Default::default()
+    }
+}
+
 pub(super) async fn deadline<T>(
     future: impl std::future::Future<Output = T>,
 ) -> CapabilityResult<T> {
@@ -423,26 +454,7 @@ impl Connection {
         let proxy = Proxy(tokio::spawn(async move {
             let _ = tokio::io::copy_bidirectional(&mut proxy, &mut remote).await;
         }));
-        let config = client::Config {
-            window_size: SSH_WINDOW,
-            maximum_packet_size: SSH_PACKET,
-            channel_buffer_size: 4,
-            keepalive_interval: Some(Duration::from_secs(10)),
-            keepalive_max: 2,
-            inactivity_timeout: Some(Duration::from_secs(300)),
-            preferred: Preferred {
-                kex: Cow::Borrowed(&[
-                    russh::kex::CURVE25519,
-                    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
-                ]),
-                key: Cow::Borrowed(&[Algorithm::Ed25519]),
-                host_key_certificates: Cow::Borrowed(&[]),
-                cipher: Cow::Borrowed(&[russh::cipher::AES_256_GCM, russh::cipher::AES_128_GCM]),
-                mac: Cow::Borrowed(&[russh::mac::HMAC_SHA256]),
-                compression: Cow::Borrowed(&[russh::compression::NONE]),
-            },
-            ..Default::default()
-        };
+        let config = client_config();
         let mut handle = deadline(client::connect_stream(
             Arc::new(config),
             local,
@@ -594,5 +606,17 @@ mod tests {
             assert!(hello.starts_with(b"SSH-2.0-"));
             assert!(hello.len() <= SSH_WINDOW as usize);
         }
+    }
+
+    #[test]
+    fn the_client_never_rekeys_on_time_and_keeps_the_byte_limits() {
+        // russh measures this limit on the system clock, so it is checked on
+        // the configuration rather than by waiting an hour. The library
+        // default of one hour would retire every long-lived transport.
+        let limits = client_config().limits;
+        assert_eq!(limits.rekey_time_limit, REKEY_TIME_LIMIT);
+        assert!(REKEY_TIME_LIMIT >= Duration::from_secs(365 * 24 * 60 * 60));
+        assert_eq!(limits.rekey_read_limit, 1 << 30);
+        assert_eq!(limits.rekey_write_limit, 1 << 30);
     }
 }
