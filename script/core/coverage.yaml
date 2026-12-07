@@ -260,6 +260,7 @@ coverage:
       - feature:host-executor-watchdog-with-parked-executor
       - feature:host-executor-restart-containment-without-containerd
       - feature:host-executor-committed-client-exit-prunes
+      - feature:host-executor-sustained-project-dns-resolution
     checks:
       - job: core/host-executor-native
         tests:

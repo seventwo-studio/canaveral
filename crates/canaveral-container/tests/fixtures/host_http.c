@@ -3,6 +3,7 @@
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -127,17 +128,51 @@ static enum fetch_result fetch(const char *name) {
         ? FETCH_OK : FETCH_RESPONSE;
 }
 
+// Exit statuses of `steady`, each naming one failure. 6 to 8 are shared with
+// `fetch`: no DNS answer ever, no TCP connection, no verified response.
+enum steady_result { STEADY_LOOKUP_LOST = 9, STEADY_ADDRESS_CHANGED = 10 };
+
+// Once the name first resolves, every lookup every 250 ms for `seconds` must
+// return the same address, and only then is the single request sent. The
+// request comes last because the server stops listening for a while after
+// serving one. Lookups are made from this container's own namespace.
+static int steady(const char *name, unsigned long seconds) {
+    struct in_addr first, again;
+    const struct timespec retry = { .tv_nsec = 100000000 };
+    unsigned attempt = 0;
+    while (!lookup(name, &first)) {
+        if (++attempt == 120) return FETCH_DNS;
+        (void)nanosleep(&retry, NULL);
+    }
+    const struct timespec step = { .tv_nsec = 250000000 };
+    for (unsigned long sample = 0; sample < seconds * 4; ++sample) {
+        (void)nanosleep(&step, NULL);
+        if (!lookup(name, &again)) return STEADY_LOOKUP_LOST;
+        if (again.s_addr != first.s_addr) return STEADY_ADDRESS_CHANGED;
+    }
+    enum fetch_result result = fetch(name);
+    if (result == FETCH_DNS) return STEADY_LOOKUP_LOST;
+    if (result != FETCH_OK) return result;
+    const struct timespec running = { .tv_sec = 2 };
+    (void)nanosleep(&running, NULL);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "serve")) return serve();
-    if (argc != 3 || (strcmp(argv[1], "fetch") && strcmp(argv[1], "fetch-renew"))) return 5;
-    const int renew = !strcmp(argv[1], "fetch-renew");
+    if (argc == 4 && !strcmp(argv[1], "steady")) {
+        char *end = NULL;
+        unsigned long seconds = strtoul(argv[3], &end, 10);
+        if (end == argv[3] || *end || seconds == 0 || seconds > 600) return 5;
+        return steady(argv[2], seconds);
+    }
+    if (argc != 3 || strcmp(argv[1], "fetch")) return 5;
     const struct timespec retry = { .tv_nsec = 100000000 };
     enum fetch_result furthest = FETCH_DNS;
     for (unsigned attempt = 0; attempt < 120; ++attempt) {
         enum fetch_result result = fetch(argv[2]);
         if (result == FETCH_OK) {
-            // The Linux fixture leaves time for independent host renewals.
-            const struct timespec running = { .tv_sec = renew ? 12 : 2 };
+            const struct timespec running = { .tv_sec = 2 };
             (void)nanosleep(&running, NULL);
             return 0;
         }

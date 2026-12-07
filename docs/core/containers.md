@@ -795,7 +795,12 @@ The native fixture uses the same enrolment, fixed-roster listener,
 digest catalogue, planner, placement handlers and worker. It supplies a
 fixture TLS CA and loopback registry, and injects a verified mesh response
 in place of WireGuard. A three-node trial must verify the live mesh and
-public registry.
+public registry. Its client resolves the ready server from its own
+namespace every 250 ms for 45 seconds, longer than every report cadence,
+endpoint grant, margin and cache above, while the member loop runs at
+production pacing. One failed lookup or changed address fails the fixture,
+and DNS, connection and response failures each exit with their own status.
+Only then does it send its single request.
 
 The fixture requires a committed exit code of zero from the HTTP client
 after it has renewed its lease. The host opens a containerd task wait before
