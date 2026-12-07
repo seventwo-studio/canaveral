@@ -468,7 +468,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         _ => {}
     }
     if let Operation::Serve(serve) = command {
-        serve.run(args.output).await?;
+        Box::pin(serve.run(args.output)).await?;
         return Ok(None);
     }
     if let Operation::Status {

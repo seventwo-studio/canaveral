@@ -151,7 +151,7 @@ pub struct Reconciler<D> {
     issue_retries: std::collections::BTreeMap<RetrySlot, tokio::time::Instant>,
     page_retries: std::collections::BTreeMap<RetryPage, (tokio::time::Instant, Option<Uuid>)>,
     observe_skips: std::collections::BTreeMap<Version, (u8, u8)>,
-    current: Option<(Object, u16, u16)>,
+    current: Option<(Object, u16, u16, Option<u16>)>,
     holds: WorkloadHolds,
     hold_requests: mpsc::Receiver<HoldRequest>,
 }
@@ -303,7 +303,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
             match self.scan_page(store, (false, self.after)).await {
                 Ok(View::PermanentReconcile { items, next_after }) => {
                     self.after = next_after;
-                    self.current = items.first().map(|item| (item.object, 0, item.replicas));
+                    self.current = items
+                        .first()
+                        .map(|item| (item.object, 0, item.replicas, item.retiring));
                 }
                 Err(next) => {
                     self.after = next;
@@ -313,13 +315,19 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 Ok(_) => unreachable!("scan_page validates the response"),
             }
         }
-        let Some((object, replica, replicas)) = self.current else {
+        let Some((object, next, replicas, retiring)) = self.current else {
             self.scanning_runs = true;
             return self.cleanup_step(store).await;
         };
         // Advance before reading the slot, so a failed read or skipped retry
         // cannot hide any of the remaining siblings on this pass.
-        self.current = (replica + 1 < replicas).then_some((object, replica + 1, replicas));
+        let replica = retiring.unwrap_or(next);
+        let next = next + u16::from(retiring.is_none());
+        let retiring = retiring
+            .and_then(|slot| slot.checked_sub(1))
+            .filter(|slot| *slot >= replicas);
+        self.current =
+            (next < replicas || retiring.is_some()).then_some((object, next, replicas, retiring));
         let slot = (object, replica, None);
         self.active_slot = Some(slot);
         if self.defer_issue_retry(slot) {
@@ -329,7 +337,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
             Err(ReconcileError::Rejected(ErrorCode::NotFound)) => return Ok(ReconcileStep::Idle),
             other => other?,
         };
-        if replica >= view.resource.spec.replica_count() {
+        if replica >= view.resource.spec.replica_count()
+            && view.retiring_replica.is_none_or(|last| replica > last)
+        {
             return Ok(ReconcileStep::Idle);
         }
         self.reconcile(store, object, replica, view).await
@@ -603,7 +613,8 @@ impl<D: WorkloadDriver> Reconciler<D> {
             Mutation::UpdatePermanentRun {
                 update: PermanentRunUpdate::Observe(_),
                 ..
-            } => None,
+            }
+            | Mutation::ReportServiceProbe { .. } => None,
             _ => Some(operation_id(&(self.node, revision, &mutation)).1),
         };
         let command = Command::V2(CommandV2 {
@@ -646,8 +657,10 @@ impl<D: WorkloadDriver> Reconciler<D> {
             return Err(ReconcileError::RemoteDispatchUnavailable);
         }
         let deleting = resource.state == PermanentState::Deleting;
+        let scaling_down = replica >= resource.spec.replica_count()
+            && view.retiring_replica.is_some_and(|last| replica <= last);
         let protected = view.protection != PermanentProtection::Local;
-        if !deleting && !protected {
+        if !deleting && !scaling_down && !protected {
             let desired = match view.volumes.access {
                 VolumeAccess::Blocked(ErrorCode::VolumeWriterBusy) => {
                     Some(PermanentConditionType::VolumeWriterBusy)
@@ -692,6 +705,15 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 replica,
                 permit,
             };
+            if view.refresh_service_readiness {
+                self.propose(
+                    store,
+                    Mutation::RefreshServiceReadiness { work: execution },
+                    revision,
+                )
+                .await?;
+                return Ok(ReconcileStep::Progress);
+            }
             let tracked = view.runs.iter().any(|run| run.work == execution);
             let stopped = resource.observed.iter().any(|report| {
                 report.replica == replica
@@ -740,16 +762,37 @@ impl<D: WorkloadDriver> Reconciler<D> {
         });
         if assignment.is_some()
             && (deleting
+                || scaling_down
                 || protected
-                || view
-                    .permit
-                    .is_some_and(|permit| permit.reservation_revision == view.reservation_revision)
+                || view.permit.is_some_and(|permit| {
+                    !view.restart_reserved
+                        && permit.reservation_revision == view.reservation_revision
+                })
                 || !current_reservation
                 || !eligible_role
                 || node.cluster.placement.draining
                 || node.cluster.placement.fenced)
         {
             return self.release(store, workload_id, revision).await;
+        }
+        if scaling_down {
+            // Cleanup and capacity release are independent. The committed span
+            // and its project quota still contract from the highest ordinal.
+            if view.retiring_replica != Some(replica) {
+                return Ok(ReconcileStep::Idle);
+            }
+            return match self
+                .propose(
+                    store,
+                    Mutation::FinishServiceScaleDown { object, replica },
+                    revision,
+                )
+                .await
+            {
+                Ok(_) => Ok(ReconcileStep::Progress),
+                Err(ReconcileError::Rejected(ErrorCode::PermanentBusy)) => Ok(ReconcileStep::Idle),
+                Err(error) => Err(error),
+            };
         }
         if deleting {
             if replica + 1 == resource.spec.replica_count() {
@@ -1111,6 +1154,46 @@ impl<D: WorkloadDriver> Reconciler<D> {
             Applied::Resource(Resource::Permanent(resource)) => Some(resource.as_ref()),
             _ => None,
         };
+        let mut changed = projected.is_some();
+        if runnable && state == (PermanentObservationState::Running { ready: true }) {
+            if let PermanentConfig::Service(service) = &view.resource.spec.workload {
+                if service
+                    .containers
+                    .iter()
+                    .any(|container| container.health_check.is_some())
+                {
+                    if let Ok(Ok(reports)) = tokio::time::timeout(
+                        self.driver_timeout,
+                        self.driver.probe_service(execution, service),
+                    )
+                    .await
+                    {
+                        if reports.len() > service.containers.len() {
+                            return Err(ReconcileError::Rejected(ErrorCode::InvalidRequest));
+                        }
+                        for report in reports {
+                            match self
+                                .propose(
+                                    store,
+                                    Mutation::ReportServiceProbe {
+                                        work: execution,
+                                        report,
+                                    },
+                                    version,
+                                )
+                                .await
+                            {
+                                Ok(Applied::Resource(_)) => changed = true,
+                                Ok(_)
+                                | Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale)) => {
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let stopped = state == PermanentObservationState::Absent
             && projected.is_some_and(|resource| {
                 resource.observed.iter().any(|report| {
@@ -1122,7 +1205,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 journal.held = true;
                 save_journal(&path, &journal)?;
             }
-            return Ok(if projected.is_some() {
+            return Ok(if changed {
                 ReconcileStep::Progress
             } else {
                 held_step(&journal)
@@ -1157,7 +1240,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
             }
         };
         let Some((step, restart_container)) = effect else {
-            return Ok(if projected.is_some() {
+            return Ok(if changed {
                 ReconcileStep::Progress
             } else {
                 ReconcileStep::Idle
@@ -1222,6 +1305,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
             PermanentObservationState::Absent if !uncertain => Some((DriverStep::Create, None)),
             PermanentObservationState::Stopped if !uncertain => Some((DriverStep::Start, None)),
             PermanentObservationState::Exited { container, .. } => {
+                if view.resource.spec.kind() == canaveral_domain::PermanentKind::Service {
+                    return Ok(None);
+                }
                 let Some(exit) = view
                     .runs
                     .iter()

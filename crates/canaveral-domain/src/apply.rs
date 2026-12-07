@@ -43,6 +43,9 @@ pub enum RecordKey {
     VolumeUsage(EphemeralScope),
     VolumeOperationSequence(Uuid),
     PermanentRestart(Object, u16),
+    ServiceReplicaSpan(Object),
+    ServiceHealth(Version),
+    ServiceRestartStreak(Object, u16),
     PermanentProtection(Object),
     PermanentExecutionFence(Version),
     AssignmentRevision(Uuid),
@@ -132,11 +135,15 @@ fn receipt_budget(principal: ReceiptPrincipal, mutation: &Mutation) -> ReceiptBu
         Mutation::AllocateVolume { .. }
         | Mutation::GrantVolumeAttachments { .. }
         | Mutation::RefreshPermanentVolumes { .. } => ReceiptBudget::Scheduler(node),
+        Mutation::ReportServiceProbe { .. } | Mutation::RefreshServiceReadiness { .. } => {
+            ReceiptBudget::Observation(node)
+        }
         Mutation::ReportPermanent { report, .. } if report.state != ReplicaState::Stopped => {
             ReceiptBudget::Observation(node)
         }
         Mutation::ReportPermanent { .. }
         | Mutation::Unassign { .. }
+        | Mutation::FinishServiceScaleDown { .. }
         | Mutation::ConfirmPermanentRemoval { .. }
         | Mutation::FencePermanentExecution { .. }
         | Mutation::UpdatePermanentRun { .. } => ReceiptBudget::Terminal,
@@ -186,6 +193,12 @@ pub enum Record {
     VolumeBytes(u64),
     VolumeObjects(Vec<Object>),
     PermanentRestart(PermanentRestart),
+    ServiceReplicaSpan(u16),
+    ServiceHealth(Box<permanent::service::Health>),
+    ServiceRestartStreak {
+        generation: Version,
+        count: u32,
+    },
     PermanentWork(PermanentWork),
     PermanentProtection(PermanentProtection),
     ExecutionRevision(Version),
@@ -917,7 +930,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         Mutation::UpdatePermanentRun {
             update: PermanentRunUpdate::Observe(_),
             ..
-        }
+        } | Mutation::ReportServiceProbe { .. }
     );
     if access.method.is_some() && operation.is_none() && !observation {
         return Err(ErrorCode::InvalidRequest.into());
@@ -1276,9 +1289,11 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 let Record::PermanentObject(object) = record else {
                     return Err(StoreError::Corrupt.into());
                 };
+                let value = permanent::row(reader, object)?;
                 items.push(PermanentReconcileItem {
                     object,
-                    replicas: permanent::row(reader, object)?.spec.replica_count(),
+                    replicas: value.spec.replica_count(),
+                    retiring: permanent::retiring_replica(reader, object, &value)?,
                 });
                 next_after = Some(index.id);
             }
@@ -1317,6 +1332,12 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             };
             View::PermanentScanAfter(reader.next_object_id(collection, after)?)
         }
+        QueryKind::ServiceEndpoints {
+            object,
+            consumer,
+            after,
+            limit,
+        } => permanent::service::endpoints(reader, identity, object, consumer, after, limit)?,
         QueryKind::PermanentExecution { object, replica } => View::PermanentExecution(Box::new(
             permanent::execution(reader, identity, object, replica)?,
         )),

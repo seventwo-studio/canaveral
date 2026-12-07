@@ -11,7 +11,7 @@ import { rustRuns as vmRuns } from './vm.coverage.mjs';
 
 test('workload driver methods, reconciliation states and limits are derived from Rust', () => {
   const { trait, state, limit } = workloadCapabilities();
-  assert.deepEqual(trait, ['observe', 'create', 'seal_create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
+  assert.deepEqual(trait, ['observe', 'probe_service', 'create', 'seal_create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
   assert.ok(state.includes('OperationStatus.Indeterminate'));
   assert.ok(state.includes('ReconcileStep.Held'));
   assert.ok(state.includes('VolumeOperation.ResolveDetach'));
@@ -19,7 +19,11 @@ test('workload driver methods, reconciliation states and limits are derived from
   assert.ok(state.includes('VolumeEvent.DetachUnknown'));
   assert.ok(state.includes('VolumeEngineState.OwnershipMismatch'));
   assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));
-  assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
+  assert.ok(state.includes('PermanentConditionType.ScalingDown'));
+  assert.ok(limit.includes('MAX_RECONCILE_STEPS_PER_WAKE'));
+  assert.ok(limit.includes('MAX_SERVICE_REPLICAS'));
+  assert.ok(limit.includes('MAX_SERVICE_CONTAINERS'));
+  assert.ok(limit.includes('SERVICE_OBSERVATION_STALE_SECONDS'));
 });
 
 function fixture() {

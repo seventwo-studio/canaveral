@@ -92,10 +92,17 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         SetPermanentProtection { object, .. } => {
             return permanent::internal_path(object, "protection")
         }
+        ReportServiceProbe { work, .. } => return permanent::internal_path(work.object, "probe"),
+        RefreshServiceReadiness { work } => {
+            return permanent::internal_path(work.object, "readiness")
+        }
         UpdatePermanentRun { work, .. } => {
             return permanent::internal_path(work.object, "execution")
         }
         FencePermanentExecution { object, .. } => return permanent::internal_path(object, "fence"),
+        FinishServiceScaleDown { object, .. } => {
+            return permanent::internal_path(object, "finish-scale-down")
+        }
         ConfirmPermanentRemoval { object } => {
             return permanent::internal_path(object, "confirm-removal")
         }
@@ -438,8 +445,11 @@ pub(super) fn prepare(
         | Mutation::PermitPermanentReport { .. }
         | Mutation::ReportPermanent { .. }
         | Mutation::SetPermanentProtection { .. }
+        | Mutation::ReportServiceProbe { .. }
+        | Mutation::RefreshServiceReadiness { .. }
         | Mutation::UpdatePermanentRun { .. }
         | Mutation::FencePermanentExecution { .. }
+        | Mutation::FinishServiceScaleDown { .. }
         | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
             Err(StoreError::Corrupt.into())

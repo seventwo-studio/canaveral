@@ -36,8 +36,9 @@ operator-supplied install media reference. Windows placement requires a
 Linux node that reports KVM, UEFI and vTPM capability. The local inventory
 leaves firmware and TPM capability unset until a driver can report them.
 
-A service has one to eight containers and up to 32 whole replicas. Container
-names, named TCP ports and port numbers are unique within the service.
+A service has one to eight containers and one to 32 whole replicas.
+Zero replicas returns `invalid_request`. Container names, named TCP ports
+and port numbers are unique within the service.
 Health-check intervals and timeouts are durations in seconds. A route
 has one HTTPS hostname or TCP port, one backend (a service's named port or
 an ephemeral request's numbered port) and one audience (public, project
@@ -120,10 +121,13 @@ make the permit a prerequisite to execution, including ingress, and must
 prove stop or fencing before releasing a reservation. Routine observations
 have their own five-minute receipt budget. Terminal commands for stops,
 fencing, unassignment and removal use the same replay window with no
-receipt quota. Operation identity is independent of receipt accounting. Same-shape
-scale-up needs no stop. Scale-down clears the removed slots and their
-observations after evidence. Placement shape edits require the old slots to
-be clear. Above-limit components may stay flat or shrink, and new replicas
+receipt quota. Operation identity is independent of receipt accounting. A replica-count-only edit keeps the execution generation and grants for
+retained slots. Scale-up adds ordinals and checks quota and placement.
+Scale-down commits the lower desired count and retires the highest removed
+ordinal first. It keeps charges and evidence until that ordinal is cleaned
+and unassigned. The `scaling_down` condition persists until the last removal.
+Growth and shape edits wait for pending retirement. Placement shape edits
+require the old slots to be clear. Above-limit components may stay flat or shrink, and new replicas
 must fit current policy. The reconciler must couple assignment, permit and
 generation to its supervised execution, and release the ledger only after
 verified stop or fencing. It must keep capacity while a run is uncertain.
@@ -138,10 +142,11 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 26 and Raft format 23. Open refuses
+The store uses schema and state format 27 and Raft format 24. Open refuses
 earlier stores before replay. Snapshots include intent, observations, report
 permits, execution runs and restart deadlines, quota totals, live-list indexes
-and final tombstones.
+and final tombstones. This format also includes incomplete service retirements,
+per-permit probe watermarks and per-slot restart counters.
 
 Conditions are objects with a type, stable reason code, and optional message
 and choices. Reconcilers can supply detail as they learn more.
@@ -174,9 +179,15 @@ the reservation transaction and records the target incarnation. The
 reservation slot is stable across process restarts and desired revisions.
 The permit ID identifies one execution of that slot. A new desired
 generation retires the old local execution before placing its successor.
-The existing scale-down precondition requires the removed slots to stop and
-be unassigned before the conditional edit can commit. The local drain can
-stop those slots before retrying the edit.
+A service count edit preserves the generation and the permits of retained
+ordinals. Scale-up admits each new slot against the ledger. Scale-down
+withdraws and visits every removed ordinal. A hold in one slot leaves the
+others free to stop, detach their volumes and release their node
+reservations. The committed replica span and project quota contract from
+highest ordinal to lowest, after each slot has proved cleanup and released
+its reservation. Retained replicas keep running. The service reports
+`replica_retirement_pending` and refuses scale-up until the trailing slots
+finish retiring.
 
 The host journals its pending operation and commits the first dispatch ID
 before calling the driver. A fresh permit can create when the engine reports
@@ -215,7 +226,9 @@ exit observation and waits an exponential backoff of up to 64 seconds plus
 the ten-second issuer margin.
 
 `serve_with_workloads` runs the injected driver and control API in one
-process. The embedding daemon drives the existing committed logical clock.
+process. It refuses to start when the store cannot advance the committed
+logical clock, including stores with multiple voters. The embedding daemon
+drives that clock for a standalone control voter.
 The standard binary has no registered engine in this package. VM
 adapters need generation-scoped engine ownership, idempotent operations and
 authoritative stop and cleanup evidence. Container adapters need the same
@@ -304,3 +317,93 @@ be retried. Start acknowledges dispatch before guest boot. Running and
 paused guests have separate readiness observations. Require positive
 generation-matched stop and scoped cleanup evidence. `NotOwned`, a missing
 PID and an uncertain Apple helper exit require further evidence.
+
+### Service readiness and endpoints
+
+D36 makes a service replica the unit of placement and lifecycle. D37
+withdraws traffic on health failure while the execution and reservation
+stay in place. The lead's reading uses `always`, `on_failure` and `never` for
+a container's confirmed exit. The whole replica is stopped and cleaned
+before an allowed restart uses a fresh permit on the same live reservation.
+Restart deadlines are 2, 4, 8, 16, 32 and 64 seconds apart, capped at 64
+seconds across confirmed exits at the same slot and generation, before the ten-second
+issuer margin. A lifecycle
+generation change or retirement resets this count. Restart deadlines use
+committed logical time.
+An absence without matching exit evidence keeps `exit_evidence_missing`.
+The lead's placement reading keeps deterministic placement with explicit
+exclusions. Automatic spread, rollouts and autoscaling remain separate.
+
+The adapter observes all members of the replica. It reports a whole-replica
+running sample only when that state is established. It schedules configured
+checks independently, with the declared interval and timeout, and returns
+at most one new result per configured container in a `probe_service` call,
+up to eight results. The control report is
+`ReportServiceProbe { work, report: { version: 1, container, sequence, passed } }`.
+Container ordinals refer to the granted spec. Each container sequence
+increases within the exact execution and survives adapter restart. A failed
+or timed-out probe is a failed result. Samples for earlier permits and
+duplicates at or below the sequence watermark leave current readiness unchanged.
+Each container can advance its report once per committed second for its
+current execution, including when observation receipts are exhausted. A
+frozen clock permits at most one accepted report per container and
+execution at that second. Lifecycle changes preserve the pacing watermark.
+A service without probes still requires a fresh running observation.
+
+Readiness needs a fresh running sample and all configured probes ready.
+The implementation default is two consecutive passes to recover readiness.
+The configured failure threshold counts consecutive failures. A running
+sample has a nominal lifetime of 15 seconds. An individual probe has a nominal
+lifetime of three intervals plus its timeout. Both are measured from commit
+with the ten-second issuer margin. Expired samples withdraw
+endpoints immediately and reconciliation refreshes the resource status.
+Probe failures and expiry leave lifecycle effects unchanged.
+
+| Committed evidence or intent | Replica transition | Traffic and accounting |
+| --- | --- | --- |
+| Desired slot fits one node | Reserve for all containers, grant a permit, track it and mark the first dispatch before calling the driver | Charge the whole replica. Publish no endpoints until ready. |
+| Fresh running sample and all configured probes ready | Ready for the exact permit | Publish eligible endpoints. Keep the reservation. |
+| Probe failure threshold reached, evidence expired, or volume access uncertain | Withdraw endpoints and refresh readiness when needed | No restart from health evidence. Keep the reservation. |
+| Confirmed container exit | Apply the container's restart policy. When allowed, retire and clean the whole execution before a fresh permit after backoff. | Withdraw traffic. An allowed service restart can reuse the allocation. |
+| Removed ordinal or deleted intent | Retire the permit, stop and destroy its execution, then detach its volumes | Withdraw traffic immediately. Release node capacity after cleanup and release removed-ordinal quota from highest to lowest. |
+| Execution or cleanup outcome uncertain | Hold that execution pending definite evidence | Withdraw traffic, retain charges and continue reconciling other slots. |
+
+`ServiceEndpoints { object, consumer, after, limit }` is a linearizable
+internal query. Control nodes can request a service. Other active hosts
+supply an exact runnable consumer execution in the same project. Its page
+returns `revision`, committed `clock`, endpoint items and `nextAfter`.
+It returns `service_clock_unavailable` (503) when the store cannot advance its
+committed clock. The cursor is the pair of replica ordinal and port number.
+A page scan uses the same revision and clock across pages. Each row has the
+service ID, stable service and replica names derived from that ID and ordinal, the declared
+port name and number, the stable assignment ID, and the exact execution
+including node incarnation and reservation revision. Service IDs and derived
+names are unique within each project. Networks and ingress key by project
+and name. Each row also carries `validUntil`, the earliest logical expiry
+of its running sample and all configured probes. A heartbeat or probe
+that changes endpoint readiness or the deadline publishes a service upsert.
+That advances the resource version and the endpoint page revision.
+A committed fence or retirement that withdraws an endpoint also advances it.
+
+Consumers must re-read on revision or clock changes. For cached traffic
+decisions, start with `validUntil - clock` at the read. Subtract one second
+for clock granularity. Also subtract the ten-second issuer margin and bounds for delayed clock ticks,
+sampling through commit, and reading through applying the endpoint page.
+Freshness starts at commit time, so report delivery delay adds to the age
+of the evidence.
+Expire the result with a monotonic timer even if no watch event arrives.
+Withdraw traffic when the margin consumes the remaining lifetime, when
+the delay cannot be bounded, or when the clock is unavailable.
+
+Map each daemon operation ID to one increasing local engine ID in a
+durable adapter mapping. Repeat only the same ID with the same execution
+and payload. The committed first Create marker permits same-ID recovery
+while the execution and its prerequisites are current. On retired grants,
+seal an exact undelivered Create and prove absence before releasing it.
+A partial dispatch stays held until the engine can account for the whole
+replica. Seal a local engine receipt prefix after reconciling its replies.
+The engine must never restart an individual component on its own.
+
+A service with any writable volume reference accepts a single desired
+replica. The stable refusal is `volume_writer_busy`. Actual volume
+attachment remains a prerequisite to replica dispatch.

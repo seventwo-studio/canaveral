@@ -105,10 +105,13 @@ export function workloadCapabilities() {
     [`${daemon}/workload_host.rs`, ['DriverState', 'DriverStep', 'OperationStatus']],
     [`${daemon}/reconcile.rs`, ['ReconcileStep']],
     [`${domain}/storage.rs`, ['VolumeCondition', 'VolumeEvent', 'VolumeEngineState', 'VolumeOperation', 'VolumeExposure', 'VolumeRefusal', 'VolumeRecoveryAction']],
-    [`${domain}/permanent.rs`, ['PermanentProtection', 'PermanentHold', 'PermanentResolution', 'PermanentRunUpdate', 'PermanentObservationState']],
+    [`${domain}/permanent.rs`, ['PermanentProtection', 'PermanentHold', 'PermanentResolution', 'PermanentRunUpdate', 'PermanentObservationState', 'PermanentConditionType']],
   ];
   return {
-    limit: [...read(`${daemon}/reconcile.rs`).matchAll(/^pub const (MAX_\w+):/gm)].map(match => match[1]),
+    limit: [
+      ...[...read(`${daemon}/reconcile.rs`).matchAll(/^pub const (MAX_\w+):/gm)].map(match => match[1]),
+      ...[...read(`${domain}/permanent.rs`).matchAll(/^pub const (MAX_SERVICE_\w+|SERVICE_OBSERVATION_STALE_SECONDS):/gm)].map(match => match[1]),
+    ],
     state: sources.flatMap(([file, declarations]) => declarations.flatMap(name =>
       rustMembers(file, `pub enum ${name}`, variants).map(member => `${name}.${member}`))),
     trait: rustMembers(`${daemon}/workload_host.rs`, 'pub trait WorkloadDriver\\b', /^    (?:async )?fn (\w+)\b/gm)

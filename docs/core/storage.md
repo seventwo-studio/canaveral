@@ -132,6 +132,9 @@ the same epoch and invalidates earlier Attach replay, while detached
 metadata operations continue using that epoch. Deleted IDs remain retired
 across inventory changes, node incarnation changes and snapshots.
 
+Volume attachment exposure, dispatch proofs and engine floor records first used
+SQLite schema and state format 20 and Raft format 17.
+
 ## Operator recovery
 
 The operator can read `GET …/volumes/{resourceId}/recovery` or
@@ -147,8 +150,8 @@ quota charge until a tenant finishes deleting the volume. A stale copy
 cannot receive reports from the former or replacement incarnation.
 
 Recovery audit records, terminal report reasons, dispatch sizes and
-the updated engine floor records use SQLite schema and state format 26
-and Raft format 23.
+the updated engine floor records use SQLite schema and state format 27
+and Raft format 24.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and

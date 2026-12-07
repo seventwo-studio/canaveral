@@ -1,9 +1,9 @@
 use super::*;
 use canaveral_domain::{
-    testing::store_conformance_at_with_clock, Actor, CredentialKind, Fingerprint, HostPlatform,
-    Installation, KeyAction, NodeInventory, Operation, PasswordHash, ProjectScope, QueryKind,
-    Reader, ReceiptKey, ReceiptPrincipal, Record, RecordKey, Resource, SetupGrant, Subject,
-    Verifier, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    testing::store_conformance_at_with_clock, Actor, Collection, CredentialKind, Fingerprint,
+    HostPlatform, Installation, KeyAction, NodeInventory, Object, Operation, PasswordHash,
+    PermanentKind, ProjectScope, QueryKind, Reader, ReceiptKey, ReceiptPrincipal, Record,
+    RecordKey, Resource, SetupGrant, Subject, Verifier, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use futures_util::{stream, StreamExt};
 use records::Rows;
@@ -459,6 +459,7 @@ async fn foreign_or_newer_store_refused() {
         (23, 20),
         (24, 21),
         (25, 22),
+        (26, 23),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
@@ -2195,13 +2196,13 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 26 is newer than supported schema 2"
+        "store schema 27 is newer than supported schema 2"
     );
-    for supported in [21, 22, 23, 24, 25] {
+    for supported in [21, 22, 23, 24, 25, 26] {
         assert_eq!(
             database::require_supported_schema(version, supported).unwrap_err(),
             OpenError::NewerSchema {
-                found: 26,
+                found: 27,
                 supported
             }
         );
@@ -3271,7 +3272,12 @@ async fn formats_refuse_both_format_seven_layouts_before_replay() {
         (20, 17, true),
         (21, 17, true),
         (21, 18, true),
+        (22, 19, true),
+        (23, 20, true),
+        (24, 21, true),
         (25, 22, true),
+        (26, 23, true),
+        (22, 18, true),
         (15, 11, true),
     ] {
         let directory = tempdir().unwrap();
@@ -3377,6 +3383,29 @@ async fn ordinary_clock_proposals_are_standalone_only() {
     .unwrap();
     bootstrap(&replica).await;
     assert!(!replica.ephemeral_clock_available().await.unwrap());
+    let endpoints = replica
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::ServiceEndpoints {
+                object: Object {
+                    id: Uuid::nil(),
+                    collection: Collection::Permanent {
+                        project: ProjectScope {
+                            organisation_id: Uuid::nil(),
+                            project_id: Uuid::nil(),
+                        },
+                        resource_kind: PermanentKind::Service,
+                    },
+                },
+                consumer: None,
+                after: None,
+                limit: 1,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(endpoints.unwrap_err(), ErrorCode::ServiceClockUnavailable);
     let before = replica.health().await.unwrap().last_applied;
     assert_eq!(
         replica.propose(tick.clone()).await.unwrap(),

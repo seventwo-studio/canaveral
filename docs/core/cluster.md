@@ -227,12 +227,12 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 26, and Raft format is 23.
+version 1. SQLite schema and state format are both 27, and Raft format is 24.
 The merged tree combines permanent resources, volumes, the ephemeral queue
 and committed clock with the protected execution ledger, keyed renewal
-confirmations and loss-prefix holds.
-Replication uses snapshot magic `CNVSNP18`, frame magic `CNVG` and TLS ALPN
-`canaveral-store/16`.
+confirmations, loss-prefix holds and service replica health and retirement.
+Replication uses snapshot magic `CNVSNP19`, frame magic `CNVH` and TLS ALPN
+`canaveral-store/17`.
 
 Predecessor identities require fresh state and a uniform protocol across
 the cluster:
@@ -241,9 +241,11 @@ the cluster:
 | --- | --- | --- | --- | --- |
 | Permanent resources, reconciliation and volumes | 21 / 18 | `CNVSNP03` | `CNV1` | `canaveral-store/1` |
 | Queue join with protected executions and its single-voter clock | 22 / 19 | `CNVSNP14` | `CNVC` | `canaveral-store/12` |
+| Service replicas and volumes | 22 / 19 | `CNVSNP03` | `CNV1` | `canaveral-store/1` |
 | Renewal with protected executions and keyed receipts | 23 / 20 | `CNVSNP15` | `CNVD` | `canaveral-store/13` |
 | Renewal with loss-prefix holds and snapshot boundary identities | 24 / 21 | `CNVSNP16` | `CNVE` | `canaveral-store/14` |
 | Joined queue and renewal with loss-prefix holds | 25 / 22 | `CNVSNP17` | `CNVF` | `canaveral-store/15` |
+| Joined permanent resources, volumes, queue and renewal | 26 / 23 | `CNVSNP18` | `CNVG` | `canaveral-store/16` |
 
 Earlier permanent-line prototypes at 11 / 8, 12 / 9, 13 / 10, 14 / 11,
 15 / 12, 16 / 13, 17 / 14, 19 / 16 and 20 / 17 shared the original
@@ -266,7 +268,8 @@ The committed clock advances on a standalone store or under a proven,
 stable single voter. A healthy multi-voter cluster can serve quorum reads
 and ordinary writes, but it does not expire sessions, setup credentials,
 join tokens or receipts. Queue operations that need a ticking clock return
-`ephemeral_clock_unavailable`.
+`ephemeral_clock_unavailable`. Service endpoints refuse with
+`service_clock_unavailable`.
 For development, use a fresh state directory.
 
 ### Replicated control constraints

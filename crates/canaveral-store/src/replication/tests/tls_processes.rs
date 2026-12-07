@@ -813,7 +813,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/16".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/17".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -966,8 +966,10 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
     let listener = TlsTransport::bind("127.0.0.1:0".parse().unwrap(), ca.clone(), vec![leaf], key)
         .await
         .unwrap();
-    for alpn in [
-        b"canaveral-store/1".as_slice(),
+    let predecessors: &[&[u8]] = &[
+        b"canaveral-store/1",
+        b"canaveral-store/2",
+        b"canaveral-store/3",
         b"canaveral-store/4",
         b"canaveral-store/5",
         b"canaveral-store/6",
@@ -980,7 +982,9 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
         b"canaveral-store/13",
         b"canaveral-store/14",
         b"canaveral-store/15",
-    ] {
+        b"canaveral-store/16",
+    ];
+    for &alpn in predecessors {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
         let mut old =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -1018,13 +1022,7 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
     }
 
     // Each predecessor advertises its own ALPN on its listening socket.
-    for alpn in [
-        b"canaveral-store/1".as_slice(),
-        b"canaveral-store/12",
-        b"canaveral-store/13",
-        b"canaveral-store/14",
-        b"canaveral-store/15",
-    ] {
+    for &alpn in predecessors {
         let (leaf, key) = certificate(&fixture.issuer, own);
         let mut old =
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))

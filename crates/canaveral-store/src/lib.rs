@@ -12,7 +12,7 @@ mod tests;
 
 use canaveral_domain::{
     read_view, scan_changes, Actor, Applied, Batch, Command, Cursor, ErrorCode, Mutation, Outcome,
-    Query, ReadResult, Scope, StorageResult, Store, StoreError, Versioned, View,
+    Query, QueryKind, ReadResult, Scope, StorageResult, Store, StoreError, Versioned, View,
 };
 use database::{Database, OpenMode};
 use std::{fmt, path::Path, sync::Arc, time::Duration};
@@ -641,6 +641,11 @@ impl Store for SqliteStore {
     }
 
     async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        if matches!(query.kind, QueryKind::ServiceEndpoints { .. })
+            && !self.ephemeral_clock_available().await?
+        {
+            return Ok(Err(ErrorCode::ServiceClockUnavailable));
+        }
         self.barrier().await?;
         self.database
             .snapshot(move |rows| read_view(rows, query))
