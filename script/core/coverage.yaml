@@ -221,7 +221,7 @@ coverage:
       - feature:container-attached-oci-annotation
     checks:
       - job: core/container
-        tests: [canaveral_container::native::oci::tests::attached_annotation_keeps_legacy_oci_ownership]
+        tests: [canaveral_container::oci::tests::attached_annotation_keeps_legacy_oci_ownership]
   - capabilities:
       - container-operation:Runtime.prove_unreleased
     checks:
