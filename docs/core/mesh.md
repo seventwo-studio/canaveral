@@ -358,6 +358,15 @@ the host stack from accepting packets directly on that segment. Only the
 network administrator may change the managed topology, qdiscs or programs.
 [Linux veth implementation](https://github.com/torvalds/linux/blob/v6.12/drivers/net/veth.c)
 
+On separate hosts, the outside uplink can be one end of a new routed veth.
+Its peer stays in the original host namespace. The original interface
+and its management addresses stay there as well. The WireGuard endpoint
+is a dedicated address on the inside bridge. Host routes carry it across
+the veth and carry each remote endpoint through an existing on-link next
+hop. The worker attaches the outside bridge's local ingress deny hook
+before it brings the gate pair up. See the operator procedure in the
+[daemon README](../../crates/canaverald/README.md#provision-a-routed-namespace-on-each-linux-host).
+
 This placement uses TCX at egress before the veth qdisc and at peer ingress
 after that queue. Egress records the active grant generation. Peer ingress
 checks it again against the kernel map and checks the boot-time deadline.

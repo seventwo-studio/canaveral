@@ -17,6 +17,11 @@ scratch=$(mktemp -d)
 pins="$scratch/bpffs"
 a="cnv-daemon-a-$$"
 b="cnv-daemon-b-$$"
+host_a="cnv-host-a-$$"
+host_b="cnv-host-b-$$"
+router="cnv-router-$$"
+provision="$(dirname "$0")/provision_mesh_linux.sh"
+topology_a=false topology_b=false
 pids=()
 cleanup() {
   local result=$?
@@ -30,8 +35,13 @@ cleanup() {
       fi
     done
   fi
-  ip netns del "$a" 2>/dev/null || true
-  ip netns del "$b" 2>/dev/null || true
+  if [[ $topology_a == true ]]; then
+    prepare_topology teardown "$host_a" "$a" "$control_node" 1 2 192.0.2.2 || { ip netns del "$a"; result=1; }
+  fi
+  if [[ $topology_b == true ]]; then
+    prepare_topology teardown "$host_b" "$b" "$member_node" 2 1 192.0.2.6 || { ip netns del "$b"; result=1; }
+  fi
+  for ns in "$host_a" "$host_b" "$router"; do ip netns del "$ns" 2>/dev/null || true; done
   if mountpoint -q "$pins"; then umount "$pins" || result=1; fi
   rm -rf "$scratch"
   exit "$result"
@@ -104,25 +114,46 @@ jq -er .joinString "$scratch/offer.json" >"$scratch/offer"
 installation=$(jq -er .installationId "$scratch/member")
 member_node=$(jq -er .nodeId "$scratch/member")
 
-ip netns add "$a"
-ip netns add "$b"
-ip -n "$a" link add uplink type veth peer name uplink netns "$b"
-topology() {
-  local ns=$1 id=$2 number=$3 owner="canaveral/$installation/$2"
-  ip -n "$ns" link add mesh-lan type bridge
-  ip -n "$ns" link add mesh-wan type bridge
-  ip -n "$ns" link add g-in type veth peer name g-out
-  ip -n "$ns" link set g-in master mesh-lan
-  ip -n "$ns" link set g-out master mesh-wan
-  ip -n "$ns" link set uplink master mesh-wan
-  for device in mesh-lan mesh-wan g-in g-out uplink; do ip -n "$ns" link set "$device" alias "$owner"; done
-  for device in mesh-wan g-in g-out uplink; do ip -n "$ns" link set "$device" addrgenmode none; done
-  ip -n "$ns" addr add "198.18.124.$number/24" dev mesh-lan
-  for device in lo mesh-lan mesh-wan uplink; do ip -n "$ns" link set "$device" up; done
-  [[ -n $id ]]
+for ns in "$host_a" "$router" "$host_b"; do
+  ip netns add "$ns"
+  ip netns exec "$ns" sysctl -qw net.ipv4.ip_forward=1
+  ip -n "$ns" link set lo up
+done
+ip -n "$host_a" link add lab0 type veth peer name lan-a netns "$router"
+ip -n "$host_b" link add lab0 type veth peer name lan-b netns "$router"
+ip -n "$host_a" addr add 192.0.2.1/30 dev lab0
+ip -n "$host_b" addr add 192.0.2.5/30 dev lab0
+ip -n "$router" addr add 192.0.2.2/30 dev lan-a
+ip -n "$router" addr add 192.0.2.6/30 dev lan-b
+ip -n "$host_a" link set lab0 up
+ip -n "$host_b" link set lab0 up
+ip -n "$router" link set lan-a up
+ip -n "$router" link set lan-b up
+ip -n "$router" route add 198.18.124.1/32 via 192.0.2.1
+ip -n "$router" route add 198.18.124.2/32 via 192.0.2.5
+
+prepare_topology() {
+  local mode=$1 host=$2 namespace=$3 id=$4 number=$5 peer=$6 next_hop=$7
+  # Enter only the network namespace. The provisioner publishes its
+  # named mesh namespace in this fixture's shared mount namespace.
+  nsenter --net="/run/netns/$host" bash "$provision" "$mode" --namespace "$namespace" --host-link cnvhost0 \
+    --installation "$installation" --node "$id" --gateway 169.254.241.1 \
+    --endpoint "198.18.124.$number" --peer "198.18.124.$peer=$next_hop"
 }
-topology "$a" "$control_node" 1
-topology "$b" "$member_node" 2
+
+management_route() {
+  ip -n "$1" -j -4 route get "$2" | jq -e '[.[] | {dev, prefsrc, gateway}]'
+}
+old_a=$(management_route "$host_a" 192.0.2.2)
+old_b=$(management_route "$host_b" 192.0.2.6)
+prepare_topology prepare "$host_a" "$a" "$control_node" 1 2 192.0.2.2
+topology_a=true
+prepare_topology prepare "$host_b" "$b" "$member_node" 2 1 192.0.2.6
+topology_b=true
+prepare_topology prepare "$host_a" "$a" "$control_node" 1 2 192.0.2.2
+[[ $(management_route "$host_a" 192.0.2.2) == "$old_a" ]]
+[[ $(management_route "$host_b" 192.0.2.6) == "$old_b" ]]
+echo 'ASSERT ACTUAL_DAEMON_MESH_ROUTED_PROVISION'
 start_worker() {
   local ns=$1 directory=$2
   mkdir "$directory/adapter"
@@ -187,3 +218,15 @@ if ping_peer "$a" "$b_overlay"; then
   exit 1
 fi
 echo 'ASSERT ACTUAL_DAEMON_MESH_REVOCATION'
+
+for pid in "${pids[@]}"; do kill -KILL "$pid" 2>/dev/null || true; done
+for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+pids=()
+prepare_topology teardown "$host_a" "$a" "$control_node" 1 2 192.0.2.2
+topology_a=false
+prepare_topology teardown "$host_b" "$b" "$member_node" 2 1 192.0.2.6
+topology_b=false
+prepare_topology teardown "$host_a" "$a" "$control_node" 1 2 192.0.2.2
+[[ $(management_route "$host_a" 192.0.2.2) == "$old_a" ]]
+[[ $(management_route "$host_b" 192.0.2.6) == "$old_b" ]]
+echo 'ASSERT ACTUAL_DAEMON_MESH_ROUTED_TEARDOWN'

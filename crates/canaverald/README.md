@@ -439,6 +439,97 @@ Provisioning uses `ip` and `mount` with the corresponding system privileges.
 The worker configures WireGuard through netlink. Start the regular daemon in the
 authority namespace so enrolment and renewal remain reachable during fencing.
 
+#### Provision a routed namespace on each Linux host
+
+Keep the existing interface, addresses and default route in the host
+namespace. The daemon, its enrolment and Raft listeners, and SSH stay
+there. A newly created veth connects the host to the mesh namespace's
+outside bridge. That bridge carries no IP address. The worker attaches
+the permanent local-ingress deny hook before raising the gate veth pair.
+The routed WireGuard address lives on the inside bridge. Advertise the
+dedicated address and port.
+
+The three-guest example assumes the management addresses are on-link.
+Use the guests' actual management IPs for the three `LAN` values. Reserve
+`198.18.124.1` through `198.18.124.3` for the isolated lab and
+`169.254.241.1` for the local transit gateway on each host. On a routed
+deployment, reserve routable endpoint addresses and pass an existing
+on-link router as the next hop where needed. That router needs reciprocal
+host routes to the three endpoint addresses.
+
+The host needs IPv4 forwarding and a firewall that permits forwarding
+WireGuard UDP 51820 between the reserved endpoints. Check these under
+the host's existing network policy. The script leaves sysctls and the
+firewall as configured.
+
+~~~bash
+# Use 1 for the control, 2 and 3 for the joined hosts.
+THIS=1
+LAN=(unused 192.0.2.11 192.0.2.12 192.0.2.13)
+: "${INSTALLATION:?set the installation UUID}"
+: "${NODE:?set this node UUID}"
+: "${STATE:?set the existing daemon state directory}"
+: "${RUNTIME:?set the existing daemon runtime directory}"
+
+endpoint="198.18.124.$THIS"
+provision=(
+  --namespace cnv-mesh --host-link cnv-mesh-host
+  --installation "$INSTALLATION" --node "$NODE"
+  --endpoint "$endpoint" --gateway 169.254.241.1
+)
+for peer in 1 2 3; do
+  if [[ $peer != "$THIS" ]]; then
+    provision+=(--peer "198.18.124.$peer=${LAN[$peer]}")
+  fi
+done
+sudo bash script/provision_mesh_linux.sh prepare --dry-run "${provision[@]}"
+sudo bash script/provision_mesh_linux.sh prepare "${provision[@]}"
+~~~
+
+Use the installation and node UUIDs from the enrolment output or operator
+node list. The provisioner adds only mesh-specific /32s outside existing
+non-default routes and active socket peers. A rerun verifies ownership and
+the host routes before returning. It refuses to use an existing namespace
+or host link without a matching ownership marker.
+
+For a lab where the daemons run as root, run the following in a separate
+session on each guest. For a service-account daemon, run the worker under
+that same UID with the mesh capabilities and private paths described above.
+
+~~~bash
+sudo install -d -m 0700 "$STATE/mesh-adapter" "$RUNTIME/mesh-bpffs"
+mountpoint -q "$RUNTIME/mesh-bpffs" ||
+  sudo mount -t bpf -o mode=0700 bpf "$RUNTIME/mesh-bpffs"
+sudo ip netns exec cnv-mesh canaverald mesh-worker \
+  --socket "$RUNTIME/mesh.sock" --bpffs "$RUNTIME/mesh-bpffs" \
+  --adapter-runtime "$STATE/mesh-adapter" \
+  --inside g-in --outside g-out --underlay mesh-lan
+~~~
+
+Start or restart the existing daemon in the host namespace with its
+usual arguments plus `--mesh-advertise "$endpoint:51820"`. Use the same
+API, Raft and enrolment addresses. Inspect each host with
+`canaverald --output json status --local --state-dir "$STATE" --runtime-dir "$RUNTIME"`.
+Wait for the gate to open and both other members to show
+`directPathVerified: true`. Test overlay traffic with
+`sudo ip netns exec cnv-mesh ping -6 PEER_OVERLAY_ADDRESS`, using the
+peer address from local status.
+
+To remove the topology, stop the worker and any other process inside
+`cnv-mesh`, then run on the same host.
+
+~~~bash
+sudo bash script/provision_mesh_linux.sh teardown "${provision[@]}"
+sudo umount "$RUNTIME/mesh-bpffs"
+~~~
+
+Keep the node's state and mesh journal across a topology teardown or a
+reboot. Provision the same topology again before restarting the worker.
+This provisioning is an operator step. The daemon configures WireGuard
+and attaches its hooks after the network namespace exists. Managed
+installation of the namespace, routes, firewall and worker lifecycle
+still needs service and installer wiring.
+
 The private key lives in the node's mode-0600 `mesh-key.json`. Enrol again
 with a new state directory for a new incarnation. To rotate the current
 incarnation's WireGuard key, stop its daemon and run

@@ -127,3 +127,98 @@ test('failure footer identifies the assertion command status and stderr', () => 
     '',
   ].join('\n'));
 });
+
+function provisioning({ mode = 'prepare', probe = 'ready', args = [] } = {}) {
+  const values = [
+    '--namespace', 'cnv-fixture-ns', '--host-link', 'cnv-fixt-host',
+    '--installation', '00000000-0000-0000-0000-000000000001',
+    '--node', '00000000-0000-0000-0000-000000000002',
+    '--endpoint', '198.18.124.1', '--gateway', '169.254.241.1',
+    '--peer', '198.18.124.2=192.0.2.2',
+    ...args,
+  ];
+  return spawnSync('bash', ['-c', String.raw`
+    ip() {
+      case "$*" in
+        'netns list') if [[ $PROBE == namespace ]]; then printf '%s\n' cnv-fixture-ns; fi ;;
+        '-j link show')
+          if [[ $PROBE == link ]]; then printf '%s\n' '[{"ifname":"cnv-fixt-host"}]'
+          else printf '%s\n' '[{"ifname":"eth0"}]'; fi ;;
+        '-j -4 route show table all')
+          case "$PROBE" in
+            endpoint) printf '%s\n' '[{"dst":"198.18.124.1","dev":"eth0"}]' ;;
+            connected) printf '%s\n' '[{"dst":"198.18.124.0/24","dev":"eth0"}]' ;;
+            *) printf '%s\n' '[{"dst":"default","dev":"eth0"},{"dst":"192.0.2.0/24","dev":"eth0"}]' ;;
+          esac ;;
+        '-j -4 route get 192.0.2.2')
+          if [[ $PROBE == indirect ]]; then printf '%s\n' '[{"dev":"eth0","gateway":"192.0.2.10"}]'
+          else printf '%s\n' '[{"dev":"eth0","prefsrc":"192.0.2.1"}]'; fi ;;
+        *) printf 'Unexpected IP command: %s\n' "$*" >&2; return 66 ;;
+      esac
+    }
+    ss() {
+      if [[ $PROBE == socket ]]; then
+        printf '%s\n' 'tcp ESTAB 0 0 [::ffff:192.0.2.1]:22 [::ffff:198.18.124.2]:41962'
+      fi
+    }
+    sysctl() {
+      if [[ $PROBE == disabled ]]; then echo 0; else echo 1; fi
+    }
+    export -f ip ss sysctl
+    exec bash script/provision_mesh_linux.sh "$@"
+  `, 'fixture', mode, '--dry-run', ...values], {
+    cwd: fileURLToPath(new URL('../..', import.meta.url)),
+    encoding: 'utf8',
+    env: { ...process.env, PROBE: probe },
+    timeout: 5000,
+  });
+}
+
+test('mesh provisioning dry run plans only owned links and exact routes', () => {
+  const dryRun = provisioning();
+  assert.ifError(dryRun.error);
+  assert.equal(dryRun.status, 0, dryRun.stderr);
+  assert.match(dryRun.stdout, /link add cnv-fixt-host type veth peer name uplink netns cnv-fixture-ns/);
+  assert.match(dryRun.stdout, /route add 198\.18\.124\.2\/32 via 192\.0\.2\.2 proto 99/);
+  assert.match(dryRun.stdout, /route add 198\.18\.124\.2\/32 via 169\.254\.241\.1 dev mesh-lan src 198\.18\.124\.1/);
+  assert.doesNotMatch(dryRun.stdout, /link set (eth0|g-in up|g-out up)|route (replace|del|flush)|sysctl/);
+  assert.equal(provisioning({mode: 'teardown'}).stdout, 'mesh topology is already absent\n');
+});
+
+test('mesh provisioning rejects malformed and overlapping arguments', () => {
+  for (const [args, expected] of [
+    [['--bogus'], /unknown option/],
+    [['--namespace', 'repeated'], /repeated --namespace/],
+    [['--peer', '127.0.0.1=192.0.2.3'], /canonical unicast/],
+    [['--peer', '198.18.124.02=192.0.2.3'], /canonical unicast/],
+    [['--peer', '198.18.124.2=192.0.2.3'], /duplicate/],
+    [['--peer', '198.18.124.1=192.0.2.3'], /overlaps/],
+  ]) {
+    const result = provisioning({ args });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, expected);
+    assert.doesNotMatch(result.stdout, /ip (netns|link|route)/);
+  }
+});
+
+test('mesh provisioning refuses to replace management routes or foreign devices', () => {
+  for (const [probe, expected] of [
+    ['endpoint', /overlaps the existing host route/],
+    ['connected', /overlaps the existing host route/],
+    ['socket', /is in use by a host socket/],
+    ['disabled', /forwarding must already be enabled/],
+    ['indirect', /is not directly reachable/],
+    ['namespace', /namespace exists without an ownership marker/],
+    ['link', /host link already exists without an ownership marker/],
+  ]) {
+    const result = provisioning({ probe });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, expected);
+    assert.doesNotMatch(result.stdout, /ip (netns|link|route)/);
+  }
+  const teardown = provisioning({ mode: 'teardown', probe: 'namespace' });
+  assert.equal(teardown.status, 1);
+  assert.match(teardown.stderr, /namespace exists without an ownership marker/);
+});
