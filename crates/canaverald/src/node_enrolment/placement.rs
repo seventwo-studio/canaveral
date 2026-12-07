@@ -175,7 +175,10 @@ impl Member {
             },
             probe.clone(),
         )
-        .await?;
+        .await
+        .inspect_err(|error| {
+            tracing::debug!(request = "poll", path = "placement_v1/poll", %error, "dispatch poll failed");
+        })?;
         let Reply::Dispatch {
             nonce: echoed,
             controller,
@@ -297,12 +300,49 @@ where
     Fut: Future<Output = Result<Reply, Failure>>,
 {
     let nonce = Uuid::new_v4();
-    match exchange(Request::Report { nonce, progress }, probe.clone()).await? {
+    let reply = exchange(Request::Report { nonce, progress }, probe.clone())
+        .await
+        .inspect_err(|error| {
+            let field = match (&progress.result, error) {
+                (RemoteResult::Probe { sample }, Failure::Api(ErrorCode::InvalidRequest)) => {
+                    if sample.version != 1 {
+                        "progress.result.sample.version"
+                    } else if !(1..=MAX_API_INTEGER).contains(&sample.sequence) {
+                        "progress.result.sample.sequence"
+                    } else {
+                        "progress.result.sample.container"
+                    }
+                }
+                (_, Failure::Api(ErrorCode::PermanentReportAuthority)) => "progress.work",
+                (_, Failure::Api(ErrorCode::PermanentReportStale)) => "progress",
+                _ => "",
+            };
+            tracing::debug!(
+                request = "report",
+                path = "placement_v1/report",
+                field,
+                %error,
+                "execution progress report held"
+            );
+        })?;
+    match reply {
         Reply::Reported {
             nonce: echoed,
             recipient,
             progress: applied,
-        } if echoed == nonce && recipient == subject && applied == progress => Ok(()),
+        } if echoed == nonce && recipient == subject && applied == progress => {
+            if let RemoteResult::Probe { sample } = applied.result {
+                tracing::debug!(
+                    request = "report",
+                    path = "placement_v1/report",
+                    container = sample.container,
+                    sequence = sample.sequence,
+                    passed = sample.passed,
+                    "control committed service probe"
+                );
+            }
+            Ok(())
+        }
         _ => Err(crypto_error()),
     }
 }

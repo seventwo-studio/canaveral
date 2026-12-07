@@ -278,6 +278,7 @@ mod linux {
                 let namespace = Arc::clone(&self.namespace);
                 let target = SocketAddr::from((self.address, check.port));
                 let timeout = check.timeout;
+                let container = check.ordinal;
                 check.next = Instant(now.0.saturating_add(check.interval.as_nanos() as u64));
                 let clock = queue.clock.clone().ok_or_else(crypto_error)?;
                 let (cancel, cancelled) = tokio::sync::oneshot::channel();
@@ -286,17 +287,29 @@ mod linux {
                     .spawn(move || {
                         // Only the disposable trusted probe thread enters
                         // this namespace. Its socket uses the attachment IP.
-                        let passed = move_into_link_name_space(
-                            namespace.as_fd(), Some(LinkNameSpaceType::Network),
-                        ).is_ok() && tokio::runtime::Builder::new_current_thread().enable_all()
-                            .build().is_ok_and(|runtime| runtime.block_on(async {
+                        let connect = || {
+                            move_into_link_name_space(
+                                namespace.as_fd(), Some(LinkNameSpaceType::Network),
+                            ).map_err(|error| ("setns", Some(error.raw_os_error())))?;
+                            let runtime = tokio::runtime::Builder::new_current_thread().enable_all()
+                                .build().map_err(|error| ("create_runtime", error.raw_os_error()))?;
+                            runtime.block_on(async {
                                 tokio::select! {
-                                    _ = cancelled => false,
+                                    _ = cancelled => Err(("cancelled", None)),
                                     connected = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target)) => {
-                                        connected.is_ok_and(|result| result.is_ok())
+                                        connected.map_err(|_| ("connect_timeout", None))?
+                                            .map_err(|error| ("tcp_connect", error.raw_os_error()))
                                     }
                                 }
-                            }));
+                            })
+                        };
+                        let passed = match connect() {
+                            Ok(_) => true,
+                            Err((stage, errno)) => {
+                                tracing::debug!(container, stage, errno, "service TCP probe failed");
+                                false
+                            }
+                        };
                         let (boot, at) = clock.sample_non_decreasing()?;
                         Some((boot, at, passed))
                     }).map_err(|_| local("host_executor_probe_unavailable"))?;
@@ -329,7 +342,21 @@ mod linux {
 pub(super) use linux::Probes;
 
 #[cfg(test)]
+pub(super) fn record_test_sample(
+    queue: &Queue,
+    intent: &Intent,
+    boot: Uuid,
+    at: Instant,
+    report: ServiceProbeReport,
+) {
+    let mut journal = read_samples(queue, intent).unwrap();
+    journal.rows[usize::from(report.container)] = Some(Sample { boot, at, report });
+    save(&queue.path(intent.dispatch.work, "probes"), &journal, true).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]

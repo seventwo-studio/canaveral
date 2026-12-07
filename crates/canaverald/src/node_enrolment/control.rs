@@ -2175,37 +2175,7 @@ mod tests {
     async fn two_hosts_pull_durable_service_placement_over_mtls() {
         use crate::node_enrolment::member::{contact_placement, MemberState};
         use crate::remote_placement::{boot_time, submit, PlacementReconciler};
-        use std::{
-            cell::Cell,
-            future::{ready, Future},
-            pin::Pin,
-            sync::atomic::{AtomicUsize, Ordering},
-        };
-
-        struct Executor(AtomicUsize);
-        impl placement::Executor for Executor {
-            fn start<'a>(
-                &'a self,
-                _: &'a RemoteDispatch,
-            ) -> Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Box::pin(ready(RemoteResult::Started))
-            }
-
-            fn observe<'a>(
-                &'a self,
-                _: &'a RemoteDispatch,
-            ) -> Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
-                Box::pin(ready(RemoteResult::Probe {
-                    sample: ServiceProbeReport {
-                        version: 1,
-                        container: 0,
-                        sequence: 1,
-                        passed: true,
-                    },
-                }))
-            }
-        }
+        use std::cell::Cell;
 
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("store");
@@ -2258,7 +2228,7 @@ mod tests {
                         port: "http".into(),
                         interval_seconds: 1,
                         timeout_seconds: 1,
-                        success_threshold: 1,
+                        success_threshold: 2,
                         failure_threshold: 1,
                     }),
                     restart_policy: RestartPolicy::Never,
@@ -2501,7 +2471,8 @@ mod tests {
         let state = MemberState::placement_fixture(endpoint, trusted[0].clone(), first.clone());
         let path = tempfile::tempdir().unwrap();
         let mut host = placement::Member::open(path.path(), first.subject).unwrap();
-        let executor = Executor(0.into());
+        let executor =
+            super::super::executor::Queue::test_queue(path.path().join("queue"), first.subject);
         let lose_ack = Cell::new(true);
         let mut turn = |request, probe| {
             let state = &state;
@@ -2520,12 +2491,33 @@ mod tests {
             Err(Failure::Network)
         ));
         assert!(!lose_ack.get());
-        assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+        assert!(executor.intent(&dispatch).unwrap().is_none());
         let mut host = placement::Member::open(path.path(), first.subject).unwrap();
         host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
         let mut host = placement::Member::open(path.path(), first.subject).unwrap();
         host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
-        assert_eq!(executor.0.load(Ordering::SeqCst), 1);
+        let intent = executor
+            .intent(&dispatch)
+            .unwrap()
+            .expect("durable handoff");
+        let current_progress = || async {
+            let response = contact_placement(&state, first_key, poll(), probe.clone())
+                .await
+                .unwrap();
+            let placement::Reply::Dispatch {
+                dispatch: Some(dispatch),
+                ..
+            } = response
+            else {
+                panic!("control lost the execution");
+            };
+            dispatch.progress.expect("committed progress")
+        };
+        assert_eq!(current_progress().await.result, RemoteResult::Unknown);
+        executor.record_test_observation(&dispatch, None);
+        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        assert_eq!(executor.intent(&dispatch).unwrap().unwrap(), intent);
 
         let snapshot = store
             .read(Query {
@@ -2546,8 +2538,81 @@ mod tests {
             && current.progress.is_some_and(|p| p.work == dispatch.work && p.result == RemoteResult::Started))
         );
 
-        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
-        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        let endpoints = |object, consumer| placement::Request::ServiceEndpoints {
+            nonce: Uuid::new_v4(),
+            consumer,
+            object,
+            after: None,
+        };
+        let sample = |sequence| ServiceProbeReport {
+            version: 1,
+            container: 0,
+            sequence,
+            passed: true,
+        };
+        let started = current_progress().await;
+        assert!(matches!(
+            contact_placement(
+                &state,
+                first_key,
+                placement::Request::Report {
+                    nonce: Uuid::new_v4(),
+                    progress: RemoteProgress {
+                        sequence: started.sequence + 1,
+                        result: RemoteResult::Probe {
+                            sample: ServiceProbeReport {
+                                container: 1,
+                                ..sample(1)
+                            },
+                        },
+                        ..started
+                    },
+                },
+                probe.clone(),
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::InvalidRequest))
+        ));
+        assert_eq!(current_progress().await, started);
+        for sequence in 1..=2 {
+            let clock = placement::committed_clock(&store).await.unwrap();
+            assert!(matches!(
+                store
+                    .propose(Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        if_match: None,
+                        operation: None,
+                        mutation: Mutation::AdvanceClock {
+                            expected_at: clock,
+                            elapsed_seconds: 1
+                        },
+                    }))
+                    .await
+                    .unwrap(),
+                Outcome::V1(Applied::Empty)
+            ));
+            executor.record_test_observation(&dispatch, Some(sample(sequence)));
+            for _ in 0..3 {
+                host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+            }
+            assert_eq!(
+                current_progress().await.result,
+                RemoteResult::Probe {
+                    sample: sample(sequence)
+                }
+            );
+            let page = contact_placement(
+                &state,
+                first_key,
+                endpoints(object, dispatch.work),
+                probe.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(page, placement::Reply::Endpoints { page, .. }
+                if page.items.len() == usize::try_from(sequence - 1).unwrap()));
+        }
         let readiness = store
             .read(Query {
                 actor: Actor::Node(controller),
@@ -2567,22 +2632,6 @@ mod tests {
             && page.items[0].execution == dispatch.work && page.items[0].port == 8080)
         );
 
-        let endpoints = |object, consumer| placement::Request::ServiceEndpoints {
-            nonce: Uuid::new_v4(),
-            consumer,
-            object,
-            after: None,
-        };
-        let page = contact_placement(
-            &state,
-            first_key,
-            endpoints(object, dispatch.work),
-            probe.clone(),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(page, placement::Reply::Endpoints { page, .. }
-            if page.items.len() == 1 && page.items[0].execution == dispatch.work));
         let other = MemberState::placement_fixture(endpoint, trusted[0].clone(), second.clone());
         assert!(matches!(
             contact_placement(

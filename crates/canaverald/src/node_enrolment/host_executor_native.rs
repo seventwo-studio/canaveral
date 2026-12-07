@@ -214,7 +214,14 @@ fn server_cgroup(root: &Path) -> PathBuf {
 #[tokio::test]
 #[ignore = "requires the prepared Linux host executor fixture"]
 async fn enrolled_container_stops_when_its_control_grants_end() {
-    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt, util::SubscriberInitExt};
+    let targets = tracing_subscriber::filter::Targets::new()
+        .with_default(LevelFilter::WARN)
+        .with_target("canaverald::node_enrolment", LevelFilter::DEBUG);
+    let _ = tracing_subscriber::registry()
+        .with(targets)
+        .with(tracing_subscriber::fmt::layer().with_test_writer())
+        .try_init();
     let root = PathBuf::from(
         std::env::var_os("CNV_CONTAINER_FIXTURE")
             .expect("native host executor fixture requires CNV_CONTAINER_FIXTURE"),
@@ -392,7 +399,12 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     .await
     .unwrap();
 
-    let local = tempfile::tempdir_in(&root).unwrap();
+    let executor_root = root.join("host-executor");
+    private_file::private_state_dir(&executor_root).unwrap();
+    let local = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(&executor_root)
+        .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(local.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     private_file::private_state_dir(local.path()).unwrap();
@@ -571,6 +583,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         object,
         after: None,
     };
+    eprintln!("Premature authorization refused. Starting the server readiness check.");
     let ready = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             assert!(

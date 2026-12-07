@@ -60,6 +60,37 @@ impl Queue {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn test_queue(root: PathBuf, subject: SubjectId) -> Self {
+        Self::open_with_clock(root, subject, Some(Arc::new(BootClock::open().unwrap()))).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_test_observation(
+        &self,
+        dispatch: &RemoteDispatch,
+        report: Option<ServiceProbeReport>,
+    ) {
+        let intent = self.intent(dispatch).unwrap().expect("executor intent");
+        let (boot, at) = self.sample().unwrap();
+        save(
+            &self.path(dispatch.work, "receipt"),
+            &Receipt {
+                work: dispatch.work,
+                generation: intent.generation,
+                boot,
+                valid_through: Instant(at.0 + 30_000_000_000),
+                result: RemoteResult::Started,
+                condition: None,
+            },
+            true,
+        )
+        .unwrap();
+        if let Some(report) = report {
+            probes::record_test_sample(self, &intent, boot, at, report);
+        }
+    }
+
     pub(super) fn sample(&self) -> Option<(Uuid, Instant)> {
         self.clock.as_ref()?.sample_non_decreasing()
     }

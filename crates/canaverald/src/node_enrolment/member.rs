@@ -1241,6 +1241,9 @@ pub(super) async fn contact_placement(
         .await?;
         let controller = if let Some(nonce) = poll {
             let frame = read_frame(&mut stream, REPLY_LIMIT).await?;
+            if let Reply::Rejected { code } = frame {
+                return Err(Failure::Api(code));
+            }
             let Reply::PlacementV1 {
                 reply:
                     placement::Reply::Challenge {

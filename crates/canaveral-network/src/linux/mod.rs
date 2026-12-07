@@ -650,6 +650,9 @@ impl Linux {
         self.ip(&["link", "set", "dev", &peer, "netns", &target.proc_path()])?;
         let address = format!("{}/{}", endpoint.address, after.subnet.prefix);
         self.guest(target, &["-4", "addr", "add", &address, "dev", &peer])?;
+        // Local delivery to the attachment address, including TCP health
+        // checks from within this namespace, uses its loopback device.
+        self.guest(target, &["link", "set", "dev", "lo", "up"])?;
         // The guest needs an up interface for its connected route. The
         // host port stays down until the filtering transaction is installed.
         self.guest(target, &["link", "set", "dev", &peer, "up"])?;

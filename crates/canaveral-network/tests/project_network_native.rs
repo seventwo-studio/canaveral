@@ -59,7 +59,6 @@ mod linux {
     impl Guest {
         fn new(name: &'static str) -> Self {
             ip(&["netns", "add", name]);
-            ip(&["-n", name, "link", "set", "lo", "up"]);
             Self(name)
         }
 
@@ -516,6 +515,11 @@ mod linux {
             lab.attach(attachment(a, 11, "client", Egress::Outbound), &client);
         let (a_handle, a_addr) = lab.attach(attachment(a, 12, "web", Egress::None), &a_web);
         let (b_handle, b_addr) = lab.attach(attachment(b, 13, "web", Egress::None), &b_web);
+        assert!(
+            a_web.ping(Ipv4Addr::LOCALHOST),
+            "attach must bring guest loopback up"
+        );
+        assert!(a_web.ping(a_addr), "local delivery to the attached address");
         assert_eq!(lab.run(Command::Ready(a_handle, true)), Outcome::Updated);
         assert_eq!(lab.run(Command::Ready(b_handle, true)), Outcome::Updated);
 

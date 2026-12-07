@@ -2,6 +2,7 @@
 coverage:
   - capabilities:
       - feature:host-executor-scoped-service-endpoint-read
+      - feature:host-executor-queue-probes-over-control-mtls
     checks:
       - job: core/foundation
         tests:
@@ -5001,6 +5002,7 @@ coverage:
   - capabilities:
       - network-error:Engine
       - feature:project-network-linux-packet-isolation
+      - feature:project-network-attached-namespace-loopback
       - feature:project-network-linux-verified-teardown
       - feature:project-network-linux-kernel-deadline
     checks:

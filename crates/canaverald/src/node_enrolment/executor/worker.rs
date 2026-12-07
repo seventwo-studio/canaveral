@@ -500,7 +500,15 @@ impl Host {
                             .evidence
                             .set(work, &page, sent, received, local_until)
                     }
-                    Err(_) => publication.evidence.withdraw(),
+                    Err(error) => {
+                        tracing::debug!(
+                            request = "service_endpoints",
+                            path = "placement_v1/service_endpoints",
+                            %error,
+                            "withdrawing endpoint evidence after request failed"
+                        );
+                        publication.evidence.withdraw();
+                    }
                 }
             }
         }
@@ -775,14 +783,31 @@ impl Host {
                 retry: false,
             };
             let (probe, _unused) = mesh::probe_channel();
-            let reply = self.io.block_on(member::contact_placement(
-                &member,
-                &key,
-                placement::Request::Authorize {
-                    claim: Box::new(challenge),
-                },
-                probe,
-            ))?;
+            let reply = self
+                .io
+                .block_on(member::contact_placement(
+                    &member,
+                    &key,
+                    placement::Request::Authorize {
+                        claim: Box::new(challenge),
+                    },
+                    probe,
+                ))
+                .inspect_err(|error| {
+                    let field = match error {
+                        Failure::Api(ErrorCode::InvalidRequest) => "admission",
+                        Failure::Api(ErrorCode::PermanentReportAuthority) => "claim.work",
+                        _ => "",
+                    };
+                    tracing::warn!(
+                        condition = "host_executor_execution_held",
+                        request = "authorize",
+                        path = "placement_v1/authorize",
+                        field,
+                        %error,
+                        "container execution held at first-placement authority"
+                    );
+                })?;
             let placement::Reply::Authority { grant } = reply else {
                 return Err(crypto_error());
             };

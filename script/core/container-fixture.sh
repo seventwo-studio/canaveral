@@ -40,9 +40,20 @@ cleanup_container_fixture() {
     sudo -n kill -TERM "$engine" 2>/dev/null || true
     wait "$engine" 2>/dev/null || true
   fi
+  # A panic can leave namespace pins mounted even after the engine exits.
+  # Limit unmounts to worker queues created by the native executor fixture.
+  sudo -n bash -c '
+    result=0
+    for pin in "$1"/host-executor/run-*/{,unaccepted/}queue/*/netns; do
+      if mountpoint -q -- "$pin"; then
+        umount -- "$pin" || result=1
+      fi
+    done
+    exit "$result"
+  ' fixture-cleanup "$fixture" || result=1
   sudo umount -- "$fixture/root" 2>/dev/null || true
   sudo find "$cgroup" -depth -type d -exec rmdir -- {} + 2>/dev/null || true
-  sudo rm -rf -- "$fixture"
+  sudo rm -rf -- "$fixture" || result=1
   rm -rf -- "$downloads"
   exit "$result"
 }
