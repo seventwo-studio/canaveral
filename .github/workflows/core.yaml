@@ -304,7 +304,10 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 10
+    # The wire script and its mutation suite run for about 9.5 minutes of
+    # timers, then the daemon wire test needs a cold build of about 5. A
+    # job cancelled at 10 never saved its cache, so every run stayed cold.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
