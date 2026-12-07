@@ -454,7 +454,104 @@ fetch is diagnostic evidence. The runbook's sample client checks the
 sample server's exact response and needs its own published image, with
 the service DNS name in its entrypoint.
 
+## Check project DNS from inside the project network
+
+Before creating the client, probe the server from its own task network
+namespace. The containerd namespace is `org-` followed by the
+organisation UUID without hyphens. The probe asks the task's project
+resolver for `svc-<server UUID>.cnv` at three-second intervals and then
+fetches the task address directly. It exits 0 only when every query
+returns the task address and HTTP returns 200. A query from the guest's
+root namespace times out by design.
+
+```sh
+script/lab/project-probe.sh cnv-lab-c2 "org-${ORG//-/}" "$SERVER" 10
+```
+
+Repeat the probe across at least 30 seconds. One answer is not enough.
+If the probe fails, keep its per-query lines. Also sample the service's
+observed sequence and the c2 queue files `<permit>-probe-acks.json` and
+`<permit>-probes.json` every half second. The probe reports `SERVFAIL`
+when the supervisor's endpoint evidence has expired. It reports
+`NXDOMAIN` when control has no ready endpoint for the name.
+
+## Create the client under capture
+
+Start the capture first, then create the client in a second terminal.
+The capture covers UDP/53 on the project bridge and TCP to the server's
+project address on port 8080. It stops after the given number of
+seconds or 64 packets. It never overwrites earlier evidence.
+
+```sh
+script/lab/capture-http.sh cnv-lab-c2 "$EVIDENCE/client" "$SERVER_ADDRESS" 150
+```
+
+Create the client with `service create` from the operator session on c1.
+Record `service show` every two seconds. Keep `state`, `observed[].exits`,
+`observed[].restarts` and the conditions. On c1, find
+`committed remote container exit` in the control journal; it gives the
+client's exit status. Control prunes the host's queue files for the
+permit after the terminal report. Read the c2 executor journal for the
+permit's warnings while they last.
+
+If the client exits nonzero, repeat its command in a labelled containerd
+namespace `diag` on c2. Use the same image digest and UID 65534. Share
+the server task's network namespace with `--with-ns network:/proc/PID/ns/net`.
+Bind a copy of the task's `/etc/resolv.conf`; runc refuses a
+`/proc/PID/root` source. Capture stdout and stderr. Then remove the
+images, content, snapshots and namespace. A function cannot run through
+`xargs`, so call `ctr` by its path in cleanup loops.
+
+## Restart, delete and recreate
+
+Restart c2's daemon unit alone and then the supervisor unit alone. Probe
+after each restart. The daemon restart reopens the mesh gate. The direct
+paths verify again, and the task keeps running. The supervisor restart
+contains the running replica. Control records it as stopped with
+`absence_confirmed` and places a new permit.
+
+Before deleting, record on c2 the tasks, `ip netns`, the queue's `netns`
+files, the project bridge and veths, `nft list tables` and the UDP/53
+listener. Delete the client and then the server with `service delete` and
+the current version. Poll until the service returns 404. Record the same
+inventory again, then recreate the server and probe it.
+
+## Result at 021928ad (single-machine rehearsal)
+
+These results come from three guests on one Mac. They are not
+separate-machine acceptance.
+
+- The three members were active, the gates were open and nginx was
+  Ready on c2. HTTP from the task namespace returned 200 with 896 bytes.
+- The project DNS probe answered A 10.81.0.194 (TTL 0) for 2 of 8 queries
+  over 30 seconds. Every other query returned `SERVFAIL`. Queries returned
+  `NXDOMAIN` while the service was `not_ready`. Readiness flapped: the
+  observed sequence went from 2 to 10 in 12 minutes.
+- Observations committed about every 6.2 seconds. Probe acknowledgements
+  advanced about every 12 seconds. Control sets an endpoint's
+  `valid_until` to `min(observed_at + 25, probe_at + 28)`. The supervisor
+  publishes only while `valid_until − clock` exceeds its 19-second margin.
+  That left about two seconds of answers in each 12-second cycle.
+- The BusyBox client queried A and AAAA, received `NXDOMAIN` for both and
+  exited 1. It opened no TCP connection. Control logged
+  `execution_start_indeterminate`. The supervisor logged
+  `host_executor_renewal_refused` (`WrongExecution`) and then
+  `host_executor_lease_expired`. The same command in a `diag` namespace
+  printed `wget: bad address` eight times out of eight.
+- The daemon restart kept the task and HTTP 200. The supervisor restart
+  replaced the replica, which became Ready 75 seconds later.
+- The client deletion stayed `deleting` with `removal_unconfirmed`, a
+  known defect at this ref. The server deletion finished in 101 seconds.
+  The task, container, netns file and veth were removed. The project bridge
+  (down), its two nftables tables and the resolver listener remained.
+- The recreated server became Ready in 50 seconds and served HTTP 200.
+  Its DNS answered 0 of 10 queries.
+
 Remove the client and server through Canaveral after verification. Check
 that the task, namespace, veth, rules and DNS answer are gone before
 releasing the guest runtime and stopping the guests. Retain the guests
 for the next rehearsal.
+
+Retained guests fill their 15 GiB disks. Before a build, remove an
+inactive `/opt/canaveral-lab/target/debug/incremental` directory when no
+`cargo` or `rustc` process is running.

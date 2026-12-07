@@ -25,6 +25,8 @@ coverage:
       - feature:lab_linux_networks_native
       - feature:lab_linux_mesh_native
       - feature:lab_linux_executor_native
+      - feature:lab_linux_project_probe
+      - feature:lab_linux_http_capture
     checks:
       - job: core/lab
         tests:
@@ -52,6 +54,8 @@ coverage:
           - "lab::networks-native runs the hosted packet fixture on a pinned guest snapshot"
           - "lab::mesh-native runs the hosted mesh wire job on a pinned guest snapshot"
           - "lab::executor-native runs the enrolled host fixture in guest scratch space"
+          - "lab::project probe validates arguments before Lima and runs only in an owned guest"
+          - "lab::HTTP capture requires DNS, GET and 200 and never overwrites evidence"
   - capabilities:
       - api:getInstallation
       - api:editInstallation

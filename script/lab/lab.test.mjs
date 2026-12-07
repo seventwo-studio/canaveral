@@ -64,6 +64,10 @@ echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
     run(args, overrides) {
       return spawnSync(cli, args, { env: { ...env, ...overrides }, encoding: 'utf8' });
     },
+    script(name, args, overrides) {
+      const path = fileURLToPath(new URL(`./${name}`, import.meta.url));
+      return spawnSync(path, args, { env: { ...env, ...overrides }, encoding: 'utf8' });
+    },
     calls() {
       return existsSync(log) ? readFileSync(log, 'utf8').split('\0').slice(0, -1) : [];
     },
@@ -348,6 +352,76 @@ test('executor-native runs the enrolled host fixture in guest scratch space', t 
     'trap \'rmdir -- "$scratch"\' EXIT',
     'TMPDIR="$scratch" bash script/core/host-executor-fixture.sh',
   ]);
+});
+
+test('project probe validates arguments before Lima and runs only in an owned guest', t => {
+  const lab = fixture(t);
+  const service = '0bed92ad-3c8b-41c8-a49d-1d723669b988';
+  const namespace = `org-${'a'.repeat(32)}`;
+  const help = lab.script('project-probe.sh', ['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /Usage:.*SERVICE_ID/);
+  for (const args of [
+    [], ['cnv-lab-a', namespace], ['cnv-lab-a', 'org-A', service],
+    ['cnv-lab-a', namespace, 'svc'], ['cnv-lab-a', namespace, service, '0'],
+    ['cnv-lab-a', namespace, service, '61'], ['cnv-lab-a', namespace, service, '5', 'extra'],
+    ['cnv-lab-', namespace, service],
+  ]) {
+    assert.equal(lab.script('project-probe.sh', args).status, 2, args.join(' '));
+  }
+  assert.equal(lab.script('project-probe.sh', ['cnv-lab-a', namespace, service], {
+    CANAVERAL_LAB_CONTAINERD_SOCKET: 'relative.sock',
+  }).status, 2);
+  lab.instance('cnv-lab-foreign', 'foreign');
+  const foreign = lab.script('project-probe.sh', ['cnv-lab-foreign', namespace, service]);
+  assert.equal(foreign.status, 1);
+  assert.match(foreign.stderr, /not owned/);
+  assert.deepEqual(lab.calls(), []);
+  lab.instance('cnv-lab-a');
+  assert.equal(lab.script('project-probe.sh', ['cnv-lab-a', namespace, service, '3']).status, 0);
+  const calls = lab.calls();
+  const guest = calls.indexOf('cnv-lab-a');
+  assert.deepEqual(calls.slice(guest + 1, guest + 4), ['sudo', '-n', '--']);
+  assert.deepEqual(calls.slice(-8), ['bash', '-s', '--', namespace, service, '3',
+    '/var/lib/canaveral-host/run/containerd.sock', '/opt/canaveral-container-runtime/bin/ctr']);
+});
+
+test('HTTP capture requires DNS, GET and 200 and never overwrites evidence', t => {
+  const lab = fixture(t);
+  lab.executable('tcpdump', '#!/bin/sh\nprintf "%s\\n" "$LAB_TEST_DECODED"\n');
+  const output = join(lab.root, 'evidence');
+  const help = lab.script('capture-http.sh', ['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /UDP 53/);
+  for (const args of [
+    [], ['cnv-lab-a', output], ['cnv-lab-a', output, '10.81.0.256'],
+    ['cnv-lab-a', output, '10.81.0'], ['cnv-lab-a', output, '10.81.0.194', '9'],
+    ['cnv-lab-a', output, '10.81.0.194', '601'], ['cnv-lab-a', '', '10.81.0.194'],
+  ]) {
+    assert.equal(lab.script('capture-http.sh', args).status, 2, args.join(' '));
+  }
+  assert.equal(existsSync(output), false);
+  lab.instance('cnv-lab-foreign', 'foreign');
+  assert.equal(lab.script('capture-http.sh', ['cnv-lab-foreign', join(lab.root, 'foreign'), '10.81.0.194']).status, 1);
+  assert.deepEqual(lab.calls(), []);
+  lab.instance('cnv-lab-a');
+  const query = 'IP 10.81.0.195.40521 > 10.81.0.193.53: 38982+ A? svc-x.cnv. (62)';
+  const answer = 'IP 10.81.0.193.53 > 10.81.0.195.40521: 38982* 1/0/0 A 10.81.0.194 (78)';
+  const http = `${query}\n${answer}\nGET / HTTP/1.1\nHTTP/1.1 200 OK`;
+  const dnsOnly = lab.script('capture-http.sh', ['cnv-lab-a', join(lab.root, 'dns-only'), '10.81.0.194', '30'], {
+    LAB_TEST_DECODED: `${query}\n${answer}`,
+  });
+  assert.equal(dnsOnly.status, 1);
+  assert.match(dnsOnly.stderr, /lacks: GET HTTP\/1\.1 200 OK/);
+  assert.deepEqual(lab.calls().slice(-5), ['bash', '-s', '--', '10.81.0.194', '30']);
+  const complete = lab.script('capture-http.sh', ['cnv-lab-a', output, '10.81.0.194'], { LAB_TEST_DECODED: http });
+  assert.equal(complete.status, 0, complete.stderr);
+  assert.match(complete.stdout, /HTTP\/1\.1 200 OK/);
+  assert.equal(lab.calls().at(-1), '120');
+  const before = lab.calls().length;
+  const again = lab.script('capture-http.sh', ['cnv-lab-a', output, '10.81.0.194'], { LAB_TEST_DECODED: http });
+  assert.equal(again.status, 1);
+  assert.equal(lab.calls().length, before);
 });
 
 test('Apple rehearsal requires caller-provided signing before host operations', () => {

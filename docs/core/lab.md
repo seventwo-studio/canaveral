@@ -49,6 +49,10 @@ to allow the new disk to grow while leaving 50 GiB free.
 
 Use the [three-guest cluster recipe](../../script/lab/cluster.md) for the
 smaller, opt-in cluster profile and direct containerd setup.
+Its project checks use `script/lab/project-probe.sh` for DNS and HTTP
+from inside a task's network namespace. They use
+`script/lab/capture-http.sh` for a DNS and HTTP capture on the project
+bridge. Both accept `--help`.
 
 Guests share Lima's unprivileged `user-v2` network. Use
 `ip -br -4 addr show` in each guest to confirm its address before a
