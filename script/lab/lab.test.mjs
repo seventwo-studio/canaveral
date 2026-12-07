@@ -364,7 +364,8 @@ test('project probe validates arguments before Lima and runs only in an owned gu
   for (const args of [
     [], ['cnv-lab-a', namespace], ['cnv-lab-a', 'org-A', service],
     ['cnv-lab-a', namespace, 'svc'], ['cnv-lab-a', namespace, service, '0'],
-    ['cnv-lab-a', namespace, service, '61'], ['cnv-lab-a', namespace, service, '5', 'extra'],
+    ['cnv-lab-a', namespace, service, '301'], ['cnv-lab-a', namespace, service, '5', '0'],
+    ['cnv-lab-a', namespace, service, '5', '11'], ['cnv-lab-a', namespace, service, '5', '1', 'extra'],
     ['cnv-lab-', namespace, service],
   ]) {
     assert.equal(lab.script('project-probe.sh', args).status, 2, args.join(' '));
@@ -382,8 +383,10 @@ test('project probe validates arguments before Lima and runs only in an owned gu
   const calls = lab.calls();
   const guest = calls.indexOf('cnv-lab-a');
   assert.deepEqual(calls.slice(guest + 1, guest + 4), ['sudo', '-n', '--']);
-  assert.deepEqual(calls.slice(-8), ['bash', '-s', '--', namespace, service, '3',
+  assert.deepEqual(calls.slice(-9), ['bash', '-s', '--', namespace, service, '3', '3',
     '/var/lib/canaveral-host/run/containerd.sock', '/opt/canaveral-container-runtime/bin/ctr']);
+  assert.equal(lab.script('project-probe.sh', ['cnv-lab-a', namespace, service, '300', '1']).status, 0);
+  assert.deepEqual(lab.calls().slice(-6, -2), [namespace, service, '300', '1']);
 });
 
 test('HTTP capture requires DNS, GET and 200 and never overwrites evidence', t => {

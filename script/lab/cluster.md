@@ -459,17 +459,18 @@ the service DNS name in its entrypoint.
 Before creating the client, probe the server from its own task network
 namespace. The containerd namespace is `org-` followed by the
 organisation UUID without hyphens. The probe asks the task's project
-resolver for `svc-<server UUID>.cnv` at three-second intervals and then
-fetches the task address directly. It exits 0 only when every query
-returns the task address and HTTP returns 200. A query from the guest's
-root namespace times out by design.
+resolver for `svc-<server UUID>.cnv` on a fixed schedule and then
+fetches the task address directly. It prints the answered count and the
+longest unanswered run. It exits 0 only when every query returns the
+task address and HTTP returns 200. A query from the guest's root
+namespace times out by design.
 
 ```sh
-script/lab/project-probe.sh cnv-lab-c2 "org-${ORG//-/}" "$SERVER" 10
+script/lab/project-probe.sh cnv-lab-c2 "org-${ORG//-/}" "$SERVER" 100 1
 ```
 
-Repeat the probe across at least 30 seconds. One answer is not enough.
-If the probe fails, keep its per-query lines. Also sample the service's
+Run at least 90 one-second queries. One answer is not enough. If the
+probe fails, keep its per-query lines. Also sample the service's
 observed sequence and the c2 queue files `<permit>-probe-acks.json` and
 `<permit>-probes.json` every half second. The probe reports `SERVFAIL`
 when the supervisor's endpoint evidence has expired. It reports
@@ -478,9 +479,12 @@ when the supervisor's endpoint evidence has expired. It reports
 ## Create the client under capture
 
 Start the capture first, then create the client in a second terminal.
-The capture covers UDP/53 on the project bridge and TCP to the server's
-project address on port 8080. It stops after the given number of
-seconds or 64 packets. It never overwrites earlier evidence.
+The capture covers UDP/53 within the project subnet and TCP to the
+server's project address on port 8080. It listens on every interface:
+frames between two workloads pass from port to port and never reach the
+bridge device, so a capture on the bridge alone sees DNS but no TCP. It
+stops after the given number of seconds or 64 packets. It never
+overwrites earlier evidence.
 
 ```sh
 script/lab/capture-http.sh cnv-lab-c2 "$EVIDENCE/client" "$SERVER_ADDRESS" 150
@@ -546,6 +550,39 @@ separate-machine acceptance.
   (down), its two nftables tables and the resolver listener remained.
 - The recreated server became Ready in 50 seconds and served HTTP 200.
   Its DNS answered 0 of 10 queries.
+
+## Result at e9c6a447 (single-machine rehearsal)
+
+The same three guests on one Mac ran this result too. It is not
+separate-machine acceptance. The store from 021928ad opened unchanged.
+
+- After the upgrade, the client deletion stuck at 021928ad completed.
+  nginx was Ready again 34 seconds after the supervisor restarted.
+- Project DNS answered 100 of 100 one-second queries with A 10.81.0.194.
+  The longest unanswered run was 0 seconds. HTTP returned 200 with 896
+  bytes. Readiness did not change in 150 samples over five and a half
+  minutes.
+- Under capture, the client queried A and AAAA and got A 10.81.0.194. It
+  opened TCP from 10.81.0.195 to 10.81.0.194:8080, sent `GET /` and
+  received `HTTP/1.1 200 OK`. Control committed `exit_status 0` from the
+  host receipt. The replica ended `stopped` with `absence_confirmed`,
+  one exit and no restarts. Three client runs each committed exit 0. One
+  logged `host_executor_execution_held`
+  (`host_executor_engine_unavailable`) and still completed.
+- Each client deletion finished within 7 seconds.
+- The daemon restart reopened the gate with both direct paths verified
+  in 5 seconds. The task stayed Ready, DNS answered 20 of 20 and HTTP
+  returned 200. The supervisor restart stopped the replica with
+  `absence_confirmed`. Its replacement was Ready 33 seconds later and
+  passed the same probe.
+- The server deletion finished in 101 seconds. Lease renewal was refused
+  with `NotAdmitted`. The task stopped only after
+  `host_executor_lease_expired`, 88 seconds after the delete. The task,
+  container, netns file, veth and queue files were removed. The project
+  bridge (down), its two nftables tables and the resolver listener
+  remained; they belong to the project network.
+- The recreated server was Ready in 29 seconds. DNS answered 30 of 30
+  and HTTP returned 200.
 
 Remove the client and server through Canaveral after verification. Check
 that the task, namespace, veth, rules and DNS answer are gone before
