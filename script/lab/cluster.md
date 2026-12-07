@@ -469,8 +469,10 @@ namespace times out by design.
 script/lab/project-probe.sh cnv-lab-c2 "org-${ORG//-/}" "$SERVER" 100 1
 ```
 
-Run at least 90 one-second queries. One answer is not enough. If the
-probe fails, keep its per-query lines. Also sample the service's
+Run at least 90 one-second queries. One answer is not enough. INTERVAL
+takes fractions down to 0.1 seconds, and several probes may run at once,
+one per service name; each accepts only the address of a task listening
+on 8080. If the probe fails, keep its per-query lines. Also sample the service's
 observed sequence and the c2 queue files `<permit>-probe-acks.json` and
 `<permit>-probes.json` every half second. The probe reports `SERVFAIL`
 when the supervisor's endpoint evidence has expired. It reports
@@ -583,6 +585,11 @@ separate-machine acceptance. The store from 021928ad opened unchanged.
   remained; they belong to the project network.
 - The recreated server was Ready in 29 seconds. DNS answered 30 of 30
   and HTTP returned 200.
+- Queried every 250 ms for five minutes, DNS answered 1200 of 1200 with
+  one server. With a second server from the same spec on c2, parallel
+  probes of both names each answered 1200 of 1200. Neither server's
+  readiness changed. Deleting the second server took 97 seconds, again
+  through lease expiry.
 
 Remove the client and server through Canaveral after verification. Check
 that the task, namespace, veth, rules and DNS answer are gone before
