@@ -1120,7 +1120,8 @@ impl Host {
         let mut renew = member::HeartbeatWorker::default();
         let mut next_endpoints = std::time::Instant::now();
         let mut next = std::time::Instant::now();
-        let mut lease: Option<(Uuid, Instant)> = None;
+        // The supervisor boot, lease due and last observation of the task.
+        let mut lease: Option<(Uuid, Instant, Instant)> = None;
         let mut last_renewal = None;
         loop {
             #[cfg(all(test, feature = "native-host-fixture"))]
@@ -1135,13 +1136,17 @@ impl Host {
             }
             if self.runtime.try_lock().is_err() {
                 // Another execution's native mutation can hold the runtime.
-                if let Some((boot, due)) = lease {
+                // No tick observes the task meanwhile, so the receipt lapses
+                // a receipt period after the last observation.
+                if let Some((boot, due, observed)) = lease {
                     let cutoff = Instant(installed.millis.get() * 1_000_000);
-                    self.keep_started(intent, boot, due, cutoff, Duration::ZERO)?;
+                    self.keep_started(intent, boot, observed, due, cutoff, Duration::ZERO)?;
                 }
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
+            // A failed sample anchors no extension.
+            let before = self.queue.sample().map_or(Instant(0), |(_, now)| now);
             let tick = binding.dispatch(ss::Event::Tick);
             let report = tick.report;
             let Some(armed) = report
@@ -1160,7 +1165,8 @@ impl Host {
                 )?;
                 return Ok(());
             };
-            lease = Some((report.origin.boot, armed.due));
+            let observed = liveness::observation_anchor(report.observed_at, before);
+            lease = Some((report.origin.boot, armed.due, observed));
             let certified = attachment_deadline(report.origin.boot, armed.due)?;
             if certified.millis > installed.millis {
                 let mut managed = self.networks()?;
@@ -1229,7 +1235,7 @@ impl Host {
                 return Ok(());
             }
             let boot = report.origin.boot;
-            self.keep_started(intent, boot, armed.due, cutoff, Duration::ZERO)?;
+            self.keep_started(intent, boot, observed, armed.due, cutoff, Duration::ZERO)?;
             if let Err(error) = probes.pass(&self.queue, intent) {
                 tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
                 if let Some(publication) = self.networks()?.publications.get_mut(&intent.generation)
@@ -1237,12 +1243,19 @@ impl Host {
                     publication.evidence.withdraw();
                 }
             } else if std::time::Instant::now() >= next_endpoints {
-                self.keep_started(intent, boot, armed.due, cutoff, endpoints::READ_BOUND)?;
+                self.keep_started(
+                    intent,
+                    boot,
+                    observed,
+                    armed.due,
+                    cutoff,
+                    endpoints::READ_BOUND,
+                )?;
                 self.refresh_endpoints(intent, probes.publication_expiry(now));
                 next_endpoints = std::time::Instant::now() + Duration::from_millis(700);
             }
             if std::time::Instant::now() >= next {
-                self.keep_started(intent, boot, armed.due, cutoff, DEADLINE)?;
+                self.keep_started(intent, boot, observed, armed.due, cutoff, DEADLINE)?;
                 if self.refresh_floor(vec![intent.generation]).is_ok()
                     && self
                         .networks()?
@@ -1264,6 +1277,7 @@ impl Host {
                     self.keep_started(
                         intent,
                         boot,
+                        observed,
                         armed.due,
                         cutoff,
                         super::super::renewal::contact_budget(),
@@ -1456,11 +1470,14 @@ impl Host {
     }
 
     /// Rewrites the `Started` receipt so it stays current across a call that
-    /// can block for `blocking`, but never past the lease or the cutoff.
+    /// can block for `blocking`, counted from the tick that last observed the
+    /// task running, and never past the lease or the cutoff.
+    #[allow(clippy::too_many_arguments)]
     fn keep_started(
         &self,
         intent: &Intent,
         boot: Uuid,
+        observed_at: Instant,
         lease_due: Instant,
         cutoff: Instant,
         blocking: Duration,
@@ -1468,7 +1485,7 @@ impl Host {
         let Some((_, now)) = self.queue.sample() else {
             return Ok(());
         };
-        match liveness::started_until(now, lease_due, cutoff, blocking) {
+        match liveness::started_until(observed_at, now, lease_due, cutoff, blocking) {
             Some(until) => self.write_receipt(intent, boot, until, RemoteResult::Started),
             None => Ok(()),
         }

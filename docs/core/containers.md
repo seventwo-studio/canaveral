@@ -385,8 +385,11 @@ locally. Another execution whose extension is refused as held or stale keeps
 its installed deadline and retries while that deadline has at least four
 seconds left. Any other unconfirmed extension, or one without that margin,
 ends the execution and is fenced. The worker rewrites the `Started` receipt
-before each control call so it stays current for the call's bound, never past
-the lease or the installed attachment deadline.
+before each control call so it stays current for the call's bound, counted
+from the last tick that observed the task running and never past the lease
+or the installed attachment deadline. While another execution holds the
+runtime, no tick runs and the receipt lapses three seconds after the last
+observation.
 When a running execution loses its authority, the worker logs a warning and
 records the condition in its local receipt: `host_executor_lease_expired`,
 `host_executor_attachment_cutoff_reached`,

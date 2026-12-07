@@ -130,6 +130,13 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::executor::liveness::tests::started_receipt_covers_blocking_calls_but_never_the_lease_or_cutoff
   - capabilities:
+      - feature:host-executor-started-receipt-anchored-to-observation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::liveness::tests::started_receipt_counts_from_the_last_observation_not_the_write
+          - canaverald-bin::node_enrolment::executor::liveness::tests::observation_anchor_never_follows_the_tick
+  - capabilities:
       - feature:host-executor-named-authority-loss
     checks:
       - job: core/foundation

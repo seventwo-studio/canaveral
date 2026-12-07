@@ -32,10 +32,14 @@ pub(super) fn after_unconfirmed_renewal(
     }
 }
 
-/// The validity of a `Started` receipt written right before a call that can
-/// block for `blocking`. It never extends past the lease or the attachment
-/// cutoff, and `None` means neither covers `now` any more.
+/// The validity of a `Started` receipt written at `now`, right before a call
+/// that can block for `blocking`. It counts from `observed_at`, the last tick
+/// that saw the task running, not from `now`, so waiting for the runtime or
+/// chaining several calls never asserts `Started` for a task nobody looked
+/// at. It never extends past the lease or the attachment cutoff, and `None`
+/// means nothing covers `now` any more.
 pub(super) fn started_until(
+    observed_at: Instant,
     now: Instant,
     lease_due: Instant,
     cutoff: Instant,
@@ -43,9 +47,18 @@ pub(super) fn started_until(
 ) -> Option<Instant> {
     let blocking = u64::try_from(blocking.as_nanos()).unwrap_or(u64::MAX);
     let until = lease_due.min(cutoff).min(Instant(
-        now.0.saturating_add(RECEIPT_NS).saturating_add(blocking),
+        observed_at
+            .0
+            .saturating_add(RECEIPT_NS)
+            .saturating_add(blocking),
     ));
     (now < until).then_some(until)
+}
+
+/// When the tick that saw the task running observed it: the supervisor's
+/// observation time, never later than a clock sample taken before the tick.
+pub(super) fn observation_anchor(reported: Option<Instant>, sampled_before: Instant) -> Instant {
+    reported.map_or(sampled_before, |reported| reported.min(sampled_before))
 }
 
 /// Why a running execution lost its authority to keep running.
@@ -105,22 +118,71 @@ mod tests {
         let far = Instant(100 * SEC);
         let blocking = Duration::from_secs(8);
         assert_eq!(
-            started_until(now, far, far, Duration::ZERO),
+            started_until(now, now, far, far, Duration::ZERO),
             Some(Instant(13 * SEC))
         );
         assert_eq!(
-            started_until(now, far, far, blocking),
+            started_until(now, now, far, far, blocking),
             Some(Instant(21 * SEC))
         );
         assert_eq!(
-            started_until(now, Instant(15 * SEC), far, blocking),
+            started_until(now, now, Instant(15 * SEC), far, blocking),
             Some(Instant(15 * SEC))
         );
         assert_eq!(
-            started_until(now, far, Instant(12 * SEC), blocking),
+            started_until(now, now, far, Instant(12 * SEC), blocking),
             Some(Instant(12 * SEC))
         );
-        assert_eq!(started_until(now, now, far, blocking), None);
-        assert_eq!(started_until(now, far, Instant(SEC), blocking), None);
+        assert_eq!(started_until(now, now, now, far, blocking), None);
+        assert_eq!(started_until(now, now, far, Instant(SEC), blocking), None);
+    }
+
+    #[test]
+    fn started_receipt_counts_from_the_last_observation_not_the_write() {
+        let observed = Instant(10 * SEC);
+        let far = Instant(100 * SEC);
+        // Waiting for the runtime lock passes no extension: the receipt
+        // lapses three seconds after the last tick, however often it is
+        // rewritten.
+        for now in [10 * SEC, 11 * SEC, 12 * SEC + SEC / 2] {
+            assert_eq!(
+                started_until(observed, Instant(now), far, far, Duration::ZERO),
+                Some(Instant(13 * SEC))
+            );
+        }
+        assert_eq!(
+            started_until(observed, Instant(13 * SEC), far, far, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            started_until(observed, Instant(40 * SEC), far, far, Duration::ZERO),
+            None
+        );
+        // Chained calls each count from the same observation.
+        let read = Duration::from_secs(2);
+        let heartbeat = Duration::from_secs(5);
+        assert_eq!(
+            started_until(observed, Instant(14 * SEC), far, far, read),
+            Some(Instant(15 * SEC))
+        );
+        assert_eq!(
+            started_until(observed, Instant(17 * SEC), far, far, heartbeat),
+            Some(Instant(18 * SEC))
+        );
+        assert_eq!(
+            started_until(observed, Instant(18 * SEC), far, far, heartbeat),
+            None
+        );
+    }
+
+    #[test]
+    fn observation_anchor_never_follows_the_tick() {
+        let before = Instant(10 * SEC);
+        assert_eq!(
+            observation_anchor(Some(Instant(8 * SEC)), before),
+            Instant(8 * SEC)
+        );
+        assert_eq!(observation_anchor(Some(Instant(12 * SEC)), before), before);
+        assert_eq!(observation_anchor(None, before), before);
     }
 }
