@@ -846,6 +846,23 @@ async fn ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel() {
     routes.server.stop().await;
 }
 
+/// Advance the runtime clock one second at a time. The node samples its clock
+/// every second and ends capability sessions when the store clock shows no
+/// progress for five, so one large jump can close the session under test.
+/// Between steps, wait until the wall clock has moved so the next sample
+/// observes store-clock progress.
+async fn advance_with_fresh_clock(seconds: u64) {
+    for _ in 0..seconds {
+        let wall = std::time::SystemTime::now();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        while wall.elapsed().unwrap_or_default() < Duration::from_millis(2) {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 /// Moving the runtime clock makes the node's last clock sample stale, so it
 /// refuses new capability streams with `ephemeral_clock_unavailable` until its
 /// sampler runs again. Open the next socket once the node admits it.
@@ -900,17 +917,13 @@ async fn ssh_both_terminal_routes_refuse_a_stale_reattachment() {
     };
     let _: cap::TerminalOutput = h.invoke(TerminalAttach, None, &request).await.unwrap();
 
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(20)).await;
-    tokio::time::resume();
+    advance_with_fresh_clock(20).await;
     socket_after_clock_jump(&mut other).await;
     let _: cap::TerminalOutput = other.invoke(TerminalAttach, None, &request).await.unwrap();
     h.change_socket().await;
     other.change_socket().await;
 
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(10)).await;
-    tokio::time::resume();
+    advance_with_fresh_clock(10).await;
     socket_after_clock_jump(&mut h).await;
     socket_after_clock_jump(&mut other).await;
     assert_eq!(
