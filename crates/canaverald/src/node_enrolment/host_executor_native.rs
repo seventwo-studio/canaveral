@@ -151,10 +151,118 @@ fn setup_worker(root: &Path, private: &Path, project: ProjectScope) -> PathBuf {
         "range": { "base": "10.80.0.0", "prefix": 24, "project_prefix": 28 },
         "ctr": bin("ctr"), "shim": bin("containerd-shim-runc-v2"), "runc": bin("runc"),
         "ip": system("ip"), "nsenter": system("nsenter"), "nft": system("nft"),
-        "conntrack": system("conntrack"), "unshare": system("unshare"),
+        "conntrack": system("conntrack"),
     });
     save(&path, &config, false).unwrap();
     path
+}
+
+const RESTART_CHILD: &str = "CNV_HOST_EXECUTOR_RESTART_CHILD";
+
+struct FixtureProcess(std::process::Child);
+
+impl Drop for FixtureProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn restart_child(root: &Path, local: &Path) {
+    use std::sync::atomic::Ordering;
+    let control = Arc::new(executor::FixtureControl::default());
+    let observer = control.clone();
+    let marker = local.join("restart-worker-opened");
+    std::thread::spawn(move || {
+        while !observer.opened.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        private_file::write_durable(&marker, b"", false).unwrap();
+    });
+    executor::Worker::run_fixture(
+        local.join("daemon"),
+        local.join("queue"),
+        local.join("host-worker.json"),
+        std::fs::read(root.join("registry-ca.pem")).unwrap(),
+        control,
+    )
+    .unwrap();
+}
+
+fn assert_restart_contains_before_opening_containerd(
+    root: &Path,
+    daemon: &Path,
+    queue: &Path,
+    config: &Path,
+    ca: Vec<u8>,
+) {
+    let local = config.parent().unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let case = format!("{module}::enrolled_container_stops_when_its_control_grants_end");
+    let mut exited_worker = FixtureProcess(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &case, "--ignored", "--nocapture"])
+            .env(RESTART_CHILD, local)
+            .spawn()
+            .unwrap(),
+    );
+    let opened = local.join("restart-worker-opened");
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while !opened.exists() {
+        assert!(
+            exited_worker.0.try_wait().unwrap().is_none(),
+            "executor child exited before opening"
+        );
+        assert!(
+            std::time::Instant::now() < until,
+            "executor child did not open"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let parent = std::fs::read_to_string(root.join("cgroup")).unwrap();
+    let group = Path::new(parent.trim()).join(format!("r-{:064x}", 1));
+    std::fs::create_dir(&group).unwrap();
+    let mut survivor = FixtureProcess(
+        std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+    );
+    std::fs::write(group.join("cgroup.procs"), survivor.0.id().to_string()).unwrap();
+    exited_worker.0.kill().unwrap();
+    assert!(!exited_worker.0.wait().unwrap().success());
+    assert!(std::fs::read_to_string(group.join("cgroup.events"))
+        .unwrap()
+        .lines()
+        .any(|line| line == "populated 1"));
+    let mut wrong_version: serde_json::Value = load(config).unwrap().unwrap();
+    wrong_version["containerdVersion"] = "0.0.0-restart-fixture".into();
+    let wrong_config = config.with_file_name("restart-worker.json");
+    save(&wrong_config, &wrong_version, false).unwrap();
+    let result = executor::Worker::run_fixture(
+        daemon.to_owned(),
+        queue.to_owned(),
+        wrong_config,
+        ca,
+        Arc::new(executor::FixtureControl::default()),
+    );
+    let events = std::fs::read_to_string(group.join("cgroup.events")).unwrap();
+    let already_exited = survivor.0.try_wait().unwrap().is_some();
+    if !already_exited {
+        let _ = survivor.0.kill();
+        survivor.0.wait().unwrap();
+    }
+    std::fs::remove_dir(&group).unwrap();
+    assert!(matches!(
+        result,
+        Err(Failure::Local("host_executor_containerd_unavailable"))
+    ));
+    assert!(
+        events.lines().any(|line| line == "frozen 1")
+            && events.lines().any(|line| line == "populated 0"),
+        "restart reached the engine before containing the surviving cgroup: {events}"
+    );
+    println!("restart contained the surviving cgroup before containerd version validation");
 }
 
 struct FinishWorker(Arc<executor::FixtureControl>);
@@ -226,6 +334,12 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         std::env::var_os("CNV_CONTAINER_FIXTURE")
             .expect("native host executor fixture requires CNV_CONTAINER_FIXTURE"),
     );
+    if let Some(local) = std::env::var_os(RESTART_CHILD) {
+        tokio::task::spawn_blocking(move || restart_child(&root, Path::new(&local)))
+            .await
+            .unwrap();
+        return;
+    }
     let fixture = RenewalFixture::start().await;
     let endpoint = fixture.listener.local_addr().unwrap();
     let controller = fixture.subject.actor();
@@ -573,9 +687,17 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let control = Arc::new(executor::FixtureControl::default());
     let _finish_worker = FinishWorker(control.clone());
     let finished_worker = control.clone();
-    let worker = tokio::task::spawn_blocking(move || {
-        executor::Worker::run_fixture(daemon, queue_path, config, ca, finished_worker)
-    });
+    let worker = {
+        let (daemon, queue_path, config, ca) = (
+            daemon.clone(),
+            queue_path.clone(),
+            config.clone(),
+            ca.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            executor::Worker::run_fixture(daemon, queue_path, config, ca, finished_worker)
+        })
+    };
     let mut exchange = |request, probe| contact_placement(&state, &key, request, probe);
     let endpoint_page = |object, consumer| placement::Request::ServiceEndpoints {
         nonce: Uuid::new_v4(),
@@ -895,5 +1017,10 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         !rules.contains("iifname @live") && !rules.contains("oifname @live"),
         "workload rules survived detach"
     );
+    tokio::task::spawn_blocking(move || {
+        assert_restart_contains_before_opening_containerd(&root, &daemon, &queue_path, &config, ca);
+    })
+    .await
+    .unwrap();
     println!("enrolled dedicated host verified authority, pulled, attached, started, fenced and detached");
 }

@@ -24,6 +24,12 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::executor::tests::renewal_recording_failure_is_counted_and_visible_after_reopen
   - capabilities:
+      - feature:host-executor-retired-queue-file-pruning
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::retired_queue_row_cleanup_resumes_and_preserves_a_namespace_pin
+  - capabilities:
       - network-effect:RenewDeadline
       - feature:project-network-exact-deadline-renewal
       - feature:project-network-stale-dns-distinct-from-empty
@@ -38,6 +44,7 @@ coverage:
       - feature:host-executor-probe-withdrawal-without-restart
       - feature:host-executor-network-horizon-renewal
       - feature:host-executor-watchdog-with-parked-executor
+      - feature:host-executor-restart-containment-without-containerd
     checks:
       - job: core/host-executor-native
         tests:
@@ -53,6 +60,16 @@ coverage:
           - canaverald-bin::cli::tests::subcommand_inventory
           - canaverald-bin::node_enrolment::executor::tests::executor_observes_exact_durable_work_without_launching
           - canaverald-bin::node_enrolment::first_placement::tests::first_placement_checks_signed_horizon_and_full_committed_binding
+  - capabilities:
+      - feature:container-attached-oci-annotation
+    checks:
+      - job: core/container
+        tests: [canaveral_container::native::oci::tests::attached_annotation_keeps_legacy_oci_ownership]
+  - capabilities:
+      - container-operation:Runtime.prove_unreleased
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::unreleased_proof_requires_prepared_inventory_and_containment]
   - capabilities:
       - container-operation:Runtime.fence_execution
       - container-operation:Runtime.observe_current

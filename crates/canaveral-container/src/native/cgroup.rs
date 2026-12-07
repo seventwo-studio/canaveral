@@ -22,6 +22,76 @@ pub struct CgroupBudget {
     pub limits: Limits,
 }
 
+impl CgroupBudget {
+    /// Contain surviving workloads in this executor's exclusively delegated
+    /// subtree before contacting the engine or replaying its journal.
+    pub fn contain_on_restart(&self) -> Result<(), Error> {
+        let groups = Cgroups::open(self)?;
+        let mut failed = false;
+        let mut replicas = Vec::new();
+        for entry in fs::Dir::read_from(&groups.parent)? {
+            let Ok(entry) = entry else {
+                failed = true;
+                continue;
+            };
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let Some(digest) = name.strip_prefix("r-") else {
+                continue;
+            };
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                continue;
+            }
+            match open(&groups.parent, name) {
+                Ok(Some(group)) => {
+                    // Apply both writes even if freeze reports an error.
+                    // Continue across groups so one failure cannot leave
+                    // another replica running.
+                    failed |= write(&group, "cgroup.freeze", "1").is_err();
+                    failed |= write(&group, "cgroup.kill", "1").is_err();
+                    replicas.push(name.to_owned());
+                }
+                Ok(None) => {}
+                Err(_) => failed = true,
+            }
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            // Keep only paths between passes. Opening all cgroups at once
+            // could exhaust descriptors and leave subsequent replicas running.
+            replicas.retain(|name| match open(&groups.parent, name) {
+                Ok(Some(group)) if matches!(frozen_and_empty(&group), Ok(true)) => false,
+                Ok(Some(group)) => {
+                    let _ = write(&group, "cgroup.kill", "1");
+                    true
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            });
+            if replicas.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if failed || !replicas.is_empty() {
+            return Err(Error::EngineUnavailable);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn frozen_and_empty(group: &File) -> Result<bool, Error> {
+    let events = read(group, "cgroup.events")?;
+    Ok(events.lines().any(|line| line == "frozen 1")
+        && events.lines().any(|line| line == "populated 0"))
+}
+
 pub(super) struct Cgroups {
     pub hierarchy: File,
     parent: File,
@@ -177,6 +247,16 @@ impl Cgroups {
     pub(super) fn replica_empty(&self, root: Uuid, execution: Execution) -> Result<bool, Error> {
         self.verify()?;
         open(&self.parent, &Self::replica(root, execution))?.map_or(Ok(true), |group| empty(&group))
+    }
+
+    pub(super) fn containment_confirmed(
+        &self,
+        root: Uuid,
+        execution: Execution,
+    ) -> Result<bool, Error> {
+        self.verify()?;
+        open(&self.parent, &Self::replica(root, execution))?
+            .map_or(Ok(true), |group| frozen_and_empty(&group))
     }
 
     pub(super) fn owns_replica(

@@ -61,6 +61,9 @@ pub(crate) trait Engine: Send {
     fn fence_execution(&mut self, _: &Target<'_>) -> Result<(), Error> {
         Err(Error::EngineUnavailable)
     }
+    fn containment_confirmed(&self, _: &Target<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error>;
     fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error>;
     fn prune(
@@ -326,6 +329,28 @@ impl Runtime {
         }
         let target = entry.target(self.root, self.namespace_owner(execution));
         self.engine.fence_execution(&target)
+    }
+
+    /// After fencing, prove this exact replica never passed a start effect.
+    /// A stopped inventory alone cannot distinguish an interrupted launch
+    /// from a task that was previously released.
+    pub fn prove_unreleased(&mut self, execution: Execution) -> Result<bool, Error> {
+        self.journal.healthy()?;
+        let Some(index) = self.find(execution) else {
+            return Ok(false);
+        };
+        let entry = &self.state.replicas[index];
+        if entry.phase != Phase::Created || entry.pending.is_some() {
+            return Ok(false);
+        }
+        let target = entry.target(self.root, self.namespace_owner(execution));
+        let probe = self.engine.probe(&target)?;
+        Ok(probe.states.len() == entry.spec.containers.len()
+            && probe
+                .states
+                .iter()
+                .all(|member| *member == EngineMember::Prepared)
+            && self.engine.containment_confirmed(&target)?)
     }
 
     /// Sample fresh owned inventory without allocating an operation receipt.

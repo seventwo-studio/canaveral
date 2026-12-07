@@ -168,6 +168,11 @@ impl Engine for Native {
         StopWatchdog::arm(group, target.root, target.execution, deadline)
     }
 
+    fn containment_confirmed(&self, target: &Target<'_>) -> Result<bool, Error> {
+        self.cgroups
+            .containment_confirmed(target.root, target.execution)
+    }
+
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error> {
         self.executor.block_on(self.inspect(target))
     }

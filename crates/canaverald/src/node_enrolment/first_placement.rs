@@ -396,6 +396,12 @@ mod tests {
                 &checkpoint
             )
             .is_err());
+        grant.recipient.incarnation += 1;
+        assert!(grant.verify(claim, subject, issuer, &checkpoint).is_err());
+        grant.recipient = subject;
+        grant.admission.admission.index = 15;
+        assert!(grant.verify(claim, subject, issuer, &checkpoint).is_err());
+        grant.admission.admission.index = 11;
         let exact = grant.admission.binding;
         grant.admission.binding = LeaseBinding::Vm;
         assert!(grant.verify(claim, subject, issuer, &checkpoint).is_err());

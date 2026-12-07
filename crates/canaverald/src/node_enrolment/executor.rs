@@ -170,6 +170,72 @@ impl Queue {
         )
     }
 
+    fn queued_intents(&self) -> Result<Vec<Intent>, Failure> {
+        let mut intents = Vec::new();
+        for row in
+            std::fs::read_dir(&self.root).map_err(|_| local("host_executor_queue_scan_failed"))?
+        {
+            let row = match row {
+                Ok(row) => row,
+                Err(error) => {
+                    tracing::warn!(condition = "host_executor_queue_row_invalid", kind = ?error.kind());
+                    continue;
+                }
+            };
+            let name = row.file_name();
+            let Some(permit) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix("-intent.json"))
+            else {
+                continue;
+            };
+            let path = row.path();
+            match load::<Intent>(&path) {
+                Ok(Some(intent))
+                    if self.path(intent.dispatch.work, "intent") == path
+                        && self
+                            .intent(&intent.dispatch)
+                            .is_ok_and(|saved| saved.as_ref() == Some(&intent)) =>
+                {
+                    intents.push(intent);
+                }
+                _ => tracing::debug!(
+                    condition = "host_executor_queue_row_invalid",
+                    permit = permit.parse::<u64>().ok(),
+                    "invalid container intent"
+                ),
+            }
+        }
+        intents.sort_unstable_by_key(|intent| intent.dispatch.work.permit.id);
+        Ok(intents)
+    }
+
+    fn prune_retired_sidecars(&self, intent: &Intent) -> Result<(), Failure> {
+        let private = self.root.join(intent.generation.to_string());
+        match private.join("netns").symlink_metadata() {
+            Ok(_) => return Err(local("host_executor_prune_namespace_present")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(local("host_executor_prune_failed")),
+        }
+        match std::fs::remove_dir_all(&private) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(local("host_executor_prune_failed")),
+        }
+        self.remove_execution_rows(
+            intent,
+            &["receipt", "probes", "probe-acks", "renewal-status"],
+        )
+    }
+
+    fn remove_execution_rows(&self, intent: &Intent, suffixes: &[&str]) -> Result<(), Failure> {
+        for suffix in suffixes {
+            private_file::remove_durable(&self.path(intent.dispatch.work, suffix))
+                .map_err(|_| local("host_executor_prune_failed"))?;
+        }
+        Ok(())
+    }
+
     fn track_renewal_recording<T>(
         &self,
         intent: &Intent,
@@ -359,6 +425,44 @@ pub(super) mod tests {
     use crate::node_enrolment::placement::Executor;
 
     #[test]
+    fn queue_scan_skips_corrupt_and_misnamed_intents() {
+        let (subject, dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(directory.path().join("queue"), subject, None).unwrap();
+        queue.enqueue(&dispatch).unwrap();
+        let intent = queue.intent(&dispatch).unwrap().unwrap();
+        save(&queue.root.join("999-intent.json"), &intent, false).unwrap();
+        private_file::write_durable(&queue.root.join("1-intent.json"), b"broken", false).unwrap();
+        assert_eq!(queue.queued_intents().unwrap(), vec![intent]);
+    }
+
+    #[test]
+    fn retired_queue_row_cleanup_resumes_and_preserves_a_namespace_pin() {
+        let (subject, dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(directory.path().join("queue"), subject, None).unwrap();
+        queue.enqueue(&dispatch).unwrap();
+        let intent = queue.intent(&dispatch).unwrap().unwrap();
+        let private = queue.root.join(intent.generation.to_string());
+        let pin = private.join("netns");
+        private_file::write_durable(&pin, b"", false).unwrap();
+        let receipt = queue.path(dispatch.work, "receipt");
+        private_file::write_durable(&receipt, b"fixture", false).unwrap();
+        assert!(queue.prune_retired_sidecars(&intent).is_err());
+        assert!(receipt.exists() && pin.exists());
+        private_file::remove_durable(&pin).unwrap();
+        queue.prune_retired_sidecars(&intent).unwrap();
+        let reopened = Queue::open_with_clock(queue.root.clone(), subject, None).unwrap();
+        assert_eq!(reopened.intent(&dispatch).unwrap(), Some(intent.clone()));
+        reopened.prune_retired_sidecars(&intent).unwrap();
+        reopened
+            .remove_execution_rows(&intent, &["intent", "execution"])
+            .unwrap();
+        assert!(!private.exists() && !receipt.exists());
+        assert!(reopened.intent(&dispatch).unwrap().is_none());
+    }
+
+    #[test]
     fn renewal_recording_failure_is_counted_and_visible_after_reopen() {
         use canaveral_supervisor::Outcome;
         let (subject, dispatch) = fixture();
@@ -464,7 +568,7 @@ pub(super) mod tests {
         assert_eq!(restarted.start(&dispatch).await, RemoteResult::Unknown);
         assert_eq!(restarted.intent(&dispatch).unwrap(), Some(intent.clone()));
         let boot = Uuid::from_u128(33);
-        let receipt = Receipt {
+        let mut receipt = Receipt {
             work: dispatch.work,
             generation: intent.generation,
             boot,
@@ -485,6 +589,18 @@ pub(super) mod tests {
             queue.result(&dispatch, Some((Uuid::nil(), Instant(49)))),
             RemoteResult::Unknown
         );
+        let mut changed = dispatch.clone();
+        changed.spec.name.push_str("-changed");
+        assert!(queue.intent(&changed).is_err());
+        let path = queue.path(dispatch.work, "receipt");
+        receipt.generation = Uuid::nil();
+        save(&path, &receipt, true).unwrap();
+        assert_eq!(
+            queue.result(&dispatch, Some((boot, Instant(49)))),
+            RemoteResult::Unknown
+        );
+        receipt.generation = intent.generation;
+        save(&path, &receipt, true).unwrap();
         dispatch.work.permit.reservation_revision = Some(13);
         assert_eq!(
             queue.result(&dispatch, Some((boot, Instant(49)))),

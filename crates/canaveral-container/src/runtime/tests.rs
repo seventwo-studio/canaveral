@@ -23,6 +23,7 @@ struct Fixture {
     fail_without_effect: bool,
     prune_unavailable: bool,
     extra_owned_artifact: bool,
+    contained: bool,
     require_registry: bool,
 }
 
@@ -32,6 +33,9 @@ struct Fake(Arc<Mutex<Fixture>>);
 impl Engine for Fake {
     fn needs_registry_images(&self) -> bool {
         self.0.lock().unwrap().require_registry
+    }
+    fn containment_confirmed(&self, _: &Target<'_>) -> Result<bool, Error> {
+        Ok(self.0.lock().unwrap().contained)
     }
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error> {
         let fixture = self.0.lock().unwrap();
@@ -297,6 +301,34 @@ fn run(driver: &mut Runtime, effect: Effect, request: Request) -> Result<Outcome
 }
 
 const EFFECTS: [Effect; 4] = [Effect::Create, Effect::Start, Effect::Stop, Effect::Destroy];
+
+#[test]
+fn unreleased_proof_requires_prepared_inventory_and_containment() {
+    let (dir, fake, mut runtime) = fixture();
+    let floors = AuthorityFloors::empty();
+    let execution = req(1).execution;
+    assert_eq!(
+        runtime.create(req(1), replica(), &floors).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    assert!(!runtime.prove_unreleased(execution).unwrap());
+    fake.0.lock().unwrap().contained = true;
+    assert!(runtime.prove_unreleased(execution).unwrap());
+    fake.0.lock().unwrap().stop_after = Some(1);
+    assert_eq!(runtime.start(req(2), &floors).unwrap(), Outcome::Held);
+    drop(runtime);
+    let mut runtime = reopen(&dir, &fake);
+    assert!(!runtime.prove_unreleased(execution).unwrap());
+    assert_eq!(
+        runtime.stop(req(3), &floors).unwrap(),
+        Outcome::Applied(Effect::Stop)
+    );
+    assert!(!runtime.prove_unreleased(execution).unwrap());
+    assert_eq!(
+        runtime.destroy(req(4), &floors).unwrap(),
+        Outcome::Applied(Effect::Destroy)
+    );
+}
 
 #[test]
 fn create_replay_binds_exact_network_and_restart_retains_it() {

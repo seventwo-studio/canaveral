@@ -268,10 +268,10 @@ canaverald host-executor --state-dir /var/lib/canaveral/node \
 | --- | --- | --- |
 | `organisation` and the node's committed tenancy | Match the dedicated organisation | `host_executor_organisation_mismatch` or `host_executor_shared_container_host` |
 | `containerdSocket`, `containerdVersion`, `ctr`, `shim`, `runc` | Private socket and exact installed versions and hashes | `host_executor_containerd_unavailable` or `host_executor_container_tool_unverified` |
-| `cgroupParent`, `cpuMillis`, `memoryBytes`, `processLimit` | Delegated cgroup v2 with freeze and kill, outside the daemon, supervisor and engine cgroups | `host_executor_containerd_unavailable` |
+| `cgroupParent`, `cpuMillis`, `memoryBytes`, `processLimit` | cgroup v2 delegated exclusively to this executor, with freeze and kill, outside the daemon, supervisor and engine cgroups | `host_executor_containerd_unavailable` |
 | `runtimeRoot`, `networkRoot`, `registryStaging`, `imageRoot`, `imageCacheBytes`, `imageBytes` | Private local state and a separate bounded containerd cache filesystem | `host_executor_engine_unavailable` or `host_executor_network_journal_unavailable` |
 | `range` with `base`, `prefix` and `project_prefix`, plus `ip`, `nft`, `nsenter`, `conntrack` | Reserved RFC1918 range and verified networking tools, in the managed network namespace | `host_executor_network_engine_unavailable` or `host_executor_network_tool_unverified` |
-| `unshare` | Verified absolute path and authority to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
+| Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
 | Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
 
 Every tool entry has a `path` and a hexadecimal `sha256`. The current native
@@ -279,14 +279,20 @@ adapter needs root-owned trusted paths, namespace mount administration and
 network administration. The worker writes a stub resolver configuration for
 the project gateway on port 53. It uses no external workload egress.
 
+A dedicated host may have both VM and container roles. Container admission
+still requires the dedicated tenancy and an exact committed container
+permit. A VM role supplies no alternative authority for that permit.
+
 The control service commits the container admission and an issuer obligation
 before answering the first challenge. The worker checks the signed horizon
 against the verified roster and the original suspend-counting send time.
 The supervisor persists that authority before pulling or preparing tasks.
 Linux releases an attached replica only after the cgroup watchdog is armed.
 The watchdog freezes and kills the owned cgroup without a containerd RPC.
-Cleanup requires physical and journal evidence. A start whose completion
-remains uncertain retains its fence and stays held.
+Cleanup requires physical and journal evidence. When an interrupted start
+can be proven unreleased from its prepared inventory and cgroup state, the
+executor reports a refusal. A start that may have run stays held for its
+slot after cleanup until control reports a committed fence.
 
 An enrolled host supervises up to eight executions concurrently. Each uses
 its own binding and watchdog. The container and network journals serialize
@@ -298,6 +304,8 @@ If the supervisor refuses to record a renewal request, the worker logs
 cumulative count in `<permit>-renewal-status.json` in the private queue.
 Successful request recording clears the condition and preserves the count.
 The existing certified cutoff still applies while recording fails.
+Finished queue files are pruned after control confirms a fence for their
+exact execution. Malformed queue rows are flagged and skipped.
 A full execution set reports `host_executor_execution_capacity`. Known
 pre-launch refusals retain a condition in the local receipt and use
 `executor_refused` in the control report. An ambiguous launch stays unknown.
@@ -310,7 +318,10 @@ evidence are current. Its stub listens at the project gateway on UDP port 53.
 
 The kernel continues to enforce the installed network deadline while the
 supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the
-supervisor independently of the daemon. The current restart path must open
-containerd before it can reapply containment to its recorded running
-replicas. Independent restart containment and the full host crash-cut
-matrix are pending before tenant use.
+supervisor independently of the daemon. Restart freezes and kills surviving
+replica cgroups and checks that they are frozen and empty before it opens
+containerd. The sweep uses the
+executor's exclusively delegated cgroup subtree, so malformed queue files
+and an unavailable engine cannot prevent it from requesting containment.
+Workload processes can continue until the supervisor restarts and the
+kernel confirms containment. The full host crash-cut matrix is pending.

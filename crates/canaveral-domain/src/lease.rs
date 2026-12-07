@@ -167,6 +167,11 @@ pub(crate) fn container_fence_floor(
         None => 0,
         _ => return Err(StoreError::Corrupt),
     };
+    let drain_floor = match reader.get(&RecordKey::PermanentDrain(node))? {
+        Some(Record::ExecutionRevision(revision)) => revision,
+        None => 0,
+        _ => return Err(StoreError::Corrupt),
+    };
     let mut fenced = Vec::new();
     for &id in executions {
         let Some(ledger) = lease_ledger(reader, id)? else {
@@ -175,12 +180,23 @@ pub(crate) fn container_fence_floor(
         let LeaseBinding::Container { work } = ledger.admission.binding else {
             continue;
         };
-        if work.node() == node
-            && (ledger.retired
-                || node_floor >= work.permit.id
-                || reader
-                    .get(&RecordKey::PermanentExecutionFence(work.permit.id))?
-                    .is_some())
+        if work.node() != node {
+            continue;
+        }
+        let replaced = match reader.get(&RecordKey::Subject(Subject::Object(work.object)))? {
+            Some(Record::Resource(Resource::Permanent(value))) => {
+                value.generation != work.generation()
+            }
+            Some(Record::Pruned) | None => true,
+            _ => return Err(StoreError::Corrupt),
+        };
+        if ledger.retired
+            || replaced
+            || drain_floor >= work.permit.id
+            || node_floor >= work.permit.id
+            || reader
+                .get(&RecordKey::PermanentExecutionFence(work.permit.id))?
+                .is_some()
         {
             fenced.push(id);
         }

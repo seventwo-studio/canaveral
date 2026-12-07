@@ -147,9 +147,7 @@ impl Drop for StopWatchdog {
 
 impl Shared {
     fn frozen_and_empty(&self) -> Result<bool, Error> {
-        let events = cgroup::read(&self.group, "cgroup.events")?;
-        Ok(events.lines().any(|line| line == "frozen 1")
-            && events.lines().any(|line| line == "populated 0"))
+        cgroup::frozen_and_empty(&self.group)
     }
 
     fn watch(&self) {

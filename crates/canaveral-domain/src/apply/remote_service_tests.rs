@@ -449,6 +449,23 @@ fn container_lease_binds_accepted_work_without_vm_fallback() {
         required_revocation: admission.required_revocation,
     };
     assert_eq!(check_lease_renewal(&tx, &renewal).unwrap(), Ok(()));
+    let scope = EphemeralScope::Project {
+        project: object.collection.project().unwrap(),
+    };
+    let allowed = ephemeral::policy(&tx, scope).ok().unwrap();
+    let mut denied = allowed.clone();
+    denied.image_sources.remove(&ImageSource::Registry);
+    tx.put(
+        RecordKey::EphemeralPolicy(scope),
+        Record::EphemeralPolicy(denied),
+    )
+    .unwrap();
+    assert_eq!(check(&tx, &admission), Err(LeaseRefusal::NotAdmitted));
+    tx.put(
+        RecordKey::EphemeralPolicy(scope),
+        Record::EphemeralPolicy(allowed),
+    )
+    .unwrap();
 
     let mut shared = dual.clone();
     shared.cluster.tenancy = NodeTenancy::Shared;
@@ -498,12 +515,60 @@ fn container_lease_binds_accepted_work_without_vm_fallback() {
     };
     assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(Vec::new()));
     tx.put(
+        RecordKey::PermanentDrain(HOST),
+        Record::ExecutionRevision(work.permit.id),
+    )
+    .unwrap();
+    assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(vec![id]));
+    tx.put(
+        RecordKey::PermanentDrain(HOST),
+        Record::ExecutionRevision(0),
+    )
+    .unwrap();
+
+    let old = permanent::row(&tx, object).ok().unwrap();
+    let mut newer = old.clone();
+    newer.generation += 1;
+    let key = RecordKey::Subject(Subject::Object(object));
+    tx.put(
+        key.clone(),
+        Record::Resource(Resource::Permanent(Box::new(newer))),
+    )
+    .unwrap();
+    assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(vec![id]));
+    tx.put(key, Record::Resource(Resource::Permanent(Box::new(old))))
+        .unwrap();
+    assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(Vec::new()));
+    tx.put(
         RecordKey::PermanentExecutionFence(work.permit.id),
         Record::ExecutionRevision(work.permit.id),
     )
     .unwrap();
     assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(vec![id]));
     assert_eq!(floor(&tx, SECOND), View::ContainerFenceFloor(Vec::new()));
+    tx.put(
+        RecordKey::PermanentExecutionFence(work.permit.id),
+        Record::Pruned,
+    )
+    .unwrap();
+    assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(Vec::new()));
+    assert_eq!(
+        apply(
+            &mut tx,
+            Command::V2(CommandV2 {
+                actor: Actor::Internal,
+                at: 0,
+                if_match: None,
+                operation: None,
+                mutation: Mutation::RetireProtectedExecution {
+                    execution_generation: id
+                },
+            })
+        )
+        .unwrap(),
+        Applied::Empty.into()
+    );
+    assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(vec![id]));
 }
 
 #[test]

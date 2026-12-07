@@ -10,7 +10,6 @@ use std::{
     net::Ipv4Addr,
     num::NonZeroU64,
     os::unix::fs::PermissionsExt,
-    process::Command,
     sync::Mutex,
 };
 
@@ -41,7 +40,8 @@ struct Settings {
     nsenter: Tool,
     nft: Tool,
     conntrack: Tool,
-    unshare: Tool,
+    #[serde(default, rename = "unshare")]
+    _legacy_unshare: Option<Tool>,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +224,7 @@ fn engine_unavailable(_: impl std::fmt::Debug) -> Failure {
 #[cfg(all(test, feature = "native-host-fixture"))]
 #[derive(Default)]
 pub(crate) struct FixtureControl {
+    pub(crate) opened: std::sync::atomic::AtomicBool,
     pub(crate) stop: std::sync::atomic::AtomicBool,
     pub(crate) park: std::sync::atomic::AtomicBool,
     pub(crate) parked: std::sync::atomic::AtomicBool,
@@ -258,21 +259,37 @@ impl Worker {
         .build_host()?;
         host.registry_ca = Some(ca);
         host.fixture_control = Some(control.clone());
+        control
+            .opened
+            .store(true, std::sync::atomic::Ordering::Release);
         host.run_loop(|| control.stop.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn build_host(self) -> Result<(Host, File), Failure> {
         let settings: Settings =
             load(&self.config)?.ok_or_else(|| local("host_executor_configuration_missing"))?;
-        let (subject, _) = member::MemberState::read(&self.state_dir)?
-            .ok_or_else(|| local("host_executor_enrolment_missing"))?
-            .local_identity()?;
-        let queue = Queue::open(self.queue, subject)?;
-        let owner = private_file::open_private(&queue.root.join("supervisor.lock"), true)
+        private_file::private_state_dir(&self.queue).map_err(engine_unavailable)?;
+        let owner = private_file::open_private(&self.queue.join("supervisor.lock"), true)
             .map_err(engine_unavailable)?;
         owner
             .try_lock()
             .map_err(|_| local("host_executor_already_owned"))?;
+        let cgroups = containers::CgroupBudget {
+            parent: settings.cgroup_parent.clone(),
+            limits: containers::Limits {
+                cpu_millis: settings.cpu_millis,
+                memory_bytes: settings.memory_bytes,
+                processes: settings.process_limit,
+            },
+        };
+        cgroups
+            .contain_on_restart()
+            .map_err(|_| local("host_executor_restart_containment_unconfirmed"))?;
+
+        let (subject, _) = member::MemberState::read(&self.state_dir)?
+            .ok_or_else(|| local("host_executor_enrolment_missing"))?
+            .local_identity()?;
+        let queue = Queue::open(self.queue, subject)?;
         let mut network_floors = network_floors();
         if let Some(record) = load::<FenceFloor>(&queue.root.join("fence-floor.json"))? {
             if record.subject != subject || record.fenced.len() > 1024 {
@@ -294,14 +311,7 @@ impl Worker {
             containers::ContainerdConfig {
                 organisation,
                 supervisor_key: None,
-                cgroups: containers::CgroupBudget {
-                    parent: settings.cgroup_parent.clone(),
-                    limits: containers::Limits {
-                        cpu_millis: settings.cpu_millis,
-                        memory_bytes: settings.memory_bytes,
-                        processes: settings.process_limit,
-                    },
-                },
+                cgroups,
                 image_disk: containers::ImageDiskBudget {
                     root: settings.image_root.clone(),
                     max_cache_bytes: settings.image_cache_bytes,
@@ -360,19 +370,27 @@ impl Worker {
     }
 }
 
+#[derive(Default)]
+struct Reaper {
+    next: Option<std::time::Instant>,
+    after: u64,
+    query: Option<std::thread::JoinHandle<Result<Vec<Uuid>, Failure>>>,
+}
+
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
+        let mut reaper = Reaper::default();
         loop {
             let stopping = finished();
             if std::time::Instant::now() >= next_scan {
-                if let Err(error) = self.pass(&mut jobs, stopping) {
+                if let Err(error) = self.pass(&mut jobs, stopping, &mut reaper) {
                     tracing::warn!(condition = "host_executor_queue_scan_failed", %error, "container queue held");
                 }
                 next_scan = std::time::Instant::now() + Duration::from_millis(250);
             }
-            if stopping && jobs.is_empty() {
+            if stopping && jobs.is_empty() && reaper.query.is_none() {
                 return Ok(());
             }
             // Native network effects retain their synchronous serialized
@@ -390,6 +408,7 @@ impl Host {
         &self,
         jobs: &mut BTreeMap<u64, std::thread::JoinHandle<()>>,
         stopping: bool,
+        reaper: &mut Reaper,
     ) -> Result<(), Failure> {
         let finished: Vec<_> = jobs
             .iter()
@@ -401,52 +420,110 @@ impl Host {
                 tracing::error!("host executor thread failed");
             }
         }
+        let retired = if reaper
+            .query
+            .as_ref()
+            .is_some_and(|query| query.is_finished())
+        {
+            match reaper.query.take().expect("finished query").join() {
+                Ok(Ok(retired)) => retired,
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         if stopping {
             return Ok(());
         }
-        let mut paths = Vec::new();
-        for row in fs::read_dir(&self.queue.root).map_err(engine_unavailable)? {
-            let path = row.map_err(engine_unavailable)?.path();
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with("-intent.json"))
-            {
-                if paths.len() >= 1024 {
-                    return Err(local("host_executor_queue_capacity"));
-                }
-                paths.push(path);
-            }
-        }
-        paths.sort();
         let mut queued = Vec::new();
         let mut held = BTreeSet::new();
-        for path in paths {
-            let intent: Intent =
-                load(&path)?.ok_or_else(|| local("host_executor_intent_missing"))?;
-            if self.queue.intent(&intent.dispatch)? != Some(intent.clone()) {
-                return Err(local("host_executor_intent_conflict"));
-            }
+        let mut done = Vec::new();
+        for intent in self.queue.queued_intents()? {
+            let permit = intent.dispatch.work.permit.id;
             let work = intent.dispatch.work;
             if jobs.contains_key(&work.permit.id) {
                 continue;
             }
             let cut_file = self.queue.path(work, "execution");
-            let Some(cut) = load::<Cut>(&cut_file)? else {
-                queued.push((intent, cut_file));
-                continue;
+            let cut = match load::<Cut>(&cut_file) {
+                Ok(Some(cut)) if cut.generation == intent.generation => cut,
+                Ok(None) => {
+                    queued.push((intent, cut_file));
+                    continue;
+                }
+                _ => {
+                    held.insert(intent.dispatch.assignment_id);
+                    tracing::debug!(
+                        condition = "host_executor_queue_row_invalid",
+                        permit,
+                        "invalid execution cut"
+                    );
+                    continue;
+                }
             };
-            if cut.generation != intent.generation {
-                return Err(local("host_executor_generation_conflict"));
-            }
             if cut.done {
+                if cut.may_have_started
+                    && !cut.start_confirmed
+                    && cut.refusal.is_none()
+                    && !retired.contains(&intent.generation)
+                {
+                    let assignment = intent.generation.try_into().map_err(engine_unavailable)?;
+                    if !self
+                        .networks()?
+                        .floors
+                        .fenced_assignments
+                        .contains(&assignment)
+                    {
+                        held.insert(intent.dispatch.assignment_id);
+                    }
+                }
+                done.push(intent);
                 continue;
             }
             let assignment = intent.dispatch.assignment_id;
-            if let Err(error) = self.clone().run_intent(intent, cut_file, Some(cut)) {
+            let uncertain_start =
+                cut.may_have_started && !cut.start_confirmed && cut.refusal.is_none();
+            if let Err(error) = self.clone().run_intent(intent, cut_file.clone(), Some(cut)) {
                 held.insert(assignment);
                 tracing::warn!(condition = "host_executor_execution_held", %error, "container recovery held");
+            } else if uncertain_start
+                && !load::<Cut>(&cut_file)
+                    .is_ok_and(|cut| cut.is_some_and(|cut| cut.done && cut.refusal.is_some()))
+            {
+                held.insert(assignment);
             }
+        }
+        if !retired.is_empty() {
+            if let Err(error) = self.reap_finished(&done, &retired) {
+                tracing::debug!(condition = "host_executor_prune_deferred", %error, "finished execution pruning deferred");
+            }
+        }
+        let now = std::time::Instant::now();
+        if reaper.query.is_none() && !done.is_empty() && reaper.next.is_none_or(|next| now >= next)
+        {
+            let first =
+                done.partition_point(|intent| intent.dispatch.work.permit.id <= reaper.after);
+            let batch: Vec<_> = done[first..]
+                .iter()
+                .chain(&done[..first])
+                .take(32)
+                .collect();
+            reaper.after = batch
+                .last()
+                .expect("nonempty reap batch")
+                .dispatch
+                .work
+                .permit
+                .id;
+            reaper.next = Some(now + Duration::from_secs(10));
+            let host = self.clone();
+            let ids = batch.into_iter().map(|intent| intent.generation).collect();
+            reaper.query = Some(
+                std::thread::Builder::new()
+                    .name("host-executor-retirement".into())
+                    .spawn(move || host.read_fence_floor(ids))
+                    .map_err(engine_unavailable)?,
+            );
         }
         // A held execution prevents another start of its slot.
         for (intent, cut_file) in queued {
@@ -577,10 +654,7 @@ impl Host {
             .ok_or_else(|| local("host_executor_enrolment_missing"))
     }
 
-    fn refresh_floor(&self, executions: Vec<Uuid>) -> Result<(), Failure> {
-        if executions.is_empty() {
-            return Ok(());
-        }
+    fn read_fence_floor(&self, executions: Vec<Uuid>) -> Result<Vec<Uuid>, Failure> {
         let member = self.member()?;
         let (subject, key) = member.local_identity()?;
         if subject != self.queue.subject {
@@ -600,6 +674,15 @@ impl Host {
         else {
             return Err(crypto_error());
         };
+        Ok(fenced)
+    }
+
+    fn refresh_floor(&self, executions: Vec<Uuid>) -> Result<(), Failure> {
+        if executions.is_empty() {
+            return Ok(());
+        }
+        let fenced = self.read_fence_floor(executions)?;
+        let subject = self.queue.subject;
         let mut network = self.networks()?;
         let mut next = network.floors.fenced_assignments.clone();
         for id in fenced {
@@ -618,6 +701,43 @@ impl Host {
                 true,
             )?;
             network.floors.fenced_assignments = next;
+        }
+        Ok(())
+    }
+
+    fn reap_finished(&self, done: &[Intent], fenced: &[Uuid]) -> Result<(), Failure> {
+        let mut completed = Vec::new();
+        for intent in done
+            .iter()
+            .filter(|intent| fenced.contains(&intent.generation))
+        {
+            match self.queue.prune_retired_sidecars(intent) {
+                Ok(()) => completed.push(intent),
+                Err(error) => tracing::debug!(condition = "host_executor_prune_deferred",
+                    permit = intent.dispatch.work.permit.id, %error, "finished execution pruning deferred"),
+            }
+        }
+        let mut network = self.networks()?;
+        let mut next = network.floors.fenced_assignments.clone();
+        for intent in &completed {
+            next.remove(&intent.generation.try_into().map_err(engine_unavailable)?);
+        }
+        if next != network.floors.fenced_assignments {
+            save(
+                &self.queue.root.join("fence-floor.json"),
+                &FenceFloor {
+                    subject: self.queue.subject,
+                    fenced: next.clone(),
+                },
+                true,
+            )?;
+            network.floors.fenced_assignments = next;
+        }
+        drop(network);
+        for intent in completed {
+            // Preserve the done cut until its launchable queue entry is gone.
+            self.queue
+                .remove_execution_rows(intent, &["intent", "execution"])?;
         }
         Ok(())
     }
@@ -1141,20 +1261,19 @@ impl Host {
         resolver: &Path,
         gateway: Ipv4Addr,
     ) -> Result<(), Failure> {
-        let _verified = self.settings.unshare.container()?;
         private_file::write_durable(namespace, b"", false).map_err(engine_unavailable)?;
-        let mut option = std::ffi::OsString::from("--net=");
-        option.push(namespace);
-        if !Command::new(&self.settings.unshare.path)
-            .env_clear()
-            .arg(option)
-            .args(["--", "/bin/true"])
-            .status()
+        let target = namespace.to_owned();
+        std::thread::Builder::new()
+            .name("host-executor-netns".into())
+            .spawn(move || {
+                use rustix::thread::{unshare, UnshareFlags};
+                unshare(UnshareFlags::NEWNET)?;
+                rustix::mount::mount_bind("/proc/thread-self/ns/net", &target)
+            })
             .map_err(engine_unavailable)?
-            .success()
-        {
-            return Err(local("host_executor_namespace_unavailable"));
-        }
+            .join()
+            .map_err(engine_unavailable)?
+            .map_err(|_| local("host_executor_namespace_unavailable"))?;
         let resolver_body = format!("nameserver {gateway}\nsearch cnv\n");
         private_file::write_durable(resolver, resolver_body.as_bytes(), false)
             .map_err(engine_unavailable)?;
@@ -1300,20 +1419,21 @@ impl Host {
             execution,
             operation: op(offset),
         };
-        let containment = if cut.may_have_started {
-            self.runtime
-                .try_lock()
-                .map_err(engine_unavailable)
-                .and_then(|mut runtime| {
-                    runtime
-                        .fence_execution(execution)
-                        .map_err(engine_unavailable)
-                })
-        } else {
-            Ok(())
-        };
+        if cut.may_have_started {
+            let mut runtime = self.runtime.try_lock().map_err(engine_unavailable)?;
+            // A replay can reach this cut after stop and destroy consumed the
+            // live inventory. Their receipts are checked below.
+            let _ = runtime.fence_execution(execution);
+            if !cut.start_confirmed
+                && cut.refusal.is_none()
+                && runtime.prove_unreleased(execution).unwrap_or(false)
+            {
+                cut.refusal = Some("host_executor_interrupted_before_start".to_owned());
+                save(cut_file, cut, true)?;
+            }
+        }
         self.networks()?.publications.remove(&intent.generation);
-        let report = if cut.may_have_started {
+        let report = if cut.may_have_started && cut.refusal.is_none() {
             self.write_receipt(intent, Uuid::nil(), Instant(0), RemoteResult::Unknown)
         } else {
             self.queue.refuse(
@@ -1333,11 +1453,7 @@ impl Host {
                 return Err(local("host_executor_network_fence_unconfirmed"));
             }
         }
-        containment?;
         report?;
-        if cut.may_have_started && !cut.start_confirmed {
-            return Err(local("host_executor_start_unconfirmed"));
-        }
         let mut runtime = self.runtime.try_lock().map_err(engine_unavailable)?;
         let stopped = runtime
             .stop(request(3), &container_floors())

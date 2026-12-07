@@ -72,35 +72,26 @@ pub(super) fn matches_spec(
     architecture: &str,
     require_current: bool,
 ) -> Result<bool, Error> {
-    Ok(actual
-        == render(
-            member,
-            cgroup,
-            owner,
-            network,
-            architecture,
-            Profile::Current,
-        )?
+    let matches = |profile| -> Result<bool, Error> {
+        Ok(
+            actual == render(member, cgroup, owner, network, architecture, profile)?
+                || (network.is_some()
+                    && actual
+                        == render_with_annotation(
+                            member,
+                            cgroup,
+                            owner,
+                            network,
+                            architecture,
+                            profile,
+                            "isolated-placeholder",
+                        )?),
+        )
+    };
+    Ok(matches(Profile::Current)?
         || (!require_current
             && architecture == "x86_64"
-            && (actual
-                == render(
-                    member,
-                    cgroup,
-                    owner,
-                    network,
-                    architecture,
-                    Profile::Previous,
-                )?
-                || actual
-                    == render(
-                        member,
-                        cgroup,
-                        owner,
-                        network,
-                        architecture,
-                        Profile::BeforeFork,
-                    )?)))
+            && (matches(Profile::Previous)? || matches(Profile::BeforeFork)?)))
 }
 
 fn render(
@@ -110,6 +101,23 @@ fn render(
     network: Option<&AttachedNetwork>,
     arch: &str,
     profile: Profile,
+) -> Result<Vec<u8>, Error> {
+    let annotation = if network.is_some() {
+        "attached-project"
+    } else {
+        "isolated-placeholder"
+    };
+    render_with_annotation(member, cgroup, owner, network, arch, profile, annotation)
+}
+
+fn render_with_annotation(
+    member: &ContainerSpec,
+    cgroup: &str,
+    owner: &str,
+    network: Option<&AttachedNetwork>,
+    arch: &str,
+    profile: Profile,
+    annotation: &str,
 ) -> Result<Vec<u8>, Error> {
     let architecture = match arch {
         "x86_64" => "SCMP_ARCH_X86_64",
@@ -337,7 +345,7 @@ fn render(
                 ]
             }
         },
-        "annotations": {OWNER: owner, "canaveral.network": "isolated-placeholder"}
+        "annotations": {OWNER: owner, "canaveral.network": annotation}
     });
     serde_json::to_vec(&value).map_err(|_| Error::EngineUnavailable)
 }
@@ -397,6 +405,56 @@ mod tests {
         arm_syscalls.truncate(last_common + 1);
         assert_eq!(actual_for("aarch64"), arm_expected);
         assert_eq!(actual(&member()), actual_for(std::env::consts::ARCH));
+    }
+
+    #[test]
+    fn attached_annotation_keeps_legacy_oci_ownership() {
+        let project = crate::Id::try_from(uuid::Uuid::from_u128(4)).unwrap();
+        let execution = crate::Execution {
+            organisation: crate::Id::try_from(uuid::Uuid::from_u128(1)).unwrap(),
+            workload: crate::Id::try_from(uuid::Uuid::from_u128(2)).unwrap(),
+            generation: std::num::NonZeroU64::MIN,
+            slot: 0,
+            node_incarnation: std::num::NonZeroU64::MIN,
+            permit: crate::Id::try_from(uuid::Uuid::from_u128(3)).unwrap(),
+        };
+        let attached = crate::attached_network::fixture_network(project, execution, 5);
+        let member = member();
+        let group = "/canaveral-fixture/r-fixture/member";
+        let current = render(
+            &member,
+            group,
+            "owner",
+            Some(&attached),
+            "aarch64",
+            Profile::Current,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&current).unwrap();
+        assert_eq!(
+            value["annotations"]["canaveral.network"],
+            "attached-project"
+        );
+        let legacy = render_with_annotation(
+            &member,
+            group,
+            "owner",
+            Some(&attached),
+            "aarch64",
+            Profile::Current,
+            "isolated-placeholder",
+        )
+        .unwrap();
+        assert!(matches_spec(
+            &member,
+            group,
+            "owner",
+            Some(&attached),
+            &legacy,
+            "aarch64",
+            true
+        )
+        .unwrap());
     }
 
     fn actual_for(arch: &str) -> Value {
