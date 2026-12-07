@@ -206,6 +206,22 @@ pub(super) struct TaskReply {
 }
 
 #[derive(Message)]
+pub(super) struct WaitReply {
+    #[prost(uint32, tag = "1")]
+    pub exit_status: u32,
+    #[prost(message, optional, tag = "2")]
+    pub exited_at: Option<ExitTimestamp>,
+}
+
+#[derive(Message)]
+pub(super) struct ExitTimestamp {
+    #[prost(int64, tag = "1")]
+    pub seconds: i64,
+    #[prost(int32, tag = "2")]
+    pub nanos: i32,
+}
+
+#[derive(Message)]
 pub(super) struct Kill {
     #[prost(string, tag = "1")]
     pub container_id: String,

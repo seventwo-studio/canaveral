@@ -725,6 +725,14 @@ fixture TLS CA and loopback registry, and injects a verified mesh response
 in place of WireGuard. A three-node trial must verify the live mesh and
 public registry.
 
+The fixture requires a committed exit code of zero from the HTTP client
+after it has renewed its lease. The host opens a containerd task wait before
+start and retains the returned status if the task disappears from inventory.
+It saves a verified natural exit locally before deleting the task. Control
+receives that exit after the host proves cleanup. If the shim or daemon
+disappears before returning a status and no verified status was saved, the
+host can still prove absence but cannot report an exit code.
+
 Deleting a remote service withdraws renewal authority, so its host loses
 the lease and cleans up. Control still delivers the exact dispatched permit
 while the service is deleting, and the host only observes it. Started and

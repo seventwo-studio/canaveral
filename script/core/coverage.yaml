@@ -242,6 +242,13 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
   - capabilities:
+      - feature:containerd-retained-task-exit
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::retained_exit_survives_missing_task_without_faking_stop_proof]
+      - job: core/host-executor-native
+        tests: [canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end]
+  - capabilities:
       - cli:host-executor
       - feature:host-executor-exact-durable-handoff
       - feature:host-executor-observation-freshness
@@ -256,7 +263,7 @@ coverage:
       - feature:container-attached-oci-annotation
     checks:
       - job: core/container
-        tests: [canaveral_container::native::oci::tests::attached_annotation_keeps_legacy_oci_ownership]
+        tests: [canaveral_container::oci::tests::attached_annotation_keeps_legacy_oci_ownership]
   - capabilities:
       - container-operation:Runtime.prove_unreleased
     checks:

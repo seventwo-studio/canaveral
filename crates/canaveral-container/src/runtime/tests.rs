@@ -3,6 +3,18 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn retained_exit_survives_missing_task_without_faking_stop_proof() {
+    use EngineMember::*;
+    assert_eq!(retain_member_exit(Unknown, Some(0), true), Exited(0));
+    assert_eq!(retain_member_exit(Stopped, Some(17), true), Exited(17));
+    assert_eq!(retain_member_exit(Unknown, None, true), Unknown);
+    assert_eq!(retain_member_exit(Unknown, Some(0), false), Unknown);
+    assert_eq!(retain_member_exit(Running, Some(0), true), Running);
+    assert_eq!(retain_member_exit(Foreign, Some(0), true), Foreign);
+    assert_eq!(retain_member_exit(Exited(42), Some(0), true), Exited(42));
+}
+
 #[derive(Clone, Copy)]
 struct Object {
     root: Uuid,

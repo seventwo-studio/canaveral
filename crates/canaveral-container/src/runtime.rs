@@ -25,6 +25,20 @@ pub(crate) enum EngineMember {
     Foreign,
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn retain_member_exit(
+    inventory: EngineMember,
+    waited: Option<u32>,
+    empty: bool,
+) -> EngineMember {
+    match (inventory, waited, empty) {
+        (EngineMember::Unknown | EngineMember::Stopped, Some(status), true) => {
+            EngineMember::Exited(status)
+        }
+        _ => inventory,
+    }
+}
+
 pub(crate) struct Probe {
     pub(crate) states: Vec<EngineMember>,
     pub(crate) other: Vec<String>,
