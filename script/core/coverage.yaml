@@ -120,6 +120,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::executor::liveness::tests::held_or_stale_renewal_retries_only_while_the_installed_margin_remains
+          - canaverald-bin::node_enrolment::executor::liveness::tests::an_own_fence_ends_the_execution_as_fenced_before_any_retry
       - job: core/project-network
         tests:
           - canaveral_network::tests::another_executions_fence_holds_renewal_only_until_its_local_fence

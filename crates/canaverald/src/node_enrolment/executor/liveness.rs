@@ -14,22 +14,38 @@ pub(super) enum DeadlineRenewal {
     Retry,
     /// End the execution.
     Lost,
+    /// This execution's own assignment is in the local fence floor: end it
+    /// as fenced, whatever the refusal says.
+    Fenced,
 }
 
 /// Fencing one execution holds the shared project controller until that
 /// execution's own cleanup fences its endpoint. Another execution's renewal
 /// then sees `Held` or `Stale`. That is transient while its installed
-/// deadline still covers the renewal margin; anything else ends it.
+/// deadline still covers the renewal margin; anything else ends it. `Held`
+/// cannot tell another execution's fence from this one's, so the local fence
+/// floor is checked first.
 pub(super) fn after_unconfirmed_renewal(
+    fenced_here: bool,
     transient: bool,
     cutoff: Instant,
     now: Instant,
 ) -> DeadlineRenewal {
-    if transient && cutoff.0.saturating_sub(now.0) >= DEADLINE_RETRY_MARGIN_NS {
+    if fenced_here {
+        DeadlineRenewal::Fenced
+    } else if transient && cutoff.0.saturating_sub(now.0) >= DEADLINE_RETRY_MARGIN_NS {
         DeadlineRenewal::Retry
     } else {
         DeadlineRenewal::Lost
     }
+}
+
+/// Whether this execution's assignment is fenced. The local floor is
+/// consulted first, so a failed refresh from control never hides a fence
+/// already recorded here; `refresh` returns whether the refreshed floor
+/// contains it, or `None` when it could not be refreshed.
+pub(super) fn assignment_fenced(local: bool, refresh: impl FnOnce() -> Option<bool>) -> bool {
+    local || refresh() == Some(true)
 }
 
 /// The validity of a `Started` receipt written at `now`, right before a call
@@ -129,6 +145,28 @@ mod tests {
     const SEC: u64 = 1_000_000_000;
 
     #[test]
+    fn an_own_fence_ends_the_execution_as_fenced_before_any_retry() {
+        let cutoff = Instant(20 * SEC);
+        for transient in [true, false] {
+            for now in [Instant(10 * SEC), Instant(25 * SEC)] {
+                assert_eq!(
+                    after_unconfirmed_renewal(true, transient, cutoff, now),
+                    DeadlineRenewal::Fenced
+                );
+            }
+        }
+        let mut refreshed = false;
+        assert!(assignment_fenced(true, || {
+            refreshed = true;
+            None
+        }));
+        assert!(!refreshed, "a local fence needs no refresh");
+        assert!(assignment_fenced(false, || Some(true)));
+        assert!(!assignment_fenced(false, || Some(false)));
+        assert!(!assignment_fenced(false, || None));
+    }
+
+    #[test]
     fn held_or_stale_renewal_retries_only_while_the_installed_margin_remains() {
         let cutoff = Instant(20 * SEC);
         for (transient, now, expected) in [
@@ -139,7 +177,7 @@ mod tests {
             (false, Instant(10 * SEC), DeadlineRenewal::Lost),
         ] {
             assert_eq!(
-                after_unconfirmed_renewal(transient, cutoff, now),
+                after_unconfirmed_renewal(false, transient, cutoff, now),
                 expected,
                 "transient {transient} at {now:?}"
             );

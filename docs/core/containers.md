@@ -381,7 +381,11 @@ native mutations. A signed renewal first advances the watchdog, then
 replaces the exact attachment's kernel deadline after checking its previous
 live deadline and committed fence floor. Fencing one execution holds the
 shared project network until that execution's cleanup applies the fence
-locally. Another execution whose extension is refused as held or stale keeps
+locally. The worker first checks its own assignment in the local fence
+floor: if it is there, the execution ends with
+`host_executor_assignment_fenced`, whatever the refusal says, and the
+periodic fence check also reads that local floor before it asks control.
+Another execution whose extension is refused as held or stale keeps
 its installed deadline and retries while that deadline has at least four
 seconds left. Any other unconfirmed extension, or one without that margin,
 ends the execution and is fenced. The worker rewrites the `Started` receipt

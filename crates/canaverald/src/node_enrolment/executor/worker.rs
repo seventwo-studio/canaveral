@@ -1226,15 +1226,29 @@ impl Host {
                         .sample()
                         .map_or(Instant(u64::MAX), |(_, now)| now);
                     let cutoff = Instant(installed.millis.get() * 1_000_000);
-                    if liveness::after_unconfirmed_renewal(transient, cutoff, now)
-                        == liveness::DeadlineRenewal::Lost
-                    {
-                        self.queue.record_authority_loss(
-                            intent,
-                            liveness::AuthorityLoss::AttachmentRenewalUnconfirmed,
-                            &(result, installed.millis.get(), now.0),
-                        )?;
-                        return Err(local("host_executor_attachment_renewal_unconfirmed"));
+                    let fenced_here = self
+                        .networks()?
+                        .floors
+                        .fenced_assignments
+                        .contains(&assignment);
+                    match liveness::after_unconfirmed_renewal(fenced_here, transient, cutoff, now) {
+                        liveness::DeadlineRenewal::Retry => {}
+                        liveness::DeadlineRenewal::Fenced => {
+                            self.queue.record_authority_loss(
+                                intent,
+                                liveness::AuthorityLoss::AssignmentFenced,
+                                &(result, intent.generation),
+                            )?;
+                            return Ok(());
+                        }
+                        liveness::DeadlineRenewal::Lost => {
+                            self.queue.record_authority_loss(
+                                intent,
+                                liveness::AuthorityLoss::AttachmentRenewalUnconfirmed,
+                                &(result, installed.millis.get(), now.0),
+                            )?;
+                            return Err(local("host_executor_attachment_renewal_unconfirmed"));
+                        }
                     }
                 }
             }
@@ -1270,13 +1284,16 @@ impl Host {
             }
             if std::time::Instant::now() >= next {
                 self.keep_started(intent, boot, observed, due, cutoff, DEADLINE)?;
-                if self.refresh_floor(vec![intent.generation]).is_ok()
-                    && self
-                        .networks()?
-                        .floors
-                        .fenced_assignments
-                        .contains(&assignment)
-                {
+                let local = self
+                    .networks()?
+                    .floors
+                    .fenced_assignments
+                    .contains(&assignment);
+                if liveness::assignment_fenced(local, || {
+                    self.refresh_floor(vec![intent.generation]).ok()?;
+                    let network = self.networks().ok()?;
+                    Some(network.floors.fenced_assignments.contains(&assignment))
+                }) {
                     self.queue.record_authority_loss(
                         intent,
                         liveness::AuthorityLoss::AssignmentFenced,
