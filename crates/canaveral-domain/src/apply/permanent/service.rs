@@ -89,29 +89,29 @@ pub(super) fn observe(
     value: &PermanentResource,
     work: PermanentWork,
     sample: PermanentObservation,
-) -> StorageResult<(bool, bool)> {
+    repeated: bool,
+) -> StorageResult<Option<(bool, bool)>> {
     let running = sample.state == (PermanentObservationState::Running { ready: true });
-    let PermanentConfig::Service(service) = &value.spec.workload else {
-        return Ok((running, false));
-    };
     let now = maintenance::clock(reader)?.at;
+    // The existing per-permit health record also holds the committed time
+    // of the latest accepted lifecycle sample, including for VMs.
     let mut state = health(reader, work.permit)?;
-    let before = valid_until(service, &state, now);
-    if running {
-        if now.saturating_sub(state.observed_at) >= SERVICE_OBSERVATION_STALE_SECONDS {
-            reset_probes(&mut state);
-        }
+    if repeated && state.observed_at == now {
+        return Ok(None);
+    }
+    let PermanentConfig::Service(service) = &value.spec.workload else {
         state.observed_at = now;
-    } else {
+        save(plan, work.permit, state);
+        return Ok(Some((running, false)));
+    };
+    let before = ready(service, &state, now);
+    if !running || now.saturating_sub(state.observed_at) >= SERVICE_OBSERVATION_STALE_SECONDS {
         reset_probes(&mut state);
     }
+    state.observed_at = now;
     save(plan, work.permit, state);
-    let after = if running {
-        valid_until(service, &state, now)
-    } else {
-        None
-    };
-    Ok((after.is_some(), running && before != after))
+    let after = running && ready(service, &state, now);
+    Ok(Some((after, running && before != after)))
 }
 
 fn reset_probes(state: &mut Health) {
@@ -184,11 +184,13 @@ pub(super) fn report(
     if now.saturating_sub(state.observed_at) >= SERVICE_OBSERVATION_STALE_SECONDS {
         return Err(ErrorCode::PermanentReportStale.into());
     }
-    let before = valid_until(service, &state, now);
+    let before = ready(service, &state, now);
     let probe = &mut state.probes[index];
-    // Keep progress bounded even when the caller uses sequence-only reports
-    // and the committed clock stops advancing.
-    if report.sequence <= probe.sequence || (probe.sequence != 0 && probe.at >= now) {
+    // A ready probe can accumulate failures until it withdraws readiness.
+    // Once unready, it cannot recover or spend more of this tick's budget.
+    let withdrawal = !report.passed && probe.ready && probe.failures < check.failure_threshold;
+    if report.sequence <= probe.sequence || (probe.sequence != 0 && probe.at >= now && !withdrawal)
+    {
         return Err(ErrorCode::PermanentReportStale.into());
     }
     if now.saturating_sub(probe.at) >= probe_lifetime(check) {
@@ -208,9 +210,9 @@ pub(super) fn report(
             .min(check.failure_threshold);
         probe.ready &= probe.failures < check.failure_threshold;
     }
-    let after = valid_until(service, &state, now);
+    let after = ready(service, &state, now);
     save(plan, work.permit, state);
-    project_ready(plan, value, work, after.is_some(), before != after)
+    project_ready(plan, value, work, after, before != after)
 }
 
 pub(super) fn refresh(

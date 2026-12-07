@@ -339,10 +339,16 @@ Container ordinals refer to the granted spec. Each container sequence
 increases within the exact execution and survives adapter restart. A failed
 or timed-out probe is a failed result. Samples for earlier permits and
 duplicates at or below the sequence watermark leave current readiness unchanged.
-Each container can advance its report once per committed second for its
-current execution, including when observation receipts are exhausted. A
-frozen clock permits at most one accepted report per container and
-execution at that second. Lifecycle changes preserve the pacing watermark.
+Each container can normally report once per committed second for its
+current execution, including when observation receipts are exhausted.
+A ready probe can also accept consecutive failures within that second,
+up to its failure threshold. Recovery waits for the clock to advance.
+Loss of running evidence resets probe readiness and preserves the probe
+sequence and pacing watermark.
+Each execution accepts a lifecycle sample once per committed second
+unless the evidence changes its observed state, hold or resolution.
+Repeated sequence-only samples within that second write nothing and
+leave the last accepted sequence in place.
 A service without probes still requires a fresh running observation.
 
 Readiness needs a fresh running sample and all configured probes ready.
@@ -375,8 +381,9 @@ including node incarnation and reservation revision. Service IDs and derived
 names are unique within each project. Networks and ingress key by project
 and name. Each row also carries `validUntil`, the earliest logical expiry
 of its running sample and all configured probes. A heartbeat or probe
-that changes endpoint readiness or the deadline publishes a service upsert.
-That advances the resource version and the endpoint page revision.
+that changes endpoint readiness publishes a service upsert and advances
+the resource version and endpoint page revision. A deadline-only
+refresh is visible on re-reading at the pinned clock without an upsert.
 A committed fence or retirement that withdraws an endpoint also advances it.
 
 Consumers must re-read on revision or clock changes. For cached traffic
@@ -386,6 +393,8 @@ sampling through commit, and reading through applying the endpoint page.
 Freshness starts at commit time, so report delivery delay adds to the age
 of the evidence.
 Expire the result with a monotonic timer even if no watch event arrives.
+A re-read at the same revision and clock may shorten the timer.
+Extending it requires a fresh read with an advanced revision or clock.
 Withdraw traffic when the margin consumes the remaining lifetime, when
 the delay cannot be bounded, or when the clock is unavailable.
 

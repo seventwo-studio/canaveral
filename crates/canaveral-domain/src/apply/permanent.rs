@@ -557,7 +557,7 @@ fn accept_observation(
     {
         return Err(ErrorCode::PermanentReportStale.into());
     }
-    if let Indeterminate { reason } = sample.state {
+    let sample = if matches!(sample.state, Indeterminate { .. }) {
         let exits = run
             .sample
             .map_or(0, |last| last.exits)
@@ -566,15 +566,14 @@ fn accept_observation(
             .sample
             .map_or(0, |last| last.restarts)
             .max(previous.map_or(0, |last| last.restarts));
-        run.sample = Some(PermanentObservation {
+        PermanentObservation {
             exits,
             restarts,
             ..sample
-        });
-        run.hold = Some(reason);
-        run.resolution = None;
-        return Ok((false, false));
-    }
+        }
+    } else {
+        sample
+    };
     if sample.restarts > sample.exits
         || run
             .sample
@@ -583,6 +582,45 @@ fn accept_observation(
     {
         return Err(ErrorCode::PermanentReportStale.into());
     }
+    let resolution = match sample.state {
+        Running { .. } => Some(PermanentResolution::Running),
+        Stopped
+        | Exited {
+            container: None, ..
+        } => Some(PermanentResolution::Stopped),
+        Absent => Some(PermanentResolution::Absent),
+        Exited {
+            container: Some(_), ..
+        }
+        | Indeterminate { .. } => None,
+    };
+    let repeated = run.sample.is_some_and(|last| {
+        last.state == sample.state
+            && (!matches!(sample.state, Absent | Stopped)
+                || last.uncertain_if_live == sample.uncertain_if_live)
+            && match sample.state {
+                Indeterminate { reason }
+                | Exited {
+                    pending_hold: Some(reason),
+                    ..
+                } => run.hold == Some(reason) && run.resolution.is_none(),
+                _ => resolution.is_none_or(|resolution| {
+                    run.hold.is_none() && run.resolution == Some(resolution)
+                }),
+            }
+    });
+    let Some((ready, endpoint_changed)) =
+        service::observe(plan, reader, value, work, sample, repeated)?
+    else {
+        return Ok((false, false));
+    };
+    if let Indeterminate { reason } = sample.state {
+        run.sample = Some(sample);
+        run.hold = Some(reason);
+        run.resolution = None;
+        return Ok((false, false));
+    }
+
     let live = current && !run.retiring;
     if live {
         if let Exited {
@@ -668,7 +706,6 @@ fn accept_observation(
         run.retiring = true;
     }
 
-    let (ready, endpoint_changed) = service::observe(plan, reader, value, work, sample)?;
     let state = match sample.state {
         Absent if current && run.retiring => Some(ReplicaState::Stopped),
         Running { .. } if live => Some(if ready {
@@ -718,18 +755,6 @@ fn accept_observation(
     }
     // A definite observation clears a matching hold only after all report
     // checks pass. Both updates are published by the same transaction plan.
-    let resolution = match sample.state {
-        Running { .. } => Some(PermanentResolution::Running),
-        Stopped
-        | Exited {
-            container: None, ..
-        } => Some(PermanentResolution::Stopped),
-        Absent => Some(PermanentResolution::Absent),
-        Exited {
-            container: Some(_), ..
-        }
-        | Indeterminate { .. } => None,
-    };
     if let Exited {
         pending_hold: Some(reason),
         ..

@@ -1855,6 +1855,7 @@ coverage:
       - state:PermanentConditionType.ScalingDown
       - feature:service-replica-scale-order
       - feature:service-independent-ordinal-cleanup
+      - feature:service-retained-replica-restart
       - feature:service-replica-crash-recovery
       - feature:service-replica-capacity-and-quota
     checks:
@@ -1874,11 +1875,15 @@ coverage:
       - limit:SERVICE_OBSERVATION_STALE_SECONDS
       - feature:service-probe-hysteresis-and-expiry
       - feature:service-probe-pacing
+      - feature:service-frozen-clock-observation-pacing
+      - feature:service-frozen-clock-probe-withdrawal
       - feature:service-running-evidence-before-ready
     checks:
       - job: core/foundation
         tests:
           - http::reconcile_cases::service_probes_withdraw_endpoints_without_lifecycle_effects
+          - canaveral_domain::apply::cluster_tests::permanent_tests::frozen_clock_repeated_run_observations_do_not_write_state
+          - canaveral_domain::apply::cluster_tests::permanent_tests::frozen_clock_probe_failures_can_withdraw_but_cannot_flap
           - canaveral_domain::apply::cluster_tests::permanent_tests::service_probe_pacing_survives_frozen_clock_and_exhausted_receipts
           - canaveral_domain::apply::cluster_tests::permanent_tests::service_without_probes_requires_a_fresh_running_sample_before_ready
           - canaveral_domain::testing::tests::memory_store_conforms
@@ -1894,6 +1899,7 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::service_endpoints_page_stable_ports_and_require_exact_project_authority
           - http::reconcile_cases::service_endpoint_projection_never_publishes_an_ineligible_permit
           - http::reconcile_cases::resumed_service_evidence_advances_endpoint_revision_at_the_same_clock
+          - canaveral_domain::apply::cluster_tests::permanent_tests::service_heartbeat_extends_expiry_without_changing_edit_version
           - http::reconcile_cases::volume_first_create_waits_for_the_whole_replica_attachment
   - capabilities:
       - error:service_clock_unavailable
