@@ -2685,6 +2685,9 @@ coverage:
           - canaveral_container::unpack::tests::verifies_each_layer_and_caps_the_combined_expanded_archive
           - canaveral_container::unpack::tests::rejects_metadata_that_can_expand_beyond_the_tar_header
           - canaveral_container::unpack::tests::hardlink_accounts_for_a_possible_overlay_copy_up
+          - canaveral_container::unpack::tests::timezone_aliases_do_not_charge_the_base_image_per_alias
+          - canaveral_container::unpack::tests::ambiguous_destination_invalidates_hardlink_provenance
+          - canaveral_container::unpack::tests::unpack_diagnostic_keeps_code_and_escapes_bounded_entry
           - canaveral_container::unpack::tests::refuses_ambiguous_regular_name_ending_in_slash
           - canaveral_container::unpack::tests::accepts_local_pax_mtime_for_regular_file
           - canaveral_container::unpack::tests::pax_and_gnu_metadata_are_bounded_and_apply_to_one_entry

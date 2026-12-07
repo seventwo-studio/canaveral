@@ -26,7 +26,7 @@ const MIB: u64 = 1024 * 1024;
 const MAX_NAME: usize = 311;
 const MAX_REPOSITORY: usize = 255;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PullError {
     Reference,
     Limits,
@@ -46,17 +46,47 @@ pub enum PullError {
     SizeMismatch,
     DigestMismatch,
     InvalidDocument,
-    UnpackBudget,
+    UnpackBudget(UnpackRefusal),
     Staging,
 }
 
 impl std::fmt::Display for PullError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "registry pull: {self:?}")
+        match self {
+            Self::UnpackBudget(refusal) => write!(
+                out,
+                "registry pull: UnpackBudget ({}, entry {:?})",
+                refusal.rule, refusal.entry
+            ),
+            _ => write!(out, "registry pull: {self:?}"),
+        }
     }
 }
 
 impl std::error::Error for PullError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnpackRefusal {
+    pub rule: &'static str,
+    pub entry: String,
+}
+
+impl UnpackRefusal {
+    pub(crate) fn at(rule: &'static str, entry: &str) -> PullError {
+        const MAX_ENTRY: usize = 96;
+        let mut bounded =
+            String::from_utf8_lossy(&entry.as_bytes()[..entry.len().min(MAX_ENTRY)]).into_owned();
+        if entry.len() > MAX_ENTRY {
+            bounded.push_str("...");
+        } else if bounded.is_empty() {
+            bounded.push_str("<archive>");
+        }
+        PullError::UnpackBudget(Self {
+            rule,
+            entry: bounded,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RegistryProject {
@@ -628,9 +658,7 @@ impl RegistryClient {
             let mut response = session.blob(blob).await?;
             header(archive, &blob_path(blob), blob.size)?;
             while let Some(chunk) = response.next().await? {
-                budget
-                    .push(chunk.as_ref())
-                    .map_err(|_| PullError::UnpackBudget)?;
+                budget.push(chunk.as_ref())?;
                 archive
                     .write_all(chunk.as_ref())
                     .map_err(|_| PullError::Staging)?;

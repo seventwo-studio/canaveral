@@ -207,7 +207,12 @@ sizes. It applies bounded local PAX path, linkpath, size, mtime, uid and gid,
 and bounded GNU long names and links, to a single following entry. Sparse
 records, unknown PAX keys and all xattrs are refused. Xattrs can change file
 capabilities or overlay semantics. A non-directory name ending in a slash
-is refused after accounting for USTAR prefixes and name overrides.
+is refused after accounting for USTAR prefixes and name overrides. Hardlinks
+to a regular file proved fresh in the same layer incur the entry charge.
+Other hardlinks retain the conservative lower-layer copy-up charge. The
+scanner discards this proof when an unresolved path, whiteout or directory
+replacement could invalidate it. An `UnpackBudget` error includes the
+refused rule and a bounded, escaped entry name.
 
 A partial pull leaves no usable archive. The next attempt fetches the same
 digests into new anonymous files. The archive is flushed and synced before

@@ -345,16 +345,21 @@ fn exact_limits_and_oversized_manifest_config_layer_count_layer_and_total() {
                 },
                 PullError::TotalSize,
             ),
-            (
-                PullLimits {
-                    expanded_bytes: exact.expanded_bytes - 1,
-                    ..exact
-                },
-                PullError::UnpackBudget,
-            ),
         ] {
             error(client(1, &dir, limit).pull(&pin).await, expected);
         }
+        let small = client(
+            1,
+            &dir,
+            PullLimits {
+                expanded_bytes: exact.expanded_bytes - 1,
+                ..exact
+            },
+        );
+        assert!(matches!(
+            small.pull(&pin).await,
+            Err(PullError::UnpackBudget(_))
+        ));
         let mut image = image;
         let extra = image.leaf["layers"][0].clone();
         image.leaf["layers"].as_array_mut().unwrap().push(extra);

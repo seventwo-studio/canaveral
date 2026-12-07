@@ -362,7 +362,7 @@ impl<'a> Body<'a> {
         };
         let size = chunk.len() as u64;
         if size > self.max - self.consumed {
-            return Err(self.limit);
+            return Err(self.limit.clone());
         }
         self.consumed += size;
         if self.exact.is_some_and(|expected| self.consumed > expected) {

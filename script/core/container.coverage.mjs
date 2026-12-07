@@ -40,7 +40,7 @@ export function derive(add, rustMembers) {
     .filter(method => method === 'create_with_registry_images')
     .map(method => 'Runtime.' + method));
   add('registry-operation', registryMethods);
-  add('registry-error', rustMembers(registry, 'pub enum PullError', /^    ([A-Z]\w*),/gm));
+  add('registry-error', rustMembers(registry, 'pub enum PullError', /^    ([A-Z]\w*)[,(]/gm));
   add('registry-limit', rustMembers(registry, 'pub struct PullLimits', /^    pub (\w+):/gm));
   add('container-limit', rustMembers(spec, 'pub struct Limits\\b', /^    pub (\w+):/gm));
 }

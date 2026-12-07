@@ -84,7 +84,10 @@ pub fn check(reference: &str) {
         PullLimits::default(),
     )
     .unwrap();
-    let verified = pull(&client, reference).expect("verify registry image");
+    let verified = pull(&client, reference).unwrap_or_else(|error| {
+        eprintln!("verify registry image: {error}");
+        std::process::exit(1);
+    });
     println!("Verified {}", verified.image_digest().as_str());
 }
 
@@ -119,7 +122,8 @@ pub fn refuses_ambiguous_tar(root: &Path, project: RegistryProject) {
     go.stdin.take().unwrap().write_all(&archive).unwrap();
     assert!(go.wait().unwrap().success());
     let result = serve_layer(root, project, archive);
-    assert_eq!(result.err(), Some(PullError::UnpackBudget));
+    assert!(matches!(result, Err(PullError::UnpackBudget(ref refusal))
+        if refusal.rule == "ambiguous-trailing-slash"));
 }
 
 fn serve_layer(

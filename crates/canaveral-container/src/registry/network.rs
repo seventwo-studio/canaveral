@@ -19,7 +19,8 @@ impl AccessPolicy {
         }
         Ok(Self {
             private: Arc::from(addresses),
-            ..Self::default()
+            #[cfg(any(test, feature = "native-fixture"))]
+            loopback: false,
         })
     }
 
