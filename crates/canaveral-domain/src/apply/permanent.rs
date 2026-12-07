@@ -322,6 +322,10 @@ fn reservation_for_permit(
         if !ledger.reservations.get(&id).is_some_and(|reservation| {
             reservation.bucket == Bucket::Permanent
                 && reservation.organisation_id == request.organisation_id
+                && node
+                    .cluster
+                    .tenancy
+                    .permits(reservation.organisation_id, reservation.workload_kind)
                 && reservation.role == request.role
                 && reservation.architecture == request.architecture
                 && reservation.workload_kind == request.workload_kind

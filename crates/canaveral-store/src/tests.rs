@@ -462,6 +462,7 @@ async fn foreign_or_newer_store_refused() {
         (26, 23),
         (27, 24),
         (28, 25),
+        (28, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
@@ -484,15 +485,22 @@ async fn foreign_or_newer_store_refused() {
         };
         let names = directory_names();
         let before = fs::read(&path).unwrap();
+        let expected = if schema == 28 {
+            OpenError::ReservedLossRecordSchema
+        } else {
+            OpenError::UnsupportedRaftFormat {
+                found,
+                supported: database::RAFT_FORMAT,
+            }
+        };
         assert_eq!(
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
-            Some(OpenError::UnsupportedRaftFormat {
-                found,
-                supported: database::RAFT_FORMAT
-            }),
+            Some(expected),
             "schema {schema}, Raft format {found}"
         );
-        if [(21, 18), (22, 19), (23, 20), (24, 21), (25, 22)].contains(&(schema, found)) {
+        if schema == 28
+            || [(21, 18), (22, 19), (23, 20), (24, 21), (25, 22)].contains(&(schema, found))
+        {
             use crate::replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock};
             let marker = StoreMarker {
                 installation_id: identity.installation_id,
@@ -506,10 +514,7 @@ async fn foreign_or_newer_store_refused() {
                 SqliteStore::open_replicated(&path, marker, options)
                     .await
                     .err(),
-                Some(OpenError::UnsupportedRaftFormat {
-                    found,
-                    supported: database::RAFT_FORMAT,
-                })
+                Some(expected)
             );
         }
         assert!(before == fs::read(&path).unwrap());
@@ -3320,9 +3325,13 @@ async fn formats_refuse_both_format_seven_layouts_before_replay() {
         let before = fs::read(&path).unwrap();
         assert_eq!(
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
-            Some(OpenError::UnsupportedRaftFormat {
-                found: format,
-                supported: database::RAFT_FORMAT
+            Some(if schema == 28 {
+                OpenError::ReservedLossRecordSchema
+            } else {
+                OpenError::UnsupportedRaftFormat {
+                    found: format,
+                    supported: database::RAFT_FORMAT,
+                }
             })
         );
         assert!(fs::read(&path).unwrap() == before);

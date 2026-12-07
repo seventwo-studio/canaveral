@@ -3,6 +3,7 @@ use std::future::Future;
 
 pub(super) const REPLY_BYTES: usize = 512 * 1024;
 const JOURNAL: &str = "remote-dispatch.json";
+const OBSERVATION_PREFIX: &str = "remote-dispatch-observe-";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -83,6 +84,8 @@ pub(super) struct Member {
     journal: Journal,
     file: std::path::PathBuf,
     after: Option<Uuid>,
+    observations: std::path::PathBuf,
+    observation_after: u64,
 }
 
 impl Member {
@@ -106,12 +109,66 @@ impl Member {
             journal,
             file,
             after: None,
+            observations: directory.to_path_buf(),
+            observation_after: 0,
         })
     }
 
     fn set(&mut self, journal: Journal) -> Result<(), Failure> {
         save(&self.file, &journal, true)?;
         self.journal = journal;
+        Ok(())
+    }
+
+    fn retain_observation(&self, dispatch: &RemoteDispatch) -> Result<(), Failure> {
+        save(&self.observation_file(dispatch.work), dispatch, true)
+    }
+
+    fn observation_file(&self, work: PermanentWork) -> std::path::PathBuf {
+        self.observations
+            .join(format!("{OBSERVATION_PREFIX}{}", work.permit.id))
+    }
+
+    fn forget_observation(&self, work: PermanentWork) -> Result<(), Failure> {
+        private_file::remove_durable(&self.observation_file(work))
+            .map_err(|_| local("could not remove dispatch observation"))
+    }
+
+    async fn observe_detached(&mut self, executor: &dyn Executor) -> Result<(), Failure> {
+        let entries = std::fs::read_dir(&self.observations)
+            .map_err(|_| local("could not read dispatch observation directory"))?;
+        let mut next = None;
+        for entry in entries {
+            let entry = entry.map_err(|_| local("could not read dispatch observation entry"))?;
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(OBSERVATION_PREFIX))
+                .and_then(|id| id.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if id > self.observation_after && next.as_ref().is_none_or(|(before, _)| id < *before) {
+                next = Some((id, entry.path()));
+            }
+        }
+        let Some((id, path)) = next else {
+            self.observation_after = 0;
+            return Ok(());
+        };
+        self.observation_after = id;
+        let Some(dispatch) = load::<RemoteDispatch>(&path)? else {
+            return Ok(());
+        };
+        if dispatch.work.node() != self.journal.subject.actor() || dispatch.work.permit.id != id {
+            return Err(local("dispatch observation belongs to another execution"));
+        }
+        if matches!(
+            tokio::time::timeout(DEADLINE, executor.observe(&dispatch)).await,
+            Ok(RemoteResult::Exited { .. } | RemoteResult::Refused { .. })
+        ) {
+            self.forget_observation(dispatch.work)?;
+        }
         Ok(())
     }
 
@@ -127,8 +184,14 @@ impl Member {
     {
         let subject = self.journal.subject;
         if let Some(Stage::Report { progress }) = self.journal.active {
-            send_report(subject, progress, probe, exchange).await?;
-            self.after = None;
+            match send_report(subject, progress, probe, exchange).await {
+                Ok(()) => self.forget_observation(progress.work)?,
+                Err(Failure::Api(code)) if definitive_report_refusal(code) => {
+                    log_report_refusal(progress, code);
+                    self.after = None;
+                }
+                Err(error) => return Err(error),
+            }
             self.set(Journal {
                 active: None,
                 ..self.journal
@@ -165,6 +228,23 @@ impl Member {
         }
         self.after = next_after;
         let Some(dispatch) = dispatch else {
+            if next_after.is_none() {
+                // A full scan did not deliver this work. Prepared work has no
+                // side effects. An uncertain launch keeps its observation file.
+                if let Some(Stage::Prepared { work }) = self.journal.active {
+                    self.forget_observation(work)?;
+                }
+                if self.journal.active.is_some() {
+                    self.set(Journal {
+                        revision,
+                        active: None,
+                        ..self.journal
+                    })?;
+                }
+                if let Some(executor) = executor {
+                    self.observe_detached(executor).await?;
+                }
+            }
             return Ok(());
         };
         let work = dispatch.work;
@@ -202,7 +282,25 @@ impl Member {
                 sequence: 1,
                 result: RemoteResult::Accepted,
             };
-            send_report(subject, accepted, probe, exchange).await?;
+            match send_report(subject, accepted, probe, exchange).await {
+                Ok(()) => {}
+                Err(Failure::Api(code)) if definitive_report_refusal(code) => {
+                    log_report_refusal(accepted, code);
+                    self.forget_observation(work)?;
+                    self.set(Journal {
+                        active: None,
+                        ..self.journal
+                    })?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.after = None;
+                    return Err(error);
+                }
+            }
+            if executor.is_some() {
+                self.retain_observation(&dispatch)?;
+            }
             self.set(Journal {
                 active: Some(Stage::Executing { work }),
                 ..self.journal
@@ -212,6 +310,14 @@ impl Member {
                 .await
                 .is_some_and(|remaining| remaining > 0)
             {
+                // This pass knows it never called start. A crash before
+                // saving this fact still recovers conservatively via observe.
+                self.set(Journal {
+                    active: Some(Stage::Prepared { work }),
+                    ..self.journal
+                })?;
+                self.forget_observation(work)?;
+                self.after = None;
                 return Err(Failure::Api(ErrorCode::Unavailable));
             }
         }
@@ -233,12 +339,16 @@ impl Member {
         if result != RemoteResult::Started
             && progress.is_some_and(|previous| result == previous.result)
         {
+            self.forget_observation(work)?;
             self.set(Journal {
                 revision,
                 active: None,
                 ..self.journal
             })?;
             return Ok(());
+        }
+        if !start && executor.is_some() {
+            self.retain_observation(&dispatch)?;
         }
         let next = RemoteProgress {
             work,
@@ -252,6 +362,29 @@ impl Member {
         })?;
         Ok(())
     }
+}
+
+fn definitive_report_refusal(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::PermanentReportAuthority
+            | ErrorCode::PermanentReportStale
+            | ErrorCode::StaleIncarnation
+            | ErrorCode::NotFound
+            | ErrorCode::InvalidCredentials
+            | ErrorCode::Unauthenticated
+            | ErrorCode::Forbidden
+            | ErrorCode::InvalidRequest
+    )
+}
+
+fn log_report_refusal(progress: RemoteProgress, code: ErrorCode) {
+    tracing::warn!(
+        permit = progress.work.permit.id,
+        sequence = progress.sequence,
+        code = code.code(),
+        "dispatch report permanently refused"
+    );
 }
 
 async fn send_report<F, Fut>(
@@ -318,7 +451,7 @@ pub(super) async fn committed_clock(store: &canaveral_store::SqliteStore) -> Res
 mod tests {
     use super::*;
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         future::ready,
         sync::atomic::{AtomicUsize, Ordering},
     };
@@ -415,7 +548,10 @@ mod tests {
         probe: &mesh::Probe,
         rx: &mut tokio::sync::mpsc::Receiver<(Uuid, tokio::sync::oneshot::Sender<Option<u64>>)>,
     ) {
-        let (node, reply) = rx.recv().await.unwrap();
+        let (node, reply) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("final mesh gate was not checked")
+            .unwrap();
         assert_eq!(node, control().node_id);
         assert!(reply.send(Some(15_000)).is_ok());
         assert!(!probe.is_closed());
@@ -495,6 +631,256 @@ mod tests {
             .unwrap();
         assert!(member.journal.active.is_none());
         assert_eq!(executor.starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_local_stage_does_not_block_new_dispatch_after_a_full_scan() {
+        let subject = subject();
+        let old = dispatch();
+        let mut next = old.clone();
+        next.work.permit.id += 1;
+        let old_id = old.work.permit.id;
+        for stage in [
+            Stage::Prepared { work: old.work },
+            Stage::Executing { work: old.work },
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut member = Member::open(directory.path(), subject).unwrap();
+            member
+                .set(Journal {
+                    active: Some(stage),
+                    ..member.journal
+                })
+                .unwrap();
+            let executing = matches!(stage, Stage::Executing { .. });
+            if executing {
+                member.retain_observation(&old).unwrap();
+            }
+            let mut member = Member::open(directory.path(), subject).unwrap();
+            let executor = FakeExecutor::new(RemoteResult::Unknown);
+            let cursor = Uuid::from_u128(51);
+            let observed_old = Cell::new(false);
+            let mut exchange = |request, _: mesh::Probe| {
+                ready(match request {
+                    Request::Poll { nonce, after } => Ok(Reply::Dispatch {
+                        nonce,
+                        controller: control(),
+                        recipient: subject,
+                        epoch: EPOCH,
+                        revision: 10,
+                        dispatch: after.is_none().then(|| Box::new(next.clone())),
+                        next_after: after.is_none().then_some(cursor),
+                    }),
+                    Request::Report { nonce, progress } => {
+                        assert_ne!(progress.work.permit.id, old_id);
+                        assert_eq!(observed_old.get(), executing);
+                        Ok(Reply::Reported {
+                            nonce,
+                            recipient: subject,
+                            progress,
+                        })
+                    }
+                })
+            };
+            let (probe, mut probes) = mesh::probe_channel();
+            member
+                .pass(&probe, Some(&executor), &mut exchange)
+                .await
+                .unwrap();
+            assert!(
+                member.journal.active.is_some(),
+                "partial scan cleared the stage"
+            );
+            member
+                .pass(&probe, Some(&executor), &mut exchange)
+                .await
+                .unwrap();
+            assert!(
+                member.journal.active.is_none(),
+                "full scan did not clear the stage"
+            );
+            observed_old.set(executor.observes.load(Ordering::SeqCst) == 1);
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (result, ()) = tokio::join!(
+                    member.pass(&probe, Some(&executor), &mut exchange),
+                    probing(&probe, &mut probes),
+                );
+                result.unwrap();
+            })
+            .await
+            .expect("new work blocked behind retired stage");
+            assert_eq!(executor.starts.load(Ordering::SeqCst), 1);
+            assert_eq!(member.observation_file(old.work).exists(), executing);
+        }
+    }
+
+    #[tokio::test]
+    async fn final_gate_refusal_records_unstarted_work_and_recovers() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let dispatch = dispatch();
+        let work = dispatch.work;
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let executor = FakeExecutor::new(RemoteResult::Unknown);
+        let accepted = Cell::new(None);
+        let mut exchange = |request, _: mesh::Probe| {
+            ready(Ok(match request {
+                Request::Poll { nonce, .. } => Reply::Dispatch {
+                    nonce,
+                    controller: control(),
+                    recipient: subject,
+                    epoch: EPOCH,
+                    revision: 10,
+                    dispatch: Some(Box::new(RemoteDispatch {
+                        progress: accepted.get(),
+                        ..dispatch.clone()
+                    })),
+                    next_after: Some(Uuid::from_u128(51)),
+                },
+                Request::Report { nonce, progress } => {
+                    assert_eq!(
+                        (progress.work, progress.result),
+                        (work, RemoteResult::Accepted)
+                    );
+                    accepted.set(Some(progress));
+                    Reply::Reported {
+                        nonce,
+                        recipient: subject,
+                        progress,
+                    }
+                }
+            }))
+        };
+        let (probe, receiver) = mesh::probe_channel();
+        drop(receiver);
+        assert!(matches!(
+            member.pass(&probe, Some(&executor), &mut exchange).await,
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        assert_eq!(executor.starts.load(Ordering::SeqCst), 0);
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        assert!(
+            matches!(member.journal.active, Some(Stage::Prepared { work: saved }) if saved == work)
+        );
+        assert!(!member.observation_file(work).exists());
+        let (probe, mut probes) = mesh::probe_channel();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, ()) = tokio::join!(
+                member.pass(&probe, Some(&executor), &mut exchange),
+                probing(&probe, &mut probes),
+            );
+            result.unwrap();
+        })
+        .await
+        .expect("recovered start did not check the final gate");
+        assert_eq!(executor.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.observes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn definitive_report_refusals_do_not_wedge_dispatch() {
+        let subject = subject();
+        let progress = RemoteProgress {
+            work: dispatch().work,
+            sequence: 2,
+            result: RemoteResult::Started,
+        };
+        let (probe, _) = mesh::probe_channel();
+        for code in [
+            ErrorCode::PermanentReportAuthority,
+            ErrorCode::PermanentReportStale,
+            ErrorCode::NotFound,
+            ErrorCode::StaleIncarnation,
+            ErrorCode::InvalidCredentials,
+            ErrorCode::Unauthenticated,
+            ErrorCode::Forbidden,
+            ErrorCode::InvalidRequest,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut member = Member::open(directory.path(), subject).unwrap();
+            member
+                .set(Journal {
+                    active: Some(Stage::Report { progress }),
+                    ..member.journal
+                })
+                .unwrap();
+            for transient in [ErrorCode::Unavailable, ErrorCode::RateLimited] {
+                let mut retry = |_, _: mesh::Probe| ready(Err(Failure::Api(transient)));
+                assert!(matches!(member.pass(&probe, None, &mut retry).await,
+                    Err(Failure::Api(code)) if code == transient));
+                assert!(matches!(member.journal.active, Some(Stage::Report { .. })));
+            }
+            let mut refuse = |request, _: mesh::Probe| {
+                assert!(
+                    matches!(request, Request::Report { progress: sent, .. } if sent == progress)
+                );
+                ready(Err(Failure::Api(code)))
+            };
+            member.pass(&probe, None, &mut refuse).await.unwrap();
+            let mut member = Member::open(directory.path(), subject).unwrap();
+            let mut poll = |request, _: mesh::Probe| {
+                let Request::Poll { nonce, after: None } = request else {
+                    panic!("refused report is still pending");
+                };
+                ready(Ok(Reply::Dispatch {
+                    nonce,
+                    controller: control(),
+                    recipient: subject,
+                    epoch: EPOCH,
+                    revision: 1,
+                    dispatch: None,
+                    next_after: None,
+                }))
+            };
+            member.pass(&probe, None, &mut poll).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn definitive_acceptance_refusal_discards_never_launched_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut member = Member::open(directory.path(), subject()).unwrap();
+        let dispatch = dispatch();
+        let work = dispatch.work;
+        // Crash after retaining the dispatch but before marking Executing.
+        member.retain_observation(&dispatch).unwrap();
+        member
+            .set(Journal {
+                active: Some(Stage::Prepared { work }),
+                ..member.journal
+            })
+            .unwrap();
+        let mut member = Member::open(directory.path(), subject()).unwrap();
+        let executor = FakeExecutor::new(RemoteResult::Unknown);
+        let (probe, _) = mesh::probe_channel();
+        let mut exchange = |request, _: mesh::Probe| {
+            ready(match request {
+                Request::Poll { nonce, .. } => Ok(Reply::Dispatch {
+                    nonce,
+                    controller: control(),
+                    recipient: subject(),
+                    epoch: EPOCH,
+                    revision: 1,
+                    dispatch: Some(Box::new(dispatch.clone())),
+                    next_after: Some(dispatch.assignment_id),
+                }),
+                Request::Report { progress, .. } => {
+                    assert_eq!(
+                        (progress.work, progress.result),
+                        (work, RemoteResult::Accepted)
+                    );
+                    Err(Failure::Api(ErrorCode::PermanentReportStale))
+                }
+            })
+        };
+        member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(executor.starts.load(Ordering::SeqCst), 0);
+        assert!(member.journal.active.is_none());
+        assert!(!member.observation_file(work).exists());
     }
 
     #[tokio::test]

@@ -33,7 +33,9 @@ state directory. Open inspects checkpointed formats before SQLite can
 recover their journals. A store with recovery sidecars and a missing
 ownership lock is refused. Creating a fresh directory initializes the epoch and snapshot
 tables in schema step 3 and the bootstrap flag in step 4, then stamps the
-combined format. These steps do not migrate prototype data.
+combined format. Fresh creation skips the reserved schema 28. Opening a store
+at schema 28 reports the reserved loss-record format before Raft starts.
+These steps do not migrate prototype data.
 The current format combines permanent resources, service replica health and
 retirement, volumes, the ephemeral queue and committed clock with protected
 execution admission, renewal confirmations, loss-prefix holds, release entries
