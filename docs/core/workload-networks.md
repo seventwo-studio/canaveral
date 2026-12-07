@@ -129,12 +129,16 @@ controller idle.
 
 - The container integration needs to supply an owned, empty Linux network
   namespace descriptor before releasing tasks and retain the returned
-  attachment handle. The current containerd adapter creates an isolated OCI
-  network namespace per member and exposes a network placeholder. Wiring must
-  bind the namespace descriptor and attachment handle to the member and exact
-  execution in its organisation-scoped runtime. Configure the workload resolver
-  with `nameserver <gateway>` and `search cnv`, and the engine with DNS port
-  53 for ordinary stub resolvers. The local zone resolves only qualified
+  attachment handle. For containerd, the executor supplies the private
+  bind-mounted namespace and resolver source through `AttachedNetwork`.
+  The runtime journals these pins for the exact project and execution when
+  it prepares the container records. After preparation, install the
+  attachment, persist the exact handle and then request Start. The runtime
+  checks prepared tasks' namespace and resolver inodes before releasing
+  them. Keep the sources visible to the
+  private containerd and runc until stop and detach finish. Configure the
+  resolver source with `nameserver <gateway>` and `search cnv` and the
+  network engine with DNS port 53. The local zone resolves only qualified
   `name.cnv` names. Supply each controller's committed
   authority floors independently, use explicit readiness for DNS, and
   prove retirement of the exact handle before detach. A `Degraded` replica

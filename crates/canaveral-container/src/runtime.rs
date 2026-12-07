@@ -42,6 +42,7 @@ pub(crate) struct Target<'a> {
     pub(crate) execution: Execution,
     pub(crate) namespace_owner: Option<Execution>,
     pub(crate) spec: &'a ReplicaSpec,
+    pub(crate) network: Option<&'a AttachedNetwork>,
     pub(crate) stamp: Uuid,
     pub(crate) images: Option<&'a [PulledImage]>,
 }
@@ -94,6 +95,8 @@ struct Pending {
 struct Entry {
     execution: Execution,
     spec: ReplicaSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<AttachedNetwork>,
     phase: Phase,
     stamp: Uuid,
     pending: Option<Pending>,
@@ -115,6 +118,7 @@ impl Entry {
             execution: self.execution,
             namespace_owner,
             spec: &self.spec,
+            network: self.network.as_ref(),
             stamp: self.pending.map_or(self.stamp, |pending| pending.stamp),
             images: None,
         }
@@ -217,13 +221,42 @@ impl Runtime {
         images: Vec<PulledImage>,
         floors: &AuthorityFloors,
     ) -> Result<Outcome, Error> {
+        self.create_registry(project, request, spec, images, None, floors)
+    }
+
+    /// Prepare an entire replica to use one pinned project namespace.
+    /// Journal the exact pins along with the runtime spec before any effect.
+    pub fn create_with_registry_images_and_network(
+        &mut self,
+        project: RegistryProject,
+        request: Request,
+        spec: ReplicaSpec,
+        images: Vec<PulledImage>,
+        network: AttachedNetwork,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        if !network.matches(project, request.execution) {
+            return Ok(Outcome::Refused(Refusal::Ownership));
+        }
+        self.create_registry(project, request, spec, images, Some(network), floors)
+    }
+
+    fn create_registry(
+        &mut self,
+        project: RegistryProject,
+        request: Request,
+        spec: ReplicaSpec,
+        images: Vec<PulledImage>,
+        network: Option<AttachedNetwork>,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
         if project.organisation != request.execution.organisation
             || images.iter().any(|image| image.project() != project)
         {
             return Ok(Outcome::Refused(Refusal::ImageNotPrepared));
         }
         self.prepared_images = Some(images);
-        let result = self.create(request, spec, floors);
+        let result = self.create_inner(request, spec, network, floors);
         self.prepared_images = None;
         result
     }
@@ -598,6 +631,7 @@ impl Runtime {
                 execution,
                 namespace_owner: self.namespace_owner(execution),
                 spec: &empty,
+                network: None,
                 stamp: Uuid::nil(),
                 images: None,
             };
@@ -785,15 +819,20 @@ fn assign_sequence(
     Ok(*previous)
 }
 
-impl ContainerRuntime for Runtime {
-    fn create(
+impl Runtime {
+    fn create_inner(
         &mut self,
         request: Request,
         spec: ReplicaSpec,
+        network: Option<AttachedNetwork>,
         floors: &AuthorityFloors,
     ) -> Result<Outcome, Error> {
         use sha2::{Digest, Sha256};
-        let spec_bytes = serde_json::to_vec(&spec).map_err(|_| Error::Journal)?;
+        let spec_bytes = match &network {
+            Some(network) => serde_json::to_vec(&(&spec, network)),
+            None => serde_json::to_vec(&spec),
+        }
+        .map_err(|_| Error::Journal)?;
         let operation = Operation::Create(Sha256::digest(&spec_bytes).into());
         if let Some(outcome) = self.reply(request, &operation, floors)? {
             return Ok(outcome);
@@ -847,6 +886,7 @@ impl ContainerRuntime for Runtime {
             replica_evidence: Lifecycle::Unknown,
             exclusion: None,
             spec,
+            network,
             phase: Phase::Creating,
             stamp: Uuid::nil(),
             pending: None,
@@ -878,6 +918,17 @@ impl ContainerRuntime for Runtime {
         self.state.namespace_owner.get_or_insert(request.execution);
         self.state.replicas.push(candidate);
         self.dispatch(index, request, operation, Effect::Create, false)
+    }
+}
+
+impl ContainerRuntime for Runtime {
+    fn create(
+        &mut self,
+        request: Request,
+        spec: ReplicaSpec,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        self.create_inner(request, spec, None, floors)
     }
 
     fn start(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error> {

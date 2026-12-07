@@ -1,4 +1,4 @@
-use crate::{ContainerSpec, Error};
+use crate::{AttachedNetwork, ContainerSpec, Error};
 use serde_json::json;
 
 #[cfg(target_os = "linux")]
@@ -47,11 +47,17 @@ enum Profile {
     Current,
 }
 
-pub(super) fn spec(member: &ContainerSpec, cgroup: &str, owner: &str) -> Result<Vec<u8>, Error> {
+pub(super) fn spec(
+    member: &ContainerSpec,
+    cgroup: &str,
+    owner: &str,
+    network: Option<&AttachedNetwork>,
+) -> Result<Vec<u8>, Error> {
     render(
         member,
         cgroup,
         owner,
+        network,
         std::env::consts::ARCH,
         Profile::Current,
     )
@@ -61,24 +67,47 @@ pub(super) fn matches_spec(
     member: &ContainerSpec,
     cgroup: &str,
     owner: &str,
+    network: Option<&AttachedNetwork>,
     actual: &[u8],
     architecture: &str,
     require_current: bool,
 ) -> Result<bool, Error> {
-    Ok(
-        actual == render(member, cgroup, owner, architecture, Profile::Current)?
-            || (!require_current
-                && architecture == "x86_64"
-                && (actual == render(member, cgroup, owner, architecture, Profile::Previous)?
-                    || actual
-                        == render(member, cgroup, owner, architecture, Profile::BeforeFork)?)),
-    )
+    Ok(actual
+        == render(
+            member,
+            cgroup,
+            owner,
+            network,
+            architecture,
+            Profile::Current,
+        )?
+        || (!require_current
+            && architecture == "x86_64"
+            && (actual
+                == render(
+                    member,
+                    cgroup,
+                    owner,
+                    network,
+                    architecture,
+                    Profile::Previous,
+                )?
+                || actual
+                    == render(
+                        member,
+                        cgroup,
+                        owner,
+                        network,
+                        architecture,
+                        Profile::BeforeFork,
+                    )?)))
 }
 
 fn render(
     member: &ContainerSpec,
     cgroup: &str,
     owner: &str,
+    network: Option<&AttachedNetwork>,
     arch: &str,
     profile: Profile,
 ) -> Result<Vec<u8>, Error> {
@@ -239,8 +268,26 @@ fn render(
     }
     let namespaces: Vec<_> = ["pid", "network", "ipc", "uts", "mount", "cgroup"]
         .into_iter()
-        .map(|kind| json!({"type":kind}))
+        .map(|kind| match network {
+            Some(network) if kind == "network" => {
+                json!({"type":kind, "path":network.namespace_path()})
+            }
+            _ => json!({"type":kind}),
+        })
         .collect();
+    let mut mounts = vec![
+        json!({"destination":"/proc","type":"proc","source":"proc","options":["nosuid","noexec","nodev"]}),
+        json!({"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid","noexec","mode=755","size=65536k"]}),
+        json!({"destination":"/tmp","type":"tmpfs","source":"tmpfs","options":["nosuid","noexec","nodev","mode=1777","size=65536k"]}),
+    ];
+    if let Some(network) = network {
+        mounts.push(json!({
+            "destination":"/etc/resolv.conf",
+            "type":"bind",
+            "source":network.resolver_path(),
+            "options":["bind","ro","nosuid","nodev","noexec"]
+        }));
+    }
     let value = json!({
         "ociVersion": "1.1.0",
         "process": {
@@ -255,11 +302,7 @@ fn render(
         },
         "root": {"path":"rootfs", "readonly":true},
         "hostname": "container",
-        "mounts": [
-            {"destination":"/proc","type":"proc","source":"proc","options":["nosuid","noexec","nodev"]},
-            {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid","noexec","mode=755","size=65536k"]},
-            {"destination":"/tmp","type":"tmpfs","source":"tmpfs","options":["nosuid","noexec","nodev","mode=1777","size=65536k"]}
-        ],
+        "mounts": mounts,
         "linux": {
             "namespaces": namespaces,
             "cgroupsPath": cgroup,
@@ -330,6 +373,7 @@ mod tests {
                 member,
                 "/canaveral-fixture/r-fixture/member",
                 "execution-fixture",
+                None,
             )
             .unwrap(),
         )
@@ -361,6 +405,7 @@ mod tests {
                 &member(),
                 "/canaveral-fixture/r-fixture/member",
                 "execution-fixture",
+                None,
                 arch,
                 Profile::Current,
             )
@@ -370,18 +415,61 @@ mod tests {
     }
 
     #[test]
+    fn attached_project_uses_exact_namespace_and_read_only_stub() {
+        use crate::{Execution, Id};
+        let id = |id| Id::try_from(uuid::Uuid::from_u128(id)).unwrap();
+        let execution = Execution {
+            organisation: id(1),
+            workload: id(2),
+            generation: std::num::NonZeroU64::MIN,
+            slot: 0,
+            node_incarnation: std::num::NonZeroU64::MIN,
+            permit: id(3),
+        };
+        let network = crate::attached_network::fixture_network(id(4), execution, 5);
+        let member = member();
+        let cgroup = "/canaveral-fixture/r-fixture/member";
+        let owner = "execution-fixture";
+        let attached = spec(&member, cgroup, owner, Some(&network)).unwrap();
+        let document: Value = serde_json::from_slice(&attached).unwrap();
+        let namespaces = document["linux"]["namespaces"].as_array().unwrap();
+        assert!(namespaces.contains(&json!({
+            "type":"network", "path":"/run/fixture/namespace"
+        })));
+        assert!(!namespaces.contains(&json!({"type":"network"})));
+        assert!(document["mounts"].as_array().unwrap().contains(&json!({
+            "destination":"/etc/resolv.conf",
+            "type":"bind",
+            "source":"/run/fixture/resolv.conf",
+            "options":["bind","ro","nosuid","nodev","noexec"]
+        })));
+        assert!(!matches_spec(
+            &member,
+            cgroup,
+            owner,
+            None,
+            &attached,
+            std::env::consts::ARCH,
+            false
+        )
+        .unwrap());
+    }
+
+    #[test]
     fn x86_fork_uses_current_profile_and_keeps_previous_ownership() {
         let member = member();
         let cgroup = "/canaveral-fixture/r-fixture/member";
         let owner = "execution-fixture";
-        let current = render(&member, cgroup, owner, "x86_64", Profile::Current).unwrap();
-        assert!(matches_spec(&member, cgroup, owner, &current, "x86_64", true).unwrap());
+        let current = render(&member, cgroup, owner, None, "x86_64", Profile::Current).unwrap();
+        assert!(matches_spec(&member, cgroup, owner, None, &current, "x86_64", true).unwrap());
         for profile in [Profile::BeforeFork, Profile::Previous] {
-            let old = render(&member, cgroup, owner, "x86_64", profile).unwrap();
+            let old = render(&member, cgroup, owner, None, "x86_64", profile).unwrap();
             assert_ne!(old, current);
-            assert!(matches_spec(&member, cgroup, owner, &old, "x86_64", false).unwrap());
-            assert!(!matches_spec(&member, cgroup, owner, &old, "x86_64", true).unwrap());
-            assert!(!matches_spec(&member, cgroup, "foreign", &old, "x86_64", false).unwrap());
+            assert!(matches_spec(&member, cgroup, owner, None, &old, "x86_64", false).unwrap());
+            assert!(!matches_spec(&member, cgroup, owner, None, &old, "x86_64", true).unwrap());
+            assert!(
+                !matches_spec(&member, cgroup, "foreign", None, &old, "x86_64", false).unwrap()
+            );
         }
         let x86 = actual_for("x86_64");
         let arm = actual_for("aarch64");

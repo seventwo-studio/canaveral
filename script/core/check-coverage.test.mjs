@@ -307,10 +307,13 @@ test('container registration derives its contract and requires a real native fix
     sources[kind] = names.map(name => kind + ':' + name);
   }, rustMembers);
   assert.ok(sources['container-operation'].includes('container-operation:seal_operations_through'));
+  assert.ok(sources['container-operation'].includes('container-operation:AttachedNetwork.open'));
+  assert.ok(sources['container-operation'].includes('container-operation:Runtime.create_with_registry_images_and_network'));
   assert.ok(sources['container-lifecycle'].includes('container-lifecycle:Unknown'));
   assert.ok(sources['container-limit'].includes('container-limit:processes'));
   assert.ok(sources['registry-operation'].includes('registry-operation:RegistryClient.resolve'));
   assert.ok(sources['registry-operation'].includes('registry-operation:Runtime.create_with_registry_images'));
+  assert.ok(sources['registry-operation'].includes('registry-operation:PulledImage.process'));
   assert.ok(sources['registry-error'].includes('registry-error:DigestMismatch'));
   assert.ok(sources['registry-error'].includes('registry-error:UnpackBudget'));
   assert.ok(sources['registry-limit'].includes('registry-limit:total_bytes'));

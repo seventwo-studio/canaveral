@@ -10,7 +10,7 @@ mod rpc;
 mod wire;
 
 use crate::runtime::{Engine, EngineMember, ExclusionInventory, Probe, Target};
-use crate::{spec, AuthorityFloors, ContainerSpec, Effect, Error, Id, Runtime};
+use crate::{spec, AttachedNetwork, AuthorityFloors, ContainerSpec, Effect, Error, Id, Runtime};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -313,6 +313,14 @@ fn labels(target: &Target<'_>) -> BTreeMap<String, String> {
     ])
 }
 
+fn network_label(target: &Target<'_>) -> &'static str {
+    if target.network.is_some() {
+        "attached-project"
+    } else {
+        "isolated-placeholder"
+    }
+}
+
 fn has(actual: &BTreeMap<String, String>, required: &BTreeMap<String, String>) -> bool {
     required
         .iter()
@@ -443,7 +451,7 @@ impl Native {
             && container
                 .labels
                 .get(NETWORK)
-                .is_some_and(|network| network == "isolated-placeholder")
+                .is_some_and(|network| network == network_label(target))
             && container.snapshotter == SNAPSHOTTER
             && container.snapshot_key == id
             && container.image == member.image.as_str()
@@ -452,6 +460,7 @@ impl Native {
                 member,
                 &self.cgroups.oci_path(target.root, target.execution, id),
                 &target.execution.owner(),
+                target.network,
                 &spec.value,
                 std::env::consts::ARCH,
                 require_current_policy,
@@ -621,6 +630,11 @@ impl Native {
     }
 
     async fn create(&self, target: &Target<'_>) -> Result<(), Error> {
+        let _network_pins = target
+            .network
+            .map(AttachedNetwork::verify)
+            .transpose()
+            .map_err(|_| Error::NoEffect)?;
         let org = target.execution.namespace();
         let probe = self.inspect(target).await?;
         if !probe
@@ -705,7 +719,7 @@ impl Native {
             let mut object_labels = labels(target);
             object_labels.insert(STAMP.into(), target.stamp.to_string());
             object_labels.insert(PHASE.into(), "prepared".into());
-            object_labels.insert(NETWORK.into(), "isolated-placeholder".into());
+            object_labels.insert(NETWORK.into(), network_label(target).into());
             let container = w::Container {
                 id: id.clone(),
                 labels: object_labels,
@@ -720,6 +734,7 @@ impl Native {
                         member,
                         &self.cgroups.oci_path(target.root, target.execution, &id),
                         &target.execution.owner(),
+                        target.network,
                     )?,
                 }),
                 snapshotter: SNAPSHOTTER.into(),
@@ -873,6 +888,11 @@ impl Native {
         if effect != Effect::Start {
             return self.contain(target, prior, effect).await;
         }
+        let _network_pins = target
+            .network
+            .map(AttachedNetwork::verify)
+            .transpose()
+            .map_err(|_| Error::NoEffect)?;
         let org = target.execution.namespace();
         self.config.runc.verify().map_err(|_| Error::NoEffect)?;
         self.config.shim.verify().map_err(|_| Error::NoEffect)?;
@@ -897,8 +917,36 @@ impl Native {
                 Err(error) => return Err(error),
             }
         }
+        if let Some(network) = target.network {
+            if self
+                .verify_task_networks(target, &org, &containers, network)
+                .await
+                .is_err()
+            {
+                self.abort_start(target, prior, &org, &mut containers)
+                    .await?;
+                return Err(Error::NoEffect);
+            }
+        }
         for container in &containers {
             self.start_task(target, &org, &container.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_task_networks(
+        &self,
+        target: &Target<'_>,
+        org: &str,
+        containers: &[w::Container],
+        network: &AttachedNetwork,
+    ) -> Result<(), Error> {
+        for container in containers {
+            let task = required(self.task(org, &container.id).await?)?;
+            if task.state != 1 || !self.task_in_cgroup(target, &container.id, task.pid)? {
+                return Err(Error::EngineUnavailable);
+            }
+            network.verify_task(task.pid)?;
         }
         Ok(())
     }

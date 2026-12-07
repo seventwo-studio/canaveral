@@ -15,6 +15,7 @@ struct Object {
 struct Fixture {
     objects: BTreeMap<String, Object>,
     calls: Vec<Effect>,
+    networks: Vec<Option<AttachedNetwork>>,
     stop_after: Option<usize>,
     lose_reply: bool,
     removed: BTreeSet<String>,
@@ -144,6 +145,7 @@ impl Engine for Fake {
         effect: Effect,
     ) -> Result<(), Error> {
         let mut fixture = self.0.lock().unwrap();
+        fixture.networks.push(target.network.cloned());
         if fixture.unavailable {
             return Err(Error::EngineUnavailable);
         }
@@ -295,6 +297,78 @@ fn run(driver: &mut Runtime, effect: Effect, request: Request) -> Result<Outcome
 }
 
 const EFFECTS: [Effect; 4] = [Effect::Create, Effect::Start, Effect::Stop, Effect::Destroy];
+
+#[test]
+fn create_replay_binds_exact_network_and_restart_retains_it() {
+    let (dir, fake, mut runtime) = fixture();
+    let floors = AuthorityFloors::empty();
+    let uid = |id| Id::try_from(Uuid::from_u128(id)).unwrap();
+    let scope = RegistryProject {
+        organisation: req(1).execution.organisation,
+        project: uid(4),
+    };
+    let pins =
+        |inode| crate::attached_network::fixture_network(scope.project, req(1).execution, inode);
+    let network = pins(5);
+    let create = |runtime: &mut Runtime, network| {
+        runtime.create_with_registry_images_and_network(
+            scope,
+            req(1),
+            replica(),
+            Vec::new(),
+            network,
+            &floors,
+        )
+    };
+    assert_eq!(
+        create(&mut runtime, network.clone()).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    drop(runtime);
+    let mut runtime = reopen(&dir, &fake);
+    assert_eq!(
+        create(&mut runtime, pins(6)).unwrap(),
+        Outcome::Refused(Refusal::OperationConflict)
+    );
+    assert_eq!(
+        runtime.create(req(1), replica(), &floors).unwrap(),
+        Outcome::Refused(Refusal::OperationConflict)
+    );
+    assert_eq!(
+        create(
+            &mut runtime,
+            crate::attached_network::fixture_network(uid(9), req(1).execution, 5)
+        )
+        .unwrap(),
+        Outcome::Refused(Refusal::Ownership)
+    );
+    assert_eq!(
+        create(&mut runtime, network.clone()).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    assert_eq!(
+        runtime.start(req(2), &floors).unwrap(),
+        Outcome::Applied(Effect::Start)
+    );
+    let fixture = fake.0.lock().unwrap();
+    assert_eq!(fixture.calls, [Effect::Create, Effect::Start]);
+    assert_eq!(
+        fixture.networks,
+        [Some(network.clone()), Some(network.clone())]
+    );
+
+    let (crash_dir, crash_engine, mut crashed) = self::fixture();
+    crashed.journal.cut = Some(5);
+    assert!(matches!(
+        create(&mut crashed, network.clone()),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted
+    ));
+    assert_eq!(crashed.journal.trace.last(), Some(&Boundary::Dispatch));
+    drop(crashed);
+    let reopened = reopen(&crash_dir, &crash_engine);
+    assert_eq!(reopened.state.replicas[0].network.as_ref(), Some(&network));
+    assert!(crash_engine.0.lock().unwrap().calls.is_empty());
+}
 
 fn advance(driver: &mut Runtime, count: usize) {
     for (index, effect) in EFFECTS.into_iter().take(count).enumerate() {

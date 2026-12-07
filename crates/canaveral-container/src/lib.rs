@@ -4,6 +4,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[cfg(any(target_os = "linux", test))]
+mod attached_network;
+#[cfg(any(target_os = "linux", test))]
 mod journal;
 #[cfg(target_os = "linux")]
 mod native;
@@ -17,6 +19,10 @@ mod spec;
 mod stop_proof;
 mod unpack;
 
+#[cfg(target_os = "linux")]
+pub use attached_network::AttachedNetwork;
+#[cfg(all(test, not(target_os = "linux")))]
+use attached_network::AttachedNetwork;
 #[cfg(target_os = "linux")]
 pub use native::{CgroupBudget, Containerd, ContainerdConfig, ImageDiskBudget, VerifiedTool};
 #[cfg(any(target_os = "linux", test))]

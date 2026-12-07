@@ -13,12 +13,28 @@ export const rustRuns = [
     requiredSetup: { containerd_native: ['CNV_CONTAINER_FIXTURE'] },
     platformJob: true,
   },
+  {
+    job: 'core/container-native',
+    command: 'cargo test -p canaveral-container --lib --locked resolver_lookup_keeps_absolute_symlinks_under_task_root',
+    targets: ['canaveral_container'],
+    platformJob: true,
+  },
 ];
 
 export function derive(add, rustMembers) {
   const contract = 'crates/canaveral-container/src/lib.rs';
   const spec = 'crates/canaveral-container/src/spec.rs';
-  add('container-operation', rustMembers(contract, 'pub trait ContainerRuntime', /^    fn (\w+)\b/gm));
+  const runtime = 'crates/canaveral-container/src/runtime.rs';
+  const network = 'crates/canaveral-container/src/attached_network.rs';
+  const publicMethods = /^    pub (?:async )?fn (\w+)\b/gm;
+  const runtimeMethods = rustMembers(runtime, 'impl Runtime\\b', publicMethods);
+  add('container-operation', [
+    ...rustMembers(contract, 'pub trait ContainerRuntime', /^    fn (\w+)\b/gm),
+    ...runtimeMethods.filter(method => method !== 'create_with_registry_images')
+      .map(method => 'Runtime.' + method),
+    ...rustMembers(network, 'mod linux\\b', /^        pub fn (\w+)\b/gm)
+      .map(method => 'AttachedNetwork.' + method),
+  ]);
   for (const [kind, type] of [
     ['container-lifecycle', 'Lifecycle'],
     ['container-readiness', 'Readiness'],
@@ -30,13 +46,12 @@ export function derive(add, rustMembers) {
     add(kind, rustMembers(contract, `pub enum ${type}\\b`, /^    ([A-Z]\w*)[ {(,]/gm));
   }
   const registry = 'crates/canaveral-container/src/registry.rs';
-  const publicMethods = /^    pub (?:async )?fn (\w+)\b/gm;
   const registryMethods = ['RegistryClient', 'RegistryReference', 'ResolvedImage', 'PulledImage']
     .flatMap(type => rustMembers(registry, 'impl ' + type + '\\b', publicMethods)
       .map(method => type + '.' + method));
   registryMethods.push(...rustMembers(registry, 'pub trait RegistryCredentials', /^    fn (\w+)\b/gm)
     .map(method => 'RegistryCredentials.' + method));
-  registryMethods.push(...rustMembers('crates/canaveral-container/src/runtime.rs', 'impl Runtime\\b', publicMethods)
+  registryMethods.push(...runtimeMethods
     .filter(method => method === 'create_with_registry_images')
     .map(method => 'Runtime.' + method));
   add('registry-operation', registryMethods);

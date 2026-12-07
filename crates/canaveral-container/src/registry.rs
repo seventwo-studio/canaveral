@@ -319,6 +319,7 @@ impl ResolvedImage {
 pub struct PulledImage {
     project: RegistryProject,
     image: ImageDigest,
+    process: Option<ImageProcess>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) archive: File,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -335,6 +336,13 @@ pub struct PulledImage {
     _staged: StageLease,
 }
 
+/// Launch defaults derived from the verified config of the selected manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageProcess {
+    pub command: Vec<String>,
+    pub environment: std::collections::BTreeMap<String, String>,
+}
+
 impl PulledImage {
     pub fn image_digest(&self) -> &ImageDigest {
         &self.image
@@ -342,6 +350,12 @@ impl PulledImage {
 
     pub fn project(&self) -> RegistryProject {
         self.project
+    }
+
+    /// Returns None if this image has no command representable by the
+    /// runtime's absolute-executable and fixed working-directory policy.
+    pub fn process(&self) -> Option<&ImageProcess> {
+        self.process.as_ref()
     }
 }
 
@@ -648,6 +662,7 @@ impl RegistryClient {
         Ok(PulledImage {
             project: self.project,
             image,
+            process: document::image_process(&config_bytes),
             archive,
             archive_bytes,
             compressed,
@@ -782,6 +797,7 @@ pub(crate) fn fixture_image(project: RegistryProject, image: ImageDigest) -> Pul
     PulledImage {
         project,
         image,
+        process: None,
         archive: tempfile::tempfile().unwrap(),
         archive_bytes: 0,
         compressed: 0,

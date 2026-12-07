@@ -221,6 +221,70 @@ fn explicit_reference_grammar_and_bounds() {
 }
 
 #[test]
+fn pull_exposes_process_defaults_from_pinned_config() {
+    run(async {
+        let mut image = Image::new(b"first", false);
+        let mut config: Value = serde_json::from_slice(&image.config).unwrap();
+        config["config"] = json!({
+            "Entrypoint": ["/bin/app", "serve"],
+            "Cmd": ["--port", "8080"],
+            "Env": ["FLAG=", "LINE=a=b"],
+            "WorkingDir": "/",
+            "User": "0",
+            "ExposedPorts": {"8081/tcp": {}},
+        });
+        image.config = serde_json::to_vec(&config).unwrap();
+        image.leaf["config"] = descriptor(CONFIG, &image.config);
+        let registry = serve(image.routes());
+        let dir = stage();
+        let client = client(1, &dir, PullLimits::default());
+        let pin = client.resolve(&reference(&registry)).await.unwrap();
+        let image = client.pull(&pin).await.unwrap();
+        assert_eq!(image.image_digest(), &pin.image_digest().unwrap());
+        let process = image.process().unwrap();
+        assert_eq!(process.command, ["/bin/app", "serve", "--port", "8080"]);
+        assert_eq!(
+            process.environment,
+            BTreeMap::from([("FLAG".into(), "".into()), ("LINE".into(), "a=b".into())])
+        );
+    });
+}
+
+#[test]
+fn process_projection_refuses_ambiguous_or_unsupported_defaults() {
+    let cmd_only = br#"{"config":{"Entrypoint":null,"Cmd":["/bin/app",""]}}"#;
+    assert_eq!(
+        document::image_process(cmd_only).unwrap().command,
+        ["/bin/app", ""]
+    );
+    for fields in [
+        json!({}),
+        json!({"Cmd":["app"]}),
+        json!({"Cmd":["/foo/../app"]}),
+        json!({"Cmd":["/bin/app","nul\0arg"]}),
+        json!({"Cmd":["/bin/app"],"WorkingDir":"/app"}),
+        json!({"Cmd":["/bin/app"],"ArgsEscaped":true}),
+        json!({"Cmd":["/bin/app"],"Env":["A=B","A=C"]}),
+        json!({"Cmd":["/bin/app"],"Env":["A"]}),
+        json!({"Cmd":["/bin/app"],"Env":["1KEY=bad"]}),
+        json!({"Cmd":["/bin/app"],"Env":["A=nul\0value"]}),
+        json!({"Cmd":["/bin/app"],"Env":[format!("A={}", "x".repeat(4097))]}),
+        json!({"Cmd":vec!["/bin/app"; 65]}),
+        json!({"Cmd":["/bin/app"],"cmd":["/bin/other"]}),
+    ] {
+        let bytes = serde_json::to_vec(&json!({"config":fields})).unwrap();
+        assert!(document::image_process(&bytes).is_none());
+    }
+    for bytes in [
+        br#"{"config":{"Cmd":["/bin/a"],"Cmd":["/bin/b"]}}"#.as_slice(),
+        br#"{"config":null,"config":{"Cmd":["/bin/b"]}}"#,
+        br#"{"Config":{"Cmd":["/bin/a"]}}"#,
+    ] {
+        assert!(document::image_process(bytes).is_none());
+    }
+}
+
+#[test]
 fn moved_tag_and_index_remain_pinned_to_native_linux_bytes() {
     run(async {
         for docker in [false, true] {

@@ -2622,6 +2622,27 @@ coverage:
     checks:
       - job: core/container-native
         tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
+      - container-operation:Runtime.create_with_registry_images_and_network
+      - feature:container-attached-network-intent-and-replay
+      - feature:container-attached-project-oci-spec
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::create_replay_binds_exact_network_and_restart_retains_it
+          - canaveral_container::oci::tests::attached_project_uses_exact_namespace_and_read_only_stub
+  - capabilities:
+      - container-operation:AttachedNetwork.open
+      - feature:containerd-joins-pinned-project-namespace
+      - feature:containerd-refuses-replaced-network-pin
+    checks:
+      - job: core/container-native
+        tests: [containerd_native::containerd_joins_pinned_project_network]
+  - capabilities:
+      - feature:containerd-resolver-verification-confined-to-task-root
+    checks:
+      - job: core/container-native
+        tests: [canaveral_container::attached_network::linux::resolver_lookup_keeps_absolute_symlinks_under_task_root]
 
   - capabilities:
       - registry-operation:RegistryReference.parse
@@ -2645,6 +2666,14 @@ coverage:
     checks:
       - job: core/container
         tests: [canaveral_container::registry::tests::resolves_digest_for_requested_remote_linux_architecture]
+  - capabilities:
+      - registry-operation:PulledImage.process
+      - feature:registry-verified-process-defaults
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::registry::tests::pull_exposes_process_defaults_from_pinned_config
+          - canaveral_container::registry::tests::process_projection_refuses_ambiguous_or_unsupported_defaults
   - capabilities:
       - feature:container-image-manifest-budget
       - registry-limit:manifest_bytes

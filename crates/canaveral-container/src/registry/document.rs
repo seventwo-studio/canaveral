@@ -1,4 +1,4 @@
-use super::{digest, valid_digest, PullError, PullLimits};
+use super::{digest, valid_digest, ImageProcess, PullError, PullLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -295,6 +295,58 @@ impl ImageConfiguration {
         }
         Ok(chain)
     }
+}
+
+/// This projection controls only command and environment. The caller still
+/// supplies the sandbox policy, including user, mounts and readiness probes.
+pub(super) fn image_process(bytes: &[u8]) -> Option<ImageProcess> {
+    #[derive(Deserialize)]
+    struct Config {
+        config: Process,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Process {
+        entrypoint: Option<Vec<String>>,
+        cmd: Option<Vec<String>>,
+        env: Option<Vec<String>>,
+        working_dir: Option<String>,
+        args_escaped: Option<bool>,
+    }
+
+    let view: Value = serde_json::from_slice(bytes).ok()?;
+    check_keys(&view, &["config"]).ok()?;
+    check_keys(
+        &view["config"],
+        &["Entrypoint", "Cmd", "Env", "WorkingDir", "ArgsEscaped"],
+    )
+    .ok()?;
+    let Config { config } = serde_json::from_slice(bytes).ok()?;
+    if config.args_escaped == Some(true)
+        || !matches!(config.working_dir.as_deref(), None | Some("" | "/"))
+    {
+        return None;
+    }
+    let mut command = config.entrypoint.unwrap_or_default();
+    command.extend(config.cmd.unwrap_or_default());
+    if !crate::spec::command_valid(&command) {
+        return None;
+    }
+    let mut environment = std::collections::BTreeMap::new();
+    for pair in config.env.unwrap_or_default() {
+        let (key, value) = pair.split_once('=')?;
+        if environment
+            .insert(key.to_owned(), value.to_owned())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    crate::spec::environment_valid(&environment).then_some(ImageProcess {
+        command,
+        environment,
+    })
 }
 
 pub(super) fn check_digest(bytes: &[u8], expected: &str) -> Result<(), PullError> {

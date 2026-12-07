@@ -67,7 +67,8 @@ The private root is initialized for one organisation and checks that binding
 on open and on requests. The organisation namespace records the journal UUID
 and its founding execution. Container and active snapshot labels identify the
 full execution. Tasks inherit their owned container association and OCI
-ownership annotation. The network placeholder is an owned container label.
+ownership annotation. An owned container label distinguishes a fresh isolated
+namespace from an execution bound to a project attachment.
 
 The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
@@ -192,6 +193,13 @@ reserved capacity, and an implementation of `RegistryCredentials`.
    digest and invokes the ordinary create path. A missing or mismatched
    bundle returns `ImageNotPrepared` before dispatch and leaves the operation
    ID available. A successful create still needs a separate start command.
+
+For service declarations that rely on image defaults, `PulledImage::process`
+projects the verified selected image config into an argument vector and
+environment. It appends `Cmd` to `Entrypoint`, requires an absolute
+executable and accepts the runtime's fixed working directory `/`. Missing
+or unsupported launch defaults leave the projection unavailable. The
+runtime sets the user, mounts and other sandbox settings independently.
 
 Pull enforces a deadline and per-project concurrency for transfers and
 staged archives. The client reserves `staging_bytes` for the whole OCI
