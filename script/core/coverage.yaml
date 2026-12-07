@@ -4677,6 +4677,224 @@ coverage:
           - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
           - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
 
+  - capabilities:
+      - network-command:Ensure
+      - network-command:Attach
+      - network-command:Ready
+      - network-command:Detach
+      - network-command:Remove
+      - network-command:Fence
+      - network-command:Observe
+      - network-command:Recover
+      - network-command:Seal
+      - network-effect:Ensure
+      - network-effect:Attach
+      - network-effect:Ready
+      - network-effect:Detach
+      - network-effect:Remove
+      - network-effect:Fence
+      - network-outcome:Ensured
+      - network-outcome:Attached
+      - network-outcome:Updated
+      - network-outcome:Detached
+      - network-outcome:Removed
+      - network-outcome:Fenced
+      - network-outcome:Observed
+      - network-outcome:Sealed
+      - network-outcome:Refused
+      - network-refusal:Conflict
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::every_operation_replays_and_conflicts_are_bound]
+  - capabilities:
+      - network-refusal:Capacity
+      - network-refusal:Held
+      - network-refusal:NotEmpty
+      - network-refusal:InvalidProof
+      - network-endpoint:Held
+      - feature:project-network-address-waits-for-proven-detach
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::address_reuse_requires_proven_detach
+          - canaveral_network::tests::journal_cuts_keep_intent_and_order_effects
+  - capabilities:
+      - feature:project-network-project-scoped-recovery-and-fence
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::pending_project_does_not_block_another_projects_fence
+          - canaveral_network::tests::retry_preserves_an_applied_fence_with_a_lost_reply
+          - canaveral_network::tests::fence_tightens_held_project_and_recovery_cannot_reopen_it
+          - canaveral_network::tests::absent_attach_releases_pending_slot_after_reopen
+          - canaveral_network::tests::journal_cuts_keep_intent_and_order_effects
+  - capabilities:
+      - feature:project-network-attachment-preflight
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::rejected_attach_never_reserves_or_dispatches]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-mutations-after-peer-exit
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::ready_and_attach_complete_after_another_port_vanishes
+          - canaveral_network::tests::interrupted_attach_rolls_back_with_another_port_absent
+          - canaveral_network::tests::interrupted_attach_requires_the_new_port_for_positive_confirmation
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-detach-after-namespace-exit
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::vanished_port_can_be_detached_from_a_held_inventory]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-stub-dns
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::resolver::tests::stub_flags_edns_and_format_errors]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - network-error:Journal
+      - network-error:Io
+      - network-refusal:Retired
+      - network-refusal:UncommittedSeal
+      - feature:project-network-committed-floors-and-journal-freshness
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::committed_floors_survive_restoring_both_databases
+          - canaveral_network::tests::committed_prefix_precedes_seal_and_can_be_retried
+          - canaveral_network::tests::missing_databases_cannot_initialize_an_owned_root
+          - canaveral_network::tests::journal_cuts_keep_intent_and_order_effects
+          - canaveral_network::journal::sqlite_connections_require_durable_commits
+          - canaveral_network::journal::rejects_previous_checkpoint_format
+  - capabilities:
+      - network-refusal:InvalidTarget
+      - network-refusal:Stale
+      - network-error:AuthorityFloor
+      - network-error:InvalidRange
+      - network-error:InvalidIdentity
+      - feature:project-network-validates-range-and-identities
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::inputs_and_limits_fail_closed]
+  - capabilities:
+      - network-error:PrivateRoot
+      - network-error:ReceiptCapacity
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::root_and_refusal_reserve_fail_closed]
+  - capabilities:
+      - network-refusal:Expired
+      - network-endpoint:Attached
+      - network-endpoint:Ready
+      - network-endpoint:Fenced
+      - feature:project-network-ready-scoped-local-dns
+      - feature:project-network-bounded-dns-input
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::scoped_ready_names_withdraw_at_deadline_and_fence
+          - canaveral_network::tests::reopening_withholds_names_until_engine_inventory_agrees
+          - canaveral_network::resolver::tests::project_queries_are_scoped_authoritative_and_never_forwarded
+          - canaveral_network::resolver::tests::resolver_seeded_hostile_packets_are_bounded
+  - capabilities:
+      - network-egress:None
+      - network-egress:Outbound
+      - feature:project-network-bridge-and-routed-policy
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::policy::tests::bridge_guards_bind_ingress_source_and_forward_destination
+          - canaveral_network::policy::tests::routed_guards_allow_only_dns_and_explicit_public_egress
+          - canaveral_network::policy::tests::kernel_deadlines_reserve_dispatch_time_and_drop_fenced_ports
+  - capabilities:
+      - feature:project-network-recovery-after-kernel-loss
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::recover_retires_lost_inventory_with_a_newer_authority_floor
+          - canaveral_network::tests::recovery_can_retire_a_stale_undispatched_generation
+          - canaveral_network::tests::fresh_boot_and_absence_retire_both_installed_and_pending_generations
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-flow-drain-before-reuse
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::flows::tests::all_conntrack_directions_require_empty_readback
+          - canaveral_network::flows::tests::large_drain_does_a_bounded_batch_and_keeps_remaining_flows_held
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-bounded-live-capacity-and-retirement
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::removed_projects_do_not_exhaust_the_live_limit
+          - canaveral_network::tests::committed_floors_allow_pruning_without_resurrection
+          - canaveral_network::tests::ensure_requires_generation_newer_than_tombstone
+  - capabilities:
+      - feature:project-network-bounded-nonblocking-forwarding
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::forwarder::tests::slow_upstream_does_not_block_replies_for_other_clients
+          - canaveral_network::tests::queued_dns_reply_cannot_follow_a_reused_address
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-fences-survive-generation-change
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::fence_survives_network_generation_change
+          - canaveral_network::tests::committed_floors_allow_pruning_without_resurrection
+  - capabilities:
+      - feature:project-network-replay-retires-detached-attachment
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::replay_of_detached_attachment_returns_retired]
+  - capabilities:
+      - feature:project-network-local-range-disjointness
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::range::rejects_denied_addresses_routes_and_uplink_subnets]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-refuses-invalid-identity-and-authority
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::handle_with_wrong_token_is_stale
+          - canaveral_network::tests::retired_attachment_floor_holds_live_inventory
+          - canaveral_network::tests::assignment_cannot_cross_project_networks
+          - canaveral_network::tests::held_project_rejects_attach_even_when_engine_is_back
+          - canaveral_network::resolver::tests::rejects_non_query_flags
+  - capabilities:
+      - feature:project-network-link-ownership-read-back
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::link::pending_creation_requires_a_down_unlabelled_link_with_the_expected_mac]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - network-error:Engine
+      - feature:project-network-linux-packet-isolation
+      - feature:project-network-linux-verified-teardown
+      - feature:project-network-linux-kernel-deadline
+    checks:
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+
 unhosted:
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs

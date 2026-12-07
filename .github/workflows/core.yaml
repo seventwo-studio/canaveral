@@ -310,5 +310,47 @@ jobs:
       - run: cargo test -p canaverald --locked --test mesh_linux_wire -- --ignored --nocapture
       - run: node script/core/check-coverage.mjs --job core/linux-mesh-wire
 
+  project-network:
+    name: Project network contract (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo fmt -p canaveral-network --check
+      - run: cargo clippy -p canaveral-network --all-features --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-network --lib --locked
+        env:
+          RUST_TEST_NOCAPTURE: '1'
+      - run: node script/core/check-coverage.mjs --job core/project-network
+
+  project-network-native:
+    name: Project network packets (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: sudo -n apt-get update
+      - run: sudo -n apt-get install -y --no-install-recommends iproute2 nftables iputils-ping iputils-arping tcpdump conntrack
+      - run: cargo test -p canaveral-network --features native-fixture --test project_network_native --locked
+        env:
+          CNV_NETWORK_FIXTURE: '1'
+      - run: node script/core/check-coverage.mjs --job core/project-network-native
+
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
