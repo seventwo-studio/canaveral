@@ -63,9 +63,44 @@ pub(crate) struct Target<'a> {
     pub(crate) watchdog: Option<&'a StopWatchdog>,
 }
 
+/// The engine side of [`ImagePreparer`].
+pub(crate) trait PrepareImages: Send + Sync {
+    fn prepare(
+        &self,
+        root: Uuid,
+        owner: Execution,
+        execution: Execution,
+        images: &[PulledImage],
+    ) -> Result<(), Error>;
+}
+
+/// Unpacks a replica's verified images into the engine before create,
+/// without holding the runtime. A create that finds an image registered
+/// here and unpacked does not import it again, so the runtime is never
+/// held across an unpack that a preparer already did. Best effort: when
+/// preparing fails, create imports as before.
+pub struct ImagePreparer {
+    engine: std::sync::Arc<dyn PrepareImages>,
+    root: Uuid,
+    owner: Execution,
+    execution: Execution,
+}
+
+impl ImagePreparer {
+    pub fn prepare(&self, images: &[PulledImage]) -> Result<(), Error> {
+        self.engine
+            .prepare(self.root, self.owner, self.execution, images)
+    }
+}
+
 pub(crate) trait Engine: Send {
     fn needs_registry_images(&self) -> bool {
         true
+    }
+    /// Unpacks verified images without the runtime, or `None` when this
+    /// engine only imports inside create.
+    fn image_preparer(&self) -> Option<std::sync::Arc<dyn PrepareImages>> {
+        None
     }
     #[cfg(target_os = "linux")]
     fn arm_stop_watchdog(&mut self, _: &Target<'_>, _: u64) -> Result<StopWatchdog, Error> {
@@ -381,6 +416,18 @@ impl Runtime {
         let observation = self.inspect(execution, Readiness::Unknown)?;
         self.journal.store(&self.state)?;
         Ok(observation)
+    }
+
+    /// A preparer for `execution`'s images, once its organisation's engine
+    /// namespace is owned by this runtime and only when the engine has one.
+    pub fn image_preparer(&self, execution: Execution) -> Option<ImagePreparer> {
+        let owner = self.namespace_owner(execution)?;
+        Some(ImagePreparer {
+            engine: self.engine.image_preparer()?,
+            root: self.root,
+            owner,
+            execution,
+        })
     }
 
     fn namespace_owner(&self, execution: Execution) -> Option<Execution> {

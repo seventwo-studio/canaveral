@@ -37,12 +37,21 @@ struct Fixture {
     extra_owned_artifact: bool,
     contained: bool,
     require_registry: bool,
+    preparer: bool,
+    prepared: Vec<(Uuid, Execution, Execution, usize)>,
 }
 
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<Fixture>>);
 
 impl Engine for Fake {
+    fn image_preparer(&self) -> Option<Arc<dyn PrepareImages>> {
+        self.0
+            .lock()
+            .unwrap()
+            .preparer
+            .then(|| Arc::new(self.clone()) as Arc<dyn PrepareImages>)
+    }
     fn needs_registry_images(&self) -> bool {
         self.0.lock().unwrap().require_registry
     }
@@ -1598,4 +1607,62 @@ fn verified_project_images_are_required_and_effect_follows_durable_intent() {
         );
         assert!(fake.0.lock().unwrap().calls.len() <= 1, "cut {cut}");
     }
+}
+
+impl PrepareImages for Fake {
+    fn prepare(
+        &self,
+        root: Uuid,
+        owner: Execution,
+        execution: Execution,
+        images: &[PulledImage],
+    ) -> Result<(), Error> {
+        self.0
+            .lock()
+            .unwrap()
+            .prepared
+            .push((root, owner, execution, images.len()));
+        Ok(())
+    }
+}
+
+/// Images unpack before create without the runtime, so another execution
+/// waiting on the runtime to observe its task is never held behind an
+/// unpack. A preparer is offered only into the namespace this runtime owns
+/// for the organisation; before that, the first create unpacks itself.
+#[test]
+fn images_unpack_outside_the_runtime_only_into_its_owned_namespace() {
+    let (_dir, fake, runtime) = fixture();
+    let floors = AuthorityFloors::empty();
+    let first = req(1).execution;
+    let runtime = Mutex::new(runtime);
+    assert!(runtime.lock().unwrap().image_preparer(first).is_none());
+    fake.0.lock().unwrap().preparer = true;
+    assert!(runtime.lock().unwrap().image_preparer(first).is_none());
+    assert_eq!(
+        runtime
+            .lock()
+            .unwrap()
+            .create(req(1), replica(), &floors)
+            .unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    let second = Execution {
+        slot: 1,
+        permit: Id::try_from(Uuid::from_u128(4)).unwrap(),
+        ..first
+    };
+    let preparer = runtime.lock().unwrap().image_preparer(second).unwrap();
+    let root = runtime.lock().unwrap().root;
+    {
+        // Another execution holds the runtime throughout.
+        let _held = runtime.lock().unwrap();
+        preparer.prepare(&[]).unwrap();
+    }
+    assert_eq!(fake.0.lock().unwrap().prepared, [(root, first, second, 0)]);
+    let foreign = Execution {
+        organisation: Id::try_from(Uuid::from_u128(9)).unwrap(),
+        ..second
+    };
+    assert!(runtime.lock().unwrap().image_preparer(foreign).is_none());
 }

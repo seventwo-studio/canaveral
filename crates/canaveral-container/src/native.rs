@@ -11,7 +11,9 @@ mod stop_watchdog;
 mod wire;
 pub use stop_watchdog::StopWatchdog;
 
-use crate::runtime::{retain_member_exit, Engine, EngineMember, ExclusionInventory, Probe, Target};
+use crate::runtime::{
+    retain_member_exit, Engine, EngineMember, ExclusionInventory, PrepareImages, Probe, Target,
+};
 use crate::{spec, AttachedNetwork, AuthorityFloors, ContainerSpec, Effect, Error, Id, Runtime};
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -21,7 +23,7 @@ use std::io::{self, Seek};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wire as w;
 
@@ -96,12 +98,29 @@ pub struct ContainerdConfig {
 pub type Containerd = Runtime;
 
 struct Native {
-    config: ContainerdConfig,
+    shared: Arc<Shared>,
     executor: tokio::runtime::Runtime,
+    exit_watches: Mutex<BTreeMap<String, rpc::ExitWatch>>,
+}
+
+/// What the controller and its image preparer share: the verified engine
+/// configuration, cgroups and image disk of one containerd.
+struct Shared {
+    config: ContainerdConfig,
     cgroups: Cgroups,
     disk: Disk,
     uid: u32,
-    exit_watches: Mutex<BTreeMap<String, rpc::ExitWatch>>,
+    /// Serializes imports. A preparer unpacking outside the runtime lock and
+    /// a create importing under it never run `ctr import` at once.
+    imports: tokio::sync::Mutex<()>,
+}
+
+impl std::ops::Deref for Native {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
 }
 
 impl Runtime {
@@ -123,11 +142,14 @@ impl Runtime {
         let cgroups = Cgroups::open(&config.cgroups)?;
         let config_key = config.supervisor_key;
         let native = Native {
-            config,
+            shared: Arc::new(Shared {
+                config,
+                cgroups,
+                disk,
+                uid,
+                imports: tokio::sync::Mutex::new(()),
+            }),
             executor,
-            cgroups,
-            disk,
-            uid,
             exit_watches: Mutex::new(BTreeMap::new()),
         };
         native.executor.block_on(native.check_version())?;
@@ -160,6 +182,10 @@ fn verify_socket(path: &Path, uid: u32) -> Result<(), Error> {
 }
 
 impl Engine for Native {
+    fn image_preparer(&self) -> Option<Arc<dyn PrepareImages>> {
+        Some(self.shared.clone())
+    }
+
     fn fence_execution(&mut self, target: &Target<'_>) -> Result<(), Error> {
         self.cgroups.fence_replica(target.root, target.execution)
     }
@@ -357,7 +383,7 @@ fn snapshot_key(id: &str) -> w::SnapshotKey {
     }
 }
 
-impl Native {
+impl Shared {
     fn socket(&self) -> Result<rpc::Socket<'_>, Error> {
         verify_socket(&self.config.socket, self.uid)?;
         Ok(rpc::Socket {
@@ -402,27 +428,28 @@ impl Native {
             .find(|namespace| namespace.name == org))
     }
 
+    async fn snapshot(&self, org: &str, id: &str) -> Result<Option<w::Snapshot>, Error> {
+        self.rpc::<w::SnapshotReply>(org, w::SNAPSHOTS, "Stat", snapshot_key(id))
+            .await?
+            .map(|response| required(response.info))
+            .transpose()
+    }
+}
+
+impl Native {
     fn owns_namespace(target: &Target<'_>, namespace: &w::Namespace) -> bool {
-        namespace.name == target.execution.namespace()
-            && namespace.labels.get(ROOT) == Some(&target.root.to_string())
-            && namespace.labels.get("canaveral.organisation")
-                == Some(&uuid::Uuid::from(target.execution.organisation).to_string())
-            && target
-                .namespace_owner
-                .is_some_and(|owner| namespace.labels.get(OWNER) == Some(&owner.owner()))
+        owns_namespace(
+            target.root,
+            target.execution,
+            target.namespace_owner,
+            namespace,
+        )
     }
 
     async fn container(&self, org: &str, id: &str) -> Result<Option<w::Container>, Error> {
         self.rpc::<w::ContainerReply>(org, w::CONTAINERS, "Get", w::Name::from(id))
             .await?
             .map(|response| required(response.container))
-            .transpose()
-    }
-
-    async fn snapshot(&self, org: &str, id: &str) -> Result<Option<w::Snapshot>, Error> {
-        self.rpc::<w::SnapshotReply>(org, w::SNAPSHOTS, "Stat", snapshot_key(id))
-            .await?
-            .map(|response| required(response.info))
             .transpose()
     }
 
@@ -819,7 +846,9 @@ impl Native {
             Err(Error::EngineUnavailable)
         }
     }
+}
 
+impl Shared {
     async fn registered_image(
         &self,
         org: &str,
@@ -853,6 +882,20 @@ impl Native {
             }
             Ok(())
         };
+        // Registered by this root and unpacked to its committed top layer:
+        // nothing is left to import, so a create under the runtime lock does
+        // not unpack again what a preparer already did outside it.
+        let unpacked = || async {
+            let Some(registered) = self.registered_image(org, image).await? else {
+                return Ok(false);
+            };
+            owns(registered)?;
+            Ok::<_, Error>(
+                self.snapshot(org, &verified.chain)
+                    .await?
+                    .is_some_and(|layer| layer.name == verified.chain && layer.kind == 3),
+            )
+        };
         if let Some(registered) = self.registered_image(org, image).await? {
             owns(registered)?;
         }
@@ -861,6 +904,13 @@ impl Native {
             || self.disk.cache_block_size()? > verified.block_size
         {
             return Err(Error::ImageUnpackBudget);
+        }
+        if unpacked().await? {
+            return Ok(verified.chain.clone());
+        }
+        let _import = self.imports.lock().await;
+        if unpacked().await? {
+            return Ok(verified.chain.clone());
         }
         self.disk.check_cache(
             verified
@@ -929,7 +979,9 @@ impl Native {
         self.disk.check_cache(8 * 1024 * 1024)?;
         result
     }
+}
 
+impl Native {
     async fn change(
         &self,
         target: &Target<'_>,
@@ -1316,5 +1368,45 @@ impl Native {
             Ok(result) => result,
             Err(_) => Ok(false),
         }
+    }
+}
+
+fn owns_namespace(
+    root: uuid::Uuid,
+    execution: crate::Execution,
+    owner: Option<crate::Execution>,
+    namespace: &w::Namespace,
+) -> bool {
+    namespace.name == execution.namespace()
+        && namespace.labels.get(ROOT) == Some(&root.to_string())
+        && namespace.labels.get("canaveral.organisation")
+            == Some(&uuid::Uuid::from(execution.organisation).to_string())
+        && owner.is_some_and(|owner| namespace.labels.get(OWNER) == Some(&owner.owner()))
+}
+
+impl PrepareImages for Shared {
+    /// Imports into the organisation's existing, owned namespace on an
+    /// executor of its own, so the caller holds no runtime meanwhile.
+    fn prepare(
+        &self,
+        root: uuid::Uuid,
+        owner: crate::Execution,
+        execution: crate::Execution,
+        images: &[PulledImage],
+    ) -> Result<(), Error> {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        executor.block_on(async {
+            let org = execution.namespace();
+            let namespace = self.namespace(&org).await?.ok_or(Error::NoEffect)?;
+            if !owns_namespace(root, execution, Some(owner), &namespace) {
+                return Err(Error::EngineUnavailable);
+            }
+            for image in images {
+                self.import(root, &org, image).await?;
+            }
+            Ok(())
+        })
     }
 }

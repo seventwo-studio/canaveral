@@ -90,6 +90,11 @@ impl registry::RegistryCredentials for Anonymous {
 
 type Cut = recovery::Cut<network::AttachmentHandle>;
 
+/// A renewal submitted off the supervision loop: the reply, if any, and the
+/// heartbeat worker handed back for the next one.
+type RenewalThread =
+    std::thread::JoinHandle<(Option<wire::VerifiedEnvelope>, member::HeartbeatWorker)>;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FenceFloor {
@@ -103,6 +108,9 @@ struct Host {
     queue: Queue,
     runtime: Arc<Mutex<containers::Runtime>>,
     network: Arc<Mutex<Networks>>,
+    /// Serves project DNS on a thread of its own; it never takes `network`.
+    dns: network::DnsServer,
+    publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
     settings: Arc<Settings>,
     io: Arc<tokio::runtime::Runtime>,
     #[cfg(all(test, feature = "native-host-fixture"))]
@@ -114,7 +122,6 @@ struct Host {
 struct Networks {
     controller: network::ProjectNetworks<network::Linux>,
     floors: network::AuthorityFloors,
-    publications: BTreeMap<Uuid, Publication>,
 }
 
 struct Publication {
@@ -136,40 +143,102 @@ impl Networks {
             .map_err(engine_unavailable)
     }
 
-    fn poll_dns(&mut self) -> Result<(), Failure> {
-        let publications = &self.publications;
-        self.controller
-            .poll_committed_dns(&self.floors, |network, name, clock| {
-                let now = Instant(clock.millis.get().saturating_mul(1_000_000));
-                let handles: Vec<_> = publications
-                    .values()
-                    .filter(|entry| {
-                        let object = entry.work.object.id;
-                        entry.network == network
-                            && (name.as_str() == format!("svc-{object}")
-                                || name.as_str() == format!("svc-{object}-{}", entry.work.replica))
-                            && entry.evidence.current(now) == Some(true)
-                    })
-                    .map(|entry| entry.handle)
-                    .collect();
-                if handles.is_empty() {
-                    for entry in publications.values().filter(|entry| {
-                        let object = entry.work.object.id;
-                        entry.network == network
-                            && (name.as_str() == format!("svc-{object}")
-                                || name.as_str() == format!("svc-{object}-{}", entry.work.replica))
-                    }) {
+    /// Hand the controller a changed floor, so the view DNS answers from is
+    /// republished with it.
+    fn set_floors(&mut self, floors: network::AuthorityFloors) {
+        self.floors = floors;
+        if let Err(error) = self.controller.refresh_floors(&self.floors) {
+            tracing::debug!(%error, "project network authority held");
+        }
+    }
+}
+
+/// The local endpoints whose committed evidence is current for `name`.
+fn published_dns(
+    publications: &BTreeMap<Uuid, Publication>,
+    network: network::Network,
+    name: &network::EndpointName,
+    clock: network::Deadline,
+) -> Option<Vec<network::AttachmentHandle>> {
+    let now = Instant(clock.millis.get().saturating_mul(1_000_000));
+    let named = |entry: &&Publication| {
+        let object = entry.work.object.id;
+        entry.network == network
+            && (name.as_str() == format!("svc-{object}")
+                || name.as_str() == format!("svc-{object}-{}", entry.work.replica))
+    };
+    let handles: Vec<_> = publications
+        .values()
+        .filter(named)
+        .filter(|entry| entry.evidence.current(now) == Some(true))
+        .map(|entry| entry.handle)
+        .collect();
+    if handles.is_empty() {
+        for entry in publications.values().filter(named) {
+            tracing::debug!(
+                permit = entry.work.permit.id,
+                evidence = ?entry.evidence.current(now),
+                "project DNS answered SERVFAIL"
+            );
+        }
+    }
+    endpoints::answer(handles)
+}
+
+/// Project DNS on a thread of its own, polled every 20 ms. It reads the view
+/// the network controller publishes and the publications, never the
+/// controller, so an operation in flight there does not delay it.
+struct DnsThread {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DnsThread {
+    fn start(
+        dns: network::DnsServer,
+        publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
+    ) -> Result<Self, Failure> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("host-project-dns".into())
+            .spawn(move || {
+                let mut polled = std::time::Instant::now();
+                while !stopping.load(std::sync::atomic::Ordering::Acquire) {
+                    let gap = polled.elapsed();
+                    if gap > Duration::from_millis(500) {
                         tracing::debug!(
-                            permit = entry.work.permit.id,
-                            evidence = ?entry.evidence.current(now),
-                            "project DNS answered SERVFAIL"
+                            gap_ms = gap.as_millis() as u64,
+                            "project DNS was not polled"
                         );
                     }
+                    polled = std::time::Instant::now();
+                    let served = dns.poll_committed(|network, name, clock| {
+                        let publications = publications.lock().ok()?;
+                        published_dns(&publications, network, name, clock)
+                    });
+                    if let Err(error) = served {
+                        tracing::debug!(%error, "project DNS unavailable");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                endpoints::answer(handles)
             })
             .map_err(engine_unavailable)?;
-        Ok(())
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for DnsThread {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                tracing::error!("project DNS thread failed");
+            }
+        }
     }
 }
 
@@ -332,10 +401,11 @@ impl Worker {
                     .map_err(engine_unavailable)?,
             ),
             runtime: Arc::new(Mutex::new(runtime)),
+            dns: network.dns_server(),
+            publications: Arc::default(),
             network: Arc::new(Mutex::new(Networks {
                 controller: network,
                 floors: network_floors,
-                publications: BTreeMap::new(),
             })),
             #[cfg(all(test, feature = "native-host-fixture"))]
             registry_ca: None,
@@ -357,10 +427,11 @@ struct Reaper {
 
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
+        // Stopped when the loop returns, on every path.
+        let _dns = DnsThread::start(self.dns.clone(), self.publications.clone())?;
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
         let mut reaper = Reaper::default();
-        let mut polled = std::time::Instant::now();
         loop {
             let stopping = finished();
             if std::time::Instant::now() >= next_scan {
@@ -371,21 +442,6 @@ impl Host {
             }
             if stopping && jobs.is_empty() && reaper.query.is_none() && reaper.recovery.is_none() {
                 return Ok(());
-            }
-            // Native network effects retain their synchronous serialized
-            // journal. DNS does not queue behind an operation in flight.
-            if let Ok(mut network) = self.network.try_lock() {
-                let gap = polled.elapsed();
-                if gap > Duration::from_millis(500) {
-                    tracing::debug!(
-                        gap_ms = gap.as_millis() as u64,
-                        "project DNS was not polled"
-                    );
-                }
-                polled = std::time::Instant::now();
-                if let Err(error) = network.poll_dns() {
-                    tracing::debug!(%error, "project DNS unavailable");
-                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -567,31 +623,93 @@ impl Host {
         self.network.lock().map_err(engine_unavailable)
     }
 
-    fn refresh_endpoints(&self, intent: &Intent, local_until: Option<Instant>) {
-        let work = intent.dispatch.work;
-        let result = self.read_endpoints(work);
-        if let Ok(mut network) = self.networks() {
-            if let Some(publication) = network.publications.get_mut(&intent.generation) {
-                match result {
-                    Ok((page, sent, received)) => {
-                        publication
-                            .evidence
-                            .set(work, &page, sent, received, local_until)
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            request = "service_endpoints",
-                            path = "placement_v1/service_endpoints",
-                            %error,
-                            "endpoint evidence read failed"
-                        );
-                        publication.evidence.failed(&error);
-                    }
-                }
-            }
-        }
+    fn publications(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<Uuid, Publication>>, Failure> {
+        self.publications.lock().map_err(engine_unavailable)
     }
 
+    /// Reads this publication's own endpoint row every
+    /// [`endpoints::READ_PERIOD`] on a thread of its own, so no call the
+    /// supervision loop makes (a renewal, a fence-floor read, waiting for the
+    /// runtime) can delay the evidence the resolver relies on. The thread
+    /// ends once the publication is gone.
+    fn spawn_endpoint_reads(
+        &self,
+        generation: Uuid,
+        work: PermanentWork,
+        ports: usize,
+    ) -> Result<(), Failure> {
+        let host = self.clone();
+        std::thread::Builder::new()
+            .name("host-endpoint-reads".into())
+            .spawn(move || {
+                let mut next = std::time::Instant::now();
+                let mut condition = None;
+                loop {
+                    let result = host.read_endpoints(work);
+                    let degraded = match &result {
+                        Err(Failure::Api(ErrorCode::RateLimited)) => {
+                            Some("host_executor_endpoint_reads_rate_limited")
+                        }
+                        Ok((page, ..))
+                            if !endpoints::own_rows_complete(page, work.replica, ports) =>
+                        {
+                            Some("host_executor_endpoint_page_overflow")
+                        }
+                        _ => None,
+                    };
+                    if degraded.is_some() && degraded != condition {
+                        tracing::warn!(
+                            condition = degraded,
+                            permit = work.permit.id,
+                            request = "service_endpoints",
+                            path = "placement_v1/service_endpoints",
+                            "endpoint evidence reads degraded"
+                        );
+                    }
+                    condition = degraded;
+                    let Ok(mut publications) = host.publications.lock() else {
+                        return;
+                    };
+                    let Some(publication) = publications
+                        .get_mut(&generation)
+                        .filter(|publication| publication.work == work)
+                    else {
+                        return;
+                    };
+                    match result {
+                        // Every row of one replica carries the same
+                        // `validUntil`, so even a partial page is evidence.
+                        Ok((page, sent, received)) => {
+                            publication.evidence.set(work, &page, sent, received)
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                permit = work.permit.id,
+                                request = "service_endpoints",
+                                path = "placement_v1/service_endpoints",
+                                %error,
+                                "endpoint evidence read failed"
+                            );
+                            publication.evidence.failed(&error);
+                        }
+                    }
+                    drop(publications);
+                    next += endpoints::READ_PERIOD;
+                    let now = std::time::Instant::now();
+                    if next < now {
+                        next = now;
+                    }
+                    std::thread::sleep(next - now);
+                }
+            })
+            .map_err(engine_unavailable)?;
+        Ok(())
+    }
+
+    /// One request for this replica's own rows: the page starts right after
+    /// the previous replica, so one page always holds them.
     fn read_endpoints(
         &self,
         work: PermanentWork,
@@ -603,45 +721,22 @@ impl Host {
         }
         let (boot, sent) = self.queue.sample().ok_or_else(crypto_error)?;
         let (probe, _unused) = mesh::probe_channel();
-        let page = self.io.block_on(async {
-            tokio::time::timeout(endpoints::READ_BOUND, async {
-                let mut after = None;
-                let mut aggregate: Option<ServiceEndpointPage> = None;
-                for _ in 0..4 {
-                    let request = placement::Request::ServiceEndpoints {
-                        nonce: Uuid::new_v4(),
-                        consumer: work,
-                        object: work.object,
-                        after,
-                    };
-                    let placement::Reply::Endpoints { page, .. } =
-                        member::contact_placement(&member, &key, request, probe.clone()).await?
-                    else {
-                        return Err(crypto_error());
-                    };
-                    if let Some(result) = aggregate.as_mut() {
-                        if (page.revision, page.clock) != (result.revision, result.clock) {
-                            return Err(Failure::Api(ErrorCode::Unavailable));
-                        }
-                        result.items.extend(page.items);
-                        result.next_after = page.next_after;
-                    } else {
-                        aggregate = Some(page);
-                    }
-                    let next = aggregate.as_ref().and_then(|result| result.next_after);
-                    if next.is_none() {
-                        return aggregate.ok_or_else(crypto_error);
-                    }
-                    if next <= after {
-                        return Err(crypto_error());
-                    }
-                    after = next;
-                }
-                Err(Failure::Api(ErrorCode::Unavailable))
-            })
-            .await
-            .map_err(|_| Failure::Network)?
-        })?;
+        let request = placement::Request::ServiceEndpoints {
+            nonce: Uuid::new_v4(),
+            consumer: work,
+            object: work.object,
+            after: endpoints::own_rows_after(work.replica),
+        };
+        let reply = self
+            .io
+            .block_on(tokio::time::timeout(
+                endpoints::READ_BOUND,
+                member::contact_placement(&member, &key, request, probe),
+            ))
+            .map_err(|_| Failure::Network)??;
+        let placement::Reply::Endpoints { page, .. } = reply else {
+            return Err(crypto_error());
+        };
         let (_, received) = self
             .queue
             .sample()
@@ -683,6 +778,11 @@ impl Host {
             return Ok(());
         }
         let fenced = self.read_fence_floor(executions)?;
+        self.apply_floor(fenced)
+    }
+
+    /// Adds the fenced executions control returned to the local floor.
+    fn apply_floor(&self, fenced: Vec<Uuid>) -> Result<(), Failure> {
         let subject = self.queue.subject;
         let mut network = self.networks()?;
         let mut next = network.floors.fenced_assignments.clone();
@@ -693,6 +793,8 @@ impl Host {
             return Err(local("host_executor_fence_floor_full"));
         }
         if next != network.floors.fenced_assignments {
+            // DNS holds before the controller sees the floor.
+            self.dns.fence(&next);
             save(
                 &self.queue.root.join("fence-floor.json"),
                 &FenceFloor {
@@ -701,7 +803,9 @@ impl Host {
                 },
                 true,
             )?;
-            network.floors.fenced_assignments = next;
+            let mut floors = network.floors.clone();
+            floors.fenced_assignments = next;
+            network.set_floors(floors);
         }
         Ok(())
     }
@@ -735,7 +839,10 @@ impl Host {
                 },
                 true,
             )?;
-            network.floors.fenced_assignments = next;
+            let mut floors = network.floors.clone();
+            floors.fenced_assignments = next.clone();
+            network.set_floors(floors);
+            self.dns.fence(&next);
         }
         drop(network);
         for intent in completed {
@@ -1007,6 +1114,22 @@ impl Host {
         binding: &mut ss::DriverBinding<'_, ContainerDriver, ss::FileStore>,
     ) -> Result<(), Failure> {
         let (spec, images) = self.io.block_on(self.pull(intent, scope))?;
+        // Unpack before taking the runtime that every other execution needs
+        // to observe its task: create then finds the images ready. The first
+        // replica of an organisation on this host still unpacks inside create.
+        let preparer = self
+            .runtime
+            .lock()
+            .map_err(engine_unavailable)?
+            .image_preparer(driver.execution);
+        if let Some(Err(error)) = preparer.map(|preparer| preparer.prepare(&images)) {
+            tracing::debug!(
+                condition = "host_executor_image_unpack_in_create",
+                permit = intent.dispatch.work.permit.id,
+                ?error,
+                "images unpack inside create instead"
+            );
+        }
         let work = intent.dispatch.work;
         let op = |offset| driver.operation(offset).operation;
         let subnet = {
@@ -1130,7 +1253,7 @@ impl Host {
         }
         cut.start_confirmed = true;
         save(cut_file, cut, true)?;
-        self.networks()?.publications.insert(
+        self.publications()?.insert(
             intent.generation,
             Publication {
                 network: network_id,
@@ -1139,9 +1262,22 @@ impl Host {
                 evidence: endpoints::Evidence::default(),
             },
         );
+        let PermanentConfig::Service(service) = &intent.dispatch.spec.workload else {
+            return Err(local("host_executor_workload_unsupported"));
+        };
+        let ports = service
+            .containers
+            .iter()
+            .map(|container| container.ports.len())
+            .sum();
+        self.spawn_endpoint_reads(intent.generation, work, ports)?;
 
-        let mut renew = member::HeartbeatWorker::default();
-        let mut next_endpoints = std::time::Instant::now();
+        // Fence-floor reads and renewals wait for control on threads of
+        // their own: the loop keeps observing the task, so its receipt and
+        // its local DNS bound stay current while control answers.
+        let mut renew = Some(member::HeartbeatWorker::default());
+        let mut floor_read: Option<std::thread::JoinHandle<Result<Vec<Uuid>, Failure>>> = None;
+        let mut renewal: Option<(wire::Heartbeat, RenewalThread)> = None;
         let mut next = std::time::Instant::now();
         // The supervisor boot, lease due and last observation of the task.
         let mut lease: Option<(Uuid, Instant, Instant)> = None;
@@ -1279,26 +1415,50 @@ impl Host {
             }
             let boot = report.origin.boot;
             self.keep_started(intent, boot, observed, due, cutoff, Duration::ZERO)?;
-            if let Err(error) = probes.pass(&self.queue, intent) {
-                tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
-                if let Some(publication) = self.networks()?.publications.get_mut(&intent.generation)
-                {
-                    publication.evidence.withdraw();
+            // The resolver answers for this replica only while this loop
+            // keeps seeing the task, and its probes, pass.
+            let local_until = match probes.pass(&self.queue, intent) {
+                Ok(()) => probes.publication_expiry(now),
+                Err(error) => {
+                    tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
+                    None
                 }
-            } else if std::time::Instant::now() >= next_endpoints {
-                self.keep_started(intent, boot, observed, due, cutoff, endpoints::READ_BOUND)?;
-                self.refresh_endpoints(intent, probes.publication_expiry(now));
-                next_endpoints = std::time::Instant::now() + Duration::from_millis(700);
+            };
+            if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
+                publication.evidence.local(local_until);
             }
-            if std::time::Instant::now() >= next {
-                self.keep_started(intent, boot, observed, due, cutoff, DEADLINE)?;
+            if floor_read.is_none() && renewal.is_none() && std::time::Instant::now() >= next {
+                let fenced_here = self
+                    .networks()?
+                    .floors
+                    .fenced_assignments
+                    .contains(&assignment);
+                if fenced_here {
+                    self.queue.record_authority_loss(
+                        intent,
+                        liveness::AuthorityLoss::AssignmentFenced,
+                        &intent.generation,
+                    )?;
+                    return Ok(());
+                }
+                let host = self.clone();
+                let generation = intent.generation;
+                floor_read = Some(
+                    std::thread::Builder::new()
+                        .name("host-executor-fence-floor".into())
+                        .spawn(move || host.read_fence_floor(vec![generation]))
+                        .map_err(engine_unavailable)?,
+                );
+            }
+            if floor_read.as_ref().is_some_and(|read| read.is_finished()) {
+                let read = floor_read.take().expect("finished fence-floor read").join();
                 let local = self
                     .networks()?
                     .floors
                     .fenced_assignments
                     .contains(&assignment);
                 if liveness::assignment_fenced(local, || {
-                    self.refresh_floor(vec![intent.generation]).ok()?;
+                    self.apply_floor(read.ok()?.ok()?).ok()?;
                     let network = self.networks().ok()?;
                     Some(network.floors.fenced_assignments.contains(&assignment))
                 }) {
@@ -1309,83 +1469,106 @@ impl Host {
                     )?;
                     return Ok(());
                 }
-                let member = self.member()?;
-                let (_, key) = member.local_identity()?;
                 let request = binding.renewal_client().record_request(None);
-                if let Some(heartbeat) = self.queue.track_renewal_recording(intent, request)? {
-                    self.keep_started(
-                        intent,
-                        boot,
-                        observed,
-                        due,
-                        cutoff,
-                        super::super::renewal::contact_budget(),
-                    )?;
-                    let response = self.io.block_on(member::submit_heartbeat(
-                        &member,
-                        &key,
-                        heartbeat,
-                        self.queue.clock.as_deref(),
-                        &mut renew,
-                    ));
-                    if let Some(response) = response.as_ref() {
-                        let renewed = binding.dispatch(ss::Event::Renewal(response));
-                        // Dispatch checks inventory before applying a grant.
-                        // A workload can exit while the reply is in flight.
-                        if let liveness::TickVerdict::Ended(loss) = liveness::after_observation(
-                            renewed.report.armed.map(|armed| armed.due),
-                            renewed.report.inventory.state == VmState::Running,
-                            renewed
-                                .report
-                                .protected_lease_expired
-                                .is_some_and(|expiry| expiry.execution == intent.generation),
-                            driver.exit.lock().is_ok_and(|exit| exit.is_some()),
-                        ) {
-                            if let Some(loss) = loss {
-                                self.queue.record_authority_loss(
-                                    intent,
-                                    loss,
-                                    &(renewed.outcome, renewed.report.inventory.state),
-                                )?;
-                            }
-                            return Ok(());
-                        }
-                        #[cfg(all(test, feature = "native-host-fixture"))]
-                        if let (Some(control), Some(ss::Outcome::Accepted(deadline))) =
-                            (&self.fixture_control, renewed.outcome)
-                        {
-                            if deadline.due > due {
-                                *control
-                                    .extended_leases
-                                    .lock()
-                                    .unwrap()
-                                    .entry(work.permit.id)
-                                    .or_default() += 1;
-                            }
-                        }
-                        tracing::debug!(
-                            permit = work.permit.id,
-                            challenge = heartbeat.request.challenge,
-                            lease_due_before_ns = due.0,
-                            lease_due_after_ns = renewed.report.armed.map(|lease| lease.due.0),
-                            outcome = ?renewed.outcome,
-                            "supervisor processed lease renewal"
-                        );
-                        if renewed.outcome.is_some_and(|outcome| {
-                            !matches!(outcome, ss::Outcome::Accepted(_) | ss::Outcome::Replay(_))
-                        }) {
-                            tracing::warn!(
-                                condition = "host_executor_renewal_refused",
-                                permit = work.permit.id,
-                                outcome = ?renewed.outcome,
-                                lease_due_ns = due.0,
-                                "supervisor refused a lease renewal"
-                            );
-                        }
-                        last_renewal = renewed.outcome;
+                match (
+                    self.queue.track_renewal_recording(intent, request)?,
+                    renew.take(),
+                ) {
+                    (Some(heartbeat), Some(mut worker)) => {
+                        let member = self.member()?;
+                        let (_, key) = member.local_identity()?;
+                        let io = Arc::clone(&self.io);
+                        let clock = self.queue.clock.clone();
+                        let submit = move || {
+                            let response = io.block_on(member::submit_heartbeat(
+                                &member,
+                                &key,
+                                heartbeat,
+                                clock.as_deref(),
+                                &mut worker,
+                            ));
+                            (response, worker)
+                        };
+                        renewal = Some((
+                            heartbeat,
+                            std::thread::Builder::new()
+                                .name("host-executor-renewal".into())
+                                .spawn(submit)
+                                .map_err(engine_unavailable)?,
+                        ));
+                    }
+                    (_, worker) => {
+                        renew = worker;
+                        next = std::time::Instant::now() + Duration::from_secs(4);
                     }
                 }
+            }
+            if renewal
+                .as_ref()
+                .is_some_and(|(_, submit)| submit.is_finished())
+            {
+                let (heartbeat, submit) = renewal.take().expect("finished renewal");
+                let (response, worker) = submit
+                    .join()
+                    .map_err(|_| local("host_executor_renewal_thread_failed"))?;
+                renew = Some(worker);
                 next = std::time::Instant::now() + Duration::from_secs(4);
+                if let Some(response) = response.as_ref() {
+                    let renewed = binding.dispatch(ss::Event::Renewal(response));
+                    // Dispatch checks inventory before applying a grant.
+                    // A workload can exit while the reply is in flight.
+                    if let liveness::TickVerdict::Ended(loss) = liveness::after_observation(
+                        renewed.report.armed.map(|armed| armed.due),
+                        renewed.report.inventory.state == VmState::Running,
+                        renewed
+                            .report
+                            .protected_lease_expired
+                            .is_some_and(|expiry| expiry.execution == intent.generation),
+                        driver.exit.lock().is_ok_and(|exit| exit.is_some()),
+                    ) {
+                        if let Some(loss) = loss {
+                            self.queue.record_authority_loss(
+                                intent,
+                                loss,
+                                &(renewed.outcome, renewed.report.inventory.state),
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    #[cfg(all(test, feature = "native-host-fixture"))]
+                    if let (Some(control), Some(ss::Outcome::Accepted(deadline))) =
+                        (&self.fixture_control, renewed.outcome)
+                    {
+                        if deadline.due > due {
+                            *control
+                                .extended_leases
+                                .lock()
+                                .unwrap()
+                                .entry(work.permit.id)
+                                .or_default() += 1;
+                        }
+                    }
+                    tracing::debug!(
+                        permit = work.permit.id,
+                        challenge = heartbeat.request.challenge,
+                        lease_due_before_ns = due.0,
+                        lease_due_after_ns = renewed.report.armed.map(|lease| lease.due.0),
+                        outcome = ?renewed.outcome,
+                        "supervisor processed lease renewal"
+                    );
+                    if renewed.outcome.is_some_and(|outcome| {
+                        !matches!(outcome, ss::Outcome::Accepted(_) | ss::Outcome::Replay(_))
+                    }) {
+                        tracing::warn!(
+                            condition = "host_executor_renewal_refused",
+                            permit = work.permit.id,
+                            outcome = ?renewed.outcome,
+                            lease_due_ns = due.0,
+                            "supervisor refused a lease renewal"
+                        );
+                    }
+                    last_renewal = renewed.outcome;
+                }
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -1659,10 +1842,7 @@ impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
     }
 
     fn withdraw_endpoints(&mut self) -> Result<(), Failure> {
-        self.host
-            .networks()?
-            .publications
-            .remove(&self.intent.generation);
+        self.host.publications()?.remove(&self.intent.generation);
         Ok(())
     }
 
