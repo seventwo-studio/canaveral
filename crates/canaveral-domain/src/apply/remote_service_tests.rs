@@ -1354,6 +1354,10 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
     assert_eq!(run.hold, None);
     assert_eq!(run.resolution, Some(PermanentResolution::Absent));
     assert!(run.retiring);
+    // Proven absence is certain: a retiring run is not uncertain if live.
+    let sample = run.sample.unwrap();
+    assert_eq!(sample.state, PermanentObservationState::Absent);
+    assert!(!sample.uncertain_if_live);
     assert!(dispatch(&tx, HOST, None).0.is_none());
     // The existing cleanup releases the permit, then the replica is
     // unassigned and the last replica confirms removal.

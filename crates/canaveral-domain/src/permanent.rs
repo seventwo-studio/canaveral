@@ -927,6 +927,17 @@ mod process_tests {
         let too_long_path = format!("/{}", "p".repeat(GUEST_PATH_MAX_BYTES));
         let full = vec![item.as_str(); PROCESS_MAX_BYTES / PROCESS_MAX_ITEM_BYTES - 1];
         let over = vec![item.as_str(); PROCESS_MAX_BYTES / PROCESS_MAX_ITEM_BYTES];
+        // "/bin/sh" and four items total exactly PROCESS_MAX_BYTES, then one more.
+        let last = "x".repeat(PROCESS_MAX_ITEM_BYTES - "/bin/sh".len());
+        let last_past = format!("{last}x");
+        let mut exact = vec![item.as_str(); PROCESS_MAX_BYTES / PROCESS_MAX_ITEM_BYTES - 1];
+        let mut past = exact.clone();
+        exact.push(last.as_str());
+        past.push(last_past.as_str());
+        assert_eq!(
+            exact.iter().map(|item| item.len()).sum::<usize>() + "/bin/sh".len(),
+            PROCESS_MAX_BYTES
+        );
         let many = vec!["a"; PROCESS_MAX_ITEMS - 1];
         let too_many = vec!["a"; PROCESS_MAX_ITEMS];
         for (command, args, valid) in [
@@ -942,6 +953,8 @@ mod process_tests {
             (None, Some(Vec::new()), true),
             (Some(vec!["/bin/sh"]), Some(many), true),
             (Some(vec!["/bin/sh"]), Some(full), true),
+            (Some(vec!["/bin/sh"]), Some(exact.clone()), true),
+            (Some(vec!["/bin/sh"]), Some(past), false),
             (Some(Vec::new()), None, false),
             (Some(Vec::new()), Some(vec!["/bin/wget"]), false),
             (Some(vec!["wget"]), None, false),
