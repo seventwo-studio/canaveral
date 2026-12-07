@@ -287,7 +287,8 @@ impl MembershipDomainEffect for ControlDomainEffect {
 }
 
 /// A control voter may relay an authenticated host's report and the
-/// checkpoint confirmation from the enrolment connection. The store binds
+/// checkpoint confirmation or mesh identity rotation from the enrolment
+/// connection. The store binds
 /// the sender to a committed voter before it consults this gate.
 pub struct ControlRelayGate;
 
@@ -308,6 +309,9 @@ impl ConsensusGate for ControlRelayGate {
                 ..
             } => *node_id == actor.node_id && *incarnation == actor.incarnation,
             Mutation::ConfirmControlSet { node, .. } => *node == actor,
+            Mutation::RotateNodeIdentity { node, identity } => {
+                *node == actor && command.if_match.is_some() && identity.mesh_endpoint().is_some()
+            }
             _ => false,
         }
     }

@@ -264,6 +264,39 @@ returning node's only authority-lane permissions until enrolled again. The
 TLS lane owns that restriction, proof of identity, lease validation and
 admission to that separate traffic path.
 
+The daemon's node-scoped mesh admission is the lead's reading of D10 and
+the network fence. A linearizable read must establish an active matching
+incarnation, its published WireGuard identity and the complete peer set.
+The control node replies on the existing authenticated enrolment TLS lane
+and echoes the recipient's one-use challenge. A 20-second gate deadline
+starts at the worker's local boot-time challenge, including RPC and transport
+delay. The gate grants only mesh packet admission. Protected execution,
+storage release and dispatch keep their separate committed authority.
+A lost quorum gives no new mesh grant. The authority namespace still
+allows TLS contact while the data gate is closed.
+
+The host commits only its public WireGuard key and a `wg://` endpoint on
+the existing node identity using `RotateNodeIdentity`. The endpoint is
+distinct from the TLS enrolment addresses. Local key rotation is
+conditional on the previous public key. A voter can relay only the
+conditional tagged mesh publication for the authenticated node. The
+domain transaction preserves its other endpoints and certificate identity.
+Plans project the active nodes
+from one read and use its committed revision. Repeated reads of unchanged
+peers can renew an already verified local stamp, but the worker needs a
+fresh challenge and cannot extend an earlier response. A restarted worker
+needs a higher revision than the journal floor, even if the peers match.
+The worker returns its durable read-back watermark on its next control
+request. That report is a diagnostic and gives no authority to another
+node. Membership and existing store formats did not change.
+
+The direct-path fixture stages only exact committed candidates for probes.
+It sends a one-use nonce on a socket bound to the WireGuard interface and
+checks the decrypted response, peer address, native endpoint and plan
+revision before reporting a selected path. Workload delivery must require
+that reported proof before attaching traffic to a path. Automatic discovery
+and relay rendezvous are separate from this directly reachable topology.
+
 Portable tests exercise revision, identity, path and gate decisions and an
 in-memory wire. The required `core/mesh-control` matrix in `core.yaml` runs
 the mesh crate's unit tests and seeded integration tests on Ubuntu 24.04,

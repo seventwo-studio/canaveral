@@ -1,0 +1,535 @@
+//! Owner-only local RPC to the native adapter in the mesh network namespace.
+use super::*;
+use clap::Args;
+use tokio::net::UnixStream;
+
+#[derive(Args)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Worker {
+    #[arg(long)]
+    socket: PathBuf,
+    #[arg(long)]
+    bpffs: PathBuf,
+    #[arg(long)]
+    adapter_runtime: PathBuf,
+    #[arg(long, default_value = "cnvgin")]
+    inside: String,
+    #[arg(long, default_value = "cnvgout")]
+    outside: String,
+    #[arg(long, default_value = "cnvunder")]
+    underlay: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Call {
+    Open {
+        subject: SubjectId,
+        private_key: [u8; 32],
+        first_use: bool,
+        state: PathBuf,
+        listen_port: u16,
+        interface: String,
+    },
+    Prepare,
+    Apply {
+        plan: Plan,
+    },
+    Fence,
+    Status,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Turn {
+    pub nonce: Uuid,
+    pub floor: Option<u64>,
+    pub applied: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Response {
+    Turn { turn: Turn },
+    Status { status: Status },
+    Unavailable,
+}
+
+pub(super) struct Client(UnixStream);
+
+fn same_user(stream: &UnixStream) -> Result<(), Failure> {
+    let uid = rustix::process::geteuid().as_raw();
+    if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
+        Ok(())
+    } else {
+        Err(unavailable())
+    }
+}
+
+impl Client {
+    pub(super) async fn open(
+        config: &Config,
+        identity: &IdentityFile,
+        state: &Path,
+    ) -> Result<Self, Failure> {
+        let stream = UnixStream::connect(&config.socket)
+            .await
+            .map_err(|_| unavailable())?;
+        same_user(&stream)?;
+        let mut client = Self(stream);
+        client
+            .result(Call::Open {
+                subject: identity.subject,
+                private_key: identity.key.private,
+                first_use: identity.key.first_use,
+                state: state.into(),
+                listen_port: config.listen_port,
+                interface: config.interface.clone(),
+            })
+            .await?;
+        Ok(client)
+    }
+
+    async fn call(&mut self, call: Call) -> Result<Response, Failure> {
+        tokio::time::timeout(CONTACT_INTERVAL, async {
+            write_frame(&mut self.0, &call, REPLY_BYTES).await?;
+            read_frame(&mut self.0, REPLY_BYTES).await
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    async fn result(&mut self, call: Call) -> Result<Status, Failure> {
+        match self.call(call).await? {
+            Response::Status { status } => Ok(status),
+            _ => Err(unavailable()),
+        }
+    }
+
+    pub(super) async fn prepare(&mut self) -> Result<Turn, Failure> {
+        match self.call(Call::Prepare).await? {
+            Response::Turn { turn } => Ok(turn),
+            _ => Err(unavailable()),
+        }
+    }
+
+    pub(super) async fn apply(&mut self, plan: Plan) -> Result<Status, Failure> {
+        self.result(Call::Apply { plan }).await
+    }
+
+    pub(super) async fn status(&mut self) -> Result<Status, Failure> {
+        self.result(Call::Status).await
+    }
+
+    pub(super) async fn fence(&mut self) -> Result<Status, Failure> {
+        self.result(Call::Fence).await
+    }
+}
+
+impl Worker {
+    pub(crate) async fn run(self) -> Result<(), Failure> {
+        #[cfg(target_os = "linux")]
+        return native::run(self).await;
+        #[cfg(not(target_os = "linux"))]
+        Err(local(
+            "mesh_unavailable: the native mesh worker requires Linux",
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod native {
+    use super::*;
+    use canaveral_mesh::{
+        linux::{LinuxAdapter, LinuxClock, LinuxConfig},
+        FileRevisionStore, InterfaceConfig, Path as MeshPath, PathEvidence, DIRECT_FRESHNESS,
+    };
+    use std::{
+        cell::Cell,
+        fs, io,
+        os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    };
+    use tokio::net::{UdpSocket, UnixListener};
+
+    const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+    type NativeMesh = Running<LinuxAdapter, LinuxClock, FileRevisionStore>;
+
+    pub(super) async fn run(worker: Worker) -> Result<(), Failure> {
+        let socket = &worker.socket;
+        let directory = socket.parent().ok_or_else(unavailable)?;
+        private_file::private_state_dir(directory).map_err(|_| unavailable())?;
+        let lock = private_file::open_private(&directory.join("mesh-worker.lock"), true)
+            .map_err(|_| unavailable())?;
+        lock.try_lock().map_err(|_| unavailable())?;
+        match socket.symlink_metadata() {
+            Ok(meta)
+                if meta.uid() == rustix::process::geteuid().as_raw()
+                    && meta.file_type().is_socket() =>
+            {
+                fs::remove_file(socket).map_err(|_| unavailable())?;
+            }
+            Ok(_) => return Err(unavailable()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(unavailable()),
+        }
+        let listener = UnixListener::bind(socket).map_err(|_| unavailable())?;
+        fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
+            .map_err(|_| unavailable())?;
+        loop {
+            let (mut stream, _) = listener.accept().await.map_err(|_| unavailable())?;
+            if same_user(&stream).is_err() {
+                continue;
+            }
+            if let Err(error) = serve(&worker, &mut stream).await {
+                tracing::debug!(%error, "local mesh worker connection ended");
+            }
+        }
+    }
+
+    async fn serve(worker: &Worker, stream: &mut UnixStream) -> Result<(), Failure> {
+        let opened = tokio::time::timeout(CONTACT_INTERVAL, read_frame(stream, REQUEST_LIMIT))
+            .await
+            .map_err(|_| unavailable())??;
+        let Some((mut running, mut paths)) = open(worker, opened).ok() else {
+            write_frame(stream, &Response::Unavailable, REPLY_BYTES).await?;
+            return Err(unavailable());
+        };
+        write_frame(
+            stream,
+            &Response::Status {
+                status: paths.status(&running),
+            },
+            REPLY_BYTES,
+        )
+        .await?;
+        let result = exchange(stream, &mut running, &mut paths).await;
+        let _ = running.close();
+        result
+    }
+
+    fn open(worker: &Worker, call: Call) -> Result<(NativeMesh, Probes), Failure> {
+        let Call::Open {
+            subject,
+            private_key,
+            first_use,
+            state,
+            listen_port,
+            interface,
+        } = call
+        else {
+            return Err(invalid());
+        };
+        if subject.installation_id.is_nil() || subject.node_id.is_nil() || subject.incarnation == 0
+        {
+            return Err(invalid());
+        }
+        let scope = Scope {
+            installation: subject.installation_id,
+            epoch: EPOCH,
+        };
+        let address = overlay_address(subject.installation_id, subject.node_id);
+        let config = InterfaceConfig {
+            scope,
+            node: subject.node_id,
+            private_key,
+            overlay_addresses: [address].into(),
+            listen: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), listen_port),
+        };
+        let clock = LinuxClock::open().map_err(|_| unavailable())?;
+        let adapter = LinuxAdapter::open(LinuxConfig {
+            scope,
+            node: subject.node_id,
+            wireguard: interface.clone(),
+            inside: worker.inside.clone(),
+            outside: worker.outside.clone(),
+            underlay: worker.underlay.clone(),
+            bpffs: worker.bpffs.clone(),
+            runtime: worker.adapter_runtime.clone(),
+        })
+        .map_err(|_| unavailable())?;
+        let directory = state.join(format!("mesh-journal-{}", subject.incarnation));
+        let floor = Cell::new(None);
+        let applied = Cell::new(None);
+        let mesh = Mesh::new(
+            adapter,
+            clock,
+            || {
+                let mut store = match fs::symlink_metadata(&directory) {
+                    Ok(_) => {
+                        private_file::private_state_dir(&directory)?;
+                        FileRevisionStore::open(&directory)?
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound && first_use => {
+                        private_file::private_state_dir(&directory)?;
+                        fs::File::open(&state)?.sync_all()?;
+                        FileRevisionStore::initialize(&directory, scope, subject.node_id)?
+                    }
+                    Err(error) => return Err(error),
+                };
+                let record = store.load()?;
+                floor.set(record.floor);
+                applied.set(record.applied);
+                Ok(store)
+            },
+            config,
+        )
+        .map_err(|_| unavailable())?;
+        let running = Running {
+            mesh,
+            clock,
+            subject,
+            floor: floor.get(),
+            applied: applied.get(),
+            verified: None,
+            observed_revision: None,
+            deadline: None,
+            challenge: None,
+        };
+        Ok((running, Probes::bind(address, &interface)?))
+    }
+
+    async fn exchange(
+        stream: &mut UnixStream,
+        running: &mut NativeMesh,
+        paths: &mut Probes,
+    ) -> Result<(), Failure> {
+        let mut poll = tokio::time::interval(PROBE_INTERVAL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut datagram = [0; 18];
+        loop {
+            // Read a frame to completion in a single future. Admission expiry
+            // is native and remains effective even if the client stops writing.
+            let call = {
+                let next = read_frame(&mut *stream, REPLY_BYTES);
+                tokio::pin!(next);
+                loop {
+                    tokio::select! {
+                        call = &mut next => break call?,
+                        result = paths.socket.recv_from(&mut datagram) => {
+                            if let Ok((17, source)) = result {
+                                paths.reply(running, source, &datagram[..17])?;
+                            }
+                        }
+                        _ = poll.tick() => paths.poll(running)?,
+                    }
+                }
+            };
+            let response = match call {
+                Call::Open { .. } => return Err(invalid()),
+                Call::Prepare => Response::Turn {
+                    turn: Turn {
+                        nonce: running.challenge(),
+                        floor: running.floor,
+                        applied: running.applied,
+                    },
+                },
+                Call::Apply { plan } => {
+                    if running.receive(plan).is_err() {
+                        // A replay, mismatch or incomplete apply never opens
+                        // a gate; stay connected to recover above the floor.
+                        paths.status(running).into()
+                    } else {
+                        paths.poll(running)?;
+                        paths.status(running).into()
+                    }
+                }
+                Call::Fence => {
+                    running.close()?;
+                    paths.status(running).into()
+                }
+                Call::Status => paths.status(running).into(),
+            };
+            write_frame(stream, &response, REPLY_BYTES).await?;
+        }
+    }
+
+    impl From<Status> for Response {
+        fn from(status: Status) -> Self {
+            Self::Status { status }
+        }
+    }
+
+    struct Probe {
+        nonce: [u8; 16],
+        evidence: PathEvidence,
+    }
+
+    struct Probes {
+        socket: UdpSocket,
+        awaiting: BTreeMap<Uuid, Probe>,
+    }
+
+    impl Probes {
+        fn bind(address: IpAddr, interface: &str) -> Result<Self, Failure> {
+            use socket2::{Domain, Protocol, Socket, Type};
+            let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+                .map_err(|_| unavailable())?;
+            socket
+                .bind_device(Some(interface.as_bytes()))
+                .map_err(|_| unavailable())?;
+            socket
+                .bind(&SocketAddr::new(address, PROBE_PORT).into())
+                .map_err(|_| unavailable())?;
+            socket.set_nonblocking(true).map_err(|_| unavailable())?;
+            let socket = UdpSocket::from_std(socket.into()).map_err(|_| unavailable())?;
+            Ok(Self {
+                socket,
+                awaiting: BTreeMap::new(),
+            })
+        }
+
+        fn status(&self, running: &NativeMesh) -> Status {
+            let now = running.clock.now();
+            let stamp = running.mesh.enforced();
+            let peers = stamp.map_or_else(Vec::new, |stamp| {
+                running
+                    .peers()
+                    .into_iter()
+                    .map(|node| {
+                        let age = running
+                            .mesh
+                            .peer_stats(node)
+                            .ok()
+                            .flatten()
+                            .and_then(|stats| now.checked_sub(stats.last_handshake?));
+                        PeerStatus {
+                            node_id: node,
+                            overlay_address: overlay_address(running.subject.installation_id, node),
+                            revision_applied: stamp.revision,
+                            last_handshake_age_ms: age
+                                .and_then(|age| age.as_millis().try_into().ok()),
+                            direct_path_verified: running.mesh.selected_path(node).is_some(),
+                        }
+                    })
+                    .collect()
+            });
+            Status {
+                condition: if stamp.is_some() {
+                    Condition::MeshEnforced
+                } else {
+                    Condition::AwaitingMeshAdmission
+                },
+                gate: match running.deadline {
+                    Some(deadline) if now < deadline && stamp.is_some() => GateState::Open,
+                    Some(_) => GateState::Expired,
+                    None => GateState::Closed,
+                },
+                peers,
+                kernel_deadline: running
+                    .deadline
+                    .map(|deadline| (running.clock.boot_id(), deadline)),
+            }
+        }
+
+        fn poll(&mut self, running: &mut NativeMesh) -> Result<(), Failure> {
+            let now = running.clock.now();
+            let Some(stamp) = running.mesh.enforced() else {
+                self.awaiting.clear();
+                return Ok(());
+            };
+            if running.deadline.is_none_or(|deadline| now >= deadline) {
+                self.awaiting.clear();
+                return Ok(());
+            }
+            self.awaiting.retain(|_, probe| {
+                probe.evidence.revision == stamp.revision
+                    && now.saturating_sub(probe.evidence.sent_at) < PROBE_INTERVAL * 2
+            });
+            for node in running.peers() {
+                running.mesh.refresh_path(node).map_err(|_| unavailable())?;
+                if self.awaiting.contains_key(&node) {
+                    continue;
+                }
+                let Some(peer) = running.mesh.peer(node) else {
+                    continue;
+                };
+                let Some(&endpoint) = peer.candidate_endpoints.first() else {
+                    continue;
+                };
+                let identity = peer.identity;
+                running
+                    .mesh
+                    .stage_direct_probe(node, endpoint)
+                    .map_err(|_| unavailable())?;
+                let mut bytes = [0; 17];
+                let nonce = *Uuid::new_v4().as_bytes();
+                bytes[1..].copy_from_slice(&nonce);
+                let address = overlay_address(running.subject.installation_id, node);
+                let sent_at = running.clock.now();
+                if self
+                    .socket
+                    .try_send_to(&bytes, SocketAddr::new(address, PROBE_PORT))
+                    .is_ok()
+                {
+                    self.awaiting.insert(
+                        node,
+                        Probe {
+                            nonce,
+                            evidence: PathEvidence {
+                                scope: Scope {
+                                    installation: running.subject.installation_id,
+                                    epoch: stamp.epoch,
+                                },
+                                revision: stamp.revision,
+                                peer: identity,
+                                path: MeshPath::Direct(endpoint),
+                                sent_at,
+                            },
+                        },
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        fn reply(
+            &mut self,
+            running: &mut NativeMesh,
+            source: SocketAddr,
+            message: &[u8],
+        ) -> Result<(), Failure> {
+            if source.port() != PROBE_PORT {
+                return Ok(());
+            }
+            let Some(node) = running.peers().into_iter().find(|&node| {
+                source.ip() == overlay_address(running.subject.installation_id, node)
+            }) else {
+                return Ok(());
+            };
+            match message[0] {
+                0 => {
+                    // This socket receives only decrypted packets from the
+                    // installed WireGuard interface and exact allowed IPs.
+                    let mut reply = [1; 17];
+                    reply[1..].copy_from_slice(&message[1..]);
+                    let _ = self.socket.try_send_to(&reply, source);
+                }
+                1 => {
+                    let Some(probe) = self
+                        .awaiting
+                        .get(&node)
+                        .filter(|probe| probe.nonce == message[1..])
+                        .filter(|probe| {
+                            running.clock.now().saturating_sub(probe.evidence.sent_at)
+                                < DIRECT_FRESHNESS
+                        })
+                    else {
+                        return Ok(());
+                    };
+                    let MeshPath::Direct(candidate) = probe.evidence.path else {
+                        return Ok(());
+                    };
+                    let endpoints = running.mesh.kernel_endpoints().map_err(|_| unavailable())?;
+                    if endpoints.get(&probe.evidence.peer.public_key) == Some(&Some(candidate)) {
+                        let probe = self.awaiting.remove(&node).expect("current direct probe");
+                        running
+                            .mesh
+                            .observe_path(probe.evidence)
+                            .map_err(|_| unavailable())?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+}

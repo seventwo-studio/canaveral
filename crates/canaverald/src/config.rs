@@ -43,6 +43,15 @@ pub struct Settings {
     pub node_certificate_seconds: Option<u64>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_RENEW_BEFORE_SECONDS")]
     pub node_renew_before_seconds: Option<u64>,
+    /// WireGuard UDP address other members can reach. Its absence disables the mesh.
+    #[arg(long, env = "CANAVERAL_CORE_MESH_ADVERTISE")]
+    pub mesh_advertise: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_MESH_LISTEN_PORT")]
+    pub mesh_listen_port: Option<u16>,
+    #[arg(long, env = "CANAVERAL_CORE_MESH_INTERFACE")]
+    pub mesh_interface: Option<String>,
+    #[arg(long, env = "CANAVERAL_CORE_MESH_SOCKET")]
+    pub mesh_socket: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_ORIGIN")]
     pub origin: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_TLS_CERT")]
@@ -210,6 +219,27 @@ impl Serve {
         let host = flags.host.or(file.host).unwrap_or(true);
         let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
         let _state_lock = node_enrolment::lock_state(&state)?;
+        let runtime = flags
+            .runtime_dir
+            .or(file.runtime_dir)
+            .or(paths.runtime)
+            .unwrap_or_else(|| state.join("runtime"));
+        let mesh = node_enrolment::mesh::Config {
+            advertise: flags.mesh_advertise.or(file.mesh_advertise),
+            listen_port: flags
+                .mesh_listen_port
+                .or(file.mesh_listen_port)
+                .unwrap_or(51820),
+            interface: flags
+                .mesh_interface
+                .or(file.mesh_interface)
+                .unwrap_or_else(|| "cnvwg0".into()),
+            socket: flags
+                .mesh_socket
+                .or(file.mesh_socket)
+                .unwrap_or_else(|| runtime.join("mesh.sock")),
+        };
+        mesh.validate()?;
         let replication_bind = flags.replication_bind.or(file.replication_bind);
         let renewal = flags
             .node_renew_before_seconds
@@ -223,8 +253,11 @@ impl Serve {
             if replication_bind.is_none()
                 && !node_enrolment::BootstrapReplica::has_provision(&state)?
             {
-                return node_enrolment::run_member(member, &state, renewal, None, signals.wait())
-                    .await;
+                let monitor = Monitor::start(&state, &runtime)?;
+                return tokio::select! {
+                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh, None, signals.wait()) => result,
+                    _ = monitor.run_member() => Err(local("local status monitor stopped")),
+                };
             }
             Some(member)
         } else {
@@ -300,11 +333,6 @@ impl Serve {
         if !(60..=86_400).contains(&certificate_seconds) {
             return Err(local("invalid node certificate lifetime"));
         }
-        let runtime = flags
-            .runtime_dir
-            .or(file.runtime_dir)
-            .or(paths.runtime)
-            .unwrap_or_else(|| state.join("runtime"));
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
@@ -453,6 +481,7 @@ impl Serve {
                     result = control_plane => result,
                     _ = inventory => Err(local("host role stopped")),
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
+                    _ = node_enrolment::run_local_mesh(&store, &state, &runtime, mesh, replication.is_some(), change_signal.as_ref()) => Err(local("local mesh supervision stopped")),
                     () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());

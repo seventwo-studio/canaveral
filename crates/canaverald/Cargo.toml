@@ -14,9 +14,11 @@ installer = []
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 canaveral-domain = { path = "../canaveral-domain" }
+canaveral-mesh = { path = "../canaveral-mesh" }
 canaveral-store = { path = "../canaveral-store" }
 canaveral-supervisor = { path = "../canaveral-supervisor" }
 clap = { version = "4", features = ["derive", "env"] }
+curve25519-dalek = { version = "5.1.0", default-features = false }
 futures-util = "0.3"
 getrandom = "0.4"
 libc = "0.2"
@@ -41,6 +43,9 @@ tokio-tungstenite = "0.29"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 
 [build-dependencies]
 flate2 = { version = "1", optional = true }

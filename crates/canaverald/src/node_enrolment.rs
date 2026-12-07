@@ -22,9 +22,10 @@ use uuid::Uuid;
 
 mod control;
 mod member;
+pub(crate) mod mesh;
 mod renewal;
 pub(crate) use control::replica::BootstrapReplica;
-pub(crate) use control::{listen, Listener};
+pub(crate) use control::{listen, run_local_mesh, Listener};
 #[cfg(test)]
 use member::recover_fixture;
 pub(crate) use member::{join, lock_state, run_member, Join, MemberState};
@@ -189,15 +190,19 @@ enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt: Option<renewal::Attempt>,
     },
+    MeshV1 {
+        request: mesh::Request,
+    },
 }
 
 impl Request {
     fn proof(&mut self) -> Result<&mut String, Failure> {
         match self {
             Self::Enrol { proof, .. } | Self::Reanchor { proof, .. } => Ok(proof),
-            Self::Report { .. } | Self::Checkpoint { .. } | Self::Heartbeat { .. } => {
-                Err(crypto_error())
-            }
+            Self::Report { .. }
+            | Self::Checkpoint { .. }
+            | Self::Heartbeat { .. }
+            | Self::MeshV1 { .. } => Err(crypto_error()),
         }
     }
 
@@ -250,6 +255,9 @@ enum Reply {
         not_submitted: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         leader: Option<renewal::LeaderContact>,
+    },
+    MeshV1 {
+        plan: mesh::Plan,
     },
 }
 

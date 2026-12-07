@@ -639,9 +639,40 @@ async fn forwarded_write_replays_after_lost_raft_reply() {
         follower.propose(command.clone()).await,
         Err(StoreError::Unavailable)
     ));
+    let Outcome::V1(Applied::Resource(Resource::Node(rotated))) =
+        leader.propose(command).await.unwrap()
+    else {
+        panic!("owning node could not edit its identity");
+    };
+    let publish_mesh = |change_control_address: bool| {
+        let mut public = rotated.cluster.identity.clone();
+        public.mesh_public_key =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7; 32]);
+        public.endpoints.push("wg://192.0.2.7:51820".into());
+        if change_control_address {
+            public.endpoints.push("192.0.2.7:443".into());
+        }
+        Command::V2(CommandV2 {
+            actor: Actor::Node(actor),
+            at: time(),
+            operation: Some(Operation {
+                id: Uuid::new_v4(),
+                fingerprint: Fingerprint::of(b"fixture scoped mesh publication"),
+            }),
+            if_match: Some(rotated.version),
+            mutation: Mutation::RotateNodeIdentity {
+                node: actor,
+                identity: public,
+            },
+        })
+    };
     assert!(matches!(
-        leader.propose(command).await.unwrap(),
-        Outcome::V1(Applied::Resource(_))
+        follower.propose(publish_mesh(true)).await.unwrap(),
+        Outcome::V1(Applied::Rejected(ErrorCode::Forbidden))
+    ));
+    assert!(matches!(
+        follower.propose(publish_mesh(false)).await.unwrap(),
+        Outcome::V1(Applied::Resource(Resource::Node(_)))
     ));
     let follower = Arc::new(follower);
     let remote = start_replicated_http(Arc::clone(&follower)).await;

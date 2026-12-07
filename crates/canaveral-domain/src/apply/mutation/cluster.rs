@@ -725,6 +725,12 @@ pub(super) fn prepare(
             {
                 return Err(ErrorCode::CertificateChangeForbidden.into());
             }
+            if matches!(identity, Identity::Node(_))
+                && replacement.mesh_endpoint().is_some()
+                && !replacement.unchanged_non_mesh_endpoints(&value.cluster.identity)
+            {
+                return Err(ErrorCode::Forbidden.into());
+            }
             unique_identity(
                 reader,
                 node.node_id,

@@ -1,6 +1,59 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - cli:mesh-rotate-local
+      - feature:daemon-mesh-durable-key
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::mesh::tests::durable_mesh_identity_rotates_without_disclosing_the_private_key
+          - canaverald-bin::node_enrolment::mesh::tests::mesh_public_key_matches_rfc7748
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - config-limit:mesh_advertise
+      - config-limit:mesh_listen_port
+      - config-limit:mesh_interface
+      - config-limit:mesh_socket
+      - feature:daemon-mesh-local-status
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::mesh::tests::mesh_settings_refuse_invalid_names_and_endpoints
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - feature:daemon-mesh-mtls-membership-projection
+      - feature:daemon-mesh-rotation-and-removal
+      - feature:daemon-mesh-scoped-voter-relay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::mesh_plans_follow_committed_rotation_and_removal_over_mtls
+          - http::forwarded_write_replays_after_lost_raft_reply
+  - capabilities:
+      - feature:daemon-mesh-request-binding-and-replay
+      - feature:daemon-mesh-journal-floor-and-acknowledgement
+      - feature:daemon-mesh-boot-local-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::mesh::tests::plan_binding_replay_and_deadline_keep_the_gate_closed
+          - canaverald-bin::node_enrolment::mesh::tests::journal_cuts_require_a_new_revision_before_reopening
+  - capabilities:
+      - mesh-operation:Mesh.stage_direct_probe
+      - mesh-operation:Mesh.selected_path
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::direct_probes_need_a_current_gate_and_do_not_select_a_path
+  - capabilities:
+      - cli:mesh-worker
+      - feature:daemon-mesh-linux-wire
+      - feature:daemon-mesh-separate-authority-lane
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
+  - capabilities:
       - api:getInstallation
       - api:editInstallation
       - api:getInstallationDiagnostics

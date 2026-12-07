@@ -40,6 +40,8 @@ pub(crate) struct MemberState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint: Option<Checkpoint>,
     private_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_mesh_key: Option<mesh::LocalKey>,
     phase: Phase,
 }
 
@@ -156,13 +158,8 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
             state
         }
         None => {
-            let random = ring::rand::SystemRandom::new();
-            // The mesh package will rotate this provisional public key when
-            // it configures the actual mesh. This package never joins WireGuard.
-            let mesh =
-                ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::X25519, &random)
-                    .and_then(|key| key.compute_public_key())
-                    .map_err(|_| crypto_error())?;
+            let mesh = mesh::LocalKey::generate()?;
+            let mesh_public_key = mesh.public_string();
             let state = MemberState {
                 installation_id: offer.installation_id,
                 node_id: args.node_id.unwrap_or_else(Uuid::new_v4),
@@ -171,6 +168,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
                 bundle_revision: 0,
                 checkpoint: None,
                 private_key: STANDARD.encode(key()?.serialize_der()),
+                pending_mesh_key: Some(mesh),
                 phase: Phase::Pending {
                     operation_id: Uuid::new_v4(),
                     previous_incarnation: args.previous_incarnation,
@@ -178,7 +176,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
                     inventory: canaverald::inventory(&directory, true)
                         .await
                         .map_err(Failure::Api)?,
-                    mesh_public_key: STANDARD.encode(mesh),
+                    mesh_public_key,
                 },
             };
             state.write(&directory, false)?;
@@ -224,6 +222,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
     state.endpoints = offer.endpoints;
     state.authorities = offer.authorities;
     state.update_trust(trust, Some(&certificate))?;
+    mesh::IdentityFile::open_or_create(&directory, subject, state.pending_mesh_key.take())?;
     state.phase = Phase::Active { certificate };
     state.write(&directory, true)?;
     #[cfg(test)]
@@ -512,7 +511,9 @@ async fn contact(
 pub(crate) async fn run_member(
     mut state: MemberState,
     directory: &Path,
+    runtime: &Path,
     renew_before: u64,
+    mesh_config: mesh::Config,
     protected_execution: Option<HostHeartbeats>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), Failure> {
@@ -522,20 +523,46 @@ pub(crate) async fn run_member(
         ));
     }
     let key = key_from_base64(&state.private_key)?;
-    let active = protected_execution
-        .as_ref()
-        .map(|_| tokio::sync::watch::channel(state.clone()));
-    let (observed, latest) = active.unzip();
+    let subject = state.local_identity()?.0;
+    let (observed, latest) = tokio::sync::watch::channel(state.clone());
+    let mesh_latest = latest.clone();
+    let key = &key;
     tokio::select! {
         _ = shutdown => Ok(()),
-        _ = report_inventory(&mut state, directory, &key, renew_before, observed) => Ok(()),
+        _ = report_inventory(&mut state, directory, key, renew_before, observed) => Ok(()),
+        _ = mesh::drive(mesh_config, directory, runtime, subject, |request| {
+            let state = mesh_latest.borrow().clone();
+            async move { contact_mesh(&state, key, request).await }
+        }) => Ok(()),
         _ = async {
-            if let Some((execution, latest)) = protected_execution.zip(latest) {
-                drive_heartbeats(execution, latest, &key).await;
+            if let Some(execution) = protected_execution {
+                drive_heartbeats(execution, latest, key).await;
             } else {
                 std::future::pending::<()>().await;
             }
         } => Ok(()),
+    }
+}
+
+pub(super) async fn contact_mesh(
+    state: &MemberState,
+    key: &KeyPair,
+    request: mesh::Request,
+) -> Result<mesh::Plan, Failure> {
+    let Phase::Active { certificate } = &state.phase else {
+        return Err(crypto_error());
+    };
+    let mut stream = connect(
+        &state.endpoints,
+        &state.authorities,
+        Some((key, certificate)),
+    )
+    .await?;
+    write_frame(&mut stream, &Request::MeshV1 { request }, REQUEST_LIMIT).await?;
+    match read_frame(&mut stream, mesh::REPLY_BYTES).await? {
+        Reply::MeshV1 { plan } => Ok(plan),
+        Reply::Rejected { code } => Err(Failure::Api(code)),
+        _ => Err(crypto_error()),
     }
 }
 
@@ -544,7 +571,7 @@ async fn report_inventory(
     directory: &Path,
     key: &KeyPair,
     renew_before: u64,
-    observed: Option<tokio::sync::watch::Sender<MemberState>>,
+    observed: tokio::sync::watch::Sender<MemberState>,
 ) {
     let mut interval = tokio::time::interval(REPORT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -565,7 +592,7 @@ async fn report_inventory(
         } else if success && failed {
             tracing::info!("node inventory contact restored");
         }
-        if let Some(observed) = observed.as_ref().filter(|_| success) {
+        if success {
             observed.send_replace(state.clone());
         }
         failed = !success;
@@ -1025,7 +1052,8 @@ pub(super) async fn exchange(
             Reply::Checkpoint { .. }
             | Reply::Renewal { .. }
             | Reply::RenewalReady { .. }
-            | Reply::RenewalRefused { .. } => Err(crypto_error()),
+            | Reply::RenewalRefused { .. }
+            | Reply::MeshV1 { .. } => Err(crypto_error()),
         }
     })
     .await
@@ -1049,6 +1077,7 @@ pub(super) async fn recover_fixture(
         bundle_revision: 0,
         checkpoint: None,
         private_key: STANDARD.encode(key.serialize_der()),
+        pending_mesh_key: None,
         phase: Phase::Active { certificate },
     };
     state.write(directory, false).unwrap();
@@ -1104,6 +1133,7 @@ mod tests {
             bundle_revision: 0,
             checkpoint: Some(checkpoint),
             private_key: String::new(),
+            pending_mesh_key: None,
             phase: Phase::Active {
                 certificate: issued,
             },
@@ -1307,6 +1337,7 @@ mod tests {
             bundle_revision: 10,
             checkpoint: None,
             private_key: String::new(),
+            pending_mesh_key: None,
             phase: Phase::Pending {
                 operation_id: Uuid::nil(),
                 previous_incarnation: None,
@@ -1386,6 +1417,7 @@ mod tests {
             bundle_revision: 10,
             checkpoint: Some(checkpoint.clone()),
             private_key: String::new(),
+            pending_mesh_key: None,
             phase: Phase::Pending {
                 operation_id: Uuid::nil(),
                 previous_incarnation: None,

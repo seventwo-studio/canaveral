@@ -582,6 +582,7 @@ async fn system_install_contract() {
             "formatVersion",
             "installationName",
             "lastApplied",
+            "mesh",
             "observedAt",
             "raftRunning",
             "schemaVersion",
@@ -595,6 +596,7 @@ async fn system_install_contract() {
     );
     assert_eq!(status["daemonRunning"], true);
     assert_eq!(status["raftRunning"], true);
+    assert_eq!(status["mesh"]["condition"], "mesh_unavailable");
     assert_eq!(status["snapshotBuildFailures"], 0);
     assert!(status["snapshotLastIndex"].is_null());
     assert_eq!(
@@ -2342,6 +2344,14 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     assert_eq!(identity["nodeId"], pending["node_id"]);
     assert!(!state.join("store").exists());
     assert_eq!(
+        std::fs::metadata(state.join("mesh-key.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+    );
+    assert_eq!(
         std::fs::metadata(state.join("node-enrolment.json"))
             .unwrap()
             .permissions()
@@ -2441,6 +2451,24 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
         })
         .await
         .expect("joined daemon did not establish authenticated contact");
+        timeout(TIMEOUT, async {
+            loop {
+                let status = member.local_status().await;
+                if status["daemonRunning"] == true {
+                    assert_eq!(status["storePresent"], false);
+                    assert_eq!(
+                        status["mesh"],
+                        json!({
+                            "condition": "mesh_unavailable", "gate": "closed", "peers": []
+                        })
+                    );
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("joined daemon did not publish local status");
         let control_set = daemon.cli(&control, &["node", "control-set"]).await;
         if round == 1 {
             let awaiting = control_set["awaitingConfirmation"].as_array().unwrap();

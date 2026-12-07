@@ -306,6 +306,7 @@ jobs:
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       - run: node --test script/core/linux-mesh-fixture.test.mjs
       - run: bash script/test_mesh_linux.sh
+      - run: cargo test -p canaverald --locked --test mesh_linux_wire -- --ignored --nocapture
       - run: node script/core/check-coverage.mjs --job core/linux-mesh-wire
 
   # Add package-group jobs here. The reusable workflow's caller is required

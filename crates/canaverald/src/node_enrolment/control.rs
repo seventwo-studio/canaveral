@@ -40,6 +40,8 @@ struct Authority {
 struct Cluster {
     installation_id: Uuid,
     revision: u64,
+    epoch: u64,
+    mesh_revision: u64,
     nodes: Vec<Node>,
     checkpoint: Option<Checkpoint>,
 }
@@ -127,6 +129,8 @@ async fn cluster(store: &impl Store) -> Result<Cluster, Failure> {
     Ok(Cluster {
         installation_id,
         revision: reply.cursor.0,
+        epoch: EPOCH,
+        mesh_revision: reply.cursor.0,
         nodes,
         checkpoint: None,
     })
@@ -151,6 +155,8 @@ async fn cluster_for(store: &SqliteStore, replicated: bool) -> Result<Cluster, F
     Ok(Cluster {
         installation_id: applied.installation_id,
         revision: applied.cursor.0,
+        epoch: applied.epoch,
+        mesh_revision: applied.applied.index,
         nodes: applied.nodes,
         checkpoint: Some(checkpoint),
     })
@@ -794,6 +800,8 @@ struct Admission {
     reanchors: std::sync::Mutex<Window>,
     members: std::sync::Mutex<MemberWindow>,
     checkpoints: std::sync::Mutex<MemberWindow>,
+    mesh: std::sync::Mutex<MemberWindow>,
+    mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
 }
 
 impl Default for Admission {
@@ -803,6 +811,8 @@ impl Default for Admission {
             reanchors: Window::new(REANCHOR_QUOTA).into(),
             members: std::sync::Mutex::default(),
             checkpoints: MemberWindow::new(control_proof::RETAINED_STEPS).into(),
+            mesh: std::sync::Mutex::default(),
+            mesh_read_back: std::sync::Mutex::default(),
         }
     }
 }
@@ -995,6 +1005,21 @@ async fn connection(
         .export_keying_material([0; 32], EXPORTER, None)
         .map_err(|_| crypto_error())?;
     let request = read_frame(&mut stream, REQUEST_LIMIT).await?;
+    if let Request::MeshV1 { request } = request {
+        let reply = match peer {
+            Some(chain) => match mesh_reply(services, &chain, &request).await {
+                Ok(plan) => Reply::MeshV1 { plan },
+                Err(Failure::Api(code)) => Reply::Rejected { code },
+                Err(_) => Reply::Rejected {
+                    code: ErrorCode::Unavailable,
+                },
+            },
+            None => Reply::Rejected {
+                code: ErrorCode::InvalidCredentials,
+            },
+        };
+        return write_frame(&mut stream, &reply, mesh::REPLY_BYTES).await;
+    }
     if let Request::Checkpoint { anchor } = request {
         let reply = match peer {
             Some(chain) if replicated => match checkpoint_reply(services, &chain, anchor).await {
@@ -1094,6 +1119,169 @@ async fn connection(
         },
     };
     write_frame(&mut stream, &reply, REPLY_LIMIT).await
+}
+
+async fn mesh_reply(
+    services: Services<'_>,
+    chain: &[CertificateDer<'_>],
+    request: &mesh::Request,
+) -> Result<mesh::Plan, Failure> {
+    let current = cluster_for(services.store, services.replicated).await?;
+    let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
+    let (subject, key) = current.authenticate(leaf)?;
+    Admission::node_request(&services.limits.mesh, subject.node_id)?;
+    current
+        .client_verifier()?
+        .verify_client_cert(leaf, intermediates, UnixTime::now())
+        .map_err(|_| Failure::Api(ErrorCode::InvalidCredentials))?;
+    if !current.authorities().contains(&services.ca.certificate) {
+        return Err(Failure::Api(ErrorCode::Unavailable));
+    }
+    let current = publish_mesh(
+        services.store,
+        services.replicated,
+        services.signal,
+        current,
+        subject,
+        request,
+    )
+    .await?;
+    // A concurrent key replacement or removal can invalidate the client
+    // during the write. Never issue against the earlier authentication result.
+    current.check_identity(subject, &key)?;
+    if !current.authorities().contains(&services.ca.certificate) {
+        return Err(Failure::Api(ErrorCode::Unavailable));
+    }
+    let plan = issue_mesh(&current, subject, request)?;
+    if let Some(applied) = request.applied {
+        let mut acknowledgements = services
+            .limits
+            .mesh_read_back
+            .lock()
+            .expect("mesh read-back lock");
+        if acknowledgements.len() >= canaveral_mesh::MAX_PEERS {
+            acknowledgements.clear();
+        }
+        let identity_and_revision = (subject.incarnation, applied);
+        if acknowledgements
+            .get(&subject.node_id)
+            .is_none_or(|&before| before < identity_and_revision)
+        {
+            acknowledgements.insert(subject.node_id, identity_and_revision);
+            tracing::info!(node = %subject.node_id, incarnation = subject.incarnation, revision = applied, "member reported mesh read-back");
+        }
+    }
+    Ok(plan)
+}
+
+async fn publish_mesh(
+    store: &SqliteStore,
+    replicated: bool,
+    signal: Option<&ChangeSignal>,
+    current: Cluster,
+    subject: SubjectId,
+    request: &mesh::Request,
+) -> Result<Cluster, Failure> {
+    let node = current
+        .nodes
+        .iter()
+        .find(|node| {
+            node.id == subject.node_id
+                && node.cluster.incarnation == subject.incarnation
+                && node.cluster.state == NodeState::Active
+                && (node.cluster.roles.control || !node.cluster.roles.host.is_empty())
+        })
+        .ok_or(Failure::Api(ErrorCode::InvalidCredentials))?;
+    let Some(identity) = mesh::replacement(node, request)? else {
+        return Ok(current);
+    };
+    let actor = subject.actor();
+    let mutation = Mutation::RotateNodeIdentity {
+        node: actor,
+        identity,
+    };
+    let fingerprint = serde_json::to_vec(&mutation)
+        .map(|bytes| Fingerprint::of(&bytes))
+        .map_err(|_| crypto_error())?;
+    let command = Command::V2(CommandV2 {
+        actor: Actor::Node(actor),
+        at: now(),
+        operation: Some(Operation {
+            id: request.nonce,
+            fingerprint,
+        }),
+        if_match: Some(node.version),
+        mutation,
+    });
+    match store.propose(command).await {
+        Ok(Outcome::V1(Applied::Resource(Resource::Node(_)))) => {}
+        Ok(Outcome::V1(Applied::Rejected(code))) => return Err(Failure::Api(code)),
+        _ => return Err(Failure::Api(ErrorCode::Unavailable)),
+    }
+    if let Some(signal) = signal {
+        signal.notify();
+    }
+    cluster_for(store, replicated).await
+}
+
+fn issue_mesh(
+    current: &Cluster,
+    subject: SubjectId,
+    request: &mesh::Request,
+) -> Result<mesh::Plan, Failure> {
+    if request
+        .floor
+        .is_some_and(|floor| floor > current.mesh_revision)
+    {
+        return Err(Failure::Api(ErrorCode::Unavailable));
+    }
+    mesh::Plan::project(
+        subject,
+        canaveral_mesh::Scope {
+            installation: current.installation_id,
+            epoch: current.epoch,
+        },
+        current.mesh_revision,
+        &current.nodes,
+        request,
+    )
+}
+
+pub(crate) async fn run_local_mesh(
+    store: &SqliteStore,
+    directory: &Path,
+    runtime: &Path,
+    config: mesh::Config,
+    replicated: bool,
+    signal: Option<&ChangeSignal>,
+) {
+    let identity = store.identity();
+    if config.advertise.is_none() || !cfg!(target_os = "linux") {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let subject = loop {
+        if let Ok(current) = cluster_for(store, replicated).await {
+            if let Some(node) = current
+                .nodes
+                .iter()
+                .find(|node| node.id == identity.node_id)
+            {
+                break SubjectId {
+                    installation_id: identity.installation_id,
+                    node_id: identity.node_id,
+                    incarnation: node.cluster.incarnation,
+                };
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    mesh::drive(config, directory, runtime, subject, |request| async move {
+        let current = cluster_for(store, replicated).await?;
+        let current = publish_mesh(store, replicated, signal, current, subject, &request).await?;
+        issue_mesh(&current, subject, &request)
+    })
+    .await;
 }
 
 async fn renewal_reply(
@@ -1393,6 +1581,258 @@ mod renewal_replication_tests;
 mod tests {
     use super::*;
     use crate::node_enrolment::member::{connect, exchange};
+
+    #[tokio::test]
+    async fn mesh_plans_follow_committed_rotation_and_removal_over_mtls() {
+        use mesh::tests::Machine;
+        use std::cell::Cell;
+        let directory = tempfile::tempdir().unwrap();
+        let (store, operator) = fixture(directory.path(), &directory.path().join("store")).await;
+        let authority = control_identity(&store, directory.path(), true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let trusted = [authority.certificate.clone()];
+        let (endpoint, stop, task) =
+            test_listener(&store, directory.path(), TestPeers::default()).await;
+        let inventory = canaverald::inventory(directory.path(), true).await.unwrap();
+
+        async fn enrol_host(
+            store: &SqliteStore,
+            operator: Actor,
+            inventory: &NodeInventory,
+            endpoint: SocketAddr,
+            trusted: &[PublicControlCa],
+            mesh_key: [u8; 32],
+        ) -> (KeyPair, Issued) {
+            let token = CredentialKind::Join.generate().unwrap();
+            let verifier = CredentialKind::Join.verifier(&token).unwrap();
+            propose(
+                store,
+                None,
+                operator,
+                Mutation::CreateJoinToken {
+                    id: Uuid::new_v4(),
+                    verifier,
+                    ttl_seconds: None,
+                    name: None,
+                    roles: Some(NodeRoles {
+                        control: false,
+                        host: [HostRole::Vm].into(),
+                    }),
+                },
+                operation(b"create mesh fixture token"),
+            )
+            .await
+            .unwrap();
+            let signing = key().unwrap();
+            let node_id = Uuid::new_v4();
+            let mut connection = connect(&[endpoint], trusted, None).await.unwrap();
+            let exporter = connection
+                .get_ref()
+                .1
+                .export_keying_material([0; 32], EXPORTER, None)
+                .unwrap();
+            let mut request = Request::Enrol {
+                installation_id: store.identity().installation_id,
+                operation_id: Uuid::new_v4(),
+                node_id,
+                previous_incarnation: None,
+                name: "Mesh fixture host".into(),
+                inventory: inventory.clone(),
+                mesh_public_key: STANDARD.encode(mesh_key),
+                token,
+                csr: STANDARD.encode(csr(&signing, node_id).unwrap()),
+                proof: String::new(),
+            };
+            request.sign(&exporter, &signing).unwrap();
+            let (issued, _) = exchange(&mut connection, &request).await.unwrap();
+            (signing, issued.unwrap())
+        }
+
+        async fn fetch(
+            endpoint: SocketAddr,
+            trusted: &[PublicControlCa],
+            key: &KeyPair,
+            leaf: &Issued,
+            request: mesh::Request,
+        ) -> Result<mesh::Plan, Failure> {
+            let mut member = connect(&[endpoint], trusted, Some((key, leaf))).await?;
+            write_frame(&mut member, &Request::MeshV1 { request }, REQUEST_LIMIT).await?;
+            match read_frame(&mut member, mesh::REPLY_BYTES).await? {
+                Reply::MeshV1 { plan } => Ok(plan),
+                Reply::Rejected { code } => Err(Failure::Api(code)),
+                _ => Err(crypto_error()),
+            }
+        }
+
+        let (a_key, a) =
+            enrol_host(&store, operator, &inventory, endpoint, &trusted, [14; 32]).await;
+        let (b_key, b) =
+            enrol_host(&store, operator, &inventory, endpoint, &trusted, [15; 32]).await;
+        let a_directory = tempfile::tempdir().unwrap();
+        let b_directory = tempfile::tempdir().unwrap();
+        let clock = Cell::new(Duration::from_secs(3));
+        let mut a_mesh = Machine::fresh(a_directory.path(), a.subject, &clock);
+        let mut b_mesh = Machine::fresh(b_directory.path(), b.subject, &clock);
+        let a_addr = "192.0.2.14:51820".parse().unwrap();
+        let b_addr = "192.0.2.15:51820".parse().unwrap();
+        let request = a_mesh.request([14; 32], a_addr);
+        let mut visitor = connect(&[endpoint], &trusted, None).await.unwrap();
+        write_frame(
+            &mut visitor,
+            &Request::MeshV1 {
+                request: request.clone(),
+            },
+            REQUEST_LIMIT,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame(&mut visitor, mesh::REPLY_BYTES).await.unwrap(),
+            Reply::Rejected {
+                code: ErrorCode::InvalidCredentials
+            }
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match fetch(endpoint, &trusted, &a_key, &a, request.clone()).await {
+                    Ok(plan) => break plan,
+                    Err(Failure::Network | Failure::Local(_)) => {
+                        // The handshake uses the listener's periodically
+                        // refreshed membership snapshot.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => panic!("mesh admission failed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("TLS snapshot did not observe the enrolled hosts");
+        b_mesh.request([15; 32], b_addr);
+        assert!(b_mesh.receive(first.clone()).is_err());
+        a_mesh.receive(first).unwrap();
+        assert!(a_mesh.peers().is_empty());
+        let reply = fetch(
+            endpoint,
+            &trusted,
+            &b_key,
+            &b,
+            b_mesh.request([15; 32], b_addr),
+        )
+        .await
+        .unwrap();
+        b_mesh.receive(reply).unwrap();
+        let reply = fetch(
+            endpoint,
+            &trusted,
+            &a_key,
+            &a,
+            a_mesh.request([14; 32], a_addr),
+        )
+        .await
+        .unwrap();
+        a_mesh.receive(reply).unwrap();
+        assert_eq!(a_mesh.peers(), [b.subject.node_id].into());
+        assert_eq!(b_mesh.peers(), [a.subject.node_id].into());
+        assert!(a_mesh.packet(b.subject.node_id, [15; 32], 1));
+        assert!(b_mesh.packet(a.subject.node_id, [14; 32], 1));
+
+        let mut rotation = a_mesh.request([16; 32], a_addr);
+        rotation.previous_public = Some([14; 32]);
+        let plan = fetch(endpoint, &trusted, &a_key, &a, rotation)
+            .await
+            .unwrap();
+        a_mesh.receive(plan).unwrap();
+        assert!(fetch(
+            endpoint,
+            &trusted,
+            &a_key,
+            &a,
+            a_mesh.request([14; 32], a_addr)
+        )
+        .await
+        .is_err());
+        let plan = fetch(
+            endpoint,
+            &trusted,
+            &b_key,
+            &b,
+            b_mesh.request([15; 32], b_addr),
+        )
+        .await
+        .unwrap();
+        b_mesh.receive(plan).unwrap();
+        assert!(!b_mesh.packet(a.subject.node_id, [14; 32], 1));
+        assert!(b_mesh.packet(a.subject.node_id, [16; 32], 1));
+
+        clock.set(Duration::from_secs(23));
+        assert!(!b_mesh.packet(a.subject.node_id, [16; 32], 1));
+        let mut connection = connect(&[endpoint], &trusted, Some((&b_key, &b)))
+            .await
+            .unwrap();
+        exchange(
+            &mut connection,
+            &Request::Report {
+                inventory,
+                renew: false,
+                confirmed: None,
+            },
+        )
+        .await
+        .unwrap();
+        let version = cluster(&*store)
+            .await
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == a.subject.node_id)
+            .unwrap()
+            .version;
+        let removed = store
+            .propose(Command::V2(CommandV2 {
+                actor: operator,
+                at: now(),
+                operation: operation(b"remove mesh fixture host"),
+                if_match: Some(version),
+                mutation: Mutation::RemoveNode {
+                    node: a.subject.actor(),
+                    force: false,
+                },
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(removed, Outcome::V1(Applied::Empty)));
+        let plan = fetch(
+            endpoint,
+            &trusted,
+            &b_key,
+            &b,
+            b_mesh.request([15; 32], b_addr),
+        )
+        .await
+        .unwrap();
+        b_mesh.receive(plan).unwrap();
+        assert!(b_mesh.peers().is_empty());
+        assert!(!b_mesh.packet(a.subject.node_id, [16; 32], 1));
+        assert!(fetch(
+            endpoint,
+            &trusted,
+            &a_key,
+            &a,
+            a_mesh.request([16; 32], a_addr)
+        )
+        .await
+        .is_err());
+        let _ = stop.send(());
+        task.await.unwrap();
+        Arc::try_unwrap(store)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn legacy_leaf_can_renew_into_matching_dual_identity() {

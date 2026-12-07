@@ -8,6 +8,13 @@ export const rustRuns = [{
     'linux::native::qualification::linux_wire_fixture',
   ],
   platformJob: true,
+}, {
+  job: 'core/linux-mesh-wire',
+  command: 'cargo test -p canaverald --locked --test mesh_linux_wire -- --ignored --nocapture',
+  inventoryCommand: 'cargo test -p canaverald --locked --test mesh_linux_wire',
+  targets: ['mesh_linux_wire'],
+  explicitIgnored: ['enrolled_daemons_enforce_mesh_on_the_wire'],
+  platformJob: true,
 }];
 
 export const nodeRuns = [{

@@ -412,6 +412,50 @@ Workload recovery, WireGuard and the proof-authorized TLS key replacement
 exchange are separate. The domain supports deliberate replacement of the
 enrolled TLS key independently from ordinary renewal.
 
+### Linux mesh
+
+Give each participating node a concrete UDP address with
+`serve --mesh-advertise ADDRESS:PORT`. The local WireGuard interface defaults
+to `cnvwg0` and its listen port to `51820`. Set `--mesh-interface` and
+`--mesh-listen-port` to change them. The corresponding configuration keys
+are `mesh_advertise`, `mesh_interface`, `mesh_listen_port` and `mesh_socket`.
+Environment overrides use the `CANAVERAL_CORE_MESH_` prefix and the uppercase
+field suffix. An unset advertised address leaves the mesh unavailable.
+An enrolled member also needs a committed host or control role.
+The worker reserves UDP 51821 on the overlay for direct-path probes.
+
+Run `canaverald mesh-worker` as the same service user in the provisioned
+mesh network namespace. Set `--socket` to the daemon's runtime
+`mesh.sock`, or specify the same path with `serve --mesh-socket`. Use a
+private directory shared between the two processes. The worker checks its
+caller by operating-system UID. Configure `--inside`, `--outside`,
+`--underlay`, `--bpffs` and `--adapter-runtime` for the
+[managed topology](../../docs/core/mesh.md#linux-adapter). Name owned links
+with the `canaveral/<installation-id>/<node-id>` alias, keep the gate pair
+down until first open, and provision a private bpffs mount and lock directory.
+The host needs Linux 6.6 or later with WireGuard, TCX and BPF, including
+`BPF_PROG_RUN`, and the worker needs `CAP_NET_ADMIN` and `CAP_BPF`.
+Provisioning uses `ip` and `mount` with the corresponding system privileges.
+The worker configures WireGuard through netlink. Start the regular daemon in the
+authority namespace so enrolment and renewal remain reachable during fencing.
+
+The private key lives in the node's mode-0600 `mesh-key.json`. Enrol again
+with a new state directory for a new incarnation. To rotate the current
+incarnation's WireGuard key, stop its daemon and run
+`canaverald mesh-rotate-local --state-dir PATH`. The next start commits the
+replacement and peers apply it with zero receive grace. A key pending
+publication survives a daemon restart. Keep the per-incarnation
+`mesh-journal-*` directory with the key. An already provisioned daemon
+requires an intact journal and a newer committed revision on restart.
+
+`canaverald status --local` reports the gate, the last read-back revision per
+peer, the most recent WireGuard handshake age where known, the overlay
+address and whether a direct probe has verified the path. It omits keys.
+`mesh_unavailable` also covers non-Linux hosts and unqualified workers.
+The lab uses committed direct endpoints. A bound encrypted probe selects
+the path before a workload may use it. Opaque relay and NAT discovery
+integration remain later steps.
+
 ### Protected execution heartbeats
 
 Ordinary renewal is disabled in production. It requires a fixed epoch and

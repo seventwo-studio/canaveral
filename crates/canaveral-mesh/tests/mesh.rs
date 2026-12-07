@@ -195,6 +195,35 @@ fn mesh_exposes_native_listener_endpoint_and_uninstall_lifecycle() {
 }
 
 #[test]
+fn direct_probes_need_a_current_gate_and_do_not_select_a_path() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 1);
+    let peer = peer(2, address(2));
+    let stamp = mesh.apply(plan(11, [peer.clone()])).unwrap();
+    assert!(mesh.stage_direct_probe(id(2), address(2)).is_err());
+    mesh.set_gate(Some(gate(12, 4))).unwrap();
+    assert!(mesh.stage_direct_probe(id(2), address(2)).is_err());
+    mesh.set_gate(Some(gate(11, 4))).unwrap();
+    assert!(mesh.stage_direct_probe(id(2), address(3)).is_err());
+    assert!(mesh.stage_direct_probe(id(3), address(2)).is_err());
+    assert_eq!(wire.path(id(2)), None);
+    mesh.stage_direct_probe(id(2), address(2)).unwrap();
+    assert_eq!(wire.path(id(2)), Some(Path::Direct(address(2))));
+    assert_eq!(mesh.selected_path(id(2)), None);
+    mesh.observe_path(PathEvidence {
+        scope: scope(),
+        revision: stamp.revision,
+        peer: peer.identity,
+        path: Path::Direct(address(2)),
+        sent_at: clock.now(),
+    })
+    .unwrap();
+    assert_eq!(mesh.selected_path(id(2)), Some(Path::Direct(address(2))));
+    clock.set(seconds(4));
+    assert!(mesh.stage_direct_probe(id(2), address(2)).is_err());
+}
+
+#[test]
 fn marks_only_live_read_back_as_applied() {
     let clock = Clock::default();
     let (mut mesh, wire) = mesh(&clock, 1);

@@ -128,6 +128,15 @@ enum Operation {
     },
     Logout,
     Whoami,
+    #[command(about = "Run the native mesh worker inside its provisioned Linux network namespace")]
+    MeshWorker(crate::node_enrolment::mesh::Worker),
+    #[command(about = "Replace this node's local mesh key while the daemon is stopped")]
+    MeshRotateLocal {
+        #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        system: bool,
+    },
     Status {
         #[arg(long)]
         local: bool,
@@ -485,6 +494,15 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         let token = config::setup_credential(state_dir, system)?;
         return Ok(Some(json!({"setupCredential": token})));
     }
+    if let Operation::MeshWorker(worker) = command {
+        worker.run().await?;
+        return Ok(None);
+    }
+    if let Operation::MeshRotateLocal { state_dir, system } = command {
+        let state = config::state_path(system, state_dir)?;
+        crate::node_enrolment::mesh::IdentityFile::rotate(&state)?;
+        return Ok(Some(json!({})));
+    }
     let file = match args.session_file {
         Some(file) => file,
         None => config::session_path()?,
@@ -493,6 +511,8 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     let result = match command {
         Operation::Serve(_)
         | Operation::Join(_)
+        | Operation::MeshWorker(_)
+        | Operation::MeshRotateLocal { .. }
         | Operation::SetupCredential { .. }
         | Operation::ControlRequest { .. } => {
             unreachable!()
