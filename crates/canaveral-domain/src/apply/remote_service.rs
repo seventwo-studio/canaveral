@@ -251,6 +251,11 @@ pub(crate) fn committed_container_work(
     }
 }
 
+fn scaling_down(view: &PermanentExecution, replica: u16) -> bool {
+    view.retiring_replica
+        .is_some_and(|last| (view.resource.spec.replica_count()..=last).contains(&replica))
+}
+
 pub(super) fn dispatch(
     reader: &impl Reader,
     identity: Identity,
@@ -281,9 +286,10 @@ pub(super) fn dispatch(
     let view = permanent::execution(reader, identity, work.object, work.replica)?;
     let previous = progress(reader, work)?;
     let superseded = work.generation() < view.resource.generation;
-    // Keep polling a retiring permit for cleanup. A superseded dispatch
-    // carries no launch images. The host reads only its durable terminal result.
-    let retiring = (superseded || view.resource.state == PermanentState::Deleting)
+    let cleanup_only = superseded || scaling_down(&view, work.replica);
+    // Keep polling a retiring permit for cleanup. Its dispatch carries no
+    // launch images. The host reads only its durable terminal result.
+    let retiring = (cleanup_only || view.resource.state == PermanentState::Deleting)
         && previous.is_some_and(|entry| {
             matches!(
                 entry.result,
@@ -306,7 +312,7 @@ pub(super) fn dispatch(
             controller,
             time,
         )? {
-        let images = if superseded {
+        let images = if cleanup_only {
             Some(ServiceImages::new())
         } else {
             pinned(reader, work.object, work.generation())?
@@ -494,14 +500,21 @@ pub(super) fn prepare(
                 };
                 if permit.node == node && permit.generation == generation {
                     let receipt = progress(reader, work)?;
-                    if receipt.map_or(generation < value.generation, |entry| {
+                    let ready_to_clean = if let Some(entry) = receipt {
                         matches!(
                             entry.result,
                             RemoteResult::Exited { .. }
                                 | RemoteResult::Refused { .. }
                                 | RemoteResult::Absent
                         )
-                    }) {
+                    } else {
+                        generation < value.generation
+                            || value.state == PermanentState::Deleting
+                            || (replica >= value.spec.replica_count()
+                                && permanent::retiring_replica(reader, object, &value)?
+                                    .is_some_and(|last| replica <= last))
+                    };
+                    if ready_to_clean {
                         permanent::clean_retired_remote_run(
                             &mut plan, reader, value, work, receipt,
                         )?;
@@ -547,13 +560,14 @@ pub(super) fn prepare(
             let workload_id = permanent_assignment(object, replica);
             let reservation = value_reservation(reader, workload_id)?;
             let deleting = value.state == PermanentState::Deleting;
+            let retiring = permanent::retiring_replica(reader, object, &value)? == Some(replica);
             let superseded = value.state == PermanentState::Desired
                 && reservation.is_some_and(|held| held.generation < value.generation);
-            if !(deleting || superseded) || replica >= value.spec.replica_count() {
+            if !retiring && (!(deleting || superseded) || replica >= value.spec.replica_count()) {
                 return Err(ErrorCode::PermanentReportStale.into());
             }
-            // The run must be cleaned first: a permit still names an
-            // execution whose absence control has not committed.
+            // Unassign can accept committed stop evidence with a permit
+            // still present. Remote release waits for the run cleanup too.
             if permanent::report_permit(reader, object, replica)?.is_some() {
                 return Err(ErrorCode::PermanentBusy.into());
             }
@@ -569,6 +583,16 @@ pub(super) fn prepare(
                             expected_revision: ledger.revision,
                             workload_id,
                         },
+                    ),
+                );
+            }
+            if retiring {
+                return permanent::prepare(
+                    reader,
+                    identity,
+                    &nested(
+                        command,
+                        Mutation::FinishServiceScaleDown { object, replica },
                     ),
                 );
             }
@@ -643,7 +667,9 @@ fn report(
     // dispatched permit ended: unknown keeps it held and a proven absence
     // retires it so deletion can finish. Started and probe reports are
     // acknowledged without a transition.
-    let retiring = (superseded || view.resource.state == PermanentState::Deleting)
+    let retiring = (superseded
+        || view.resource.state == PermanentState::Deleting
+        || scaling_down(&view, work.replica))
         && previous.is_some()
         && matches!(
             next.result,

@@ -235,7 +235,7 @@ pub(crate) fn container_fence_floor(
         }
         let replaced = match reader.get(&RecordKey::Subject(Subject::Object(work.object)))? {
             Some(Record::Resource(Resource::Permanent(value))) => {
-                value.generation != work.generation()
+                value.generation != work.generation() || work.replica >= value.spec.replica_count()
             }
             Some(Record::Pruned) | None => true,
             _ => return Err(StoreError::Corrupt),

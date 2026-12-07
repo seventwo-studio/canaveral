@@ -79,6 +79,14 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
   - capabilities:
+      - feature:remote-service-scale-down-after-confirmed-cleanup
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_scale_down_releases_only_after_cleanup_and_finishes_deletion
+          - canaverald-bin::remote_placement::tests::visits_highest_retiring_slot_before_desired_replicas
+          - canaverald-bin::node_enrolment::executor::tests::executor_observes_exact_durable_work_without_launching
+  - capabilities:
       - feature:container-launch-store-format-fence
     checks:
       - job: core/foundation
