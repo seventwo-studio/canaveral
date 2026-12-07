@@ -136,13 +136,40 @@ listed in the schedule and provide additional evidence.
 Ready pull requests, merge queue groups, pushes to main, release validation and
 nightly validation run the full required set on GitHub's checkout for the event.
 Required job conditions bypass the planner on these runs. The gate requires job
-success and the shard and coverage proofs. Remote TLS remains an
+success, the completion proofs of reusable workflows and the coverage proof. Remote TLS remains an
 operator-requested dispatch check.
 
 Draft pull requests post a check named `ci-draft`. A passing draft check cannot
 satisfy `ci-required`. Adding `ci:full` widens draft validation. Removing the
 label does not schedule another check. Marking a PR ready triggers full CI.
 The same check on an older base cannot authorize merging against a newer one.
+
+On a ready pull request, adding a label or editing the title or body changes
+no validation input. That run uses its own concurrency group, so it never
+cancels the full run for the same head. It skips every job and reports
+`ci-unchanged`, which cannot satisfy `ci-required`. Changing the base branch
+is an input change and runs the full set.
+
+A ready pull request's run tests GitHub's merge commit of the head into the
+base tip at the time of the event. After every job has finished, the gate
+re-reads the pull request and its base branch with `pull-requests: read`.
+It fails if the base branch has moved past the tested base, if the head has
+moved, if the PR now targets another branch, or if the API cannot be read
+after two retries. Re-running the job re-reads the base but keeps the old
+merge commit. To test the current base, push, update the branch, or close
+and reopen the PR. A base that moves after the gate has finished is caught
+only by the repository's up-to-date rule.
+
+Each required job and each job inside a reusable workflow it calls must keep
+every step. `continue-on-error` is rejected at job and step level. A step may
+carry only a condition listed in `stepConditions` in `script/core/ci-gate.mjs`:
+a platform branch of a matrix, once-per-group work, or an operator-requested
+extra. A failure-only artifact upload is the one exception. Jobs inside a
+reusable workflow carry no condition. A top-level job that calls a reusable
+workflow must be listed in `proofJobs`. The called workflow has one job, and
+that job ends with a `proof` step. Its `completed` output is the workflow's
+output, and the gate requires it. The tooling suite enforces these rules on
+the checked-in workflows.
 
 Draft detection compares the tested synthetic merge tree with the current PR
 base. The area map and Cargo graph select jobs affected by that comparison.
@@ -158,18 +185,34 @@ An earlier job that failed, was cancelled, or now has different inputs
 must run again. A history API error, malformed receipt, or unverified merge
 checkout runs every job. Symlinks and submodules cannot supply input proof.
 
-The tooling suite discovers cross-area literal Rust includes, path attributes,
-build-script inputs, and repository file references in scripts and workflows.
+The tooling suite scans every tracked Rust, JavaScript, TypeScript, shell
+and Swift source, every workflow, the Dockerfile, and every `package.json`.
+It skips `script/core/`, whose changes select the full set, and the generated
+dashboard bundle in `canaveral/web/`. In Rust it reads `include!`,
+`include_str!`, `include_bytes!`, `#[path]`, `cargo:rerun-if-changed` and
+`.join("../…")` literals. In every other file it reads string or bare-word
+literals that name an existing tracked file by a path containing `/`, either
+from the repository root or relative to the reading file. An edge between two
+files of the same crate or top-level directory is not recorded.
 `script/core/ci-areas.json` records discovered shared paths. An undeclared
-literal edge fails the tooling suite and widens draft selection. Shared
-inputs reach their declared area and the jobs of any discovered readers.
-Unclassified inputs in the merge tree contribute to every draft fingerprint.
-The scanner cannot establish complete coverage of dynamic reads or generated
-inputs. Full merge validation continues to run independently of it.
+edge fails the tooling suite and widens draft selection. Shared inputs reach
+their declared area and the jobs of any discovered readers. Unclassified
+inputs in the merge tree contribute to every draft fingerprint.
+
+The scanner does not see paths assembled at run time. That includes template
+strings, `join` or `concat!` of separate segments, `env!("CARGO_MANIFEST_DIR")`
+prefixes, a bare file name without a directory, and directories or globs such
+as a Dockerfile `COPY dir/`. It also misses generated files and network or
+package-registry inputs. A file read only that way does not affect a draft's
+scope or proofs until it is declared in `sharedInputs` or in an area. Full
+merge validation does not use the scanner, so this limit affects draft
+feedback only.
 
 When adding a top-level required job, update `ci-required.needs` and
 `requiredJobs` in `script/core/ci-gate.mjs`. A scoped job must use the
-planner condition only on drafts and run in full validation. For a job in
+planner condition only on drafts and run in full validation. A job without
+an area has no condition, or only the unchanged-input condition
+(`activeEvent` in `script/core/ci-plan.mjs`). For a job in
 `core.yaml`, use the empty `jobs` input to select it in full validation
 and register its draft area. Register each capability proof in the coverage
 map and run the core tooling tests before pushing.
@@ -194,7 +237,11 @@ map and run the core tooling tests before pushing.
   cannot establish its own trust boundary.
 - Either require branches to be up to date before merging or require the merge
   queue with full validation on `merge_group`. An older green check must not
-  satisfy a check for a new merge base.
+  satisfy a check for a new merge base. The gate re-reads the base only while
+  it runs; this rule covers a base that moves after the gate has finished.
+- Do not allow GitHub Actions to create or approve pull requests, and make
+  the default workflow token read-only. Otherwise a workflow token could supply
+  the required review, or write a check named `ci-required`.
 
 See [ruleset rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 and [merge queue configuration](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
@@ -242,3 +289,10 @@ A ready event adds 23 runner jobs and uses no draft proof.
   recognizes the correct required check. If workflow startup fails, GitHub
   posts no `ci-required` check. The missing check stays expected and
   blocks merging. The startup annotation may only appear on the run page.
+- [ ] While a ready PR's full run is in progress, edit its title and add a
+  label. Confirm each starts a `ci-unchanged` run that skips every job, and
+  that the full run continues and still posts `ci-required`.
+- [ ] Merge another PR into the base while a ready PR's full run is in
+  progress. Confirm its gate fails with the moved-base message. Then confirm
+  that updating the branch starts a run that passes.
+- [ ] Confirm the gate's API reads work with the job token on a fork PR.

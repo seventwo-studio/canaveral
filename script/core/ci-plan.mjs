@@ -11,14 +11,33 @@ import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMemb
 export const config = JSON.parse(readFileSync(new URL('./ci-areas.json', import.meta.url), 'utf8'));
 export const draftFeedback = "github.event_name == 'pull_request' && github.event.pull_request.draft == true";
 export const fullValidation = "github.event_name != 'pull_request' || github.event.pull_request.draft != true";
-export const gateName = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || 'ci-required' }}";
+// On a ready pull request, a label or a title or body edit changes no
+// validation input. That run must not cancel or repeat the full run for the
+// same head and base: it has its own concurrency group, skips every job and
+// reports `ci-unchanged`, which cannot satisfy the required check. A base
+// change (`changes.base`) is an input change and runs in full.
+export const activeEvent = "github.event_name != 'pull_request' || github.event.pull_request.draft == true || github.event.action != 'labeled' && (github.event.action != 'edited' || github.event.changes.base)";
+export const concurrencyGroup = "validate-${{ github.event_name == 'pull_request' && format('{0}-{1}', github.event.pull_request.number, (" + activeEvent + ") && 'run' || 'unchanged') || github.run_id }}";
+export const gateName = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || (" + activeEvent + ") && 'ci-required' || 'ci-unchanged' }}";
+export const unchangedInput = '${{ !(' + activeEvent + ') }}';
+// Only a ready pull request's run can go stale against a moving base branch.
+export const baseCheck = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft != true }}";
+export const gateEnv = Object.freeze({
+  RESULTS: '${{ toJSON(needs) }}',
+  DRAFT_FEEDBACK: '${{ ' + draftFeedback + ' }}',
+  UNCHANGED_INPUT: unchangedInput,
+  BASE_CHECK: baseCheck,
+  PR_NUMBER: '${{ github.event.pull_request.number }}',
+  GATE_TOKEN: '${{ github.token }}',
+});
 export const remoteCondition = "github.event_name == 'workflow_dispatch' && inputs.tls_controller_url != ''";
 export const coreJobsInput = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && toJSON(fromJSON(needs.detect.outputs.plan).core) || '' }}";
 export const coreResultsOutput = '${{ toJSON(jobs) }}';
 export const condition = id => id.startsWith('core/')
   ? `inputs.jobs == '' || fromJSON(inputs.jobs)['${id.slice(5)}'] == true`
   : id === 'remote-tls-acceptance' ? remoteCondition
-    : `${fullValidation} || fromJSON(needs.detect.outputs.plan).validate['${id}'] == true`;
+    : ['validate', 'workflow-lint'].includes(id) ? activeEvent
+      : `(${activeEvent}) && (${fullValidation} || fromJSON(needs.detect.outputs.plan).validate['${id}'] == true)`;
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const run = (cwd, cmd, args) => execFileSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });

@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { checkScopes } from './check-coverage.mjs';
+import { calledWorkflows, checkScopes } from './check-coverage.mjs';
 import { discoverInputs, repositoryInputs, undeclaredInputs } from './ci-discovery.mjs';
-import { requiredJobs, shards } from './ci-gate.mjs';
+import { proofJobs, requiredJobs, shards } from './ci-gate.mjs';
 import { carryJobs, chooseMode, fingerprintJobs } from './ci-history.mjs';
-import { classify, classifyCheckout, comparisonAncestry, condition, config, coreJobsInput, diffPaths, draftFeedback, planDraft, rustAreas } from './ci-plan.mjs';
+import { activeEvent, classify, classifyCheckout, comparisonAncestry, condition, config, coreJobsInput, diffPaths, draftFeedback, gateName, planDraft, rustAreas } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const workflow = file => parse(readFileSync(join(root, '.github/workflows', file + '.yaml'), 'utf8'));
@@ -183,7 +184,7 @@ test('checked-in validation separates draft feedback and cannot skip the require
   assert.equal(validate.concurrency['cancel-in-progress'], "$" + "{{ github.event_name == 'pull_request' }}");
   assert.deepEqual(gate.needs.toSorted(), ['detect', ...requiredJobs].sort());
   assert.equal(gate.if, '$' + '{{ always() }}');
-  assert.match(gate.name, /draft == true && 'ci-draft' \|\| 'ci-required'/);
+  assert.equal(gate.name, gateName);
   assert.equal(core.on.workflow_call.inputs.jobs.default, '');
   assert.equal(validate.jobs.core.with.jobs, coreJobsInput);
   const detector = validate.jobs.detect;
@@ -219,7 +220,7 @@ test('the actual full gate ignores an undersized planner output and rejects skip
   results.detect.outputs.plan = '{"validate":{"rust":false}}';
   results.core.outputs.results = JSON.stringify({ foundation: { result: 'success' }, 'linux-capabilities': { result: 'success' } });
   results.validate.outputs['core-coverage'] = 'true';
-  for (const shard of shards) results[shard].outputs.completed = 'true';
+  for (const id of proofJobs) results[id].outputs.completed = 'true';
   results['remote-tls-acceptance'].result = 'skipped';
   const gate = overrides => spawnSync(process.execPath, ['script/core/ci-gate.mjs'], {
     cwd: root, env: { ...process.env, RESULTS: JSON.stringify({ ...results, ...overrides }), DRAFT_FEEDBACK: 'false' },
@@ -339,4 +340,237 @@ test('ready and merge-group events select full validation regardless of a draft 
   }
   assert.equal(workflows.validate.jobs.detect.steps.find(step => step.id === 'scope').if,
     draftFeedback + " && github.event.action != 'ready_for_review'");
+});
+
+const fullResults = () => {
+  const results = Object.fromEntries(['detect', ...requiredJobs].map(id => [id, { result: 'success', outputs: {} }]));
+  results.core.outputs.results = JSON.stringify({ foundation: { result: 'success' }, 'linux-capabilities': { result: 'success' } });
+  results.validate.outputs['core-coverage'] = 'true';
+  for (const id of proofJobs) results[id].outputs.completed = 'true';
+  results['remote-tls-acceptance'].result = 'skipped';
+  return results;
+};
+function runGate(env) {
+  return new Promise((done, fail) => {
+    const child = spawn(process.execPath, ['script/core/ci-gate.mjs'], { cwd: root, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    child.stdout.on('data', data => { output += data; });
+    child.stderr.on('data', data => { output += data; });
+    child.on('error', fail);
+    child.on('close', status => done({ status, output }));
+  });
+}
+
+test('the actual gate re-reads the pull request base on ready pull requests', async t => {
+  const tested = { merge: '3'.repeat(40), base: '1'.repeat(40), head: '2'.repeat(40) };
+  const live = { base: tested.base, head: tested.head, ref: 'main', status: 200 };
+  const server = createServer((request, response) => {
+    const path = request.url.replace('/repos/owner/repo/', '');
+    const body = path === `commits/${tested.merge}` ? { parents: [{ sha: tested.base }, { sha: tested.head }] }
+      : path === 'pulls/7' ? { base: { ref: live.ref }, head: { sha: live.head } }
+        : path === `git/ref/heads/${live.ref}` ? { object: { sha: live.base } } : undefined;
+    response.writeHead(body ? live.status : 404, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(body ?? {}));
+  });
+  await new Promise(ready => server.listen(0, '127.0.0.1', ready));
+  t.after(() => server.close());
+  const env = {
+    RESULTS: JSON.stringify(fullResults()), DRAFT_FEEDBACK: 'false', BASE_CHECK: 'true', PR_NUMBER: '7', GATE_TOKEN: 'fixture',
+    GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_REPOSITORY: 'owner/repo', GITHUB_SHA: tested.merge, GITHUB_BASE_REF: 'main',
+  };
+  assert.equal((await runGate(env)).status, 0);
+  live.base = '9'.repeat(40);
+  const moved = await runGate(env);
+  assert.equal(moved.status, 1);
+  assert.match(moved.output, /Base branch main moved/);
+  assert.doesNotMatch(moved.output, /fixture|127\.0\.0\.1/);
+  assert.equal((await runGate({ ...env, BASE_CHECK: 'false' })).status, 0);
+  live.base = tested.base;
+  live.status = 500;
+  const unavailable = await runGate(env);
+  assert.equal(unavailable.status, 1);
+  assert.match(unavailable.output, /Could not re-read/);
+});
+
+// A small evaluator for the GitHub expression forms the workflow uses, so the
+// event routing can be checked against the checked-in expressions.
+function evaluate(source, context) {
+  const tokens = source.match(/'(?:[^']|'')*'|[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*|\d+|==|!=|&&|\|\||[!(),.[\]]|\S/g);
+  let index = 0;
+  const truthy = value => !(value === false || value === null || value === undefined || value === '' || value === 0);
+  const equal = (a, b) => typeof a === 'string' && typeof b === 'string' ? a.toLowerCase() === b.toLowerCase() : (a ?? null) === (b ?? null);
+  const expect = token => assert.equal(tokens[index++], token);
+  function primary() {
+    let value = atom();
+    while (['.', '['].includes(tokens[index])) {
+      const bracket = tokens[index++] === '[';
+      const key = bracket ? or() : (name => () => name)(tokens[index++]);
+      if (bracket) expect(']');
+      const object = value;
+      value = () => object()?.[key()] ?? null;
+    }
+    return value;
+  }
+  function atom() {
+    const token = tokens[index++];
+    if (token === '!') { const operand = primary(); return () => !truthy(operand()); }
+    if (token === '(') { const inner = or(); expect(')'); return inner; }
+    if (token.startsWith("'")) return () => token.slice(1, -1).replace(/''/g, "'");
+    if (['true', 'false', 'null'].includes(token)) return () => JSON.parse(token);
+    if (tokens[index] === '(') {
+      assert.ok(['format', 'fromJSON'].includes(token));
+      index++;
+      const args = [];
+      while (tokens[index] !== ')') { args.push(or()); if (tokens[index] === ',') index++; }
+      index++;
+      if (token === 'fromJSON') return () => JSON.parse(args[0]());
+      return () => { const values = args.map(arg => arg()); return values[0].replace(/\{(\d+)\}/g, (_, n) => String(values[Number(n) + 1])); };
+    }
+    assert.match(token, /^[A-Za-z_]/);
+    return () => token.split('.').reduce((value, key) => value?.[key] ?? null, context);
+  }
+  function compare() {
+    let left = primary();
+    while (['==', '!='].includes(tokens[index])) {
+      const op = tokens[index++], a = left, b = primary();
+      left = () => equal(a(), b()) === (op === '==');
+    }
+    return left;
+  }
+  function chain(operator, next, pick) {
+    return () => {
+      let left = next();
+      while (tokens[index] === operator) { index++; const a = left, b = next(); left = () => pick(a, b); }
+      return left;
+    };
+  }
+  const and = chain('&&', compare, (a, b) => { const value = a(); return truthy(value) ? b() : value; });
+  const or = chain('||', and, (a, b) => { const value = a(); return truthy(value) ? value : b(); });
+  const result = or();
+  assert.equal(index, tokens.length);
+  return result();
+}
+const render = (text, context) => {
+  const whole = /^\$\{\{([\s\S]*)\}\}$/.exec(text.trim());
+  return whole ? evaluate(whole[1], context) : text.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, inner) => String(evaluate(inner, context)));
+};
+
+test('unchanged-input events neither cancel nor satisfy the full run', async () => {
+  const { validate } = workflows;
+  const pr = (draft, action, extra = {}) => ({ github: { event_name: 'pull_request', run_id: '99',
+    event: { action, pull_request: { number: 7, draft }, ...extra } } });
+  for (const [label, context, active, gate] of [
+    ['push', { github: { event_name: 'push', run_id: '99', event: {} } }, true, 'ci-required'],
+    ['merge group', { github: { event_name: 'merge_group', run_id: '99', event: { action: 'checks_requested' } } }, true, 'ci-required'],
+    ['ready push', pr(false, 'synchronize'), true, 'ci-required'],
+    ['ready for review', pr(false, 'ready_for_review'), true, 'ci-required'],
+    ['ready base change', pr(false, 'edited', { changes: { base: { ref: { from: 'old' } } } }), true, 'ci-required'],
+    ['ready title edit', pr(false, 'edited', { changes: { title: { from: 'old' } } }), false, 'ci-unchanged'],
+    ['ready body edit', pr(false, 'edited', { changes: { body: { from: 'old' } } }), false, 'ci-unchanged'],
+    ['ready label', pr(false, 'labeled', { label: { name: 'ci:full' } }), false, 'ci-unchanged'],
+    ['draft label', pr(true, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-draft'],
+    ['draft edit', pr(true, 'edited', { changes: { title: { from: 'old' } } }), true, 'ci-draft'],
+  ]) {
+    assert.equal(!!evaluate(activeEvent, context), active, label);
+    assert.equal(render(validate.jobs['ci-required'].name, context), gate, label);
+    assert.equal(render(validate.jobs['ci-required'].steps[1].env.UNCHANGED_INPUT, context), !active, label);
+    const group = render(validate.concurrency.group, context);
+    assert.equal(group, context.github.event_name === 'pull_request' ? `validate-7-${active ? 'run' : 'unchanged'}` : 'validate-99', label);
+    if (context.github.event.pull_request?.draft) continue;
+    for (const [id, job] of Object.entries(validate.jobs)) {
+      if (['detect', 'ci-required', 'remote-tls-acceptance'].includes(id)) continue;
+      assert.equal(!!evaluate(job.if, context), active, `${label}: ${id}`);
+    }
+  }
+  const results = Object.fromEntries(['detect', ...requiredJobs].map(id => [id, { result: 'skipped' }]));
+  results.detect = { result: 'success', outputs: {} };
+  const unchanged = await runGate({ RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'true', BASE_CHECK: 'true' });
+  assert.equal(unchanged.status, 0);
+  assert.match(unchanged.output, /No validation input changed/);
+  assert.equal((await runGate({ RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'false' })).status, 1);
+});
+
+test('the workflow check rejects step skips, allowed failures and unproven reusable jobs', () => {
+  const { validate, core } = workflows;
+  const called = calledWorkflows(validate);
+  const shard = 'coordination-shard.yaml', browser = 'browser-image.yaml';
+  assert.deepEqual(Object.keys(called).sort(), [browser, shard]);
+  assert.deepEqual(checkScopes(validate, core, config, called), []);
+  const step = (job, run) => job.steps.find(item => item.run?.startsWith(run));
+  for (const [label, change, pattern] of [
+    ['step condition', v => { step(v.jobs.rust, 'cargo test').if = false; }, /Unsanctioned step condition in Job rust/],
+    ['step expression', v => { step(v.jobs.rust, 'cargo test').if = "${{ github.event_name == 'push' }}"; }, /Unsanctioned step condition/],
+    ['step allowed to fail', v => { step(v.jobs.rust, 'cargo test')['continue-on-error'] = true; }, /Job rust step .* is allowed to fail/],
+    ['failure condition outside an upload', v => { step(v.jobs.rust, 'cargo test').if = 'failure()'; }, /Unsanctioned step condition/],
+    ['nested core step', (v, c) => { step(c.jobs.foundation, 'cargo test').if = 'false'; }, /Job core\/foundation/],
+    ['nested core step failure', (v, c) => { step(c.jobs.foundation, 'cargo test')['continue-on-error'] = '${{ true }}'; }, /allowed to fail/],
+    ['job allowed to fail', v => { v.jobs.rust['continue-on-error'] = false; }, /Job rust is allowed to fail/],
+    ['inner job condition', (v, c, w) => { w[browser].jobs.build.if = "github.event_name == 'push'"; }, /condition for job browser-vm-image\/build/],
+    ['inner job failure', (v, c, w) => { w[shard].jobs.test['continue-on-error'] = true; }, /typescript-parallel-1\/test is allowed to fail/],
+    ['inner step condition', (v, c, w) => { step(w[shard].jobs.test, 'npm run build').if = "inputs.group == 'timed'"; }, /Unsanctioned step condition in Job typescript-timed-1\/test/],
+    ['inner step failure', (v, c, w) => { step(w[browser].jobs.build, 'sudo bash tools/browser-image/build.sh')['continue-on-error'] = true; }, /browser-vm-image\/build step .* is allowed to fail/],
+    ['browser proof removed', (v, c, w) => { w[browser].jobs.build.steps.pop(); }, /browser-vm-image must return the completion proof/],
+    ['browser proof output removed', (v, c, w) => { delete w[browser].on.workflow_call.outputs; }, /browser-vm-image must return the completion proof/],
+    ['proof step conditional', (v, c, w) => { w[shard].jobs.test.steps.at(-1).if = "runner.os == 'Linux'"; }, /typescript-parallel-1 must return the completion proof/],
+    ['second inner job', (v, c, w) => { w[browser].jobs.other = { steps: [] }; }, /browser-vm-image must return the completion proof/],
+    ['proof job inlined', v => { v.jobs['browser-vm-image'] = { needs: 'detect', if: condition('browser-vm-image'), steps: [] }; }, /must call a reusable workflow/],
+    ['detect step condition', v => { v.jobs.detect.steps[0].if = 'false'; }, /Unsanctioned step condition in Job detect/],
+    ['gate step allowed to fail', v => { v.jobs['ci-required'].steps[1]['continue-on-error'] = true; }, /ci-required must run the shared gate/],
+    ['gate base check removed', v => { delete v.jobs['ci-required'].steps[1].env.BASE_CHECK; }, /ci-required must run the shared gate/],
+    ['gate cannot read the pull request', v => { delete v.jobs['ci-required'].permissions; }, /ci-required must run the shared gate/],
+    ['gate unchanged mode widened', v => { v.jobs['ci-required'].steps[1].env.UNCHANGED_INPUT = 'true'; }, /ci-required must run the shared gate/],
+    ['edits cancel full runs', v => { v.concurrency.group = "validate-${{ github.event.pull_request.number || github.run_id }}"; }, /cancel only superseded runs/],
+    ['always-on job skipped', v => { delete v.jobs.validate.if; }, /Unsanctioned condition for job validate/],
+  ]) {
+    const v = structuredClone(validate), c = structuredClone(core), w = structuredClone(called);
+    change(v, c, w);
+    const issues = checkScopes(v, c, config, w);
+    assert.ok(issues.some(issue => pattern.test(issue)), `${label}: ${issues.join('; ')}`);
+  }
+});
+
+test('input discovery reads every tracked source kind', () => {
+  const edges = discoverInputs(new Map([
+    ['VirtualMachines/Tests/Reader.swift', 'let url = root.appendingPathComponent("fixtures/shared.json")'],
+    ['Dockerfile', 'COPY script/shared.mjs ./script/'],
+    ['coordination/package.json', '{"scripts": {"test": "node ../script/shared.mjs"}}'],
+    ['crates/runner-client/tests/reader.mjs', 'readFileSync("fixtures/other.json")'],
+    ['examples/reader.ts', 'import "../fixtures/third.json"'],
+    ['canaveral/web/app.js', 'fetch("fixtures/generated.json")'],
+    ...['shared.json', 'other.json', 'third.json', 'generated.json'].map(path => ['fixtures/' + path, '']),
+    ['script/shared.mjs', ''],
+  ]));
+  assert.deepEqual(Object.fromEntries([...edges].map(([target, sources]) => [target, [...sources].sort()])), {
+    'fixtures/shared.json': ['VirtualMachines/Tests/Reader.swift'],
+    'script/shared.mjs': ['Dockerfile', 'coordination/package.json'],
+    'fixtures/other.json': ['crates/runner-client/tests/reader.mjs'],
+    'fixtures/third.json': ['examples/reader.ts'],
+  });
+});
+
+test('a gate without an explicit draft flag applies the full rule', async () => {
+  const plan = { validate: Object.fromEntries(requiredJobs.map(id => [id, ['validate', 'workflow-lint'].includes(id)])),
+    core: { foundation: false }, checkpoint: { pr: 1 }, fingerprints: {}, unaffected: [] };
+  plan.validate.core = false;
+  const results = fullResults();
+  results.detect.outputs.plan = JSON.stringify(plan);
+  results.rust = { result: 'skipped' };
+  assert.equal((await runGate({ RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: '' })).status, 1);
+  assert.equal((await runGate({ RESULTS: JSON.stringify(fullResults()), DRAFT_FEEDBACK: '' })).status, 0);
+});
+
+test('only a pull request draft gate writes its checkpoint', t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'canaveral-ci-state-')));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const plan = { validate: Object.fromEntries(requiredJobs.map(id => [id, id !== 'remote-tls-acceptance'])),
+    core: { foundation: true }, checkpoint: { pr: 1, head: 'a'.repeat(40) }, fingerprints: {} };
+  const results = fullResults();
+  results.core.outputs.results = JSON.stringify({ foundation: { result: 'success' } });
+  results.detect.outputs.plan = JSON.stringify(plan);
+  const gate = event => spawnSync(process.execPath, [join(root, 'script/core/ci-gate.mjs')], {
+    cwd, env: { ...process.env, RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'true', GITHUB_EVENT_NAME: event } }).status;
+  assert.equal(gate('push'), 0);
+  assert.throws(() => readFileSync(join(cwd, 'ci-state.json')));
+  assert.equal(gate('pull_request'), 0);
+  assert.equal(JSON.parse(readFileSync(join(cwd, 'ci-state.json'), 'utf8')).pr, 1);
 });

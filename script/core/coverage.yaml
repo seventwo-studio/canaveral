@@ -577,6 +577,7 @@ coverage:
           - ci-scoping::Cargo selection follows transitive, target-specific and development dependencies
           - ci-scoping::unknown input
           - ci-scoping::input discovery requires explicit sharing for Rust, script, workflow and fixture reads
+          - ci-scoping::input discovery reads every tracked source kind
           - ci-scoping::Git comparisons use the merge base and retain both sides of a rename
           - ci-scoping::Git planner follows document readers, changed coverage rows and action pins
           - ci-scoping::Git planner reads both lock and member graphs and widens on graph errors
@@ -609,6 +610,38 @@ coverage:
           - coverage-checker::repository workflows use full action pins and valid reusable calls
           - coverage-checker::action pins reject a truncated SHA before GitHub loads the workflow
           - coverage-checker::caller jobs reject step keys, missing inputs and wrong literal types
+          - ci-scoping::a reusable browser image job needs its completion proof
+          - ci-scoping::the workflow check rejects step skips, allowed failures and unproven reusable jobs
+          - ci-scoping::a full run requires requested remote TLS and the fixed core jobs
+          - "ci-scoping::the plan must keep the always-run jobs: shard missing from plan and results"
+          - "ci-scoping::the plan must keep the always-run jobs: core flag missing from plan and results"
+          - "ci-scoping::the plan must keep the always-run jobs: validate unselected and skipped"
+          - "ci-scoping::the plan must keep the always-run jobs: workflow lint unselected and skipped"
+          - "ci-scoping::the plan must keep the always-run jobs: empty core plan"
+          - "ci-scoping::the plan must keep the always-run jobs: selected core job behind an unselected caller"
+          - ci-scoping::a draft skip needs a proof that matches the current job fingerprint
+          - ci-scoping::a gate without an explicit draft flag applies the full rule
+          - ci-scoping::the draft checkpoint records every job that ran without proof as pending
+          - ci-scoping::only a pull request draft gate writes its checkpoint
+  - capabilities:
+      - feature:ci-current-base-gate
+    checks:
+      - job: validate
+        tests:
+          - "ci-scoping::gate freshness: fresh merge commit"
+          - "ci-scoping::gate freshness: base moved"
+          - "ci-scoping::gate freshness: head moved"
+          - "ci-scoping::gate freshness: base retargeted"
+          - "ci-scoping::gate freshness: tested commit is not a merge"
+          - "ci-scoping::gate freshness: malformed live base"
+          - ci-scoping::gate freshness fails closed when the pull request cannot be re-read
+          - ci-scoping::the actual gate re-reads the pull request base on ready pull requests
+  - capabilities:
+      - feature:ci-unchanged-input-events
+    checks:
+      - job: validate
+        tests:
+          - ci-scoping::unchanged-input events neither cancel nor satisfy the full run
   - capabilities:
       - feature:ci-incremental-draft-checkpoint
     checks:

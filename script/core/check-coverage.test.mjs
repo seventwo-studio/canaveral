@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkRegistry, checkSkippedTests } from './check-coverage.mjs';
-import { condition, coreJobsInput, coreResultsOutput, gateName, draftFeedback } from './ci-plan.mjs';
+import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -11,11 +11,12 @@ function fixture() {
     inventories: { 'core/foundation': { commands: [command], tests: new Set(['http::verified']) } },
     validate: {
       on: { pull_request: { types: ['opened', 'synchronize', 'reopened', 'labeled', 'ready_for_review', 'converted_to_draft', 'edited'] } },
+      concurrency: { group: concurrencyGroup, 'cancel-in-progress': "${{ github.event_name == 'pull_request' }}" },
       jobs: {
         detect: {},
         core: { uses: './.github/workflows/core.yaml', needs: 'detect', if: condition('core'), with: { jobs: coreJobsInput } },
-        'ci-required': { name: gateName, needs: ['detect', 'core'], if: '${{ always() }}', steps: [
-          { run: 'node script/core/ci-gate.mjs', env: { RESULTS: '${{ toJSON(needs) }}', DRAFT_FEEDBACK: '${{ ' + draftFeedback + ' }}' } },
+        'ci-required': { name: gateName, needs: ['detect', 'core'], if: '${{ always() }}', permissions: { contents: 'read', 'pull-requests': 'read' }, steps: [
+          { run: 'node script/core/ci-gate.mjs', env: { ...gateEnv } },
           { if: 'cancelled()', run: 'exit 1' },
         ] },
       },

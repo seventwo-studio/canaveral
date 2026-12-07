@@ -3,6 +3,22 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const shards = Object.freeze(['typescript-parallel-1', 'typescript-parallel-2', 'typescript-timed-1', 'typescript-timed-2']);
+// Jobs that call a reusable workflow must also return the completion output of
+// its final step, so a skipped or truncated inner job cannot read as success.
+export const proofJobs = Object.freeze(['browser-vm-image', ...shards]);
+// The only step conditions a required job may use. Each runs a step on one
+// platform of a matrix, once per shard group, or as an extra the operator
+// requested; none can skip a test the job otherwise runs. Adding a form here
+// is a policy change that needs review.
+export const stepConditions = Object.freeze([
+  "runner.os == 'Linux'",
+  "runner.os == 'macOS'",
+  "inputs.group == 'parallel' && startsWith(inputs.shard, '1/')",
+  'inputs.verify_guest == true',
+  "github.event_name == 'workflow_dispatch' && inputs.lease_helper_image != ''",
+]);
+// Diagnostics may upload after a failure; they cannot turn it into success.
+export const failureUpload = 'failure()';
 export const requiredJobs = Object.freeze([
   'browser-vm-image', ...shards, 'rust', 'core', 'validate', 'legacy-validation', 'dashboard',
   'model-conformance', 'runner-conformance', 'apple-satellite-conformance', 'native-compile',
@@ -13,7 +29,7 @@ const decode = value => { try { return JSON.parse(value); } catch { return undef
 
 function proof(id, job) {
   return job?.result === 'success'
-    && (!shards.includes(id) || job.outputs?.completed === 'true')
+    && (!proofJobs.includes(id) || job.outputs?.completed === 'true')
     && (id !== 'validate' || job.outputs?.['core-coverage'] === 'true');
 }
 
@@ -75,7 +91,7 @@ export function gateErrors(results, cancelled = false, { full = false, tls = fal
         continue;
       }
       if (job?.result !== 'success') { errors.push(`${prefix}${id} did not succeed (${job?.result ?? 'missing'}).`); continue; }
-      if (!prefix && shards.includes(id) && job.outputs?.completed !== 'true') errors.push(`${id} has no completion proof.`);
+      if (!prefix && proofJobs.includes(id) && job.outputs?.completed !== 'true') errors.push(`${id} has no completion proof.`);
       if (!prefix && id === 'validate' && job.outputs?.['core-coverage'] !== 'true') errors.push('The core coverage check did not complete successfully.');
     }
   }
@@ -89,7 +105,68 @@ export function gateErrors(results, cancelled = false, { full = false, tls = fal
   return errors;
 }
 
+// A ready pull request's run tests GitHub's merge commit of its head into the
+// base tip at the time of the event. Re-read the pull request and its base at
+// gate time: a green result for an older base, an older head or another target
+// branch must not be reported. A move after the gate finishes needs the
+// repository setting in docs/core/testing.md.
+export function freshnessErrors(tested, current) {
+  if (!tested || !current) return ['Could not re-read the pull request and its base branch. Re-run this job.'];
+  if (tested.parents !== 2 || ![tested.base, tested.head, current.base, current.head].every(sha => /^[\da-f]{40}$/i.test(sha ?? ''))
+      || typeof tested.ref !== 'string' || !tested.ref) {
+    return ['The tested commit is not a pull request merge commit with a known base.'];
+  }
+  const errors = [];
+  if (current.ref !== tested.ref) errors.push(`The pull request now targets ${current.ref}; this run tested ${tested.ref}.`);
+  if (current.head !== tested.head) errors.push(`The pull request head is now ${current.head}; this run tested ${tested.head}.`);
+  if (current.ref === tested.ref && current.base !== tested.base) {
+    errors.push(`Base branch ${tested.ref} moved from ${tested.base} to ${current.base} after this run's merge commit was made. `
+      + 'Push, update the branch, or close and reopen the pull request to validate against the current base.');
+  }
+  return errors;
+}
+
+export async function readFreshness({ api, token, repository, sha, pr, ref, request = fetch, delays = [500, 1500] }) {
+  if (!api || !token || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || !/^[\da-f]{40}$/i.test(sha ?? '')
+      || !/^[1-9]\d*$/.test(String(pr ?? ''))) return {};
+  const endpoint = new URL(`repos/${repository}/`, api.endsWith('/') ? api : api + '/');
+  async function get(path) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await request(new URL(path, endpoint), {
+          headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (response.ok) return await response.json();
+      } catch {
+        // Network errors may include internal URLs. Do not copy them to logs.
+      }
+      if (attempt >= delays.length) throw Error('GitHub API unavailable');
+      await new Promise(done => setTimeout(done, delays[attempt]));
+    }
+  }
+  try {
+    const commit = await get(`commits/${sha}`);
+    const pull = await get(`pulls/${pr}`);
+    const branch = String(pull?.base?.ref ?? '');
+    const tip = branch && await get('git/ref/heads/' + branch.split('/').map(encodeURIComponent).join('/'));
+    const parents = Array.isArray(commit?.parents) ? commit.parents.map(parent => parent?.sha) : [];
+    return {
+      tested: { parents: parents.length, base: parents[0], head: parents[1], ref },
+      current: { ref: branch, head: pull?.head?.sha, base: tip?.object?.sha },
+    };
+  } catch {
+    return {};
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.env.UNCHANGED_INPUT === 'true') {
+    // Label and title or body events on a ready pull request: the full run for
+    // this head and base reports ci-required; this run proves nothing.
+    console.log('No validation input changed. The ci-required check from the full run for this head stands.');
+    process.exit(0);
+  }
   const results = decode(process.env.RESULTS);
   const full = process.env.DRAFT_FEEDBACK !== 'true';
   const errors = gateErrors(results, process.env.RUN_CANCELLED === 'true', {
@@ -113,6 +190,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const checkpoint = full ? undefined : jobCheckpoint(results);
   if (checkpoint && process.env.GITHUB_EVENT_NAME === 'pull_request') {
     writeFileSync('ci-state.json', JSON.stringify(checkpoint));
+  }
+  if (process.env.BASE_CHECK === 'true') {
+    const { tested, current } = await readFreshness({
+      api: process.env.GITHUB_API_URL, token: process.env.GATE_TOKEN, repository: process.env.GITHUB_REPOSITORY,
+      sha: process.env.GITHUB_SHA, pr: process.env.PR_NUMBER, ref: process.env.GITHUB_BASE_REF,
+    });
+    errors.push(...freshnessErrors(tested, current));
   }
   for (const error of errors) console.error(error);
   if (errors.length) process.exitCode = 1;
