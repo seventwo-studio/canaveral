@@ -321,7 +321,13 @@ pub(super) fn verified_grant(reply: Reply, checkpoint: &Checkpoint) -> RenewalGr
         signature,
     } = reply
     else {
-        panic!("grant missing");
+        // Name only the reply kind and refusal reason, never its contents.
+        let reply = serde_json::to_value(&reply).unwrap();
+        panic!(
+            "grant missing: {} {}",
+            reply["type"],
+            reply.get("reason").unwrap_or(&serde_json::Value::Null)
+        );
     };
     let roster = roster_from_verified_checkpoint(checkpoint).unwrap();
     let verified = VerifiedEnvelope::verify(
