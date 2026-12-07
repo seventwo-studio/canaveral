@@ -1,0 +1,40 @@
+{
+  "os": "linux",
+  "architecture": "arm64",
+  "config": {
+    "User": "101",
+    "ExposedPorts": {
+      "8080/tcp": {}
+    },
+    "Env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "NGINX_VERSION=1.30.6",
+      "PKG_RELEASE=1",
+      "DYNPKG_RELEASE=1",
+      "NJS_VERSION=1.0.2",
+      "NJS_RELEASE=1"
+    ],
+    "Entrypoint": [
+      "/docker-entrypoint.sh"
+    ],
+    "Cmd": [
+      "nginx",
+      "-g",
+      "daemon off;"
+    ],
+    "WorkingDir": "/",
+    "Labels": {
+      "maintainer": "NGINX Docker Maintainers <docker-maint@nginx.com>",
+      "org.opencontainers.image.created": "2026-10-19T01:52:08.083Z",
+      "org.opencontainers.image.description": "Unprivileged NGINX Dockerfiles",
+      "org.opencontainers.image.licenses": "Apache-2.0",
+      "org.opencontainers.image.revision": "bb7393196554e11f7ba95452856d8b5faff217bf",
+      "org.opencontainers.image.source": "https://github.com/nginx/docker-nginx-unprivileged",
+      "org.opencontainers.image.title": "docker-nginx-unprivileged",
+      "org.opencontainers.image.url": "https://github.com/nginx/docker-nginx-unprivileged",
+      "org.opencontainers.image.version": "1.30.6-alpine"
+    },
+    "StopSignal": "SIGQUIT",
+    "ArgsEscaped": true
+  }
+}

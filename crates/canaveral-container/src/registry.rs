@@ -319,7 +319,7 @@ impl ResolvedImage {
 pub struct PulledImage {
     project: RegistryProject,
     image: ImageDigest,
-    process: Option<ImageProcess>,
+    process: Result<ImageProcess, ImageProcessRefusal>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) archive: File,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -343,6 +343,31 @@ pub struct ImageProcess {
     pub environment: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageProcessRefusal {
+    Config,
+    Platform,
+    Command,
+    Environment,
+    WorkingDirectory,
+    Volumes,
+    Healthcheck,
+}
+
+impl ImageProcessRefusal {
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Platform => "os",
+            Self::Command => "Entrypoint/Cmd",
+            Self::Environment => "Env",
+            Self::WorkingDirectory => "WorkingDir",
+            Self::Volumes => "Volumes",
+            Self::Healthcheck => "Healthcheck",
+        }
+    }
+}
+
 impl PulledImage {
     pub fn image_digest(&self) -> &ImageDigest {
         &self.image
@@ -355,7 +380,11 @@ impl PulledImage {
     /// Returns None if this image has no command representable by the
     /// runtime's absolute-executable and fixed working-directory policy.
     pub fn process(&self) -> Option<&ImageProcess> {
-        self.process.as_ref()
+        self.checked_process().ok()
+    }
+
+    pub fn checked_process(&self) -> Result<&ImageProcess, ImageProcessRefusal> {
+        self.process.as_ref().map_err(|refusal| *refusal)
     }
 }
 
@@ -797,7 +826,7 @@ pub(crate) fn fixture_image(project: RegistryProject, image: ImageDigest) -> Pul
     PulledImage {
         project,
         image,
-        process: None,
+        process: Err(ImageProcessRefusal::Config),
         archive: tempfile::tempfile().unwrap(),
         archive_bytes: 0,
         compressed: 0,

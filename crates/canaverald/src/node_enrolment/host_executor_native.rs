@@ -366,7 +366,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let offer_file = local.path().join("offer");
     let token = CredentialKind::Join.generate().unwrap();
     propose(
-        &fixture.store,
+        fixture.store.as_ref(),
         None,
         fixture.operator,
         Mutation::CreateJoinToken {

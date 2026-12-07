@@ -12,6 +12,9 @@ test_bin=$(
   cargo test -p canaverald --features native-host-fixture --bin canaverald --locked --no-run --message-format=json |
     node -e '
       const messages = require("node:fs").readFileSync(0, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      for (const message of messages)
+        if (message.reason === "compiler-message" && message.message.rendered)
+          process.stderr.write(message.message.rendered);
       const target = messages.find(message => message.reason === "compiler-artifact" &&
         message.target.name === "canaverald" && message.profile.test && message.executable);
       if (!target) process.exit(1);

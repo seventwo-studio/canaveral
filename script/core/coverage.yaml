@@ -2784,12 +2784,15 @@ coverage:
         tests: [canaveral_container::registry::tests::resolves_digest_for_requested_remote_linux_architecture]
   - capabilities:
       - registry-operation:PulledImage.process
+      - registry-operation:PulledImage.checked_process
       - feature:registry-verified-process-defaults
+      - feature:registry-linux-args-escaped-argv
     checks:
       - job: core/container
         tests:
           - canaveral_container::registry::tests::pull_exposes_process_defaults_from_pinned_config
           - canaveral_container::registry::tests::process_projection_refuses_ambiguous_or_unsupported_defaults
+          - canaveral_container::registry::tests::nginx_unprivileged_linux_config_preserves_the_exact_argument_vector
   - capabilities:
       - feature:container-image-manifest-budget
       - registry-limit:manifest_bytes

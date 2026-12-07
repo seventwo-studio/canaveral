@@ -1321,9 +1321,14 @@ impl Host {
                 );
             }
             let image = &pulled[&member.image.id];
-            let launch = image
-                .process()
-                .ok_or_else(|| local("host_executor_image_process_unsupported"))?;
+            let launch = image.checked_process().map_err(|refusal| {
+                tracing::warn!(
+                    condition = "host_executor_image_process_unsupported",
+                    field = refusal.field(),
+                    "image process configuration refused"
+                );
+                local("host_executor_image_process_unsupported")
+            })?;
             containers.push(containers::ContainerSpec {
                 name: member.name.clone().try_into().map_err(engine_unavailable)?,
                 image: image.image_digest().clone(),
