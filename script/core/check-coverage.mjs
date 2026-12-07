@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { run } from 'node:test';
@@ -315,15 +315,25 @@ function invoke(executable, args, env = {}, cwd = '.') {
   });
 }
 
-function rustTests(binary, args = []) {
-  return invoke(binary, ['--list', '--format', 'terse', ...args])
+function rustTests(binary, args, invokeTest) {
+  return invokeTest(binary, ['--list', '--format', 'terse', ...args])
     .split(/\r?\n/)
     .filter(line => line.endsWith(': test'))
     .map(line => line.slice(0, -': test'.length));
 }
 
-function rustInventory({ targets, command, suffix = '', env, cwd, customTargets = [] }, cli) {
-  const output = invoke('cargo', [
+export function assertFixtureRequiresSetup(executable, variable, execute = spawnSync) {
+  const env = { ...process.env };
+  delete env[variable];
+  const result = execute(executable, [], { env, encoding: 'utf8', timeout: 5000 });
+  if (result.status !== 2 || !result.stderr?.includes(`requires ${variable}`)) {
+    throw new Error(`Fixture ${executable} must refuse to run without ${variable}`);
+  }
+}
+
+export function rustInventory({ targets, command, suffix = '', env, cwd, customTargets = [], requiredSetup = {} },
+  cli, { invokeTest = invoke, execute = spawnSync } = {}) {
+  const output = invokeTest('cargo', [
     ...command.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env, cwd);
   const names = new Set();
@@ -335,13 +345,14 @@ function rustInventory({ targets, command, suffix = '', env, cwd, customTargets 
     const target = artifact.target.kind.includes('bin') ? `${artifact.target.name}-bin` : artifact.target.name;
     if (!targets.includes(target)) continue;
     found.add(target);
-    const ignored = new Set(customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored']));
-    for (const name of rustTests(artifact.executable)) {
+    for (const variable of requiredSetup[target] ?? []) assertFixtureRequiresSetup(artifact.executable, variable, execute);
+    const ignored = new Set(customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored'], invokeTest));
+    for (const name of rustTests(artifact.executable, [], invokeTest)) {
       const inventory = ignored.has(name) ? skipped : names;
       inventory.add(`${target}${suffix}::${name}`);
     }
     if (target === 'canaverald-bin') {
-      const inventory = invoke(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
+      const inventory = invokeTest(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
       if (!line) throw new Error('Canaverald did not report its CLI command tree');
       for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.add(name);

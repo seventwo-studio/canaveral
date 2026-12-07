@@ -3,6 +3,9 @@ import CanaveralVMHelperPower
 import CryptoKit
 import Darwin
 import Foundation
+import struct OSLog.Logger
+
+private let fenceLog = Logger(subsystem: "studio.seventwo.canaveral.vmhelper", category: "fence")
 
 struct Rendezvous: Codable, Sendable {
     struct FIFOIdentity: Codable, Sendable {
@@ -57,10 +60,14 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
     private var rendezvous: Rendezvous
     private let rendezvousURL: URL
     lazy var fence = FenceWatch(now: now, notice: { [weak self] in
-        Task { @MainActor in await self?.tick() }
+        Task { @MainActor in self?.tick() }
+    }, fallbackNotice: { reason in
+        fenceLog.error("watchdog fallback: \(reason.rawValue, privacy: .public)")
     })
     private(set) var detachUntil: UInt64?
     private var fifoStarted = false
+    private var terminationRequested = false
+    private var backgroundStop = false
     private(set) var terminal = false
     private let makeGuest: @MainActor (Spec, URL) async throws -> any Guest
     private let now: @Sendable () -> UInt64
@@ -104,7 +111,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             if let error = ownerRefusal(supervisorVerifier, token: request.owner) {
                 return try failureReply(error)
             }
-            guard parentLost, let end = detachUntil, now() < end,
+            guard parentLost, !terminationRequested, let end = detachUntil, now() < end,
                   let run = body?.run, run == reference, run.generation == rendezvous.generation,
                   body?.ticket == rendezvous.ticket, let pid = body?.parent_pid, watchParent(pid),
                   rendezvous.rotateTicket(body?.ticket)
@@ -131,7 +138,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             return try Reply.frame(id: request.id, .hello(.init(version: version)))
         }
         guard let negotiated, body != nil else { return try Reply.frame(id: request.id, .unknown) }
-        guard !parentLost else { return try failureReply("instance_stop_is_in_progress") }
+        guard !parentLost, !terminationRequested else { return try failureReply("instance_stop_is_in_progress") }
         guard let run = body?.run else { return try Reply.frame(id: request.id, .unknown) }
         if let reference, reference != run { return try failureReply("stale_run") }
         if request.message.kind == .configure {
@@ -150,17 +157,15 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             do {
                 let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
                 let guest = try await makeGuest(spec, directory)
-                guard !parentLost else { return try failureReply("instance_stop_is_in_progress") }
+                guard !parentLost, !terminationRequested else { return try failureReply("instance_stop_is_in_progress") }
                 self.reference = run
                 self.supervisorVerifier = verifier
                 self.supervisor = Supervisor(guest: guest, supervised: supervised)
             } catch let failure as ConfigurationError {
-                writeStoppedProof()
-                terminal = true
+                if !recordStopped() { requestTermination() }
                 return try failureReply(failure.rawValue, kind: "Failed")
             } catch {
-                writeStoppedProof()
-                terminal = true
+                if !recordStopped() { requestTermination() }
                 return try failureReply("cannot_stage_instance_disk_or_boot_files", kind: "Failed")
             }
             return try Reply.frame(id: request.id, .ack)
@@ -178,6 +183,9 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             switch request.message.kind {
             case .observe:
                 let current = supervisor.state
+                if current == .stopped && (!supervisor.stopConfirmed || !recordStopped()) {
+                    return try failureReply("cannot_verify_workload_stop", kind: "OutcomeUnknown")
+                }
                 let state = current == .configured ? "paused" : current == .stopping ? "unknown" : current.rawValue
                 return try Reply.frame(id: request.id, .observed(.init(state: state, generation: generation)))
             case .arm:
@@ -194,14 +202,20 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
                 guard fence.permitsResume else { throw PolicyError.expired }
                 try await supervisor.resume()
             case .pause:
-                try await supervisor.pause()
+                do {
+                    try await supervisor.pause()
+                    fenceLog.notice("control pause confirmed")
+                } catch {
+                    fenceLog.error("control pause unconfirmed")
+                    throw error
+                }
             case .stop:
+                fenceLog.notice("control stop requested")
                 fence.stopPending()
-                guard await supervisor.forceStop() else {
+                guard await supervisor.forceStop(), recordStopped() else {
+                    requestTermination()
                     return try failureReply("cannot_verify_workload_stop", kind: "OutcomeUnknown")
                 }
-                writeStoppedProof()
-                terminal = true
                 return try Reply.frame(id: request.id, .stopped(.init(generation: generation, outcome: "stopped")))
             case .hello, .attach, .configure, .unknown:
                 return try Reply.frame(id: request.id, .unknown)
@@ -214,30 +228,32 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         return try Reply.frame(id: request.id, .ack)
     }
 
-    func writeStoppedProof() {
-        let path = URL(fileURLWithPath: "framework-stopped.json")
-        let stage = URL(fileURLWithPath: ".stopped-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: stage) }
-        if let bytes = try? JSONEncoder().encode(rendezvous.generation.uuidString.lowercased()) {
-            do {
-                try bytes.write(to: stage, options: .withoutOverwriting)
-                let descriptor = try FileHandle(forWritingTo: stage)
-                try descriptor.synchronize()
-                try descriptor.close()
-                guard rename(stage.path, path.path) == 0 else { return }
-                let directory = open(".", O_RDONLY | O_CLOEXEC)
-                if directory >= 0 {
-                    _ = fsync(directory)
-                    close(directory)
-                }
-            } catch {}
+    private func recordStopped() -> Bool {
+        if terminal { return true }
+        do {
+            try persistFrameworkStopProof(rendezvous.generation, in: URL(fileURLWithPath: ".", isDirectory: true))
+            terminal = true
+            fenceLog.notice("framework stop proof persisted")
+            return true
+        } catch {
+            fenceLog.error("framework stop proof persistence failed")
+            return false
         }
     }
 
-    func terminate() async {
+    private func requestTermination() {
+        terminationRequested = true
         fence.stopPending()
-        if await supervisor?.parentDied() ?? true { writeStoppedProof() }
-        exit(0)
+    }
+
+    func terminate() async {
+        requestTermination()
+        fenceLog.notice("framework stop requested")
+        if await supervisor?.parentDied() ?? true {
+            if recordStopped() { exit(0) }
+        } else {
+            fenceLog.error("framework stop unconfirmed; watchdog remains armed")
+        }
     }
 
     func prepareForSleep() async -> Bool {
@@ -247,12 +263,18 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
     func parentDied(_ pid: Int32) async {
         guard watchedPID == pid, !parentLost else { return }
         parentLost = true
+        fenceLog.notice("launcher lost; attempting detach")
         fence.parentLost(parentToken)
         guard rendezvous.grace_nanos > 0, let supervisor else {
             await terminate()
             return
         }
-        guard await supervisor.detach() else { await terminate(); return }
+        guard await supervisor.detach() else {
+            fenceLog.error("detach pause unconfirmed; requesting framework stop")
+            await terminate()
+            return
+        }
+        fenceLog.notice("detach pause confirmed; reconnect grace started")
         let until = now() + rendezvous.grace_nanos
         detachUntil = until
         fence.parentPaused(until: until)
@@ -278,14 +300,20 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         if let watchedPID { await parentDied(watchedPID) }
     }
 
-    func tick() async {
-        let now = self.now()
-        if let end = detachUntil, now >= end { await terminate() }
-        guard let supervisor, supervisor.needsFence, !terminal else { return }
-        fence.stopPending()
-        if await supervisor.tick() {
-            writeStoppedProof()
-            exit(0)
+    func tick() {
+        guard !terminal else { return }
+        if let end = detachUntil, now() >= end { requestTermination() }
+        guard terminationRequested || supervisor?.needsFence == true else { return }
+        requestTermination()
+        if supervisor?.stopConfirmed ?? true {
+            if recordStopped() { exit(0) }
+            return
+        }
+        guard !backgroundStop else { return }
+        backgroundStop = true
+        Task {
+            defer { backgroundStop = false }
+            await terminate()
         }
     }
 }
@@ -299,16 +327,16 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         umask(0o077)
         signal(SIGPIPE, SIG_IGN)
         let service = Service(rendezvous: rendezvous)
-        guard service.watchParent(parent), getppid() == parent else { exit(2) }
+        guard service.watchParent(parent), getppid() == parent else { await service.terminate(); exit(2) }
         let power = PowerObserver(service: service)
-        guard power.install() else { exit(2) }
+        guard power.install() else { await service.terminate(); exit(2) }
         Task.detached {
             await serve(service, input: .standardInput, output: .standardOutput)
             await service.parentDied(parent)
         }
         while true {
             try? await Task.sleep(for: .milliseconds(10))
-            await service.tick()
+            service.tick()
             withExtendedLifetime(power) {}
         }
     }

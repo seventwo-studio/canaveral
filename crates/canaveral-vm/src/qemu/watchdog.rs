@@ -31,6 +31,14 @@ use std::{
 };
 use uuid::Uuid;
 
+struct KillWorkload(File);
+
+impl Drop for KillWorkload {
+    fn drop(&mut self) {
+        let _ = (&self.0).write_all(b"1");
+    }
+}
+
 pub(super) const WATCH: &str = "__canaveral-qemu-watch";
 const BOOTSTRAP: &str = "__canaveral-qemu-exec";
 const IPC_TIMEOUT: Duration = Duration::from_millis(40);
@@ -73,6 +81,7 @@ pub fn run_helper(arguments: &[OsString]) -> Option<io::Result<()>> {
             result
         })()),
         BOOTSTRAP => Some(bootstrap(&arguments[1..])),
+        super::firecracker_adapter::ENTRY => Some(super::firecracker_adapter::run(&arguments[1..])),
         _ => None,
     }
 }
@@ -199,6 +208,8 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         || run.boot != boot
         || run.identity.is_some()
         || (owner.supervisor_verifier.is_some() && !run.supervised)
+        || (owner.firecracker.is_some()
+            && (owner.supervisor_verifier.is_none() || run.cgroup_subtree.is_none()))
         || super::halt_recorded(dir, &run).map_err(io::Error::other)?
         || BootInstant::from_nanos(run.startup_deadline_ns).expired()
     {
@@ -227,13 +238,21 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
             error,
         )
     })?;
-    let arguments = args::build(
-        &owner.spec,
-        dir,
-        run.software,
-        owner.firmware_code.as_deref(),
-        base.as_raw_fd(),
-    )?;
+    let arguments = if owner.firecracker.is_some() {
+        vec![
+            super::firecracker_adapter::ENTRY.to_owned(),
+            generation.to_string(),
+            base.as_raw_fd().to_string(),
+        ]
+    } else {
+        args::build(
+            &owner.spec,
+            dir,
+            run.software,
+            owner.firmware_code.as_deref(),
+            base.as_raw_fd(),
+        )?
+    };
     for path in [
         dir.join(QMP_SOCKET),
         dir.join(WATCH_SOCKET),
@@ -280,13 +299,16 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         fs::create_dir(&watchdog).map_err(delegation)?;
         fs::write(watchdog.join("cgroup.procs"), b"0").map_err(delegation)?;
     }
-    if let Some(path) = &cgroup {
+    let kill_workload = if let Some(path) = &cgroup {
         fs::create_dir(path).map_err(delegation)?;
-        fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .write(true)
             .open(path.join("cgroup.kill"))
             .map_err(kill_interface)?;
-    }
+        Some(KillWorkload(file))
+    } else {
+        None
+    };
     let token = Uuid::new_v4();
     let mut command = quiet_command(&run.helper);
     command
@@ -304,7 +326,19 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         .current_dir(dir)
         .env(PROCESS_TOKEN_ENV, token.to_string())
         .stdin(Stdio::piped());
-    process::configure_child(&mut command);
+    if owner.firecracker.is_none() && owner.spec.serial_log {
+        command.stdout(Stdio::piped());
+    }
+    if owner.firecracker.is_some() {
+        // SAFETY: this single-purpose watchdog creates one workload child.
+        // unshare affects only the PID namespace of subsequently created children.
+        if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        process::configure_namespace_init(&mut command);
+    } else {
+        process::configure_child(&mut command);
+    }
     let mut child = process::spawn_with_base(&mut command, Some(base), false).map_err(|error| {
         if error.raw_os_error() == Some(process::CLOSE_RANGE_FAILURE) {
             record_failure(
@@ -333,6 +367,9 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         std::process::exit(1);
     }
 
+    if let Some(stdout) = child.stdout.take() {
+        super::serial::collect(stdout, &dir.join(super::SERIAL_LOG));
+    }
     let process = match permit_exec(dir, &mut run, &mut child, token, cgroup.as_deref()) {
         Ok(process) => process,
         Err(error) => {
@@ -344,7 +381,17 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
     };
     drop(lock);
     if let Err(error) = supervise(dir, root, id, &run, &process, &mut child, &listener) {
-        let _ = process.signal(Signal::KILL);
+        drop(kill_workload);
+        #[cfg(feature = "testing")]
+        if dir.join("fixture-watchdog-error").exists() {
+            let _ = fs::write(dir.join("fixture-watchdog-error-parked"), b"");
+            let limit = BootInstant::after(Duration::from_secs(20));
+            while dir.join("fixture-watchdog-error").exists() && !limit.expired() {
+                limit.sleep_slice();
+            }
+        }
+        process.signal_group(Signal::KILL, true);
+        let _ = child.wait();
         return Err(error);
     }
     Ok(())
@@ -383,6 +430,10 @@ fn supervise(
     let mut deadline = Deadline::default();
     let mut enforcing = false;
     loop {
+        #[cfg(feature = "testing")]
+        if dir.join("fixture-watchdog-error").exists() {
+            return Err(io::Error::other("injected watchdog error"));
+        }
         if process.exited()? {
             process.signal_group(Signal::KILL, true);
             let containment = empty_cgroup(id, run).is_ok();
@@ -396,6 +447,14 @@ fn supervise(
                         {
                             let _ = super::record_end(dir, run);
                         }
+                    }
+                }
+                #[cfg(feature = "testing")]
+                if dir.join("fixture-watchdog-exit").exists() {
+                    fs::write(dir.join("fixture-watchdog-exit-parked"), b"")?;
+                    let limit = BootInstant::after(Duration::from_secs(20));
+                    while dir.join("fixture-watchdog-exit").exists() && !limit.expired() {
+                        limit.sleep_slice();
                     }
                 }
                 let _ = child.wait();
@@ -571,10 +630,26 @@ fn require_separate_subtree(subtree: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn remove_empty_watch_group(id: Uuid, run: &super::Run) {
+pub(super) fn remove_watch_group(id: Uuid, run: &super::Run) -> Result<()> {
     if let Some(path) = run.watch_cgroup(id) {
-        let _ = fs::remove_dir(path);
+        // The launcher that would normally reap the watchdog may be gone.
+        // Wait for the watchdog to leave before forgetting this generation.
+        // The watchdog's post-exit instance lock attempt is nonblocking.
+        let deadline = BootInstant::after(super::STOP_BOUND);
+        loop {
+            match cgroup_empty(&path) {
+                Ok(true) => break,
+                Ok(false) if !deadline.expired() => deadline.sleep_slice(),
+                _ => {
+                    return Err(DriverError::OutcomeUnknown(
+                        ErrorCode::CannotVerifyEmptyInstanceCgroup,
+                    ))
+                }
+            }
+        }
+        remove_empty_cgroup(&path)?;
     }
+    Ok(())
 }
 
 pub(super) fn validate_cgroup(path: &Path) -> io::Result<()> {
@@ -640,17 +715,19 @@ pub(super) fn verify_empty(id: Uuid, run: &super::Run) -> Result<()> {
 
 pub(super) fn remove_cgroup(id: Uuid, run: &super::Run) -> Result<()> {
     if let Some(path) = run.cgroup(id) {
-        match fs::remove_dir(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(DriverError::Failed(
-                    ErrorCode::CannotRemoveEmptyInstanceCgroup,
-                ))
-            }
-        }
+        remove_empty_cgroup(&path)?;
     }
     Ok(())
+}
+
+fn remove_empty_cgroup(path: &Path) -> Result<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(DriverError::Failed(
+            ErrorCode::CannotRemoveEmptyInstanceCgroup,
+        )),
+    }
 }
 
 pub(super) fn stop(

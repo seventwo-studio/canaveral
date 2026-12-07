@@ -173,6 +173,7 @@ mod linux {
                 network: Network::None,
                 serial_log: true,
                 agent_channel: true,
+                additional_devices: Vec::new(),
             }
         }
 
@@ -325,6 +326,40 @@ mod linux {
             ))
         );
         driver.destroy(&handle).unwrap();
+    }
+
+    fn expired_intent_waits_for_watchdog_handoff() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        driver.interrupt_next_launch(LaunchCut::AfterIntent);
+        assert_eq!(
+            driver.start(&handle),
+            Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch))
+        );
+        let stale = driver.observe(&handle).unwrap().generation.unwrap();
+        fixture.interrupt_recovery(&handle, RecoveryCut::ExpireUnlaunchedIntent);
+        assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
+
+        let marker = dir.join("fixture-block-base-handoff");
+        fs::write(&marker, b"").unwrap();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let run = thread::scope(|scope| {
+            scope.spawn(|| send.send(driver.start(&handle)).unwrap());
+            eventual(|| dir.join("fixture-base-handoff").exists());
+            // The watchdog owns the lock during handoff. Keep it parked beyond
+            // the 250 ms budget used for independent driver operations.
+            let while_held = receive.recv_timeout(Duration::from_millis(600));
+            fs::remove_file(marker).unwrap();
+            assert_eq!(while_held, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            receive
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+                .unwrap()
+        });
+        assert_ne!(run.generation, stale);
+        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+        assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
     }
 
     fn rejects_script_executable() {
@@ -931,6 +966,10 @@ mod linux {
     }
 
     const CASES: &[(&str, fn())] = &[
+        (
+            "expired intent waits for watchdog handoff",
+            expired_intent_waits_for_watchdog_handoff,
+        ),
         ("driver conformance", || {
             driver_conformance(&FixtureState::new())
         }),
