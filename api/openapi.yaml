@@ -3837,7 +3837,7 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: The store or ephemeral clock is unavailable.
+      description: The store or the clock required for ephemeral leases or service endpoints is unavailable.
       content:
         application/problem+json:
           schema:
@@ -3847,7 +3847,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, ephemeral_clock_unavailable]
+                    enum: [unavailable, ephemeral_clock_unavailable, service_clock_unavailable]
   schemas:
     ImageRef:
       type: object
@@ -4870,6 +4870,7 @@ components:
         - ephemeral_transition
         - ephemeral_quota
         - ephemeral_clock_unavailable
+        - service_clock_unavailable
         - ephemeral_policy_denied
         - ephemeral_unsatisfiable
         - ephemeral_admission_changed

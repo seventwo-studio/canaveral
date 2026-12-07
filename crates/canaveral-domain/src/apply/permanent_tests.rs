@@ -319,7 +319,59 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
             sequence: 2,
             ..report
         };
-        let ready = command(Actor::Node(HOST), 16, None, mutation(report.clone()));
+        let service_work = (kind == PermanentKind::Service).then_some(PermanentWork {
+            object,
+            replica: 0,
+            permit: ReportPermit {
+                id: report.permit_id,
+                node: HOST,
+                generation: report.generation,
+                reservation_revision: assignment.map(|_| 2),
+                protection: PermanentProtection::Local,
+            },
+        });
+        let ready = if let Some(work) = service_work {
+            for (serial, update) in [
+                (30, PermanentRunUpdate::Track { retiring: false }),
+                (
+                    31,
+                    PermanentRunUpdate::MarkDispatched {
+                        operation_id: id(1_001),
+                        unstarted: false,
+                    },
+                ),
+            ] {
+                assert!(!matches!(
+                    run(
+                        &mut tx,
+                        command(
+                            Actor::Node(HOST),
+                            serial,
+                            None,
+                            Mutation::UpdatePermanentRun { work, update }
+                        )
+                    ),
+                    Applied::Rejected(_)
+                ));
+            }
+            command(
+                Actor::Node(HOST),
+                16,
+                None,
+                Mutation::UpdatePermanentRun {
+                    work,
+                    update: PermanentRunUpdate::Observe(PermanentObservation {
+                        sequence: 1,
+                        exits: 0,
+                        restarts: 0,
+                        uncertain_if_live: false,
+                        state: PermanentObservationState::Running { ready: true },
+                    }),
+                },
+            )
+        } else {
+            command(Actor::Node(HOST), 16, None, mutation(report.clone()))
+        };
         let running = resource_reply(run(&mut tx, ready.clone()));
         assert_eq!(running.observed, vec![report.clone()]);
         let ledger = mutation::node_ledger(&tx, HOST.node_id).unwrap();
@@ -414,6 +466,33 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
             ),
         ));
         assert!(stopped.version > deleting.version);
+        if let Some(work) = service_work {
+            for (serial, update) in [
+                (32, PermanentRunUpdate::Track { retiring: true }),
+                (
+                    33,
+                    PermanentRunUpdate::Observe(PermanentObservation {
+                        sequence: 2,
+                        exits: 0,
+                        restarts: 0,
+                        uncertain_if_live: false,
+                        state: PermanentObservationState::Absent,
+                    }),
+                ),
+                (34, PermanentRunUpdate::Cleaned),
+            ] {
+                let result = run(
+                    &mut tx,
+                    command(
+                        Actor::Node(HOST),
+                        serial,
+                        None,
+                        Mutation::UpdatePermanentRun { work, update },
+                    ),
+                );
+                assert!(!matches!(result, Applied::Rejected(_)), "{result:?}");
+            }
+        }
         if let Some(workload_id) = assignment {
             let removed = run(
                 &mut tx,
@@ -1603,7 +1682,7 @@ fn permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse() {
         grant,
         0,
         1,
-        ReplicaState::Ready,
+        ReplicaState::Starting,
         4,
     ));
     put_node(&mut tx, host);
@@ -1622,7 +1701,7 @@ fn permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse() {
     );
     assign(&mut tx, service, &spec, project, 6);
     assert_eq!(
-        observe(&mut tx, service, grant, 0, 2, ReplicaState::Ready, 7),
+        observe(&mut tx, service, grant, 0, 2, ReplicaState::Starting, 7),
         Applied::Rejected(ErrorCode::PermanentReportAuthority)
     );
 }
@@ -1822,12 +1901,17 @@ fn oracle(spec: &PermanentSpec) -> EphemeralCapacity {
 #[test]
 fn service_limits_and_duplicate_ports_are_pinned() {
     let mut value = spec(PermanentKind::Service, 25);
-    for replicas in [17, 32, 33] {
+    for replicas in [0, 1, 17, 32, 33] {
         let PermanentConfig::Service(service) = &mut value.workload else {
             unreachable!()
         };
         service.replicas = replicas;
-        assert_eq!(value.validate().is_ok(), replicas <= 32);
+        let expected = if (1..=MAX_SERVICE_REPLICAS).contains(&replicas) {
+            Ok(())
+        } else {
+            Err(ErrorCode::InvalidRequest)
+        };
+        assert_eq!(value.validate(), expected);
     }
     let PermanentConfig::Service(service) = &mut value.workload else {
         unreachable!()
@@ -2759,8 +2843,7 @@ fn service_retirement_rejects_a_lower_ordinal_even_if_it_never_dispatched() {
         .any(|entry| entry.kind == PermanentConditionType::ScalingDown));
 }
 
-#[test]
-fn service_endpoints_page_stable_ports_and_require_exact_project_authority() {
+fn service_probe_fixture(check: Option<HealthCheck>) -> (MemoryTransaction, Actor, PermanentWork) {
     let (mut tx, _, owner, project) = fixture_with_project();
     let mut node = fixture_node(&tx, HOST);
     node.cluster.roles.host.insert(HostRole::Container);
@@ -2783,6 +2866,15 @@ fn service_endpoints_page_stable_ports_and_require_exact_project_authority() {
             port: 8080,
         },
     ];
+    if let Some(mut other) = check.clone() {
+        other.port = "metrics".into();
+        service.containers[1].ports.push(ServicePort {
+            name: other.port.clone(),
+            port: 9090,
+        });
+        service.containers[1].health_check = Some(other);
+    }
+    service.containers[0].health_check = check;
     resource_reply(run(
         &mut tx,
         command(
@@ -2833,6 +2925,16 @@ fn service_endpoints_page_stable_ports_and_require_exact_project_authority() {
         replica: 0,
         permit,
     };
+    (tx, owner, work)
+}
+
+#[test]
+fn service_endpoints_page_stable_ports_and_require_exact_project_authority() {
+    let (mut tx, owner, work) = service_probe_fixture(None);
+    let object = work.object;
+    let project = object.collection.project().unwrap();
+    let permit = work.permit;
+    let controller = Actor::Node(CONTROL);
     let host = Actor::Node(HOST);
     let query = |object, consumer, after| QueryKind::ServiceEndpoints {
         object,
@@ -2963,5 +3065,181 @@ fn service_endpoints_page_stable_ports_and_require_exact_project_authority() {
     assert_eq!(
         read_as(&tx, host, query(object, Some(work), None)),
         Err(ErrorCode::NotFound)
+    );
+}
+
+#[test]
+fn service_probe_pacing_survives_frozen_clock_and_exhausted_receipts() {
+    let (mut tx, _, work) = service_probe_fixture(Some(HealthCheck {
+        port: "status".into(),
+        interval_seconds: 10,
+        timeout_seconds: 2,
+        success_threshold: 1,
+        failure_threshold: 1,
+    }));
+    let host = Actor::Node(HOST);
+    let lifecycle = |sequence, ready| Mutation::UpdatePermanentRun {
+        work,
+        update: PermanentRunUpdate::Observe(PermanentObservation {
+            sequence,
+            exits: 0,
+            restarts: 0,
+            uncertain_if_live: false,
+            state: PermanentObservationState::Running { ready },
+        }),
+    };
+    for (serial, mutation) in [
+        (
+            4,
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Track { retiring: false },
+            },
+        ),
+        (
+            5,
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::MarkDispatched {
+                    operation_id: id(1_001),
+                    unstarted: true,
+                },
+            },
+        ),
+        (6, lifecycle(1, true)),
+    ] {
+        let result = run(&mut tx, command(host, serial, None, mutation));
+        assert!(!matches!(result, Applied::Rejected(_)), "{result:?}");
+    }
+    let budget = ReceiptBudget::Observation(HOST);
+    tx.put(
+        RecordKey::ReceiptCount(budget),
+        Record::ReceiptCount(maintenance::quota(budget).unwrap()),
+    )
+    .unwrap();
+    let probe = |container, sequence, passed| Mutation::ReportServiceProbe {
+        work,
+        report: ServiceProbeReport {
+            version: 1,
+            container,
+            sequence,
+            passed,
+        },
+    };
+    let attempt = |tx: &mut MemoryTransaction, serial, mutation, with_receipt: bool| {
+        let mut prepared = command(host, serial, None, mutation);
+        if !with_receipt {
+            prepared.operation = None;
+        }
+        let Outcome::V1(applied) = apply(tx, Command::V2(prepared)).unwrap();
+        applied
+    };
+    assert_eq!(
+        attempt(&mut tx, 7, probe(0, 1, true), true),
+        Applied::Rejected(ErrorCode::ReceiptQuotaExceeded)
+    );
+    assert_eq!(
+        attempt(&mut tx, 8, probe(0, 1, true), false),
+        Applied::Empty
+    );
+    assert!(matches!(
+        attempt(&mut tx, 9, probe(1, 1, true), false),
+        Applied::Resource(_)
+    ));
+    for sequence in 2..18 {
+        assert_eq!(
+            attempt(&mut tx, sequence + 10, probe(0, sequence, false), false),
+            Applied::Rejected(ErrorCode::PermanentReportStale)
+        );
+    }
+    for (sequence, ready) in [(2, false), (3, true)] {
+        assert!(!matches!(
+            attempt(&mut tx, sequence + 40, lifecycle(sequence, ready), false),
+            Applied::Rejected(_)
+        ));
+    }
+    assert_eq!(
+        attempt(&mut tx, 50, probe(0, 18, true), false),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    maintenance::advance(&mut tx, AT + 7).unwrap();
+    assert_eq!(
+        attempt(&mut tx, 51, probe(0, 1, true), false),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    assert_eq!(
+        attempt(&mut tx, 52, probe(0, 18, true), false),
+        Applied::Empty
+    );
+    assert!(matches!(
+        attempt(&mut tx, 53, probe(1, 2, true), false),
+        Applied::Resource(_)
+    ));
+}
+
+#[test]
+fn service_without_probes_requires_a_fresh_running_sample_before_ready() {
+    let (mut tx, _, work) = service_probe_fixture(None);
+    let host = Actor::Node(HOST);
+    let ready = |sequence| Mutation::ReportPermanent {
+        object: work.object,
+        report: ReplicaReport {
+            permit_id: work.permit.id,
+            replica: work.replica,
+            generation: work.generation(),
+            sequence,
+            exits: 0,
+            restarts: 0,
+            state: ReplicaState::Ready,
+            stop_evidence: None,
+        },
+    };
+    assert_eq!(
+        run(&mut tx, command(host, 4, None, ready(1))),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    for (serial, update) in [
+        (5, PermanentRunUpdate::Track { retiring: false }),
+        (
+            6,
+            PermanentRunUpdate::MarkDispatched {
+                operation_id: id(1_001),
+                unstarted: true,
+            },
+        ),
+        (
+            7,
+            PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: 1,
+                exits: 0,
+                restarts: 0,
+                uncertain_if_live: false,
+                state: PermanentObservationState::Running { ready: true },
+            }),
+        ),
+    ] {
+        assert!(!matches!(
+            run(
+                &mut tx,
+                command(
+                    host,
+                    serial,
+                    None,
+                    Mutation::UpdatePermanentRun { work, update }
+                )
+            ),
+            Applied::Rejected(_)
+        ));
+    }
+    assert!(matches!(
+        run(&mut tx, command(host, 8, None, ready(2))),
+        Applied::Resource(_)
+    ));
+    assert_eq!(
+        run(
+            &mut tx,
+            command(host, 7 + SERVICE_OBSERVATION_STALE_SECONDS, None, ready(3))
+        ),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
     );
 }

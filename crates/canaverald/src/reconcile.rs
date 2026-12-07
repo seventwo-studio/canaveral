@@ -323,7 +323,11 @@ impl<D: WorkloadDriver> Reconciler<D> {
         // cannot hide any of the remaining siblings on this pass.
         let replica = retiring.unwrap_or(next);
         let next = next + u16::from(retiring.is_none());
-        self.current = (next < replicas).then_some((object, next, replicas, None));
+        let retiring = retiring
+            .and_then(|slot| slot.checked_sub(1))
+            .filter(|slot| *slot >= replicas);
+        self.current =
+            (next < replicas || retiring.is_some()).then_some((object, next, replicas, retiring));
         let slot = (object, replica, None);
         self.active_slot = Some(slot);
         if self.defer_issue_retry(slot) {
@@ -333,7 +337,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
             Err(ReconcileError::Rejected(ErrorCode::NotFound)) => return Ok(ReconcileStep::Idle),
             other => other?,
         };
-        if replica >= view.resource.spec.replica_count() && view.retiring_replica != Some(replica) {
+        if replica >= view.resource.spec.replica_count()
+            && view.retiring_replica.is_none_or(|last| replica > last)
+        {
             return Ok(ReconcileStep::Idle);
         }
         self.reconcile(store, object, replica, view).await
@@ -651,7 +657,8 @@ impl<D: WorkloadDriver> Reconciler<D> {
             return Err(ReconcileError::RemoteDispatchUnavailable);
         }
         let deleting = resource.state == PermanentState::Deleting;
-        let scaling_down = view.retiring_replica == Some(replica);
+        let scaling_down = replica >= resource.spec.replica_count()
+            && view.retiring_replica.is_some_and(|last| replica <= last);
         let protected = view.protection != PermanentProtection::Local;
         if !deleting && !scaling_down && !protected {
             let desired = match view.volumes.access {
@@ -769,6 +776,11 @@ impl<D: WorkloadDriver> Reconciler<D> {
             return self.release(store, workload_id, revision).await;
         }
         if scaling_down {
+            // Cleanup and capacity release are independent. The committed span
+            // and its project quota still contract from the highest ordinal.
+            if view.retiring_replica != Some(replica) {
+                return Ok(ReconcileStep::Idle);
+            }
             return match self
                 .propose(
                     store,

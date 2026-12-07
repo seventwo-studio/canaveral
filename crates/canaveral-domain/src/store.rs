@@ -294,6 +294,8 @@ pub trait Store: Send + Sync {
     }
 
     fn propose(&self, command: Command) -> impl Future<Output = StorageResult<Outcome>> + Send;
+    /// A service endpoint read requires clock authority. Refuse it with
+    /// `ServiceClockUnavailable` if this store cannot commit ticks.
     fn read(&self, query: Query) -> impl Future<Output = ReadResult<Versioned<View>>> + Send;
     fn changes(
         &self,

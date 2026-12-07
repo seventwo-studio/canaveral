@@ -34,17 +34,23 @@ fn probe_lifetime(check: &HealthCheck) -> Timestamp {
     3 * Timestamp::from(check.interval_seconds) + Timestamp::from(check.timeout_seconds)
 }
 
+fn valid_until(service: &ServiceSpec, health: &Health, now: Timestamp) -> Option<Timestamp> {
+    let mut deadline = health
+        .observed_at
+        .saturating_add(SERVICE_OBSERVATION_STALE_SECONDS);
+    for (container, probe) in service.containers.iter().zip(&health.probes) {
+        if let Some(check) = &container.health_check {
+            if !probe.ready {
+                return None;
+            }
+            deadline = deadline.min(probe.at.saturating_add(probe_lifetime(check)));
+        }
+    }
+    (deadline > now).then_some(deadline)
+}
+
 fn ready(service: &ServiceSpec, health: &Health, now: Timestamp) -> bool {
-    now.saturating_sub(health.observed_at) < SERVICE_OBSERVATION_STALE_SECONDS
-        && service
-            .containers
-            .iter()
-            .zip(&health.probes)
-            .all(|(container, probe)| {
-                container.health_check.as_ref().is_none_or(|check| {
-                    probe.ready && now.saturating_sub(probe.at) < probe_lifetime(check)
-                })
-            })
+    valid_until(service, health, now).is_some()
 }
 
 pub(super) fn running(run: &PermanentRun) -> bool {
@@ -65,16 +71,12 @@ pub(super) fn require_ready(
     let PermanentConfig::Service(service) = &value.spec.workload else {
         return Ok(());
     };
-    if service
-        .containers
-        .iter()
-        .any(|container| container.health_check.is_some())
-        && (!runs(reader, object)?.get(&permit.id).is_some_and(running)
-            || !ready(
-                service,
-                &health(reader, permit)?,
-                maintenance::clock(reader)?.at,
-            ))
+    if !runs(reader, object)?.get(&permit.id).is_some_and(running)
+        || !ready(
+            service,
+            &health(reader, permit)?,
+            maintenance::clock(reader)?.at,
+        )
     {
         return Err(ErrorCode::PermanentReportStale.into());
     }
@@ -87,16 +89,14 @@ pub(super) fn observe(
     value: &PermanentResource,
     work: PermanentWork,
     sample: PermanentObservation,
-) -> StorageResult<bool> {
+) -> StorageResult<(bool, bool)> {
+    let running = sample.state == (PermanentObservationState::Running { ready: true });
     let PermanentConfig::Service(service) = &value.spec.workload else {
-        return Ok(matches!(
-            sample.state,
-            PermanentObservationState::Running { ready: true }
-        ));
+        return Ok((running, false));
     };
     let now = maintenance::clock(reader)?.at;
     let mut state = health(reader, work.permit)?;
-    let running = sample.state == (PermanentObservationState::Running { ready: true });
+    let before = valid_until(service, &state, now);
     if running {
         if now.saturating_sub(state.observed_at) >= SERVICE_OBSERVATION_STALE_SECONDS {
             reset_probes(&mut state);
@@ -106,13 +106,19 @@ pub(super) fn observe(
         reset_probes(&mut state);
     }
     save(plan, work.permit, state);
-    Ok(running && ready(service, &state, now))
+    let after = if running {
+        valid_until(service, &state, now)
+    } else {
+        None
+    };
+    Ok((after.is_some(), running && before != after))
 }
 
 fn reset_probes(state: &mut Health) {
     for probe in &mut state.probes {
         *probe = Probe {
             sequence: probe.sequence,
+            at: probe.at,
             ..Probe::default()
         };
     }
@@ -178,8 +184,11 @@ pub(super) fn report(
     if now.saturating_sub(state.observed_at) >= SERVICE_OBSERVATION_STALE_SECONDS {
         return Err(ErrorCode::PermanentReportStale.into());
     }
+    let before = valid_until(service, &state, now);
     let probe = &mut state.probes[index];
-    if report.sequence <= probe.sequence {
+    // Keep progress bounded even when the caller uses sequence-only reports
+    // and the committed clock stops advancing.
+    if report.sequence <= probe.sequence || (probe.sequence != 0 && probe.at >= now) {
         return Err(ErrorCode::PermanentReportStale.into());
     }
     if now.saturating_sub(probe.at) >= probe_lifetime(check) {
@@ -199,9 +208,9 @@ pub(super) fn report(
             .min(check.failure_threshold);
         probe.ready &= probe.failures < check.failure_threshold;
     }
-    let ready = ready(service, &state, now);
+    let after = valid_until(service, &state, now);
     save(plan, work.permit, state);
-    project_ready(plan, value, work, ready)
+    project_ready(plan, value, work, after.is_some(), before != after)
 }
 
 pub(super) fn refresh(
@@ -220,7 +229,7 @@ pub(super) fn refresh(
         return Err(ErrorCode::PermanentReportStale.into());
     }
     if view.refresh_service_readiness {
-        project_ready(plan, value, work, false)?;
+        project_ready(plan, value, work, false, false)?;
     }
     Ok(())
 }
@@ -230,6 +239,7 @@ fn project_ready(
     value: &mut PermanentResource,
     work: PermanentWork,
     ready: bool,
+    endpoint_changed: bool,
 ) -> Decision<()> {
     let state = if ready {
         ReplicaState::Ready
@@ -242,13 +252,16 @@ fn project_ready(
     }) else {
         return Ok(());
     };
-    if report.state != state {
+    let status_changed = report.state != state;
+    if status_changed {
         report.state = state;
         report.sequence = report
             .sequence
             .checked_add(1)
             .filter(|sequence| *sequence <= MAX_API_INTEGER)
             .ok_or(StoreError::Corrupt)?;
+    }
+    if status_changed || endpoint_changed {
         publish(plan, work.object, value.clone())?;
     }
     Ok(())
@@ -321,7 +334,6 @@ pub(in crate::apply) fn endpoints(
         if !view.runnable
             || view.volumes.access != VolumeAccess::Ready
             || !view.runs.iter().any(|run| run.work == work && running(run))
-            || !ready(service, &health(reader, permit)?, now)
             || !value
                 .observed
                 .iter()
@@ -329,6 +341,9 @@ pub(in crate::apply) fn endpoints(
         {
             continue;
         }
+        let Some(valid_until) = valid_until(service, &health(reader, permit)?, now) else {
+            continue;
+        };
         for port in &ports {
             let cursor = ServiceEndpointCursor {
                 replica,
@@ -350,6 +365,7 @@ pub(in crate::apply) fn endpoints(
                 port: port.port,
                 assignment_id: permanent_assignment(object, replica),
                 execution: work,
+                valid_until,
             });
         }
     }

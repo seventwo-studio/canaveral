@@ -148,6 +148,13 @@ where
     S: Store + 'static,
     D: crate::workload_host::WorkloadDriver,
 {
+    if !store
+        .ephemeral_clock_available()
+        .await
+        .map_err(|error| io::Error::other(format!("read workload clock authority: {error:?}")))?
+    {
+        return Err(ErrorCode::ServiceClockUnavailable.code().into());
+    }
     let signal = listener.change_signal();
     tokio::select! {
         result = serve_with_diagnostics(listener, Arc::clone(&store), shutdown, diagnostics) => result,

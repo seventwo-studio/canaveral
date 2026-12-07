@@ -149,6 +149,7 @@ pub struct ServiceEndpoint {
     pub port: u16,
     pub assignment_id: Uuid,
     pub execution: PermanentWork,
+    pub valid_until: Timestamp,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]

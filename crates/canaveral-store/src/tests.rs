@@ -1,9 +1,9 @@
 use super::*;
 use canaveral_domain::{
-    testing::store_conformance_at_with_clock, Actor, CredentialKind, Fingerprint, HostPlatform,
-    Installation, KeyAction, NodeInventory, Operation, PasswordHash, ProjectScope, QueryKind,
-    Reader, ReceiptKey, ReceiptPrincipal, Record, RecordKey, Resource, SetupGrant, Subject,
-    Verifier, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    testing::store_conformance_at_with_clock, Actor, Collection, CredentialKind, Fingerprint,
+    HostPlatform, Installation, KeyAction, NodeInventory, Object, Operation, PasswordHash,
+    PermanentKind, ProjectScope, QueryKind, Reader, ReceiptKey, ReceiptPrincipal, Record,
+    RecordKey, Resource, SetupGrant, Subject, Verifier, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use futures_util::{stream, StreamExt};
 use records::Rows;
@@ -3078,6 +3078,29 @@ async fn clock_proposals_are_local_to_standalone_until_term_provenance_exists() 
     .unwrap();
     bootstrap(&replica).await;
     assert!(!replica.ephemeral_clock_available().await.unwrap());
+    let endpoints = replica
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::ServiceEndpoints {
+                object: Object {
+                    id: Uuid::nil(),
+                    collection: Collection::Permanent {
+                        project: ProjectScope {
+                            organisation_id: Uuid::nil(),
+                            project_id: Uuid::nil(),
+                        },
+                        resource_kind: PermanentKind::Service,
+                    },
+                },
+                consumer: None,
+                after: None,
+                limit: 1,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(endpoints.unwrap_err(), ErrorCode::ServiceClockUnavailable);
     let before = replica.health().await.unwrap().last_applied;
     assert_eq!(
         replica.propose(tick).await.unwrap(),

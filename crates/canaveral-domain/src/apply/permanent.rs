@@ -542,7 +542,7 @@ fn accept_observation(
     value: &mut PermanentResource,
     run: &mut PermanentRun,
     sample: PermanentObservation,
-) -> Decision<bool> {
+) -> Decision<(bool, bool)> {
     use PermanentObservationState::*;
     let work = run.work;
     let current = report_permit(reader, work.object, work.replica)? == Some(work.permit);
@@ -573,7 +573,7 @@ fn accept_observation(
         });
         run.hold = Some(reason);
         run.resolution = None;
-        return Ok(false);
+        return Ok((false, false));
     }
     if sample.restarts > sample.exits
         || run
@@ -668,7 +668,7 @@ fn accept_observation(
         run.retiring = true;
     }
 
-    let ready = service::observe(plan, reader, value, work, sample)?;
+    let (ready, endpoint_changed) = service::observe(plan, reader, value, work, sample)?;
     let state = match sample.state {
         Absent if current && run.retiring => Some(ReplicaState::Stopped),
         Running { .. } if live => Some(if ready {
@@ -744,7 +744,7 @@ fn accept_observation(
         run.resolution = resolution;
     }
     run.sample = Some(sample);
-    Ok(changed)
+    Ok((changed, live && endpoint_changed))
 }
 
 fn unobserved(run: &PermanentRun, resource: &PermanentResource) -> bool {
@@ -776,6 +776,7 @@ fn update_run(
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
     let mut report_changed = false;
+    let mut freshness_changed = false;
     let mut run = before.unwrap_or(PermanentRun {
         work,
         retiring: false,
@@ -831,7 +832,8 @@ fn update_run(
             Some(run)
         }
         PermanentRunUpdate::Observe(sample) => {
-            report_changed = accept_observation(plan, reader, value, &mut run, sample)?;
+            (report_changed, freshness_changed) =
+                accept_observation(plan, reader, value, &mut run, sample)?;
             Some(run)
         }
         PermanentRunUpdate::Resolve(resolution) => {
@@ -927,8 +929,9 @@ fn update_run(
         },
     );
     let endpoint_changed = value.spec.kind() == PermanentKind::Service
-        && before.as_ref().is_some_and(service::running)
-            != after.as_ref().is_some_and(service::running);
+        && (freshness_changed
+            || before.as_ref().is_some_and(service::running)
+                != after.as_ref().is_some_and(service::running));
     Ok(condition_changed || report_changed || endpoint_changed)
 }
 
