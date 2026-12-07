@@ -1409,3 +1409,54 @@ fn interrupted_attach_requires_the_new_port_for_positive_confirmation() {
     );
     assert_eq!(run(&mut driver, 3, Command::Remove(net)), Outcome::Removed);
 }
+
+#[test]
+fn another_executions_fence_holds_renewal_only_until_its_local_fence() {
+    let dir = directory();
+    let engine = Fake::default();
+    let floors = AuthorityFloors::empty();
+    let mut driver = with_spare_addresses(&dir, &engine);
+    let id = network(1);
+    run(&mut driver, 1, Command::Ensure(id));
+    let mut fenced_spec = spec(id, 11);
+    fenced_spec.deadline = Some(now(8_000));
+    let mut running_spec = spec(id, 12);
+    running_spec.deadline = Some(now(8_000));
+    let (fenced_handle, _) = attach(&mut driver, 2, fenced_spec.clone());
+    let (running, _) = attach(&mut driver, 3, running_spec);
+    let mut fenced = floors.clone();
+    fenced.fenced_assignments.insert(fenced_spec.assignment);
+    // Control committed a fence for the first execution only. Until that
+    // execution's cleanup applies it, the shared controller holds the other.
+    for _ in 0..2 {
+        assert_eq!(
+            driver
+                .renew_deadline(running, now(8_000), now(10_000), &fenced)
+                .unwrap(),
+            Outcome::Refused(Refusal::Held)
+        );
+    }
+    assert_eq!(
+        driver
+            .execute(
+                n(4),
+                Command::Fence(id, fenced_spec.assignment),
+                None,
+                &fenced
+            )
+            .unwrap(),
+        Outcome::Fenced
+    );
+    assert_eq!(
+        driver
+            .renew_deadline(running, now(8_000), now(10_000), &fenced)
+            .unwrap(),
+        Outcome::Updated
+    );
+    assert_eq!(
+        driver
+            .renew_deadline(fenced_handle, now(8_000), now(10_000), &fenced)
+            .unwrap(),
+        Outcome::Refused(Refusal::Expired)
+    );
+}

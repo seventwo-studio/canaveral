@@ -246,10 +246,14 @@ staging reservations and admission within the engine's shared disk budget.
 
 Direct execution uses an enrolled Linux node with the container role and
 dedicated tenancy for the service organisation. The control node needs a
-replicated single-voter store and ordinary renewal enabled. This follows the
-lead's restrictive reading of A4 and Fencing. A dedicated node can also
-hold the VM role. Container executions always use the container admission
-binding. Shared nodes need a separate organisation runtime VM.
+replicated single-voter store and ordinary renewal enabled. The executor
+requires exactly one control voter today. With a second voter, including
+during a joint membership change, the supervisor refuses every launch with
+`host_executor_requires_single_control_voter` before it contacts control,
+and control answers `unavailable` to a first-placement challenge. This
+follows the lead's restrictive reading of A4 and Fencing. A dedicated node
+can also hold the VM role. Container executions always use the container
+admission binding. Shared nodes need a separate organisation runtime VM.
 
 Run the supervisor as a separate service, outside both the daemon's lifetime
 and the workload cgroup. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
@@ -273,6 +277,7 @@ canaverald host-executor --state-dir /var/lib/canaveral/node \
 | `range` with `base`, `prefix` and `project_prefix`, plus `ip`, `nft`, `nsenter`, `conntrack` | Reserved RFC1918 range and verified networking tools, in the managed network namespace | `host_executor_network_engine_unavailable` or `host_executor_network_tool_unverified` |
 | Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
 | Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
+| Control membership | Exactly one control voter in the verified checkpoint | `host_executor_requires_single_control_voter` |
 
 Every tool entry has a `path` and a hexadecimal `sha256`. The current native
 adapter needs root-owned trusted paths, namespace mount administration and
@@ -298,7 +303,21 @@ An enrolled host supervises up to eight executions concurrently. Each uses
 its own binding and watchdog. The container and network journals serialize
 native mutations. A signed renewal first advances the watchdog, then
 replaces the exact attachment's kernel deadline after checking its previous
-live deadline and committed fence floor. An unconfirmed extension is fenced.
+live deadline and committed fence floor. Fencing one execution holds the
+shared project network until that execution's cleanup applies the fence
+locally. Another execution whose extension is refused as held or stale keeps
+its installed deadline and retries while that deadline has at least four
+seconds left. Any other unconfirmed extension, or one without that margin,
+ends the execution and is fenced. The worker rewrites the `Started` receipt
+before each control call so it stays current for the call's bound, never past
+the lease or the installed attachment deadline.
+When a running execution loses its authority, the worker logs a warning and
+records the condition in its local receipt: `host_executor_lease_expired`,
+`host_executor_attachment_cutoff_reached`,
+`host_executor_attachment_renewal_unconfirmed`,
+`host_executor_assignment_fenced` or `host_executor_boot_clock_unavailable`.
+Cleanup keeps that condition. Control still observes `unknown`. A renewal
+the supervisor refuses logs `host_executor_renewal_refused`.
 If the supervisor refuses to record a renewal request, the worker logs
 `host_executor_renewal_recording_failed` and records that condition and the
 cumulative count in `<permit>-renewal-status.json` in the private queue.

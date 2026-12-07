@@ -31,6 +31,33 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::executor::tests::retired_queue_row_cleanup_resumes_and_preserves_a_namespace_pin
   - capabilities:
+      - feature:host-executor-fence-held-renewal-retry
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::liveness::tests::held_or_stale_renewal_retries_only_while_the_installed_margin_remains
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::another_executions_fence_holds_renewal_only_until_its_local_fence
+  - capabilities:
+      - feature:host-executor-started-receipt-covers-blocking-calls
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::liveness::tests::started_receipt_covers_blocking_calls_but_never_the_lease_or_cutoff
+  - capabilities:
+      - feature:host-executor-named-authority-loss
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::authority_loss_is_named_in_the_receipt_and_survives_cleanup
+  - capabilities:
+      - feature:host-executor-single-control-voter-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::a_second_control_voter_is_refused_by_name_before_contact
+  - capabilities:
       - network-effect:RenewDeadline
       - feature:project-network-exact-deadline-renewal
       - feature:project-network-stale-dns-distinct-from-empty
