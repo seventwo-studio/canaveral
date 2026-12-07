@@ -691,6 +691,10 @@ async fn same_term_retry_over_mtls_survives_queue_cancellation_and_reply_loss() 
     })
     .await;
     let heartbeat = heartbeat_for(fixture.subject, &fixture.checkpoint);
+    assert_eq!(
+        (heartbeat.policy.roster.term, heartbeat.policy.roster.index),
+        (0, 0)
+    );
     admit_heartbeat(&fixture.store, fixture.subject, heartbeat).await;
     let RenewalFixture {
         directory,

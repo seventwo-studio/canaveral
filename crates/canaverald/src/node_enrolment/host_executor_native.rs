@@ -806,10 +806,16 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await
     .expect("boot clock did not pass the first installed attachment cutoff");
-    assert!(matches!(
-        queue.observe(&dispatch).await,
-        RemoteResult::Started | RemoteResult::Probe { .. }
-    ));
+    let now = queue.sample().unwrap().1;
+    let observed = queue.observe(&dispatch).await;
+    println!(
+        "server observe past first attachment cutoff: now_ns={} first_cutoff_ms={initial_cutoff} result={observed:?}",
+        now.0
+    );
+    assert!(
+        matches!(observed, RemoteResult::Started | RemoteResult::Probe { .. }),
+        "expected the same server to be running past its first attachment cutoff"
+    );
     println!("server remained attached beyond its first certified horizon");
 
     let cgroup = server_cgroup(&root);

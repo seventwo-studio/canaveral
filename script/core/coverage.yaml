@@ -3469,6 +3469,14 @@ coverage:
       - job: core/host-supervisor
         tests: [supervision::renewal_tests::renewal_retries_and_reordered_grants_follow_send_time_maximum]
   - capabilities:
+      - feature:lease-node-renewal-under-bootstrap-roster
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::bootstrap_roster_renews_with_a_signed_nonzero_term]
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::same_term_retry_over_mtls_survives_queue_cancellation_and_reply_loss
+  - capabilities:
       - supervisor-outcome:RenewalRefused
       - supervisor-outcome:WrongExecution
       - supervisor-outcome:WrongRenewalPolicy
@@ -5005,6 +5013,7 @@ coverage:
       - feature:project-network-attached-namespace-loopback
       - feature:project-network-linux-verified-teardown
       - feature:project-network-linux-kernel-deadline
+      - feature:project-network-linux-renewed-packet-deadline
     checks:
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]

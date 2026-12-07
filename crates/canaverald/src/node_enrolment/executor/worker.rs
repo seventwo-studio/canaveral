@@ -966,6 +966,12 @@ impl Host {
                 Ordering::Relaxed,
             );
         }
+        tracing::debug!(
+            permit = work.permit.id,
+            lease_due_ns = deadline.due.0,
+            attachment_due_ms = installed.millis.get(),
+            "installed first certified project attachment deadline"
+        );
         cut.attachment = Some(handle);
         save(cut_file, cut, true)?;
         self.refresh_floor(vec![intent.generation])?;
@@ -1016,11 +1022,19 @@ impl Host {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            let report = binding.dispatch(ss::Event::Tick).report;
+            let tick = binding.dispatch(ss::Event::Tick);
+            let report = tick.report;
             let Some(armed) = report
                 .armed
                 .filter(|_| report.inventory.state == VmState::Running)
             else {
+                tracing::debug!(
+                    permit = work.permit.id,
+                    outcome = ?tick.outcome,
+                    inventory = ?report.inventory.state,
+                    attachment_due_ms = installed.millis.get(),
+                    "worker lost its running lease"
+                );
                 return Ok(());
             };
             let certified = attachment_deadline(report.origin.boot, armed.due)?;
@@ -1029,19 +1043,40 @@ impl Host {
                 let Networks {
                     controller, floors, ..
                 } = &mut *managed;
-                if controller
-                    .renew_deadline(handle, installed, certified, floors)
-                    .map_err(engine_unavailable)?
-                    != network::Outcome::Updated
-                {
+                let result = controller.renew_deadline(handle, installed, certified, floors);
+                let after = if matches!(result, Ok(network::Outcome::Updated)) {
+                    Some(certified.millis.get())
+                } else {
+                    None
+                };
+                tracing::debug!(
+                    permit = work.permit.id,
+                    lease_due_ns = armed.due.0,
+                    previous_attachment_due_ms = installed.millis.get(),
+                    requested_attachment_due_ms = certified.millis.get(),
+                    installed_attachment_due_ms = after,
+                    ?result,
+                    "project attachment renewal"
+                );
+                if after.is_none() {
                     return Err(local("host_executor_attachment_renewal_unconfirmed"));
                 }
                 installed = certified;
             }
             let cutoff = Instant(installed.millis.get() * 1_000_000);
-            let Some((_, now)) = self.queue.sample().filter(|(_, now)| *now < cutoff) else {
+            let Some((_, now)) = self.queue.sample() else {
                 return Ok(());
             };
+            if now >= cutoff {
+                tracing::debug!(
+                    permit = work.permit.id,
+                    lease_due_ns = armed.due.0,
+                    attachment_due_ms = installed.millis.get(),
+                    now_ns = now.0,
+                    "worker reached its attachment cutoff"
+                );
+                return Ok(());
+            }
             self.write_receipt(
                 intent,
                 report.origin.boot,
@@ -1073,17 +1108,33 @@ impl Host {
                 }
                 let member = self.member()?;
                 let (_, key) = member.local_identity()?;
-                if let Ok(heartbeat) = binding.renewal_client().record_request(None) {
-                    let response = self.io.block_on(member::submit_heartbeat(
-                        &member,
-                        &key,
-                        heartbeat,
-                        self.queue.clock.as_deref(),
-                        &mut renew,
-                    ));
-                    if let Some(response) = response.as_ref() {
-                        binding.dispatch(ss::Event::Renewal(response));
+                match binding.renewal_client().record_request(None) {
+                    Ok(heartbeat) => {
+                        let response = self.io.block_on(member::submit_heartbeat(
+                            &member,
+                            &key,
+                            heartbeat,
+                            self.queue.clock.as_deref(),
+                            &mut renew,
+                        ));
+                        if let Some(response) = response.as_ref() {
+                            let renewed = binding.dispatch(ss::Event::Renewal(response));
+                            tracing::debug!(
+                                permit = work.permit.id,
+                                challenge = heartbeat.request.challenge,
+                                lease_due_before_ns = armed.due.0,
+                                lease_due_after_ns = renewed.report.armed.map(|lease| lease.due.0),
+                                outcome = ?renewed.outcome,
+                                "supervisor processed lease renewal"
+                            );
+                        }
                     }
+                    Err(outcome) => tracing::debug!(
+                        permit = work.permit.id,
+                        ?outcome,
+                        lease_due_ns = armed.due.0,
+                        "supervisor could not record lease renewal request"
+                    ),
                 }
                 next = std::time::Instant::now() + Duration::from_secs(4);
             }

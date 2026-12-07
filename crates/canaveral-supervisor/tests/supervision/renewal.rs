@@ -1151,6 +1151,57 @@ fn generated_renewal_schedules_match_receive_in_the_model() {
 }
 
 #[test]
+fn bootstrap_roster_renews_with_a_signed_nonzero_term() {
+    let vm = TestVm::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = FileStore::new(dir.path().join("authority"));
+    let mut control = ScriptedControl::new();
+    control.roster.id = LogId {
+        term: 0,
+        index: 0,
+        leader: Uuid::nil(),
+    };
+    store
+        .provision(
+            first_placement(TARGET)
+                .with_renewal_configuration(control.configuration())
+                .unwrap(),
+        )
+        .unwrap();
+    let mut runner = open(
+        &vm,
+        &mut store,
+        origin(8, 0).boot,
+        limits(),
+        true,
+        true,
+        std::time::Duration::from_secs(2),
+    );
+    launch(&mut runner, POLICY.duration.0);
+    runner
+        .apply_renewal_configuration(Some(control.configuration()))
+        .unwrap();
+    let initial_due = runner.report().armed.unwrap().due;
+    vm.advance(SECOND);
+    let request = runner.renewal_client().record_request(None).unwrap();
+    assert_eq!(request.policy.roster, control.roster.id);
+    assert_eq!(
+        control.verify(Message::Grant(grant(request, 0))),
+        Err(WireError::InvalidTerm)
+    );
+    let renewed = runner.dispatch(Event::Renewal(&control.grant(request, 1)));
+    assert_eq!(
+        renewed.report.armed.unwrap().due,
+        Instant(initial_due.0 + SECOND)
+    );
+    vm.advance(initial_due.0 - SECOND);
+    assert_eq!(
+        runner.dispatch(Event::Tick).report.inventory.state,
+        VmState::Running
+    );
+}
+
+#[test]
 fn file_journal_and_term_floor_are_durable_before_exposure() {
     use std::time::Duration;
 

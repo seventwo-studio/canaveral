@@ -175,6 +175,16 @@ impl Queue {
             {
                 RemoteResult::Started
             }
+            RemoteResult::Started => {
+                tracing::debug!(
+                    permit = dispatch.work.permit.id,
+                    receipt_due_ns = receipt.valid_through.0,
+                    observed_ns = clock.map(|(_, now)| now.0),
+                    same_boot = clock.is_some_and(|(boot, _)| boot == receipt.boot),
+                    "running execution receipt is no longer usable"
+                );
+                RemoteResult::Unknown
+            }
             RemoteResult::Refused { .. } | RemoteResult::Exited { .. } => receipt.result,
             _ => RemoteResult::Unknown,
         }

@@ -731,12 +731,32 @@ mod linux {
         let timed = Guest::new("fixture-timed");
         let mut spec = attachment(a, 14, "timed", Egress::None);
         let clock = lab.driver.clock().unwrap();
-        spec.deadline = Some(Deadline {
+        let initial = Deadline {
             millis: n(clock.millis.get() + 8_000),
             ..clock
-        });
+        };
+        spec.deadline = Some(initial);
         let (timed_handle, timed_addr) = lab.attach(spec, &timed);
         assert!(client.ping(timed_addr));
+        let renewed = Deadline {
+            millis: n(initial.millis.get() + 6_000),
+            ..initial
+        };
+        assert_eq!(
+            lab.driver
+                .renew_deadline(timed_handle, initial, renewed, &lab.floors)
+                .unwrap(),
+            Outcome::Updated
+        );
+        let now = lab.driver.clock().unwrap();
+        std::thread::sleep(Duration::from_millis(
+            initial.millis.get().saturating_sub(now.millis.get()) + 100,
+        ));
+        assert!(lab.driver.clock().unwrap().millis > initial.millis);
+        assert!(
+            client.ping(timed_addr),
+            "renewed nft rules must forward past the first cutoff"
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         while client.ping(timed_addr) {
             assert!(Instant::now() < deadline, "timed endpoint kept forwarding");
