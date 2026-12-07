@@ -298,6 +298,12 @@ impl Linux {
 
     fn bridge(&self, names: &Names, links: &[Link]) -> Result<bool, Error> {
         let Some(link) = links.iter().find(|link| link.ifname == names.bridge) else {
+            if links
+                .iter()
+                .any(|link| link.ifalias.as_deref() == Some(&names.label))
+            {
+                return Err(Error::Engine);
+            }
             return Ok(false);
         };
         if link.ifalias.as_deref() != Some(&names.label)
@@ -386,30 +392,34 @@ impl Linux {
 
     fn rules(&self, names: &Names, inventory: &Inventory) -> Result<(), Error> {
         let tables = self.tables(names)?;
-        if tables.len() == 1 {
-            return Err(Error::Engine);
-        }
+
         let ports: Vec<_> = inventory
             .endpoints
             .iter()
             .map(|endpoint| names.port(endpoint))
             .collect();
         let signature = self.signature(names, inventory)?;
-        let content = Filter {
-            name: &names.bridge,
-            owner: &signature,
-            subnet: inventory.subnet,
-            uplink: self.config.uplink.as_deref().unwrap_or("cnv-no-uplink"),
-            denied: &self.config.denied,
-            dns_port: self.config.dns_port,
-            ports: &ports,
-            now: self.now()?,
-            wall: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| Error::Engine)?
-                .as_secs(),
+        let mut content = String::new();
+        for family in tables.keys() {
+            content.push_str(&format!("delete table {family} {}\n", names.bridge));
         }
-        .render(!tables.is_empty());
+        content.push_str(
+            &Filter {
+                name: &names.bridge,
+                owner: &signature,
+                subnet: inventory.subnet,
+                uplink: self.config.uplink.as_deref().unwrap_or("cnv-no-uplink"),
+                denied: &self.config.denied,
+                dns_port: self.config.dns_port,
+                ports: &ports,
+                now: self.now()?,
+                wall: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| Error::Engine)?
+                    .as_secs(),
+            }
+            .render(false),
+        );
         self.config
             .nft
             .run(&["-f", "-"], Some(content.as_bytes()))?;
@@ -454,12 +464,13 @@ impl Linux {
             "add",
             "name",
             bridge,
+            "alias",
+            &names.label,
             "type",
             "bridge",
             "stp_state",
             "0",
         ])?;
-        self.ip(&["link", "set", "dev", bridge, "alias", &names.label])?;
         self.ip(&[
             "-4",
             "addr",
@@ -481,39 +492,31 @@ impl Linux {
         endpoint: &Endpoint,
         target: &NetNamespace,
     ) -> Result<(), Error> {
-        if endpoint.spec.egress == Egress::Outbound && self.config.uplink.is_none() {
-            return Err(Error::Engine);
-        }
-        if endpoint.spec.deadline.is_some_and(|deadline| {
-            self.now().map_or(true, |now| {
-                !deadline.valid_at(now)
-                    || deadline.millis.get().saturating_sub(now.millis.get()) < 4_000
-            })
-        }) {
-            return Err(Error::Engine);
-        }
+        // Recheck after journalling. A target can change or run out of time
+        // between planning and dispatch; recovery can prove the intent absent.
+        self.admit(&endpoint.spec, target)
+            .map_err(|_| Error::Engine)?;
         let port = names.port(endpoint);
         let peer = format!("vp{}", &port.name[2..]);
         let links = self.links()?;
-        let guest = self.guest(target, &["-j", "link", "show"])?;
-        let guest: Vec<Link> = serde_json::from_slice(&guest).map_err(|_| Error::Engine)?;
         if links
             .iter()
             .any(|link| link.ifname == port.name || link.ifname == peer)
-            || guest.iter().any(|link| link.ifname != "lo")
         {
             return Err(Error::Engine);
         }
         self.ip(&[
-            "link", "add", "name", &port.name, "type", "veth", "peer", "name", &peer,
-        ])?;
-        self.ip(&[
             "link",
-            "set",
-            "dev",
+            "add",
+            "name",
             &port.name,
             "alias",
             &names.port_label(&port),
+            "type",
+            "veth",
+            "peer",
+            "name",
+            &peer,
         ])?;
         self.ip(&[
             "link",
@@ -549,6 +552,60 @@ impl Linux {
         }
         self.rules(names, after)?;
         self.ip(&["link", "set", "dev", &port.name, "up"])?;
+        Ok(())
+    }
+
+    fn remove_bridge(&mut self, names: &Names) -> Result<(), Error> {
+        let links = self.links()?;
+        if links
+            .iter()
+            .any(|link| link.master.as_deref() == Some(&names.bridge))
+        {
+            return Err(Error::Engine);
+        }
+        let tables = self.tables(names)?;
+        if self.bridge(names, &links)? {
+            self.ip(&["link", "delete", "dev", &names.bridge])?;
+        }
+        let mut commands = String::new();
+        for family in tables.keys() {
+            commands.push_str(&format!("delete table {family} {}\n", names.bridge));
+        }
+        if !commands.is_empty() {
+            self.config
+                .nft
+                .run(&["-f", "-"], Some(commands.as_bytes()))?;
+        }
+        Ok(())
+    }
+
+    fn remove_partial_port(&self, names: &Names, endpoint: &Endpoint) -> Result<(), Error> {
+        let port = names.port(endpoint);
+        let label = names.port_label(&port);
+        let links = self.links()?;
+        if let Some(link) = links.iter().find(|link| link.ifname == port.name) {
+            if link.ifalias.as_deref() != Some(&label)
+                || link
+                    .linkinfo
+                    .as_ref()
+                    .is_none_or(|kind| kind.info_kind != "veth")
+                || link
+                    .master
+                    .as_ref()
+                    .is_some_and(|master| *master != names.bridge)
+            {
+                return Err(Error::Engine);
+            }
+            self.ip(&["link", "delete", "dev", &port.name])?;
+        }
+        let peer = format!("vp{}", &port.name[2..]);
+        if self.links()?.iter().any(|link| {
+            link.ifname == port.name
+                || link.ifname == peer
+                || link.ifalias.as_deref() == Some(&label)
+        }) {
+            return Err(Error::Engine);
+        }
         Ok(())
     }
 
@@ -599,6 +656,27 @@ impl Engine for Linux {
         })
     }
 
+    fn admit(&self, spec: &AttachmentSpec, target: &NetNamespace) -> Result<(), Refusal> {
+        if spec.egress == Egress::Outbound && self.config.uplink.is_none() {
+            return Err(Refusal::InvalidTarget);
+        }
+        if let Some(deadline) = spec.deadline {
+            let now = self.now().map_err(|_| Refusal::InvalidTarget)?;
+            if !deadline.valid_at(now) || deadline.millis.get() - now.millis.get() < 4_000 {
+                return Err(Refusal::Expired);
+            }
+        }
+        let guest = self
+            .guest(target, &["-j", "link", "show"])
+            .map_err(|_| Refusal::InvalidTarget)?;
+        let guest: Vec<Link> =
+            serde_json::from_slice(&guest).map_err(|_| Refusal::InvalidTarget)?;
+        if guest.iter().any(|link| link.ifname != "lo") {
+            return Err(Refusal::InvalidTarget);
+        }
+        Ok(())
+    }
+
     fn apply(
         &mut self,
         root: Uuid,
@@ -608,7 +686,9 @@ impl Engine for Linux {
         target: Option<&NetNamespace>,
     ) -> Result<Confirmation, Error> {
         let names = Names::new(root, after.network);
-        if let Some(before) = before {
+        if let Some(before) =
+            before.filter(|_| matches!(effect, Effect::Attach(..) | Effect::Ready(..)))
+        {
             if !self.verified(&names, before)? {
                 return Ok(Confirmation::Unknown);
             }
@@ -623,41 +703,39 @@ impl Engine for Linux {
                 self.add_port(&names, after, endpoint, target)?;
             }
             Effect::Ready(..) => {}
-            Effect::Fence(..) => self.rules(&names, after)?,
+            Effect::Fence(..) => {
+                if self.bridge(&names, &self.links()?)? {
+                    let links = self.links()?;
+                    let mut restricted = after.clone();
+                    restricted.endpoints.retain(|endpoint| {
+                        matches!(self.port(&names, &names.port(endpoint), &links), Ok(true))
+                    });
+                    self.rules(&names, &restricted)?;
+                }
+                // A fence is independent of unrelated missing ports. Do not
+                // require the whole inventory to be present to tighten policy.
+                return Ok(Confirmation::Confirmed);
+            }
             Effect::Detach(endpoint) => {
                 let port = names.port(endpoint);
-                self.rules(&names, after)?;
-                if !self.port(&names, &port, &self.links()?)? {
-                    return Err(Error::Engine);
+                let links = self.links()?;
+                if !self.bridge(&names, &links)? {
+                    return Ok(Confirmation::Unknown);
                 }
-                self.ip(&["link", "delete", "dev", &port.name])?;
+                for other in &after.endpoints {
+                    self.port(&names, &names.port(other), &links)?;
+                }
+                self.port(&names, &port, &links)?;
+                self.rules(&names, after)?;
                 if self.port(&names, &port, &self.links()?)? {
-                    return Err(Error::Engine);
+                    self.ip(&["link", "delete", "dev", &port.name])?;
                 }
             }
             Effect::Remove(..) => {
-                if !after.endpoints.is_empty() || !self.bridge(&names, &self.links()?)? {
+                if !after.endpoints.is_empty() {
                     return Err(Error::Engine);
                 }
-                self.ip(&["link", "delete", "dev", &names.bridge])?;
-                if self.bridge(&names, &self.links()?)? || self.tables(&names)?.len() != 2 {
-                    return Err(Error::Engine);
-                }
-                self.config.nft.run(
-                    &["-f", "-"],
-                    Some(
-                        format!(
-                            "delete table bridge {}\ndelete table inet {}\n",
-                            names.bridge, names.bridge,
-                        )
-                        .as_bytes(),
-                    ),
-                )?;
-                if !self.tables(&names)?.is_empty() {
-                    return Err(Error::Engine);
-                }
-                self.resolvers.remove(&after.network);
-                return Ok(Confirmation::Confirmed);
+                self.remove_bridge(&names)?;
             }
         }
         self.confirm(root, effect, after)
@@ -683,16 +761,60 @@ impl Engine for Linux {
             self.resolvers.remove(&after.network);
             return Ok(Confirmation::Confirmed);
         }
+        if let Effect::Detach(endpoint) = effect {
+            let links = self.links()?;
+            if !self.bridge(&names, &links)?
+                || !self.rules_match(&names, after)?
+                || self.port(&names, &names.port(endpoint), &links)?
+            {
+                return Ok(Confirmation::Unknown);
+            }
+            return Ok(Confirmation::Confirmed);
+        }
         if !self.verified(&names, after)? {
             return Ok(Confirmation::Unknown);
         }
-        if let Effect::Detach(endpoint) = effect {
-            if self.port(&names, &names.port(endpoint), &self.links()?)? {
-                return Ok(Confirmation::Unknown);
-            }
-        }
         self.bind_resolver(after)?;
         Ok(Confirmation::Confirmed)
+    }
+
+    fn recover(
+        &mut self,
+        root: Uuid,
+        effect: &Effect,
+        before: Option<&Inventory>,
+        after: &Inventory,
+    ) -> Result<Confirmation, Error> {
+        if matches!(
+            self.confirm(root, effect, after),
+            Ok(Confirmation::Confirmed)
+        ) {
+            return Ok(Confirmation::Confirmed);
+        }
+        let names = Names::new(root, after.network);
+        match effect {
+            Effect::Ensure(..) => {
+                self.remove_bridge(&names)?;
+                self.resolvers.remove(&after.network);
+                self.apply(root, effect, before, after, None)
+            }
+            Effect::Attach(endpoint, ..) => {
+                let before = before.ok_or(Error::Engine)?;
+                let links = self.links()?;
+                if !self.bridge(&names, &links)? || self.tables(&names)?.is_empty() {
+                    return Ok(Confirmation::Unknown);
+                }
+                self.remove_partial_port(&names, endpoint)?;
+                self.rules(&names, before)?;
+                if self.verified(&names, before)? {
+                    self.bind_resolver(before)?;
+                    Ok(Confirmation::Absent)
+                } else {
+                    Ok(Confirmation::Unknown)
+                }
+            }
+            _ => self.apply(root, effect, before, after, None),
+        }
     }
 
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
@@ -741,11 +863,12 @@ impl ProjectNetworks<Linux> {
             listener.queries += 1;
             let socket = listener.socket.try_clone()?;
             if self.journal.healthy().is_err()
+                || self.state.pending.contains_key(&network.project)
                 || self
                     .state
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.committed.network == network)
+                    .fences
+                    .values()
+                    .any(|(subject, _)| *subject == network)
             {
                 continue;
             }

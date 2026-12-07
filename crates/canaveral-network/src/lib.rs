@@ -313,6 +313,7 @@ pub enum Effect {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Confirmation {
     Confirmed,
+    Absent,
     Unknown,
 }
 
@@ -321,6 +322,7 @@ pub trait Engine {
     type Target;
     fn target_identity(&self, target: &Self::Target) -> Result<TargetIdentity, Error>;
     fn now(&self) -> Result<Deadline, Error>;
+    fn admit(&self, spec: &AttachmentSpec, target: &Self::Target) -> Result<(), Refusal>;
     fn apply(
         &mut self,
         root: Uuid,
@@ -333,6 +335,15 @@ pub trait Engine {
         &mut self,
         root: Uuid,
         effect: &Effect,
+        after: &Inventory,
+    ) -> Result<Confirmation, Error>;
+    /// Resolve a persisted intent without a live attachment target.
+    /// Absent certifies that the old inventory is intact and no owned effect remains.
+    fn recover(
+        &mut self,
+        root: Uuid,
+        effect: &Effect,
+        before: Option<&Inventory>,
         after: &Inventory,
     ) -> Result<Confirmation, Error>;
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error>;
@@ -387,6 +398,17 @@ impl AuthorityFloors {
 }
 
 impl Project {
+    fn apply_fence(&mut self, assignment: AssignmentId) {
+        self.fenced.insert(assignment);
+        for endpoint in self
+            .endpoints
+            .values_mut()
+            .filter(|endpoint| endpoint.spec.assignment == assignment)
+        {
+            endpoint.state = EndpointState::Fenced;
+        }
+    }
+
     fn installed(&self) -> Inventory {
         Inventory {
             network: self.network,
@@ -447,7 +469,8 @@ struct State {
     projects: BTreeMap<ProjectId, Project>,
     receipts: BTreeMap<OperationId, Receipt>,
     floor: Option<OperationId>,
-    pending: Option<Pending>,
+    pending: BTreeMap<ProjectId, Pending>,
+    fences: BTreeMap<OperationId, (Network, AssignmentId)>,
 }
 
 const MAX_PROJECTS: usize = 64;
@@ -482,7 +505,8 @@ impl<E: Engine> ProjectNetworks<E> {
                 projects: BTreeMap::new(),
                 receipts: BTreeMap::new(),
                 floor: None,
-                pending: None,
+                pending: BTreeMap::new(),
+                fences: BTreeMap::new(),
             },
         )?;
         if state.range != range {
@@ -496,6 +520,7 @@ impl<E: Engine> ProjectNetworks<E> {
             authority_held: false,
         };
         controller.refresh(floors)?;
+        controller.reconcile()?;
         for project in controller
             .state
             .projects
@@ -561,8 +586,9 @@ impl<E: Engine> ProjectNetworks<E> {
                 || self
                     .state
                     .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.id <= through)
+                    .values()
+                    .any(|pending| pending.id <= through)
+                || self.state.fences.keys().any(|id| *id <= through)
             {
                 return if self.state.receipts.len() >= MAX_RECEIPTS + RESERVED_REFUSALS {
                     Err(Error::ReceiptCapacity)
@@ -586,7 +612,7 @@ impl<E: Engine> ProjectNetworks<E> {
             }
             return self.record(id, fingerprint, Outcome::Sealed);
         }
-        if self.state.receipts.len() >= MAX_RECEIPTS {
+        if self.state.receipts.len() >= MAX_RECEIPTS && !matches!(command, Command::Fence(..)) {
             return self.record(id, fingerprint, Outcome::Refused(Refusal::Capacity));
         }
         let now = self.engine.now()?;
@@ -603,11 +629,12 @@ impl<E: Engine> ProjectNetworks<E> {
                 if project.removed || only.is_some_and(|network| network != project.network) {
                     continue;
                 }
-                let pending = self
-                    .state
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.committed.network == project.network);
+                let pending = self.state.pending.contains_key(&project.network.project)
+                    || self
+                        .state
+                        .fences
+                        .values()
+                        .any(|(network, _)| *network == project.network);
                 project.held = pending
                     || !matches!(
                         self.engine.audit(self.state.root, &project.installed()),
@@ -615,7 +642,7 @@ impl<E: Engine> ProjectNetworks<E> {
                     );
                 inventories.push(project.inventory(now));
             }
-            if let Some(pending) = &self.state.pending {
+            for pending in self.state.pending.values() {
                 if self
                     .state
                     .projects
@@ -632,27 +659,40 @@ impl<E: Engine> ProjectNetworks<E> {
             }
             return self.record(id, fingerprint, Outcome::Observed(inventories));
         }
-        if self.state.pending.is_some() {
+        if let Command::Fence(network, assignment) = command {
+            return self.fence(id, fingerprint, network, assignment);
+        }
+        let project_id = match &command {
+            Command::Attach(spec) => spec.network.project,
+            Command::Ready(handle, _) | Command::Detach(handle, _) => handle.network.project,
+            Command::Ensure(network) | Command::Remove(network) => network.project,
+            _ => unreachable!("commands without a project handled above"),
+        };
+        if self.state.pending.contains_key(&project_id)
+            || self
+                .state
+                .fences
+                .values()
+                .any(|(network, _)| network.project == project_id)
+        {
             return self.record(id, fingerprint, Outcome::Refused(Refusal::Held));
         }
-        let planned = self.plan(&command, identity, now);
+        let planned = self.plan(&command, identity, target, now);
         let (effect, committed, success) = match planned {
             Ok(planned) => planned,
             Err(refusal) => return self.record(id, fingerprint, Outcome::Refused(refusal)),
         };
-        let before = self
-            .state
-            .projects
-            .get(&committed.network.project)
-            .filter(|project| !project.removed)
-            .map(Project::installed);
+        let before = self.before(project_id);
         let after = committed.installed();
-        self.state.pending = Some(Pending {
-            id,
-            effect: effect.clone(),
-            committed,
-            success,
-        });
+        self.state.pending.insert(
+            project_id,
+            Pending {
+                id,
+                effect: effect.clone(),
+                committed,
+                success,
+            },
+        );
         self.record(id, fingerprint, Outcome::Refused(Refusal::Held))?;
         self.journal.dispatch()?;
         if !matches!(
@@ -662,7 +702,15 @@ impl<E: Engine> ProjectNetworks<E> {
         ) {
             return Ok(Outcome::Refused(Refusal::Held));
         }
-        self.complete()
+        self.complete(project_id)
+    }
+
+    fn before(&self, project: ProjectId) -> Option<Inventory> {
+        self.state
+            .projects
+            .get(&project)
+            .filter(|project| !project.removed)
+            .map(Project::installed)
     }
 
     /// Scoped, ready addresses for the local resolver. Expiry is evaluated at
@@ -676,11 +724,12 @@ impl<E: Engine> ProjectNetworks<E> {
             || project.network != network
             || project.removed
             || project.held
+            || self.state.pending.contains_key(&network.project)
             || self
                 .state
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.committed.network == network)
+                .fences
+                .values()
+                .any(|(subject, _)| *subject == network)
         {
             return Vec::new();
         }
@@ -722,7 +771,7 @@ impl<E: Engine> ProjectNetworks<E> {
                         .keys()
                         .any(|id| self.floors.retired_attachments.contains(id))
             })
-            || self.state.pending.as_ref().is_some_and(|pending| {
+            || self.state.pending.values().any(|pending| {
                 !pending.committed.removed
                     && (!self.current(pending.committed.network)
                         || pending
@@ -764,27 +813,184 @@ impl<E: Engine> ProjectNetworks<E> {
         Ok(outcome)
     }
 
+    fn fence(
+        &mut self,
+        id: OperationId,
+        fingerprint: [u8; 32],
+        network: Network,
+        assignment: AssignmentId,
+    ) -> Result<Outcome, Error> {
+        let project = self
+            .state
+            .projects
+            .get(&network.project)
+            .filter(|project| !project.removed && project.network == network)
+            .or_else(|| {
+                self.state
+                    .pending
+                    .get(&network.project)
+                    .filter(|pending| {
+                        pending.committed.network == network && !pending.committed.removed
+                    })
+                    .map(|pending| &pending.committed)
+            });
+        let Some(project) = project else {
+            return self.record(id, fingerprint, Outcome::Refused(Refusal::Stale));
+        };
+        let requested: BTreeSet<_> = self
+            .state
+            .fences
+            .values()
+            .filter(|(subject, _)| *subject == network)
+            .map(|(_, assignment)| *assignment)
+            .collect();
+        if project.fenced.union(&requested).count() >= MAX_FENCED
+            && !project.fenced.contains(&assignment)
+            && !requested.contains(&assignment)
+        {
+            return self.record(id, fingerprint, Outcome::Refused(Refusal::Capacity));
+        }
+        self.state.fences.insert(id, (network, assignment));
+        self.record(id, fingerprint, Outcome::Refused(Refusal::Held))?;
+        self.journal.dispatch()?;
+        self.apply_fence(id)?;
+        Ok(self.state.receipts[&id].outcome.clone())
+    }
+
+    fn apply_fence(&mut self, id: OperationId) -> Result<(), Error> {
+        let (network, assignment) = self.state.fences[&id];
+        let pending = self.state.pending.get(&network.project);
+        let before = self
+            .before(network.project)
+            .or_else(|| pending.map(|pending| pending.committed.installed()))
+            .ok_or(Error::Journal)?;
+        let mut restricted = before.clone();
+        let requests: Vec<_> = self
+            .state
+            .fences
+            .iter()
+            .filter(|(_, (subject, _))| *subject == network)
+            .map(|(id, (_, assignment))| (*id, *assignment))
+            .collect();
+        let assignments: BTreeSet<_> = requests.iter().map(|(_, assignment)| *assignment).collect();
+        // Keep only ports authorised in both possible inventories. In particular,
+        // fencing cannot enable an unfinished attach or revive a pending detach.
+        restricted.endpoints.retain(|endpoint| {
+            pending.is_none_or(|pending| {
+                pending
+                    .committed
+                    .endpoints
+                    .contains_key(&endpoint.spec.attachment)
+            })
+        });
+        for endpoint in &mut restricted.endpoints {
+            if assignments.contains(&endpoint.spec.assignment) {
+                endpoint.state = EndpointState::Fenced;
+            }
+        }
+        let affected = restricted
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.spec.assignment == assignment)
+            .cloned()
+            .collect();
+        let effect = Effect::Fence(network, assignment, affected);
+        if matches!(
+            self.engine
+                .apply(self.state.root, &effect, Some(&before), &restricted, None),
+            Ok(Confirmation::Confirmed)
+        ) {
+            for (id, assignment) in requests {
+                if let Some(project) = self
+                    .state
+                    .projects
+                    .get_mut(&network.project)
+                    .filter(|project| project.network == network)
+                {
+                    project.apply_fence(assignment);
+                }
+                if let Some(pending) = self.state.pending.get_mut(&network.project) {
+                    pending.committed.apply_fence(assignment);
+                }
+                self.state.fences.remove(&id);
+                self.state
+                    .receipts
+                    .get_mut(&id)
+                    .ok_or(Error::Journal)?
+                    .outcome = Outcome::Fenced;
+            }
+            if let Some(project) = self
+                .state
+                .projects
+                .get_mut(&network.project)
+                .filter(|project| !project.removed && project.network == network)
+            {
+                project.held = self.state.pending.contains_key(&network.project)
+                    || !matches!(
+                        self.engine.audit(self.state.root, &project.installed()),
+                        Ok(Confirmation::Confirmed)
+                    );
+            }
+            self.journal.save(&self.state)?;
+        }
+        Ok(())
+    }
+
     fn reconcile(&mut self) -> Result<(), Error> {
-        if let Some(pending) = &self.state.pending {
-            if matches!(
-                self.engine.confirm(
-                    self.state.root,
-                    &pending.effect,
-                    &pending.committed.installed()
-                ),
-                Ok(Confirmation::Confirmed)
-            ) {
-                self.complete()?;
+        let mut seen = BTreeSet::new();
+        for (id, (network, _)) in self.state.fences.clone() {
+            if seen.insert(network) {
+                self.apply_fence(id)?;
+            }
+        }
+        for project in self.state.pending.keys().copied().collect::<Vec<_>>() {
+            if self
+                .state
+                .fences
+                .values()
+                .any(|(network, _)| network.project == project)
+            {
+                continue;
+            }
+            let pending = &self.state.pending[&project];
+            let before = self.before(project);
+            let resolution = self.engine.recover(
+                self.state.root,
+                &pending.effect,
+                before.as_ref(),
+                &pending.committed.installed(),
+            );
+            match resolution {
+                Ok(Confirmation::Confirmed) => {
+                    self.complete(project)?;
+                }
+                Ok(Confirmation::Absent) => {
+                    let pending = self.state.pending.remove(&project).ok_or(Error::Journal)?;
+                    // Attach needs a new, live namespace descriptor. The old ID
+                    // keeps its receipt and the caller can retry with a fresh ID.
+                    self.state
+                        .receipts
+                        .get_mut(&pending.id)
+                        .ok_or(Error::Journal)?
+                        .outcome = Outcome::Refused(Refusal::InvalidTarget);
+                    self.journal.save(&self.state)?;
+                }
+                Ok(Confirmation::Unknown) | Err(_) => {}
             }
         }
         Ok(())
     }
 
-    fn complete(&mut self) -> Result<Outcome, Error> {
-        let pending = self.state.pending.take().ok_or(Error::Journal)?;
-        self.state
-            .projects
-            .insert(pending.committed.network.project, pending.committed);
+    fn complete(&mut self, project: ProjectId) -> Result<Outcome, Error> {
+        let mut pending = self.state.pending.remove(&project).ok_or(Error::Journal)?;
+        if matches!(pending.effect, Effect::Detach(..)) {
+            pending.committed.held = !matches!(
+                self.engine
+                    .audit(self.state.root, &pending.committed.installed()),
+                Ok(Confirmation::Confirmed)
+            );
+        }
+        self.state.projects.insert(project, pending.committed);
         self.state
             .receipts
             .get_mut(&pending.id)
@@ -798,6 +1004,7 @@ impl<E: Engine> ProjectNetworks<E> {
         &self,
         command: &Command,
         identity: Option<TargetIdentity>,
+        target: Option<&E::Target>,
         now: Deadline,
     ) -> Result<(Effect, Project, Outcome), Refusal> {
         if let Command::Ensure(network) = command {
@@ -816,7 +1023,7 @@ impl<E: Engine> ProjectNetworks<E> {
             .filter(|project| !project.removed && project.network == network)
             .cloned()
             .ok_or(Refusal::Stale)?;
-        if project.held {
+        if project.held && !matches!(command, Command::Detach(..)) {
             return Err(Refusal::Held);
         }
         let (effect, outcome) = match command {
@@ -827,6 +1034,12 @@ impl<E: Engine> ProjectNetworks<E> {
                     .values()
                     .map(|project| project.endpoints.len())
                     .sum::<usize>()
+                    + self
+                        .state
+                        .pending
+                        .values()
+                        .filter(|pending| matches!(pending.effect, Effect::Attach(..)))
+                        .count()
                     >= MAX_ENDPOINTS
                 {
                     return Err(Refusal::Capacity);
@@ -843,13 +1056,24 @@ impl<E: Engine> ProjectNetworks<E> {
                 {
                     return Err(Refusal::Retired);
                 }
-                if self.state.projects.values().any(|other| {
-                    other.endpoints.values().any(|endpoint| {
-                        endpoint.spec.assignment == spec.assignment
-                            && (other.network != spec.network
-                                || endpoint.spec.deadline != spec.deadline)
+                if self
+                    .state
+                    .projects
+                    .values()
+                    .chain(
+                        self.state
+                            .pending
+                            .values()
+                            .map(|pending| &pending.committed),
+                    )
+                    .any(|other| {
+                        other.endpoints.values().any(|endpoint| {
+                            endpoint.spec.assignment == spec.assignment
+                                && (other.network != spec.network
+                                    || endpoint.spec.deadline != spec.deadline)
+                        })
                     })
-                }) {
+                {
                     return Err(Refusal::Conflict);
                 }
                 if spec.service == spec.replica
@@ -862,6 +1086,8 @@ impl<E: Engine> ProjectNetworks<E> {
                 {
                     return Err(Refusal::Conflict);
                 }
+                self.engine
+                    .admit(spec, target.ok_or(Refusal::InvalidTarget)?)?;
                 let address = project
                     .subnet
                     .allocate(project.endpoints.values().map(|endpoint| endpoint.address))
@@ -924,25 +1150,6 @@ impl<E: Engine> ProjectNetworks<E> {
                 project.removed = true;
                 (Effect::Remove(network, project.subnet), Outcome::Removed)
             }
-            Command::Fence(_, assignment) => {
-                if !project.fenced.contains(assignment) && project.fenced.len() >= MAX_FENCED {
-                    return Err(Refusal::Capacity);
-                }
-                project.fenced.insert(*assignment);
-                let mut endpoints = Vec::new();
-                for endpoint in project
-                    .endpoints
-                    .values_mut()
-                    .filter(|endpoint| endpoint.spec.assignment == *assignment)
-                {
-                    endpoint.state = EndpointState::Fenced;
-                    endpoints.push(endpoint.clone());
-                }
-                (
-                    Effect::Fence(network, *assignment, endpoints),
-                    Outcome::Fenced,
-                )
-            }
             _ => return Err(Refusal::Stale),
         };
         Ok((effect, project, outcome))
@@ -956,7 +1163,15 @@ impl<E: Engine> ProjectNetworks<E> {
             if !project.removed || project.network.generation >= network.generation {
                 return Err(Refusal::Stale);
             }
-        } else if self.state.projects.len() >= MAX_PROJECTS {
+        } else if self.state.projects.len()
+            + self
+                .state
+                .pending
+                .keys()
+                .filter(|id| !self.state.projects.contains_key(id))
+                .count()
+            >= MAX_PROJECTS
+        {
             return Err(Refusal::Capacity);
         }
         let subnet = self
@@ -967,6 +1182,12 @@ impl<E: Engine> ProjectNetworks<E> {
                 self.state
                     .projects
                     .values()
+                    .chain(
+                        self.state
+                            .pending
+                            .values()
+                            .map(|pending| &pending.committed),
+                    )
                     .filter(|project| !project.removed)
                     .map(|project| u32::from(project.subnet.base)),
             )

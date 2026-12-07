@@ -6,7 +6,7 @@ use std::path::Path;
 
 const WATERMARK: &str = ".network-watermark.sqlite";
 pub(crate) const CHECKPOINT: &str = ".network.sqlite";
-const FORMAT: &[u8] = b"CNVNET01";
+const FORMAT: &[u8] = b"CNVNET02";
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -258,4 +258,37 @@ fn sqlite_connections_require_durable_commits() {
             (3, 1, "delete")
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_previous_checkpoint_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let initial = State {
+        root: uuid::Uuid::new_v4(),
+        range: crate::Range {
+            base: "10.0.0.0".parse().unwrap(),
+            prefix: 24,
+            project_prefix: 27,
+        },
+        projects: Default::default(),
+        receipts: Default::default(),
+        floor: None,
+        pending: Default::default(),
+        fences: Default::default(),
+    };
+    let (mut journal, _) = Journal::open(&root, initial.clone()).unwrap();
+    let mut bytes = journal.read(0).unwrap().unwrap();
+    bytes[..FORMAT.len()].copy_from_slice(b"CNVNET01");
+    journal.stage(&bytes).unwrap();
+    journal.pin(&digest(&bytes)).unwrap();
+    journal.promote().unwrap();
+    drop(journal);
+    assert!(matches!(Journal::open(&root, initial), Err(Error::Journal)));
 }

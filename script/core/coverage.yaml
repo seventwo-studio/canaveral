@@ -1568,6 +1568,37 @@ coverage:
           - canaveral_network::tests::address_reuse_requires_proven_detach
           - canaveral_network::tests::journal_cuts_keep_intent_and_order_effects
   - capabilities:
+      - feature:project-network-project-scoped-recovery-and-fence
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::pending_project_does_not_block_another_projects_fence
+          - canaveral_network::tests::retry_preserves_an_applied_fence_with_a_lost_reply
+          - canaveral_network::tests::fence_tightens_held_project_and_recovery_cannot_reopen_it
+          - canaveral_network::tests::absent_attach_releases_pending_slot_after_reopen
+          - canaveral_network::tests::journal_cuts_keep_intent_and_order_effects
+  - capabilities:
+      - feature:project-network-attachment-preflight
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::rejected_attach_never_reserves_or_dispatches]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-detach-after-namespace-exit
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::vanished_port_can_be_detached_from_a_held_inventory]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-stub-dns
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::resolver::tests::stub_flags_edns_and_format_errors]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
       - network-error:Journal
       - network-error:Io
       - network-refusal:Retired
@@ -1581,6 +1612,7 @@ coverage:
           - canaveral_network::tests::missing_databases_cannot_initialize_an_owned_root
           - canaveral_network::tests::journal_cuts_keep_intent_and_order_effects
           - canaveral_network::journal::sqlite_connections_require_durable_commits
+          - canaveral_network::journal::rejects_previous_checkpoint_format
   - capabilities:
       - network-refusal:InvalidTarget
       - network-refusal:Stale

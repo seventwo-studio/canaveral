@@ -13,12 +13,12 @@ pub struct DnsQuestion {
 }
 
 impl DnsQuestion {
-    /// Accept one uncompressed IN question and reject trailing records.
+    /// Accept one uncompressed IN question and optionally one EDNS(0) OPT.
     pub fn parse(query: &[u8]) -> Option<Self> {
         if !(HEADER + 5..=MAX_QUERY).contains(&query.len())
             || query[2] & 0xfe != 0
-            || query[3] != 0
-            || query[4..12] != [0, 1, 0, 0, 0, 0, 0, 0]
+            || query[3] & !0x30 != 0
+            || query[4..11] != [0, 1, 0, 0, 0, 0, 0]
         {
             return None;
         }
@@ -43,8 +43,14 @@ impl DnsQuestion {
             labels.push(label.to_ascii_lowercase());
             position += count;
         }
-        if labels.is_empty() || query.len() != position + 4 || query[position + 2..] != [0, 1] {
+        if labels.is_empty() || query.get(position + 2..position + 4)? != [0, 1] {
             return None;
+        }
+        let end = position + 4;
+        match (query[11], &query[end..]) {
+            (0, []) => {}
+            (1, opt) if valid_opt(opt) => {}
+            _ => return None,
         }
         let r#type = u16::from_be_bytes(query[position..position + 2].try_into().ok()?);
         let project_zone = labels.last().is_some_and(|label| label == b"cnv");
@@ -54,12 +60,31 @@ impl DnsQuestion {
             None
         };
         Some(Self {
-            end: position + 4,
+            end,
             r#type,
             name,
             project_zone,
         })
     }
+}
+
+fn valid_opt(opt: &[u8]) -> bool {
+    if opt.len() < 11
+        || opt[..3] != [0, 0, 41]
+        || opt[5..7] != [0, 0]
+        || usize::from(u16::from_be_bytes([opt[9], opt[10]])) != opt.len() - 11
+    {
+        return false;
+    }
+    let mut options = &opt[11..];
+    while let [_, _, high, low, rest @ ..] = options {
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        let Some(next) = rest.get(length..) else {
+            return false;
+        };
+        options = next;
+    }
+    options.is_empty()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -77,7 +102,14 @@ pub fn resolve(
     lookup: impl FnOnce(&EndpointName) -> Vec<Ipv4Addr>,
 ) -> DnsAction {
     let Some(question) = DnsQuestion::parse(query) else {
-        return DnsAction::Drop;
+        if query.len() < HEADER || query[2] & 0x80 != 0 {
+            return DnsAction::Drop;
+        }
+        let mut reply = vec![0; HEADER];
+        reply[..2].copy_from_slice(&query[..2]);
+        reply[2] = 0x80 | (query[2] & 0x79);
+        reply[3] = 1;
+        return DnsAction::Reply(reply);
     };
     if !question.project_zone && outbound && matches!(question.r#type, 1 | 28) {
         return DnsAction::Forward;
@@ -93,6 +125,7 @@ pub fn resolve(
     let mut answer = query[..question.end].to_vec();
     answer[2] = 0x80 | (query[2] & 1);
     answer[3] = code;
+    answer[11] = 0;
     let mut count = 0u16;
     if question.r#type == 1 {
         for address in addresses.into_iter().take((MAX_QUERY - answer.len()) / 16) {
@@ -107,13 +140,15 @@ pub fn resolve(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn matching_response(query: &[u8], reply: &[u8]) -> bool {
-    DnsQuestion::parse(query).is_some()
-        && reply.len() >= query.len()
+    let Some(question) = DnsQuestion::parse(query) else {
+        return false;
+    };
+    reply.len() >= question.end
         && reply.len() <= MAX_QUERY
         && reply[..2] == query[..2]
         && reply[2] & 0xf8 == 0x80
         && reply[4..6] == [0, 1]
-        && reply[12..query.len()] == query[12..]
+        && reply[HEADER..question.end] == query[HEADER..question.end]
 }
 
 #[cfg(test)]
@@ -161,6 +196,25 @@ mod tests {
     }
 
     #[test]
+    fn stub_flags_edns_and_format_errors() {
+        let request = query(&["web", "cnv"], 1);
+        let mut edns = request.clone();
+        edns[3] = 0x30;
+        edns[11] = 1;
+        edns.extend([0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+        let lookup = |_: &EndpointName| vec![Ipv4Addr::new(10, 1, 2, 3)];
+        assert_eq!(
+            resolve(&edns, true, lookup),
+            resolve(&request, true, lookup)
+        );
+        edns.push(0);
+        let DnsAction::Reply(error) = resolve(&edns, true, |_| unreachable!()) else {
+            panic!("expected FORMERR");
+        };
+        assert_eq!(error, [1, 2, 0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
     fn resolver_seeded_hostile_packets_are_bounded() {
         let mut state = 0xa43f_9b6c_1945_885d_u64;
         println!("network DNS seed {state:#x}");
@@ -190,7 +244,7 @@ mod tests {
         compressed[12] = 0xc0;
         assert_eq!(
             resolve(&compressed, true, |_| unreachable!()),
-            DnsAction::Drop
+            DnsAction::Reply(vec![1, 2, 0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0])
         );
     }
 }

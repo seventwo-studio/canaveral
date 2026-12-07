@@ -39,6 +39,11 @@ struct Fixture {
     calls: usize,
     lose_reply: bool,
     unavailable: bool,
+    fail_project: Option<Network>,
+    reject: Option<Refusal>,
+    vanished: BTreeSet<AttachmentId>,
+    partial_attach: bool,
+    partial_port: Option<AttachmentId>,
 }
 
 #[derive(Default, Clone)]
@@ -55,6 +60,9 @@ impl Engine for Fake {
     fn now(&self) -> Result<Deadline, Error> {
         Ok(now(1))
     }
+    fn admit(&self, _: &AttachmentSpec, _: &u64) -> Result<(), Refusal> {
+        self.0.lock().unwrap().reject.map_or(Ok(()), Err)
+    }
     fn apply(
         &mut self,
         _: Uuid,
@@ -64,15 +72,31 @@ impl Engine for Fake {
         _: Option<&u64>,
     ) -> Result<Confirmation, Error> {
         let mut engine = self.0.lock().unwrap();
-        if engine.unavailable || engine.projects.get(&after.network) != before {
+        if engine.unavailable
+            || (!matches!(effect, Effect::Fence(..))
+                && (engine.fail_project == Some(after.network)
+                    || engine.projects.get(&after.network) != before))
+        {
             return Ok(Confirmation::Unknown);
         }
         engine.calls += 1;
+        if let Effect::Attach(endpoint, ..) = effect {
+            if engine.partial_port.is_some() {
+                return Ok(Confirmation::Unknown);
+            }
+            if std::mem::take(&mut engine.partial_attach) {
+                engine.partial_port = Some(endpoint.spec.attachment);
+                return Ok(Confirmation::Unknown);
+            }
+        }
         if matches!(effect, Effect::Remove(..)) {
             engine.projects.remove(&after.network);
             engine.removed.insert(after.network);
         } else {
             engine.projects.insert(after.network, after.clone());
+            if let Effect::Detach(endpoint) = effect {
+                engine.vanished.remove(&endpoint.spec.attachment);
+            }
         }
         let lost = std::mem::take(&mut engine.lose_reply);
         Ok(if lost {
@@ -99,7 +123,41 @@ impl Engine for Fake {
             Confirmation::Unknown
         })
     }
+    fn recover(
+        &mut self,
+        root: Uuid,
+        effect: &Effect,
+        before: Option<&Inventory>,
+        after: &Inventory,
+    ) -> Result<Confirmation, Error> {
+        if self.confirm(root, effect, after)? == Confirmation::Confirmed {
+            return Ok(Confirmation::Confirmed);
+        }
+        if let Effect::Attach(endpoint, ..) = effect {
+            let mut engine = self.0.lock().unwrap();
+            if engine.partial_port == Some(endpoint.spec.attachment) {
+                engine.partial_port = None;
+            }
+            return Ok(
+                if !engine.unavailable && engine.projects.get(&after.network) == before {
+                    Confirmation::Absent
+                } else {
+                    Confirmation::Unknown
+                },
+            );
+        }
+        self.apply(root, effect, before, after, None)
+    }
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
+        if inventory.endpoints.iter().any(|endpoint| {
+            self.0
+                .lock()
+                .unwrap()
+                .vanished
+                .contains(&endpoint.spec.attachment)
+        }) {
+            return Ok(Confirmation::Unknown);
+        }
         self.confirm(
             root,
             &Effect::Ensure(inventory.network, inventory.subnet),
@@ -280,15 +338,8 @@ fn journal_cuts_keep_intent_and_order_effects() {
         let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
         run(&mut driver, 9, Command::Recover);
         let replay = run(&mut driver, 1, Command::Ensure(network));
-        if (1..4).contains(&cut) {
-            assert_eq!(replay, Outcome::Refused(Refusal::Held));
-        } else {
-            assert!(matches!(replay, Outcome::Ensured(_)));
-        }
-        assert_eq!(
-            engine.0.lock().unwrap().calls,
-            if cut == 0 { 1 } else { calls }
-        );
+        assert!(matches!(replay, Outcome::Ensured(_)));
+        assert_eq!(engine.0.lock().unwrap().calls, 1);
     }
 }
 
@@ -587,4 +638,163 @@ fn inputs_and_limits_fail_closed() {
         Err(Error::AuthorityFloor)
     ));
     assert_eq!(fake.0.lock().unwrap().calls, 1);
+}
+
+#[test]
+fn pending_project_does_not_block_another_projects_fence() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    let b = network(2);
+    run(&mut driver, 1, Command::Ensure(b));
+    let (handle, _) = attach(&mut driver, 2, spec(b, 10));
+    assert_eq!(
+        run(&mut driver, 3, Command::Ready(handle, true)),
+        Outcome::Updated
+    );
+    engine.0.lock().unwrap().fail_project = Some(a);
+    assert_eq!(
+        run(&mut driver, 4, Command::Ensure(a)),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert_eq!(
+        run(&mut driver, 5, Command::Fence(b, handle.assignment)),
+        Outcome::Fenced
+    );
+    assert!(driver
+        .lookup(b, &"web".to_owned().try_into().unwrap(), now(1))
+        .is_empty());
+}
+
+#[test]
+fn rejected_attach_never_reserves_or_dispatches() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    run(&mut driver, 1, Command::Ensure(network));
+    for (id, refusal) in [(2, Refusal::InvalidTarget), (3, Refusal::Expired)] {
+        engine.0.lock().unwrap().reject = Some(refusal);
+        assert_eq!(
+            run(&mut driver, id, Command::Attach(spec(network, 11))),
+            Outcome::Refused(refusal)
+        );
+        assert!(driver.state.pending.is_empty());
+        assert_eq!(engine.0.lock().unwrap().calls, 1);
+    }
+    engine.0.lock().unwrap().reject = None;
+    attach(&mut driver, 4, spec(network, 11));
+}
+
+#[test]
+fn fence_tightens_held_project_and_recovery_cannot_reopen_it() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    run(&mut driver, 1, Command::Ensure(network));
+    let (handle, _) = attach(&mut driver, 2, spec(network, 11));
+    run(&mut driver, 3, Command::Ready(handle, true));
+    engine.0.lock().unwrap().fail_project = Some(network);
+    assert_eq!(
+        detach(&mut driver, 4, handle),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert_eq!(
+        run(&mut driver, 5, Command::Fence(network, handle.assignment)),
+        Outcome::Fenced
+    );
+    assert!(engine.0.lock().unwrap().projects[&network]
+        .endpoints
+        .is_empty());
+    assert!(driver
+        .lookup(network, &"web".to_owned().try_into().unwrap(), now(1))
+        .is_empty());
+    engine.0.lock().unwrap().fail_project = None;
+    run(&mut driver, 6, Command::Recover);
+    assert_eq!(detach(&mut driver, 4, handle), Outcome::Detached);
+    let mut attempt = spec(network, 12);
+    attempt.assignment = handle.assignment;
+    assert_eq!(
+        run(&mut driver, 7, Command::Attach(attempt)),
+        Outcome::Refused(Refusal::Expired)
+    );
+}
+
+#[test]
+fn absent_attach_releases_pending_slot_after_reopen() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    run(&mut driver, 1, Command::Ensure(network));
+    engine.0.lock().unwrap().partial_attach = true;
+    let request = spec(network, 11);
+    assert_eq!(
+        run(&mut driver, 2, Command::Attach(request.clone())),
+        Outcome::Refused(Refusal::Held)
+    );
+    drop(driver);
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    assert_eq!(
+        run(&mut driver, 2, Command::Attach(request.clone())),
+        Outcome::Refused(Refusal::InvalidTarget)
+    );
+    assert!(driver.state.pending.is_empty());
+    assert!(engine.0.lock().unwrap().partial_port.is_none());
+    attach(&mut driver, 3, request);
+}
+
+#[test]
+fn vanished_port_can_be_detached_from_a_held_inventory() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    run(&mut driver, 1, Command::Ensure(network));
+    let (handle, address) = attach(&mut driver, 2, spec(network, 11));
+    run(&mut driver, 3, Command::Ready(handle, true));
+    engine
+        .0
+        .lock()
+        .unwrap()
+        .vanished
+        .insert(handle.attachment());
+    let Outcome::Observed(inventory) = run(&mut driver, 4, Command::Observe(network)) else {
+        panic!("missing inventory");
+    };
+    assert!(inventory[0].held);
+    assert_eq!(detach(&mut driver, 5, handle), Outcome::Detached);
+    assert!(driver
+        .lookup(network, &"web".to_owned().try_into().unwrap(), now(1))
+        .is_empty());
+    assert_eq!(attach(&mut driver, 6, spec(network, 12)).1, address);
+}
+
+#[test]
+fn retry_preserves_an_applied_fence_with_a_lost_reply() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    run(&mut driver, 1, Command::Ensure(network));
+    let (handle, _) = attach(&mut driver, 2, spec(network, 11));
+    run(&mut driver, 3, Command::Ready(handle, true));
+    engine.0.lock().unwrap().lose_reply = true;
+    let fence = Command::Fence(network, handle.assignment);
+    assert_eq!(
+        run(&mut driver, 4, fence.clone()),
+        Outcome::Refused(Refusal::Held)
+    );
+    let another = spec(network, 12).assignment;
+    assert_eq!(
+        run(&mut driver, 5, Command::Fence(network, another)),
+        Outcome::Fenced
+    );
+    assert_eq!(run(&mut driver, 4, fence), Outcome::Fenced);
+    assert_eq!(
+        engine.0.lock().unwrap().projects[&network].endpoints[0].state,
+        EndpointState::Fenced
+    );
 }

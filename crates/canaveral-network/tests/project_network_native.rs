@@ -13,7 +13,7 @@ mod linux {
 
     const CASE: &str = "single_node_project_packets";
     const FIXTURE: &str = "CNV_NETWORK_FIXTURE";
-    const DNS: u16 = 5353;
+    const DNS: u16 = 53;
     const UPSTREAM: u16 = 5354;
     const UDP: u16 = 17423;
     const PUBLIC: &str = "93.184.216.34";
@@ -32,6 +32,13 @@ mod linux {
             String::from_utf8_lossy(&result.stderr)
         );
         result
+    }
+
+    fn host_veth_count() -> usize {
+        let links = ip(&["-j", "link", "show", "type", "veth"]);
+        serde_json::from_slice::<Vec<serde_json::Value>>(&links.stdout)
+            .unwrap()
+            .len()
     }
 
     struct Guest(&'static str);
@@ -95,17 +102,20 @@ mod linux {
                 .unwrap()
         }
 
-        fn attach(&mut self, spec: AttachmentSpec, guest: &Guest) -> (AttachmentHandle, Ipv4Addr) {
+        fn try_attach(&mut self, spec: AttachmentSpec, guest: &Guest) -> Outcome {
             self.id += 1;
-            let response = self
-                .driver
+            self.driver
                 .execute(
                     n(self.id),
                     Command::Attach(spec),
                     Some(&guest.ns()),
                     &self.floors,
                 )
-                .unwrap();
+                .unwrap()
+        }
+
+        fn attach(&mut self, spec: AttachmentSpec, guest: &Guest) -> (AttachmentHandle, Ipv4Addr) {
+            let response = self.try_attach(spec, guest);
             let Outcome::Attached(handle, address) = response else {
                 panic!("attachment: {response:?}")
             };
@@ -161,8 +171,17 @@ mod linux {
         question
     }
 
+    fn edns_query(name: &str) -> Vec<u8> {
+        let mut question = dns_query(name);
+        question[3] = 0x30;
+        question[11] = 1;
+        question.extend([0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+        question
+    }
+
     fn dns_client(gateway: &str, name: &str, source: Option<&str>) {
-        let question = dns_query(name);
+        let question = edns_query(name);
+        let question_length = dns_query(name).len();
         let socket = UdpSocket::bind((source.unwrap_or("0.0.0.0"), 0)).unwrap();
         socket.connect((gateway, DNS)).unwrap();
         socket.send(&question).unwrap();
@@ -174,7 +193,7 @@ mod linux {
             .unwrap();
         let mut reply = [0; 512];
         let count = socket.recv(&mut reply).unwrap();
-        assert!(count >= question.len());
+        assert!(count >= question_length);
         assert_eq!(reply[..2], question[..2]);
         if reply[6..8] == [0, 1] {
             println!(
@@ -219,8 +238,8 @@ mod linux {
         println!("ready");
         let mut packet = [0; 512];
         let (count, source) = socket.recv_from(&mut packet).unwrap();
-        assert_eq!(&packet[..count], dns_query("external.invalid"));
-        let mut response = Vec::from(&packet[..count]);
+        assert_eq!(&packet[..count], edns_query("external.invalid"));
+        let mut response = dns_query("external.invalid");
         response[2] = 0x81;
         response[7] = 1;
         response.extend([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, 1]);
@@ -356,6 +375,82 @@ mod linux {
         subnet
     }
 
+    fn open_lab(uplink: Option<&str>) -> (tempfile::TempDir, Lab) {
+        let linux = Linux::new(LinuxConfig {
+            ip: tool("/usr/sbin/ip"),
+            nft: tool("/usr/sbin/nft"),
+            nsenter: tool("/usr/bin/nsenter"),
+            uplink: uplink.map(str::to_owned),
+            denied: vec![CONTROL.parse().unwrap()],
+            upstream: Some(SocketAddrV4::new(PUBLIC.parse().unwrap(), UPSTREAM)),
+            dns_port: DNS,
+        })
+        .unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            journal.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let floors = AuthorityFloors::new(
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let lab = Lab {
+            id: 0,
+            driver: ProjectNetworks::open(
+                &journal.path().canonicalize().unwrap(),
+                Range {
+                    base: Ipv4Addr::new(10, 161, 0, 0),
+                    prefix: 24,
+                    project_prefix: 27,
+                },
+                &floors,
+                linux,
+            )
+            .unwrap(),
+            floors,
+        };
+        (journal, lab)
+    }
+
+    fn preflight() {
+        let (_journal, mut lab) = open_lab(None);
+        let network = network(3);
+        probe(&mut lab, network);
+        let guest = Guest::new("fixture-preflight");
+        assert_eq!(
+            lab.try_attach(
+                attachment(network, 21, "candidate", Egress::Outbound),
+                &guest
+            ),
+            Outcome::Refused(Refusal::InvalidTarget)
+        );
+        let mut request = attachment(network, 21, "candidate", Egress::None);
+        let now = lab.driver.clock().unwrap();
+        request.deadline = Some(Deadline {
+            millis: n(now.millis.get() + 3_900),
+            ..now
+        });
+        assert_eq!(
+            lab.try_attach(request.clone(), &guest),
+            Outcome::Refused(Refusal::Expired)
+        );
+        request.deadline = None;
+        ip(&["-n", guest.0, "link", "add", "busy", "type", "dummy"]);
+        assert_eq!(
+            lab.try_attach(request.clone(), &guest),
+            Outcome::Refused(Refusal::InvalidTarget)
+        );
+        ip(&["-n", guest.0, "link", "delete", "busy"]);
+        let (handle, _) = lab.attach(request, &guest);
+        lab.detach(handle);
+        assert_eq!(lab.run(Command::Remove(network)), Outcome::Removed);
+        println!("native packet proof: uplink, namespace and deadline preflight before dispatch");
+    }
+
     fn run() {
         for path in ["/proc/self/ns/net", "/proc/self/ns/mnt", "/dev/null"] {
             assert!(matches!(
@@ -381,43 +476,8 @@ mod linux {
         ip(&["-n", gateway.0, "link", "set", "wanpeer", "up"]);
         ip(&["route", "add", &format!("{PRIVATE}/32"), "dev", "wanlab"]);
 
-        let linux = Linux::new(LinuxConfig {
-            ip: tool("/usr/sbin/ip"),
-            nft: tool("/usr/sbin/nft"),
-            nsenter: tool("/usr/bin/nsenter"),
-            uplink: Some("wanlab".into()),
-            denied: vec![CONTROL.parse().unwrap()],
-            upstream: Some(SocketAddrV4::new(PUBLIC.parse().unwrap(), UPSTREAM)),
-            dns_port: DNS,
-        })
-        .unwrap();
-        let journal = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(
-            journal.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        let floors = AuthorityFloors::new(
-            None,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        );
-        let mut lab = Lab {
-            id: 0,
-            driver: ProjectNetworks::open(
-                &journal.path().canonicalize().unwrap(),
-                Range {
-                    base: Ipv4Addr::new(10, 161, 0, 0),
-                    prefix: 24,
-                    project_prefix: 27,
-                },
-                &floors,
-                linux,
-            )
-            .unwrap(),
-            floors,
-        };
+        preflight();
+        let (_journal, mut lab) = open_lab(Some("wanlab"));
         let a = network(1);
         let b = network(2);
         let a_net = probe(&mut lab, a);
@@ -654,7 +714,27 @@ mod linux {
         assert!(!timed.ping(client_addr));
         println!("native packet proof: local deadline fenced ingress and egress with the controller idle");
 
-        for handle in [timed_handle, client_handle, a_handle, b_handle] {
+        assert_eq!(lab.run(Command::Ready(a_handle, true)), Outcome::Updated);
+        assert_eq!(
+            lab.dns(&client, a_net.gateway(), "web.cnv"),
+            a_addr.to_string()
+        );
+        let before_exit = host_veth_count();
+        drop(a_web);
+        assert!(!Path::new("/run/netns/fixture-a-web").exists());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host_veth_count() != before_exit - 1 {
+            assert!(
+                Instant::now() < deadline,
+                "guest exit did not remove the veth"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        lab.detach(a_handle);
+        assert_eq!(lab.dns(&client, a_net.gateway(), "web.cnv"), "rcode 3");
+        println!("native packet proof: port-53 EDNS and detach after guest namespace disappears");
+
+        for handle in [timed_handle, client_handle, b_handle] {
             lab.detach(handle);
         }
         assert_eq!(lab.run(Command::Remove(a)), Outcome::Removed);

@@ -8,27 +8,33 @@ placement and cross-node forwarding require separate wiring.
 | Operation | Local contract |
 | --- | --- |
 | Ensure | Install the project generation on a subnet selected deterministically from the configured private range. Probe other subnets in a deterministic order when a live project already holds the first choice. |
-| Attach | Reserve an address and return a handle bound to the project, assignment and attachment. The Linux consumer supplies an open descriptor for an otherwise empty network namespace. |
+| Attach | Reserve an address and return a handle bound to the project, assignment and attachment. The Linux consumer supplies an open descriptor for a network namespace that contains only loopback. Outbound attachments need an uplink and timed attachments need at least four seconds remaining at admission. |
 | Ready | Add or withdraw the service and replica name from the project's `cnv` DNS zone. |
 | Fence | Withdraw all endpoints of the assignment and block their traffic. An optional deadline also fences the endpoints in the kernel. |
-| Detach | Require proof for the exact handle and verify removal in the engine before making its address available. |
+| Detach | Require retirement proof for the exact handle, withdraw its rules and verify its veth is absent before releasing the address. The workload namespace may already be gone. |
 | Remove | Remove an empty network and retain the retired generation. |
-| Observe and recover | Report current inventory or hold uncertain effects. Recovery can resolve an interrupted operation from positive read-back. |
+| Observe and recover | Report current inventory or hold uncertain effects. Opening and recovery read back interrupted effects and retry owned operations when sufficient evidence is available. |
 | Seal | Retire an acknowledged prefix after the caller commits the prefix independently. |
 
 Use monotonic operation IDs within one journal. An exact replay returns its
 recorded result. An ID with a different command or namespace identity returns
-a conflict. Use a fresh observe ID for current inventory. A held operation
-keeps its address reserved. Reopening checks engine inventory before restoring
+a conflict. Use a fresh observe or recover ID for current inventory. A held
+operation reserves its address and holds its project. A fence can tighten a
+held project and never grants network access to a pending attachment.
+Recovery can finish a confirmed attachment, or remove its owned partial
+objects and verify the prior inventory. In the latter case the old operation
+ID returns `InvalidTarget` and the caller can retry with a fresh ID and live
+namespace descriptor. Reopening checks engine inventory before restoring
 names from a ready checkpoint.
 
 ## Authority and recovery
 
 The controller persists intent before dispatch and records positive completion
-before acknowledging it. The `CNVNET01` checkpoint and its independent SQLite
+before acknowledging it. The `CNVNET02` checkpoint and its independent SQLite
 watermark use rollback journals with `synchronous=EXTRA` and full sync enabled.
 A save commits the candidate, commits its digest to the watermark, then
-promotes the candidate. A restart can promote only the candidate named by the
+promotes the candidate. The format stores pending intents by project and
+rejects older checkpoints. A restart can promote only the candidate named by the
 watermark. An initialized lock file prevents reopening an empty pair of
 databases. Keep the root private and local to the node. An operator resetting a
 root must first remove or contain every workload and owned network object.
@@ -77,8 +83,10 @@ and is part of the trusted host boundary.
 Each resolver listens on its project gateway and the firewall admits queries
 only through the matching project bridge. It serves ready service and
 replica names with TTL zero, including multi-replica A records. It handles one
-IN question per UDP packet, up to 512 bytes, and admits up to 32 queries per
-project per one-second window. With configured outbound access, A and AAAA
+IN question per UDP packet, up to 512 bytes, and accepts a single EDNS(0)
+OPT record. It ignores query AD and CD flags and returns FORMERR on invalid
+queries with a readable header. It admits up to 32 queries per project per
+one-second window. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
 Each upstream send and receive has a 150 ms bound. The resolver worker calls
 `poll_dns` to service pending queries.
@@ -99,7 +107,10 @@ controller idle.
   attachment handle. The current containerd adapter creates an isolated OCI
   network namespace per member and exposes a network placeholder. Wiring must
   bind the namespace descriptor and attachment handle to the member and exact
-  execution in its organisation-scoped runtime. Supply each controller's committed
+  execution in its organisation-scoped runtime. Configure the workload resolver
+  with `nameserver <gateway>` and `search cnv`, and the engine with DNS port
+  53 for ordinary stub resolvers. The local zone resolves only qualified
+  `name.cnv` names. Supply each controller's committed
   authority floors independently, use explicit readiness for DNS, and
   prove retirement of the exact handle before detach. A `Degraded` replica
   observation supplies neither readiness nor retirement proof.
