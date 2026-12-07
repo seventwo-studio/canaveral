@@ -310,6 +310,17 @@ coverage:
       - job: core/host-executor-native
         tests: [canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end]
   - capabilities:
+      - feature:host-executor-threads-run-without-ambient-runtime
+      - feature:host-executor-thread-failures-reported-by-name
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::threads::tests::endpoint_reads_complete_on_a_plain_thread_under_their_bound
+          - canaverald-bin::node_enrolment::executor::threads::tests::a_panicking_read_thread_is_reported_to_its_owner
+          - canaverald-bin::node_enrolment::executor::threads::tests::dns_polling_runs_on_a_plain_thread_and_restarts_after_a_panic
+      - job: core/host-executor-native
+        tests: [canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end]
+  - capabilities:
       - container-operation:Runtime.image_preparer
       - feature:container-image-unpack-outside-runtime-lock
     checks:
@@ -5337,6 +5348,7 @@ coverage:
       - job: core/project-network
         tests:
           - canaveral_network::tests::dns_answers_from_the_published_view_while_a_renewal_holds_the_controller
+          - canaveral_network::tests::completed_fence_republishes_the_view_for_other_projects
           - canaveral_network::tests::queued_dns_reply_cannot_follow_a_reused_address
       - job: core/host-executor-native
         tests:

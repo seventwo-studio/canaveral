@@ -1673,3 +1673,38 @@ fn dns_answers_from_the_published_view_while_a_renewal_holds_the_controller() {
         DnsServe::Drop
     ));
 }
+
+/// Fencing one project's assignment clears the authority hold its floor
+/// set, and the resolver view must follow: the other project resolves
+/// again as soon as the fence completes, not at the next operation.
+#[test]
+fn completed_fence_republishes_the_view_for_other_projects() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let (a, b) = (network(1), network(2));
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let (first, _) = attach(&mut driver, 3, spec(a, 11));
+    let (second, address) = attach(&mut driver, 4, spec(b, 21));
+    run(&mut driver, 5, Command::Ready(first, true));
+    run(&mut driver, 6, Command::Ready(second, true));
+    let name: EndpointName = "web".to_owned().try_into().unwrap();
+    assert_eq!(driver.dns().view().ready(b, &name, now(1)), [address]);
+
+    let mut floors = driver.floors.clone();
+    floors.fenced_assignments.insert(spec(a, 11).assignment);
+    driver.refresh_floors(&floors).unwrap();
+    assert!(driver.dns().view().ready(b, &name, now(1)).is_empty());
+    assert_eq!(
+        run_with(
+            &mut driver,
+            7,
+            Command::Fence(a, spec(a, 11).assignment),
+            &floors
+        ),
+        Outcome::Fenced
+    );
+    assert_eq!(driver.lookup(b, &name, now(1)), [address]);
+    assert_eq!(driver.dns().view().ready(b, &name, now(1)), [address]);
+}

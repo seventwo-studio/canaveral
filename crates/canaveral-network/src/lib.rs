@@ -1006,6 +1006,8 @@ impl<E: Engine> ProjectNetworks<E> {
                 .pending
                 .values()
                 .any(|pending| self.stale(&pending.committed));
+        // Every caller has saved before this; DNS must see the hold change.
+        self.publish();
     }
 
     fn stale(&self, project: &Project) -> bool {

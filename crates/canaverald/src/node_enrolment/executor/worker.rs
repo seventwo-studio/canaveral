@@ -93,7 +93,10 @@ type Cut = recovery::Cut<network::AttachmentHandle>;
 /// A renewal submitted off the supervision loop: the reply, if any, and the
 /// heartbeat worker handed back for the next one.
 type RenewalThread =
-    std::thread::JoinHandle<(Option<wire::VerifiedEnvelope>, member::HeartbeatWorker)>;
+    std::thread::JoinHandle<Option<(Option<wire::VerifiedEnvelope>, member::HeartbeatWorker)>>;
+
+/// A fence-floor read on a thread of its own; `None` if it panicked.
+type FloorRead = std::thread::JoinHandle<Option<Result<Vec<Uuid>, Failure>>>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,61 +188,23 @@ fn published_dns(
     endpoints::answer(handles)
 }
 
-/// Project DNS on a thread of its own, polled every 20 ms. It reads the view
-/// the network controller publishes and the publications, never the
-/// controller, so an operation in flight there does not delay it.
-struct DnsThread {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl DnsThread {
-    fn start(
-        dns: network::DnsServer,
-        publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
-    ) -> Result<Self, Failure> {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopping = stop.clone();
-        let thread = std::thread::Builder::new()
-            .name("host-project-dns".into())
-            .spawn(move || {
-                let mut polled = std::time::Instant::now();
-                while !stopping.load(std::sync::atomic::Ordering::Acquire) {
-                    let gap = polled.elapsed();
-                    if gap > Duration::from_millis(500) {
-                        tracing::debug!(
-                            gap_ms = gap.as_millis() as u64,
-                            "project DNS was not polled"
-                        );
-                    }
-                    polled = std::time::Instant::now();
-                    let served = dns.poll_committed(|network, name, clock| {
-                        let publications = publications.lock().ok()?;
-                        published_dns(&publications, network, name, clock)
-                    });
-                    if let Err(error) = served {
-                        tracing::debug!(%error, "project DNS unavailable");
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            })
-            .map_err(engine_unavailable)?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for DnsThread {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            if thread.join().is_err() {
-                tracing::error!("project DNS thread failed");
-            }
+/// Project DNS on a thread of its own. It reads the view the network
+/// controller publishes and the publications, never the controller, so an
+/// operation in flight there does not delay it.
+fn start_dns(
+    dns: network::DnsServer,
+    publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
+) -> Result<threads::DnsPolling, Failure> {
+    threads::DnsPolling::start(move || {
+        let served = dns.poll_committed(|network, name, clock| {
+            let publications = publications.lock().ok()?;
+            published_dns(&publications, network, name, clock)
+        });
+        if let Err(error) = served {
+            tracing::debug!(%error, "project DNS unavailable");
         }
-    }
+    })
+    .map_err(engine_unavailable)
 }
 
 pub(super) fn container_floors() -> containers::AuthorityFloors {
@@ -393,13 +358,7 @@ impl Worker {
             state_dir: self.state_dir,
             queue,
             settings: Arc::new(settings),
-            io: Arc::new(
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .map_err(engine_unavailable)?,
-            ),
+            io: Arc::new(threads::io_runtime().map_err(engine_unavailable)?),
             runtime: Arc::new(Mutex::new(runtime)),
             dns: network.dns_server(),
             publications: Arc::default(),
@@ -420,7 +379,7 @@ impl Worker {
 struct Reaper {
     next: Option<std::time::Instant>,
     after: u64,
-    query: Option<std::thread::JoinHandle<Result<Vec<Uuid>, Failure>>>,
+    query: Option<FloorRead>,
     recovery_after: u64,
     recovery: Option<std::thread::JoinHandle<()>>,
 }
@@ -428,7 +387,7 @@ struct Reaper {
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
         // Stopped when the loop returns, on every path.
-        let _dns = DnsThread::start(self.dns.clone(), self.publications.clone())?;
+        let mut dns = start_dns(self.dns.clone(), self.publications.clone())?;
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
         let mut reaper = Reaper::default();
@@ -443,6 +402,7 @@ impl Host {
             if stopping && jobs.is_empty() && reaper.query.is_none() && reaper.recovery.is_none() {
                 return Ok(());
             }
+            dns.check();
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -460,7 +420,7 @@ impl Host {
             .collect();
         for id in finished {
             if jobs.remove(&id).expect("finished job").join().is_err() {
-                tracing::error!("host executor thread failed");
+                tracing::error!(thread = "host-execution", "host executor thread failed");
             }
         }
         if reaper
@@ -474,7 +434,10 @@ impl Host {
                 .join()
                 .is_err()
         {
-            tracing::error!("host executor recovery thread failed");
+            tracing::error!(
+                thread = "host-executor-recovery",
+                "host executor recovery thread failed"
+            );
         }
         let retired = if reaper
             .query
@@ -482,7 +445,7 @@ impl Host {
             .is_some_and(|query| query.is_finished())
         {
             match reaper.query.take().expect("finished query").join() {
-                Ok(Ok(retired)) => retired,
+                Ok(Some(Ok(retired))) => retired,
                 _ => Vec::new(),
             }
         } else {
@@ -562,10 +525,10 @@ impl Host {
             let host = self.clone();
             let ids = batch.into_iter().map(|intent| intent.generation).collect();
             reaper.query = Some(
-                std::thread::Builder::new()
-                    .name("host-executor-retirement".into())
-                    .spawn(move || host.read_fence_floor(ids))
-                    .map_err(engine_unavailable)?,
+                threads::spawn("host-executor-retirement", move || {
+                    host.read_fence_floor(ids)
+                })
+                .map_err(engine_unavailable)?,
             );
         }
         // A held execution prevents another start of its slot.
@@ -633,116 +596,111 @@ impl Host {
     /// [`endpoints::READ_PERIOD`] on a thread of its own, so no call the
     /// supervision loop makes (a renewal, a fence-floor read, waiting for the
     /// runtime) can delay the evidence the resolver relies on. The thread
-    /// ends once the publication is gone.
+    /// ends once the publication is gone; the supervision loop fails the
+    /// execution if it ends sooner.
     fn spawn_endpoint_reads(
         &self,
         generation: Uuid,
         work: PermanentWork,
         ports: usize,
-    ) -> Result<(), Failure> {
-        let host = self.clone();
-        std::thread::Builder::new()
-            .name("host-endpoint-reads".into())
-            .spawn(move || {
-                let mut next = std::time::Instant::now();
-                let mut condition = None;
-                loop {
-                    let result = host.read_endpoints(work);
-                    let degraded = match &result {
-                        Err(Failure::Api(ErrorCode::RateLimited)) => {
-                            Some("host_executor_endpoint_reads_rate_limited")
-                        }
-                        Ok((page, ..))
-                            if !endpoints::own_rows_complete(page, work.replica, ports) =>
-                        {
-                            Some("host_executor_endpoint_page_overflow")
-                        }
-                        _ => None,
-                    };
-                    if degraded.is_some() && degraded != condition {
-                        tracing::warn!(
-                            condition = degraded,
+    ) -> Result<std::thread::JoinHandle<Option<()>>, Failure> {
+        let (reader, host) = (self.clone(), self.clone());
+        let mut condition = None;
+        threads::spawn_reads(
+            self.io.clone(),
+            endpoints::READ_BOUND,
+            endpoints::READ_PERIOD,
+            move || reader.endpoint_request(work),
+            move |result| {
+                let result = result.and_then(|(page, boot, sent)| {
+                    let (_, received) = host
+                        .queue
+                        .sample()
+                        .filter(|(current, _)| *current == boot)
+                        .ok_or_else(crypto_error)?;
+                    Ok((page, sent, received))
+                });
+                let degraded = match &result {
+                    Err(Failure::Api(ErrorCode::RateLimited)) => {
+                        Some("host_executor_endpoint_reads_rate_limited")
+                    }
+                    Ok((page, ..)) if !endpoints::own_rows_complete(page, work.replica, ports) => {
+                        Some("host_executor_endpoint_page_overflow")
+                    }
+                    _ => None,
+                };
+                if degraded.is_some() && degraded != condition {
+                    tracing::warn!(
+                        condition = degraded,
+                        permit = work.permit.id,
+                        request = "service_endpoints",
+                        path = "placement_v1/service_endpoints",
+                        "endpoint evidence reads degraded"
+                    );
+                }
+                condition = degraded;
+                let Ok(mut publications) = host.publications.lock() else {
+                    return false;
+                };
+                let Some(publication) = publications
+                    .get_mut(&generation)
+                    .filter(|publication| publication.work == work)
+                else {
+                    return false;
+                };
+                match result {
+                    // Every row of one replica carries the same
+                    // `validUntil`, so even a partial page is evidence.
+                    Ok((page, sent, received)) => {
+                        publication.evidence.set(work, &page, sent, received)
+                    }
+                    Err(error) => {
+                        tracing::debug!(
                             permit = work.permit.id,
                             request = "service_endpoints",
                             path = "placement_v1/service_endpoints",
-                            "endpoint evidence reads degraded"
+                            %error,
+                            "endpoint evidence read failed"
                         );
+                        publication.evidence.failed(&error);
                     }
-                    condition = degraded;
-                    let Ok(mut publications) = host.publications.lock() else {
-                        return;
-                    };
-                    let Some(publication) = publications
-                        .get_mut(&generation)
-                        .filter(|publication| publication.work == work)
-                    else {
-                        return;
-                    };
-                    match result {
-                        // Every row of one replica carries the same
-                        // `validUntil`, so even a partial page is evidence.
-                        Ok((page, sent, received)) => {
-                            publication.evidence.set(work, &page, sent, received)
-                        }
-                        Err(error) => {
-                            tracing::debug!(
-                                permit = work.permit.id,
-                                request = "service_endpoints",
-                                path = "placement_v1/service_endpoints",
-                                %error,
-                                "endpoint evidence read failed"
-                            );
-                            publication.evidence.failed(&error);
-                        }
-                    }
-                    drop(publications);
-                    next += endpoints::READ_PERIOD;
-                    let now = std::time::Instant::now();
-                    if next < now {
-                        next = now;
-                    }
-                    std::thread::sleep(next - now);
                 }
-            })
-            .map_err(engine_unavailable)?;
-        Ok(())
+                true
+            },
+        )
+        .map_err(engine_unavailable)
     }
 
     /// One request for this replica's own rows: the page starts right after
-    /// the previous replica, so one page always holds them.
-    fn read_endpoints(
+    /// the previous replica, so one page always holds them. It returns the
+    /// boot and send time it sampled with the page.
+    fn endpoint_request(
         &self,
         work: PermanentWork,
-    ) -> Result<(ServiceEndpointPage, Instant, Instant), Failure> {
+    ) -> Result<
+        impl std::future::Future<Output = Result<(ServiceEndpointPage, Uuid, Instant), Failure>>,
+        Failure,
+    > {
         let member = self.member()?;
         let (subject, key) = member.local_identity()?;
         if subject != self.queue.subject {
             return Err(local("host_executor_enrolment_changed"));
         }
         let (boot, sent) = self.queue.sample().ok_or_else(crypto_error)?;
-        let (probe, _unused) = mesh::probe_channel();
         let request = placement::Request::ServiceEndpoints {
             nonce: Uuid::new_v4(),
             consumer: work,
             object: work.object,
             after: endpoints::own_rows_after(work.replica),
         };
-        let reply = self
-            .io
-            .block_on(tokio::time::timeout(
-                endpoints::READ_BOUND,
-                member::contact_placement(&member, &key, request, probe),
-            ))
-            .map_err(|_| Failure::Network)??;
-        let placement::Reply::Endpoints { page, .. } = reply else {
-            return Err(crypto_error());
-        };
-        let (_, received) = self
-            .queue
-            .sample()
-            .filter(|(current, _)| *current == boot)
-            .ok_or_else(crypto_error)?;
-        Ok((page, sent, received))
+        Ok(async move {
+            let (probe, _unused) = mesh::probe_channel();
+            let reply = member::contact_placement(&member, &key, request, probe).await?;
+            let placement::Reply::Endpoints { page, .. } = reply else {
+                return Err(crypto_error());
+            };
+            Ok((page, boot, sent))
+        })
     }
 
     fn member(&self) -> Result<member::MemberState, Failure> {
@@ -1270,13 +1228,13 @@ impl Host {
             .iter()
             .map(|container| container.ports.len())
             .sum();
-        self.spawn_endpoint_reads(intent.generation, work, ports)?;
+        let reads = self.spawn_endpoint_reads(intent.generation, work, ports)?;
 
         // Fence-floor reads and renewals wait for control on threads of
         // their own: the loop keeps observing the task, so its receipt and
         // its local DNS bound stay current while control answers.
         let mut renew = Some(member::HeartbeatWorker::default());
-        let mut floor_read: Option<std::thread::JoinHandle<Result<Vec<Uuid>, Failure>>> = None;
+        let mut floor_read: Option<FloorRead> = None;
         let mut renewal: Option<(wire::Heartbeat, RenewalThread)> = None;
         let mut next = std::time::Instant::now();
         // The supervisor boot, lease due and last observation of the task.
@@ -1427,6 +1385,17 @@ impl Host {
             if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
                 publication.evidence.local(local_until);
             }
+            // The publication outlives this loop, so its reads cannot have ended:
+            // without them the replica would serve SERVFAIL until withdrawn.
+            if reads.is_finished() {
+                tracing::error!(
+                    thread = "host-endpoint-reads",
+                    condition = "host_executor_endpoint_reads_stopped",
+                    permit = work.permit.id,
+                    "endpoint reads stopped; ending the execution"
+                );
+                return Err(local("host_executor_endpoint_reads_stopped"));
+            }
             if floor_read.is_none() && renewal.is_none() && std::time::Instant::now() >= next {
                 let fenced_here = self
                     .networks()?
@@ -1444,10 +1413,10 @@ impl Host {
                 let host = self.clone();
                 let generation = intent.generation;
                 floor_read = Some(
-                    std::thread::Builder::new()
-                        .name("host-executor-fence-floor".into())
-                        .spawn(move || host.read_fence_floor(vec![generation]))
-                        .map_err(engine_unavailable)?,
+                    threads::spawn("host-executor-fence-floor", move || {
+                        host.read_fence_floor(vec![generation])
+                    })
+                    .map_err(engine_unavailable)?,
                 );
             }
             if floor_read.as_ref().is_some_and(|read| read.is_finished()) {
@@ -1458,7 +1427,8 @@ impl Host {
                     .fenced_assignments
                     .contains(&assignment);
                 if liveness::assignment_fenced(local, || {
-                    self.apply_floor(read.ok()?.ok()?).ok()?;
+                    // A panicked read was reported by name; the next period retries.
+                    self.apply_floor(read.ok().flatten()?.ok()?).ok()?;
                     let network = self.networks().ok()?;
                     Some(network.floors.fenced_assignments.contains(&assignment))
                 }) {
@@ -1491,9 +1461,7 @@ impl Host {
                         };
                         renewal = Some((
                             heartbeat,
-                            std::thread::Builder::new()
-                                .name("host-executor-renewal".into())
-                                .spawn(submit)
+                            threads::spawn("host-executor-renewal", submit)
                                 .map_err(engine_unavailable)?,
                         ));
                     }
@@ -1510,7 +1478,9 @@ impl Host {
                 let (heartbeat, submit) = renewal.take().expect("finished renewal");
                 let (response, worker) = submit
                     .join()
-                    .map_err(|_| local("host_executor_renewal_thread_failed"))?;
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| local("host_executor_renewal_thread_failed"))?;
                 renew = Some(worker);
                 next = std::time::Instant::now() + Duration::from_secs(4);
                 if let Some(response) = response.as_ref() {

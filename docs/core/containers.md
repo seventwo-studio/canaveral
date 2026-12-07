@@ -831,6 +831,19 @@ SERVFAIL and each gap in DNS polling. DNS is polled on its own thread from
 the published network view, so a project attachment renewal holding the
 network controller no longer opens such a gap.
 
+The executor's helper threads (endpoint reads, project DNS, fence-floor
+reads, renewals and retirement reads) are plain OS threads with no ambient
+Tokio context. Each request enters the shared runtime with its bound
+created inside it, which a portable test checks on every hosted platform.
+A panic in any of them is logged at error level with the thread's name
+(`host_executor_thread_panicked`). Endpoint reads that end while their
+publication stands fail the execution (`host_executor_endpoint_reads_stopped`)
+rather than leave it resolving SERVFAIL. The DNS thread is restarted at most
+once a second (`host_executor_dns_thread_restarted`), since it keeps no state
+and every execution depends on it. A panicked renewal fails the execution;
+a panicked fence-floor or retirement read counts as a failed read and is
+retried.
+
 The fixture requires a committed exit code of zero from the HTTP client
 after it has renewed its lease. The host opens a containerd task wait before
 start and retains the returned status if the task disappears from inventory.

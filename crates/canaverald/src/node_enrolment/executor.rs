@@ -667,6 +667,8 @@ mod liveness;
 mod probes;
 #[cfg(any(target_os = "linux", test))]
 mod recovery;
+#[cfg(any(target_os = "linux", test))]
+mod threads;
 
 #[cfg(target_os = "linux")]
 mod worker;

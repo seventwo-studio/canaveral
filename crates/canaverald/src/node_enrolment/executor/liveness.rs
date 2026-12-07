@@ -271,6 +271,7 @@ mod tests {
             include_str!("worker.rs"),
             include_str!("liveness.rs"),
             include_str!("recovery.rs"),
+            include_str!("threads.rs"),
             include_str!("../host_executor_native.rs"),
             include_str!("../member.rs"),
         ];
