@@ -1492,6 +1492,9 @@ coverage:
     checks:
       - job: core/foundation
         tests:
+          - http::capability_routes::ssh::ssh_cancel_after_an_exit_status_keeps_trailing_output
+          - http::capability_routes::ssh::ssh_evicted_cancelled_command_closes_its_channel
+          - canaverald::capability_host::ssh::process::tests::only_an_acknowledged_signal_cancel_discards_later_output
           - http::capability_routes::ssh::ssh_passes_the_shared_process_checks
           - http::capability_routes::ssh::ssh_passes_the_shared_file_checks
           - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke

@@ -146,16 +146,22 @@ impl Status {
         };
     }
 
-    /// An acknowledged cancellation publishes its exit evidence at once and
-    /// discards remote output that arrives after it.
+    /// Whether a cancellation has the exit evidence it needs. A termination
+    /// signal after the cancel request publishes `cancelled` at once and
+    /// discards later output. An exit status means the command ended on its
+    /// own: SSH may still deliver output after it, so the state stays running
+    /// until the channel closes.
     fn finish_cancelled(&mut self) -> bool {
-        if self.exit.is_none() {
-            return false;
+        match self.exit {
+            None => false,
+            Some(Exit::Signal) if self.cancelled => {
+                if self.state == ProcessState::Running {
+                    self.finish();
+                }
+                true
+            }
+            Some(_) => true,
         }
-        if self.state == ProcessState::Running {
-            self.finish();
-        }
-        true
     }
 }
 
@@ -170,7 +176,18 @@ pub(super) struct Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
+        let open = !self.task.is_finished();
         self.task.abort();
+        // A job evicted or dropped before its channel closed still owns a
+        // server channel. Dropping the halves sends nothing, so close it.
+        if open {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let writer = self.writer.clone();
+                runtime.spawn(async move {
+                    let _ = deadline(writer.close()).await;
+                });
+            }
+        }
     }
 }
 
@@ -561,5 +578,27 @@ mod tests {
             Err(ErrorCode::CursorExpired)
         ));
         assert_eq!(tail.read(2, 4, false).unwrap().data.as_slice(), b"cdef");
+    }
+
+    #[tokio::test]
+    async fn only_an_acknowledged_signal_cancel_discards_later_output() {
+        let progress = Notify::new();
+        for (exit, state, kept) in [
+            (Exit::Signal, ProcessState::Cancelled, b"head".as_slice()),
+            (Exit::Code(0), ProcessState::Running, b"headtail".as_slice()),
+        ] {
+            let status = Mutex::new(Status::default());
+            buffer(b"head", false, 64, false, &status, &progress).await;
+            {
+                let mut status = status.lock().unwrap();
+                status.cancelled = true;
+                status.exit = Some(exit);
+                assert!(status.finish_cancelled());
+                assert_eq!(status.state, state);
+            }
+            buffer(b"tail", false, 64, false, &status, &progress).await;
+            let status = status.lock().unwrap();
+            assert_eq!(status.stdout.data.iter().copied().collect::<Vec<_>>(), kept);
+        }
     }
 }

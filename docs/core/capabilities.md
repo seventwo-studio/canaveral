@@ -709,8 +709,11 @@ bytes. Cancellation preserves buffered output and can discard further
 remote output to read a pending exit report. Its reply requires an SSH exit
 status or signal. An already received report survives a missing close
 packet. A close or deadline without an exit report yields an unknown outcome.
-Once cancellation is acknowledged, inspect reports the final state at once
-and output that arrives after it is discarded.
+A cancel acknowledged by a termination signal reports `cancelled` at once
+and discards output that arrives later. A cancel that finds an exit status
+returns at once, but the command stays running until its channel closes,
+because SSH can deliver output after the exit status. Evicting or dropping
+a command closes its channel.
 
 The SSH adapter runs the shared contract checks the agent runs for
 unsupported operations, processes, files, output backpressure and process

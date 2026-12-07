@@ -30,6 +30,8 @@ pub(super) enum Mode {
     RejectPty,
     Rekey,
     OpenTowardNode,
+    ExitThenTail,
+    SignalThenTail,
 }
 
 pub(super) fn private(seed: u8, comment: &str) -> keys::PrivateKey {
@@ -60,6 +62,7 @@ pub(super) struct Counts {
     pub reverse: Mutex<Vec<(&'static str, String)>>,
     pub windows: Mutex<Vec<(u32, u32)>>,
     pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
 }
 
 pub(super) enum Address {
@@ -283,6 +286,21 @@ impl server::Handler for Handler {
         if self.armed(Mode::CloseWithoutExit) {
             return session.close(channel);
         }
+        if self.armed(Mode::ExitThenTail) {
+            session.data(channel, b"head".as_slice())?;
+            session.exit_status_request(channel, 0)?;
+            tokio::spawn(tail_on_release(
+                session.handle(),
+                channel,
+                self.counts.clone(),
+            ));
+            return Ok(());
+        }
+        if self.armed(Mode::SignalThenTail) {
+            session.data(channel, b"head".as_slice())?;
+            self.waiting.insert(channel);
+            return Ok(());
+        }
         if self.armed(Mode::ExitWithoutClose) {
             return session.exit_status_request(channel, 19);
         }
@@ -346,6 +364,18 @@ impl server::Handler for Handler {
         if self.armed(Mode::IgnoreKill) {
             return Ok(());
         }
+        if self.armed(Mode::ExitThenTail) {
+            return Ok(());
+        }
+        if self.armed(Mode::SignalThenTail) {
+            session.exit_signal_request(channel, signal, false, "synthetic termination", "")?;
+            tokio::spawn(tail_on_release(
+                session.handle(),
+                channel,
+                self.counts.clone(),
+            ));
+            return Ok(());
+        }
         self.waiting.remove(&channel);
         session.exit_signal_request(channel, signal, false, "synthetic termination", "")?;
         session.close(channel)
@@ -379,6 +409,14 @@ impl server::Handler for Handler {
         self.files.spawn(sftp_server::run(connection, fs));
         Ok(())
     }
+}
+
+/// RFC 4254 lets output follow an exit report. Send it, and then close, when
+/// the test releases it.
+async fn tail_on_release(handle: server::Handle, channel: ChannelId, counts: Arc<Counts>) {
+    counts.release.notified().await;
+    let _ = handle.data(channel, b"tail".to_vec()).await;
+    let _ = handle.close(channel).await;
 }
 
 /// A hostile server opens every channel type the protocol lets it open toward

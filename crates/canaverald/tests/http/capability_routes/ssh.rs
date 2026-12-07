@@ -682,6 +682,93 @@ async fn ssh_cancel_without_exit_report_cannot_succeed() {
 }
 
 #[tokio::test]
+async fn ssh_cancel_after_an_exit_status_keeps_trailing_output() {
+    use cap::Operation::*;
+    let (key, credential) = key(57);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::ExitThenTail);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let id: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    // The command already reported exit status 0; cancel has its evidence.
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(2),
+        cap::CommandId {
+            command: id.command,
+        },
+    )
+    .await
+    .unwrap();
+    rig.counts.release.notify_one();
+    let status = inspect_until_complete(&mut h, id.command).await;
+    assert_eq!(status.state, cap::ProcessState::Exited);
+    assert_eq!(status.code, Some(0));
+    assert_eq!(status.stdout.data.as_slice(), b"headtail");
+    assert!(status.stdout.eof);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_evicted_cancelled_command_closes_its_channel() {
+    use cap::Operation::*;
+    let (key, credential) = key(58);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::SignalThenTail);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let first: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(2),
+        cap::CommandId {
+            command: first.command,
+        },
+    )
+    .await
+    .unwrap();
+    // The server reported the signal but never closes the channel.
+    let cancelled: cap::CommandStatus = h
+        .invoke(
+            CommandsInspect,
+            None,
+            cap::Inspect {
+                command: first.command,
+                stdout: 4,
+                stderr: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, cap::ProcessState::Cancelled);
+    let _: cap::CommandId = h
+        .invoke(CommandsRun, Some(3), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    assert_eq!(rig.counts.channel_closes.load(Ordering::SeqCst), 0);
+    // A third command evicts the drained one, which must close its channel.
+    let _: cap::CommandId = h
+        .invoke(CommandsRun, Some(4), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        while rig.counts.channel_closes.load(Ordering::SeqCst) == 0 {
+            rig.counts.entered.notified().await;
+        }
+    })
+    .await
+    .expect("the evicted command's channel must be closed");
+    assert_eq!(rig.counts.channel_closes.load(Ordering::SeqCst), 1);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
 async fn ssh_finished_commands_keep_their_slot_until_output_is_acknowledged() {
     use cap::Operation::*;
     let (key, credential) = key(64);
