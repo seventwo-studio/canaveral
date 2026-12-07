@@ -1487,6 +1487,15 @@ coverage:
           - http::capability_routes::ssh::ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin
           - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
   - capabilities:
+      - feature:ssh-shared-process-and-file-conformance
+      - feature:ssh-acknowledged-cancel-publishes-final-state
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_passes_the_shared_process_checks
+          - http::capability_routes::ssh::ssh_passes_the_shared_file_checks
+          - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
+  - capabilities:
       - feature:ssh-no-time-rekey-and-byte-retirement
     checks:
       - job: core/foundation

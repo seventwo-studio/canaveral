@@ -709,6 +709,19 @@ bytes. Cancellation preserves buffered output and can discard further
 remote output to read a pending exit report. Its reply requires an SSH exit
 status or signal. An already received report survives a missing close
 packet. A close or deadline without an exit report yields an unknown outcome.
+Once cancellation is acknowledged, inspect reports the final state at once
+and output that arrives after it is discarded.
+
+The SSH adapter runs the shared contract checks the agent runs for
+unsupported operations, processes, files, output backpressure and process
+timeouts, against the scripted server and, where the runner has OpenSSH,
+the processes checks against a real `sshd`. Its exceptions are protocol
+limits. A command that reaches its timeout reports `unknown` rather than
+`timed_out`, because the server gives no proof the process ended. Files
+mkdir returns `capability_unsupported`. Commands and terminals do not
+survive a daemon restart, so the agent's restart reattachment checks do not
+apply. The hard-link and special-file checks do not apply because SFTP v3
+cannot prove a link count; Files requires a confined workspace instead.
 
 Both terminal read operations require the same live capability channel and
 expire after 30 seconds without cursor progress. Repeating an acknowledged

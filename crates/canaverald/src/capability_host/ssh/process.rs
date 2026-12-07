@@ -135,6 +135,30 @@ impl Default for Status {
     }
 }
 
+impl Status {
+    /// Publish the outcome the exit report proves, or unknown without one.
+    fn finish(&mut self) {
+        (self.state, self.code, self.failure) = match self.exit {
+            Some(Exit::Code(code)) => (ProcessState::Exited, i32::try_from(code).ok(), None),
+            Some(Exit::Signal) if self.cancelled => (ProcessState::Cancelled, None, None),
+            Some(Exit::Signal) => (ProcessState::Failed, None, Some(Error::Io)),
+            None => (ProcessState::Unknown, None, None),
+        };
+    }
+
+    /// An acknowledged cancellation publishes its exit evidence at once and
+    /// discards remote output that arrives after it.
+    fn finish_cancelled(&mut self) -> bool {
+        if self.exit.is_none() {
+            return false;
+        }
+        if self.state == ProcessState::Running {
+            self.finish();
+        }
+        true
+    }
+}
+
 pub(super) struct Job {
     writer: Arc<ChannelWriteHalf<client::Msg>>,
     status: Arc<Mutex<Status>>,
@@ -320,7 +344,7 @@ impl Job {
     pub async fn cancel(&self) -> CapabilityResult<()> {
         {
             let mut state = self.status.lock().map_err(|_| ErrorCode::Internal)?;
-            if state.exit.is_some() {
+            if state.finish_cancelled() {
                 return Ok(());
             }
             if state.state != ProcessState::Running {
@@ -337,8 +361,8 @@ impl Job {
             loop {
                 let changed = self.completion.notified();
                 {
-                    let state = self.status.lock().map_err(|_| ErrorCode::Internal)?;
-                    if state.exit.is_some() {
+                    let mut state = self.status.lock().map_err(|_| ErrorCode::Internal)?;
+                    if state.finish_cancelled() {
                         return Ok(());
                     }
                     if state.state != ProcessState::Running {
@@ -420,6 +444,9 @@ async fn buffer(
         let changed = progress.notified();
         {
             let Ok(mut state) = status.lock() else { return };
+            if state.state != ProcessState::Running {
+                return;
+            }
             let cancelled = state.cancelled;
             let output = if stderr {
                 &mut state.stderr
@@ -482,15 +509,8 @@ async fn pump(
     let expired = tokio::time::timeout_at(end, run).await.is_err();
     let mut needs_cleanup = expired;
     if let Ok(mut state) = status.lock() {
-        (state.state, state.code, state.failure) = match state.exit {
-            Some(Exit::Code(code)) => (ProcessState::Exited, i32::try_from(code).ok(), None),
-            Some(Exit::Signal) if state.cancelled => (ProcessState::Cancelled, None, None),
-            Some(Exit::Signal) => (ProcessState::Failed, None, Some(Error::Io)),
-            None => {
-                needs_cleanup = true;
-                (ProcessState::Unknown, None, None)
-            }
-        };
+        needs_cleanup |= state.exit.is_none();
+        state.finish();
     }
     drop(attempt);
     completion.notify_one();

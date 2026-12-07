@@ -309,6 +309,7 @@ async fn ssh_commands_terminal_replay_exit_and_cancel_over_loopback() {
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 3);
     assert_eq!(rig.counts.signal.load(Ordering::SeqCst), 1);
     assert_eq!(rig.counts.resize.load(Ordering::SeqCst), 1);
+    assert_eq!(*rig.counts.windows.lock().unwrap(), [(100, 30)]);
     drop(h);
     routes.server.stop().await;
 }
@@ -572,6 +573,30 @@ fn run_request(mutation: u64) -> cap::Request {
         process("/bin/sleep", &["100"]),
     )
     .unwrap()
+}
+
+/// The shared process checks the agent passes, run over SSH.
+async fn shared_processes(h: &mut Harness<'_>) {
+    conformance::processes(
+        h,
+        process("/bin/echo", &["literal ; arguments"]),
+        process("/bin/cat", &["/dev/zero"]),
+        process("/bin/cat", &[]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ssh_passes_the_shared_process_checks() {
+    let (key, credential) = key(55);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    timeout(WAIT, shared_processes(&mut h)).await.unwrap();
+    assert_eq!(*rig.counts.windows.lock().unwrap(), [(96, 30)]);
+    assert_eq!(rig.counts.signal.load(Ordering::SeqCst), 1);
+    drop(h);
+    routes.server.stop().await;
 }
 
 #[tokio::test]
@@ -1802,8 +1827,21 @@ async fn ssh_openssh_unprivileged_smoke() {
         let status = inspect_until_complete(&mut h, command.command).await;
         assert_eq!(status.code, Some(0));
         assert_eq!(status.stdout.data.as_slice(), b"real sshd\n");
+        let _: cap::CommandStatus = h
+            .invoke(
+                cap::Operation::CommandsInspect,
+                None,
+                cap::Inspect {
+                    command: command.command,
+                    stdout: status.stdout.data.as_slice().len() as u64,
+                    stderr: status.stderr.data.as_slice().len() as u64,
+                },
+            )
+            .await
+            .unwrap();
+        shared_processes(&mut h).await;
     };
-    let ((), mut child) = timeout(WAIT, async { tokio::join!(request, fixture) })
+    let ((), mut child) = timeout(WAIT * 2, async { tokio::join!(request, fixture) })
         .await
         .unwrap();
     routes.server.stop().await;
@@ -1859,5 +1897,17 @@ async fn ssh_revocation_interrupts_a_command_waiting_for_its_exec_reply() {
         .http_call(ad.channel, run_request(2))
         .await
         .code(ErrorCode::NotFound);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_passes_the_shared_file_checks() {
+    let (key, credential) = key(56);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    timeout(WAIT, conformance::files(&mut h)).await.unwrap();
+    assert!(!rig.root.join("contract-directory").exists());
+    assert_eq!(std::fs::read_dir(&rig.root).unwrap().count(), 0);
     routes.server.stop().await;
 }

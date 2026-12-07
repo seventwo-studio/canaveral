@@ -58,6 +58,7 @@ pub(super) struct Counts {
     pub commits: AtomicUsize,
     pub auth: AtomicUsize,
     pub reverse: Mutex<Vec<(&'static str, String)>>,
+    pub windows: Mutex<Vec<(u32, u32)>>,
     pub entered: tokio::sync::Notify,
 }
 
@@ -288,6 +289,10 @@ impl server::Handler for Handler {
         let line = std::str::from_utf8(line).unwrap();
         if self.terminals.contains(&channel) {
             session.data(channel, b"pty ready\n".as_slice())?;
+        } else if line == "cd './' && exec '/bin/echo' 'literal ; arguments'" {
+            session.data(channel, b"literal ; arguments\n".as_slice())?;
+            session.exit_status_request(channel, 0)?;
+            session.close(channel)?;
         } else if line.contains("/bin/echo") {
             assert!(line.starts_with("cd './' && exec '/bin/echo'"));
             assert!(line.ends_with("'literal ; $(still literal)'"));
@@ -295,7 +300,7 @@ impl server::Handler for Handler {
             session.extended_data(channel, 1, b"diagnostic".as_slice())?;
             session.exit_status_request(channel, 17)?;
             session.close(channel)?;
-        } else if line.contains("/bin/yes") {
+        } else if line.contains("/bin/yes") || line.ends_with("'/dev/zero'") {
             session.data(channel, vec![b'X'; 192 * 1024])?;
             self.waiting.insert(channel);
         } else {
@@ -325,7 +330,7 @@ impl server::Handler for Handler {
         _: u32,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        assert_eq!((cols, rows), (100, 30));
+        self.counts.windows.lock().unwrap().push((cols, rows));
         self.counts.resize.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

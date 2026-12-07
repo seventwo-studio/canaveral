@@ -284,6 +284,45 @@ pub async fn files(h: &mut impl Harness) {
     )
     .await
     .unwrap();
+    if !h.advertisement().supports(FilesMkdir) {
+        // An adapter without mkdir refuses it with the one stable error and
+        // still pages and deletes the file it wrote.
+        assert_eq!(
+            call::<Empty>(
+                h,
+                FilesMkdir,
+                Some(14),
+                Mkdir {
+                    path: "contract-directory".into(),
+                    mode: 0o700
+                }
+            )
+            .await,
+            Err(Error::CapabilityUnsupported)
+        );
+        let only: Page<FileInfo> = call(
+            h,
+            FilesList,
+            None,
+            List {
+                path: String::new(),
+                cursor: None,
+                limit: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(only.entries[0].name, path);
+        assert!(only.cursor.is_none());
+        let _: Empty = call(h, FilesDelete, Some(17), Path { path: path.clone() })
+            .await
+            .unwrap();
+        assert_eq!(
+            call::<Empty>(h, FilesDelete, Some(18), Path { path }).await,
+            Err(Error::NotFound)
+        );
+        return;
+    }
     let dir = "contract-directory".to_owned();
     assert_eq!(
         call::<Empty>(
@@ -370,6 +409,10 @@ pub async fn processes(h: &mut impl Harness, echo: Process, waiting: Process, te
         h.progress().await;
     }
     assert_eq!(output, b"literal ; arguments\n");
+    // Acknowledge the final bytes so the finished command releases its slot
+    // on adapters that advertise only two.
+    let acknowledged: CommandStatus = call(h, CommandsInspect, None, &cursor).await.unwrap();
+    assert!(acknowledged.stdout.data.as_slice().is_empty() && acknowledged.stdout.eof);
     assert_eq!(
         call::<CommandStatus>(
             h,
