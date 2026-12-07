@@ -218,7 +218,7 @@ impl ImportCatalogue {
 pub(crate) struct PlacementReconciler {
     controller: NodeActor,
     after: Option<Uuid>,
-    current: Option<(Object, u16, u16)>,
+    current: Option<(Object, u16, u16, Option<u16>)>,
 }
 
 impl PlacementReconciler {
@@ -228,6 +228,14 @@ impl PlacementReconciler {
             after: None,
             current: None,
         }
+    }
+
+    fn next_slot(&mut self) -> Option<(Object, u16)> {
+        let (object, next, count, retiring) = self.current?;
+        let replica = retiring.unwrap_or(next);
+        let next = next + u16::from(retiring.is_none());
+        self.current = (next < count).then_some((object, next, count, None));
+        Some((object, replica))
     }
 
     async fn read(&self, store: &SqliteStore, kind: QueryKind) -> Result<View, Failure> {
@@ -272,16 +280,15 @@ impl PlacementReconciler {
                         ..
                     }
                 )
-                .then_some((item.object, 0, item.replicas))
+                .then_some((item.object, 0, item.replicas, item.retiring))
             });
             if items.is_empty() {
                 return Ok(false);
             }
         }
-        let Some((object, replica, count)) = self.current else {
+        let Some((object, replica)) = self.next_slot() else {
             return Ok(true);
         };
-        self.current = (replica + 1 < count).then_some((object, replica + 1, count));
         let View::PermanentExecution(view) = self
             .read(store, QueryKind::PermanentExecution { object, replica })
             .await?
@@ -290,6 +297,10 @@ impl PlacementReconciler {
         };
         let resource = &view.resource;
         let deleting = resource.state == PermanentState::Deleting;
+        let scaling_down = view.retiring_replica == Some(replica);
+        if !scaling_down && replica >= resource.spec.replica_count() {
+            return Ok(true);
+        }
         if resource.state != PermanentState::Desired && !deleting {
             return Ok(true);
         }
@@ -309,15 +320,15 @@ impl PlacementReconciler {
                                 }
                             )
                         })
-                        || (permit.generation < resource.generation
+                        || ((deleting || scaling_down || permit.generation < resource.generation)
                             && run.first_dispatch.is_none()
                             && run.sample.is_none()
                             && run.hold.is_none()))
             })
         };
-        if deleting {
-            // A held or still running permit waits for the host's ordered
-            // report; deletion has already withdrawn its renewal.
+        if deleting || scaling_down {
+            // Renewal is withdrawn. A possibly running permit waits for
+            // the host's ordered report before reconciliation can release it.
             let action = match view.permit {
                 Some(permit) if ready_to_clean(permit) => RemotePlacement::Offer {
                     object,
@@ -326,7 +337,10 @@ impl PlacementReconciler {
                     node: permit.node,
                 },
                 Some(_) => return Ok(true),
-                None if view.reservation.is_some() || replica + 1 == count => {
+                None if scaling_down
+                    || view.reservation.is_some()
+                    || replica + 1 == resource.spec.replica_count() =>
+                {
                     RemotePlacement::Release { object, replica }
                 }
                 None => return Ok(true),
@@ -472,6 +486,30 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visits_highest_retiring_slot_before_desired_replicas() {
+        let controller = NodeActor {
+            node_id: Uuid::from_u128(1),
+            incarnation: 1,
+        };
+        let object = Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(2),
+                    project_id: Uuid::from_u128(3),
+                },
+                resource_kind: PermanentKind::Service,
+            },
+            id: Uuid::from_u128(4),
+        };
+        let mut reconciler = PlacementReconciler::new(controller);
+        reconciler.current = Some((object, 0, 2, Some(4)));
+        assert_eq!(reconciler.next_slot(), Some((object, 4)));
+        assert_eq!(reconciler.next_slot(), Some((object, 0)));
+        assert_eq!(reconciler.next_slot(), Some((object, 1)));
+        assert_eq!(reconciler.next_slot(), None);
+    }
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]

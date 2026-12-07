@@ -125,7 +125,8 @@ impl Queue {
     pub(super) fn intent(&self, dispatch: &RemoteDispatch) -> Result<Option<Intent>, Failure> {
         let intent = self.bound_intent(dispatch)?;
         if intent.as_ref().is_some_and(|intent| {
-            intent.dispatch.spec != dispatch.spec || intent.dispatch.images != dispatch.images
+            container_launch_digest(&intent.dispatch.spec, &intent.dispatch.images)
+                != container_launch_digest(&dispatch.spec, &dispatch.images)
         }) {
             return Err(local("host_executor_work_conflict"));
         }
@@ -1133,6 +1134,11 @@ pub(super) mod tests {
             RemoteResult::Unknown
         );
         let mut changed = dispatch.clone();
+        let PermanentConfig::Service(service) = &mut changed.spec.workload else {
+            unreachable!();
+        };
+        service.replicas += 1;
+        assert_eq!(queue.intent(&changed).unwrap(), Some(intent.clone()));
         changed.spec.name.push_str("-changed");
         assert!(queue.intent(&changed).is_err());
         let path = queue.path(dispatch.work, "receipt");

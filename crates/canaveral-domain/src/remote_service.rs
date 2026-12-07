@@ -199,9 +199,9 @@ pub enum RemotePlacement {
         progress: RemoteProgress,
         enrolment_key: String,
     },
-    /// Release one replica of a deleting service after its remote run is
-    /// cleaned: unassign it from its node, and from the last replica confirm
-    /// removal once every replica is unbound.
+    /// Release a cleaned remote replica's reservation. For the highest
+    /// retiring slot, finish scale-down once it is unbound. For a deleting
+    /// service, the last desired slot then confirms removal.
     Release { object: Object, replica: u16 },
 }
 

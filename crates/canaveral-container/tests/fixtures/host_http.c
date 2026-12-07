@@ -100,17 +100,22 @@ static int lookup(const char *name, struct in_addr *address) {
     return 1;
 }
 
-static int fetch(const char *name) {
+enum fetch_result { FETCH_OK, FETCH_DNS = 6, FETCH_TCP, FETCH_RESPONSE, FETCH_MARKER };
+
+static enum fetch_result fetch(const char *name) {
     struct sockaddr_in server = { .sin_family = AF_INET, .sin_port = htons(port) };
-    if (!lookup(name, &server.sin_addr)) return 0;
+    if (!lookup(name, &server.sin_addr)) return FETCH_DNS;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return 0;
+    if (fd < 0) return FETCH_TCP;
     timeout(fd);
+    if (connect(fd, (struct sockaddr *)&server, sizeof server)) {
+        close(fd);
+        return FETCH_TCP;
+    }
     const char request[] = "GET / HTTP/1.1\r\nHost: canaveral\r\nConnection: close\r\n\r\n";
     char body[sizeof response];
     size_t size = 0;
-    if (!connect(fd, (struct sockaddr *)&server, sizeof server)
-        && write_all(fd, request, sizeof request - 1)) {
+    if (write_all(fd, request, sizeof request - 1)) {
         while (size != sizeof body) {
             ssize_t count = recv(fd, body + size, sizeof body - size, 0);
             if (count <= 0) break;
@@ -118,21 +123,32 @@ static int fetch(const char *name) {
         }
     }
     close(fd);
-    return size == sizeof response - 1 && !memcmp(body, response, size);
+    return size == sizeof response - 1 && !memcmp(body, response, size)
+        ? FETCH_OK : FETCH_RESPONSE;
 }
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "serve")) return serve();
-    if (argc != 3 || strcmp(argv[1], "fetch")) return 5;
+    if (argc != 3 || (strcmp(argv[1], "fetch") && strcmp(argv[1], "fetch-renew"))) return 5;
+    const int renew = !strcmp(argv[1], "fetch-renew");
     const struct timespec retry = { .tv_nsec = 100000000 };
+    enum fetch_result furthest = FETCH_DNS;
     for (unsigned attempt = 0; attempt < 120; ++attempt) {
-        if (fetch(argv[2])) {
-            // Keep the task alive past the runtime's Start read-back.
-            const struct timespec running = { .tv_sec = 2 };
+        enum fetch_result result = fetch(argv[2]);
+        if (result == FETCH_OK) {
+            if (renew) {
+                FILE *marker = fopen("/tmp/cnv-http-verified", "wx");
+                if (!marker) return FETCH_MARKER;
+                int written = fputs("HTTP 200 hello-canaveral\n", marker);
+                if (fclose(marker) || written == EOF) return FETCH_MARKER;
+            }
+            // The Linux fixture leaves time for independent host renewals.
+            const struct timespec running = { .tv_sec = renew ? 12 : 2 };
             (void)nanosleep(&running, NULL);
             return 0;
         }
+        if (result > furthest) furthest = result;
         (void)nanosleep(&retry, NULL);
     }
-    return 6;
+    return furthest;
 }

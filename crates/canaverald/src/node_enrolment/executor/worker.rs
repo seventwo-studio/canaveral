@@ -198,6 +198,7 @@ pub(crate) struct FixtureControl {
     pub(crate) park: std::sync::atomic::AtomicBool,
     pub(crate) parked: std::sync::atomic::AtomicBool,
     pub(crate) first_cutoff_ms: std::sync::atomic::AtomicU64,
+    pub(crate) extended_leases: Mutex<BTreeMap<u64, u64>>,
 }
 
 impl Worker {
@@ -1149,40 +1150,25 @@ impl Host {
             let before = self.queue.sample().map_or(Instant(0), |(_, now)| now);
             let tick = binding.dispatch(ss::Event::Tick);
             let report = tick.report;
-            let recorded_expired = report
-                .protected_lease_expired
-                .is_some_and(|expiry| Some(expiry.execution) == report.armed_generation);
             let detail = (
                 tick.outcome,
                 report.inventory.state,
                 last_renewal,
                 installed.millis.get(),
             );
-            let due = match liveness::after_tick(
+            let due = match liveness::after_observation(
                 report.armed.map(|armed| armed.due),
-                recorded_expired,
                 report.inventory.state == VmState::Running,
-                before,
+                report
+                    .protected_lease_expired
+                    .is_some_and(|expiry| expiry.execution == intent.generation),
+                driver.exit.lock().is_ok_and(|exit| exit.is_some()),
             ) {
                 liveness::TickVerdict::Running(due) => due,
-                liveness::TickVerdict::LeaseExpired => {
-                    self.queue.record_authority_loss(
-                        intent,
-                        liveness::AuthorityLoss::LeaseExpired,
-                        &detail,
-                    )?;
-                    return Ok(());
-                }
-                liveness::TickVerdict::TaskNotRunning => {
-                    // A natural exit under a current lease. Stop asserting
-                    // Started without naming a loss; cleanup proves the exit.
-                    tracing::info!(
-                        condition = liveness::TASK_NOT_RUNNING,
-                        permit = work.permit.id,
-                        ?detail,
-                        "container task stopped under a current lease"
-                    );
-                    self.write_receipt(intent, Uuid::nil(), Instant(0), RemoteResult::Unknown)?;
+                liveness::TickVerdict::Ended(loss) => {
+                    if let Some(loss) = loss {
+                        self.queue.record_authority_loss(intent, loss, &detail)?;
+                    }
                     return Ok(());
                 }
             };
@@ -1322,6 +1308,39 @@ impl Host {
                     ));
                     if let Some(response) = response.as_ref() {
                         let renewed = binding.dispatch(ss::Event::Renewal(response));
+                        // Dispatch checks inventory before applying a grant.
+                        // A workload can exit while the reply is in flight.
+                        if let liveness::TickVerdict::Ended(loss) = liveness::after_observation(
+                            renewed.report.armed.map(|armed| armed.due),
+                            renewed.report.inventory.state == VmState::Running,
+                            renewed
+                                .report
+                                .protected_lease_expired
+                                .is_some_and(|expiry| expiry.execution == intent.generation),
+                            driver.exit.lock().is_ok_and(|exit| exit.is_some()),
+                        ) {
+                            if let Some(loss) = loss {
+                                self.queue.record_authority_loss(
+                                    intent,
+                                    loss,
+                                    &(renewed.outcome, renewed.report.inventory.state),
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                        #[cfg(all(test, feature = "native-host-fixture"))]
+                        if let (Some(control), Some(ss::Outcome::Accepted(deadline))) =
+                            (&self.fixture_control, renewed.outcome)
+                        {
+                            if deadline.due > due {
+                                *control
+                                    .extended_leases
+                                    .lock()
+                                    .unwrap()
+                                    .entry(work.permit.id)
+                                    .or_default() += 1;
+                            }
+                        }
                         tracing::debug!(
                             permit = work.permit.id,
                             challenge = heartbeat.request.challenge,

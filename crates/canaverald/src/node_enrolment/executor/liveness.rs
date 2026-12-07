@@ -77,45 +77,40 @@ pub(super) fn observation_anchor(reported: Option<Instant>, sampled_before: Inst
     reported.map_or(sampled_before, |reported| reported.min(sampled_before))
 }
 
-/// What one supervisor tick says about a running execution.
+/// What one supervisor observation, a tick or a renewal reply, says about a
+/// running execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum TickVerdict {
-    /// The lease is armed and current until this due time and the task runs.
+    /// The task runs under an armed lease due at this time.
     Running(Instant),
-    /// The lease is missing, recorded as expired or past due.
-    LeaseExpired,
-    /// The task stopped under a current lease, such as a natural exit. This
-    /// is not a loss of authority; cleanup decides the result.
-    TaskNotRunning,
+    /// The loop ends, naming a loss of authority unless there is none.
+    Ended(Option<AuthorityLoss>),
 }
 
-/// Names the tick's outcome. A lease that is missing, that the supervisor
-/// recorded as expired for this execution, or whose due time is not after a
-/// clock sample taken before the tick, expired. Only a current lease lets a
-/// stopped task count as stopped rather than expired.
-pub(super) fn after_tick(
+/// The one rule for ending the loop. The task keeps running only while the
+/// supervisor reports it running under an armed lease. Otherwise the loss is
+/// named by [`observation_loss`]: positive natural-exit evidence is no loss,
+/// only an expiry the supervisor confirmed for this execution is
+/// `LeaseExpired`, and anything else is `TaskNotRunning`.
+pub(super) fn after_observation(
     armed_due: Option<Instant>,
-    recorded_expired: bool,
     running: bool,
-    sampled_before: Instant,
+    confirmed_expired: bool,
+    natural_exit: bool,
 ) -> TickVerdict {
     match armed_due {
-        None => TickVerdict::LeaseExpired,
-        Some(due) if recorded_expired || due <= sampled_before => TickVerdict::LeaseExpired,
-        Some(_) if !running => TickVerdict::TaskNotRunning,
-        Some(due) => TickVerdict::Running(due),
+        Some(due) if running => TickVerdict::Running(due),
+        _ => TickVerdict::Ended(observation_loss(confirmed_expired, natural_exit)),
     }
 }
-
-/// Logged when a task stops under a current lease. It is not an authority
-/// loss and is never recorded in the receipt.
-pub(super) const TASK_NOT_RUNNING: &str = "host_executor_task_not_running";
 
 /// Why a running execution lost its authority to keep running.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AuthorityLoss {
-    /// The supervisor lease is missing, recorded as expired or past due.
+    /// The supervisor confirmed expiry of this execution's lease.
     LeaseExpired,
+    /// The supervisor lost running evidence without confirming lease expiry.
+    TaskNotRunning,
     /// The installed network attachment deadline passed.
     AttachmentCutoff,
     /// The attachment deadline could not be replaced in time.
@@ -130,11 +125,24 @@ impl AuthorityLoss {
     pub(super) fn condition(self) -> &'static str {
         match self {
             Self::LeaseExpired => "host_executor_lease_expired",
+            Self::TaskNotRunning => "host_executor_task_not_running",
             Self::AttachmentCutoff => "host_executor_attachment_cutoff_reached",
             Self::AttachmentRenewalUnconfirmed => "host_executor_attachment_renewal_unconfirmed",
             Self::AssignmentFenced => "host_executor_assignment_fenced",
             Self::ClockUnavailable => "host_executor_boot_clock_unavailable",
         }
+    }
+}
+
+/// Classify why the loop ended after an observation that cannot continue
+/// running. Positive natural-exit evidence survives a later supervisor stop.
+pub(super) fn observation_loss(expired: bool, natural_exit: bool) -> Option<AuthorityLoss> {
+    if natural_exit {
+        None
+    } else if expired {
+        Some(AuthorityLoss::LeaseExpired)
+    } else {
+        Some(AuthorityLoss::TaskNotRunning)
     }
 }
 
@@ -167,6 +175,46 @@ mod tests {
     }
 
     #[test]
+    fn only_a_running_task_under_an_armed_lease_continues() {
+        let due = Instant(20 * SEC);
+        for expired in [false, true] {
+            assert_eq!(
+                after_observation(Some(due), true, expired, false),
+                TickVerdict::Running(due)
+            );
+        }
+        for (armed, running) in [(Some(due), false), (None, true), (None, false)] {
+            for expired in [false, true] {
+                for exited in [false, true] {
+                    assert_eq!(
+                        after_observation(armed, running, expired, exited),
+                        TickVerdict::Ended(observation_loss(expired, exited))
+                    );
+                }
+            }
+        }
+        // A natural exit under a current lease is not a lease expiry.
+        assert_eq!(
+            after_observation(Some(due), false, false, true),
+            TickVerdict::Ended(None)
+        );
+    }
+
+    #[test]
+    fn natural_exit_during_renewal_is_not_authority_loss() {
+        assert_eq!(observation_loss(false, true), None);
+        assert_eq!(observation_loss(true, true), None);
+        assert_eq!(
+            observation_loss(false, false),
+            Some(AuthorityLoss::TaskNotRunning)
+        );
+        assert_eq!(
+            observation_loss(true, false),
+            Some(AuthorityLoss::LeaseExpired)
+        );
+    }
+
+    #[test]
     fn held_or_stale_renewal_retries_only_while_the_installed_margin_remains() {
         let cutoff = Instant(20 * SEC);
         for (transient, now, expected) in [
@@ -189,6 +237,10 @@ mod tests {
         for (loss, name) in [
             (AuthorityLoss::LeaseExpired, "host_executor_lease_expired"),
             (
+                AuthorityLoss::TaskNotRunning,
+                "host_executor_task_not_running",
+            ),
+            (
                 AuthorityLoss::AttachmentCutoff,
                 "host_executor_attachment_cutoff_reached",
             ),
@@ -207,7 +259,6 @@ mod tests {
         ] {
             assert_eq!(loss.condition(), name);
         }
-        assert_eq!(TASK_NOT_RUNNING, "host_executor_task_not_running");
     }
 
     /// Every executor condition the runbook names exists as that exact
@@ -241,34 +292,6 @@ mod tests {
             assert!(
                 sources.iter().any(|source| source.contains(&literal)),
                 "{name} is documented but not used"
-            );
-        }
-    }
-
-    #[test]
-    fn a_stopped_task_under_a_current_lease_is_not_a_lease_expiry() {
-        let before = Instant(10 * SEC);
-        let current = Some(Instant(20 * SEC));
-        assert_eq!(
-            after_tick(current, false, true, before),
-            TickVerdict::Running(Instant(20 * SEC))
-        );
-        assert_eq!(
-            after_tick(current, false, false, before),
-            TickVerdict::TaskNotRunning
-        );
-        for running in [true, false] {
-            assert_eq!(
-                after_tick(None, false, running, before),
-                TickVerdict::LeaseExpired
-            );
-            assert_eq!(
-                after_tick(current, true, running, before),
-                TickVerdict::LeaseExpired
-            );
-            assert_eq!(
-                after_tick(Some(before), false, running, before),
-                TickVerdict::LeaseExpired
             );
         }
     }

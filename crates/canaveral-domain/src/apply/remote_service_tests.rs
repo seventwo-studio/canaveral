@@ -1569,6 +1569,11 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
                 Applied::Rejected(_)
             ));
         }
+        let exited = permanent::row(&tx, object).ok().unwrap();
+        assert!(!exited
+            .conditions
+            .iter()
+            .any(|entry| entry.reason == PermanentHold::Start.reason()));
         let offer = RemotePlacement::Offer {
             object,
             replica: 0,
@@ -1771,5 +1776,252 @@ fn remote_launch_edits_wait_for_old_permit_cleanup_before_replacement() {
             remote(&mut tx, CONTROL, release(0)),
             Applied::Rejected(ErrorCode::PermanentReportStale)
         );
+    }
+}
+
+#[test]
+fn remote_scale_down_releases_only_after_cleanup_and_finishes_deletion() {
+    for (deleting, started) in [(false, true), (true, true), (true, false)] {
+        let (mut tx, object, owner, _) = fixture_with_service();
+        attest(&mut tx, HOST);
+        resource_reply(remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(images()),
+            },
+        ));
+        assert_eq!(place_replica(&mut tx, object, 0), HOST);
+        assert_eq!(place_replica(&mut tx, object, 1), HOST);
+        let (first, next) = dispatch(&tx, HOST, None);
+        let first = first.unwrap();
+        let second = dispatch(&tx, HOST, next).0.unwrap();
+        let launch = |row: &RemoteDispatch| container_launch_digest(&row.spec, &row.images);
+        let report = |work, sequence, result| RemotePlacement::Report {
+            progress: RemoteProgress {
+                work,
+                sequence,
+                result,
+            },
+            enrolment_key: HOST_KEY.into(),
+        };
+        let offer = |replica| RemotePlacement::Offer {
+            object,
+            replica,
+            generation: 1,
+            node: HOST,
+        };
+        let release = |replica| RemotePlacement::Release { object, replica };
+        assert_eq!(
+            remote(
+                &mut tx,
+                CONTROL,
+                report(first.work, 1, RemoteResult::Accepted)
+            ),
+            Applied::Empty
+        );
+        resource_reply(remote(
+            &mut tx,
+            CONTROL,
+            report(first.work, 2, RemoteResult::Started),
+        ));
+        if started {
+            assert_eq!(
+                remote(
+                    &mut tx,
+                    CONTROL,
+                    report(second.work, 1, RemoteResult::Accepted)
+                ),
+                Applied::Empty
+            );
+            resource_reply(remote(
+                &mut tx,
+                CONTROL,
+                report(second.work, 2, RemoteResult::Started),
+            ));
+            let position = LeasePosition {
+                term: 1,
+                index: 20,
+                leader: CONTROL.node_id,
+            };
+            let admission = LeaseAdmission {
+                binding: LeaseBinding::Container {
+                    work: second.work,
+                    launch: launch(&second),
+                },
+                execution: ProtectedExecution {
+                    installation_id: id(90),
+                    workload_id: second.assignment_id,
+                    node: HOST,
+                    generation: second.work.generation(),
+                    execution_generation: id(35),
+                    epoch: LEASE_EPOCH,
+                    boot_origin: id(36),
+                    supervisor_origin: 1,
+                },
+                permit_id: second.work.permit.id,
+                admission: position,
+                required_revocation: 0,
+                roster: position,
+                voter_keys_digest: [8; 32],
+            };
+            assert_eq!(
+                apply(
+                    &mut tx,
+                    Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        operation: None,
+                        if_match: None,
+                        mutation: Mutation::AdmitProtectedExecution { admission },
+                    })
+                )
+                .unwrap(),
+                Applied::Empty.into()
+            );
+        }
+        let version = permanent::row(&tx, object).ok().unwrap().version;
+        let scaled = resource_reply(run(
+            &mut tx,
+            command(
+                owner,
+                32,
+                Some(version),
+                patch_spec(
+                    object,
+                    serde_json::json!({"workload":{"config":{"replicas":1}}}),
+                ),
+            ),
+        ));
+        assert_eq!(scaled.generation, first.work.generation());
+        assert_eq!(
+            permanent::retiring_replica(&tx, object, &scaled).unwrap(),
+            Some(1)
+        );
+        let Collection::Permanent { project, .. } = object.collection else {
+            unreachable!();
+        };
+        let scope = EphemeralScope::Project { project };
+        let node = fixture_node(&tx, HOST);
+        assert!(committed_container_work(&tx, &node, project, first.work, launch(&first)).unwrap());
+        assert!(
+            !committed_container_work(&tx, &node, project, second.work, launch(&second)).unwrap()
+        );
+        if deleting {
+            resource_reply(run(
+                &mut tx,
+                command(
+                    owner,
+                    33,
+                    Some(scaled.version),
+                    Mutation::DeletePermanent { object },
+                ),
+            ));
+            assert_eq!(
+                remote(&mut tx, CONTROL, release(0)),
+                Applied::Rejected(ErrorCode::PermanentBusy)
+            );
+        }
+        attest(&mut tx, HOST);
+        assert_eq!(
+            remote(&mut tx, CONTROL, release(2)),
+            Applied::Rejected(ErrorCode::PermanentReportStale)
+        );
+        assert_eq!(
+            remote(&mut tx, CONTROL, release(1)),
+            Applied::Rejected(ErrorCode::PermanentBusy)
+        );
+        if started {
+            assert_eq!(
+                read_as(
+                    &tx,
+                    Actor::Internal,
+                    QueryKind::ContainerFenceFloor {
+                        node: HOST,
+                        executions: vec![id(35)],
+                    }
+                )
+                .unwrap(),
+                View::ContainerFenceFloor(vec![id(35)])
+            );
+            let retiring = dispatch(&tx, HOST, next).0.unwrap();
+            assert_eq!(retiring.work, second.work);
+            assert!(retiring.images.is_empty());
+            assert_eq!(retiring.progress.unwrap().result, RemoteResult::Started);
+            remote(
+                &mut tx,
+                CONTROL,
+                report(second.work, 3, RemoteResult::Unknown),
+            );
+            assert_eq!(remote(&mut tx, CONTROL, offer(1)), Applied::Empty);
+            assert_eq!(
+                remote(&mut tx, CONTROL, release(1)),
+                Applied::Rejected(ErrorCode::PermanentBusy)
+            );
+            resource_reply(remote(
+                &mut tx,
+                CONTROL,
+                report(second.work, 4, RemoteResult::Absent),
+            ));
+            // Generic Unassign would already accept the positive stop proof.
+            // Remote Release waits for Offer to clean the permit and its run.
+            assert!(permanent::ensure_permanent_stopped(&tx, second.assignment_id).is_ok());
+            assert_eq!(
+                remote(&mut tx, CONTROL, release(1)),
+                Applied::Rejected(ErrorCode::PermanentBusy)
+            );
+        } else {
+            assert!(dispatch(&tx, HOST, next).0.is_none());
+            assert_eq!(
+                remote(
+                    &mut tx,
+                    CONTROL,
+                    report(second.work, 1, RemoteResult::Accepted)
+                ),
+                Applied::Rejected(ErrorCode::PermanentReportAuthority)
+            );
+        }
+        resource_reply(remote(&mut tx, CONTROL, offer(1)));
+        assert!(matches!(
+            remote(&mut tx, CONTROL, release(1)),
+            Applied::Resource(Resource::Node(_))
+        ));
+        assert_eq!(permanent::usage(&tx, scope).unwrap().count, 2);
+        let finished = resource_reply(remote(&mut tx, CONTROL, release(1)));
+        assert_eq!(
+            permanent::retiring_replica(&tx, object, &finished).unwrap(),
+            None
+        );
+        assert_eq!(permanent::usage(&tx, scope).unwrap().count, 1);
+        assert!(finished.observed.iter().all(|sample| sample.replica == 0));
+        assert_eq!(
+            permanent::report_permit(&tx, object, 0).unwrap(),
+            Some(first.work.permit)
+        );
+
+        if deleting {
+            resource_reply(remote(
+                &mut tx,
+                CONTROL,
+                report(first.work, 3, RemoteResult::Absent),
+            ));
+            resource_reply(remote(&mut tx, CONTROL, offer(0)));
+            assert!(matches!(
+                remote(&mut tx, CONTROL, release(0)),
+                Applied::Resource(Resource::Node(_))
+            ));
+            assert!(!matches!(
+                remote(&mut tx, CONTROL, release(0)),
+                Applied::Rejected(_)
+            ));
+            assert!(permanent::row(&tx, object).is_err());
+            assert_eq!(permanent::usage(&tx, scope).unwrap().count, 0);
+        } else {
+            assert!(
+                committed_container_work(&tx, &node, project, first.work, launch(&first)).unwrap()
+            );
+        }
     }
 }
