@@ -420,8 +420,28 @@ impl Drop for Proxy {
 }
 
 pub(super) struct Connection {
-    pub handle: client::Handle<Peer>,
+    pub handle: Arc<client::Handle<Peer>>,
     _proxy: Proxy,
+    _liveness: Proxy,
+}
+
+const LIVENESS_INTERVAL: Duration = Duration::from_secs(10);
+const LIVENESS_REPLY: Duration = Duration::from_secs(20);
+
+/// Probe the server with at most one ping outstanding and return when one goes
+/// unanswered. russh's own keepalive queues an entry per probe until the
+/// server answers and resets its miss count on any traffic, so a server that
+/// never answers but keeps sending would grow that queue without bound.
+async fn liveness<P>(mut ping: impl FnMut() -> P)
+where
+    P: std::future::Future<Output = Result<(), russh::Error>>,
+{
+    loop {
+        tokio::time::sleep(LIVENESS_INTERVAL).await;
+        if !matches!(timeout(LIVENESS_REPLY, ping()).await, Ok(Ok(()))) {
+            return;
+        }
+    }
 }
 
 fn client_config() -> client::Config {
@@ -429,8 +449,8 @@ fn client_config() -> client::Config {
         window_size: SSH_WINDOW,
         maximum_packet_size: SSH_PACKET,
         channel_buffer_size: 4,
-        keepalive_interval: Some(Duration::from_secs(10)),
-        keepalive_max: 2,
+        // The node runs its own liveness probe; see `liveness`.
+        keepalive_interval: None,
         inactivity_timeout: Some(Duration::from_secs(300)),
         limits: russh::Limits {
             rekey_time_limit: REKEY_TIME_LIMIT,
@@ -499,9 +519,19 @@ impl Connection {
             .map_err(|_| ErrorCode::Internal)?
             .ok_or(ErrorCode::CapabilityIo)?;
         pin.save(actual)?;
+        let handle = Arc::new(handle);
+        let probe = handle.clone();
+        let liveness = Proxy(tokio::spawn(async move {
+            let target = &probe;
+            liveness(|| target.send_ping()).await;
+            let _ = probe
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await;
+        }));
         Ok(Self {
             handle,
             _proxy: proxy,
+            _liveness: liveness,
         })
     }
 
@@ -640,5 +670,82 @@ mod tests {
         assert!(REKEY_TIME_LIMIT >= Duration::from_secs(365 * 24 * 60 * 60));
         assert_eq!(limits.rekey_read_limit, 1 << 30);
         assert_eq!(limits.rekey_write_limit, 1 << 30);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn liveness_keeps_one_probe_outstanding_and_stops_when_it_is_unanswered() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let answered = AtomicUsize::new(0);
+        let probe = timeout(Duration::from_secs(95), async {
+            liveness(|| {
+                answered.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(()))
+            })
+            .await
+        })
+        .await;
+        assert!(
+            probe.is_err(),
+            "an answering server keeps the probe running"
+        );
+        assert_eq!(answered.load(Ordering::SeqCst), 9);
+
+        let sent = AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
+        liveness(|| {
+            sent.fetch_add(1, Ordering::SeqCst);
+            std::future::pending()
+        })
+        .await;
+        assert_eq!(start.elapsed(), LIVENESS_INTERVAL + LIVENESS_REPLY);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert!(client_config().keepalive_interval.is_none());
+    }
+
+    struct Accepting;
+
+    impl russh::server::Handler for Accepting {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_answering_transport_outlives_the_inactivity_timeout() {
+        let (node, guest) = tokio::io::duplex(SSH_WINDOW as usize);
+        let key = keys::PrivateKey::new(Ed25519Keypair::from_seed(&[7; 32]).into(), "").unwrap();
+        let config = russh::server::Config {
+            keys: vec![key],
+            inactivity_timeout: None,
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            let (_, driver) = russh::server::start_stream(Arc::new(config), guest, Accepting)
+                .await
+                .unwrap();
+            let _ = driver.await;
+        });
+        let connection = handshake(&Raw(Mutex::new(Some(node)))).await.unwrap();
+        let inactivity = client_config().inactivity_timeout.unwrap();
+        tokio::time::sleep(inactivity * 3).await;
+        assert!(!connection.handle.is_closed());
+        assert!(connection.channel().await.is_ok());
+        server.abort();
     }
 }

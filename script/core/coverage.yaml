@@ -1507,6 +1507,13 @@ coverage:
           - canaverald::capability_host::ssh::transport::tests::the_client_never_rekeys_on_time_and_keeps_the_byte_limits
           - http::capability_routes::ssh::ssh_rekey_closes_the_unverified_transport
   - capabilities:
+      - feature:ssh-liveness-probe-bounded
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::ssh::transport::tests::liveness_keeps_one_probe_outstanding_and_stops_when_it_is_unanswered
+          - canaverald::capability_host::ssh::transport::tests::an_idle_answering_transport_outlives_the_inactivity_timeout
+  - capabilities:
       - feature:ssh-refuses-server-opened-channels
     checks:
       - job: core/foundation

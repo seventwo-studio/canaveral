@@ -695,8 +695,11 @@ running commands intact.
 
 Secret resolution, attachment, identification and key exchange, authentication,
 channel and session requests, and each SFTP request have five-second phase
-deadlines. SSH keepalive probes run at ten-second intervals with a limit of
-two unanswered probes and a five-minute inactivity timeout. The node rechecks
+deadlines. The node probes each SSH transport with one ping at a time: ten seconds
+after the last answer it sends a ping, and when no answer arrives within
+twenty seconds it closes the transport, so probes never queue behind a
+server that keeps sending but never answers. The inactivity timeout is five
+minutes. The node rechecks
 the lease before dispatch and drops the transport on lease end, revocation
 or Lifecycle transition. The SSH service and the supervisor remain responsible
 for reaping remote processes that survive a channel close.
