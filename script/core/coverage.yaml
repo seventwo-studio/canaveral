@@ -46,10 +46,14 @@ coverage:
           - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
   - capabilities:
       - feature:remote-service-deletion-after-lease-loss
+      - feature:remote-service-deletion-after-terminal-receipt
+      - feature:remote-service-exit-restart-policy
     checks:
       - job: core/foundation
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_after_lease_loss_retires_the_exact_permit_and_finishes
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_finishes_for_terminal_receipts_before_or_after_delete
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_natural_exit_reoffers_only_after_policy_backoff
           - command_roundtrip::command_roundtrip
   - capabilities:
       - feature:container-launch-store-format-fence

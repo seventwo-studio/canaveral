@@ -488,16 +488,24 @@ pub(super) fn prepare(
                     replica,
                     permit,
                 };
-                if permit.node == node
-                    && permit.generation == generation
-                    && progress(reader, work)?.is_some_and(|progress| {
-                        matches!(
-                            progress.result,
-                            RemoteResult::Refused { .. } | RemoteResult::Absent
-                        )
-                    })
-                {
-                    permanent::clean_retired_remote_run(&mut plan, reader, value, work)?;
+                if permit.node == node && permit.generation == generation {
+                    if let Some(entry) = progress(reader, work)? {
+                        match entry.result {
+                            RemoteResult::Exited { .. } => permanent::clean_retired_remote_run(
+                                &mut plan,
+                                reader,
+                                value,
+                                work,
+                                Some(entry.sequence),
+                            )?,
+                            RemoteResult::Refused { .. } | RemoteResult::Absent => {
+                                permanent::clean_retired_remote_run(
+                                    &mut plan, reader, value, work, None,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 return Ok(plan);
             }
@@ -638,6 +646,8 @@ fn report(
                 | RemoteResult::Probe { .. }
                 | RemoteResult::Unknown
                 | RemoteResult::Absent
+                | RemoteResult::Exited { .. }
+                | RemoteResult::Refused { .. }
         );
     if !view.runnable && !deleting {
         return Err(ErrorCode::PermanentReportAuthority.into());
@@ -653,6 +663,14 @@ fn report(
     use RemoteResult::*;
     if deleting && matches!(next.result, Started | Probe { .. }) {
         return Ok(Plan::new(Applied::Empty));
+    }
+    if let Exited { container, .. } = next.result {
+        let PermanentConfig::Service(spec) = &view.resource.spec.workload else {
+            return Err(StoreError::Corrupt.into());
+        };
+        if usize::from(container) >= spec.containers.len() {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
     }
     let update = |update| Mutation::UpdatePermanentRun { work, update };
     let mutation = match (previous.map(|previous| previous.result), next.result) {
@@ -691,29 +709,21 @@ fn report(
                 container,
                 exit_status,
             },
-        ) => {
-            let PermanentConfig::Service(spec) = &view.resource.spec.workload else {
-                return Err(StoreError::Corrupt.into());
-            };
-            if usize::from(container) >= spec.containers.len() {
-                return Err(ErrorCode::InvalidRequest.into());
-            }
-            update(PermanentRunUpdate::Observe(PermanentObservation {
-                sequence: next.sequence,
-                exits: 1,
-                restarts: 0,
-                uncertain_if_live: true,
-                state: PermanentObservationState::Exited {
-                    container: Some(container),
-                    failed: exit_status != 0,
-                    pending_hold: None,
-                },
-            }))
-        }
+        ) if !deleting => update(PermanentRunUpdate::Observe(PermanentObservation {
+            sequence: next.sequence,
+            exits: 1,
+            restarts: 0,
+            uncertain_if_live: true,
+            state: PermanentObservationState::Exited {
+                container: Some(container),
+                failed: exit_status != 0,
+                pending_hold: None,
+            },
+        })),
         (Some(Accepted | Started | Probe { .. }), Unknown) => {
             update(PermanentRunUpdate::Hold(PermanentHold::Start))
         }
-        (Some(Accepted | Started | Probe { .. } | Unknown), Absent) => {
+        (Some(Accepted | Started | Probe { .. } | Unknown), Absent | Exited { .. }) => {
             // Only a cleanup that proved stop, destroy and detach reports
             // absence. It clears a start hold and releases the permit for a
             // fresh offer through the same path as a refused launch.
@@ -725,6 +735,7 @@ fn report(
                 &mut value,
                 work,
                 next.sequence,
+                false,
             )? {
                 permanent::publish(&mut plan, work.object, value)?;
             }

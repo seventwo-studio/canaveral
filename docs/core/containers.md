@@ -687,8 +687,12 @@ server's project name and exits zero after an HTTP 2xx response. On node 1,
 search the control service journal
 for `committed remote container exit` with the client service ID and an
 exit status of zero. Use `sudo journalctl -u "$CONTROL_UNIT" --since '5 minutes ago'`.
-Delete the client after verification, since reconciliation may offer a
-permanent service again after exit.
+Delete the client after verification. A reported container exit includes
+proof that the host cleaned up the whole replica. After retiring the old
+permit, control can offer a replacement with bounded backoff for `always`
+or for a nonzero exit under `on_failure`. A successful exit under
+`on_failure` or any exit under `never` suppresses a replacement at that
+generation.
 
 ~~~bash
 version=$(cnv permanent --organisation "$ORG" --project "$PROJECT" service show "$CLIENT" | jq -er .version)

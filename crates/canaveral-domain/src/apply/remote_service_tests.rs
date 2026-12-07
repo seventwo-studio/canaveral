@@ -27,6 +27,12 @@ fn remote(tx: &mut MemoryTransaction, controller: NodeActor, action: RemotePlace
 }
 
 fn fixture_with_service() -> (MemoryTransaction, Object, Actor, PermanentSpec) {
+    fixture_with_restart_policy(None)
+}
+
+fn fixture_with_restart_policy(
+    restart_policy: Option<RestartPolicy>,
+) -> (MemoryTransaction, Object, Actor, PermanentSpec) {
     let (mut tx, _, owner, project) = fixture_with_project();
     for host in [HOST, SECOND] {
         let mut node = fixture_node(&tx, host);
@@ -43,7 +49,12 @@ fn fixture_with_service() -> (MemoryTransaction, Object, Actor, PermanentSpec) {
         put_node(&mut tx, node);
     }
     let object = object(project, PermanentKind::Service, 1_401);
-    let desired = spec(PermanentKind::Service, 16);
+    let mut desired = spec(PermanentKind::Service, 16);
+    if let (Some(policy), PermanentConfig::Service(service)) =
+        (restart_policy, &mut desired.workload)
+    {
+        service.containers[0].restart_policy = policy;
+    }
     resource_reply(run(
         &mut tx,
         command(
@@ -1286,21 +1297,23 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
         tx.get(&RecordKey::RemoteProgress(object, 0)).unwrap(),
         Some(Record::RemoteProgress(progress)) if progress.sequence == 2
     ));
-    for refused in [
-        RemoteResult::Accepted,
-        RemoteResult::Exited {
-            container: 0,
-            exit_status: 0,
-        },
-        RemoteResult::Refused {
-            reason: RemoteRefusal::ExecutorRefused,
-        },
-    ] {
-        assert_eq!(
-            remote(&mut tx, CONTROL, report(3, refused)),
-            Applied::Rejected(ErrorCode::PermanentReportAuthority)
-        );
-    }
+    assert_eq!(
+        remote(&mut tx, CONTROL, report(3, RemoteResult::Accepted)),
+        Applied::Rejected(ErrorCode::PermanentReportAuthority)
+    );
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            report(
+                3,
+                RemoteResult::Refused {
+                    reason: RemoteRefusal::ExecutorRefused
+                }
+            )
+        ),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
     // Lease loss: the host first reports unknown, so the run stays held and
     // the replica cannot be released.
     let _ = remote(&mut tx, CONTROL, report(3, RemoteResult::Unknown));
@@ -1370,4 +1383,201 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
         QueryKind::PermanentExecution { object, replica: 0 },
     )
     .is_err());
+}
+
+#[test]
+fn deletion_finishes_for_terminal_receipts_before_or_after_delete() {
+    let exit = RemoteResult::Exited {
+        container: 0,
+        exit_status: 0,
+    };
+    let refusal = RemoteResult::Refused {
+        reason: RemoteRefusal::ExecutorRefused,
+    };
+    for (policy, terminal, before_delete) in [
+        (RestartPolicy::Never, exit, true),
+        (RestartPolicy::OnFailure, exit, true),
+        (RestartPolicy::Always, exit, true),
+        (RestartPolicy::Always, exit, false),
+        (RestartPolicy::Always, refusal, false),
+    ] {
+        let (mut tx, object, owner, _) = fixture_with_restart_policy(Some(policy));
+        attest(&mut tx, HOST);
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(images()),
+            },
+        );
+        assert_eq!(place_replica(&mut tx, object, 0), HOST);
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        let report = |sequence, result| RemotePlacement::Report {
+            progress: RemoteProgress {
+                work,
+                sequence,
+                result,
+            },
+            enrolment_key: HOST_KEY.into(),
+        };
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(1, RemoteResult::Accepted)),
+            Applied::Empty
+        );
+        let sequence = if terminal == exit {
+            resource_reply(remote(&mut tx, CONTROL, report(2, RemoteResult::Started)));
+            3
+        } else {
+            2
+        };
+        let terminal_report = report(sequence, terminal);
+        if before_delete {
+            resource_reply(remote(&mut tx, CONTROL, terminal_report.clone()));
+        }
+        let version = permanent::row(&tx, object).ok().unwrap().version;
+        resource_reply(run(
+            &mut tx,
+            command(
+                owner,
+                40,
+                Some(version),
+                Mutation::DeletePermanent { object },
+            ),
+        ));
+        if !before_delete {
+            assert!(
+                !matches!(
+                    remote(&mut tx, CONTROL, terminal_report),
+                    Applied::Rejected(_)
+                ),
+                "{terminal:?}"
+            );
+        }
+        let offer = RemotePlacement::Offer {
+            object,
+            replica: 0,
+            generation: 1,
+            node: HOST,
+        };
+        for _ in 0..2 {
+            assert!(!matches!(
+                remote(&mut tx, CONTROL, offer.clone()),
+                Applied::Rejected(_)
+            ));
+            if permanent::report_permit(&tx, object, 0).unwrap().is_none() {
+                break;
+            }
+        }
+        assert!(
+            permanent::report_permit(&tx, object, 0).unwrap().is_none(),
+            "{policy:?}, {terminal:?}, {before_delete}"
+        );
+        assert!(matches!(
+            remote(
+                &mut tx,
+                CONTROL,
+                RemotePlacement::Release { object, replica: 0 }
+            ),
+            Applied::Resource(Resource::Node(_))
+        ));
+        assert!(!matches!(
+            remote(
+                &mut tx,
+                CONTROL,
+                RemotePlacement::Release { object, replica: 1 }
+            ),
+            Applied::Rejected(_)
+        ));
+        assert!(permanent::row(&tx, object).is_err());
+    }
+}
+
+#[test]
+fn remote_natural_exit_reoffers_only_after_policy_backoff() {
+    for (policy, exit_status, restarts) in [
+        (RestartPolicy::Never, 1, false),
+        (RestartPolicy::OnFailure, 0, false),
+        (RestartPolicy::OnFailure, 1, true),
+        (RestartPolicy::Always, 0, true),
+    ] {
+        let (mut tx, object, _, _) = fixture_with_restart_policy(Some(policy));
+        attest(&mut tx, HOST);
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(images()),
+            },
+        );
+        assert_eq!(place_replica(&mut tx, object, 0), HOST);
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        // The exit can follow a lost observation. It is still a positive
+        // witness for the earlier execution and must clear its hold.
+        for (sequence, result) in [
+            (1, RemoteResult::Accepted),
+            (2, RemoteResult::Started),
+            (3, RemoteResult::Unknown),
+            (
+                4,
+                RemoteResult::Exited {
+                    container: 0,
+                    exit_status,
+                },
+            ),
+        ] {
+            assert!(!matches!(
+                remote(
+                    &mut tx,
+                    CONTROL,
+                    RemotePlacement::Report {
+                        progress: RemoteProgress {
+                            work,
+                            sequence,
+                            result
+                        },
+                        enrolment_key: HOST_KEY.into(),
+                    }
+                ),
+                Applied::Rejected(_)
+            ));
+        }
+        let offer = RemotePlacement::Offer {
+            object,
+            replica: 0,
+            generation: 1,
+            node: HOST,
+        };
+        let exit_at = maintenance::clock(&tx).unwrap().at;
+        let retry_at = issuer_deadline(exit_at, 2).unwrap();
+        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        assert!(permanent::report_permit(&tx, object, 0).unwrap().is_none());
+        assert_eq!(
+            tx.get(&RecordKey::PermanentRestart(object, 0)).unwrap(),
+            Some(Record::PermanentRestart(PermanentRestart {
+                generation: 1,
+                retry_at: restarts.then_some(retry_at),
+            }))
+        );
+        assert_eq!(
+            remote(&mut tx, CONTROL, offer.clone()),
+            Applied::Rejected(ErrorCode::PermanentBusy)
+        );
+        maintenance::advance(&mut tx, retry_at).unwrap();
+        attest(&mut tx, HOST);
+        let outcome = remote(&mut tx, CONTROL, offer);
+        if restarts {
+            let Applied::PermanentPermit(permit) = outcome else {
+                panic!("expected replacement after backoff, got {outcome:?}");
+            };
+            assert_ne!(permit.id, work.permit.id);
+            assert!(dispatch(&tx, HOST, None).0.unwrap().progress.is_none());
+        } else {
+            assert_eq!(outcome, Applied::Rejected(ErrorCode::PermanentBusy));
+        }
+    }
 }
