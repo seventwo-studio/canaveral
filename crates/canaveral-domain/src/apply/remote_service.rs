@@ -279,11 +279,12 @@ pub(super) fn dispatch(
         return Err(StoreError::Corrupt.into());
     };
     let view = permanent::execution(reader, identity, work.object, work.replica)?;
-    // A deleting service still delivers its exact dispatched permit, so the
-    // host can report how it ended. The host only observes it: a dispatch
-    // that already has progress is never started again.
-    let retiring = view.resource.state == PermanentState::Deleting
-        && progress(reader, work)?.is_some_and(|entry| {
+    let previous = progress(reader, work)?;
+    let superseded = work.generation() < view.resource.generation;
+    // Keep polling a retiring permit for cleanup. A superseded dispatch
+    // carries no launch images. The host reads only its durable terminal result.
+    let retiring = (superseded || view.resource.state == PermanentState::Deleting)
+        && previous.is_some_and(|entry| {
             matches!(
                 entry.result,
                 RemoteResult::Accepted
@@ -305,17 +306,20 @@ pub(super) fn dispatch(
             controller,
             time,
         )? {
-        pinned(reader, work.object, work.generation())?
-            .map(|images| {
-                Ok::<_, StoreError>(Box::new(RemoteDispatch {
-                    work,
-                    assignment_id: permanent_assignment(work.object, work.replica),
-                    spec: view.resource.spec,
-                    images,
-                    progress: progress(reader, work)?,
-                }))
+        let images = if superseded {
+            Some(ServiceImages::new())
+        } else {
+            pinned(reader, work.object, work.generation())?
+        };
+        images.map(|images| {
+            Box::new(RemoteDispatch {
+                work,
+                assignment_id: permanent_assignment(work.object, work.replica),
+                spec: view.resource.spec,
+                images,
+                progress: previous,
             })
-            .transpose()?
+        })
     } else {
         None
     };
@@ -488,16 +492,20 @@ pub(super) fn prepare(
                     replica,
                     permit,
                 };
-                if permit.node == node
-                    && permit.generation == generation
-                    && progress(reader, work)?.is_some_and(|progress| {
+                if permit.node == node && permit.generation == generation {
+                    let receipt = progress(reader, work)?;
+                    if receipt.map_or(generation < value.generation, |entry| {
                         matches!(
-                            progress.result,
-                            RemoteResult::Refused { .. } | RemoteResult::Absent
+                            entry.result,
+                            RemoteResult::Exited { .. }
+                                | RemoteResult::Refused { .. }
+                                | RemoteResult::Absent
                         )
-                    })
-                {
-                    permanent::clean_retired_remote_run(&mut plan, reader, value, work)?;
+                    }) {
+                        permanent::clean_retired_remote_run(
+                            &mut plan, reader, value, work, receipt,
+                        )?;
+                    }
                 }
                 return Ok(plan);
             }
@@ -536,7 +544,12 @@ pub(super) fn prepare(
         }
         Release { object, replica } => {
             let (value, _) = service(reader, object)?;
-            if value.state != PermanentState::Deleting || replica >= value.spec.replica_count() {
+            let workload_id = permanent_assignment(object, replica);
+            let reservation = value_reservation(reader, workload_id)?;
+            let deleting = value.state == PermanentState::Deleting;
+            let superseded = value.state == PermanentState::Desired
+                && reservation.is_some_and(|held| held.generation < value.generation);
+            if !(deleting || superseded) || replica >= value.spec.replica_count() {
                 return Err(ErrorCode::PermanentReportStale.into());
             }
             // The run must be cleaned first: a permit still names an
@@ -544,8 +557,7 @@ pub(super) fn prepare(
             if permanent::report_permit(reader, object, replica)?.is_some() {
                 return Err(ErrorCode::PermanentBusy.into());
             }
-            let workload_id = permanent_assignment(object, replica);
-            if let Some(reservation) = value_reservation(reader, workload_id)? {
+            if let Some(reservation) = reservation {
                 let ledger = mutation::node_ledger(reader, reservation.node.node_id)?;
                 return mutation::prepare(
                     reader,
@@ -560,7 +572,7 @@ pub(super) fn prepare(
                     ),
                 );
             }
-            if replica + 1 == value.spec.replica_count() {
+            if deleting && replica + 1 == value.spec.replica_count() {
                 return mutation::prepare(
                     reader,
                     identity,
@@ -616,21 +628,22 @@ fn report(
     }
     let identity = Identity::Node(work.node());
     let view = permanent::execution(reader, identity, work.object, work.replica)?;
+    let superseded = work.generation() < view.resource.generation;
     if view.permit != Some(work.permit)
-        || view.resource.generation != work.generation()
+        || work.generation() > view.resource.generation
         || reader
             .get(&RecordKey::PermanentExecutionFence(work.permit.id))?
             .is_some()
-        || pinned(reader, work.object, work.generation())?.is_none()
+        || (!superseded && pinned(reader, work.object, work.generation())?.is_none())
         || !eligible(&node, view.resource.project)
     {
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
-    // Deleting withdraws renewal. The host still reports how the exact
+    // Deletion and an edit withdraw renewal. The host still reports how the exact
     // dispatched permit ended: unknown keeps it held and a proven absence
     // retires it so deletion can finish. Started and probe reports are
     // acknowledged without a transition.
-    let deleting = view.resource.state == PermanentState::Deleting
+    let retiring = (superseded || view.resource.state == PermanentState::Deleting)
         && previous.is_some()
         && matches!(
             next.result,
@@ -638,8 +651,10 @@ fn report(
                 | RemoteResult::Probe { .. }
                 | RemoteResult::Unknown
                 | RemoteResult::Absent
+                | RemoteResult::Exited { .. }
+                | RemoteResult::Refused { .. }
         );
-    if !view.runnable && !deleting {
+    if !view.runnable && !retiring {
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
     if previous == Some(next) {
@@ -651,8 +666,21 @@ fn report(
         return Err(ErrorCode::PermanentReportStale.into());
     }
     use RemoteResult::*;
-    if deleting && matches!(next.result, Started | Probe { .. }) {
+    if retiring && matches!(next.result, Started | Probe { .. }) {
         return Ok(Plan::new(Applied::Empty));
+    }
+    if let Exited { container, .. } = next.result {
+        let PermanentConfig::Service(spec) = &view.resource.spec.workload else {
+            return Err(StoreError::Corrupt.into());
+        };
+        let count = if superseded {
+            MAX_SERVICE_CONTAINERS
+        } else {
+            spec.containers.len()
+        };
+        if usize::from(container) >= count {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
     }
     let update = |update| Mutation::UpdatePermanentRun { work, update };
     let mutation = match (previous.map(|previous| previous.result), next.result) {
@@ -691,29 +719,21 @@ fn report(
                 container,
                 exit_status,
             },
-        ) => {
-            let PermanentConfig::Service(spec) = &view.resource.spec.workload else {
-                return Err(StoreError::Corrupt.into());
-            };
-            if usize::from(container) >= spec.containers.len() {
-                return Err(ErrorCode::InvalidRequest.into());
-            }
-            update(PermanentRunUpdate::Observe(PermanentObservation {
-                sequence: next.sequence,
-                exits: 1,
-                restarts: 0,
-                uncertain_if_live: true,
-                state: PermanentObservationState::Exited {
-                    container: Some(container),
-                    failed: exit_status != 0,
-                    pending_hold: None,
-                },
-            }))
-        }
+        ) if !retiring => update(PermanentRunUpdate::Observe(PermanentObservation {
+            sequence: next.sequence,
+            exits: 1,
+            restarts: 0,
+            uncertain_if_live: true,
+            state: PermanentObservationState::Exited {
+                container: Some(container),
+                failed: exit_status != 0,
+                pending_hold: None,
+            },
+        })),
         (Some(Accepted | Started | Probe { .. }), Unknown) => {
             update(PermanentRunUpdate::Hold(PermanentHold::Start))
         }
-        (Some(Accepted | Started | Probe { .. } | Unknown), Absent) => {
+        (Some(Accepted | Started | Probe { .. } | Unknown), Absent | Exited { .. }) => {
             // Only a cleanup that proved stop, destroy and detach reports
             // absence. It clears a start hold and releases the permit for a
             // fresh offer through the same path as a refused launch.
@@ -725,6 +745,7 @@ fn report(
                 &mut value,
                 work,
                 next.sequence,
+                false,
             )? {
                 permanent::publish(&mut plan, work.object, value)?;
             }

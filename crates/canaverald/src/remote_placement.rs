@@ -293,19 +293,33 @@ impl PlacementReconciler {
         if resource.state != PermanentState::Desired && !deleting {
             return Ok(true);
         }
-        let cleaned = |permit| {
+        let ready_to_clean = |permit| {
             view.runs.iter().any(|run| {
                 run.work.permit == permit
-                    && run.retiring
-                    && run.hold.is_none()
-                    && run.resolution == Some(PermanentResolution::Absent)
+                    && ((run.retiring
+                        && run.hold.is_none()
+                        && run.resolution == Some(PermanentResolution::Absent))
+                        || run.sample.is_some_and(|sample| {
+                            matches!(
+                                sample.state,
+                                PermanentObservationState::Exited {
+                                    container: Some(_),
+                                    pending_hold: None,
+                                    ..
+                                }
+                            )
+                        })
+                        || (permit.generation < resource.generation
+                            && run.first_dispatch.is_none()
+                            && run.sample.is_none()
+                            && run.hold.is_none()))
             })
         };
         if deleting {
             // A held or still running permit waits for the host's ordered
             // report; deletion has already withdrawn its renewal.
             let action = match view.permit {
-                Some(permit) if cleaned(permit) => RemotePlacement::Offer {
+                Some(permit) if ready_to_clean(permit) => RemotePlacement::Offer {
                     object,
                     replica,
                     generation: permit.generation,
@@ -323,7 +337,7 @@ impl PlacementReconciler {
             };
         }
         if let Some(permit) = view.permit {
-            if cleaned(permit) {
+            if ready_to_clean(permit) {
                 submit(
                     store,
                     replicated,
@@ -338,6 +352,23 @@ impl PlacementReconciler {
                 )
                 .await?;
             }
+            return Ok(true);
+        }
+        if view
+            .reservation
+            .is_some_and(|held| held.generation < resource.generation)
+        {
+            submit(
+                store,
+                replicated,
+                self.controller,
+                RemotePlacement::Release { object, replica },
+                signal,
+            )
+            .await?;
+            return Ok(true);
+        }
+        if view.restart_blocked {
             return Ok(true);
         }
         let View::ServicePlacement {
