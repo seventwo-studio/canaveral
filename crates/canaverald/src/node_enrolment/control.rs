@@ -809,6 +809,7 @@ struct Admission {
     mesh: std::sync::Mutex<MemberWindow>,
     placement: std::sync::Mutex<MemberWindow>,
     endpoints: std::sync::Mutex<MemberWindow>,
+    placement_attestations: std::sync::Mutex<BTreeMap<Uuid, MeshPlacementAdmission>>,
     mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
 }
 
@@ -822,8 +823,55 @@ impl Default for Admission {
             mesh: std::sync::Mutex::default(),
             placement: MemberWindow::new(32).into(),
             endpoints: MemberWindow::new(64).into(),
+            placement_attestations: std::sync::Mutex::default(),
             mesh_read_back: std::sync::Mutex::default(),
         }
+    }
+}
+
+impl Admission {
+    async fn attest_placement(
+        &self,
+        grant: MeshPlacementAdmission,
+        clock: u64,
+        commit: impl std::future::Future<Output = Result<Applied, Failure>>,
+    ) -> Result<(), Failure> {
+        if !self.recent_placement_attestation(grant, clock) {
+            commit.await?;
+            self.remember_placement_attestation(grant);
+        }
+        Ok(())
+    }
+
+    fn recent_placement_attestation(&self, grant: MeshPlacementAdmission, clock: u64) -> bool {
+        self.placement_attestations
+            .lock()
+            .expect("placement attestation lock")
+            .get(&grant.node.node_id)
+            .is_some_and(|before| {
+                before.node == grant.node
+                    && before.controller == grant.controller
+                    && before.identity_revision == grant.identity_revision
+                    && before.observed.boot == grant.observed.boot
+                    && clock < before.expires_at
+                    && grant
+                        .observed
+                        .elapsed_nanos
+                        .checked_sub(before.observed.elapsed_nanos)
+                        // A normal two-second poll can reuse the grant even with scheduling jitter.
+                        .is_some_and(|age| age < 2_500_000_000)
+            })
+    }
+
+    fn remember_placement_attestation(&self, grant: MeshPlacementAdmission) {
+        let mut attestations = self
+            .placement_attestations
+            .lock()
+            .expect("placement attestation lock");
+        if attestations.len() >= canaveral_mesh::MAX_PEERS {
+            attestations.clear();
+        }
+        attestations.insert(grant.node.node_id, grant);
     }
 }
 
@@ -1198,21 +1246,36 @@ async fn placement_reply(
             if answer.challenge != challenge || !(10_000..=20_000).contains(&answer.remaining_ms) {
                 return Err(Failure::Api(ErrorCode::Unavailable));
             }
-            crate::remote_placement::submit(
-                store,
-                services.replicated,
+            let grant = MeshPlacementAdmission {
+                node: subject.actor(),
+                identity_revision: node.cluster.identity.revision,
                 controller,
-                RemotePlacement::AttestMesh {
-                    node: subject.actor(),
-                    identity_revision: node.cluster.identity.revision,
-                    observed,
-                    expires_at: clock
-                        .checked_add(5)
-                        .ok_or(Failure::Api(ErrorCode::Unavailable))?,
-                },
-                services.signal,
-            )
-            .await?;
+                observed,
+                expires_at: clock
+                    .checked_add(5)
+                    .ok_or(Failure::Api(ErrorCode::Unavailable))?,
+            };
+            // Only reuse a recent committed write. The dispatch read below
+            // still checks the live grant, revision, boot and both clocks.
+            services
+                .limits
+                .attest_placement(
+                    grant,
+                    clock,
+                    crate::remote_placement::submit(
+                        store,
+                        services.replicated,
+                        controller,
+                        RemotePlacement::AttestMesh {
+                            node: grant.node,
+                            identity_revision: grant.identity_revision,
+                            observed: grant.observed,
+                            expires_at: grant.expires_at,
+                        },
+                        services.signal,
+                    ),
+                )
+                .await?;
             let snapshot = store
                 .read(Query {
                     actor: Actor::Node(subject.actor()),
@@ -1857,7 +1920,7 @@ mod tests {
         endpoint: SocketAddr,
         trusted: &[PublicControlCa],
         mesh_key: [u8; 32],
-        role: HostRole,
+        (role, previous): (HostRole, Option<NodeActor>),
     ) -> (KeyPair, Issued) {
         let token = CredentialKind::Join.generate().unwrap();
         let verifier = CredentialKind::Join.verifier(&token).unwrap();
@@ -1880,7 +1943,7 @@ mod tests {
         .await
         .unwrap();
         let signing = key().unwrap();
-        let node_id = Uuid::new_v4();
+        let node_id = previous.map_or_else(Uuid::new_v4, |node| node.node_id);
         let mut connection = connect(&[endpoint], trusted, None).await.unwrap();
         let exporter = connection
             .get_ref()
@@ -1891,7 +1954,7 @@ mod tests {
             installation_id: store.identity().installation_id,
             operation_id: Uuid::new_v4(),
             node_id,
-            previous_incarnation: None,
+            previous_incarnation: previous.map(|node| node.incarnation),
             name: "Mesh fixture host".into(),
             inventory: inventory.clone(),
             mesh_public_key: STANDARD.encode(mesh_key),
@@ -1942,7 +2005,7 @@ mod tests {
             endpoint,
             &trusted,
             [14; 32],
-            HostRole::Vm,
+            (HostRole::Vm, None),
         )
         .await;
         let (b_key, b) = enrol_host(
@@ -1952,7 +2015,7 @@ mod tests {
             endpoint,
             &trusted,
             [15; 32],
-            HostRole::Vm,
+            (HostRole::Vm, None),
         )
         .await;
         let a_directory = tempfile::tempdir().unwrap();
@@ -2172,6 +2235,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_recent_unexpired_attestation_skips_the_mesh_write() {
+        let limits = Admission::default();
+        let node = |id| NodeActor {
+            node_id: Uuid::from_u128(id),
+            incarnation: 1,
+        };
+        let observed = PlacementTime {
+            boot: Uuid::from_u128(7),
+            elapsed_nanos: 100,
+        };
+        let grant = MeshPlacementAdmission {
+            node: node(1),
+            controller: node(2),
+            identity_revision: 3,
+            expires_at: 15,
+            observed,
+        };
+        assert!(!limits.recent_placement_attestation(grant, 10));
+        let writes = std::cell::Cell::new(0);
+        let commit = |result| {
+            let writes = &writes;
+            async move {
+                writes.set(writes.get() + 1);
+                result
+            }
+        };
+        assert!(limits
+            .attest_placement(grant, 10, commit(Err(Failure::Network)))
+            .await
+            .is_err());
+        assert!(!limits.recent_placement_attestation(grant, 10));
+        limits
+            .attest_placement(grant, 10, commit(Ok(Applied::Empty)))
+            .await
+            .unwrap();
+        limits
+            .attest_placement(grant, 14, commit(Ok(Applied::Empty)))
+            .await
+            .unwrap();
+        assert_eq!(writes.get(), 2);
+        assert!(limits.recent_placement_attestation(grant, 14));
+        assert!(!limits.recent_placement_attestation(grant, 15));
+        for (elapsed, recent) in [(99, false), (2_500_000_099, true), (2_500_000_100, false)] {
+            let candidate = MeshPlacementAdmission {
+                observed: PlacementTime {
+                    elapsed_nanos: elapsed,
+                    ..observed
+                },
+                ..grant
+            };
+            assert_eq!(limits.recent_placement_attestation(candidate, 10), recent);
+        }
+        for changed in [
+            MeshPlacementAdmission {
+                node: NodeActor {
+                    incarnation: 2,
+                    ..grant.node
+                },
+                ..grant
+            },
+            MeshPlacementAdmission {
+                controller: node(3),
+                ..grant
+            },
+            MeshPlacementAdmission {
+                identity_revision: 4,
+                ..grant
+            },
+            MeshPlacementAdmission {
+                observed: PlacementTime {
+                    boot: Uuid::from_u128(8),
+                    ..observed
+                },
+                ..grant
+            },
+        ] {
+            assert!(!limits.recent_placement_attestation(changed, 10));
+        }
+    }
+
+    #[tokio::test]
     async fn two_hosts_pull_durable_service_placement_over_mtls() {
         use crate::node_enrolment::member::{contact_placement, MemberState};
         use crate::remote_placement::{boot_time, submit, PlacementReconciler};
@@ -2289,7 +2433,7 @@ mod tests {
                 endpoint,
                 &trusted,
                 private,
-                HostRole::Container,
+                (HostRole::Container, None),
             )
             .await;
             let subject = certificate.subject;
@@ -2671,6 +2815,110 @@ mod tests {
                 first_key,
                 endpoints(cross_project, dispatch.work),
                 probe.clone()
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::PermanentReportAuthority))
+        ));
+
+        // Withdraw the idle host and enrol the same node again with a fresh
+        // key. Neither incarnation may use the other host's execution permit.
+        let retired = second.subject.actor();
+        let old_state =
+            MemberState::placement_fixture(endpoint, trusted[0].clone(), second.clone());
+        let version = cluster(store.as_ref())
+            .await
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == retired.node_id)
+            .unwrap()
+            .version;
+        assert_eq!(
+            store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at: now(),
+                    if_match: Some(version),
+                    operation: operation(b"withdraw idle placement fixture host"),
+                    mutation: Mutation::RemoveNode {
+                        node: retired,
+                        force: false
+                    },
+                }))
+                .await
+                .unwrap(),
+            Outcome::V1(Applied::Empty)
+        );
+        assert!(
+            contact_placement(&old_state, second_key, poll(), probe.clone())
+                .await
+                .is_err()
+        );
+        let (replacement_key, replacement) = enrol_host(
+            &store,
+            operator,
+            &inventory,
+            endpoint,
+            &trusted,
+            [23; 32],
+            (HostRole::Container, Some(retired)),
+        )
+        .await;
+        assert_eq!(replacement.subject.node_id, retired.node_id);
+        assert_eq!(replacement.subject.incarnation, retired.incarnation + 1);
+        assert!(
+            contact_placement(&old_state, second_key, poll(), probe.clone())
+                .await
+                .is_err()
+        );
+        publish_mesh(
+            &store,
+            false,
+            None,
+            cluster(store.as_ref()).await.unwrap(),
+            replacement.subject,
+            &mesh::Request {
+                nonce: Uuid::new_v4(),
+                public_key: [23; 32],
+                endpoint: "192.0.2.23:51820".parse().unwrap(),
+                publish_new_key: true,
+                previous_public: None,
+                floor: None,
+                applied: None,
+            },
+        )
+        .await
+        .unwrap();
+        let replacement_state =
+            MemberState::placement_fixture(endpoint, trusted[0].clone(), replacement);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match contact_placement(&replacement_state, &replacement_key, poll(), probe.clone())
+                    .await
+                {
+                    Ok(placement::Reply::Dispatch { dispatch: None, .. }) => break,
+                    Err(Failure::Network | Failure::Local(_)) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await
+                    }
+                    _ => panic!("replacement received stale placement"),
+                }
+            }
+        })
+        .await
+        .expect("TLS snapshot did not observe the new incarnation");
+        assert!(matches!(
+            contact_placement(
+                &replacement_state,
+                &replacement_key,
+                placement::Request::Report {
+                    nonce: Uuid::new_v4(),
+                    progress: RemoteProgress {
+                        work: dispatch.work,
+                        sequence: 1,
+                        result: RemoteResult::Accepted
+                    },
+                },
+                probe.clone(),
             )
             .await,
             Err(Failure::Api(ErrorCode::PermanentReportAuthority))

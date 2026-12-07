@@ -142,13 +142,25 @@ prepare_topology() {
   local mode=$1 host=$2 namespace=$3 id=$4 number=$5 peer=$6 next_hop=$7
   # Enter only the network namespace. The provisioner publishes its
   # named mesh namespace in this fixture's shared mount namespace.
-  nsenter --net="/run/netns/$host" bash "$provision" "$mode" --namespace "$namespace" --host-link cnvhost0 \
+  local -a approval=()
+  if [[ $mode == prepare ]]; then approval=(--acknowledge-host-forwarding); fi
+  nsenter --net="/run/netns/$host" bash "$provision" "$mode" "${approval[@]}" --namespace "$namespace" --host-link cnvhost0 \
     --installation "$installation" --node "$id" --gateway 169.254.241.1 \
     --endpoint "198.18.124.$number" --peer "198.18.124.$peer=$next_hop"
 }
 
 management_route() {
-  ip -n "$1" -j -4 route get "$2" | jq -e '[.[] | {dev, prefsrc, gateway}]'
+  local route
+  route=$(mesh_run ip -n "$1" -j -4 route get "$2") || return
+  jq -ce 'select(type == "array" and length == 1) | .[0] |
+    select(.dev | type == "string") | {dev, prefsrc, gateway, via}' <<<"$route" ||
+    { printf 'Expected one management route to %s in %s, observed: %s\n' "$2" "$1" "$route" >&2; return 1; }
+}
+assert_management_route() {
+  local namespace=$1 target=$2 expected=$3 actual
+  actual=$(management_route "$namespace" "$target") || return
+  jq -en --argjson expected "$expected" --argjson actual "$actual" '$expected == $actual' >/dev/null ||
+    { printf 'Management route to %s in %s changed\n  expected: %s\n  observed: %s\n' "$target" "$namespace" "$expected" "$actual" >&2; return 1; }
 }
 old_a=$(management_route "$host_a" 192.0.2.2)
 old_b=$(management_route "$host_b" 192.0.2.6)
@@ -157,8 +169,9 @@ topology_a=true
 prepare_topology prepare "$host_b" "$b" "$member_node" 2 1 192.0.2.6
 topology_b=true
 prepare_topology prepare "$host_a" "$a" "$control_node" 1 2 192.0.2.2
-[[ $(management_route "$host_a" 192.0.2.2) == "$old_a" ]]
-[[ $(management_route "$host_b" 192.0.2.6) == "$old_b" ]]
+prepare_topology prepare "$host_b" "$b" "$member_node" 2 1 192.0.2.6
+assert_management_route "$host_a" 192.0.2.2 "$old_a"
+assert_management_route "$host_b" 192.0.2.6 "$old_b"
 echo 'ASSERT ACTUAL_DAEMON_MESH_ROUTED_PROVISION'
 start_worker() {
   local ns=$1 directory=$2
@@ -233,6 +246,6 @@ topology_a=false
 prepare_topology teardown "$host_b" "$b" "$member_node" 2 1 192.0.2.6
 topology_b=false
 prepare_topology teardown "$host_a" "$a" "$control_node" 1 2 192.0.2.2
-[[ $(management_route "$host_a" 192.0.2.2) == "$old_a" ]]
-[[ $(management_route "$host_b" 192.0.2.6) == "$old_b" ]]
+assert_management_route "$host_a" 192.0.2.2 "$old_a"
+assert_management_route "$host_b" 192.0.2.6 "$old_b"
 echo 'ASSERT ACTUAL_DAEMON_MESH_ROUTED_TEARDOWN'

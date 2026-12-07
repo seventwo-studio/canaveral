@@ -213,6 +213,12 @@ fn pin_precedes_every_permit_and_resolution_failure_holds() {
         Applied::Rejected(ErrorCode::Forbidden)
     );
 
+    let (_, descriptor) = images().pop_first().unwrap();
+    let wrong_key = [(id(991), descriptor)].into();
+    assert_eq!(
+        remote(&mut tx, CONTROL, resolve(Some(wrong_key))),
+        Applied::Rejected(ErrorCode::InvalidRequest)
+    );
     let pinned = resource_reply(remote(&mut tx, CONTROL, resolve(Some(images()))));
     assert_ne!(pinned.version, failed.version);
     assert!(!pinned
@@ -501,6 +507,70 @@ fn container_lease_binds_accepted_work_without_vm_fallback() {
 }
 
 #[test]
+fn remote_dispatch_stops_serving_rededicated_reservation() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    assert!(dispatch(&tx, HOST, None).0.is_some());
+
+    let mut node = fixture_node(&tx, HOST);
+    node.cluster.tenancy = NodeTenancy::Dedicated {
+        organisation_id: id(1_502),
+    };
+    put_node(&mut tx, node.clone());
+    let View::PermanentExecution(view) = read_as(
+        &tx,
+        Actor::Node(HOST),
+        QueryKind::PermanentExecution { object, replica: 0 },
+    )
+    .unwrap() else {
+        panic!("no execution view")
+    };
+    let rededicated = (view.runnable, dispatch(&tx, HOST, None).0.is_some());
+
+    // A compatible reservation alone is insufficient for the initial
+    // remote service path, which requires a dedicated Linux host.
+    node.cluster.tenancy = NodeTenancy::Shared;
+    let request = view
+        .resource
+        .spec
+        .placement_for(view.resource.project, &node)
+        .unwrap();
+    put_node(&mut tx, node);
+    let mut ledger = mutation::node_ledger(&tx, HOST.node_id).unwrap();
+    let reservation = ledger
+        .reservations
+        .get_mut(&permanent_assignment(object, 0))
+        .unwrap();
+    reservation.workload_kind = request.workload_kind;
+    reservation.resources = request.resources;
+    tx.put(
+        RecordKey::CapacityLedger(HOST.node_id),
+        Record::CapacityLedger(ledger),
+    )
+    .unwrap();
+    let shared_runnable = matches!(
+        read_as(&tx, Actor::Node(HOST), QueryKind::PermanentExecution { object, replica: 0 }),
+        Ok(View::PermanentExecution(view)) if view.runnable
+    );
+    let shared = (shared_runnable, dispatch(&tx, HOST, None).0.is_some());
+    assert_eq!(
+        (rededicated, shared),
+        ((false, false), (true, false)),
+        "(reservation runnable, remote dispatch) for foreign-dedicated and shared"
+    );
+}
+
+#[test]
 fn remote_outcome_replays_bind_permit_incarnation_and_enrolled_key() {
     let (mut tx, object, owner, _) = fixture_with_service();
     attest(&mut tx, HOST);
@@ -553,6 +623,16 @@ fn remote_outcome_replays_bind_permit_incarnation_and_enrolled_key() {
     let accepted = report(work, 1, RemoteResult::Accepted, HOST_KEY);
     assert_eq!(remote(&mut tx, CONTROL, accepted.clone()), Applied::Empty);
     assert_eq!(remote(&mut tx, CONTROL, accepted), Applied::Empty);
+    for sequence in [1, 3] {
+        assert_eq!(
+            remote(
+                &mut tx,
+                CONTROL,
+                report(work, sequence, RemoteResult::Started, HOST_KEY)
+            ),
+            Applied::Rejected(ErrorCode::PermanentReportStale)
+        );
+    }
 
     let held = resource_reply(remote(
         &mut tx,

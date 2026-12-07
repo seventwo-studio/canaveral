@@ -168,6 +168,7 @@ pub enum OpenError {
     ForeignEpoch { expected: u64, found: u64 },
     NewerSchema { found: u32, supported: u32 },
     UnsupportedRaftFormat { found: u32, supported: u32 },
+    ReservedLossRecordSchema,
     InvalidSchema,
     Storage(StoreError),
     RaftStartup,
@@ -204,6 +205,9 @@ impl fmt::Display for OpenError {
                     f,
                     "store schema {found} is newer than supported schema {supported}"
                 )
+            }
+            Self::ReservedLossRecordSchema => {
+                f.write_str("store schema 28 is reserved for the loss-record format")
             }
             Self::InvalidSchema => f.write_str("invalid Canaveral store schema"),
             Self::UnsupportedRaftFormat { found, supported } => {

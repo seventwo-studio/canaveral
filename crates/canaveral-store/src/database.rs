@@ -834,9 +834,14 @@ fn inspect_existing(
     Ok((version, identity))
 }
 
+const RESERVED_LOSS_RECORD_SCHEMA: u32 = 28;
+
 pub(crate) fn require_supported_schema(found: u32, supported: u32) -> Result<(), OpenError> {
     if found > supported {
         return Err(OpenError::NewerSchema { found, supported });
+    }
+    if found == RESERVED_LOSS_RECORD_SCHEMA {
+        return Err(OpenError::ReservedLossRecordSchema);
     }
     Ok(())
 }
@@ -929,6 +934,9 @@ fn migrate(
         .transaction_with_behavior(TransactionBehavior::Exclusive)
         .map_err(open_sql)?;
     for next in version + 1..=SCHEMA_VERSION {
+        if next == RESERVED_LOSS_RECORD_SCHEMA {
+            continue;
+        }
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -952,7 +960,7 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            5..=19 | 23..=29 => {}
+            5..=19 | 23..=27 | 29 => {}
             20 => {
                 tx.execute_batch(include_str!("schema_v20.sql"))
                     .map_err(open_sql)?;

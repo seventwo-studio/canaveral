@@ -18,6 +18,12 @@ coverage:
           - canaverald-bin::node_enrolment::executor::endpoints::tests::replay_cannot_extend_dns_and_another_permit_never_publishes
           - canaverald-bin::node_enrolment::executor::probes::tests::durable_probe_waits_for_started_and_does_not_repeat_after_restart_or_unknown
   - capabilities:
+      - feature:host-executor-renewal-recording-failure-status
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::renewal_recording_failure_is_counted_and_visible_after_reopen
+  - capabilities:
       - network-effect:RenewDeadline
       - feature:project-network-exact-deadline-renewal
       - feature:project-network-stale-dns-distinct-from-empty
@@ -113,6 +119,12 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_exit_evidence_and_no_executor_refusals_are_durable
           - canaverald-bin::node_enrolment::control::tests::two_hosts_pull_durable_service_placement_over_mtls
           - canaverald-bin::node_enrolment::placement::tests::dispatch_journal_restarts_at_each_cut_and_retries_lost_receipts
+          - canaverald-bin::node_enrolment::placement::tests::definitive_report_refusals_do_not_wedge_dispatch
+          - canaverald-bin::node_enrolment::placement::tests::definitive_acceptance_refusal_discards_never_launched_work
+          - canaverald-bin::node_enrolment::placement::tests::stale_local_stage_does_not_block_new_dispatch_after_a_full_scan
+          - canaverald-bin::node_enrolment::placement::tests::final_gate_refusal_records_unstarted_work_and_recovers
+          - canaverald-bin::node_enrolment::control::tests::only_a_recent_unexpired_attestation_skips_the_mesh_write
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_dispatch_stops_serving_rededicated_reservation
           - canaverald-bin::node_enrolment::placement::tests::rejects_stale_and_foreign_dispatch_before_acceptance
           - canaverald-bin::node_enrolment::placement::tests::uncertain_execution_reopens_for_observation_only
           - canaverald-bin::remote_placement::tests::imports_are_private_scoped_and_digest_pinned
@@ -181,6 +193,7 @@ coverage:
           - linux-mesh-fixture::mesh provisioning dry run plans only owned links and exact routes
           - linux-mesh-fixture::mesh provisioning rejects malformed and overlapping arguments
           - linux-mesh-fixture::mesh provisioning refuses to replace management routes or foreign devices
+          - linux-mesh-fixture::mesh provisioning checks numeric route ownership and reports drift
           - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
   - capabilities:
       - api:getInstallation

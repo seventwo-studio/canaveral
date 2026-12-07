@@ -293,6 +293,11 @@ its own binding and watchdog. The container and network journals serialize
 native mutations. A signed renewal first advances the watchdog, then
 replaces the exact attachment's kernel deadline after checking its previous
 live deadline and committed fence floor. An unconfirmed extension is fenced.
+If the supervisor refuses to record a renewal request, the worker logs
+`host_executor_renewal_recording_failed` and records that condition and the
+cumulative count in `<permit>-renewal-status.json` in the private queue.
+Successful request recording clears the condition and preserves the count.
+The existing certified cutoff still applies while recording fails.
 A full execution set reports `host_executor_execution_capacity`. Known
 pre-launch refusals retain a condition in the local receipt and use
 `executor_refused` in the control report. An ambiguous launch stays unknown.

@@ -81,6 +81,15 @@ the message and requires byte equality. `Message::signing_bytes` prepends
 and ASN.1 signatures. High-S signatures are accepted. Deduplication uses
 request identity and contents. The scripted signer lives in tests.
 
+The authenticated bootstrap roster may have membership position
+`(term 0, index 0)`. The supervisor accepts that position when it matches
+the independently applied configuration and the durable first-placement pin.
+The position identifies the voter roster used to record the request.
+A renewal grant still requires the pinned voter's signature, a nonzero
+committing term at or above the local term floor, and a commit index above
+the pinned roster's index. The supervisor also checks the exact outstanding
+request, execution and origin before persisting and arming any later cutoff.
+
 The request binds the workload and host, authoritative placement generation,
 driver execution UUID, epoch, incarnation, roster log ID, fixed duration,
 and the node's boot/process origin, challenge and original send stamp. Grants

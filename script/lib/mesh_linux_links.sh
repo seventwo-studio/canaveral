@@ -30,3 +30,26 @@ mesh_wait_link() {
     sleep .1
   done
 }
+
+mesh_verify_ipv4_route() {
+  local target=$1 protocol=$2 field=$3 value=$4 route
+  # Numeric output makes protocol ownership independent of rt_protos aliases.
+  route=$(mesh_run ip -N -j -d -4 route show table main exact "$target/32") || return
+  if jq -e --arg target "$target" --arg proto "$protocol" --arg field "$field" --arg value "$value" '
+    type == "array" and length == 1 and (.[0] |
+      (.dst == $target or .dst == ($target + "/32")) and
+      (.protocol | tostring) == $proto and
+      ((.type // "unicast" | tostring) as $type | $type == "unicast" or $type == "1") and
+      .nhid == null and .nexthops == null and .via == null and .[$field] == $value and
+      (if $field == "dev" then
+        .gateway == null and ((.scope | tostring) as $scope | $scope == "253" or $scope == "link")
+      else true end))
+  ' <<<"$route" >/dev/null; then
+    return 0
+  fi
+  printf 'IPv4 route read-back differs\n  expected: one main-table unicast %s/32, protocol %s, %s %s' \
+    "$target" "$protocol" "$field" "$value" >&2
+  if [[ $field == dev ]]; then printf ', scope link, no gateway' >&2; fi
+  printf '\n  observed: %s\n' "$route" >&2
+  return 1
+}

@@ -38,6 +38,19 @@ struct Receipt {
 }
 
 #[cfg(any(target_os = "linux", test))]
+const RENEWAL_RECORDING_FAILED: &str = "host_executor_renewal_recording_failed";
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewalStatus {
+    work: PermanentWork,
+    generation: Uuid,
+    condition: Option<String>,
+    recording_failures: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
 impl Queue {
     #[cfg(target_os = "linux")]
     pub(super) fn open(root: PathBuf, subject: SubjectId) -> Result<Self, Failure> {
@@ -155,6 +168,60 @@ impl Queue {
             },
             true,
         )
+    }
+
+    fn track_renewal_recording<T>(
+        &self,
+        intent: &Intent,
+        request: Result<T, canaveral_supervisor::Outcome>,
+    ) -> Result<Option<T>, Failure> {
+        let work = intent.dispatch.work;
+        let path = self.path(work, "renewal-status");
+        let status = load::<RenewalStatus>(&path)
+            .and_then(|status| {
+                if status.as_ref().is_some_and(|status| {
+                    status.work != work || status.generation != intent.generation
+                }) {
+                    return Err(local("host_executor_renewal_status_conflict"));
+                }
+                Ok(status)
+            })
+            .inspect_err(|error| {
+                if let Err(outcome) = &request {
+                    tracing::warn!(condition = RENEWAL_RECORDING_FAILED, permit = work.permit.id,
+                    ?outcome, %error, "supervisor could not record lease renewal");
+                }
+            })?;
+        match request {
+            Ok(request) => {
+                if let Some(mut status) = status {
+                    if status.condition.take().is_some() {
+                        save(&path, &status, true)?;
+                    }
+                }
+                Ok(Some(request))
+            }
+            Err(outcome) => {
+                let replace = status.is_some();
+                let mut status = status.unwrap_or(RenewalStatus {
+                    work,
+                    generation: intent.generation,
+                    condition: None,
+                    recording_failures: 0,
+                });
+                status.condition = Some(RENEWAL_RECORDING_FAILED.to_owned());
+                status.recording_failures = status.recording_failures.saturating_add(1);
+                tracing::warn!(
+                    condition = RENEWAL_RECORDING_FAILED,
+                    permit = work.permit.id,
+                    ?outcome,
+                    recording_failures = status.recording_failures,
+                    "supervisor could not record lease renewal"
+                );
+                save(&path, &status, replace)?;
+                Ok(None)
+            }
+        }
     }
 
     fn result(&self, dispatch: &RemoteDispatch, clock: Option<(Uuid, Instant)>) -> RemoteResult {
@@ -290,6 +357,47 @@ pub(crate) use worker::FixtureControl;
 pub(super) mod tests {
     use super::*;
     use crate::node_enrolment::placement::Executor;
+
+    #[test]
+    fn renewal_recording_failure_is_counted_and_visible_after_reopen() {
+        use canaveral_supervisor::Outcome;
+        let (subject, dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("queue");
+        let queue = Queue::open_with_clock(root.clone(), subject, None).unwrap();
+        queue.enqueue(&dispatch).unwrap();
+        let intent = queue.intent(&dispatch).unwrap().unwrap();
+        let path = queue.path(dispatch.work, "renewal-status");
+        assert_eq!(
+            queue.track_renewal_recording(&intent, Ok(1)).unwrap(),
+            Some(1)
+        );
+        assert!(!path.exists());
+        for (index, outcome) in [Outcome::WrongRenewalPolicy, Outcome::JournalFull]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                queue
+                    .track_renewal_recording::<()>(&intent, Err(outcome))
+                    .unwrap(),
+                None
+            );
+            let status: RenewalStatus = load(&path).unwrap().unwrap();
+            assert_eq!(status.condition.as_deref(), Some(RENEWAL_RECORDING_FAILED));
+            assert_eq!(status.recording_failures, index as u64 + 1);
+            assert_eq!(status.work, dispatch.work);
+            assert_eq!(status.generation, intent.generation);
+        }
+        let reopened = Queue::open_with_clock(root, subject, None).unwrap();
+        assert_eq!(
+            reopened.track_renewal_recording(&intent, Ok(2)).unwrap(),
+            Some(2)
+        );
+        let status: RenewalStatus = load(&path).unwrap().unwrap();
+        assert_eq!(status.condition, None);
+        assert_eq!(status.recording_failures, 2);
+    }
 
     pub(in crate::node_enrolment) fn fixture() -> (SubjectId, RemoteDispatch) {
         let subject = SubjectId {

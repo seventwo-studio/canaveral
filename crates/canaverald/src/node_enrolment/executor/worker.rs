@@ -1108,33 +1108,26 @@ impl Host {
                 }
                 let member = self.member()?;
                 let (_, key) = member.local_identity()?;
-                match binding.renewal_client().record_request(None) {
-                    Ok(heartbeat) => {
-                        let response = self.io.block_on(member::submit_heartbeat(
-                            &member,
-                            &key,
-                            heartbeat,
-                            self.queue.clock.as_deref(),
-                            &mut renew,
-                        ));
-                        if let Some(response) = response.as_ref() {
-                            let renewed = binding.dispatch(ss::Event::Renewal(response));
-                            tracing::debug!(
-                                permit = work.permit.id,
-                                challenge = heartbeat.request.challenge,
-                                lease_due_before_ns = armed.due.0,
-                                lease_due_after_ns = renewed.report.armed.map(|lease| lease.due.0),
-                                outcome = ?renewed.outcome,
-                                "supervisor processed lease renewal"
-                            );
-                        }
+                let request = binding.renewal_client().record_request(None);
+                if let Some(heartbeat) = self.queue.track_renewal_recording(intent, request)? {
+                    let response = self.io.block_on(member::submit_heartbeat(
+                        &member,
+                        &key,
+                        heartbeat,
+                        self.queue.clock.as_deref(),
+                        &mut renew,
+                    ));
+                    if let Some(response) = response.as_ref() {
+                        let renewed = binding.dispatch(ss::Event::Renewal(response));
+                        tracing::debug!(
+                            permit = work.permit.id,
+                            challenge = heartbeat.request.challenge,
+                            lease_due_before_ns = armed.due.0,
+                            lease_due_after_ns = renewed.report.armed.map(|lease| lease.due.0),
+                            outcome = ?renewed.outcome,
+                            "supervisor processed lease renewal"
+                        );
                     }
-                    Err(outcome) => tracing::debug!(
-                        permit = work.permit.id,
-                        ?outcome,
-                        lease_due_ns = armed.due.0,
-                        "supervisor could not record lease renewal request"
-                    ),
                 }
                 next = std::time::Instant::now() + Duration::from_secs(4);
             }

@@ -248,7 +248,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         endpoint,
         &trusted,
         [33; 32],
-        HostRole::Container,
+        (HostRole::Container, None),
     )
     .await;
     let subject = issued.subject;
