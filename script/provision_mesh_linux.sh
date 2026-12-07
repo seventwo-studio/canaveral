@@ -2,6 +2,8 @@
 # Provision an owned, routed IPv4 underlay for the Canaveral Linux mesh worker.
 set -Eeuo pipefail
 umask 077
+# shellcheck source=script/lib/mesh_linux_links.sh
+source "$(dirname "$0")/lib/mesh_linux_links.sh"
 
 usage() {
   cat <<'HELP'
@@ -102,7 +104,7 @@ if [[ $dry_run == false ]]; then
   exec 9>"$state_dir/.lock"
   flock -x 9
 fi
-run() { if [[ $dry_run == true ]]; then printf '%q ' "$@"; printf '\n'; else "$@"; fi; }
+run() { if [[ $dry_run == true ]]; then printf '%q ' "$@"; printf '\n'; else mesh_run "$@"; fi; }
 
 namespace_exists() {
   local names
@@ -197,9 +199,11 @@ check_unused "$gateway"
 for peer in $peers; do
   address=${peer%%=*}; hop=${peer#*=}
   check_unused "$address"
-  ip -j -4 route get "$hop" |
-    jq -e 'length == 1 and (.[0] | .dev != null and .dev != "lo" and .gateway == null and (.type // "unicast") == "unicast")' >/dev/null ||
+  hop_device=$(mesh_run ip -j -4 route get "$hop" |
+    jq -er 'select(length == 1) | .[0] |
+      select(.dev != null and .dev != "lo" and .gateway == null and (.type // "unicast") == "unicast") | .dev') ||
     fail "next hop $hop is not directly reachable on a host link"
+  if [[ $dry_run == false ]]; then mesh_wait_link carrier "$hop_device"; fi
 done
 describe
 
@@ -230,11 +234,17 @@ run ip -n "$namespace" link set g-in master mesh-lan
 run ip -n "$namespace" link set g-out master mesh-wan
 run ip -n "$namespace" link set uplink master mesh-wan
 run ip -n "$namespace" addr add "$endpoint/32" dev mesh-lan
-run ip -n "$namespace" route add "$gateway/32" dev mesh-lan scope link src "$endpoint"
 run ip link set "$host_link" addrgenmode none
 run ip addr add "$gateway/32" dev "$host_link"
 run ip link set "$host_link" up
 for link in lo mesh-lan mesh-wan uplink; do run ip -n "$namespace" link set "$link" up; done
+run mesh_wait_link carrier "$host_link"
+run mesh_wait_link carrier uplink -n "$namespace"
+run mesh_wait_link carrier mesh-wan -n "$namespace"
+# The IPv4 FIB needs IFF_UP for mesh-lan. Its only port is the closed
+# gate, so loss of carrier here is expected and cannot authorize traffic.
+run mesh_wait_link admin mesh-lan -n "$namespace"
+run ip -n "$namespace" -4 route add "$gateway/32" dev mesh-lan scope link src "$endpoint"
 run ip -4 route add "$endpoint/32" dev "$host_link" proto "$route_protocol" scope link
 new_endpoint=true
 for peer in $peers; do

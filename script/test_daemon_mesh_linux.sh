@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Two disposable mesh namespaces. The TLS lane uses the original namespace.
 set -Eeuo pipefail
+# shellcheck source=script/lib/mesh_linux_links.sh
+source "$(dirname "$0")/lib/mesh_linux_links.sh"
 
 if [[ $# == 0 ]]; then
   artifacts=$(cargo build --locked -p canaverald --message-format=json)
@@ -129,8 +131,12 @@ ip -n "$host_a" link set lab0 up
 ip -n "$host_b" link set lab0 up
 ip -n "$router" link set lan-a up
 ip -n "$router" link set lan-b up
-ip -n "$router" route add 198.18.124.1/32 via 192.0.2.1
-ip -n "$router" route add 198.18.124.2/32 via 192.0.2.5
+mesh_wait_link carrier lab0 -n "$host_a"
+mesh_wait_link carrier lab0 -n "$host_b"
+mesh_wait_link carrier lan-a -n "$router"
+mesh_wait_link carrier lan-b -n "$router"
+mesh_run ip -n "$router" -4 route add 198.18.124.1/32 via 192.0.2.1 dev lan-a
+mesh_run ip -n "$router" -4 route add 198.18.124.2/32 via 192.0.2.5 dev lan-b
 
 prepare_topology() {
   local mode=$1 host=$2 namespace=$3 id=$4 number=$5 peer=$6 next_hop=$7

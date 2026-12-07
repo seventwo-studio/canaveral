@@ -174,6 +174,30 @@ function provisioning({ mode = 'prepare', probe = 'ready', args = [] } = {}) {
   });
 }
 
+function linkWait(required, probe) {
+  return spawnSync('bash', ['-c', String.raw`
+    set -euo pipefail
+    source script/lib/mesh_linux_links.sh
+    waited=false
+    ip() {
+      [[ $* == '-n test-net -j link show dev test-link' ]] || return 66
+      if [[ $PROBE == delayed && $waited == true ]]; then
+        printf '%s\n' '[{"flags":["UP","LOWER_UP"],"operstate":"UP"}]'
+      else
+        printf '%s\n' '[{"flags":["UP","NO-CARRIER"],"operstate":"DOWN"}]'
+      fi
+    }
+    sleep() { waited=true; SECONDS=30; }
+    mesh_wait_link "$1" test-link -n test-net
+    mesh_run ip -n test-net -4 route add 198.18.124.1/32 via 192.0.2.1
+  `, 'fixture', required], {
+    cwd: fileURLToPath(new URL('../..', import.meta.url)),
+    encoding: 'utf8',
+    env: { ...process.env, PROBE: probe },
+    timeout: 5000,
+  });
+}
+
 test('mesh provisioning dry run plans only owned links and exact routes', () => {
   const dryRun = provisioning();
   assert.ifError(dryRun.error);
@@ -182,6 +206,35 @@ test('mesh provisioning dry run plans only owned links and exact routes', () => 
   assert.match(dryRun.stdout, /route add 198\.18\.124\.2\/32 via 192\.0\.2\.2 proto 99/);
   assert.match(dryRun.stdout, /route add 198\.18\.124\.2\/32 via 169\.254\.241\.1 dev mesh-lan src 198\.18\.124\.1/);
   assert.doesNotMatch(dryRun.stdout, /link set (eth0|g-in up|g-out up)|route (replace|del|flush)|sysctl/);
+  const steps = dryRun.stdout.trimEnd().split('\n').map((step) => step.trimEnd());
+  const ordered = [
+    'ip link set cnv-fixt-host up',
+    'ip -n cnv-fixture-ns link set uplink up',
+    'mesh_wait_link carrier cnv-fixt-host',
+    'mesh_wait_link carrier uplink -n cnv-fixture-ns',
+    'mesh_wait_link carrier mesh-wan -n cnv-fixture-ns',
+    'mesh_wait_link admin mesh-lan -n cnv-fixture-ns',
+    'ip -n cnv-fixture-ns -4 route add 169.254.241.1/32 dev mesh-lan scope link src 198.18.124.1',
+    'ip -n cnv-fixture-ns -4 route add 198.18.124.2/32 via 169.254.241.1 dev mesh-lan src 198.18.124.1',
+  ];
+  let previous = -1;
+  for (const step of ordered) {
+    const index = steps.indexOf(step);
+    assert.ok(index > previous, `missing or out of order: ${step}`);
+    previous = index;
+  }
+  const routeFailure = /mesh command failed \(exit 66\): ip -n test-net -4 route add 198\.18\.124\.1\/32 via 192\.0\.2\.1/;
+  for (const [required, probe] of [['admin', 'no-carrier'], ['carrier', 'delayed']]) {
+    const result = linkWait(required, probe);
+    assert.ifError(result.error);
+    assert.equal(result.status, 66, result.stderr);
+    assert.match(result.stderr, routeFailure);
+  }
+  const noCarrier = linkWait('carrier', 'no-carrier');
+  assert.ifError(noCarrier.error);
+  assert.equal(noCarrier.status, 1, noCarrier.stderr);
+  assert.match(noCarrier.stderr, /mesh link did not reach carrier: ip -n test-net -j link show dev test-link/);
+  assert.doesNotMatch(noCarrier.stderr, routeFailure);
   assert.equal(provisioning({mode: 'teardown'}).stdout, 'mesh topology is already absent\n');
 });
 
