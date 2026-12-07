@@ -130,12 +130,55 @@ fn ordinary_renewal_refuses_unsupported_rosters_and_latches_membership_changes()
         single_voter(&unsettled, local),
         Err(StartupRefusal::RosterUnsettled)
     );
+    let mut learner = original.clone();
+    learner.committed.learners.insert(
+        other,
+        canaveral_store::replication::Peer {
+            identity: canaveral_store::replication::PeerIdentity {
+                installation_id: other,
+                node_id: other,
+                epoch: 1,
+                incarnation: 1,
+            },
+            addresses: Vec::new(),
+        },
+    );
+    learner.effective = learner.committed.clone();
+    assert_eq!(
+        single_voter(&learner, local),
+        Err(StartupRefusal::RequiresSingleVoter)
+    );
 
     let fixed = FixedRoster {
         configuration: roster,
         changed: Default::default(),
     };
     assert_eq!(fixed.check(&original, local), Ok(()));
+    assert_eq!(fixed.check_revision(revision), Ok(()));
+    let moved = FixedRoster {
+        configuration: fixed.configuration.clone(),
+        changed: Default::default(),
+    };
+    assert_eq!(
+        moved.check_revision(Revision {
+            index: 2,
+            ..revision
+        }),
+        Err(Refused::RenewalMembershipChanged)
+    );
+    // The change latches: the original revision is refused afterwards too.
+    assert_eq!(
+        moved.check_revision(revision),
+        Err(Refused::RenewalMembershipChanged)
+    );
+    let with_learner = FixedRoster {
+        configuration: fixed.configuration.clone(),
+        changed: Default::default(),
+    };
+    assert_eq!(
+        with_learner.check(&learner, local),
+        Err(Refused::RenewalMembershipChanged)
+    );
     assert_eq!(
         fixed.check(&unsettled, local),
         Err(Refused::RenewalMembershipChanged)
@@ -173,6 +216,15 @@ impl FixedRoster {
 
     fn check(&self, view: &MembershipView, local: Uuid) -> Result<(), Refused> {
         if single_voter(view, local).is_err() || view.committed != self.configuration {
+            return Err(self.mark_changed());
+        }
+        self.unchanged()
+    }
+
+    /// A renewal committed under another membership revision latches the
+    /// change, like a changed roster.
+    fn check_revision(&self, membership: Revision) -> Result<(), Refused> {
+        if self.configuration.revision != Some(membership) {
             return Err(self.mark_changed());
         }
         self.unchanged()
@@ -241,13 +293,10 @@ impl Lane {
     }
 
     pub(super) fn check_position(&self, membership: Revision) -> Result<(), Refused> {
-        if let Some(fixed) = &self.fixed_roster {
-            if fixed.configuration.revision != Some(membership) {
-                return Err(fixed.mark_changed());
-            }
-            fixed.unchanged()?;
+        match &self.fixed_roster {
+            Some(fixed) => fixed.check_revision(membership),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn sample(&self) -> Result<(Uuid, LeaseInstant), Refused> {
