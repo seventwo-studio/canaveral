@@ -1667,7 +1667,9 @@ coverage:
       - feature:project-network-flow-drain-before-reuse
     checks:
       - job: core/project-network
-        tests: [canaveral_network::flows::all_conntrack_directions_require_empty_readback]
+        tests:
+          - canaveral_network::flows::tests::all_conntrack_directions_require_empty_readback
+          - canaveral_network::flows::tests::large_drain_does_a_bounded_batch_and_keeps_remaining_flows_held
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]
   - capabilities:

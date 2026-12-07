@@ -81,7 +81,10 @@ network namespace and keep host-level
 network administration with trusted processes. The range must avoid configured
 denied addresses, existing nondefault routes and interface prefixes. The
 adapter allows only the expected kernel routes and addresses for its own
-verified bridges.
+verified bridges. Before releasing an address or subnet, the adapter checks all
+four IPv4 tuple addresses in the conntrack listing. It deletes matching flows
+with exact address filters in batches of at most 16. A fresh listing must
+show zero matches before reuse.
 
 | Traffic | Decision |
 | --- | --- |

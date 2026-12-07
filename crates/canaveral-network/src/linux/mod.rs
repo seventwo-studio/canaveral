@@ -667,18 +667,40 @@ impl Linux {
         Ok(())
     }
 
-    fn drain_flows(&self, network: &str) -> Result<(), Error> {
+    fn drain_flows(&self, subnet: Subnet) -> Result<(), Error> {
+        use crate::flows::DrainFailure;
+
         let tool = &self.config.conntrack;
         crate::flows::drain(
-            |tuple| {
-                tool.run(&["-L", "-f", "ipv4", tuple, network], None)
-                    .map(|result| !result.is_empty())
-            },
-            |tuple| {
-                tool.run(&["-D", "-f", "ipv4", tuple, network], None)
-                    .map(|_| ())
+            subnet,
+            || tool.run(&["-L", "-f", "ipv4"], None),
+            |field, address| {
+                if tool
+                    .run(&["-D", "-f", "ipv4", field, &address.to_string()], None)
+                    .is_err()
+                {
+                    fixture_note(format_args!(
+                        "conntrack exact delete refused for {field}; checking read-back"
+                    ));
+                }
             },
         )
+        .map_err(|failure| {
+            let (reason, error) = match failure {
+                DrainFailure::ListRefused(error) => ("IPv4 listing refused", error),
+                DrainFailure::ReadBackRefused(error) => ("IPv4 read-back refused", error),
+                DrainFailure::InvalidListing => ("invalid IPv4 tuple listing", Error::Engine),
+                DrainFailure::StillPresent => (
+                    "matching IPv4 tuples remain after drain batch",
+                    Error::Engine,
+                ),
+            };
+            fixture_note(format_args!(
+                "conntrack drain held for {}/{}: {reason} ({error})",
+                subnet.base, subnet.prefix
+            ));
+            error
+        })
     }
 
     fn remove_bridge(&mut self, names: &Names, pending_creation: bool) -> Result<(), Error> {
@@ -922,7 +944,7 @@ impl Engine for Linux {
             {
                 return Ok(Confirmation::Unknown);
             }
-            self.drain_flows(&format!("{}/{}", after.subnet.base, after.subnet.prefix))?;
+            self.drain_flows(after.subnet)?;
             self.resolvers.remove(&after.network);
             return Ok(Confirmation::Confirmed);
         }
@@ -934,7 +956,10 @@ impl Engine for Linux {
             {
                 return Ok(Confirmation::Unknown);
             }
-            self.drain_flows(&endpoint.address.to_string())?;
+            self.drain_flows(Subnet {
+                base: endpoint.address,
+                prefix: 32,
+            })?;
             return Ok(Confirmation::Confirmed);
         }
         if !self.verified(&names, after)? {
@@ -972,7 +997,10 @@ impl Engine for Linux {
                     return Ok(Confirmation::Unknown);
                 }
                 self.remove_partial_port(&names, endpoint)?;
-                self.drain_flows(&endpoint.address.to_string())?;
+                self.drain_flows(Subnet {
+                    base: endpoint.address,
+                    prefix: 32,
+                })?;
                 self.rules(&names, before)?;
                 if self.verified(&names, before)? {
                     self.bind_resolver(before)?;
