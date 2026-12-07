@@ -151,6 +151,11 @@ mod native {
     use tokio::net::{UdpSocket, UnixListener};
 
     const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+
+    fn io_error(stage: &'static str, error: io::Error) -> Failure {
+        tracing::warn!(stage, %error, "mesh worker error");
+        unavailable()
+    }
     type NativeMesh = Running<LinuxAdapter, LinuxClock, FileRevisionStore>;
 
     pub(super) async fn run(worker: Worker) -> Result<(), Failure> {
@@ -171,7 +176,8 @@ mod native {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Err(unavailable()),
         }
-        let listener = UnixListener::bind(socket).map_err(|_| unavailable())?;
+        let listener =
+            UnixListener::bind(socket).map_err(|error| io_error("bind worker socket", error))?;
         fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
             .map_err(|_| unavailable())?;
         loop {
@@ -234,7 +240,7 @@ mod native {
             overlay_addresses: [address].into(),
             listen: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), listen_port),
         };
-        let clock = LinuxClock::open().map_err(|_| unavailable())?;
+        let clock = LinuxClock::open().map_err(|error| io_error("read continuous clock", error))?;
         let adapter = LinuxAdapter::open(LinuxConfig {
             scope,
             node: subject.node_id,
@@ -245,7 +251,7 @@ mod native {
             bpffs: worker.bpffs.clone(),
             runtime: worker.adapter_runtime.clone(),
         })
-        .map_err(|_| unavailable())?;
+        .map_err(|error| io_error("open native adapter", error))?;
         let directory = state.join(format!("mesh-journal-{}", subject.incarnation));
         let floor = Cell::new(None);
         let applied = Cell::new(None);
@@ -272,6 +278,7 @@ mod native {
             },
             config,
         )
+        .inspect_err(|error| worker_error("configure native mesh", error))
         .map_err(|_| unavailable())?;
         let running = Running {
             mesh,
@@ -323,7 +330,8 @@ mod native {
                     },
                 },
                 Call::Apply { plan } => {
-                    if running.receive(plan).is_err() {
+                    if let Err(error) = running.receive(plan) {
+                        tracing::warn!(%error, "mesh plan did not open the gate");
                         // A replay, mismatch or incomplete apply never opens
                         // a gate; stay connected to recover above the floor.
                         paths.status(running).into()
@@ -362,13 +370,13 @@ mod native {
         fn bind(address: IpAddr, interface: &str) -> Result<Self, Failure> {
             use socket2::{Domain, Protocol, Socket, Type};
             let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
-                .map_err(|_| unavailable())?;
+                .map_err(|error| io_error("create UDP probe socket", error))?;
             socket
                 .bind_device(Some(interface.as_bytes()))
-                .map_err(|_| unavailable())?;
+                .map_err(|error| io_error("bind UDP probe to WireGuard device", error))?;
             socket
                 .bind(&SocketAddr::new(address, PROBE_PORT).into())
-                .map_err(|_| unavailable())?;
+                .map_err(|error| io_error("bind UDP probe to overlay address", error))?;
             socket.set_nonblocking(true).map_err(|_| unavailable())?;
             let socket = UdpSocket::from_std(socket.into()).map_err(|_| unavailable())?;
             Ok(Self {
@@ -435,7 +443,11 @@ mod native {
                     && now.saturating_sub(probe.evidence.sent_at) < PROBE_INTERVAL * 2
             });
             for node in running.peers() {
-                running.mesh.refresh_path(node).map_err(|_| unavailable())?;
+                running
+                    .mesh
+                    .refresh_path(node)
+                    .inspect_err(|error| worker_error("refresh direct path", error))
+                    .map_err(|_| unavailable())?;
                 if self.awaiting.contains_key(&node) {
                     continue;
                 }
@@ -449,6 +461,7 @@ mod native {
                 running
                     .mesh
                     .stage_direct_probe(node, endpoint)
+                    .inspect_err(|error| worker_error("stage direct UDP probe", error))
                     .map_err(|_| unavailable())?;
                 let mut bytes = [0; 17];
                 let nonce = *Uuid::new_v4().as_bytes();
@@ -524,6 +537,7 @@ mod native {
                         running
                             .mesh
                             .observe_path(probe.evidence)
+                            .inspect_err(|error| worker_error("select verified direct path", error))
                             .map_err(|_| unavailable())?;
                     }
                 }

@@ -24,7 +24,10 @@ cleanup() {
   for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
   if ((result != 0)); then
     for log in "$scratch"/*.log; do
-      [[ ! -f $log ]] || tail -n 25 "$log" >&2
+      if [[ -f $log ]]; then
+        printf '%s\n' "${log##*/}" >&2
+        awk '!(/"level":"INFO"/ && /RaftMsg::ExternalCommand, cmd: Heartbeat/)' "$log" | tail -n 25 >&2
+      fi
     done
   fi
   ip netns del "$a" 2>/dev/null || true
@@ -35,12 +38,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
+diagnostics() {
+  local name=$1 dir=$2 worker_log="$2-worker.log"
+  [[ -n $dir ]] || return 0
+  printf '%s mesh status\n' "$name" >&2
+  "$daemon" --output json status --local --state-dir "$dir" --runtime-dir "$dir/runtime" |
+    jq -c '{daemonRunning, mesh}' >&2 || true
+  printf '%s mesh worker last error\n' "$name" >&2
+  local last_error=""
+  if [[ -f $worker_log ]]; then
+    last_error=$(jq -Rrc 'fromjson? | select(.level == "WARN" or .level == "ERROR" or .code != null)' "$worker_log" | tail -n 2)
+  fi
+  printf '%s\n' "${last_error:-No error logged by the worker.}" >&2
+}
+
 wait_for() {
   local limit=$((SECONDS + $1))
   shift
   until "$@"; do
     if ((SECONDS >= limit)); then
       printf 'Daemon mesh condition timed out: %s\n' "$1" >&2
+      diagnostics control "${control_dir:-}"
+      diagnostics member "${member_dir:-}"
       return 1
     fi
     sleep .2
@@ -107,7 +126,7 @@ topology "$b" "$member_node" 2
 start_worker() {
   local ns=$1 directory=$2
   mkdir "$directory/adapter"
-  ip netns exec "$ns" "$daemon" mesh-worker --socket "$directory/runtime/mesh.sock" \
+  ip netns exec "$ns" "$daemon" --output json mesh-worker --socket "$directory/runtime/mesh.sock" \
     --bpffs "$pins" --adapter-runtime "$directory/adapter" \
     --inside g-in --outside g-out --underlay mesh-lan >"$directory-worker.log" 2>&1 &
   pids+=("$!")

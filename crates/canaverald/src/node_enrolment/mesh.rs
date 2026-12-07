@@ -18,6 +18,16 @@ mod worker;
 pub(crate) use worker::Worker;
 
 pub(super) const REPLY_BYTES: usize = 512 * 1024;
+
+#[cfg(any(test, target_os = "linux"))]
+fn worker_error(stage: &'static str, error: &canaveral_mesh::MeshError) {
+    match error {
+        canaveral_mesh::MeshError::Adapter(cause) | canaveral_mesh::MeshError::Journal(cause) => {
+            tracing::warn!(stage, %error, %cause, "mesh worker error");
+        }
+        _ => tracing::warn!(stage, %error, "mesh worker error"),
+    }
+}
 #[cfg(any(test, target_os = "linux"))]
 const GRANT_DURATION: Duration = Duration::from_secs(20);
 const KEY_FILE: &str = "mesh-key.json";
@@ -391,7 +401,11 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
             }
             self.close()?;
             self.floor = Some(plan.revision);
-            let applied = self.mesh.apply(plan.clone()).map_err(|_| unavailable())?;
+            let applied = self
+                .mesh
+                .apply(plan.clone())
+                .inspect_err(|error| worker_error("install and read back peer plan", error))
+                .map_err(|_| unavailable())?;
             self.applied = Some(applied.revision);
             self.verified = Some(plan.clone());
         }
@@ -403,6 +417,7 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
                 required_revision: stamp.revision,
                 deadline,
             }))
+            .inspect_err(|error| worker_error("open mesh gate", error))
             .map_err(|_| unavailable())?;
         self.deadline = Some(deadline);
         Ok(stamp)
@@ -539,6 +554,7 @@ pub(super) async fn drive<F, Fut>(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut client = None;
     let mut unavailable_logged = false;
+    let mut previous_fetch_error = None;
     loop {
         interval.tick().await;
         let update = async {
@@ -557,9 +573,21 @@ pub(super) async fn drive<F, Fut>(
                 applied: turn.applied,
             };
             let result = tokio::time::timeout(CONTACT_INTERVAL, fetch(request)).await;
+            let fetch_error = match &result {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(_) => Some("mesh plan request timed out".into()),
+            };
+            if fetch_error != previous_fetch_error {
+                if let Some(error) = &fetch_error {
+                    tracing::warn!(%error, "mesh plan fetch failed");
+                }
+                previous_fetch_error = fetch_error;
+            }
             match result {
                 Ok(Ok(plan)) => {
-                    plan.check_binding(subject, turn.nonce)?;
+                    plan.check_binding(subject, turn.nonce)
+                        .inspect_err(|error| tracing::warn!(%error, "mesh plan binding failed"))?;
                     // Burn the provisioning permission before any revision
                     // can be reserved in the local journal.
                     identity.published(directory)?;

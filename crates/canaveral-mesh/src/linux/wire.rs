@@ -351,8 +351,9 @@ pub fn address(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
 
 pub fn route_request(index: u32, address: IpAddr) -> Vec<u8> {
     let (family, length, value) = prefix(address);
-    // Main table, Canaveral-owned protocol (99), link scope, unicast.
-    let mut bytes = vec![family as u8, length, 0, 0, 254, 99, 253, 1, 0, 0, 0, 0];
+    // IPv4 uses link scope. Linux reports IPv6 routes with universe scope.
+    let scope = if family == INET6 { 0 } else { 253 };
+    let mut bytes = vec![family as u8, length, 0, 0, 254, 99, scope, 1, 0, 0, 0, 0];
     attr(&mut bytes, 1, &value);
     attr(&mut bytes, 4, &index.to_ne_bytes());
     bytes
@@ -360,7 +361,12 @@ pub fn route_request(index: u32, address: IpAddr) -> Vec<u8> {
 
 pub fn route(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
     let header = data.get(..12).ok_or_else(malformed)?;
-    if header[2..8] != [0, 0, 254, 99, 253, 1] {
+    let scope = match u16::from(header[0]) {
+        INET => 253,
+        INET6 => 0,
+        _ => return Ok(None),
+    };
+    if header[2..8] != [0, 0, 254, 99, scope, 1] {
         return Ok(None);
     }
     let attrs = attrs(&data[12..])?;
@@ -944,6 +950,25 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn reads_linux_ipv6_universe_scope_host_route() {
+        let address: Ipv6Addr = "fd00::2".parse().unwrap();
+        // RTM_NEWROUTE dump body: AF_INET6, /128, main, protocol 99,
+        // universe scope, unicast, then RTA_DST, RTA_OIF and RTA_TABLE.
+        let mut frame = vec![10, 128, 0, 0, 254, 99, 0, 1, 0, 0, 0, 0];
+        attr(&mut frame, 1, &address.octets());
+        attr(&mut frame, 4, &7u32.to_ne_bytes());
+        attr(&mut frame, 15, &254u32.to_ne_bytes());
+        assert_eq!(route(&frame, 7).unwrap(), Some(address.into()));
+        assert_eq!(route(&frame, 8).unwrap(), None);
+
+        let mut gateway = frame.clone();
+        attr(&mut gateway, 5, &address.octets());
+        assert!(route(&gateway, 7).is_err());
+        frame[1] = 64;
+        assert!(route(&frame, 7).is_err());
     }
 
     #[test]
