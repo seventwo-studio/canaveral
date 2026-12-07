@@ -1931,12 +1931,30 @@ async fn verify_cluster(
     let Applied::Resource(Resource::Node(active_node)) = active else {
         unreachable!()
     };
+    assert_eq!(
+        send(
+            store,
+            at,
+            Actor::Node(host),
+            30_016,
+            Some(active_node.version),
+            Mutation::RotateNodeIdentity {
+                node: host,
+                identity: PublicNodeIdentity {
+                    endpoints: vec!["updated-endpoint".into()],
+                    ..active_node.cluster.identity.clone()
+                },
+            },
+        )
+        .await,
+        Applied::Rejected(ErrorCode::Forbidden)
+    );
+    let mut identity = active_node.cluster.identity.clone();
+    identity.mesh_public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into();
+    identity.endpoints.push("wg://192.0.2.15:51820".into());
     let rotate = Mutation::RotateNodeIdentity {
         node: host,
-        identity: PublicNodeIdentity {
-            endpoints: vec!["updated-endpoint".into()],
-            ..active_node.cluster.identity.clone()
-        },
+        identity,
     };
     let rotated = send(
         store,
