@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 
 const TAR_BLOCK: usize = 512;
+const MAX_METADATA: u64 = 16 * 1024;
 
 pub(crate) struct LayerBudget<'a> {
     layer: &'a Layer,
@@ -34,6 +35,8 @@ impl<'a> LayerBudget<'a> {
             header_len: 0,
             payload: 0,
             end_blocks: 0,
+            extension: None,
+            metadata: Metadata::default(),
             lower_layers,
             hash: Sha256::new(),
         };
@@ -81,7 +84,11 @@ impl<'a> LayerBudget<'a> {
             Stream::Tar(tar) => *tar,
             Stream::Gzip(decoder) => decoder.finish().map_err(|_| PullError::UnpackBudget)?,
         };
-        if tar.header_len != 0 || tar.payload != 0 || tar.end_blocks < 2 {
+        if tar.header_len != 0
+            || tar.payload != 0
+            || tar.end_blocks < 2
+            || tar.metadata.kind.is_some()
+        {
             return Err(PullError::UnpackBudget);
         }
         if diff_id.is_some_and(|id| id != format!("sha256:{:x}", tar.hash.finalize())) {
@@ -98,6 +105,8 @@ struct TarBudget {
     header_len: usize,
     payload: u64,
     end_blocks: usize,
+    extension: Option<Extension>,
+    metadata: Metadata,
     lower_layers: u64,
     hash: Sha256,
 }
@@ -116,19 +125,53 @@ impl TarBudget {
         if self.end_blocks != 0 {
             return Err(invalid_tar());
         }
+        let (format, name) = header_name(&self.header)?;
         let kind = self.header[156];
-        let size = octal(&self.header[124..136]).ok_or_else(invalid_tar)?;
-        // These entry types have no hidden decoded lengths. Extensions
-        // such as PAX and GNU sparse entries can override the raw length.
-        if !matches!(kind, 0 | b'0' | b'1' | b'2' | b'5')
-            || (!matches!(kind, 0 | b'0') && size != 0)
+        let raw_size = octal(&self.header[124..136]).ok_or_else(invalid_tar)?;
+        if matches!(kind, b'x' | b'L' | b'K') {
+            let pax = kind == b'x';
+            if !(1..=MAX_METADATA).contains(&raw_size)
+                || (pax && (format != Format::Ustar || self.metadata.kind.is_some()))
+                || (!pax && (format != Format::Gnu || self.metadata.kind == Some(b'x')))
+                || (kind == b'L' && self.metadata.path.is_some())
+                || (kind == b'K' && self.metadata.link.is_some())
+            {
+                return Err(invalid_tar());
+            }
+            self.metadata.kind = Some(kind);
+            self.extension = Some(Extension {
+                kind,
+                size: raw_size as usize,
+                bytes: Vec::new(),
+            });
+            self.payload = padded(raw_size)?;
+            return Ok(());
+        }
+        let metadata = std::mem::take(&mut self.metadata);
+        eprintln!(
+            "entry={name:?} kind={kind} raw={raw_size} link={:?} p={:?} meta_l={:?}",
+            field(&self.header[157..257]),
+            metadata.path,
+            metadata.link
+        );
+        let size = metadata.size.unwrap_or(raw_size);
+        let regular = matches!(kind, 0 | b'0');
+        let link = matches!(kind, b'1' | b'2');
+        if name.is_empty()
+            || !matches!(kind, 0 | b'0' | b'1' | b'2' | b'5')
+            || (!regular && (raw_size != 0 || size != 0 || metadata.size.is_some()))
+            || (kind != b'5'
+                && (name.ends_with('/')
+                    || metadata
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| path.ends_with('/'))))
+            || (!link && metadata.link.is_some())
         {
             return Err(invalid_tar());
         }
-        self.payload = size
-            .div_ceil(TAR_BLOCK as u64)
-            .checked_mul(TAR_BLOCK as u64)
-            .ok_or_else(invalid_tar)?;
+        field(&self.header[157..257])?;
+        self.payload = padded(size)?;
         // Charge both the expanded stream and space for filesystem entries
         // and block rounding, including directories and small files.
         self.charge(self.block_size.checked_mul(2).ok_or_else(invalid_tar)?)?;
@@ -149,6 +192,14 @@ impl Write for TarBudget {
             if self.payload != 0 {
                 let part = (data.len() as u64).min(self.payload) as usize;
                 self.payload -= part as u64;
+                if let Some(extension) = &mut self.extension {
+                    let content = part.min(extension.size - extension.bytes.len());
+                    extension.bytes.extend_from_slice(&data[..content]);
+                    if self.payload == 0 {
+                        let extension = self.extension.take().ok_or_else(invalid_tar)?;
+                        self.metadata.apply(extension)?;
+                    }
+                }
                 data = &data[part..];
                 continue;
             }
@@ -173,9 +224,172 @@ fn invalid_tar() -> io::Error {
     io::Error::other("image archive exceeds budget or uses unsupported metadata")
 }
 
+#[derive(PartialEq)]
+enum Format {
+    V7,
+    Ustar,
+    Gnu,
+}
+
+// Use a subset with one reading in Go's archive/tar. In particular the
+// GNU tail is never a USTAR prefix, and only the unsigned checksum is allowed.
+fn header_name(header: &[u8; TAR_BLOCK]) -> io::Result<(Format, String)> {
+    let checksum: u64 = header
+        .iter()
+        .enumerate()
+        .map(|(index, &byte)| {
+            if (148..156).contains(&index) {
+                32
+            } else {
+                u64::from(byte)
+            }
+        })
+        .sum();
+    if octal(&header[148..156]) != Some(checksum) {
+        return Err(invalid_tar());
+    }
+    let format = match &header[257..265] {
+        b"ustar\x0000" if !header[500..].ends_with(b"tar\0") => Format::Ustar,
+        b"ustar  \0" if header[381..].iter().all(|&byte| byte == 0) => {
+            // Invalid GNU times can make Go use the bytes as a USTAR prefix.
+            optional_octal(&header[345..357])?;
+            optional_octal(&header[357..369])?;
+            Format::Gnu
+        }
+        [0, 0, 0, 0, 0, 0, 0, 0] if header[257..].iter().all(|&byte| byte == 0) => Format::V7,
+        _ => return Err(invalid_tar()),
+    };
+    for number in [
+        &header[100..108],
+        &header[108..116],
+        &header[116..124],
+        &header[136..148],
+    ] {
+        optional_octal(number)?;
+    }
+    let name = field(&header[..100])?;
+    if format == Format::Ustar {
+        let prefix = field(&header[345..500])?;
+        if !prefix.is_empty() {
+            return Ok((format, format!("{prefix}/{name}")));
+        }
+    }
+    Ok((format, name.into()))
+}
+
+fn field(bytes: &[u8]) -> io::Result<&str> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if bytes[end..].iter().any(|&b| b != 0) {
+        return Err(invalid_tar());
+    }
+    std::str::from_utf8(&bytes[..end]).map_err(|_| invalid_tar())
+}
+
+fn padded(size: u64) -> io::Result<u64> {
+    size.div_ceil(TAR_BLOCK as u64)
+        .checked_mul(TAR_BLOCK as u64)
+        .ok_or_else(invalid_tar)
+}
+
+fn optional_octal(bytes: &[u8]) -> io::Result<()> {
+    octal(bytes).map(|_| ()).ok_or_else(invalid_tar)
+}
+
 fn octal(bytes: &[u8]) -> Option<u64> {
+    // Whitespace and NUL are padding only. Base-256 and embedded NULs
+    // are outside this subset, even where an extractor accepts them.
     let value = std::str::from_utf8(bytes).ok()?.trim_matches([' ', '\0']);
+    if value.is_empty() {
+        return Some(0);
+    }
+    if !value.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
     u64::from_str_radix(value, 8).ok()
+}
+
+struct Extension {
+    kind: u8,
+    size: usize,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Metadata {
+    kind: Option<u8>,
+    path: Option<String>,
+    link: Option<String>,
+    size: Option<u64>,
+}
+
+impl Metadata {
+    fn apply(&mut self, extension: Extension) -> io::Result<()> {
+        if extension.kind != b'x' {
+            eprintln!(
+                "ext={:?} field={:?} last={:?}",
+                extension.kind,
+                field(&extension.bytes),
+                extension.bytes.last()
+            );
+            let name = field(&extension.bytes)?;
+            if name.is_empty() || extension.bytes.last() != Some(&0) {
+                return Err(invalid_tar());
+            }
+            if extension.kind == b'L' {
+                self.path = Some(name.into());
+            } else {
+                self.link = Some(name.into());
+            }
+            return Ok(());
+        }
+        let mut rest = std::str::from_utf8(&extension.bytes).map_err(|_| invalid_tar())?;
+        let mut keys = std::collections::BTreeSet::new();
+        while !rest.is_empty() {
+            let (len, _) = rest.split_once(' ').ok_or_else(invalid_tar)?;
+            let len = decimal::<usize>(len)
+                .filter(|&n| n <= rest.len())
+                .ok_or_else(invalid_tar)?;
+            let (record, next) = rest.split_at_checked(len).ok_or_else(invalid_tar)?;
+            let record = record.strip_suffix('\n').ok_or_else(invalid_tar)?;
+            let (_, pair) = record.split_once(' ').ok_or_else(invalid_tar)?;
+            let (key, value) = pair.split_once('=').ok_or_else(invalid_tar)?;
+            if value.is_empty() || value.contains('\0') || !keys.insert(key) {
+                return Err(invalid_tar());
+            }
+            match key {
+                "path" => self.path = Some(value.into()),
+                "linkpath" => self.link = Some(value.into()),
+                "size" => {
+                    self.size = Some(decimal::<i64>(value).ok_or_else(invalid_tar)? as u64);
+                }
+                "uid" | "gid" if decimal::<u32>(value).is_some() => {}
+                "mtime" if pax_time(value) => {}
+                // Unknown keys include sparse maps and every xattr.
+                _ => return Err(invalid_tar()),
+            }
+            rest = next;
+        }
+        Ok(())
+    }
+}
+
+fn decimal<T: std::str::FromStr>(value: &str) -> Option<T> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+fn pax_time(value: &str) -> bool {
+    let (seconds, fraction) = value
+        .split_once('.')
+        .map_or((value, None), |(s, f)| (s, Some(f)));
+    let digits = seconds.strip_prefix('-').unwrap_or(seconds);
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && seconds.parse::<i64>().is_ok()
+        && fraction.is_none_or(|value| {
+            (1..=9).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 #[cfg(test)]
@@ -185,10 +399,18 @@ mod tests {
 
     fn archive(kind: u8, size: usize) -> Vec<u8> {
         let mut bytes = vec![0; TAR_BLOCK * (size.div_ceil(TAR_BLOCK) + 3)];
-        bytes[0] = b'f';
-        bytes[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
-        bytes[156] = kind;
+        bytes[..TAR_BLOCK].copy_from_slice(&test_header("f", kind, size as u64));
         bytes
+    }
+
+    fn test_header(name: &str, kind: u8, size: u64) -> [u8; TAR_BLOCK] {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(name).unwrap();
+        header.set_mode(0o644);
+        header.set_size(size);
+        header.as_mut_bytes()[156] = kind;
+        header.set_cksum();
+        *header.as_bytes()
     }
 
     fn descriptor(data: &[u8], gzip: bool) -> Layer {
@@ -233,6 +455,122 @@ mod tests {
             let mut budget = LayerBudget::new(&layer, 32_768, 4096, 0);
             assert!(matches!(budget.push(&bytes), Err(Error::ImageUnpackBudget)));
         }
+    }
+
+    #[test]
+    fn refuses_ambiguous_regular_name_ending_in_slash() {
+        let mut bytes = archive(0, 512);
+        bytes[..TAR_BLOCK].copy_from_slice(&test_header("d/", 0, 512));
+        let layer = descriptor(&bytes, false);
+        let mut budget = LayerBudget::new(&layer, 32_768, 4096, 0);
+        assert!(budget.push(&bytes).is_err());
+    }
+
+    #[test]
+    fn accepts_local_pax_mtime_for_regular_file() {
+        let mut writer = tar::Builder::new(Vec::new());
+        writer
+            .append_pax_extensions([("mtime", b"1700000000.125".as_slice())])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(1);
+        writer.append_data(&mut header, "hello", &b"x"[..]).unwrap();
+        let bytes = writer.into_inner().unwrap();
+        let layer = descriptor(&bytes, false);
+        let mut budget = LayerBudget::new(&layer, 32_768, 4096, 0);
+        budget.push(&bytes).unwrap();
+        budget.finish().unwrap();
+    }
+
+    fn scan(bytes: &[u8]) -> Result<u64, Error> {
+        let layer = descriptor(bytes, false);
+        let mut budget = LayerBudget::new(&layer, 128 * 1024, 4096, 0);
+        for chunk in bytes.chunks(31) {
+            budget.push(chunk)?;
+        }
+        budget.finish()
+    }
+
+    #[test]
+    fn pax_and_gnu_metadata_are_bounded_and_apply_to_one_entry() {
+        let mut writer = tar::Builder::new(Vec::new());
+        writer
+            .append_pax_extensions([
+                ("path", b"dir/pax-name".as_slice()),
+                ("size", b"3"),
+                ("uid", b"10"),
+                ("gid", b"20"),
+                ("mtime", b"1700000000.125"),
+            ])
+            .unwrap();
+        let mut raw = tar::Header::from_byte_slice(&test_header("pax-file", b'0', 0)).clone();
+        writer.append(&raw, &b"abc"[..]).unwrap();
+        writer
+            .append_pax_extensions([("linkpath", b"dir/pax-name".as_slice())])
+            .unwrap();
+        raw = tar::Header::from_byte_slice(&test_header("alias", b'2', 0)).clone();
+        writer.append(&raw, &b""[..]).unwrap();
+        assert!(scan(&writer.into_inner().unwrap()).is_ok());
+
+        let mut writer = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(1);
+        writer
+            .append_data(&mut header, "g".repeat(150), &b"a"[..])
+            .unwrap();
+        header.set_size(0);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        writer
+            .append_link(&mut header, "gnu-alias", "g".repeat(150))
+            .unwrap();
+        assert!(scan(&writer.into_inner().unwrap()).is_ok());
+
+        for (key, value) in [
+            ("path", "ambiguous/"),
+            ("SCHILY.xattr.user.note", "no"),
+            ("GNU.sparse.size", "12"),
+            ("unknown", "value"),
+            ("size", "-1"),
+        ] {
+            let mut writer = tar::Builder::new(Vec::new());
+            writer
+                .append_pax_extensions([(key, value.as_bytes())])
+                .unwrap();
+            let header = test_header("file", 0, 0);
+            writer
+                .append(tar::Header::from_byte_slice(&header), &b""[..])
+                .unwrap();
+            assert!(scan(&writer.into_inner().unwrap()).is_err(), "{key}");
+        }
+        let mut writer = tar::Builder::new(Vec::new());
+        writer
+            .append_pax_extensions([("path", b"orphaned".as_slice())])
+            .unwrap();
+        assert!(scan(&writer.into_inner().unwrap()).is_err());
+    }
+
+    #[test]
+    fn refuses_ambiguous_format_encoding_and_checksum() {
+        for (offset, byte) in [(124, 0x80), (260, b'X'), (25, b'x')] {
+            let mut bytes = archive(b'0', 0);
+            let mut header = tar::Header::from_byte_slice(&bytes[..512]).clone();
+            header.as_mut_bytes()[offset] = byte;
+            header.set_cksum();
+            bytes[..512].copy_from_slice(header.as_bytes());
+            assert!(scan(&bytes).is_err(), "offset {offset}");
+        }
+        let mut bytes = archive(b'0', 0);
+        let mut header = tar::Header::from_byte_slice(&bytes[..512]).clone();
+        header.as_mut_bytes()[508..512].copy_from_slice(b"tar\0");
+        header.set_cksum();
+        bytes[..512].copy_from_slice(header.as_bytes());
+        assert!(scan(&bytes).is_err());
+        let mut bytes = archive(b'0', 0);
+        bytes[148] ^= 1;
+        assert!(scan(&bytes).is_err());
     }
 
     #[test]

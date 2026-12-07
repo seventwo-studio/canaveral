@@ -172,9 +172,15 @@ reserved capacity, and an implementation of `RegistryCredentials`.
    each layer under that project's authorization, even when containerd has
    the digest already. The bearer exchange requests only repository pull.
    It can be anonymous or use a project login explicitly approved for the
-   source and exact token endpoint. HTTPS uses native trust roots. Redirects
-   have a fixed limit and an origin change drops the current authorization.
-   The test-only plain HTTP mode accepts only IPv4 loopback.
+   source and exact token endpoint. HTTPS loads OS trust roots directly.
+   `SSL_CERT_FILE` and `SSL_CERT_DIR` have no effect. Every endpoint uses
+   the same IP policy, including DNS answers passed to the connector. The
+   default accepts public addresses. Operators can allow exact RFC1918 or
+   IPv6 ULA addresses through `RegistryClient::with_private_addresses`.
+   Keep node API and cluster endpoints outside this operator allow-list.
+   Redirects have a fixed limit and drop Basic authorization on every hop
+   and bearer authorization on origin changes. The test-only plain HTTP
+   mode accepts only IPv4 loopback.
 4. Pass the `PulledImage` bundles to
    `Runtime::create_with_registry_images(project, request, spec, images, floors)`.
    Set each member's `ImageDigest` to the selected manifest digest. The caller
@@ -185,13 +191,23 @@ reserved capacity, and an implementation of `RegistryCredentials`.
    ID available. A successful create still needs a separate start command.
 
 Pull enforces a deadline and per-project concurrency for transfers and
-staged archives. It caps manifest and config bodies, the layer count, each
-layer, the total transfer and the expanded archive. It verifies compressed
-digests and declared sizes, then checks each uncompressed layer digest
-against the verified config. Accepted layers are ordinary tar or gzip tar.
-Foreign URLs, inline descriptor data, ambiguous platforms, metadata that can
-override raw tar sizes and case aliases interpreted differently by
-containerd are refused.
+staged archives. The client reserves `staging_bytes` for the whole OCI
+archive before writing it and holds the reservation until it closes the
+archive. Pull caps manifest and config bodies, the layer count, each layer,
+the total transfer and the expanded archive. It verifies compressed digests
+and declared sizes, then checks each uncompressed layer digest against the
+verified config. Accepted layers use plain tar or gzip tar. Pull refuses
+foreign URLs, inline descriptors, ambiguous platforms and JSON field aliases
+that containerd could interpret differently.
+
+Tar entries must have one unambiguous reading or the whole layer is refused.
+The scanner checks the unsigned checksum, framing and format before it
+interprets names and sizes. It accepts V7, USTAR and GNU headers with octal
+sizes. It applies bounded local PAX path, linkpath, size, mtime, uid and gid,
+and bounded GNU long names and links, to a single following entry. Sparse
+records, unknown PAX keys and all xattrs are refused. Xattrs can change file
+capabilities or overlay semantics. A non-directory name ending in a slash
+is refused after accounting for USTAR prefixes and name overrides.
 
 A partial pull leaves no usable archive. The next attempt fetches the same
 digests into new anonymous files. The archive is flushed and synced before

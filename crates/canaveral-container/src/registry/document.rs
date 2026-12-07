@@ -274,7 +274,7 @@ impl ImageConfiguration {
         if !platform.accepts(&config.os, &config.architecture, config.variant.as_deref()) {
             return Err(PullError::Platform);
         }
-        if config.rootfs.kind != "layers" || config.rootfs.diff_ids.len() != layers {
+        if config.rootfs.kind != "layers" || layers == 0 || config.rootfs.diff_ids.len() != layers {
             return Err(PullError::InvalidDocument);
         }
         if !config.rootfs.diff_ids.iter().all(|id| valid_digest(id)) {
@@ -283,9 +283,9 @@ impl ImageConfiguration {
         Ok(config)
     }
 
-    pub(super) fn chain(&self) -> String {
+    pub(super) fn chain(&self) -> Result<String, PullError> {
         let mut ids = self.rootfs.diff_ids.iter();
-        let mut chain = ids.next().expect("manifest validates layer count").clone();
+        let mut chain = ids.next().ok_or(PullError::InvalidDocument)?.clone();
         for layer in ids {
             let mut hash = Sha256::new();
             hash.update(chain.as_bytes());
@@ -293,7 +293,7 @@ impl ImageConfiguration {
             hash.update(layer.as_bytes());
             chain = format!("sha256:{:x}", hash.finalize());
         }
-        chain
+        Ok(chain)
     }
 }
 

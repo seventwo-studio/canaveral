@@ -75,6 +75,8 @@ cc -std=c17 -O2 -Wall -Wextra -Werror -static -o "$downloads/isolation" crates/c
 sudo install -m 0755 -- "$downloads/isolation" "$fixture/isolation"
 cc -std=c17 -O2 -Wall -Wextra -Werror -static -o "$downloads/registry-hello" crates/canaveral-container/tests/fixtures/registry_hello.c
 sudo install -m 0755 -- "$downloads/registry-hello" "$fixture/registry-hello"
+GOTOOLCHAIN=local GO111MODULE=off go build -trimpath -o "$downloads/tar-header" crates/canaveral-container/tests/fixtures/tar_header.go
+sudo install -m 0755 -- "$downloads/tar-header" "$fixture/tar-header"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
   -subj /CN=Registry-Fixture-CA -addext basicConstraints=critical,CA:TRUE \
   -keyout "$downloads/registry-ca.key" -out "$downloads/registry-ca.pem"

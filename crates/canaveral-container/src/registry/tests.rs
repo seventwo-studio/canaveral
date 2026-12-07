@@ -490,6 +490,7 @@ fn interrupted_and_hostile_transfers_leave_no_stage_and_can_restart() {
             "wrong_hash",
             "wrong_config",
             "oversize",
+            "over-declared",
             "media",
         ] {
             let image = Image::new(b"hello", cut == "wrong_hash");
@@ -531,7 +532,7 @@ fn interrupted_and_hostile_transfers_leave_no_stage_and_can_restart() {
                         wrong[byte] ^= 1;
                         let _ = fixture::reply(&mut stream, 200, &[("Content-Type", kind)], &wrong);
                     }
-                    "oversize" => {
+                    "oversize" | "over-declared" => {
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: {kind}\r\n\r\n{:x}\r\n", body.len() + 1);
                         let _ = stream.write_all(&body);
                         let _ = stream.write_all(b"x\r\n0\r\n\r\n");
@@ -555,7 +556,7 @@ fn interrupted_and_hostile_transfers_leave_no_stage_and_can_restart() {
                 }
             });
             let limits = PullLimits {
-                layer_bytes: image.layer.len() as u64,
+                layer_bytes: image.layer.len() as u64 + u64::from(cut == "over-declared"),
                 ..PullLimits::default()
             };
             let first = client(1, &dir, limits);
@@ -569,6 +570,7 @@ fn interrupted_and_hostile_transfers_leave_no_stage_and_can_restart() {
                     _ => PullError::SizeMismatch,
                 },
             );
+            assert_eq!(first.staged.load(Ordering::Acquire), 0);
             drop(first);
             assert!(dir.path().read_dir().unwrap().next().is_none());
             client(1, &dir, limits).pull(&pin).await.unwrap();
@@ -695,7 +697,18 @@ fn production_transport_refuses_http_and_redirect_bounds_apply() {
         );
         // HTTPS verification must also reject the listener's HTTP response.
         error(
-            secure.resolve(&reference(&plain)).await,
+            RegistryClient::build(
+                scope(1),
+                Arc::new(Login {
+                    calls: Mutex::default(),
+                }),
+                dir.path().into(),
+                PullLimits::default(),
+                false,
+            )
+            .unwrap()
+            .resolve(&reference(&plain))
+            .await,
             PullError::Transport,
         );
         for hops in [5, 6] {
@@ -836,21 +849,286 @@ fn failed_durability_barrier_cannot_publish_an_archive() {
         let client = client(1, &dir, PullLimits::default());
         let archive = client.temp().unwrap();
         error(
-            seal(archive, async |file| {
-                assert_eq!(file.metadata().await.unwrap().len(), 1024);
+            seal(archive, |file| {
+                assert_eq!(file.metadata().unwrap().len(), 1024);
                 Err(std::io::Error::other("injected sync failure"))
-            })
-            .await,
+            }),
             PullError::Staging,
         );
         assert!(dir.path().read_dir().unwrap().next().is_none());
 
-        let result = seal(client.temp().unwrap(), tokio::fs::File::sync_all)
-            .await
-            .unwrap();
+        let result = seal(client.temp().unwrap(), File::sync_all).unwrap();
         assert_eq!(result.1, 1024);
         let mut readback = Vec::new();
         (&result.0).read_to_end(&mut readback).unwrap();
         assert_eq!(readback, [0; 1024]);
     });
+}
+
+#[test]
+fn rejects_empty_layer_list_at_config_boundary() {
+    let config = serde_json::to_vec(&json!({
+        "os":"linux","architecture":Platform::native().unwrap().arch(),
+        "rootfs":{"type":"layers","diff_ids":[]}
+    }))
+    .unwrap();
+    error(
+        ImageConfiguration::parse(&config, Platform::native().unwrap(), 0),
+        PullError::InvalidDocument,
+    );
+}
+
+#[test]
+fn rejects_staging_directory_accessible_to_other_users() {
+    let dir = stage();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    error(
+        RegistryClient::new(
+            scope(1),
+            Arc::new(Login {
+                calls: Mutex::default(),
+            }),
+            dir.path().into(),
+            PullLimits::default(),
+        ),
+        PullError::Staging,
+    );
+}
+
+#[test]
+fn rejects_internal_literal_before_connecting() {
+    run(async {
+        let dir = stage();
+        let login = Arc::new(Login {
+            calls: Mutex::default(),
+        });
+        let default = RegistryClient::new(
+            scope(1),
+            login.clone(),
+            dir.path().into(),
+            PullLimits::default(),
+        )
+        .unwrap();
+        let operator = RegistryClient::with_private_addresses(
+            scope(1),
+            login.clone(),
+            dir.path().into(),
+            PullLimits::default(),
+            &["10.1.2.3".parse().unwrap()],
+        )
+        .unwrap();
+        for address in ["127.0.0.1", "10.1.2.3", "[::ffff:127.0.0.1]", "[fe80::1]"] {
+            let url = Url::parse(&format!("https://{address}/")).unwrap();
+            error(
+                default.check_url(&url, PullError::Redirect),
+                PullError::Redirect,
+            );
+            assert_eq!(
+                operator.check_url(&url, PullError::Redirect).is_ok(),
+                address == "10.1.2.3"
+            );
+        }
+
+        let direct = RegistryReference::parse("10.1.2.3/acme/app:Latest").unwrap();
+        error(default.resolve(&direct).await, PullError::Reference);
+
+        let fixture = RegistryClient::build(
+            scope(1),
+            login.clone(),
+            dir.path().into(),
+            PullLimits::default(),
+            true,
+        )
+        .unwrap();
+        let redirect = fixture::Registry::spawn(|mut stream| {
+            if fixture::request(&mut stream).is_some() {
+                let _ = fixture::reply(
+                    &mut stream,
+                    307,
+                    &[("Location", "https://169.254.169.254/")],
+                    &[],
+                );
+            }
+        });
+        error(
+            fixture.resolve(&reference(&redirect)).await,
+            PullError::Redirect,
+        );
+        let realm = fixture::Registry::spawn(|mut stream| {
+            if fixture::request(&mut stream).is_some() {
+                let _ = fixture::reply(
+                    &mut stream,
+                    401,
+                    &[(
+                        "WWW-Authenticate",
+                        "Bearer realm=\"https://169.254.169.254/token\"",
+                    )],
+                    &[],
+                );
+            }
+        });
+        error(
+            fixture.resolve(&reference(&realm)).await,
+            PullError::Authentication,
+        );
+        assert!(login.calls.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn rejects_empty_manifest_and_mismatched_digest_header() {
+    run(async {
+        let dir = stage();
+        let client = client(1, &dir, PullLimits::default());
+        let mut image = Image::new(b"hello", false);
+        image.leaf["layers"] = json!([]);
+        error(
+            client.resolve(&reference(&serve(image.routes()))).await,
+            PullError::LayerCount,
+        );
+        let image = Image::new(b"hello", false);
+        let leaf = serde_json::to_vec(&image.leaf).unwrap();
+        let wrong = digest(b"other document");
+        let registry = fixture::Registry::spawn(move |mut stream| {
+            if fixture::request(&mut stream).is_some() {
+                let _ = fixture::reply(
+                    &mut stream,
+                    200,
+                    &[
+                        ("Content-Type", MANIFEST),
+                        ("Docker-Content-Digest", &wrong),
+                    ],
+                    &leaf,
+                );
+            }
+        });
+        error(
+            client.resolve(&reference(&registry)).await,
+            PullError::DigestMismatch,
+        );
+    });
+}
+
+#[test]
+fn foreign_challenge_is_ignored_and_login_stays_at_exact_token_url() {
+    run(async {
+        let dir = stage();
+        let client = client(1, &dir, PullLimits::default());
+        let foreign_contacts = Arc::new(AtomicUsize::new(0));
+        let contacts = foreign_contacts.clone();
+        let foreign = fixture::Registry::spawn(move |mut stream| {
+            let Some(request) = fixture::request(&mut stream) else {
+                return;
+            };
+            if request.path.starts_with("/token") {
+                contacts.fetch_add(1, Ordering::SeqCst);
+                let _ = fixture::reply(&mut stream, 403, &[], &[]);
+            } else {
+                let authority = stream.local_addr().unwrap();
+                let challenge = format!("Bearer realm=\"http://{authority}/token\"");
+                let _ = fixture::reply(&mut stream, 401, &[("WWW-Authenticate", &challenge)], &[]);
+            }
+        });
+        let destination = format!("http://{}/challenge", foreign.address);
+        let registry = fixture::Registry::spawn(move |mut stream| {
+            if fixture::request(&mut stream).is_some() {
+                let _ = fixture::reply(&mut stream, 307, &[("Location", &destination)], &[]);
+            }
+        });
+        error(
+            client.resolve(&reference(&registry)).await,
+            PullError::Authentication,
+        );
+        assert_eq!(foreign_contacts.load(Ordering::SeqCst), 0);
+
+        let routes = Image::new(b"hello", false).routes();
+        let registry = fixture::Registry::spawn(move |mut stream| {
+            let Some(request) = fixture::request(&mut stream) else {
+                return;
+            };
+            if request.path.starts_with("/token?") {
+                assert!(request
+                    .authorization
+                    .as_deref()
+                    .is_some_and(|x| x.starts_with("Basic ")));
+                let _ = fixture::reply(&mut stream, 302, &[("Location", "/after-token")], &[]);
+            } else if request.path == "/after-token" {
+                assert!(request.authorization.is_none(), "forwarded a Basic login");
+                let _ = fixture::reply(&mut stream, 200, &[], br#"{"token":"fixture-token"}"#);
+            } else if request.authorization.as_deref() == Some("Bearer fixture-token") {
+                lookup(&routes, &request.path, &mut stream);
+            } else {
+                let authority = stream.local_addr().unwrap();
+                let challenge = format!("Bearer realm=\"http://{authority}/token\"");
+                let _ = fixture::reply(&mut stream, 401, &[("WWW-Authenticate", &challenge)], &[]);
+            }
+        });
+        client.resolve(&reference(&registry)).await.unwrap();
+    });
+}
+
+#[test]
+fn project_staging_quota_covers_held_archives_and_releases_on_drop() {
+    run(async {
+        let dir = stage();
+        let image = Image::new(b"hello", false);
+        let registry = serve(image.routes());
+        let base = client(1, &dir, PullLimits::default());
+        let pin = base.resolve(&reference(&registry)).await.unwrap();
+        let exact = base.pull(&pin).await.unwrap().archive_bytes;
+        for (limit, expected) in [(exact - 1, false), (exact, true)] {
+            let quota = client(
+                1,
+                &dir,
+                PullLimits {
+                    staging_bytes: limit,
+                    ..PullLimits::default()
+                },
+            );
+            let first = quota.pull(&pin).await;
+            if expected {
+                let held = first.unwrap();
+                assert_eq!(quota.staged.load(Ordering::Acquire), exact);
+                error(quota.pull(&pin).await, PullError::Staging);
+                drop(held);
+                quota.pull(&pin).await.unwrap();
+            } else {
+                error(first, PullError::Staging);
+            }
+            assert_eq!(quota.staged.load(Ordering::Acquire), 0);
+        }
+    });
+}
+
+#[test]
+fn system_trust_ignores_certificate_environment_overrides() {
+    const CHILD: &str = "CNV_TEST_SYSTEM_TRUST_CHILD";
+    let dir = stage();
+    if std::env::var_os(CHILD).is_some() {
+        RegistryClient::new(
+            scope(1),
+            Arc::new(Login {
+                calls: Mutex::default(),
+            }),
+            dir.path().into(),
+            PullLimits::default(),
+        )
+        .unwrap();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "registry::tests::system_trust_ignores_certificate_environment_overrides",
+        ])
+        .env(CHILD, "1")
+        .env("SSL_CERT_FILE", dir.path().join("missing.pem"))
+        .env("SSL_CERT_DIR", dir.path().join("missing"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }

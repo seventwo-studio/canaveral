@@ -8,7 +8,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -30,11 +32,11 @@ impl RegistryCredentials for Anonymous {
     }
 }
 
-fn client(project: RegistryProject, root: &Path) -> RegistryClient {
+fn client(project: RegistryProject, staging: &Path) -> RegistryClient {
     RegistryClient::new(
         project,
         Arc::new(Anonymous),
-        root.join("root"),
+        staging.into(),
         PullLimits {
             expanded_bytes: 32 << 20,
             layer_bytes: 32 << 20,
@@ -45,7 +47,7 @@ fn client(project: RegistryProject, root: &Path) -> RegistryClient {
     .unwrap()
 }
 
-fn run(future: impl std::future::Future<Output = PulledImage>) -> PulledImage {
+fn run<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -54,24 +56,77 @@ fn run(future: impl std::future::Future<Output = PulledImage>) -> PulledImage {
 }
 
 pub fn external(root: &Path, project: RegistryProject, reference: &str) -> PulledImage {
-    let client = client(project, root);
+    pull(&client(project, &root.join("root")), reference).unwrap()
+}
+
+fn pull(client: &RegistryClient, reference: &str) -> Result<PulledImage, PullError> {
     run(async {
-        let reference = RegistryReference::parse(reference).unwrap();
-        let pin = client.resolve(&reference).await.unwrap();
-        client.pull(&pin).await.unwrap()
+        let reference = RegistryReference::parse(reference)?;
+        let pin = client.resolve(&reference).await?;
+        client.pull(&pin).await
     })
 }
 
-pub fn loopback(root: &Path, project: RegistryProject) -> PulledImage {
-    let executable = fs::read(root.join("registry-hello")).unwrap();
-    let mut layer = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_ustar();
-    header.set_mode(0o755);
-    header.set_size(executable.len() as u64);
-    layer
-        .append_data(&mut header, "hello", executable.as_slice())
+pub fn check(reference: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let stage = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
         .unwrap();
-    let layer = layer.into_inner().unwrap();
+    let id = uuid::Uuid::from_u128(1).try_into().unwrap();
+    let client = RegistryClient::new(
+        RegistryProject {
+            organisation: id,
+            project: id,
+        },
+        Arc::new(Anonymous),
+        stage.path().into(),
+        PullLimits::default(),
+    )
+    .unwrap();
+    let verified = pull(&client, reference).expect("verify registry image");
+    println!("Verified {}", verified.image_digest().as_str());
+}
+
+pub fn loopback(root: &Path, project: RegistryProject) -> PulledImage {
+    // Build the layer with Go's PAX writer, including the fractional
+    // mtime that makes it emit a local extended header.
+    let layer = Command::new(root.join("tar-header"))
+        .arg("write-pax")
+        .stdin(fs::File::open(root.join("registry-hello")).unwrap())
+        .output()
+        .unwrap();
+    assert!(layer.status.success(), "Go PAX fixture writer failed");
+    serve_layer(root, project, layer.stdout).unwrap()
+}
+
+pub fn refuses_ambiguous_tar(root: &Path, project: RegistryProject) {
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_ustar();
+    header.set_path("ambiguous/").unwrap();
+    header.set_mode(0o644);
+    header.set_size(512);
+    header.as_mut_bytes()[156] = 0;
+    header.set_cksum();
+    archive.append(&header, &[0; 512][..]).unwrap();
+    let archive = archive.into_inner().unwrap();
+    // Go classifies this harmless header as a directory. The scanner
+    // must refuse it before the real engine can receive any bytes.
+    let mut go = Command::new(root.join("tar-header"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    go.stdin.take().unwrap().write_all(&archive).unwrap();
+    assert!(go.wait().unwrap().success());
+    let result = serve_layer(root, project, archive);
+    assert_eq!(result.err(), Some(PullError::UnpackBudget));
+}
+
+fn serve_layer(
+    root: &Path,
+    project: RegistryProject,
+    layer: Vec<u8>,
+) -> Result<PulledImage, PullError> {
     let layer_digest = digest(&layer);
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
@@ -136,9 +191,31 @@ pub fn loopback(root: &Path, project: RegistryProject) -> PulledImage {
         let _ = stream.conn.write_tls(&mut stream.sock);
     });
     let reference = format!("{}/fixture/hello:initial", registry.address);
-    let image = external(root, project, &reference);
+    let ca = fs::read(root.join("registry-ca.pem")).unwrap();
+    let client = |ca| {
+        RegistryClient::native_fixture(
+            project,
+            Arc::new(Anonymous),
+            root.join("root"),
+            PullLimits {
+                layer_bytes: 32 << 20,
+                total_bytes: 32 << 20,
+                expanded_bytes: 32 << 20,
+                ..PullLimits::default()
+            },
+            ca,
+        )
+    };
+    // The test process names the fixture CA in SSL_CERT_FILE. Loading
+    // system roots must still reject it until the fixture supplies it.
+    assert_eq!(
+        pull(&client(None)?, &reference).err(),
+        Some(PullError::Transport)
+    );
+    let client = client(Some(&ca))?;
+    let image = pull(&client, &reference)?;
     assert!(image.image_digest().as_str().ends_with(&manifest_digest));
-    image
+    Ok(image)
 }
 
 fn digest(bytes: &[u8]) -> String {

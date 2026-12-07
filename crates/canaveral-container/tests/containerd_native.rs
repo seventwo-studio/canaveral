@@ -222,6 +222,12 @@ mod linux {
             println!("{REGISTRY_CASE}: test");
             return;
         }
+        if let [option, reference] = arguments.as_slice() {
+            if option == "--scan-image" {
+                crate::native_registry::check(reference);
+                return;
+            }
+        }
         let Some(root) = env::var_os(FIXTURE).filter(|path| !path.is_empty()) else {
             eprintln!("native containerd fixture requires {FIXTURE}");
             std::process::exit(2);
@@ -309,6 +315,9 @@ mod linux {
             project: id(8),
         };
         if registry_only {
+            crate::native_registry::refuses_ambiguous_tar(&root, project);
+            assert!(ctr(&root, &["images", "list", "--quiet"]).is_empty());
+            assert!(ctr(&root, &["containers", "list", "--quiet"]).is_empty());
             let pulled = crate::native_registry::loopback(&root, project);
             let image = pulled.image_digest().clone();
             let request = |operation| {

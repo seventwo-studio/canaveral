@@ -237,7 +237,7 @@ impl<'a> Session<'a> {
 }
 
 impl RegistryClient {
-    fn check_url(&self, url: &Url, error: PullError) -> Result<(), PullError> {
+    pub(super) fn check_url(&self, url: &Url, error: PullError) -> Result<(), PullError> {
         let https = url.scheme() == "https";
         #[cfg(test)]
         let https = https
@@ -251,6 +251,12 @@ impl RegistryClient {
             || url.fragment().is_some()
             || url.as_str().len() > MAX_URL_BYTES
         {
+            return Err(error);
+        }
+        let literal = url
+            .host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse().ok());
+        if literal.is_some_and(|address| !self.access.permits(address)) {
             return Err(error);
         }
         Ok(())

@@ -1,7 +1,11 @@
 //! Project-scoped OCI Distribution client and verified input for containerd.
 
 pub(crate) mod document;
+mod network;
+mod roots;
 mod transport;
+
+use network::AccessPolicy;
 
 use crate::{Id, ImageDigest};
 use document::{Blob, Document, ImageConfiguration, Manifest, Platform, MANIFEST_ACCEPT};
@@ -9,11 +13,12 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
+use std::io::{self, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use transport::Session;
 
@@ -87,6 +92,7 @@ pub struct PullLimits {
     pub layer_bytes: u64,
     pub total_bytes: u64,
     pub expanded_bytes: u64,
+    pub staging_bytes: u64,
     pub timeout: Duration,
     pub concurrent: usize,
 }
@@ -100,6 +106,7 @@ impl Default for PullLimits {
             layer_bytes: 256 * MIB,
             total_bytes: 512 * MIB,
             expanded_bytes: 1024 * MIB,
+            staging_bytes: 1024 * MIB,
             timeout: Duration::from_secs(120),
             concurrent: 16,
         }
@@ -114,6 +121,7 @@ impl PullLimits {
             && (1..=4 * 1024 * MIB).contains(&self.layer_bytes)
             && (1..=4 * 1024 * MIB).contains(&self.total_bytes)
             && (1..=16 * 1024 * MIB).contains(&self.expanded_bytes)
+            && (1..=16 * 1024 * MIB).contains(&self.staging_bytes)
             && !self.timeout.is_zero()
             && self.timeout <= Duration::from_secs(300)
             && (1..=16).contains(&self.concurrent)
@@ -294,6 +302,7 @@ pub struct PulledImage {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) chain: String,
     _permit: OwnedSemaphorePermit,
+    _staged: StageLease,
 }
 
 impl PulledImage {
@@ -315,6 +324,8 @@ pub struct RegistryClient {
     limits: PullLimits,
     staging: PathBuf,
     slots: Arc<Semaphore>,
+    access: AccessPolicy,
+    staged: Arc<AtomicU64>,
     #[cfg(test)]
     loopback_http: bool,
 }
@@ -326,15 +337,80 @@ impl RegistryClient {
         staging: PathBuf,
         limits: PullLimits,
     ) -> Result<Self, PullError> {
-        Self::build(project, credentials, staging, limits, false)
+        Self::with_private_addresses(project, credentials, staging, limits, &[])
     }
 
+    /// Trusted operator configuration. Entries must be exact RFC1918 or ULA
+    /// addresses. Node API and cluster endpoints must not be allow-listed.
+    pub fn with_private_addresses(
+        project: RegistryProject,
+        credentials: Arc<dyn RegistryCredentials>,
+        staging: PathBuf,
+        limits: PullLimits,
+        addresses: &[std::net::IpAddr],
+    ) -> Result<Self, PullError> {
+        Self::build_inner(
+            project,
+            credentials,
+            staging,
+            limits,
+            AccessPolicy::with_private(addresses)?,
+            false,
+            None,
+        )
+    }
+
+    #[cfg(feature = "native-fixture")]
+    #[doc(hidden)]
+    pub fn native_fixture(
+        project: RegistryProject,
+        credentials: Arc<dyn RegistryCredentials>,
+        staging: PathBuf,
+        limits: PullLimits,
+        ca: Option<&[u8]>,
+    ) -> Result<Self, PullError> {
+        let ca = ca
+            .map(reqwest::Certificate::from_pem)
+            .transpose()
+            .map_err(|_| PullError::Transport)?;
+        Self::build_inner(
+            project,
+            credentials,
+            staging,
+            limits,
+            AccessPolicy::loopback_fixture(),
+            false,
+            ca,
+        )
+    }
+
+    #[cfg(test)]
     fn build(
         project: RegistryProject,
         credentials: Arc<dyn RegistryCredentials>,
         staging: PathBuf,
         limits: PullLimits,
         loopback_http: bool,
+    ) -> Result<Self, PullError> {
+        Self::build_inner(
+            project,
+            credentials,
+            staging,
+            limits,
+            AccessPolicy::loopback_fixture(),
+            loopback_http,
+            None,
+        )
+    }
+
+    fn build_inner(
+        project: RegistryProject,
+        credentials: Arc<dyn RegistryCredentials>,
+        staging: PathBuf,
+        limits: PullLimits,
+        access: AccessPolicy,
+        loopback_http: bool,
+        fixture_ca: Option<reqwest::Certificate>,
     ) -> Result<Self, PullError> {
         if !limits.valid() {
             return Err(PullError::Limits);
@@ -346,10 +422,9 @@ impl RegistryClient {
         {
             return Err(PullError::Staging);
         }
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
             .tls_built_in_root_certs(false)
-            .tls_built_in_native_certs(true)
             .https_only(!loopback_http)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -358,8 +433,15 @@ impl RegistryClient {
             .no_deflate()
             .no_zstd()
             .pool_max_idle_per_host(0)
-            .build()
-            .map_err(|_| PullError::Transport)?;
+            .dns_resolver(Arc::new(access.clone()));
+        let roots = match fixture_ca {
+            Some(ca) => vec![ca],
+            None => roots::system()?,
+        };
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+        let client = builder.build().map_err(|_| PullError::Transport)?;
         Ok(Self {
             project,
             credentials,
@@ -367,6 +449,8 @@ impl RegistryClient {
             limits,
             staging,
             slots: Arc::new(Semaphore::new(limits.concurrent)),
+            access,
+            staged: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             loopback_http,
         })
@@ -472,12 +556,6 @@ impl RegistryClient {
             .map_err(|_| PullError::Staging)?
             .f_frsize
             .max(4096);
-        let mut archive = self.temp()?;
-        append_blob(&mut archive, &leaf, &bytes[..]).await?;
-        append_blob(&mut archive, &manifest.config, &config_bytes[..]).await?;
-        let expanded = self
-            .layers(&mut session, &mut archive, &manifest, &config, block_size)
-            .await?;
         let index = serde_json::json!({
             "schemaVersion": 2,
             "mediaType": document::OCI_INDEX,
@@ -489,10 +567,33 @@ impl RegistryClient {
             }],
         });
         let index = serde_json::to_vec(&index).map_err(|_| PullError::Staging)?;
-        append(&mut archive, "index.json", index.len() as u64, &index[..]).await?;
         let layout = br#"{"imageLayoutVersion":"1.0.0"}"#;
-        append(&mut archive, "oci-layout", layout.len() as u64, &layout[..]).await?;
-        let (archive, archive_bytes) = seal(archive, tokio::fs::File::sync_all).await?;
+        let archive_bytes = std::iter::once(leaf.size)
+            .chain(std::iter::once(manifest.config.size))
+            .chain(manifest.layers.iter().map(|layer| layer.size))
+            .chain([index.len() as u64, layout.len() as u64])
+            .map(|size| 512 + size.div_ceil(512) * 512)
+            .sum::<u64>()
+            + 1024;
+        let staged = StageLease::reserve(&self.staged, archive_bytes, self.limits.staging_bytes)?;
+        let mut archive = self.temp()?;
+        append_blob(&mut archive, &leaf, &bytes)?;
+        append_blob(&mut archive, &manifest.config, &config_bytes)?;
+        let expanded = self
+            .layers(&mut session, &mut archive, &manifest, &config, block_size)
+            .await?;
+        append(&mut archive, "index.json", &index)?;
+        append(&mut archive, "oci-layout", layout)?;
+        // Keep the reservation with the file if the caller times out during sync.
+        let (archive, staged) = tokio::task::spawn_blocking(move || {
+            let (archive, actual) = seal(archive, File::sync_all)?;
+            if actual != archive_bytes {
+                return Err(PullError::Staging);
+            }
+            Ok((archive, staged))
+        })
+        .await
+        .map_err(|_| PullError::Staging)??;
         Ok(PulledImage {
             project: self.project,
             image,
@@ -501,15 +602,16 @@ impl RegistryClient {
             compressed,
             expanded,
             block_size,
-            chain: config.chain(),
+            chain: config.chain()?,
             _permit: permit,
+            _staged: staged,
         })
     }
 
     async fn layers(
         &self,
         session: &mut Session<'_>,
-        archive: &mut tokio::fs::File,
+        archive: &mut File,
         manifest: &Manifest,
         config: &ImageConfiguration,
         block_size: u64,
@@ -524,27 +626,23 @@ impl RegistryClient {
                 self.limits.expanded_bytes - remaining,
             );
             let mut response = session.blob(blob).await?;
-            let mut file = self.temp()?;
+            header(archive, &blob_path(blob), blob.size)?;
             while let Some(chunk) = response.next().await? {
                 budget
                     .push(chunk.as_ref())
                     .map_err(|_| PullError::UnpackBudget)?;
-                file.write_all(chunk.as_ref())
-                    .await
+                archive
+                    .write_all(chunk.as_ref())
                     .map_err(|_| PullError::Staging)?;
             }
             remaining = budget.finish_with_diff(Some(diff_id))?;
-            file.flush().await.map_err(|_| PullError::Staging)?;
-            file.rewind().await.map_err(|_| PullError::Staging)?;
-            append_blob(archive, blob, file).await?;
+            pad(archive, blob.size)?;
         }
         Ok(self.limits.expanded_bytes - remaining)
     }
 
-    fn temp(&self) -> Result<tokio::fs::File, PullError> {
-        tempfile::tempfile_in(&self.staging)
-            .map(tokio::fs::File::from_std)
-            .map_err(|_| PullError::Staging)
+    fn temp(&self) -> Result<File, PullError> {
+        tempfile::tempfile_in(&self.staging).map_err(|_| PullError::Staging)
     }
 
     fn scheme(&self) -> &'static str {
@@ -556,21 +654,47 @@ impl RegistryClient {
     }
 }
 
-async fn append_blob(
-    archive: &mut tokio::fs::File,
-    blob: &Blob,
-    bytes: impl AsyncRead + Unpin,
-) -> Result<(), PullError> {
-    let path = format!("blobs/sha256/{}", &blob.digest["sha256:".len()..]);
-    append(archive, &path, blob.size, bytes).await
+struct StageLease {
+    staged: Arc<AtomicU64>,
+    bytes: u64,
 }
 
-async fn append(
-    archive: &mut tokio::fs::File,
-    path: &str,
-    size: u64,
-    mut bytes: impl AsyncRead + Unpin,
-) -> Result<(), PullError> {
+impl StageLease {
+    fn reserve(staged: &Arc<AtomicU64>, bytes: u64, limit: u64) -> Result<Self, PullError> {
+        staged
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(bytes).filter(|&next| next <= limit)
+            })
+            .map_err(|_| PullError::Staging)?;
+        Ok(Self {
+            staged: staged.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for StageLease {
+    fn drop(&mut self) {
+        self.staged.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+fn blob_path(blob: &Blob) -> String {
+    format!("blobs/sha256/{}", &blob.digest["sha256:".len()..])
+}
+
+fn append_blob(archive: &mut File, blob: &Blob, bytes: &[u8]) -> Result<(), PullError> {
+    append(archive, &blob_path(blob), bytes)
+}
+
+fn append(archive: &mut File, path: &str, data: &[u8]) -> Result<(), PullError> {
+    let size = data.len() as u64;
+    header(archive, path, size)?;
+    archive.write_all(data).map_err(|_| PullError::Staging)?;
+    pad(archive, size)
+}
+
+fn header(archive: &mut File, path: &str, size: u64) -> Result<(), PullError> {
     let mut header = tar::Header::new_ustar();
     header.set_mode(0o600);
     header.set_size(size);
@@ -578,38 +702,27 @@ async fn append(
     header.set_cksum();
     archive
         .write_all(header.as_bytes())
-        .await
-        .map_err(|_| PullError::Staging)?;
-    if tokio::io::copy(&mut bytes, archive)
-        .await
-        .map_err(|_| PullError::Staging)?
-        != size
-    {
-        return Err(PullError::Staging);
-    }
-    let padding = (512 - size % 512) % 512;
-    archive
-        .write_all(&[0; 512][..padding as usize])
-        .await
         .map_err(|_| PullError::Staging)
 }
 
-async fn seal(
-    mut archive: tokio::fs::File,
-    sync: impl AsyncFnOnce(&tokio::fs::File) -> std::io::Result<()>,
+fn pad(archive: &mut File, size: u64) -> Result<(), PullError> {
+    let padding = (512 - size % 512) % 512;
+    archive
+        .write_all(&[0; 512][..padding as usize])
+        .map_err(|_| PullError::Staging)
+}
+
+fn seal(
+    mut archive: File,
+    sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> Result<(File, u64), PullError> {
     archive
         .write_all(&[0; 1024])
-        .await
         .map_err(|_| PullError::Staging)?;
-    archive.flush().await.map_err(|_| PullError::Staging)?;
-    let size = archive
-        .stream_position()
-        .await
-        .map_err(|_| PullError::Staging)?;
-    sync(&archive).await.map_err(|_| PullError::Staging)?;
-    archive.rewind().await.map_err(|_| PullError::Staging)?;
-    Ok((archive.into_std().await, size))
+    let size = archive.stream_position().map_err(|_| PullError::Staging)?;
+    sync(&archive).map_err(|_| PullError::Staging)?;
+    archive.rewind().map_err(|_| PullError::Staging)?;
+    Ok((archive, size))
 }
 
 #[cfg(test)]
@@ -627,5 +740,6 @@ pub(crate) fn fixture_image(project: RegistryProject, image: ImageDigest) -> Pul
         block_size: 4096,
         chain: String::new(),
         _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        _staged: StageLease::reserve(&Arc::new(AtomicU64::new(0)), 0, 0).unwrap(),
     }
 }
