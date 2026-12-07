@@ -197,9 +197,12 @@ reserved capacity, and an implementation of `RegistryCredentials`.
 For service declarations that rely on image defaults, `PulledImage::process`
 projects the verified selected image config into an argument vector and
 environment. It appends `Cmd` to `Entrypoint`, requires an absolute
-executable and accepts the runtime's fixed working directory `/`. Missing
-or unsupported launch defaults leave the projection unavailable. The
-runtime sets the user, mounts and other sandbox settings independently.
+executable and accepts the runtime's fixed working directory `/`. It uses
+Linux `Entrypoint` and `Cmd` entries verbatim. `ArgsEscaped` has no Linux
+effect. The runtime sets UID and GID 65534, mounts, ports and stop
+handling independently of image defaults. Image labels and build
+directives have no effect on launch. A declared image volume or active
+image healthcheck is refused by field. Configure readiness on the service.
 
 Pull enforces a deadline and per-project concurrency for transfers and
 staged archives. The client reserves `staging_bytes` for the whole OCI
@@ -253,10 +256,14 @@ hold the VM role. Container executions always use the container admission
 binding. Shared nodes need a separate organisation runtime VM.
 
 Run the supervisor as a separate service, outside both the daemon's lifetime
-and the workload cgroup. Run `join`, `serve` and `host-executor` as root on
-the executor host. They share root-owned state and queue directories of mode
-0700. The enrolment identity and queue records must belong to their reader
-and have mode 0600. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
+and the workload cgroup. On node 2, enrol the host and run both `serve` and
+`host-executor` as root. The enrolment identity and the queue must have
+the same owner as both processes. Keep state and queue directories
+root-owned with mode 0700 and their files with mode 0600. For a host
+enrolled as another user, follow the re-enrolment procedure with a fresh
+root-owned state directory and the prior node ID and incarnation.
+The control bootstrap node uses a separate identity and cannot use its
+control state to start this executor. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
 daemon and the supervisor to the same absolute private directory. The daemon
 durably queues the exact accepted dispatch. An observation reads receipts and
 never pulls or launches. Run the supervisor with the same enrolled state
@@ -346,7 +353,7 @@ so both workloads land on node 2. Project networking and `.cnv` DNS cover
 attachments on the same host. Follow the [Linux mesh setup](../../crates/canaverald/README.md#linux-mesh)
 for all three nodes and confirm `directPathVerified: true` from node 2 to
 node 1. For a fresh host, create its offer with `join-token create` and pass
-it as a private file to `sudo canaverald join --state-dir "$STATE"
+it as a private file to `sudo canaverald join --system --state-dir "$STATE"
 --offer-file "$OFFER"`. Join saves the verified control checkpoint with
 the member identity. Member certificate renewal persists verified
 checkpoint updates. Adding either host as a Raft learner prevents startup
@@ -399,7 +406,8 @@ Set `NODE2` to the enrolled host's node ID from `cnv node list`. Configure its
 container role, tenancy and permanent budget using the existing node
 revision. Permanent budgets start at zero. Inspect node 2 with
 `cnv node usage "$NODE2"` and set a permanent budget that covers both
-containers and fits within inventory. Keep node 3 shared.
+containers and fits within inventory. The example uses 1000 millicores
+on a 2-vCPU node. Keep node 3 shared.
 
 ~~~bash
 version=$(cnv node show "$NODE2" | jq -er .version)
@@ -407,7 +415,7 @@ printf '%s\n' '{"control":false,"host":["container"]}' > roles.json
 jq -n --arg org "$ORG" '{kind:"dedicated",organisationId:$org}' > tenancy.json
 jq -n '
   {cpuMillicores:0,memoryBytes:0,diskBytes:0,gpuMemoryBytes:0} as $zero |
-  {permanent:($zero + {cpuMillicores:4000,memoryBytes:1073741824,diskBytes:536870912}),
+  {permanent:($zero + {cpuMillicores:1000,memoryBytes:1073741824,diskBytes:536870912}),
    ephemeral:$zero,headroom:$zero,failoverReserve:null}' > budgets.json
 cnv node update "$NODE2" --version "$version" --roles-file roles.json \
   --tenancy-file tenancy.json --budgets-file budgets.json
@@ -457,8 +465,20 @@ EOF
 systemd-run --unit=canaveral-containerd --property=UMask=0022 \
   --setenv=PATH=/usr/local/bin:/usr/sbin:/usr/bin \
   /usr/local/bin/containerd --config "$root/containerd.toml"
-ctr --address "$root/run/containerd.sock" version
-chmod 0600 "$root/run/containerd.sock"
+socket="$root/run/containerd.sock"
+ready=false
+for attempt in {1..30}; do
+  if test -S "$socket" && ctr --address "$socket" --timeout 1s version; then
+    ready=true
+    break
+  fi
+  sleep 1
+done
+if [[ $ready != true ]]; then
+  journalctl -u canaveral-containerd -n 40 --no-pager
+  exit 1
+fi
+chmod 0600 "$socket"
 tool() {
   local path
   path=$(readlink -f "$(command -v "$1")") || return
@@ -483,17 +503,24 @@ systemd-run --unit=canaveral-host-executor --property=Restart=on-failure \
   "$(command -v canaverald)" host-executor --state-dir "$STATE" \
     --queue "$QUEUE" --config "$root/executor.json"
 export CANAVERAL_HOST_EXECUTOR_QUEUE="$QUEUE"
-canaverald serve --state-dir "$STATE" --runtime-dir "$RUNTIME" \
+canaverald serve --system --state-dir "$STATE" --runtime-dir "$RUNTIME" \
   --control false --host true --mesh-advertise "$MESH_ENDPOINT"
 ~~~
 
-For service-managed `serve`, add the same queue variable to the existing
-host service environment and restart it with its existing mesh settings.
+For service-managed `serve`, use `--system` to avoid dependence on `HOME`.
+Keep explicit state, runtime, mesh and any custom config paths. Add the
+same queue variable to the existing host service environment and restart it.
 Node 3 runs the same host-only `serve` command with its own state, runtime
 and mesh endpoint and no queue variable. The mesh workers run independently.
 Node 1 keeps its existing API, TLS, replication, enrolment and mesh
 arguments. Restart it once with `--ordinary-renewal true --registry-imports
 /etc/canaveral-core/hello-imports.json` after installing the catalogue below.
+
+The client packaging below is provisional. The current service spec takes
+its command from the image. Until the service API supports explicit
+arguments, the example publishes a client image with the server's project
+DNS name in its entrypoint. This client checks the sample server's response
+body. A stock nginx workload serves a different body.
 
 Publish two Linux images for node 2's architecture to a public TLS registry.
 For a reproducible workload, compile
