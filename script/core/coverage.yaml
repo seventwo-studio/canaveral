@@ -26,10 +26,32 @@ coverage:
           - canaverald-bin::node_enrolment::executor::tests::renewal_recording_failure_is_counted_and_visible_after_reopen
   - capabilities:
       - feature:host-executor-retired-queue-file-pruning
+      - feature:host-executor-acknowledged-prelaunch-pruning
+      - trait:RemoteExecutor.acknowledge_terminal
     checks:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::executor::tests::retired_queue_row_cleanup_resumes_and_preserves_a_namespace_pin
+          - canaverald-bin::node_enrolment::executor::tests::acknowledged_prelaunch_refusal_prunes_without_a_lease_record
+          - canaverald-bin::node_enrolment::placement::tests::terminal_cleanup_acknowledgement_requires_exact_committed_reply
+  - capabilities:
+      - feature:host-executor-recovery-crash-cuts
+      - feature:host-executor-attach-and-start-durable-intent
+      - feature:host-executor-recovery-fences-before-unpinning
+      - feature:host-executor-recovery-isolates-held-slot
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::recovery::tests::crash_cuts_release_only_with_durable_proof_of_no_start
+          - canaverald-bin::node_enrolment::executor::recovery::tests::attach_and_start_wait_for_their_durable_intent
+          - canaverald-bin::node_enrolment::executor::recovery::tests::failed_cleanup_steps_keep_the_cut_retryable_and_never_unpin_early
+          - canaverald-bin::node_enrolment::executor::recovery::tests::interrupted_slot_does_not_consume_a_launch_slot_or_hold_another_assignment
+  - capabilities:
+      - feature:host-executor-failed-freeze-still-requests-kill
+    checks:
+      - job: core/container-native
+        tests:
+          - canaveral_container::native::cgroup::containment_requests_kill_even_when_freeze_fails
   - capabilities:
       - network-effect:RenewDeadline
       - feature:project-network-exact-deadline-renewal
@@ -46,6 +68,7 @@ coverage:
       - feature:host-executor-network-horizon-renewal
       - feature:host-executor-watchdog-with-parked-executor
       - feature:host-executor-restart-containment-without-containerd
+      - feature:host-executor-committed-client-exit-prunes
     checks:
       - job: core/host-executor-native
         tests:

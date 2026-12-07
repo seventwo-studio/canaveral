@@ -344,13 +344,15 @@ impl Runtime {
             return Ok(false);
         }
         let target = entry.target(self.root, self.namespace_owner(execution));
+        if !self.engine.containment_confirmed(&target)? {
+            return Ok(false);
+        }
         let probe = self.engine.probe(&target)?;
         Ok(probe.states.len() == entry.spec.containers.len()
             && probe
                 .states
                 .iter()
-                .all(|member| *member == EngineMember::Prepared)
-            && self.engine.containment_confirmed(&target)?)
+                .all(|member| *member == EngineMember::Prepared))
     }
 
     /// Sample fresh owned inventory without allocating an operation receipt.

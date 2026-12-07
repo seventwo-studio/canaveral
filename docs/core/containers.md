@@ -303,10 +303,13 @@ against the verified roster and the original suspend-counting send time.
 The supervisor persists that authority before pulling or preparing tasks.
 Linux releases an attached replica only after the cgroup watchdog is armed.
 The watchdog freezes and kills the owned cgroup without a containerd RPC.
-Cleanup requires physical and journal evidence. When an interrupted start
-can be proven unreleased from its prepared inventory and cgroup state, the
-executor reports a refusal. A start that may have run stays held for its
-slot after cleanup until control reports a committed fence.
+Cleanup requires physical and journal evidence. During recovery the executor
+requests a cgroup freeze and kill, waits for frozen-and-empty evidence, and
+reads the owned task inventory. An interrupted start with a durable
+prepared record and matching inventory can be refused. A start that may
+have run stays held for its slot after cleanup until control reports a
+committed fence. Recovery retries use a separate worker so the dispatch
+scan can continue serving other slots.
 
 An enrolled host supervises up to eight executions concurrently. Each uses
 its own binding and watchdog. The container and network journals serialize
@@ -318,8 +321,11 @@ If the supervisor refuses to record a renewal request, the worker logs
 cumulative count in `<permit>-renewal-status.json` in the private queue.
 Successful request recording clears the condition and preserves the count.
 The existing certified cutoff still applies while recording fails.
-Finished queue files are pruned after control confirms a fence for their
-exact execution. Malformed queue rows are flagged and skipped.
+Finished queue files are pruned after control confirms a fence or commits a
+terminal report for their exact execution. The terminal acknowledgement also
+allows cleanup of a pre-launch refusal that never acquired a lease record.
+The fence floor includes committed drain and service generation replacement.
+Malformed queue rows are flagged and skipped.
 A full execution set reports `host_executor_execution_capacity`. Known
 pre-launch refusals retain a condition in the local receipt and use
 `executor_refused` in the control report. Control resolves the exact

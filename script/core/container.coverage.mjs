@@ -20,6 +20,12 @@ export const rustRuns = [
     platformJob: true,
   },
   {
+    job: 'core/container-native',
+    command: 'cargo test -p canaveral-container --lib --locked containment_requests_kill_even_when_freeze_fails',
+    targets: ['canaveral_container'],
+    platformJob: true,
+  },
+  {
     job: 'core/host-executor-native',
     command: 'bash script/core/host-executor-fixture.sh',
     inventoryCommand: 'cargo test -p canaverald --features native-host-fixture --bin canaverald --locked',

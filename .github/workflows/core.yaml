@@ -250,6 +250,7 @@ jobs:
           cargo test -p canaveral-container --features native-fixture --test containerd_native --locked
           check_container_fixture_cleanup
       - run: cargo test -p canaveral-container --lib --locked resolver_lookup_keeps_absolute_symlinks_under_task_root
+      - run: cargo test -p canaveral-container --lib --locked containment_requests_kill_even_when_freeze_fails
       - run: node script/core/check-coverage.mjs --job core/container-native
 
   host-executor-native:
