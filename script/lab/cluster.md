@@ -591,6 +591,38 @@ separate-machine acceptance. The store from 021928ad opened unchanged.
   readiness changed. Deleting the second server took 97 seconds, again
   through lease expiry.
 
+## Result at f66dacc4 (single-machine rehearsal)
+
+The same three guests on one Mac ran this result too. It is not
+separate-machine acceptance. The new binary replaced the e9c6a447 one on
+all three guests and opened the existing store. All three members
+stayed active and both member gates reopened with two verified paths.
+
+- The supervisor restart during the upgrade replaced nginx, and the new
+  replica was Ready about 50 seconds later.
+- Queried every 250 ms for five minutes, project DNS answered 1200 of
+  1200 with one server. With a second server from the same spec on c2,
+  parallel probes of both names each answered 1200 of 1200. No query
+  went unanswered, and neither server's readiness changed.
+- Deleting the running second server took 8 seconds. Control fenced its
+  execution (`host_executor_assignment_fenced`) instead of waiting for
+  lease expiry.
+- Under capture, the client queried A and AAAA and got A 10.81.0.194. It
+  connected from 10.81.0.195 to 10.81.0.194:8080, sent `GET /` and
+  received `HTTP/1.1 200 OK`. Control committed `exit_status 0`. Its
+  deletion took 4 seconds.
+- Deleting the running nginx took 10 seconds. The task, container,
+  netns file, veth and queue files were removed; the project bridge
+  (down), its nftables tables and the resolver listener remained. The
+  recreated server was Ready in 33 seconds and its DNS answered at once.
+- The daemon restart reopened the gate in 6 seconds and kept the same
+  task. DNS answered 40 of 40 and HTTP returned 200.
+- The executor logged no `host_executor_thread_panicked`,
+  `host_executor_endpoint_reads_stopped`,
+  `host_executor_dns_thread_restarted`, `host_executor_dns_unavailable`
+  or `host_executor_dns_poll_gap` condition. Its only warnings were the
+  two fences.
+
 Remove the client and server through Canaveral after verification. Check
 that the task, namespace, veth, rules and DNS answer are gone before
 releasing the guest runtime and stopping the guests. Retain the guests
