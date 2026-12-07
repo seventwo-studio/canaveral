@@ -1567,6 +1567,12 @@ coverage:
           - http::capability_routes::ssh::ssh_sftp_checks_eof_slots_scan_and_atomic_replace
           - canaverald::capability_host::heartbeat_tests::abandoned_host_call_requires_channel_retirement
   - capabilities:
+      - feature:ssh-execution-state-retirement
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_retired_execution_returns_unresolved_records_and_removes_its_state
+  - capabilities:
       - trait:TargetConnector.lifecycle
       - trait:CapabilityHop.invoke_lifecycle
       - trait:LifecycleDriver.status

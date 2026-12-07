@@ -57,6 +57,18 @@ pub struct SshBinding {
     pub confined_files: bool,
 }
 
+/// An SSH effect whose outcome the node could not establish for an execution.
+#[derive(Debug, Eq, PartialEq)]
+pub enum SshUnresolved {
+    /// An exec request was sent for this command mutation without an exit
+    /// report or explicit rejection.
+    Command { mutation: u64 },
+    /// A rename publishing an upload or write had no confirmed reply. The
+    /// record names the attempt, destination, staging name, manifest and
+    /// whether it replaced an existing file.
+    Publication { record: serde_json::Value },
+}
+
 struct Session {
     channel: Uuid,
     connection: Connection,
@@ -115,6 +127,40 @@ impl SshProvider {
             },
             session: Mutex::new(None),
         }))
+    }
+
+    /// Remove an ended execution's host-key pin and pending records from the
+    /// private directory, returning the records no evidence resolved.
+    ///
+    /// Call it only after the supervisor has fenced the execution and dropped
+    /// every provider bound to it, and reconcile each returned record at that
+    /// boundary. Removing the records lifts the execution's command and file
+    /// holds, so a provider must never be bound to the execution again.
+    pub fn retire_execution(
+        private_directory: &Path,
+        execution: Uuid,
+    ) -> io::Result<Vec<SshUnresolved>> {
+        if execution.is_nil() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let pin = Pin::new(private_directory, execution, None)?;
+        let directory = pin.directory();
+        let mut unresolved = Vec::new();
+        for record in pending::retire(&directory, execution, "exec", MAX_SSH_JOBS)? {
+            let mutation = <[u8; 8]>::try_from(record.as_slice())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            unresolved.push(SshUnresolved::Command {
+                mutation: u64::from_be_bytes(mutation),
+            });
+        }
+        for record in pending::retire(&directory, execution, "publish", 1)? {
+            unresolved.push(SshUnresolved::Publication {
+                record: serde_json::from_slice(&record)
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?,
+            });
+        }
+        pin.retire()?;
+        Ok(unresolved)
     }
 
     fn operations(&self) -> impl Iterator<Item = Operation> + '_ {

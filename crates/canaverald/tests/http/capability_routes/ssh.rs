@@ -2,7 +2,7 @@ use super::ssh_fixture::{private, FixtureSsh, Mode};
 use super::*;
 use canaverald::{
     ProviderBindings, SshBinding, SshCredential, SshHostKey, SshKey, SshProjectSecret, SshProvider,
-    SshSecretResolver,
+    SshSecretResolver, SshUnresolved,
 };
 use russh::keys::ssh_key::LineEnding;
 use std::os::unix::fs::PermissionsExt;
@@ -822,6 +822,71 @@ async fn ssh_sftp_lost_rename_reply_is_held_without_a_second_commit() {
         .code(ErrorCode::CapabilityUnavailable);
     assert_eq!(rig.counts.commits.load(Ordering::SeqCst), 1);
     routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_retired_execution_returns_unresolved_records_and_removes_its_state() {
+    let (key, credential) = key(54);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    std::fs::write(rig.root.join("existing"), b"old").unwrap();
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let ad = target(&routes.server, &routes.base, &routes.key).await;
+    rig.mode.send_replace(Mode::ExecUnknown);
+    routes
+        .http_call(ad.channel, run_request(1))
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    rig.mode.send_replace(Mode::SftpRenameLost);
+    let files = target(&routes.server, &routes.base, &routes.key).await;
+    routes
+        .http_call(files.channel, write_request(2))
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    routes.server.stop().await;
+
+    let private = routes._private.path();
+    let state = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let execution = id(2702);
+    assert_eq!(
+        state(private),
+        [
+            format!("ssh-{execution}.exec-0.pending"),
+            format!("ssh-{execution}.host-key"),
+            format!("ssh-{execution}.publish-0.pending"),
+        ]
+    );
+    // Another execution's state in the same directory is left alone.
+    let other = id(2703);
+    std::fs::write(private.join(format!("ssh-{other}.host-key")), [0; 32]).unwrap();
+
+    let unresolved = SshProvider::retire_execution(private, execution).unwrap();
+    let [SshUnresolved::Command { mutation: 1 }, SshUnresolved::Publication { record }] =
+        unresolved.as_slice()
+    else {
+        panic!("unexpected unresolved records: {unresolved:?}");
+    };
+    assert_eq!(record["attempt"], 2);
+    assert_eq!(record["destination"], "existing");
+    assert_eq!(record["replace"], true);
+    assert!(record["staging"].is_string());
+    assert_eq!(state(private), [format!("ssh-{other}.host-key")]);
+    assert_eq!(
+        SshProvider::retire_execution(private, execution).unwrap(),
+        []
+    );
+    assert_eq!(
+        SshProvider::retire_execution(private, Uuid::nil())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 #[tokio::test]

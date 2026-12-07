@@ -719,6 +719,12 @@ exit report clears that attempt. Lost evidence, daemon restart or a
 cancelled operation leaves the pending record and holds new commands on that
 execution. A supervisor must preserve the state directory for the lifetime
 of the execution and confirm exclusion before assigning a new execution ID.
+When the execution has ended and every provider bound to it is dropped,
+the supervisor calls `SshProvider::retire_execution`. It returns each
+unresolved command mutation and publication record, then removes that
+execution's host-key pin and pending records. The supervisor reconciles the
+returned records at the execution boundary and never binds the execution
+again, because retirement lifts its holds.
 
 The node validates relative SFTP paths, checks every component with `lstat`,
 and rejects visible symlinks and special files for reads and mutations. SFTP

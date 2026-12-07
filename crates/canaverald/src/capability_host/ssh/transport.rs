@@ -182,6 +182,16 @@ impl Pin {
         self.directory.clone()
     }
 
+    /// Remove the pin of an ended execution. A missing pin is already removed.
+    pub fn retire(&self) -> io::Result<()> {
+        let filename = self.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        match rustix::fs::unlinkat(&*self.directory, filename, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.directory.sync_all()
+    }
+
     fn read(&self) -> CapabilityResult<Option<SshHostKey>> {
         let cached = *self.cached.lock().map_err(|_| ErrorCode::Internal)?;
         let expected = cached.or(self.attested);

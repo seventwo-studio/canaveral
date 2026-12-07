@@ -4,7 +4,7 @@ use rustix::fs::{openat, statat, unlinkat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 use std::{
     fs::File,
-    io::Write,
+    io::{self, Read, Write},
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -19,7 +19,7 @@ impl<const N: usize> Pending<N> {
     pub fn new(directory: Arc<File>, execution: Uuid, kind: &str) -> Arc<Self> {
         Arc::new(Self {
             directory,
-            names: std::array::from_fn(|slot| format!("ssh-{execution}.{kind}-{slot}.pending")),
+            names: std::array::from_fn(|slot| name(execution, kind, slot)),
             live: Mutex::new([false; N]),
         })
     }
@@ -93,4 +93,54 @@ impl<const N: usize> Drop for Attempt<N> {
             live[self.slot] = false;
         }
     }
+}
+
+const MAX_RECORD: u64 = 64 * 1024;
+
+fn name(execution: Uuid, kind: &str, slot: usize) -> String {
+    format!("ssh-{execution}.{kind}-{slot}.pending")
+}
+
+/// Read, then remove, every pending record of one kind for an execution that
+/// has ended. A crash between the two steps leaves records for a later call.
+pub(super) fn retire(
+    directory: &File,
+    execution: Uuid,
+    kind: &str,
+    slots: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    let mut records = Vec::new();
+    for slot in 0..slots {
+        let name = name(execution, kind, slot);
+        let fd = match openat(
+            directory,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let file = File::from(fd);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_RECORD {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut record = Vec::new();
+        file.take(MAX_RECORD).read_to_end(&mut record)?;
+        records.push(record);
+    }
+    for slot in 0..slots {
+        match unlinkat(
+            directory,
+            name(execution, kind, slot).as_str(),
+            AtFlags::empty(),
+        ) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    directory.sync_all()?;
+    Ok(records)
 }
