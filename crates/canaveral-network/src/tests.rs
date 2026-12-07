@@ -35,6 +35,7 @@ fn now(tick: u64) -> Deadline {
 #[derive(Default)]
 struct Fixture {
     projects: BTreeMap<Network, Inventory>,
+    boot: Option<Uuid>,
     removed: BTreeSet<Network>,
     calls: usize,
     lose_reply: bool,
@@ -58,7 +59,11 @@ impl Engine for Fake {
         })
     }
     fn now(&self) -> Result<Deadline, Error> {
-        Ok(now(1))
+        let mut clock = now(1);
+        if let Some(boot) = self.0.lock().unwrap().boot {
+            clock.clock = boot;
+        }
+        Ok(clock)
     }
     fn admit(&self, _: &AttachmentSpec, _: &u64) -> Result<(), Refusal> {
         self.0.lock().unwrap().reject.map_or(Ok(()), Err)
@@ -147,6 +152,17 @@ impl Engine for Fake {
             );
         }
         self.apply(root, effect, before, after, None)
+    }
+    fn gone(&mut self, _: Uuid, inventories: &[Inventory]) -> Result<bool, Error> {
+        let engine = self.0.lock().unwrap();
+        Ok(!engine.unavailable
+            && engine.partial_port.is_none()
+            && inventories
+                .iter()
+                .all(|inventory| !engine.projects.contains_key(&inventory.network)))
+    }
+    fn check_range(&self, _: Uuid, _: Range, _: &[Inventory]) -> Result<(), Error> {
+        Ok(())
     }
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
         if inventory.endpoints.iter().any(|endpoint| {
@@ -461,6 +477,7 @@ fn committed_floors_survive_restoring_both_databases() {
         sealed_through: Some(n(1)),
         generations: BTreeMap::from([(own.project, n(2))]),
         retired_attachments: BTreeSet::from([retired]),
+        fenced_assignments: BTreeSet::new(),
         retired_networks: BTreeSet::from([own]),
     };
     let mut driver = opened(&dir, &engine, &floors);
@@ -797,4 +814,386 @@ fn retry_preserves_an_applied_fence_with_a_lost_reply() {
         engine.0.lock().unwrap().projects[&network].endpoints[0].state,
         EndpointState::Fenced
     );
+}
+
+#[test]
+fn recover_retires_lost_inventory_with_a_newer_authority_floor() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    let next = Network {
+        generation: n(2),
+        ..a
+    };
+    run(&mut driver, 1, Command::Ensure(a));
+    attach(&mut driver, 2, spec(a, 11));
+    engine.0.lock().unwrap().projects.clear();
+    let mut floors = AuthorityFloors::empty();
+    floors.generations.insert(a.project, next.generation);
+    assert_eq!(
+        driver
+            .execute(n(3), Command::Recover, None, &floors)
+            .unwrap(),
+        Outcome::Observed(vec![])
+    );
+    assert!(matches!(
+        run(&mut driver, 4, Command::Ensure(next)),
+        Outcome::Ensured(_)
+    ));
+}
+
+#[test]
+fn fence_survives_network_generation_change() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    run(&mut driver, 1, Command::Ensure(a));
+    let attempt = spec(a, 11);
+    run(&mut driver, 2, Command::Fence(a, attempt.assignment));
+    assert_eq!(run(&mut driver, 3, Command::Remove(a)), Outcome::Removed);
+    let next = Network {
+        generation: n(2),
+        ..a
+    };
+    assert!(matches!(
+        run(&mut driver, 4, Command::Ensure(next)),
+        Outcome::Ensured(_)
+    ));
+    assert_eq!(
+        run(
+            &mut driver,
+            5,
+            Command::Attach(AttachmentSpec {
+                network: next,
+                ..attempt
+            })
+        ),
+        Outcome::Refused(Refusal::Expired)
+    );
+}
+
+#[test]
+fn replay_of_detached_attachment_returns_retired() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    let request = spec(a, 11);
+    run(&mut driver, 1, Command::Ensure(a));
+    let (handle, _) = attach(&mut driver, 2, request.clone());
+    assert_eq!(detach(&mut driver, 3, handle), Outcome::Detached);
+    drop(driver);
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    assert_eq!(
+        run(&mut driver, 2, Command::Attach(request)),
+        Outcome::Refused(Refusal::Retired)
+    );
+}
+
+#[test]
+fn removed_projects_do_not_exhaust_the_live_limit() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    for project in 1..=MAX_PROJECTS as u64 + 1 {
+        let a = network(project.into());
+        assert!(matches!(
+            run(&mut driver, 2 * project - 1, Command::Ensure(a)),
+            Outcome::Ensured(_)
+        ));
+        assert_eq!(
+            run(&mut driver, 2 * project, Command::Remove(a)),
+            Outcome::Removed
+        );
+    }
+}
+
+#[test]
+fn fresh_boot_and_absence_retire_both_installed_and_pending_generations() {
+    let dir = directory();
+    let engine = Fake::default();
+    let a = network(1);
+    let b = network(2);
+    let floors = AuthorityFloors::empty();
+    let mut driver = opened(&dir, &engine, &floors);
+    run(&mut driver, 1, Command::Ensure(a));
+    let request = spec(a, 11);
+    attach(&mut driver, 2, request.clone());
+    engine.0.lock().unwrap().fail_project = Some(b);
+    assert_eq!(
+        run(&mut driver, 3, Command::Ensure(b)),
+        Outcome::Refused(Refusal::Held)
+    );
+
+    drop(driver);
+    let reboot = Uuid::from_u128(193);
+    engine.0.lock().unwrap().boot = Some(reboot);
+    let mut driver = opened(&dir, &engine, &floors);
+    assert!(driver.authority_held);
+    assert_eq!(driver.state.boot, now(1).clock);
+    assert!(driver.state.projects.contains_key(&a.project));
+    assert!(matches!(
+        driver.execute(n(4), Command::Ensure(network(3)), None, &floors),
+        Err(Error::AuthorityFloor)
+    ));
+
+    engine.0.lock().unwrap().projects.clear();
+    assert_eq!(
+        run(&mut driver, 4, Command::Recover),
+        Outcome::Observed(vec![])
+    );
+    assert_eq!(driver.state.boot, reboot);
+    assert!(driver.state.pending.is_empty());
+    assert_eq!(
+        run(&mut driver, 2, Command::Attach(request)),
+        Outcome::Refused(Refusal::Retired)
+    );
+    assert_eq!(
+        run(&mut driver, 3, Command::Ensure(b)),
+        Outcome::Refused(Refusal::Retired)
+    );
+}
+
+#[test]
+fn committed_floors_allow_pruning_without_resurrection() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = Network {
+        generation: n(2),
+        ..network(1)
+    };
+    let request = spec(a, 11);
+    run(&mut driver, 1, Command::Ensure(a));
+    let (handle, _) = attach(&mut driver, 2, request.clone());
+    run(&mut driver, 3, Command::Fence(a, request.assignment));
+    assert_eq!(detach(&mut driver, 4, handle), Outcome::Detached);
+    run(&mut driver, 5, Command::Remove(a));
+    assert!(driver.state.retired.contains(&request.attachment));
+    assert!(driver.state.fenced.contains(&request.assignment));
+
+    let mut floors = AuthorityFloors::empty();
+    floors.retired_networks.insert(a);
+    run_with(&mut driver, 6, Command::Recover, &floors);
+    let older = Network {
+        generation: n(1),
+        ..a
+    };
+    assert_eq!(
+        run(&mut driver, 7, Command::Ensure(older)),
+        Outcome::Refused(Refusal::Stale)
+    );
+    let next = Network {
+        generation: n(3),
+        ..a
+    };
+    floors.generations.insert(a.project, next.generation);
+    floors.retired_attachments.insert(request.attachment);
+    floors.fenced_assignments.insert(request.assignment);
+    run_with(&mut driver, 8, Command::Recover, &floors);
+    drop(driver);
+    let mut driver = opened(&dir, &engine, &floors);
+    assert!(!driver.state.projects.contains_key(&a.project));
+    assert!(driver.state.retired.is_empty());
+    assert!(driver.state.fenced.is_empty());
+
+    assert!(matches!(
+        run(&mut driver, 9, Command::Ensure(next)),
+        Outcome::Ensured(_)
+    ));
+    assert_eq!(
+        run(
+            &mut driver,
+            10,
+            Command::Attach(AttachmentSpec {
+                network: next,
+                ..request.clone()
+            })
+        ),
+        Outcome::Refused(Refusal::Expired)
+    );
+    assert_eq!(
+        run(
+            &mut driver,
+            11,
+            Command::Attach(AttachmentSpec {
+                network: next,
+                assignment: spec(next, 12).assignment,
+                ..request
+            })
+        ),
+        Outcome::Refused(Refusal::Retired)
+    );
+}
+
+#[test]
+fn handle_with_wrong_token_is_stale() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    run(&mut driver, 1, Command::Ensure(a));
+    let (handle, _) = attach(&mut driver, 2, spec(a, 11));
+    let forged = AttachmentHandle {
+        token: Uuid::nil(),
+        ..handle
+    };
+    assert_eq!(
+        run(&mut driver, 3, Command::Ready(forged, true)),
+        Outcome::Refused(Refusal::Stale)
+    );
+    assert_eq!(
+        detach(&mut driver, 4, forged),
+        Outcome::Refused(Refusal::Stale)
+    );
+}
+
+#[test]
+fn retired_attachment_floor_holds_live_inventory() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    run(&mut driver, 1, Command::Ensure(a));
+    let request = spec(a, 11);
+    let (handle, _) = attach(&mut driver, 2, request.clone());
+    run(&mut driver, 3, Command::Ready(handle, true));
+    let mut floors = AuthorityFloors::empty();
+    floors.retired_attachments.insert(request.attachment);
+    assert!(matches!(
+        driver.execute(n(4), Command::Observe(a), None, &floors),
+        Err(Error::AuthorityFloor)
+    ));
+    assert!(driver.lookup(a, &request.service, now(1)).is_empty());
+    let Outcome::Observed(held) = run_with(&mut driver, 4, Command::Recover, &floors) else {
+        panic!("missing held inventory");
+    };
+    assert!(held[0].held);
+}
+
+#[test]
+fn assignment_cannot_cross_project_networks() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    let b = network(2);
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let (active, _) = attach(&mut driver, 3, spec(a, 11));
+    let request = AttachmentSpec {
+        assignment: active.assignment,
+        ..spec(b, 12)
+    };
+    assert_eq!(
+        run(&mut driver, 4, Command::Attach(request)),
+        Outcome::Refused(Refusal::Conflict)
+    );
+}
+
+#[test]
+fn held_project_rejects_attach_even_when_engine_is_back() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    run(&mut driver, 1, Command::Ensure(a));
+    drop(driver);
+    engine.0.lock().unwrap().unavailable = true;
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    engine.0.lock().unwrap().unavailable = false;
+    assert_eq!(
+        run(&mut driver, 2, Command::Attach(spec(a, 11))),
+        Outcome::Refused(Refusal::Held)
+    );
+}
+
+#[test]
+fn ensure_requires_generation_newer_than_tombstone() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = Network {
+        generation: n(2),
+        ..network(1)
+    };
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Remove(a));
+    assert_eq!(
+        run(&mut driver, 3, Command::Ensure(a)),
+        Outcome::Refused(Refusal::Stale)
+    );
+    assert_eq!(
+        run(
+            &mut driver,
+            4,
+            Command::Ensure(Network {
+                generation: n(1),
+                ..a
+            })
+        ),
+        Outcome::Refused(Refusal::Stale)
+    );
+}
+
+#[test]
+fn recovery_can_retire_a_stale_undispatched_generation() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let a = network(1);
+    engine.0.lock().unwrap().fail_project = Some(a);
+    assert_eq!(
+        run(&mut driver, 1, Command::Ensure(a)),
+        Outcome::Refused(Refusal::Held)
+    );
+    let mut floors = AuthorityFloors::empty();
+    floors.generations.insert(a.project, n(2));
+    assert_eq!(
+        run_with(&mut driver, 2, Command::Recover, &floors),
+        Outcome::Observed(vec![])
+    );
+    assert_eq!(
+        run(&mut driver, 1, Command::Ensure(a)),
+        Outcome::Refused(Refusal::Retired)
+    );
+    assert_eq!(engine.0.lock().unwrap().calls, 0);
+}
+
+#[test]
+fn queued_dns_reply_cannot_follow_a_reused_address() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    run(&mut driver, 1, Command::Ensure(network));
+    let (old, address) = attach(
+        &mut driver,
+        2,
+        AttachmentSpec {
+            egress: Egress::Outbound,
+            ..spec(network, 11)
+        },
+    );
+    assert!(driver.accepts_forwarded_reply(old, address, now(1)));
+    assert_eq!(detach(&mut driver, 3, old), Outcome::Detached);
+    let (replacement, reused) = attach(
+        &mut driver,
+        4,
+        AttachmentSpec {
+            egress: Egress::Outbound,
+            ..spec(network, 12)
+        },
+    );
+    assert_eq!(address, reused);
+    assert!(!driver.accepts_forwarded_reply(old, address, now(1)));
+    assert!(driver.accepts_forwarded_reply(replacement, reused, now(1)));
+    run(
+        &mut driver,
+        5,
+        Command::Fence(network, replacement.assignment),
+    );
+    assert!(!driver.accepts_forwarded_reply(replacement, reused, now(1)));
 }

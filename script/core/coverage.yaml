@@ -1654,6 +1654,69 @@ coverage:
           - canaveral_network::policy::tests::routed_guards_allow_only_dns_and_explicit_public_egress
           - canaveral_network::policy::tests::kernel_deadlines_reserve_dispatch_time_and_drop_fenced_ports
   - capabilities:
+      - feature:project-network-recovery-after-kernel-loss
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::recover_retires_lost_inventory_with_a_newer_authority_floor
+          - canaveral_network::tests::recovery_can_retire_a_stale_undispatched_generation
+          - canaveral_network::tests::fresh_boot_and_absence_retire_both_installed_and_pending_generations
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-flow-drain-before-reuse
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::flows::all_conntrack_directions_require_empty_readback]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-bounded-live-capacity-and-retirement
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::removed_projects_do_not_exhaust_the_live_limit
+          - canaveral_network::tests::committed_floors_allow_pruning_without_resurrection
+          - canaveral_network::tests::ensure_requires_generation_newer_than_tombstone
+  - capabilities:
+      - feature:project-network-bounded-nonblocking-forwarding
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::forwarder::tests::slow_upstream_does_not_block_replies_for_other_clients
+          - canaveral_network::tests::queued_dns_reply_cannot_follow_a_reused_address
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-fences-survive-generation-change
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::fence_survives_network_generation_change
+          - canaveral_network::tests::committed_floors_allow_pruning_without_resurrection
+  - capabilities:
+      - feature:project-network-replay-retires-detached-attachment
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::replay_of_detached_attachment_returns_retired]
+  - capabilities:
+      - feature:project-network-local-range-disjointness
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::range::rejects_denied_addresses_routes_and_uplink_subnets]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-refuses-invalid-identity-and-authority
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::handle_with_wrong_token_is_stale
+          - canaveral_network::tests::retired_attachment_floor_holds_live_inventory
+          - canaveral_network::tests::assignment_cannot_cross_project_networks
+          - canaveral_network::tests::held_project_rejects_attach_even_when_engine_is_back
+          - canaveral_network::resolver::tests::rejects_non_query_flags
+  - capabilities:
       - network-error:Engine
       - feature:project-network-linux-packet-isolation
       - feature:project-network-linux-verified-teardown

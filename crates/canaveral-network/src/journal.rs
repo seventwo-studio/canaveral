@@ -6,7 +6,7 @@ use std::path::Path;
 
 const WATERMARK: &str = ".network-watermark.sqlite";
 pub(crate) const CHECKPOINT: &str = ".network.sqlite";
-const FORMAT: &[u8] = b"CNVNET02";
+const FORMAT: &[u8] = b"CNVNET03";
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -277,6 +277,9 @@ fn rejects_previous_checkpoint_format() {
             prefix: 24,
             project_prefix: 27,
         },
+        boot: uuid::Uuid::new_v4(),
+        fenced: Default::default(),
+        retired: Default::default(),
         projects: Default::default(),
         receipts: Default::default(),
         floor: None,
@@ -285,7 +288,7 @@ fn rejects_previous_checkpoint_format() {
     };
     let (mut journal, _) = Journal::open(&root, initial.clone()).unwrap();
     let mut bytes = journal.read(0).unwrap().unwrap();
-    bytes[..FORMAT.len()].copy_from_slice(b"CNVNET01");
+    bytes[..FORMAT.len()].copy_from_slice(b"CNVNET02");
     journal.stage(&bytes).unwrap();
     journal.pin(&digest(&bytes)).unwrap();
     journal.promote().unwrap();

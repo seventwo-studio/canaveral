@@ -34,6 +34,19 @@ mod linux {
         result
     }
 
+    fn tracked_source(address: Ipv4Addr) -> bool {
+        let result = Process::new("/usr/sbin/conntrack")
+            .args(["-L", "-f", "ipv4", "--orig-src", &address.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "conntrack: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        !result.stdout.is_empty()
+    }
+
     fn host_veth_count() -> usize {
         let links = ip(&["-j", "link", "show", "type", "veth"]);
         serde_json::from_slice::<Vec<serde_json::Value>>(&links.stdout)
@@ -380,6 +393,7 @@ mod linux {
             ip: tool("/usr/sbin/ip"),
             nft: tool("/usr/sbin/nft"),
             nsenter: tool("/usr/bin/nsenter"),
+            conntrack: tool("/usr/sbin/conntrack"),
             uplink: uplink.map(str::to_owned),
             denied: vec![CONTROL.parse().unwrap()],
             upstream: Some(SocketAddrV4::new(PUBLIC.parse().unwrap(), UPSTREAM)),
@@ -394,6 +408,7 @@ mod linux {
         .unwrap();
         let floors = AuthorityFloors::new(
             None,
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),
@@ -419,6 +434,15 @@ mod linux {
     fn preflight() {
         let (_journal, mut lab) = open_lab(None);
         let network = network(3);
+        ip(&["route", "add", "10.161.0.0/25", "dev", "wanlab"]);
+        lab.id += 1;
+        assert!(matches!(
+            lab.driver
+                .execute(n(lab.id), Command::Ensure(network), None, &lab.floors),
+            Err(Error::InvalidRange)
+        ));
+        ip(&["route", "del", "10.161.0.0/25", "dev", "wanlab"]);
+        println!("native packet proof: overlapping host route rejected before bridge creation");
         probe(&mut lab, network);
         let guest = Guest::new("fixture-preflight");
         assert_eq!(
@@ -734,11 +758,76 @@ mod linux {
         assert_eq!(lab.dns(&client, a_net.gateway(), "web.cnv"), "rcode 3");
         println!("native packet proof: port-53 EDNS and detach after guest namespace disappears");
 
-        for handle in [timed_handle, client_handle, b_handle] {
+        assert!(client.ping(PUBLIC));
+        assert!(tracked_source(client_addr), "positive conntrack control");
+        lab.detach(client_handle);
+        assert!(
+            !tracked_source(client_addr),
+            "detach left prior conntrack state"
+        );
+        let replacement = Guest::new("fixture-replacement");
+        let (replacement_handle, reused) = lab.attach(
+            attachment(a, 15, "replacement", Egress::Outbound),
+            &replacement,
+        );
+        assert_eq!(reused, client_addr);
+        assert!(
+            !tracked_source(reused),
+            "address reuse inherited conntrack state"
+        );
+        for handle in [timed_handle, replacement_handle, b_handle] {
             lab.detach(handle);
         }
+        println!("native packet proof: conntrack drained before address reuse");
         assert_eq!(lab.run(Command::Remove(a)), Outcome::Removed);
         assert_eq!(lab.run(Command::Remove(b)), Outcome::Removed);
+
+        let lost = network(4);
+        probe(&mut lab, lost);
+        let lost_guest = Guest::new("fixture-lost");
+        let request = attachment(lost, 16, "lost", Egress::Outbound);
+        let (_, lost_address) = lab.attach(request.clone(), &lost_guest);
+        assert!(lost_guest.ping(PUBLIC));
+        assert!(tracked_source(lost_address));
+        let before_exit = host_veth_count();
+        drop(lost_guest);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host_veth_count() != before_exit - 1 {
+            assert!(
+                Instant::now() < deadline,
+                "guest exit did not remove the veth"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let bridges = ip(&["-j", "link", "show", "type", "bridge"]);
+        let bridges: Vec<serde_json::Value> = serde_json::from_slice(&bridges.stdout).unwrap();
+        assert_eq!(bridges.len(), 1);
+        ip(&[
+            "link",
+            "delete",
+            "dev",
+            bridges[0]["ifname"].as_str().unwrap(),
+        ]);
+        assert_eq!(lab.run(Command::Recover), Outcome::Observed(vec![]));
+        assert!(!tracked_source(lost_address));
+        let next = Network {
+            generation: n(2),
+            ..lost
+        };
+        probe(&mut lab, next);
+        let replacement = Guest::new("fixture-lost-replacement");
+        assert_eq!(
+            lab.try_attach(
+                AttachmentSpec {
+                    network: next,
+                    ..request
+                },
+                &replacement
+            ),
+            Outcome::Refused(Refusal::Retired)
+        );
+        assert_eq!(lab.run(Command::Remove(next)), Outcome::Removed);
+        println!("native packet proof: missing kernel generation retired and capacity recovered");
         let links = ip(&["-j", "link", "show"]);
         let links = String::from_utf8(links.stdout).unwrap();
         assert!(!links.contains("\"ifname\":\"cb") && !links.contains("\"ifname\":\"cv"));

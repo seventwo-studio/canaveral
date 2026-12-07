@@ -138,7 +138,7 @@ pub fn resolve(
     DnsAction::Reply(answer)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn matching_response(query: &[u8], reply: &[u8]) -> bool {
     let Some(question) = DnsQuestion::parse(query) else {
         return false;
@@ -212,6 +212,19 @@ mod tests {
             panic!("expected FORMERR");
         };
         assert_eq!(error, [1, 2, 0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rejects_non_query_flags() {
+        let request = query(&["web", "cnv"], 1);
+        for (byte, bit) in [(2, 0x02), (3, 0x80)] {
+            let mut invalid = request.clone();
+            invalid[byte] |= bit;
+            assert_eq!(
+                resolve(&invalid, true, |_| unreachable!()),
+                DnsAction::Reply(vec![1, 2, 0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+            );
+        }
     }
 
     #[test]

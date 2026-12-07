@@ -264,7 +264,7 @@ jobs:
           node-version: '24.11.0'
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       - run: sudo -n apt-get update
-      - run: sudo -n apt-get install -y --no-install-recommends iproute2 nftables iputils-ping iputils-arping tcpdump
+      - run: sudo -n apt-get install -y --no-install-recommends iproute2 nftables iputils-ping iputils-arping tcpdump conntrack
       - run: cargo test -p canaveral-network --features native-fixture --test project_network_native --locked
         env:
           CNV_NETWORK_FIXTURE: '1'

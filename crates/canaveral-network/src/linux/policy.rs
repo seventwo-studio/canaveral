@@ -143,6 +143,8 @@ impl Filter<'_> {
             elements(&addresses)
         )
         .expect("String writes");
+        let subnet = format!("{}/{}", self.subnet.base, self.subnet.prefix);
+        writeln!(rules, " chain address_guard {{ type filter hook prerouting priority raw; policy accept;\n  iifname != \"{b}\" ip saddr {subnet} drop\n  iifname != \"{b}\" ip daddr {subnet} drop\n }}").expect("String writes");
         let dns = self.dns_port;
         writeln!(rules, " chain input_guard {{ type filter hook input priority -100; policy accept;\n  iifname != \"{b}\" ip daddr {gateway} udp dport {dns} drop\n  iifname \"{b}\" ip daddr {gateway} udp dport {dns} accept\n  iifname \"{b}\" drop\n }}").expect("String writes");
         writeln!(rules, " chain forward_guard {{ type filter hook forward priority -100; policy accept;\n  iifname \"{b}\" ip daddr @denied drop\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ct state new,established,related accept\n  oifname \"{b}\" iifname \"{uplink}\" ip daddr @outbound ip saddr != @denied ct state established,related accept\n  iifname \"{b}\" drop\n  oifname \"{b}\" drop\n }}").expect("String writes");

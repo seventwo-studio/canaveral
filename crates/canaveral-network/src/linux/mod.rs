@@ -152,6 +152,7 @@ pub struct LinuxConfig {
     pub ip: Tool,
     pub nft: Tool,
     pub nsenter: Tool,
+    pub conntrack: Tool,
     pub uplink: Option<String>,
     pub denied: Vec<Ipv4Addr>,
     pub upstream: Option<SocketAddrV4>,
@@ -162,6 +163,12 @@ pub struct Linux {
     config: LinuxConfig,
     boot: Uuid,
     resolvers: BTreeMap<Network, Listener>,
+    forwarder: crate::forwarder::Forwarder<DnsClient, UdpSocket>,
+}
+
+struct DnsClient {
+    handle: AttachmentHandle,
+    address: SocketAddrV4,
 }
 
 struct Listener {
@@ -264,6 +271,7 @@ impl Linux {
         config.ip.verify()?;
         config.nft.verify()?;
         config.nsenter.verify()?;
+        config.conntrack.verify()?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
             .trim()
             .parse()
@@ -272,6 +280,7 @@ impl Linux {
             config,
             boot,
             resolvers: BTreeMap::new(),
+            forwarder: Default::default(),
         })
     }
 
@@ -555,6 +564,20 @@ impl Linux {
         Ok(())
     }
 
+    fn drain_flows(&self, network: &str) -> Result<(), Error> {
+        let tool = &self.config.conntrack;
+        crate::flows::drain(
+            |tuple| {
+                tool.run(&["-L", "-f", "ipv4", tuple, network], None)
+                    .map(|result| !result.is_empty())
+            },
+            |tuple| {
+                tool.run(&["-D", "-f", "ipv4", tuple, network], None)
+                    .map(|_| ())
+            },
+        )
+    }
+
     fn remove_bridge(&mut self, names: &Names) -> Result<(), Error> {
         let links = self.links()?;
         if links
@@ -758,6 +781,7 @@ impl Engine for Linux {
             {
                 return Ok(Confirmation::Unknown);
             }
+            self.drain_flows(&format!("{}/{}", after.subnet.base, after.subnet.prefix))?;
             self.resolvers.remove(&after.network);
             return Ok(Confirmation::Confirmed);
         }
@@ -769,6 +793,7 @@ impl Engine for Linux {
             {
                 return Ok(Confirmation::Unknown);
             }
+            self.drain_flows(&endpoint.address.to_string())?;
             return Ok(Confirmation::Confirmed);
         }
         if !self.verified(&names, after)? {
@@ -805,6 +830,7 @@ impl Engine for Linux {
                     return Ok(Confirmation::Unknown);
                 }
                 self.remove_partial_port(&names, endpoint)?;
+                self.drain_flows(&endpoint.address.to_string())?;
                 self.rules(&names, before)?;
                 if self.verified(&names, before)? {
                     self.bind_resolver(before)?;
@@ -815,6 +841,74 @@ impl Engine for Linux {
             }
             _ => self.apply(root, effect, before, after, None),
         }
+    }
+
+    fn gone(&mut self, root: Uuid, inventories: &[Inventory]) -> Result<bool, Error> {
+        let first = inventories.first().ok_or(Error::Engine)?;
+        let names = Names::new(root, first.network);
+        let links = self.links()?;
+        if self.bridge(&names, &links)?
+            || links.iter().any(|link| {
+                link.master.as_deref() == Some(&names.bridge)
+                    || link
+                        .ifalias
+                        .as_ref()
+                        .is_some_and(|alias| alias.starts_with(&names.label))
+            })
+        {
+            return Ok(false);
+        }
+        for inventory in inventories {
+            if inventory.network != first.network || inventory.subnet != first.subnet {
+                return Err(Error::Engine);
+            }
+            for endpoint in &inventory.endpoints {
+                let port = names.port(endpoint);
+                if links.iter().any(|link| {
+                    link.ifname == port.name || link.ifname == format!("vp{}", &port.name[2..])
+                }) {
+                    return Ok(false);
+                }
+            }
+        }
+        let routes = self.ip(&["-j", "-4", "route", "show", "table", "all"])?;
+        crate::range::check(
+            Range {
+                base: first.subnet.base,
+                prefix: first.subnet.prefix,
+                project_prefix: first.subnet.prefix,
+            },
+            &[],
+            &BTreeMap::new(),
+            &routes,
+            &self.ip(&["-j", "-4", "addr", "show"])?,
+        )?;
+        // Owned rules may outlive a vanished bridge. Sweep only after
+        // checking every current and pending port name for this generation.
+        self.remove_bridge(&names)?;
+        Ok(
+            self.confirm(root, &Effect::Remove(first.network, first.subnet), first)?
+                == Confirmation::Confirmed,
+        )
+    }
+
+    fn check_range(
+        &self,
+        root: Uuid,
+        range: Range,
+        inventories: &[Inventory],
+    ) -> Result<(), Error> {
+        let links = self.links()?;
+        let mut known = BTreeMap::new();
+        for inventory in inventories {
+            let names = Names::new(root, inventory.network);
+            if self.bridge(&names, &links)? {
+                known.insert(names.bridge, inventory.subnet);
+            }
+        }
+        let routes = self.ip(&["-j", "-4", "route", "show", "table", "all"])?;
+        let addresses = self.ip(&["-j", "-4", "addr", "show"])?;
+        crate::range::check(range, &self.config.denied, &known, &routes, &addresses)
     }
 
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
@@ -837,7 +931,19 @@ impl ProjectNetworks<Linux> {
         self.refresh(floors)?;
         let now = self.engine.now()?;
         let networks: Vec<_> = self.engine.resolvers.keys().copied().collect();
+        let replies = self.engine.forwarder.poll(Instant::now());
         let mut served = 0;
+        for (client, reply) in replies {
+            if self.accepts_forwarded_reply(client.handle, *client.address.ip(), self.engine.now()?)
+                && self
+                    .engine
+                    .resolvers
+                    .get(&client.handle.network)
+                    .is_some_and(|listener| listener.socket.send_to(&reply, client.address).is_ok())
+            {
+                served += 1;
+            }
+        }
         for network in networks {
             let listener = self
                 .engine
@@ -862,48 +968,33 @@ impl ProjectNetworks<Linux> {
             }
             listener.queries += 1;
             let socket = listener.socket.try_clone()?;
-            if self.journal.healthy().is_err()
-                || self.state.pending.contains_key(&network.project)
-                || self
-                    .state
-                    .fences
-                    .values()
-                    .any(|(subject, _)| *subject == network)
-            {
-                continue;
-            }
-            let Some(project) =
-                self.state.projects.get(&network.project).filter(|project| {
-                    !project.held && !project.removed && project.network == network
-                })
-            else {
+            let Some(endpoint) = self.dns_endpoint(network, *source.ip(), now) else {
                 continue;
             };
-            let frame = project.inventory(now);
-            let Some(endpoint) = frame.endpoints.iter().find(|endpoint| {
-                endpoint.address == *source.ip()
-                    && matches!(
-                        endpoint.state,
-                        EndpointState::Ready | EndpointState::Attached
-                    )
-            }) else {
-                continue;
-            };
+            let handle = endpoint.handle;
+            let deadline = endpoint.spec.deadline;
             let outbound =
                 endpoint.spec.egress == Egress::Outbound && self.engine.config.upstream.is_some();
             let query = &query[..length];
             let reply = match resolve(query, outbound, |name| self.lookup(network, name, now)) {
                 DnsAction::Reply(reply) => Some(reply),
-                DnsAction::Forward => self
-                    .engine
-                    .config
-                    .upstream
-                    .and_then(|upstream| forward_dns(upstream, query).ok())
-                    .flatten(),
+                DnsAction::Forward => {
+                    if let Some(upstream) = self.engine.config.upstream {
+                        let client = DnsClient {
+                            handle,
+                            address: source,
+                        };
+                        let _ =
+                            self.engine
+                                .forwarder
+                                .start(upstream, query, client, Instant::now());
+                    }
+                    None
+                }
                 DnsAction::Drop => None,
             };
             if let Some(reply) = reply {
-                if endpoint.spec.deadline.is_none_or(|deadline| {
+                if deadline.is_none_or(|deadline| {
                     self.engine
                         .now()
                         .is_ok_and(|clock| deadline.valid_at(clock))
@@ -915,16 +1006,4 @@ impl ProjectNetworks<Linux> {
         }
         Ok(served)
     }
-}
-
-fn forward_dns(upstream: SocketAddrV4, query: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect(upstream)?;
-    socket.set_read_timeout(Some(Duration::from_millis(150)))?;
-    socket.set_write_timeout(Some(Duration::from_millis(150)))?;
-    socket.send(query)?;
-    let mut reply = [0; 513];
-    let length = socket.recv(&mut reply)?;
-    let reply = &reply[..length];
-    Ok(crate::resolver::matching_response(query, reply).then(|| reply.to_vec()))
 }
