@@ -12,6 +12,7 @@ Usage: script/lab/lab create NAME [--no-nested]
        script/lab/lab forward NAME HOST_PORT GUEST_PORT
        script/lab/lab container-runtime NAME
        script/lab/lab networks-native NAME WORKTREE REF
+       script/lab/lab mesh-native NAME WORKTREE REF
        script/lab/lab cluster
        script/lab/lab --help
 
@@ -27,6 +28,7 @@ CANAVERAL_LAB_PROFILE=cluster enables three smaller guests in a dedicated home.
 Forward runs until stopped and binds only to 127.0.0.1 on the Mac.
 Cluster prints the rehearsal recipe without creating guests.
 Networks-native syncs a trusted ref and runs the packet fixture in a running guest.
+Mesh-native syncs a trusted ref and runs the Linux mesh wire job in a running guest.
 HELP
 }
 
@@ -51,7 +53,7 @@ if [[ $verb == cluster && ( $# == 1 || ( $# == 2 && $2 == --help ) ) ]]; then
   exit
 fi
 case "$verb" in
-  create|start|stop|destroy|sync|run|forward|container-runtime|networks-native)
+  create|start|stop|destroy|sync|run|forward|container-runtime|networks-native|mesh-native)
     if [[ $# == 2 && $2 == --help ]]; then usage; exit 0; fi ;;
   *) bad_usage "unknown verb: $verb" ;;
 esac
@@ -66,7 +68,7 @@ case "$verb" in
     ;;
   start|stop|destroy|container-runtime) [[ $# == 2 ]] || bad_usage "$verb requires NAME" ;;
   sync) [[ $# == 3 || $# == 4 ]] || bad_usage 'sync requires NAME WORKTREE [REF]' ;;
-  networks-native) [[ $# == 4 && -n $4 ]] || bad_usage 'networks-native requires NAME WORKTREE REF' ;;
+  networks-native|mesh-native) [[ $# == 4 && -n $4 ]] || bad_usage "$verb requires NAME WORKTREE REF" ;;
   run) [[ $# -ge 4 ]] || bad_usage 'run requires NAME [--root] -- COMMAND [ARG...]' ;;
   forward) [[ $# == 4 ]] || bad_usage 'forward requires NAME HOST_PORT GUEST_PORT' ;;
 esac
@@ -291,5 +293,15 @@ case "$verb" in
     "$script_dir/lab" sync "$name" "$1" "$2"
     exec "$script_dir/lab" run "$name" -- env CNV_NETWORK_FIXTURE=1 \
       cargo test -p canaveral-network --features native-fixture --test project_network_native --locked
+    ;;
+  mesh-native)
+    "$script_dir/lab" sync "$name" "$1" "$2"
+    exec "$script_dir/lab" run "$name" -- bash -ec '
+      npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      node --test script/core/linux-mesh-fixture.test.mjs
+      bash script/test_mesh_linux.sh
+      cargo test -p canaverald --locked --test mesh_linux_wire -- --ignored --nocapture
+      node script/core/check-coverage.mjs --job core/linux-mesh-wire
+    '
     ;;
 esac

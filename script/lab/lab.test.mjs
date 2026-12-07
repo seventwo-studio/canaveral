@@ -83,7 +83,7 @@ echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
 
 test('help and invalid arguments never invoke Lima', t => {
   const lab = fixture(t);
-  for (const verb of ['create', 'start', 'stop', 'destroy', 'sync', 'run', 'networks-native']) {
+  for (const verb of ['create', 'start', 'stop', 'destroy', 'sync', 'run', 'networks-native', 'mesh-native']) {
     assert.match(lab.run([verb, '--help']).stdout, /Usage:/);
     assert.equal(lab.run([verb]).status, 2);
   }
@@ -93,6 +93,7 @@ test('help and invalid arguments never invoke Lima', t => {
     ['run', 'cnv-lab-a', '--root', '--'], ['run', 'cnv-lab-a', '--', ''],
     ['sync', 'cnv-lab-a', '/worktree', 'HEAD', 'extra'],
     ['networks-native', 'cnv-lab-a', '/worktree'],
+    ['mesh-native', 'cnv-lab-a', '/worktree'],
   ]) {
     assert.equal(lab.run(args).status, 2, args.join(' '));
   }
@@ -112,6 +113,7 @@ test('instance operations reject unsafe names and unowned or edited guests', t =
       ['start', name], ['stop', name], ['destroy', name], ['sync', name, lab.root],
       ['run', name, '--root', '--', 'true'],
       ['networks-native', name, lab.root, 'HEAD'],
+      ['mesh-native', name, lab.root, 'HEAD'],
     ]) {
       const result = lab.run(args);
       assert.equal(result.status, 1, result.stderr);
@@ -188,7 +190,7 @@ done
   };
   const cluster = packages('cluster');
   const standard = packages('default');
-  for (const name of ['iproute2', 'iputils-ping', 'kmod', 'tcpdump', 'wireguard-tools']) {
+  for (const name of ['iproute2', 'iputils-ping', 'kmod', 'tcpdump', 'wireguard-tools', 'xxd']) {
     assert.ok(cluster.includes(name));
     assert.ok(standard.includes(name));
   }
@@ -272,11 +274,11 @@ test('sync archives source edits without Git metadata or ignored build products'
   assert.deepEqual(members.stdout.trim().split('\n').sort(), ['./.gitignore', './source file']);
 });
 
-test('networks-native runs the hosted packet fixture on a pinned guest snapshot', t => {
+function runPinnedFixture(t, verb) {
   const lab = fixture(t);
   const name = 'cnv-lab-a';
   lab.instance(name);
-  const worktree = join(lab.root, 'networks source');
+  const worktree = join(lab.root, 'fixture source');
   mkdirSync(worktree);
   const git = (...args) => {
     const result = spawnSync('git', args, { cwd: worktree, encoding: 'utf8' });
@@ -291,7 +293,7 @@ test('networks-native runs the hosted packet fixture on a pinned guest snapshot'
     '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'Fixture source');
   writeFileSync(join(worktree, 'fixture'), 'unsynced edit\n');
 
-  const result = lab.run(['networks-native', name, worktree, ref]);
+  const result = lab.run([verb, name, worktree, ref]);
   assert.equal(result.status, 0, result.stderr);
   const source = spawnSync('tar', ['-xOf', lab.archive, 'fixture'], { encoding: 'utf8' });
   assert.equal(source.status, 0, source.stderr);
@@ -299,9 +301,26 @@ test('networks-native runs the hosted packet fixture on a pinned guest snapshot'
   const calls = lab.calls();
   assert.deepEqual(calls.filter(arg => ['shell', 'start', 'stop'].includes(arg)), ['shell', 'shell']);
   assert.equal(calls[calls.lastIndexOf(name) + 1], 'env');
+  return calls;
+}
+
+test('networks-native runs the hosted packet fixture on a pinned guest snapshot', t => {
+  const calls = runPinnedFixture(t, 'networks-native');
   assert.deepEqual(calls.slice(calls.indexOf('CNV_NETWORK_FIXTURE=1')), [
     'CNV_NETWORK_FIXTURE=1', 'cargo', 'test', '-p', 'canaveral-network',
     '--features', 'native-fixture', '--test', 'project_network_native', '--locked',
+  ]);
+});
+
+test('mesh-native runs the hosted mesh wire job on a pinned guest snapshot', t => {
+  const calls = runPinnedFixture(t, 'mesh-native');
+  assert.deepEqual(calls.slice(-3, -1), ['bash', '-ec']);
+  assert.deepEqual(calls.at(-1).trim().split('\n').map(line => line.trim()), [
+    'npm --prefix script/core ci --ignore-scripts --no-audit --no-fund',
+    'node --test script/core/linux-mesh-fixture.test.mjs',
+    'bash script/test_mesh_linux.sh',
+    'cargo test -p canaverald --locked --test mesh_linux_wire -- --ignored --nocapture',
+    'node script/core/check-coverage.mjs --job core/linux-mesh-wire',
   ]);
 });
 

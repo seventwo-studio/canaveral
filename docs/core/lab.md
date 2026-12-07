@@ -79,13 +79,16 @@ run by the required `core/lab` job on Linux and macOS.
 
 ## Reproduce the Linux suites
 
-Sync the exact ref under test. For Linux mesh, use the commands from the
-`Linux mesh wire` job on that ref after guest provisioning.
+Run the hosted `Linux mesh wire` steps from a trusted source ref. The command
+archives that ref into a running guest and runs the portable checks, wire
+fixture, enrolled daemon fixture and coverage check there. Guest provisioning
+already installs the job's `iproute2`, `tcpdump`, `wireguard-tools`, and `xxd`
+packages. The fixtures need Linux 6.6 or later with WireGuard, TCX and BPF
+including `BPF_PROG_RUN`. They obtain `CAP_NET_ADMIN` and `CAP_BPF` inside
+the guest, mount private bpffs and use private lock directories.
 
 ```sh
-script/lab/lab run cnv-lab-a -- npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
-script/lab/lab run cnv-lab-a -- node --test script/core/linux-mesh-fixture.test.mjs
-script/lab/lab run cnv-lab-a -- bash script/test_mesh_linux.sh
+script/lab/lab mesh-native cnv-lab-c1 /path/to/mesh-worktree REF
 ```
 
 For the hosted **Project network packets (Ubuntu)** fixture, use a running
