@@ -827,7 +827,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                     volumes: Vec::new(),
                     secrets: Vec::new(),
                     command: Some(vec!["/hello".into()]),
-                    args: Some(vec!["fetch".into(), format!("svc-{}.cnv", object.id)]),
+                    args: Some(vec!["fetch-renew".into(), format!("svc-{}.cnv", object.id)]),
                 }],
             }),
         }),
@@ -853,6 +853,8 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
 
     let mut client_dispatch = None;
     let mut client_generation = None;
+    let server_permit = dispatch.work.permit.id;
+    let mut server_renewals_at_client_start = 0;
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             planner
@@ -892,6 +894,13 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                         .intent(dispatch)
                         .unwrap()
                         .map(|intent| intent.generation);
+                    server_renewals_at_client_start = control
+                        .extended_leases
+                        .lock()
+                        .unwrap()
+                        .get(&server_permit)
+                        .copied()
+                        .unwrap_or(0);
                 }
             }
             if let Some(progress) = client_exit.get() {
@@ -913,6 +922,39 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     .expect("second attached workload did not resolve the name and verify HTTP 200");
     println!("attached client received HTTP 200 and verified hello-canaveral");
     let progress = client_exit.get().unwrap();
+    {
+        let renewals = control.extended_leases.lock().unwrap();
+        assert!(
+            renewals.get(&server_permit).copied().unwrap_or(0) > server_renewals_at_client_start,
+            "server lease did not extend while the same host ran the client"
+        );
+        assert!(
+            renewals.get(&progress.work.permit.id).copied().unwrap_or(0) >= 2,
+            "client lease did not extend independently of the server: {renewals:?}"
+        );
+    }
+    let View::PermanentExecution(client_view) = fixture
+        .store
+        .read(Query {
+            actor: Actor::Node(controller),
+            at: 0,
+            kind: QueryKind::PermanentExecution {
+                object: client,
+                replica: 0,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("expected client execution after its committed exit");
+    };
+    assert!(!client_view
+        .resource
+        .conditions
+        .iter()
+        .any(|entry| entry.reason == PermanentHold::Start.reason()));
     let queue_path = local.path().join("queue");
     let permit = progress.work.permit.id;
     tokio::time::timeout(DEADLINE, async {

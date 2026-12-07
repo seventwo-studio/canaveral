@@ -198,6 +198,7 @@ pub(crate) struct FixtureControl {
     pub(crate) park: std::sync::atomic::AtomicBool,
     pub(crate) parked: std::sync::atomic::AtomicBool,
     pub(crate) first_cutoff_ms: std::sync::atomic::AtomicU64,
+    pub(crate) extended_leases: Mutex<BTreeMap<u64, u64>>,
 }
 
 impl Worker {
@@ -1148,16 +1149,19 @@ impl Host {
                 .armed
                 .filter(|_| report.inventory.state == VmState::Running)
             else {
-                self.queue.record_authority_loss(
-                    intent,
-                    liveness::AuthorityLoss::LeaseExpired,
-                    &(
-                        tick.outcome,
-                        report.inventory.state,
-                        last_renewal,
-                        installed.millis.get(),
-                    ),
-                )?;
+                let exited = driver.exit.lock().is_ok_and(|exit| exit.is_some());
+                if let Some(loss) = liveness::observation_loss(report.armed.is_some(), exited) {
+                    self.queue.record_authority_loss(
+                        intent,
+                        loss,
+                        &(
+                            tick.outcome,
+                            report.inventory.state,
+                            last_renewal,
+                            installed.millis.get(),
+                        ),
+                    )?;
+                }
                 return Ok(());
             };
             lease = Some((report.origin.boot, armed.due));
@@ -1277,6 +1281,34 @@ impl Host {
                     ));
                     if let Some(response) = response.as_ref() {
                         let renewed = binding.dispatch(ss::Event::Renewal(response));
+                        if renewed.report.inventory.state != VmState::Running {
+                            // Dispatch checks inventory before applying a grant.
+                            // A workload can exit while the reply is in flight.
+                            let exited = driver.exit.lock().is_ok_and(|exit| exit.is_some());
+                            if let Some(loss) =
+                                liveness::observation_loss(renewed.report.armed.is_some(), exited)
+                            {
+                                self.queue.record_authority_loss(
+                                    intent,
+                                    loss,
+                                    &(renewed.outcome, renewed.report.inventory.state),
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                        #[cfg(all(test, feature = "native-host-fixture"))]
+                        if let (Some(control), Some(ss::Outcome::Accepted(deadline))) =
+                            (&self.fixture_control, renewed.outcome)
+                        {
+                            if deadline.due > armed.due {
+                                *control
+                                    .extended_leases
+                                    .lock()
+                                    .unwrap()
+                                    .entry(work.permit.id)
+                                    .or_default() += 1;
+                            }
+                        }
                         tracing::debug!(
                             permit = work.permit.id,
                             challenge = heartbeat.request.challenge,

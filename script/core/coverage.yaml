@@ -65,6 +65,20 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_launch_edits_wait_for_old_permit_cleanup_before_replacement
           - canaverald-bin::node_enrolment::executor::tests::superseded_dispatch_observes_only_its_durable_terminal_receipt
   - capabilities:
+      - feature:host-executor-natural-exit-during-renewal
+      - feature:remote-service-exit-clears-start-hold
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::liveness::tests::natural_exit_during_renewal_is_not_authority_loss
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_natural_exit_reoffers_only_after_policy_backoff
+  - capabilities:
+      - feature:host-executor-same-host-independent-renewals
+    checks:
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
+  - capabilities:
       - feature:container-launch-store-format-fence
     checks:
       - job: core/foundation

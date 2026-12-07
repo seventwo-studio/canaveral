@@ -923,6 +923,7 @@ pub(super) fn retire_absent_remote_run(
 
 enum RunChange {
     Update(PermanentRunUpdate),
+    RemoteExit(PermanentObservation),
     CleanUnstarted,
     RetireAbsent {
         sequence: Version,
@@ -979,6 +980,14 @@ fn change_run(
     );
     let update = match change {
         RunChange::Update(update) => update,
+        RunChange::RemoteExit(sample) => {
+            // A remote exit receipt follows confirmed host cleanup. A
+            // generic engine exit sample need not prove whole-replica stop.
+            if run.hold == Some(PermanentHold::Start) {
+                run.hold = None;
+            }
+            PermanentRunUpdate::Observe(sample)
+        }
         RunChange::CleanUnstarted => {
             if !unobserved(&run, value) || run.hold.is_some() {
                 return Err(ErrorCode::PermanentBusy.into());
@@ -1183,6 +1192,38 @@ fn change_run(
             || before.as_ref().is_some_and(service::running)
                 != after.as_ref().is_some_and(service::running));
     Ok(condition_changed || report_changed || endpoint_changed)
+}
+
+pub(super) fn observe_remote_exit(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    mut value: PermanentResource,
+    work: PermanentWork,
+    sequence: Version,
+    container: u16,
+    exit_status: u32,
+) -> Decision<()> {
+    let sample = PermanentObservation {
+        sequence,
+        exits: 1,
+        restarts: 0,
+        uncertain_if_live: true,
+        state: PermanentObservationState::Exited {
+            container: Some(container),
+            failed: exit_status != 0,
+            pending_hold: None,
+        },
+    };
+    if change_run(
+        plan,
+        reader,
+        &mut value,
+        work,
+        RunChange::RemoteExit(sample),
+    )? {
+        publish(plan, work.object, value)?;
+    }
+    Ok(())
 }
 
 fn missing_exit_evidence(run: PermanentRun) -> bool {

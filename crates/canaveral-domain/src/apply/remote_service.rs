@@ -719,17 +719,24 @@ fn report(
                 container,
                 exit_status,
             },
-        ) if !retiring => update(PermanentRunUpdate::Observe(PermanentObservation {
-            sequence: next.sequence,
-            exits: 1,
-            restarts: 0,
-            uncertain_if_live: true,
-            state: PermanentObservationState::Exited {
-                container: Some(container),
-                failed: exit_status != 0,
-                pending_hold: None,
-            },
-        })),
+        ) if !retiring => {
+            let mut plan = Plan::new(Applied::Empty);
+            permanent::observe_remote_exit(
+                &mut plan,
+                reader,
+                view.resource,
+                work,
+                next.sequence,
+                container,
+                exit_status,
+            )?;
+            retire_admission(&mut plan, reader, work)?;
+            plan.put(
+                RecordKey::RemoteProgress(work.object, work.replica),
+                Record::RemoteProgress(next),
+            );
+            return Ok(plan);
+        }
         (Some(Accepted | Started | Probe { .. }), Unknown) => {
             update(PermanentRunUpdate::Hold(PermanentHold::Start))
         }
@@ -793,9 +800,6 @@ fn report(
         _ => return Err(ErrorCode::PermanentReportStale.into()),
     };
     let mut plan = permanent::prepare(reader, identity, &nested(command, mutation))?;
-    if matches!(next.result, Exited { .. }) {
-        retire_admission(&mut plan, reader, work)?;
-    }
     plan.put(
         RecordKey::RemoteProgress(work.object, work.replica),
         Record::RemoteProgress(next),

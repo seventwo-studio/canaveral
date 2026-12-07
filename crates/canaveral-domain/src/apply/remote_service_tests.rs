@@ -1545,6 +1545,11 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
                 Applied::Rejected(_)
             ));
         }
+        let exited = permanent::row(&tx, object).ok().unwrap();
+        assert!(!exited
+            .conditions
+            .iter()
+            .any(|entry| entry.reason == PermanentHold::Start.reason()));
         let offer = RemotePlacement::Offer {
             object,
             replica: 0,

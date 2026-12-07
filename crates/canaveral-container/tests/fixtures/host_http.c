@@ -123,12 +123,12 @@ static int fetch(const char *name) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "serve")) return serve();
-    if (argc != 3 || strcmp(argv[1], "fetch")) return 5;
+    if (argc != 3 || (strcmp(argv[1], "fetch") && strcmp(argv[1], "fetch-renew"))) return 5;
     const struct timespec retry = { .tv_nsec = 100000000 };
     for (unsigned attempt = 0; attempt < 120; ++attempt) {
         if (fetch(argv[2])) {
-            // Keep the task alive past the runtime's Start read-back.
-            const struct timespec running = { .tv_sec = 2 };
+            // The Linux fixture leaves time for independent host renewals.
+            const struct timespec running = { .tv_sec = !strcmp(argv[1], "fetch-renew") ? 16 : 2 };
             (void)nanosleep(&running, NULL);
             return 0;
         }

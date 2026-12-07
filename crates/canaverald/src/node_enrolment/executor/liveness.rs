@@ -51,8 +51,10 @@ pub(super) fn started_until(
 /// Why a running execution lost its authority to keep running.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AuthorityLoss {
-    /// The supervisor lease is no longer armed or the replica stopped.
+    /// The supervisor lease is no longer armed.
     LeaseExpired,
+    /// The inventory stopped reporting Running while a lease was armed.
+    TaskNotRunning,
     /// The installed network attachment deadline passed.
     AttachmentCutoff,
     /// The attachment deadline could not be replaced in time.
@@ -67,6 +69,7 @@ impl AuthorityLoss {
     pub(super) fn condition(self) -> &'static str {
         match self {
             Self::LeaseExpired => "host_executor_lease_expired",
+            Self::TaskNotRunning => "host_executor_task_not_running",
             Self::AttachmentCutoff => "host_executor_attachment_cutoff_reached",
             Self::AttachmentRenewalUnconfirmed => "host_executor_attachment_renewal_unconfirmed",
             Self::AssignmentFenced => "host_executor_assignment_fenced",
@@ -75,11 +78,37 @@ impl AuthorityLoss {
     }
 }
 
+/// Classify why the loop ended after an observation that cannot continue
+/// running. Positive natural-exit evidence survives a later supervisor stop.
+pub(super) fn observation_loss(armed: bool, natural_exit: bool) -> Option<AuthorityLoss> {
+    if natural_exit {
+        None
+    } else if armed {
+        Some(AuthorityLoss::TaskNotRunning)
+    } else {
+        Some(AuthorityLoss::LeaseExpired)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SEC: u64 = 1_000_000_000;
+
+    #[test]
+    fn natural_exit_during_renewal_is_not_authority_loss() {
+        assert_eq!(observation_loss(false, true), None);
+        assert_eq!(observation_loss(true, true), None);
+        assert_eq!(
+            observation_loss(false, false),
+            Some(AuthorityLoss::LeaseExpired)
+        );
+        assert_eq!(
+            observation_loss(true, false),
+            Some(AuthorityLoss::TaskNotRunning)
+        );
+    }
 
     #[test]
     fn held_or_stale_renewal_retries_only_while_the_installed_margin_remains() {
