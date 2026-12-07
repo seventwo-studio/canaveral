@@ -83,7 +83,7 @@ echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
 
 test('help and invalid arguments never invoke Lima', t => {
   const lab = fixture(t);
-  for (const verb of ['create', 'start', 'stop', 'destroy', 'sync', 'run', 'networks-native', 'mesh-native']) {
+  for (const verb of ['create', 'start', 'stop', 'destroy', 'sync', 'run', 'networks-native', 'mesh-native', 'executor-native']) {
     assert.match(lab.run([verb, '--help']).stdout, /Usage:/);
     assert.equal(lab.run([verb]).status, 2);
   }
@@ -94,6 +94,7 @@ test('help and invalid arguments never invoke Lima', t => {
     ['sync', 'cnv-lab-a', '/worktree', 'HEAD', 'extra'],
     ['networks-native', 'cnv-lab-a', '/worktree'],
     ['mesh-native', 'cnv-lab-a', '/worktree'],
+    ['executor-native', 'cnv-lab-a', '/worktree'],
   ]) {
     assert.equal(lab.run(args).status, 2, args.join(' '));
   }
@@ -114,6 +115,7 @@ test('instance operations reject unsafe names and unowned or edited guests', t =
       ['run', name, '--root', '--', 'true'],
       ['networks-native', name, lab.root, 'HEAD'],
       ['mesh-native', name, lab.root, 'HEAD'],
+      ['executor-native', name, lab.root, 'HEAD'],
     ]) {
       const result = lab.run(args);
       assert.equal(result.status, 1, result.stderr);
@@ -333,6 +335,17 @@ test('mesh-native runs the hosted mesh wire job on a pinned guest snapshot', t =
     'bash script/test_mesh_linux.sh',
     'cargo test -p canaverald --locked --test mesh_linux_wire -- --ignored --nocapture',
     'node script/core/check-coverage.mjs --job core/linux-mesh-wire',
+  ]);
+});
+
+test('executor-native runs the enrolled host fixture in guest scratch space', t => {
+  const calls = runPinnedFixture(t, 'executor-native');
+  assert.deepEqual(calls.slice(-3, -1), ['bash', '-ec']);
+  assert.deepEqual(calls.at(-1).trim().split('\n').map(line => line.trim()), [
+    'npm --prefix script/core ci --ignore-scripts --no-audit --no-fund',
+    'scratch=$(mktemp -d)',
+    'trap \'rmdir -- "$scratch"\' EXIT',
+    'TMPDIR="$scratch" bash script/core/host-executor-fixture.sh',
   ]);
 });
 

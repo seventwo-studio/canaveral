@@ -102,6 +102,16 @@ enter its privileged namespaces inside the guest.
 script/lab/lab networks-native cnv-lab-c1 /path/to/networks-worktree REF
 ```
 
+For the hosted **Enrolled Linux container executor (Ubuntu)** fixture,
+use a running cluster-profile guest with `iproute2`, `nftables`,
+`conntrack`, Go and OpenSSL. The fixture uses a private containerd socket,
+test daemons, and a disposable network namespace. The harness archives the
+trusted ref and supplies guest scratch space for the fixture.
+
+```sh
+script/lab/lab executor-native cnv-lab-c1 /path/to/executor-worktree REF
+```
+
 For QEMU, follow the verification section in
 `crates/canaveral-vm/README.md` on the driver ref. Build the helper and
 native test as the Lima user. Run the native test with a KVM-capable

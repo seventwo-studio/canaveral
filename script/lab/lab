@@ -13,6 +13,7 @@ Usage: script/lab/lab create NAME [--no-nested]
        script/lab/lab container-runtime NAME
        script/lab/lab networks-native NAME WORKTREE REF
        script/lab/lab mesh-native NAME WORKTREE REF
+       script/lab/lab executor-native NAME WORKTREE REF
        script/lab/lab cluster
        script/lab/lab --help
 
@@ -29,6 +30,7 @@ Forward runs until stopped and binds only to 127.0.0.1 on the Mac.
 Cluster prints the rehearsal recipe without creating guests.
 Networks-native syncs a trusted ref and runs the packet fixture in a running guest.
 Mesh-native syncs a trusted ref and runs the Linux mesh wire job in a running guest.
+Executor-native syncs a trusted ref and runs the enrolled host fixture in a running guest.
 HELP
 }
 
@@ -53,7 +55,7 @@ if [[ $verb == cluster && ( $# == 1 || ( $# == 2 && $2 == --help ) ) ]]; then
   exit
 fi
 case "$verb" in
-  create|start|stop|destroy|sync|run|forward|container-runtime|networks-native|mesh-native)
+  create|start|stop|destroy|sync|run|forward|container-runtime|networks-native|mesh-native|executor-native)
     if [[ $# == 2 && $2 == --help ]]; then usage; exit 0; fi ;;
   *) bad_usage "unknown verb: $verb" ;;
 esac
@@ -68,7 +70,7 @@ case "$verb" in
     ;;
   start|stop|destroy|container-runtime) [[ $# == 2 ]] || bad_usage "$verb requires NAME" ;;
   sync) [[ $# == 3 || $# == 4 ]] || bad_usage 'sync requires NAME WORKTREE [REF]' ;;
-  networks-native|mesh-native) [[ $# == 4 && -n $4 ]] || bad_usage "$verb requires NAME WORKTREE REF" ;;
+  networks-native|mesh-native|executor-native) [[ $# == 4 && -n $4 ]] || bad_usage "$verb requires NAME WORKTREE REF" ;;
   run) [[ $# -ge 4 ]] || bad_usage 'run requires NAME [--root] -- COMMAND [ARG...]' ;;
   forward) [[ $# == 4 ]] || bad_usage 'forward requires NAME HOST_PORT GUEST_PORT' ;;
 esac
@@ -302,6 +304,15 @@ case "$verb" in
       bash script/test_mesh_linux.sh
       cargo test -p canaverald --locked --test mesh_linux_wire -- --ignored --nocapture
       node script/core/check-coverage.mjs --job core/linux-mesh-wire
+    '
+    ;;
+  executor-native)
+    "$script_dir/lab" sync "$name" "$1" "$2"
+    exec "$script_dir/lab" run "$name" -- bash -ec '
+      npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      scratch=$(mktemp -d)
+      trap '\''rmdir -- "$scratch"'\'' EXIT
+      TMPDIR="$scratch" bash script/core/host-executor-fixture.sh
     '
     ;;
 esac

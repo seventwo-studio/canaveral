@@ -24,6 +24,7 @@ coverage:
       - feature:lab_linux_cluster_recipe
       - feature:lab_linux_networks_native
       - feature:lab_linux_mesh_native
+      - feature:lab_linux_executor_native
     checks:
       - job: core/lab
         tests:
@@ -50,6 +51,7 @@ coverage:
           - "lab::cluster recipe is read-only and runtime installation is sent only to an owned guest"
           - "lab::networks-native runs the hosted packet fixture on a pinned guest snapshot"
           - "lab::mesh-native runs the hosted mesh wire job on a pinned guest snapshot"
+          - "lab::executor-native runs the enrolled host fixture in guest scratch space"
   - capabilities:
       - api:getInstallation
       - api:editInstallation
