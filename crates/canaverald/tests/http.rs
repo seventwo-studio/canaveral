@@ -1112,7 +1112,7 @@ impl Fixture {
         identity.endpoints = vec!["127.0.0.1:8000".into()];
         let outcome = proposal(
             &s,
-            Actor::Node(node_actor),
+            operator.actor,
             Mutation::RotateNodeIdentity {
                 node: node_actor,
                 identity,
