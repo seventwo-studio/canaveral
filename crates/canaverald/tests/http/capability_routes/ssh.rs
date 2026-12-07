@@ -759,6 +759,32 @@ async fn ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel() {
     routes.server.stop().await;
 }
 
+/// Moving the runtime clock makes the node's last clock sample stale, so it
+/// refuses new capability streams with `ephemeral_clock_unavailable` until its
+/// sampler runs again. Open the next socket once the node admits it.
+async fn socket_after_clock_jump(h: &mut Harness<'_>) {
+    h.change_socket().await;
+    let socket = timeout(WAIT, async {
+        loop {
+            match ws_protocol(h.server, &h.base, &h.key, STREAM_PROTOCOL).await {
+                Ok(socket) => break socket,
+                Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                    if response.status() == 503
+                        && response.body().as_ref().is_some_and(|body| {
+                            String::from_utf8_lossy(body).contains("ephemeral_clock_unavailable")
+                        }) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("capability stream refused: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the node must sample its clock again after the jump");
+    h.socket = Some(socket);
+}
+
 #[tokio::test]
 async fn ssh_both_terminal_routes_refuse_a_stale_reattachment() {
     use cap::Operation::*;
@@ -790,6 +816,7 @@ async fn ssh_both_terminal_routes_refuse_a_stale_reattachment() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(20)).await;
     tokio::time::resume();
+    socket_after_clock_jump(&mut other).await;
     let _: cap::TerminalOutput = other.invoke(TerminalAttach, None, &request).await.unwrap();
     h.change_socket().await;
     other.change_socket().await;
@@ -797,6 +824,8 @@ async fn ssh_both_terminal_routes_refuse_a_stale_reattachment() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(10)).await;
     tokio::time::resume();
+    socket_after_clock_jump(&mut h).await;
+    socket_after_clock_jump(&mut other).await;
     assert_eq!(
         h.invoke::<cap::TerminalOutput>(TerminalAttach, None, &request)
             .await,
