@@ -514,6 +514,9 @@ async fn api_conformance(host: bool) {
     let (path, _) = reserve(&f, 990, 991, 1).await;
     let key = claim(&server, &f, &path).await;
     let mut files = Harness::new(&server, path, key).await;
+    // The shared files suite runs its directory checks only where mkdir is
+    // advertised, so the agent-backed route must advertise it.
+    assert!(files.ad.advertisement.supports(cap::Operation::FilesMkdir));
     timeout(WAIT, conformance::files(&mut files)).await.unwrap();
     timeout(WAIT, conformance::unsupported(&mut files))
         .await

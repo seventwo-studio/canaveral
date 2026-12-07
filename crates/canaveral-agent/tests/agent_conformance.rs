@@ -165,6 +165,9 @@ async fn suite(client: &mut Client<impl AsyncRead + Unpin, impl AsyncWrite + Unp
     conformance::unsupported(client).await;
     network::conformance(client).await;
 
+    // The shared files suite skips its directory checks for adapters without
+    // mkdir, so the agent must keep advertising it.
+    assert!(client.advertisement().supports(Operation::FilesMkdir));
     conformance::files(client).await;
     conformance::processes(
         client,
