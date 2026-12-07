@@ -240,7 +240,8 @@ test('cluster recipe is read-only and runtime installation is sent only to an ow
   const lab = fixture(t);
   const recipe = lab.run(['cluster']);
   assert.equal(recipe.status, 0);
-  assert.match(recipe.stdout, /DAEMON PLACEHOLDER/);
+  assert.match(recipe.stdout, /host-executor/);
+  assert.match(recipe.stdout, /service create/);
   assert.match(recipe.stdout, /cargo build --locked -p canaverald/);
   assert.match(recipe.stdout, /require exactly 200/);
   assert.equal(lab.run(['container-runtime', 'cnv-lab-foreign']).status, 1);

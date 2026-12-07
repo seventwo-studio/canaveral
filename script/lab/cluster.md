@@ -359,26 +359,102 @@ Leave the worker running. Record c2's local status after the gate reopens
 and both verified paths return. Confirm the three node IDs and incarnations
 are still active in the control inventory.
 
-## Prove HTTP reachability
+## Prepare the enrolled executor
 
-Before preparing enrolled execution hosts, confirm that the pinned daemon
-has a documented way to enable ordinary renewal in its single-voter
-control store. At `ca7774b2`, the containers operator guide requires
-ordinary renewal, while the daemon README says it is disabled in production.
-The native executor fixture enables a fixed roster internally. The live
-rehearsal at that ref ended after the six overlay checks, before starting
-host executors or deploying either workload.
+Read the pinned source's `docs/core/containers.md` three-node runbook
+and `docs/core/workload-networks.md` before starting the supervisor.
+Use c1 for control and c2 for direct container placement. Leave c3 shared.
+The c1 bootstrap node has no member enrolment file, so starting its
+supervisor at `ca7774b2` returned `host_executor_enrolment_missing`.
 
-1. **DAEMON PLACEHOLDER** Deploy the digest-pinned service and a distinct
-   HTTP client workload in the same project on the service's host.
-   Set workload egress to none. Wait for readiness, fetch the service
-   from the client workload, and require exactly 200.
-2. **DAEMON PLACEHOLDER** Expose the service through a guest-loopback
-   listener. In a separate Mac terminal, open a foreground tunnel with
-   `lab forward cnv-lab-c1 18080 GUEST_HTTP_PORT` using the serving guest
-   and its listener port. Fetch from `http://127.0.0.1:18080` on the Mac
-   and require exactly 200. Stop the foreground tunnel with Ctrl-C.
-3. **DAEMON PLACEHOLDER** Remove the service and client and verify both
-   are gone. Stop the daemons, then stop the foreground containerd
-   processes, release guest mounts and cgroups, and stop the three guests
-   with `lab stop`. Retain the guests for the next run.
+Enrol c2 as guest root from the start with a token for the container role
+(`{"control":false,"host":["container"]}`). Keep the state, runtime, and
+executor queue root-owned with mode 0700. Use a private guest input file or
+pipe for the token. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` to the same absolute
+path for `serve` and the separate `host-executor` unit.
+
+For an existing service-account member, confirm both reservation buckets
+are empty with `node usage`. Stop only that member and its mesh worker.
+Use the mesh provisioning script from the pinned archive with
+`script/lib/mesh_linux_links.sh` present. Tear down the old topology using
+its original arguments, then dry-run and prepare it as above for the same
+node ID. Remove the node without forcing removal, issue a fresh token,
+and join with `--node-id` and `--previous-incarnation` in a fresh root-owned
+state directory. Keep the old state and let the join save the new identity
+and verified checkpoint. Restart the root-owned mesh worker and wait for
+its socket. Set `HOME=/root` in a transient root `serve` unit and wait for
+the gate and both direct paths before proceeding.
+
+Use the operator's current node version for the dedicated tenancy and
+permanent budget. On refs with `node update --tenancy-file`, pass the
+tenancy JSON with `--roles-file` and `--budgets-file`. At `ca7774b2`,
+use `PATCH /api/v1/nodes/{nodeId}` with the operator bearer session,
+`Operation-Id`, and `If-Match` for tenancy. Set a budget within reported
+capacity and large enough for both workloads. The initial budget is zero.
+
+Use the pinned tools, a private containerd socket, and a separate bounded
+cache filesystem as above. For the enrolled executor, use a transient
+containerd unit with `UMask=0022`, a 0700 socket directory, and socket mode
+0600. Poll `ctr --address "$socket" version` until the server answers before
+setting the socket mode and starting the executor.
+Enable CPU, memory, and PID in the cgroup v2 subtree and use an empty child
+cgroup outside the daemon, supervisor, and containerd. Follow the runbook
+for forwarding, reverse-path filtering, and the optional bridge netfilter
+sysctl in the executor's network namespace. Reserve a project range that
+doesn't overlap guest prefixes or existing non-default routes.
+
+## Submit the digest-pinned service
+
+In the c1 guest, create the organisation with `org create --self-owner`
+and the project with `project --organisation ID create`. Keep the output
+of `key --organisation ID --project ID create` private in the guest.
+Check the project's `ephemeral-policy` for the registry source. The operator
+session can change that policy. Verify that every host needed for the pull
+receives the Docker Hub `/v2/` authentication challenge over HTTPS with
+system trust.
+
+Create a mode-0600 catalogue owned by the control user. Use a fresh image
+UUID in both the project-bound catalogue and the service spec. The
+verified Docker Hub index selects the ARM64 manifest listed above.
+
+```sh
+reference=registry-1.docker.io/nginxinc/nginx-unprivileged@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+jq -n --arg org "$ORG" --arg project "$PROJECT" --arg image "$SERVER_IMAGE" \
+  --arg ref "$reference" \
+  '[{project:{organisationId:$org,projectId:$project},imageId:$image,reference:$ref}]' \
+  >hello-imports.json
+```
+
+Keep the existing control state and listeners when starting control with
+`--registry-imports PATH`. Use `--ordinary-renewal true` only with a
+supporting ref and the sole replicated control voter. At `ca7774b2`
+ordinary renewal is disabled in production.
+
+Follow the pinned runbook for the ARM64, one-replica service spec. For
+nginx, use its default entrypoint and the named TCP port `http` at 8080.
+Submit it with `permanent --organisation ID --project ID service create`
+and inspect it with `service show` under the same prefix. The corresponding
+API creates the resource with PUT and updates it with PATCH using the
+current version. HTTP 201 establishes desired state. Record placement,
+the serving host's pull and task, and the committed Ready observation
+before checking the service address.
+
+On `723d67db`, c1 reopened the existing store with ordinary renewal.
+c2 accepted the service placement and verified the registry pull. The
+supervisor then logged `host_executor_image_process_unsupported` because
+the pinned nginx configuration sets `ArgsEscaped: true`. The control API
+reported `remote_executor_refused`. The fixed image digest can be used to
+repeat that stop. Use an admitted image before testing task start, readiness
+or HTTP.
+
+Require the HTTP client to run as a separate Canaveral workload in the
+same project on c2 with no workload egress. Use the pinned runbook's
+project DNS name and require exactly 200 from the client. A serving-host
+fetch is diagnostic evidence. The runbook's sample client checks the
+sample server's exact response and needs its own published image, with
+the service DNS name in its entrypoint.
+
+Remove the client and server through Canaveral after verification. Check
+that the task, namespace, veth, rules and DNS answer are gone before
+releasing the guest runtime and stopping the guests. Retain the guests
+for the next rehearsal.
