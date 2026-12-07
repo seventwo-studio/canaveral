@@ -334,10 +334,21 @@ export function assertFixtureRequiresSetup(executable, variable, execute = spawn
   }
 }
 
-export function rustInventory({ targets, command, suffix = '', env, cwd, customTargets = [], requiredSetup = {} },
+export function selectRustTests(all, ignored, explicitIgnored) {
+  const skipped = new Set(ignored);
+  if (explicitIgnored) {
+    for (const name of explicitIgnored) {
+      if (!all.includes(name) || !skipped.has(name)) throw new Error(`Missing explicit ignored test ${name}`);
+    }
+    return { names: explicitIgnored, skipped: [] };
+  }
+  return { names: all.filter(name => !skipped.has(name)), skipped: ignored };
+}
+
+export function rustInventory({ targets, command, inventoryCommand = command, suffix = '', env, cwd, customTargets = [], requiredSetup = {}, explicitIgnored },
   cli, { invokeTest = invoke, execute = spawnSync } = {}) {
   const output = invokeTest('cargo', [
-    ...command.split(' ').slice(1), '--no-run', '--message-format=json',
+    ...inventoryCommand.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env, cwd);
   const names = new Set();
   const skipped = new Set();
@@ -349,11 +360,10 @@ export function rustInventory({ targets, command, suffix = '', env, cwd, customT
     if (!targets.includes(target)) continue;
     found.add(target);
     for (const variable of requiredSetup[target] ?? []) assertFixtureRequiresSetup(artifact.executable, variable, execute);
-    const ignored = new Set(customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored'], invokeTest));
-    for (const name of rustTests(artifact.executable, [], invokeTest)) {
-      const inventory = ignored.has(name) ? skipped : names;
-      inventory.add(`${target}${suffix}::${name}`);
-    }
+    const listed = selectRustTests(rustTests(artifact.executable, [], invokeTest),
+      customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored'], invokeTest), explicitIgnored);
+    for (const name of listed.names) names.add(`${target}${suffix}::${name}`);
+    for (const name of listed.skipped) skipped.add(`${target}${suffix}::${name}`);
     if (target === 'canaverald-bin') {
       const inventory = invokeTest(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));

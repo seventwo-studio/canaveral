@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { assertFixtureRequiresSetup, checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory, replicationCapabilities, rustInventory, rustMembers, swiftTestNames, workloadCapabilities } from './check-coverage.mjs';
+import { assertFixtureRequiresSetup, checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory, replicationCapabilities, rustInventory, rustMembers, selectRustTests, swiftTestNames, workloadCapabilities } from './check-coverage.mjs';
 import { derive as deriveContainer, rustRuns as containerRuns } from './container.coverage.mjs';
+import { rustRuns as linuxMeshRuns } from './linux-mesh.coverage.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
 
 test('workload driver methods, reconciliation states and limits are derived from Rust', () => {
@@ -382,4 +383,35 @@ test('Firecracker setup records its commit and dirty state', {
   } finally {
     rmSync(root, { recursive: true });
   }
+});
+
+test('privileged inventory selects only its explicitly launched ignored cases', () => {
+  const all = ['portable', 'preflight', 'wire', 'unrelated'];
+  const ignored = ['preflight', 'wire', 'unrelated'];
+  assert.deepEqual(selectRustTests(all, ignored, ['preflight', 'wire']), {
+    names: ['preflight', 'wire'], skipped: [],
+  });
+  assert.throws(() => selectRustTests(all, ignored, ['missing']), /Missing explicit ignored test/);
+  assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
+});
+
+test('Linux mesh inventory builds the feature and counts only the wire script cases', () => {
+  const [spec] = linuxMeshRuns;
+  const cases = spec.explicitIgnored.map(name => name + ': test').join('\n');
+  const inventory = rustInventory(spec, new Set(), {
+    invokeTest(file, args) {
+      if (file === 'cargo') {
+        assert.deepEqual(args, ['test', '-p', 'canaveral-mesh', '--lib', '--features',
+          'linux-wire-tests', '--locked', '--no-run', '--message-format=json']);
+        return JSON.stringify({
+          reason: 'compiler-artifact', executable: 'fixture', profile: { test: true },
+          target: { name: 'canaveral_mesh', kind: ['lib'] },
+        });
+      }
+      assert.equal(file, 'fixture');
+      return args.includes('--ignored') ? cases : cases + '\nportable: test';
+    },
+  });
+  assert.deepEqual([...inventory.names], spec.explicitIgnored.map(name => 'canaveral_mesh::' + name));
+  assert.equal(inventory.skipped.size, 0);
 });
