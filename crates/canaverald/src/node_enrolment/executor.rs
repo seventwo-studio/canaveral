@@ -395,28 +395,28 @@ impl Queue {
 }
 
 /// The executor's first placement and renewals are issued by the sole
-/// control voter. A checkpoint with any other voter is refused by name
-/// before control is contacted.
-#[cfg(any(target_os = "linux", test))]
-pub(super) const SINGLE_CONTROL_VOTER: &str = "host_executor_requires_single_control_voter";
-
+/// control voter, the same rule control applies before it starts ordinary
+/// renewal. A checkpoint with any other voter is refused by that rule's name
+/// before control is contacted. Learners are not in the checkpoint; control
+/// refuses those.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn sole_control_voter(
     checkpoint: &Checkpoint,
 ) -> Result<(Uuid, canaveral_supervisor::renewal::Roster), Failure> {
+    let single_voter = super::renewal::StartupRefusal::RequiresSingleVoter.condition();
     let voters: std::collections::BTreeSet<_> = checkpoint.voter_sets.iter().flatten().collect();
     if checkpoint.voter_sets.len() != 1 || voters.len() != 1 {
         tracing::warn!(
-            condition = SINGLE_CONTROL_VOTER,
+            condition = single_voter,
             voters = voters.len(),
             voter_sets = checkpoint.voter_sets.len(),
             "container executor requires exactly one control voter"
         );
-        return Err(local(SINGLE_CONTROL_VOTER));
+        return Err(local(single_voter));
     }
     let roster = roster_from_verified_checkpoint(checkpoint).ok_or_else(crypto_error)?;
     let [(&control, _)] = roster.keys.iter().collect::<Vec<_>>().as_slice() else {
-        return Err(local(SINGLE_CONTROL_VOTER));
+        return Err(local(single_voter));
     };
     Ok((control, roster))
 }
@@ -691,7 +691,8 @@ pub(super) mod tests {
         for checkpoint in [joined, joint, replaced] {
             assert!(matches!(
                 sole_control_voter(&checkpoint),
-                Err(Failure::Local(SINGLE_CONTROL_VOTER))
+                Err(Failure::Local(name))
+                if name == super::super::renewal::StartupRefusal::RequiresSingleVoter.condition()
             ));
         }
     }

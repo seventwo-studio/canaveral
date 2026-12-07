@@ -54,6 +54,7 @@ impl From<StoreMarker> for ReplicaMarker {
 /// Credentials are written before SQLite is created. The ready bit is set
 /// before serving, so a missing database is never interpreted as a fresh node.
 pub(crate) struct BootstrapReplica {
+    ordinary_renewal: canaverald::control_features::OrdinaryRenewal,
     provision: Provision,
     authority: Authority,
     listener: Option<TcpListener>,
@@ -437,6 +438,7 @@ impl BootstrapReplica {
             ));
         }
         Ok(Self {
+            ordinary_renewal: Default::default(),
             provision,
             authority,
             listener: Some(listener),
@@ -565,10 +567,18 @@ impl BootstrapReplica {
             }
         };
         Ok(Some(Self {
+            ordinary_renewal: Default::default(),
             provision,
             authority,
             listener: None,
         }))
+    }
+
+    pub(crate) fn set_ordinary_renewal(
+        &mut self,
+        feature: canaverald::control_features::OrdinaryRenewal,
+    ) {
+        self.ordinary_renewal = feature;
     }
 
     pub(crate) async fn open(
@@ -666,7 +676,7 @@ impl BootstrapReplica {
         let options = || {
             let mut options = ReplicationOptions::new(transport.clone());
             options.gate = Arc::new(canaverald::control_renewal::ControlRenewalGate::new(
-                canaverald::control_features::OrdinaryRenewal::default(),
+                self.ordinary_renewal,
             ));
             if self.provision.bind.port() != 0 {
                 options.advertised_addresses.push(self.provision.bind);
@@ -918,6 +928,7 @@ mod tests {
         let bound = reserved.local_addr().unwrap();
         assert!(TcpListener::bind(bound).await.is_err());
         let mut replica = BootstrapReplica {
+            ordinary_renewal: Default::default(),
             provision: Provision {
                 marker: StoreMarker {
                     installation_id,
@@ -996,6 +1007,7 @@ mod tests {
             store.shutdown().await.unwrap();
             drop(transport);
             replica = BootstrapReplica {
+                ordinary_renewal: Default::default(),
                 provision: load(&path.join(BOOTSTRAP_FILE)).unwrap().unwrap(),
                 authority: load(&path.join(CA_FILE)).unwrap().unwrap(),
                 listener: None,

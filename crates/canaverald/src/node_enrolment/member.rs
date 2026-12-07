@@ -80,19 +80,6 @@ impl MemberState {
         }
     }
 
-    #[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
-    pub(super) fn persist_executor_fixture(
-        mut self,
-        directory: &Path,
-        checkpoint: Checkpoint,
-        key: &KeyPair,
-    ) -> Self {
-        self.checkpoint = Some(checkpoint);
-        self.private_key = STANDARD.encode(key.serialize_der());
-        self.write(directory, false).unwrap();
-        self
-    }
-
     pub fn read(directory: &Path) -> Result<Option<Self>, Failure> {
         load(&directory.join(FILE))
     }

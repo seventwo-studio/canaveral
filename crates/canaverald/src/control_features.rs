@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// A fixed roster must be agreed on all replicas before renewal is enabled.
-/// Phase 1 has no production caller that can establish this permission yet.
+/// Production establishes this permission on the sole control voter.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OrdinaryRenewal {
     #[default]

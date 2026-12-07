@@ -1,8 +1,9 @@
 //! Committed admission for an already placed, lease-protected execution.
 use crate::{
-    permanent_assignment, Collection, ErrorCode, Fingerprint, HostRole, NodeActor, NodeState,
-    Object, PermanentKind, PermanentProtection, PermanentWork, Reader, Record, RecordKey, Resource,
-    StorageResult, StoreError, Subject, Version,
+    permanent_assignment, Collection, Command, ErrorCode, Fingerprint, HostRole, Mutation,
+    NodeActor, NodeState, Object, PermanentKind, PermanentProtection, PermanentWork, Reader,
+    Record, RecordKey, RemotePlacement, RemoteResult, Resource, StorageResult, StoreError, Subject,
+    Version,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -155,6 +156,48 @@ pub(crate) fn lease_ledger(
         None => Ok(None),
         _ => Err(StoreError::Corrupt),
     }
+}
+
+/// Find a terminal remote report's exact protected execution. The caller
+/// must apply the authenticated, ordered report before using this mapping.
+pub fn terminal_remote_work(Command::V2(command): &Command) -> Option<PermanentWork> {
+    let Mutation::RemotePlacement { action, .. } = &command.mutation else {
+        return None;
+    };
+    match &**action {
+        RemotePlacement::Report { progress, .. }
+            if matches!(
+                progress.result,
+                RemoteResult::Exited { .. } | RemoteResult::Refused { .. }
+            ) =>
+        {
+            Some(progress.work)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn container_admission(
+    reader: &dyn Reader,
+    work: PermanentWork,
+) -> StorageResult<Option<LeaseLedger>> {
+    match reader.get(&RecordKey::LeasePermit(work.permit.id))? {
+        Some(Record::LeaseExecution(id)) => Ok(lease_ledger(reader, id)?
+            .filter(|ledger| ledger.admission.binding == (LeaseBinding::Container { work }))),
+        None => Ok(None),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+/// The local signing confirmation can be dropped only after the domain
+/// retired this precise admission in the same apply transaction.
+pub fn retired_container_execution(
+    reader: &dyn Reader,
+    work: PermanentWork,
+) -> StorageResult<Option<Uuid>> {
+    Ok(container_admission(reader, work)?
+        .filter(|ledger| ledger.retired)
+        .map(|ledger| ledger.admission.execution.execution_generation))
 }
 
 pub(crate) fn container_fence_floor(

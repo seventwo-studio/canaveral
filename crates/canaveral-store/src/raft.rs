@@ -730,6 +730,7 @@ fn apply_domain_command(
     let retirement = database
         .gate()
         .and_then(|(_, gate)| gate.retired_renewal_execution_key(&command));
+    let terminal_work = canaveral_domain::terminal_remote_work(&command);
     tx.execute_batch("SAVEPOINT control_command")
         .map_err(sql_error)?;
     rows.track_node_writes();
@@ -743,9 +744,14 @@ fn apply_domain_command(
     }
     tx.execute_batch("RELEASE control_command")
         .map_err(sql_error)?;
-    if let Some(key) = retirement.filter(|_| !matches!(outcome, Outcome::V1(Applied::Rejected(_))))
-    {
-        crate::replication::renewal::retire(tx, key)?;
+    if !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
+        let retirement = match terminal_work {
+            Some(work) => canaveral_domain::retired_container_execution(&rows, work)?,
+            None => retirement,
+        };
+        if let Some(key) = retirement {
+            crate::replication::renewal::retire(tx, key)?;
+        }
     }
     Ok(outcome)
 }
@@ -797,7 +803,8 @@ impl RaftStateMachine<Types> for Backend {
         let replayable = self.0.gate().is_some_and(|(_, gate)| {
             entries.iter().all(|(entry, _)| {
                 matches!(&entry.payload, Payload::Normal(Prepared::Command(command))
-                    if gate.retired_renewal_execution_key(command).is_none())
+                    if gate.retired_renewal_execution_key(command).is_none()
+                        && canaveral_domain::terminal_remote_work(command).is_none())
             })
         });
         let responses = self

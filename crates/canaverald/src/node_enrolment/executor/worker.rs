@@ -1320,8 +1320,12 @@ impl Host {
         std::thread::Builder::new()
             .name("host-executor-netns".into())
             .spawn(move || {
-                use rustix::thread::{unshare, UnshareFlags};
-                unshare(UnshareFlags::NEWNET)?;
+                // rustix deprecates the safe wrapper for `unshare_unsafe`, whose
+                // hazards come from unsharing file tables or credentials. A new
+                // network namespace on this dedicated thread has none, so keep
+                // the safe call instead of adding `unsafe`.
+                #[allow(deprecated)]
+                rustix::thread::unshare(rustix::thread::UnshareFlags::NEWNET)?;
                 rustix::mount::mount_bind("/proc/thread-self/ns/net", &target)
             })
             .map_err(engine_unavailable)?

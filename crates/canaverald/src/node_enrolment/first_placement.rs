@@ -141,11 +141,16 @@ pub(super) async fn issue(
     claim: Claim,
 ) -> Result<Grant, Failure> {
     claim.validate(subject)?;
+    lane.check_membership(store)
+        .await
+        .map_err(|reason| store_unavailable("check_fixed_renewal_roster", reason))?;
     let roster = roster_from_verified_checkpoint(checkpoint).ok_or_else(crypto_error)?;
     let authority = store
         .leader_command_authority()
         .await
         .map_err(|error| store_unavailable("leader_command_authority", error))?;
+    lane.check_position(authority.membership)
+        .map_err(|reason| store_unavailable("check_fixed_renewal_roster", reason))?;
     if roster.keys.len() != 1
         || !roster.keys.contains_key(&authority.leader.node_id)
         || claim.heartbeat.policy != roster.policy(LeaseDuration(LEASE_DURATION_NS))

@@ -3698,6 +3698,25 @@ coverage:
           - canaverald::control_renewal::tests::proposal_switch_does_not_change_follower_admission
           - canaverald-bin::node_enrolment::control::renewal_replication_tests::disabled_voter_applies_renewal_and_refuses_heartbeat_authority
   - capabilities:
+      - config-limit:ordinary_renewal
+      - feature:lease-control-production-ordinary-renewal
+      - feature:lease-control-production-fixed-roster-refusal
+      - feature:host-executor-enrolment-persists-verified-checkpoint
+      - feature:host-executor-node-tenancy-cli
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::serve_explicitly_enables_ordinary_renewal_on_the_committed_sole_voter
+          - durable::serve_refuses_ordinary_renewal_without_the_control_store_and_listener
+          - canaverald-bin::node_enrolment::renewal::ordinary_renewal_refuses_unsupported_rosters_and_latches_membership_changes
+          - canaverald-bin::node_enrolment::control::renewal_tests::production_renewal_refuses_heartbeats_after_a_committed_membership_intent
+  - capabilities:
+      - feature:host-executor-terminal-report-retires-exact-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::committed_terminal_report_retires_only_the_exact_container_admission
+  - capabilities:
       - feature:lease-control-bounded-concurrent-renewal
       - feature:lease-control-store-queue-overflow-not-submitted
       - feature:lease-control-keyed-confirmation-retention

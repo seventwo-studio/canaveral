@@ -9,8 +9,8 @@ use canaveral_domain::{
 };
 use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
-    initialise_durable, serve_with_diagnostics, Bootstrap, BoundListener, Diagnostics, Limits,
-    ListenConfig,
+    control_features::OrdinaryRenewal, initialise_durable, serve_with_diagnostics, Bootstrap,
+    BoundListener, Diagnostics, Limits, ListenConfig,
 };
 use clap::Args;
 use serde::Deserialize;
@@ -23,6 +23,14 @@ use std::{
 };
 
 const CORE: &str = "canaveral-core";
+
+fn ordinary_renewal(setting: Option<bool>, control: bool) -> Result<OrdinaryRenewal, Failure> {
+    match (setting.unwrap_or(false), control) {
+        (false, _) => Ok(OrdinaryRenewal::Disabled),
+        (true, true) => Ok(OrdinaryRenewal::FixedEpoch),
+        (true, false) => Err(local("ordinary_renewal_requires_control")),
+    }
+}
 
 #[derive(Args, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -68,6 +76,9 @@ pub struct Settings {
     pub runtime_dir: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_CONTROL", action = clap::ArgAction::Set)]
     pub control: Option<bool>,
+    /// Enable execution renewal on the enrolled single-voter control store.
+    #[arg(long, env = "CANAVERAL_CORE_ORDINARY_RENEWAL", action = clap::ArgAction::Set)]
+    pub ordinary_renewal: Option<bool>,
     #[arg(long, env = "CANAVERAL_CORE_HOST", action = clap::ArgAction::Set)]
     pub host: Option<bool>,
     #[arg(long, env = "CANAVERAL_CORE_INSTALLATION_NAME")]
@@ -208,6 +219,8 @@ impl Serve {
         let flags = self.overrides;
         let snapshot_limits = flags.snapshot_limits(&file);
         let control = flags.control.or(file.control).unwrap_or(true);
+        let ordinary_renewal =
+            ordinary_renewal(flags.ordinary_renewal.or(file.ordinary_renewal), control)?;
         if control {
             canaverald::control_proof::check_signing_encoding()
                 .map_err(|_| local("control checkpoint encoding does not match the store"))?;
@@ -252,6 +265,9 @@ impl Serve {
         }
         let member = node_enrolment::MemberState::read(&state)?;
         let learner = if let Some(member) = member {
+            if ordinary_renewal.enabled() {
+                return Err(local("ordinary_renewal_requires_single_voter"));
+            }
             if replication_bind.is_none()
                 && !node_enrolment::BootstrapReplica::has_provision(&state)?
             {
@@ -357,14 +373,21 @@ impl Serve {
         } else {
             node_enrolment::BootstrapReplica::prepare(&state, &database, replication_bind)?
         };
+        if ordinary_renewal.enabled() && replica.is_none() {
+            return Err(local("ordinary_renewal_requires_replicated_store"));
+        }
         let enrolment_bind = match &replica {
             Some(replica) => replica.enrolment_bind(enrolment_address, enrolment_advertise)?,
             None => enrolment_address,
         };
         let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
         enrolment.bind().await;
+        if ordinary_renewal.enabled() && enrolment.bound_address().is_none() {
+            return Err(local("ordinary_renewal_requires_enrolment_listener"));
+        }
         let (store, replication) = match &mut replica {
             Some(replica) => {
+                replica.set_ordinary_renewal(ordinary_renewal);
                 let enrolment_endpoints = replica.record_enrolment(
                     &state,
                     enrolment.bound_address(),
@@ -425,6 +448,9 @@ impl Serve {
             };
             if let Some(replica) = &mut replica {
                 replica.publish(&state, &store, change_signal.as_ref()).await?;
+            }
+            if ordinary_renewal.enabled() {
+                enrolment.enable_ordinary_renewal(&store).await?;
             }
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
             let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,

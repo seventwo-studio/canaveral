@@ -803,6 +803,114 @@ fn remote_exit_evidence_and_no_executor_refusals_are_durable() {
 }
 
 #[test]
+fn committed_terminal_report_retires_only_the_exact_container_admission() {
+    for terminal in [
+        RemoteResult::Exited {
+            container: 0,
+            exit_status: 0,
+        },
+        RemoteResult::Refused {
+            reason: RemoteRefusal::ExecutorRefused,
+        },
+    ] {
+        let (mut tx, object, _, _) = fixture_with_service();
+        attest(&mut tx, HOST);
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(images()),
+            },
+        );
+        assert_eq!(place_replica(&mut tx, object, 0), HOST);
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        let report = |key: &str, sequence, result| RemotePlacement::Report {
+            enrolment_key: key.into(),
+            progress: RemoteProgress {
+                work,
+                sequence,
+                result,
+            },
+        };
+        assert_eq!(
+            remote(
+                &mut tx,
+                CONTROL,
+                report(HOST_KEY, 1, RemoteResult::Accepted)
+            ),
+            Applied::Empty
+        );
+        let position = LeasePosition {
+            term: 1,
+            index: 20,
+            leader: CONTROL.node_id,
+        };
+        let id = id(33);
+        let admission = LeaseAdmission {
+            binding: LeaseBinding::Container { work },
+            execution: ProtectedExecution {
+                installation_id: Uuid::from_u128(90),
+                workload_id: permanent_assignment(work.object, work.replica),
+                node: work.node(),
+                generation: work.generation(),
+                execution_generation: id,
+                epoch: LEASE_EPOCH,
+                boot_origin: Uuid::from_u128(34),
+                supervisor_origin: 1,
+            },
+            permit_id: work.permit.id,
+            admission: position,
+            required_revocation: 0,
+            roster: position,
+            voter_keys_digest: [8; 32],
+        };
+        assert_eq!(
+            apply(
+                &mut tx,
+                Command::V2(CommandV2 {
+                    actor: Actor::Internal,
+                    at: 0,
+                    operation: None,
+                    if_match: None,
+                    mutation: Mutation::AdmitProtectedExecution { admission },
+                })
+            )
+            .unwrap(),
+            Applied::Empty.into()
+        );
+        assert_eq!(
+            remote(&mut tx, CONTROL, report("wrong host key", 2, terminal)),
+            Applied::Rejected(ErrorCode::PermanentReportAuthority)
+        );
+        assert_eq!(crate::retired_container_execution(&tx, work).unwrap(), None);
+        assert!(matches!(
+            remote(&mut tx, CONTROL, report(HOST_KEY, 2, RemoteResult::Unknown)),
+            Applied::Resource(_)
+        ));
+        assert_eq!(crate::lease_admission(&tx, id).unwrap(), Some(admission));
+        assert!(matches!(
+            remote(&mut tx, CONTROL, report(HOST_KEY, 3, terminal)),
+            Applied::Resource(_)
+        ));
+        assert_eq!(crate::lease_admission(&tx, id).unwrap(), None);
+        assert_eq!(
+            crate::retired_container_execution(&tx, work).unwrap(),
+            Some(id)
+        );
+        assert_eq!(
+            crate::retired_container_execution(&tx, PermanentWork { replica: 1, ..work }).unwrap(),
+            None
+        );
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(HOST_KEY, 3, terminal)),
+            Applied::Empty
+        );
+    }
+}
+
+#[test]
 fn an_unobserved_start_can_be_refused_after_a_pending_handoff() {
     for previously_started in [false, true] {
         let (mut tx, object, _, _) = fixture_with_service();

@@ -563,14 +563,27 @@ integration remain later steps.
 
 ### Protected execution heartbeats
 
-Ordinary renewal is disabled in production. It requires a fixed epoch and
-roster, a committed admission for the exact execution, and a live supervisor
-already controlling that execution. A scheduler reservation alone provides
-no execution authority. The production member path has no supervisor
-mailbox attached. Protected placement will submit the leader-proven
-admission, attach the mailbox and retire the admission when execution
-ends. A replica with renewal disabled can still apply the leader's
-admissions and renewals. It refuses to originate or sign them.
+Ordinary renewal defaults to off. Start the sole control voter with
+`serve --ordinary-renewal true`, `CANAVERAL_CORE_ORDINARY_RENEWAL=true`, or
+`"ordinary_renewal": true` in its configuration. The replicated store must
+have one committed voter, the local control node, with no learners or
+membership change in progress. Startup requires an enrolment listener and
+durably pins the roster against the applied store state. A process that
+detects a roster change refuses new authority with
+`ordinary_renewal_membership_changed` in control logs and
+`renewal_membership_changed` in heartbeat responses. The store independently
+checks the durable pin before committing and signing renewals.
+
+The enrolled daemon passes the placement offer to the separate
+`host-executor` through its private queue. Each container supervisor records
+its own challenge and contacts control over enrolment mTLS. The first
+authorisation commits a leader-proven admission for that exact permit and
+execution before returning its signed horizon. Control retires the admission
+when it commits a confirmed exit or a definitive pre-launch refusal. An
+uncertain execution retains its hold. The optional supervisor mailbox for
+other execution paths remains unwired. A replica with renewal off can
+apply committed admissions and renewals. The production setup is in
+[Enrolled Linux host supervisor](../../docs/core/containers.md#enrolled-linux-host-supervisor).
 
 The host renews over the enrolled mutual-TLS connection on a five-second
 cadence. It divides the contact budget among the advertised endpoints,
