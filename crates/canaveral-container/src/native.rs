@@ -1,10 +1,9 @@
 mod disk;
-use crate::image::{image_document, ImageDocument};
 use disk::Disk;
 pub use disk::ImageDiskBudget;
 mod cgroup;
 use crate::oci;
-use crate::unpack::LayerBudget;
+use crate::registry::PulledImage;
 pub use cgroup::CgroupBudget;
 use cgroup::Cgroups;
 mod rpc;
@@ -16,12 +15,11 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use wire as w;
 
 const ROOT: &str = "canaveral.journal";
@@ -663,13 +661,21 @@ impl Native {
         let mut images = BTreeMap::new();
         for member in &target.spec.containers {
             if !images.contains_key(member.image.as_str()) {
+                let image = target
+                    .images
+                    .and_then(|images| {
+                        images
+                            .iter()
+                            .find(|image| image.image_digest() == &member.image)
+                    })
+                    .ok_or(Error::NoEffect)?;
                 let chain = self
-                    .pull(target.root, &org, &member.image)
+                    .import(target.root, &org, image)
                     .await
                     .map_err(|error| {
                         #[cfg(feature = "native-fixture")]
                         if std::env::var_os("CNV_CONTAINER_FIXTURE").is_some() {
-                            eprintln!("image preparation failed: {error}");
+                            eprintln!("verified image import failed: {error}");
                         }
                         let _ = error;
                         Error::NoEffect
@@ -755,11 +761,11 @@ impl Native {
             .transpose()
     }
 
-    async fn pull(
+    async fn import(
         &self,
         root: uuid::Uuid,
         org: &str,
-        image: &crate::ImageDigest,
+        verified: &PulledImage,
     ) -> Result<String, Error> {
         self.config.ctr.verify()?;
         let platform = match std::env::consts::ARCH {
@@ -767,166 +773,72 @@ impl Native {
             "aarch64" => "linux/arm64",
             _ => return Err(Error::NoEffect),
         };
-        let label = format!("{ROOT}={root}");
-        if self.registered_image(org, image).await?.is_none() {
-            self.ctr(
-                org,
-                &[
-                    "content",
-                    "fetch",
-                    "--metadata-only",
-                    "--platform",
-                    platform,
-                    "--label",
-                    &label,
-                    "--",
-                    image.as_str(),
-                ],
-            )
-            .await?;
-        }
-        let registered = required(self.registered_image(org, image).await?)?;
-        if registered.name != image.as_str()
-            || registered.labels.get(ROOT) != Some(&root.to_string())
-            || required(registered.target)?.digest != image.digest()
-        {
-            return Err(Error::EngineUnavailable);
-        }
-        let document = self
-            .ctr(org, &["content", "get", "--", image.digest()])
-            .await?;
-        let mut metadata = image_document(&document, image.digest(), self.disk.max_image_bytes)?;
-        if let ImageDocument::Manifest(digest) = metadata {
-            let selected = self.ctr(org, &["content", "get", "--", &digest]).await?;
-            metadata = image_document(&selected, &digest, self.disk.max_image_bytes)?;
-        }
-        let ImageDocument::Layers {
-            compressed_bytes,
-            layers,
-        } = metadata
-        else {
-            return Err(Error::EngineUnavailable);
-        };
-        self.disk
-            .check_cache(compressed_bytes.saturating_add(16 * 1024 * 1024))?;
-        // Fetch by digest without unpack. Validate the same immutable bytes
-        // and reject oversized archives before overlayfs sees any layer.
-        self.ctr(
-            org,
-            &[
-                "content",
-                "fetch",
-                "--platform",
-                platform,
-                "--label",
-                &label,
-                "--",
-                image.as_str(),
-            ],
-        )
-        .await?;
-        let block_size = self.disk.cache_block_size()?;
-        let mut remaining = self.disk.max_image_bytes;
-        for layer in &layers {
-            let mut budget = LayerBudget::new(
-                layer,
-                remaining,
-                block_size,
-                self.disk.max_image_bytes - remaining,
-            );
-            self.ctr_transfer(org, &["content", "get", "--", &layer.digest], |data| {
-                budget.push(data)
-            })
-            .await?;
-            remaining = budget.finish()?;
-        }
-        let expanded = self.disk.max_image_bytes - remaining;
-        self.disk
-            .check_cache(expanded.saturating_add(16 * 1024 * 1024))?;
-        let output = self
-            .ctr(
-                org,
-                &[
-                    "images",
-                    "pull",
-                    "--local",
-                    "--platform",
-                    platform,
-                    "--snapshotter",
-                    SNAPSHOTTER,
-                    "--sync-fs",
-                    "--label",
-                    &label,
-                    "--print-chainid",
-                    "--",
-                    image.as_str(),
-                ],
-            )
-            .await?;
-        let text = std::str::from_utf8(&output).map_err(|_| Error::EngineUnavailable)?;
-        let mut chain = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("image chain ID: "));
-        let chain_id = required(chain.next())?.trim();
-        if chain.next().is_some()
-            || !chain_id
-                .strip_prefix("sha256:")
-                .is_some_and(spec::valid_hash)
-        {
-            return Err(Error::EngineUnavailable);
-        }
-        let registered = required(self.registered_image(org, image).await?)?;
-        if registered.labels.get(ROOT) != Some(&root.to_string())
-            || required(registered.target)?.digest != image.digest()
-        {
-            return Err(Error::EngineUnavailable);
-        }
-        Ok(chain_id.into())
-    }
-
-    async fn ctr(&self, org: &str, arguments: &[&str]) -> Result<Vec<u8>, Error> {
-        let mut output = Vec::new();
-        self.ctr_transfer(org, arguments, |data| {
-            if output.len() + data.len() > 2 * 1024 * 1024 {
+        let image = verified.image_digest();
+        let owns = |registered: w::Image| -> Result<(), Error> {
+            if registered.name != image.as_str()
+                || registered.labels.get(ROOT) != Some(&root.to_string())
+                || required(registered.target)?.digest != image.digest()
+            {
                 return Err(Error::EngineUnavailable);
             }
-            output.extend(data);
             Ok(())
-        })
+        };
+        if let Some(registered) = self.registered_image(org, image).await? {
+            owns(registered)?;
+        }
+        if verified.compressed > self.disk.max_image_bytes
+            || verified.expanded > self.disk.max_image_bytes
+            || self.disk.cache_block_size()? > verified.block_size
+        {
+            return Err(Error::ImageUnpackBudget);
+        }
+        self.disk.check_cache(
+            verified
+                .archive_bytes
+                .saturating_add(verified.expanded)
+                .saturating_add(16 * 1024 * 1024),
+        )?;
+        let mut archive = verified.archive.try_clone()?;
+        archive.rewind()?;
+        let label = format!("{ROOT}={root}");
+        self.ctr_import(
+            org,
+            &[
+                "images",
+                "import",
+                "--local",
+                "--platform",
+                platform,
+                "--snapshotter",
+                SNAPSHOTTER,
+                "--sync-fs",
+                "--label",
+                &label,
+                "-",
+            ],
+            archive,
+        )
         .await?;
-        Ok(output)
+        owns(required(self.registered_image(org, image).await?)?)?;
+        Ok(verified.chain.clone())
     }
 
-    async fn ctr_transfer(
-        &self,
-        org: &str,
-        arguments: &[&str],
-        mut receive: impl FnMut(&[u8]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    async fn ctr_import(&self, org: &str, arguments: &[&str], archive: File) -> Result<(), Error> {
         verify_socket(&self.config.socket, self.uid)?;
         self.disk.check_cache(8 * 1024 * 1024)?;
         let mut command = tokio::process::Command::new(&self.config.ctr.path);
         command
             .env_clear()
             .kill_on_drop(true)
-            .stdin(Stdio::null())
+            .stdin(Stdio::from(archive))
             .stderr(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .arg("--address")
             .arg(&self.config.socket)
             .args(["--namespace", org, "--timeout", "90s"])
             .args(arguments);
         let mut child = command.spawn()?;
-        let mut reader = child.stdout.take().ok_or(Error::EngineUnavailable)?;
         let transfer = async {
-            let mut chunk = [0; 16 * 1024];
-            loop {
-                let count = reader.read(&mut chunk).await?;
-                if count == 0 {
-                    break;
-                }
-                receive(&chunk[..count])?;
-            }
             if !child.wait().await?.success() {
                 return Err(Error::EngineUnavailable);
             }

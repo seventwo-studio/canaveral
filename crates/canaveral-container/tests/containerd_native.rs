@@ -1,5 +1,13 @@
 #[cfg(target_os = "linux")]
+#[path = "support/native_registry.rs"]
+mod native_registry;
+#[cfg(target_os = "linux")]
+#[path = "support/registry.rs"]
+mod registry_fixture;
+
+#[cfg(target_os = "linux")]
 mod linux {
+    use canaveral_container::registry::RegistryProject;
     use canaveral_container::*;
     use std::collections::BTreeMap;
     use std::env;
@@ -13,9 +21,10 @@ mod linux {
     use uuid::Uuid;
 
     const CASE: &str = "pinned_containerd_replica_lifecycle";
+    const REGISTRY_CASE: &str = "https_registry_pull_and_replica_start";
     const FIXTURE: &str = "CNV_CONTAINER_FIXTURE";
     const IMAGE: &str =
-        "docker.io/library/busybox@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478";
+        "registry-1.docker.io/library/busybox@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478";
     const NAMESPACE: &str = "org-00000000000000000000000000000001";
 
     fn require_started(root: &Path, outcome: Result<Outcome, Error>) {
@@ -210,22 +219,42 @@ mod linux {
         let arguments: Vec<_> = env::args().skip(1).collect();
         if arguments.iter().any(|arg| arg == "--list") {
             println!("{CASE}: test");
+            println!("{REGISTRY_CASE}: test");
             return;
+        }
+        if let [option, reference] = arguments.as_slice() {
+            if option == "--scan-image" {
+                crate::native_registry::check(reference);
+                return;
+            }
         }
         let Some(root) = env::var_os(FIXTURE).filter(|path| !path.is_empty()) else {
             eprintln!("native containerd fixture requires {FIXTURE}");
             std::process::exit(2);
         };
         let root = PathBuf::from(root);
-        if arguments != ["--privileged"] {
-            let status = Command::new("sudo")
-                .args(["-n", "env"])
-                .arg(format!("{FIXTURE}={}", root.display()))
-                .arg(env::current_exe().unwrap())
-                .arg("--privileged")
-                .status()
-                .unwrap();
-            assert!(status.success(), "native containerd acceptance failed");
+        let registry_only = arguments.iter().any(|arg| arg == "--registry-only");
+        if !arguments.iter().any(|arg| arg == "--privileged") {
+            for registry in [true, false] {
+                let mut child = Command::new("sudo");
+                child
+                    .args(["-n", "env"])
+                    .arg(format!("{FIXTURE}={}", root.display()));
+                if registry {
+                    child.arg(format!(
+                        "SSL_CERT_FILE={}",
+                        root.join("registry-ca.pem").display()
+                    ));
+                }
+                child.arg(env::current_exe().unwrap()).arg("--privileged");
+                if registry {
+                    child.arg("--registry-only");
+                }
+                assert!(
+                    child.status().unwrap().success(),
+                    "native containerd acceptance failed"
+                );
+            }
             return;
         }
         let tool = |name| {
@@ -281,10 +310,87 @@ mod linux {
                 permit: id(u128::from(generation) + 2),
             },
         };
+        let project = RegistryProject {
+            organisation: id(1),
+            project: id(8),
+        };
+        if registry_only {
+            crate::native_registry::refuses_ambiguous_tar(&root, project);
+            assert!(ctr(&root, &["images", "list", "--quiet"]).is_empty());
+            assert!(ctr(&root, &["containers", "list", "--quiet"]).is_empty());
+            let pulled = crate::native_registry::loopback(&root, project);
+            let image = pulled.image_digest().clone();
+            let request = |operation| {
+                let mut request = request(operation, 1);
+                request.execution.workload = id(7);
+                request
+            };
+            let spec = ReplicaSpec {
+                containers: vec![ContainerSpec {
+                    name: "hello".to_owned().try_into().unwrap(),
+                    image: image.clone(),
+                    command: vec!["/hello".into()],
+                    environment: BTreeMap::new(),
+                    limits: Limits {
+                        cpu_millis: 500,
+                        memory_bytes: 32 << 20,
+                        processes: 32,
+                    },
+                    ports: Vec::new(),
+                    volumes: Vec::new(),
+                    secrets: Vec::new(),
+                }],
+            };
+            let mut runtime = open();
+            assert_eq!(
+                runtime
+                    .create(request(1100), spec.clone(), &floors)
+                    .unwrap(),
+                Outcome::Refused(Refusal::ImageNotPrepared)
+            );
+            assert_eq!(
+                runtime
+                    .create_with_registry_images(
+                        project,
+                        request(1100),
+                        spec,
+                        vec![pulled],
+                        &floors
+                    )
+                    .unwrap(),
+                Outcome::Applied(Effect::Create)
+            );
+            require_started(&root, runtime.start(request(1101), &floors));
+            let Outcome::Observed(probe) = runtime
+                .observe(request(1102), Readiness::Unknown, &floors)
+                .unwrap()
+            else {
+                panic!("registry replica observation refused");
+            };
+            assert_eq!(probe.replica, Lifecycle::Running);
+            assert_eq!(
+                runtime.stop(request(1103), &floors).unwrap(),
+                Outcome::Applied(Effect::Stop)
+            );
+            assert_eq!(
+                runtime.destroy(request(1104), &floors).unwrap(),
+                Outcome::Applied(Effect::Destroy)
+            );
+            assert_eq!(
+                runtime
+                    .prune_cached_image(request(1105), image, &floors)
+                    .unwrap(),
+                Outcome::CachePruned
+            );
+            println!("loopback HTTPS registry image imported and ran in containerd");
+            return;
+        }
+        let pulled = crate::native_registry::external(&root, project, IMAGE);
+        let image = pulled.image_digest().clone();
         let member = |name: &str| {
             ContainerSpec {
             name: name.to_owned().try_into().unwrap(),
-            image: IMAGE.to_owned().try_into().unwrap(),
+            image: image.clone(),
             command: ["/bin/sh", "-ec",
                 "mkdir /tmp/ordinary; echo ready >/tmp/ordinary/file; rm /tmp/ordinary/file; rmdir /tmp/ordinary; exec /bin/sleep 120"]
                 .into_iter().map(str::to_owned).collect(),
@@ -296,11 +402,13 @@ mod linux {
         let mut runtime = open();
         assert_eq!(
             runtime
-                .create(
+                .create_with_registry_images(
+                    project,
                     request(1, 1),
                     ReplicaSpec {
                         containers: vec![member("web"), member("sidecar")],
                     },
+                    vec![pulled],
                     &floors
                 )
                 .unwrap(),
@@ -379,16 +487,19 @@ mod linux {
         );
         assert!(destroyed.foreign.is_empty());
 
+        let pulled = crate::native_registry::external(&root, project, IMAGE);
         let mut probe = member("probe");
         probe.command = vec!["/isolation".into()];
         probe.limits.memory_bytes = 96 << 20;
         assert_eq!(
             runtime
-                .create(
+                .create_with_registry_images(
+                    project,
                     request(10, 2),
                     ReplicaSpec {
                         containers: vec![probe]
                     },
+                    vec![pulled],
                     &floors
                 )
                 .unwrap(),
@@ -407,7 +518,7 @@ mod linux {
             if let Lifecycle::Exited { status, .. } = probe.replica {
                 assert_eq!(status, 0, "native isolation probe failed, stage {status}");
                 #[cfg(target_arch = "x86_64")]
-                println!("native in-task x86-64 fork syscall confirmed");
+                println!("native in-task x86-64 fork, creat and open syscalls confirmed");
                 for name in [
                     "unshare",
                     "mount",

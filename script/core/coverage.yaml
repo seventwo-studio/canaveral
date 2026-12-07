@@ -2579,12 +2579,120 @@ coverage:
         tests: [containerd_native::pinned_containerd_replica_lifecycle]
 
   - capabilities:
+      - registry-operation:RegistryReference.parse
+      - registry-error:Reference
+    checks:
+      - job: core/container
+        tests: [canaveral_container::registry::tests::explicit_reference_grammar_and_bounds]
+  - capabilities:
+      - registry-operation:RegistryClient.new
+      - registry-operation:RegistryClient.resolve
+      - registry-operation:RegistryClient.pull
+      - registry-operation:ResolvedImage.image_digest
+      - registry-operation:ResolvedImage.root_digest
+      - registry-operation:PulledImage.image_digest
+      - feature:registry-immutable-platform-pin
+    checks:
+      - job: core/container
+        tests: [canaveral_container::registry::tests::moved_tag_and_index_remain_pinned_to_native_linux_bytes]
+  - capabilities:
       - feature:container-image-manifest-budget
+      - registry-limit:manifest_bytes
+      - registry-limit:config_bytes
+      - registry-limit:layer_count
+      - registry-limit:layer_bytes
+      - registry-limit:total_bytes
+      - registry-limit:expanded_bytes
+      - registry-error:Limits
+      - registry-error:ManifestSize
+      - registry-error:ConfigSize
+      - registry-error:LayerCount
+      - registry-error:LayerSize
+      - registry-error:TotalSize
+      - registry-error:UnpackBudget
+    checks:
+      - job: core/container
+        tests: [canaveral_container::registry::tests::exact_limits_and_oversized_manifest_config_layer_count_layer_and_total]
+  - capabilities:
+      - registry-error:Status
+      - registry-error:Platform
+      - registry-error:MediaType
+      - registry-error:InvalidDocument
+      - registry-error:DigestMismatch
+      - feature:registry-exact-containerd-json-fields
     checks:
       - job: core/container
         tests:
-          - canaveral_container::image::tests::manifest_budget_checks_digest_size_and_external_layers
-          - canaveral_container::image::tests::image_index_selects_the_local_linux_architecture
+          - canaveral_container::registry::tests::rejects_bad_media_documents_platforms_external_data_and_digests
+          - canaveral_container::registry::tests::rejects_containerd_json_aliases_before_staging
+          - canaveral_container::registry::document::tests::refuses_docker_layer_type_with_unspecified_compression
+          - canaveral_container::registry::tests::rejects_empty_layer_list_at_config_boundary
+          - canaveral_container::registry::tests::rejects_empty_manifest_and_mismatched_digest_header
+  - capabilities:
+      - registry-error:SizeMismatch
+      - feature:registry-clean-restart-after-interruption
+    checks:
+      - job: core/container
+        tests: [canaveral_container::registry::tests::interrupted_and_hostile_transfers_leave_no_stage_and_can_restart]
+  - capabilities:
+      - registry-error:Staging
+      - feature:registry-sync-before-returning-archive
+      - registry-limit:staging_bytes
+      - feature:registry-project-staging-quota
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::registry::tests::failed_durability_barrier_cannot_publish_an_archive
+          - canaveral_container::registry::tests::rejects_staging_directory_accessible_to_other_users
+          - canaveral_container::registry::tests::project_staging_quota_covers_held_archives_and_releases_on_drop
+  - capabilities:
+      - registry-operation:RegistryCredentials.bearer_login
+      - registry-operation:PulledImage.project
+      - registry-limit:concurrent
+      - registry-error:Authentication
+      - registry-error:Busy
+      - feature:registry-project-access-before-cache
+      - feature:registry-no-cross-origin-credentials
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::registry::tests::project_credentials_are_scoped_and_never_follow_a_cross_origin_redirect
+          - canaveral_container::registry::tests::foreign_challenge_is_ignored_and_login_stays_at_exact_token_url
+  - capabilities:
+      - registry-error:Redirect
+      - registry-error:Transport
+      - feature:registry-production-https-only
+      - feature:registry-trust-ignores-certificate-environment
+      - feature:registry-filtered-dns-and-address-policy
+      - registry-operation:RegistryClient.with_private_addresses
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::registry::tests::production_transport_refuses_http_and_redirect_bounds_apply
+          - canaveral_container::registry::tests::system_trust_ignores_certificate_environment_overrides
+          - canaveral_container::registry::tests::rejects_internal_literal_before_connecting
+          - canaveral_container::registry::network::tests::address_policy_keeps_only_public_or_exact_operator_private_answers
+          - canaveral_container::registry::network::tests::connector_resolver_filters_localhost_answers
+  - capabilities:
+      - registry-error:Timeout
+      - registry-limit:timeout
+    checks:
+      - job: core/container
+        tests: [canaveral_container::registry::tests::waits_for_complete_body_and_times_out_a_slow_or_endless_registry]
+  - capabilities:
+      - registry-operation:Runtime.create_with_registry_images
+      - container-refusal:ImageNotPrepared
+      - feature:registry-import-follows-durable-create-intent
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::verified_project_images_are_required_and_effect_follows_durable_intent]
+  - capabilities:
+      - feature:registry-https-trust-and-native-containerd-start
+      - registry-operation:RegistryClient.native_fixture
+      - feature:registry-native-tar-ambiguity-refusal
+    checks:
+      - job: core/container-native
+        tests: [containerd_native::https_registry_pull_and_replica_start]
   - capabilities:
       - container-outcome:Failed
       - container-error:NoEffect
@@ -2626,12 +2734,21 @@ coverage:
   - capabilities:
       - container-error:ImageUnpackBudget
       - feature:container-enforces-unpacked-image-budget
+      - feature:registry-unambiguous-pax-and-gnu-tar
     checks:
       - job: core/container
         tests:
           - canaveral_container::unpack::tests::verifies_each_layer_and_caps_the_combined_expanded_archive
           - canaveral_container::unpack::tests::rejects_metadata_that_can_expand_beyond_the_tar_header
           - canaveral_container::unpack::tests::hardlink_accounts_for_a_possible_overlay_copy_up
+          - canaveral_container::unpack::tests::timezone_aliases_do_not_charge_the_base_image_per_alias
+          - canaveral_container::unpack::tests::ambiguous_destination_invalidates_hardlink_provenance
+          - canaveral_container::unpack::tests::unpack_diagnostic_keeps_code_and_escapes_bounded_entry
+          - canaveral_container::unpack::tests::refuses_ambiguous_regular_name_ending_in_slash
+          - canaveral_container::unpack::tests::refuses_entry_after_tar_end_marker
+          - canaveral_container::unpack::tests::accepts_local_pax_mtime_for_regular_file
+          - canaveral_container::unpack::tests::pax_and_gnu_metadata_are_bounded_and_apply_to_one_entry
+          - canaveral_container::unpack::tests::refuses_ambiguous_format_encoding_and_checksum
   - capabilities:
       - container-error:EngineRejected
       - feature:containerd-rollback-rejected-task-creation
@@ -2643,9 +2760,12 @@ coverage:
         tests: [containerd_native::pinned_containerd_replica_lifecycle]
   - capabilities:
       - feature:containerd-x86-64-fork
+      - feature:containerd-x86-64-legacy-syscall-parity
     checks:
       - job: core/container
-        tests: [canaveral_container::oci::tests::x86_fork_uses_current_profile_and_keeps_previous_ownership]
+        tests:
+          - canaveral_container::oci::tests::x86_fork_uses_current_profile_and_keeps_previous_ownership
+          - canaveral_container::oci::tests::x86_aliases_follow_the_unfiltered_generic_allowlist
       - job: core/container-native
         tests: [containerd_native::pinned_containerd_replica_lifecycle]
 

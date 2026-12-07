@@ -5,16 +5,17 @@ edition.workspace = true
 license = "MIT"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-ring = "0.17"
 flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots"] }
+ring = "0.17"
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
-uuid = { workspace = true, features = ["v4"] }
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 http-body-util = "0.1"
@@ -29,5 +30,14 @@ path = "tests/containerd_native.rs"
 harness = false
 required-features = ["native-fixture"]
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
 [features]
 native-fixture = []
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

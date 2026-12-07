@@ -196,7 +196,19 @@
             "sched_setaffinity",
             "unlink",
             "unlinkat",
-            "fork"
+            "creat",
+            "epoll_create",
+            "eventfd",
+            "getdents",
+            "getpgrp",
+            "lstat",
+            "open",
+            "pause",
+            "pipe",
+            "rename",
+            "time",
+            "fork",
+            "vfork"
           ]
         },
         {

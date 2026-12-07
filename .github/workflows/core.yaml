@@ -244,7 +244,8 @@ jobs:
         with:
           node-version: '24.11.0'
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
-      - run: |
+      - name: Pull from an HTTPS registry and qualify native container execution
+        run: |
           source script/core/container-fixture.sh
           cargo test -p canaveral-container --features native-fixture --test containerd_native --locked
           check_container_fixture_cleanup

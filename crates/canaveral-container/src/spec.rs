@@ -128,9 +128,9 @@ impl TryFrom<String> for ImageDigest {
         if value.starts_with('-')
             || value.len() > 384
             || !valid_hash(digest)
-            || !registry.contains('.')
+            || !crate::registry::valid_registry(registry)
             || components.clone().next().is_none()
-            || repository.split('/').any(|part| {
+            || components.any(|part| {
                 part.is_empty()
                     || part == "."
                     || part == ".."
