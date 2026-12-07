@@ -703,6 +703,16 @@ pub(super) mod tests {
         queue.acknowledge_terminal(report).unwrap();
         assert!(!queue.retirement_confirmed(&intent, &[]));
         std::fs::remove_dir(&marker).unwrap();
+        // A receipt from another generation of the same work is not this
+        // execution's terminal result.
+        let receipt_path = queue.path(dispatch.work, "receipt");
+        let original = std::fs::read(&receipt_path).unwrap();
+        let mut stale: Receipt = load(&receipt_path).unwrap().unwrap();
+        stale.generation = Uuid::new_v4();
+        save(&receipt_path, &stale, true).unwrap();
+        queue.acknowledge_terminal(report).unwrap();
+        assert!(!queue.retirement_confirmed(&intent, &[]));
+        private_file::write_durable(&receipt_path, &original, true).unwrap();
         queue.acknowledge_terminal(report).unwrap();
         let reopened = Queue::open_with_clock(queue.root.clone(), subject, None).unwrap();
         assert!(reopened.retirement_confirmed(&intent, &[]));
@@ -732,6 +742,20 @@ pub(super) mod tests {
         .unwrap();
         assert!(reopened.queued_intents().unwrap().is_empty());
         assert!(!ack.exists());
+        // A cut whose cleanup is not done stays, with its acknowledgement,
+        // even when no intent remains.
+        save(&path, &recovery::Cut::<u8>::new(intent.generation), false).unwrap();
+        save(
+            &ack,
+            &TerminalAck {
+                work: dispatch.work,
+                generation: intent.generation,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(reopened.queued_intents().unwrap().is_empty());
+        assert!(path.exists() && ack.exists());
     }
 
     #[test]

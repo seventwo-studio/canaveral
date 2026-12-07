@@ -953,6 +953,26 @@ fn committed_terminal_report_retires_only_the_exact_container_admission() {
             remote(&mut tx, CONTROL, report(HOST_KEY, 3, terminal)),
             Applied::Empty
         );
+        // A replay of the exact committed terminal report still retires an
+        // admission the first report left in place, such as one committed
+        // by a release that did not retire on report.
+        let mut ledger = crate::lease::lease_ledger(&tx, id).unwrap().unwrap();
+        ledger.retired = false;
+        tx.put(
+            RecordKey::LeaseAdmission(id),
+            Record::LeaseLedger(Box::new(ledger)),
+        )
+        .unwrap();
+        assert_eq!(crate::lease_admission(&tx, id).unwrap(), Some(admission));
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(HOST_KEY, 3, terminal)),
+            Applied::Empty
+        );
+        assert_eq!(crate::lease_admission(&tx, id).unwrap(), None);
+        assert_eq!(
+            crate::retired_container_execution(&tx, work).unwrap(),
+            Some(id)
+        );
     }
 }
 
