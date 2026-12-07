@@ -121,6 +121,17 @@ impl Grant {
     }
 }
 
+fn store_unavailable(operation: &'static str, error: impl std::fmt::Debug) -> Failure {
+    tracing::warn!(
+        request = "authorize",
+        path = "placement_v1/authorize",
+        operation,
+        ?error,
+        "first-placement authority unavailable"
+    );
+    Failure::Api(ErrorCode::Unavailable)
+}
+
 pub(super) async fn issue(
     store: &Arc<SqliteStore>,
     checkpoint: &Checkpoint,
@@ -130,12 +141,11 @@ pub(super) async fn issue(
     claim: Claim,
 ) -> Result<Grant, Failure> {
     claim.validate(subject)?;
-    let unavailable = |_| Failure::Api(ErrorCode::Unavailable);
     let roster = roster_from_verified_checkpoint(checkpoint).ok_or_else(crypto_error)?;
     let authority = store
         .leader_command_authority()
         .await
-        .map_err(unavailable)?;
+        .map_err(|error| store_unavailable("leader_command_authority", error))?;
     if roster.keys.len() != 1
         || !roster.keys.contains_key(&authority.leader.node_id)
         || claim.heartbeat.policy != roster.policy(LeaseDuration(LEASE_DURATION_NS))
@@ -154,7 +164,7 @@ pub(super) async fn issue(
             },
         })
         .await
-        .map_err(unavailable)?
+        .map_err(|error| store_unavailable("read_lease_admission", error))?
         .map_err(Failure::Api)?;
     let View::LeaseAdmission(existing) = response.value else {
         return Err(crypto_error());
@@ -168,7 +178,7 @@ pub(super) async fn issue(
         let barrier = store
             .leader_barrier()
             .await
-            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+            .map_err(|error| store_unavailable("leader_barrier", error))?;
         if barrier.leader != authority.leader || barrier.through.term != authority.term {
             return Err(Failure::Api(ErrorCode::Unavailable));
         }
@@ -181,8 +191,8 @@ pub(super) async fn issue(
             roster: position(roster.id),
             voter_keys_digest: claim.heartbeat.policy.voter_keys_digest,
         };
-        let receipt = store
-            .propose_leader_command(
+        let (_, receipt) = store
+            .propose_leader_command_with_guard(
                 authority,
                 Command::V2(CommandV2 {
                     actor: Actor::Internal,
@@ -191,13 +201,25 @@ pub(super) async fn issue(
                     if_match: None,
                     mutation: Mutation::AdmitProtectedExecution { admission },
                 }),
+                (),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(|error| store_unavailable("propose_lease_admission", error))?;
         match receipt.outcome {
             Outcome::V1(Applied::Empty) => admission,
+            Outcome::V1(Applied::Rejected(ErrorCode::Unavailable)) => {
+                return Err(store_unavailable(
+                    "apply_lease_admission",
+                    ErrorCode::Unavailable,
+                ));
+            }
             Outcome::V1(Applied::Rejected(code)) => return Err(Failure::Api(code)),
-            _ => return Err(Failure::Api(ErrorCode::Unavailable)),
+            _ => {
+                return Err(store_unavailable(
+                    "apply_lease_admission",
+                    "unexpected outcome",
+                ))
+            }
         }
     };
     // Both initial and continuing horizons use the store's issuer obligation.
@@ -212,13 +234,28 @@ pub(super) async fn issue(
         lane,
     )
     .await
-    .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
-    let Reply::Renewal {
-        envelope,
-        signature,
-    } = reply
-    else {
-        return Err(Failure::Api(ErrorCode::Unavailable));
+    .map_err(|error| store_unavailable("issue_initial_renewal", error))?;
+    let (envelope, signature) = match reply {
+        Reply::Renewal {
+            envelope,
+            signature,
+        } => (envelope, signature),
+        Reply::RenewalRefused {
+            reason,
+            not_submitted,
+            ..
+        } => {
+            return Err(store_unavailable(
+                "issue_initial_renewal",
+                (reason, not_submitted),
+            ));
+        }
+        _ => {
+            return Err(store_unavailable(
+                "issue_initial_renewal",
+                "unexpected reply",
+            ))
+        }
     };
     Ok(Grant {
         nonce: claim.nonce,

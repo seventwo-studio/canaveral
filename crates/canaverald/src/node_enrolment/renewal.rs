@@ -409,10 +409,14 @@ pub(super) async fn grant(
     let mut pinned = Arc::clone(&lane.serial).lock_owned().await;
     let roster =
         roster_from_verified_checkpoint(checkpoint).ok_or(Refused::RenewalMembershipChanged)?;
-    let authority = store
-        .leader_command_authority()
-        .await
-        .map_err(|_| Refused::Unavailable)?;
+    let authority = store.leader_command_authority().await.map_err(|error| {
+        tracing::debug!(
+            operation = "leader_command_authority",
+            ?error,
+            "renewal store operation failed"
+        );
+        Refused::Unavailable
+    })?;
     if attempt.term != authority.term {
         return Err(Refused::Unavailable);
     }
@@ -425,7 +429,14 @@ pub(super) async fn grant(
             },
         })
         .await
-        .map_err(|_| Refused::Unavailable)?
+        .map_err(|error| {
+            tracing::debug!(
+                operation = "read_lease_admission",
+                ?error,
+                "renewal store operation failed"
+            );
+            Refused::Unavailable
+        })?
         .map_err(|_| Refused::NotAdmitted)?;
     let View::LeaseAdmission(Some(admission)) = stored.value else {
         return Err(Refused::NotAdmitted);
@@ -447,7 +458,14 @@ pub(super) async fn grant(
         store
             .pin_renewal_roster(authority.membership)
             .await
-            .map_err(signing_error)?;
+            .map_err(|error| {
+                tracing::debug!(
+                    operation = "pin_renewal_roster",
+                    ?error,
+                    "renewal store operation failed"
+                );
+                signing_error(error)
+            })?;
         *pinned = Some(authority.membership);
     }
     // The writer reuses a retained exact confirmation in this term. On a
@@ -471,7 +489,14 @@ pub(super) async fn grant(
                 leader: None,
             });
         }
-        Err(LeaderCommandError::Unavailable) => return Err(Refused::Unavailable),
+        Err(error @ LeaderCommandError::Unavailable) => {
+            tracing::debug!(
+                operation = "propose_renewal",
+                ?error,
+                "renewal store operation failed"
+            );
+            return Err(Refused::Unavailable);
+        }
     };
     if let Outcome::V1(Applied::Rejected(code)) = receipt.outcome {
         return Err(match code {
@@ -508,7 +533,14 @@ pub(super) async fn grant(
             },
         )
         .await
-        .map_err(signing_error)?
+        .map_err(|error| {
+            tracing::warn!(
+                operation = "sign_renewal",
+                ?error,
+                "renewal store operation failed"
+            );
+            signing_error(error)
+        })?
 }
 
 fn signing_error(error: RenewalError) -> Refused {

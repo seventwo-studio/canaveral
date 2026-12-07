@@ -1080,6 +1080,7 @@ coverage:
       - feature:retained-renewal-confirmation-recovery-and-pruning
       - renewal-op:renewal_cutoff
       - renewal-error:Unavailable
+      - renewal-error:SigningLaneTimeout
       - renewal-error:ClockUnavailable
       - renewal-error:ConfirmationUnavailable
       - feature:renewal-quorum-commit-provenance
