@@ -40,6 +40,14 @@ struct Receipt {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalAck {
+    work: PermanentWork,
+    generation: Uuid,
+}
+
+#[cfg(any(target_os = "linux", test))]
 const RENEWAL_RECORDING_FAILED: &str = "host_executor_renewal_recording_failed";
 
 #[cfg(any(target_os = "linux", test))]
@@ -155,7 +163,6 @@ impl Queue {
         save(&self.path(dispatch.work, "intent"), &intent, false)
     }
 
-    #[cfg(target_os = "linux")]
     fn refuse(&self, intent: &Intent, condition: &str) -> Result<(), Failure> {
         let work = intent.dispatch.work;
         save(
@@ -185,6 +192,17 @@ impl Queue {
                 }
             };
             let name = row.file_name();
+            if let Some(permit) = name.to_str().and_then(|name| {
+                name.strip_suffix("-execution.json")
+                    .or_else(|| name.strip_suffix("-terminal-ack.json"))?
+                    .parse::<u64>()
+                    .ok()
+            }) {
+                if let Err(error) = self.prune_completed_orphan(permit) {
+                    tracing::debug!(condition = "host_executor_prune_deferred", permit, %error);
+                }
+                continue;
+            }
             let Some(permit) = name
                 .to_str()
                 .and_then(|name| name.strip_suffix("-intent.json"))
@@ -210,6 +228,38 @@ impl Queue {
         }
         intents.sort_unstable_by_key(|intent| intent.dispatch.work.permit.id);
         Ok(intents)
+    }
+
+    fn prune_completed_orphan(&self, permit: u64) -> Result<(), Failure> {
+        if !self
+            .root
+            .join(format!("{permit}-intent.json"))
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        let cut = self.root.join(format!("{permit}-execution.json"));
+        // A prune removes the intent only after checking retirement and
+        // removing sidecars. Keep the done cut until the final unlink.
+        if load::<recovery::Cut<serde_json::Value>>(&cut)?.is_none_or(|cut| cut.done) {
+            for path in [self.root.join(format!("{permit}-terminal-ack.json")), cut] {
+                private_file::remove_durable(&path)
+                    .map_err(|_| local("host_executor_prune_failed"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn retirement_confirmed(&self, intent: &Intent, fenced: &[Uuid]) -> bool {
+        fenced.contains(&intent.generation)
+            || load::<TerminalAck>(&self.path(intent.dispatch.work, "terminal-ack")).is_ok_and(
+                |ack| {
+                    ack.is_some_and(|ack| {
+                        ack.work == intent.dispatch.work && ack.generation == intent.generation
+                    })
+                },
+            )
     }
 
     fn prune_retired_sidecars(&self, intent: &Intent) -> Result<(), Failure> {
@@ -435,6 +485,53 @@ fn refused() -> RemoteResult {
 
 #[cfg(any(target_os = "linux", test))]
 impl placement::Executor for Queue {
+    fn acknowledge_terminal(&self, progress: RemoteProgress) -> Result<(), Failure> {
+        if !matches!(
+            progress.result,
+            RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent
+        ) {
+            return Ok(());
+        }
+        let work = progress.work;
+        let intent = load::<Intent>(&self.path(work, "intent"));
+        let receipt = load::<Receipt>(&self.path(work, "receipt"));
+        if intent.is_err() || receipt.is_err() {
+            tracing::warn!(
+                condition = "host_executor_queue_row_invalid",
+                permit = work.permit.id,
+                "cannot match a committed terminal report to the local queue"
+            );
+            return Ok(());
+        }
+        let (Ok(Some(intent)), Ok(Some(receipt))) = (intent, receipt) else {
+            return Ok(());
+        };
+        if intent.dispatch.work != work
+            || receipt.work != work
+            || receipt.generation != intent.generation
+            || receipt.result != progress.result
+        {
+            return Ok(());
+        }
+        let ack = self.path(work, "terminal-ack");
+        if ack.symlink_metadata().is_ok_and(|entry| !entry.is_file()) {
+            tracing::warn!(
+                condition = "host_executor_queue_row_invalid",
+                permit = work.permit.id,
+                "terminal acknowledgement path is not a regular file"
+            );
+            return Ok(());
+        }
+        save(
+            &ack,
+            &TerminalAck {
+                work,
+                generation: intent.generation,
+            },
+            true,
+        )
+    }
+
     fn start<'a>(
         &'a self,
         dispatch: &'a RemoteDispatch,
@@ -517,6 +614,8 @@ mod endpoints;
 mod liveness;
 #[cfg(any(target_os = "linux", test))]
 mod probes;
+#[cfg(any(target_os = "linux", test))]
+mod recovery;
 
 #[cfg(target_os = "linux")]
 mod worker;
@@ -564,6 +663,75 @@ pub(super) mod tests {
             .unwrap();
         assert!(!private.exists() && !receipt.exists());
         assert!(reopened.intent(&dispatch).unwrap().is_none());
+    }
+
+    #[test]
+    fn acknowledged_prelaunch_refusal_prunes_without_a_lease_record() {
+        let (subject, dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(directory.path().join("queue"), subject, None).unwrap();
+        queue.enqueue(&dispatch).unwrap();
+        let intent = queue.intent(&dispatch).unwrap().unwrap();
+        queue
+            .refuse(&intent, "host_executor_first_placement_refused")
+            .unwrap();
+        let cut = recovery::Cut::<u8> {
+            done: true,
+            ..recovery::Cut::new(intent.generation)
+        };
+        let path = queue.path(dispatch.work, "execution");
+        save(&path, &cut, false).unwrap();
+        let mut report = RemoteProgress {
+            work: dispatch.work,
+            sequence: 3,
+            result: refused(),
+        };
+        let mut wrong = report;
+        wrong.work.permit.reservation_revision = Some(99);
+        queue.acknowledge_terminal(wrong).unwrap();
+        assert!(!queue.retirement_confirmed(&intent, &[]));
+        assert!(queue.retirement_confirmed(&intent, &[intent.generation]));
+        report.result = RemoteResult::Exited {
+            container: 0,
+            exit_status: 0,
+        };
+        queue.acknowledge_terminal(report).unwrap();
+        assert!(!queue.retirement_confirmed(&intent, &[]));
+        report.result = refused();
+        let marker = queue.path(dispatch.work, "terminal-ack");
+        std::fs::create_dir(&marker).unwrap();
+        queue.acknowledge_terminal(report).unwrap();
+        assert!(!queue.retirement_confirmed(&intent, &[]));
+        std::fs::remove_dir(&marker).unwrap();
+        queue.acknowledge_terminal(report).unwrap();
+        let reopened = Queue::open_with_clock(queue.root.clone(), subject, None).unwrap();
+        assert!(reopened.retirement_confirmed(&intent, &[]));
+        let mut other = intent.clone();
+        other.generation = Uuid::new_v4();
+        assert!(!reopened.retirement_confirmed(&other, &[intent.generation]));
+        // Simulate a crash after the intent was durably removed.
+        reopened.prune_retired_sidecars(&intent).unwrap();
+        reopened
+            .remove_execution_rows(&intent, &["intent"])
+            .unwrap();
+        assert!(path.exists());
+        assert!(reopened.queued_intents().unwrap().is_empty());
+        assert!(!path.exists());
+        assert!(!reopened.retirement_confirmed(&intent, &[]));
+        // A report acknowledgement already in flight can finish after the
+        // reaper removes the cut. This sidecar is also safe to remove.
+        let ack = reopened.path(intent.dispatch.work, "terminal-ack");
+        save(
+            &ack,
+            &TerminalAck {
+                work: dispatch.work,
+                generation: intent.generation,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(reopened.queued_intents().unwrap().is_empty());
+        assert!(!ack.exists());
     }
 
     #[test]
@@ -854,6 +1022,15 @@ pub(super) mod tests {
         // Absence needs no live clock, unlike a running receipt.
         assert_eq!(queue.result(&dispatch, None), RemoteResult::Absent);
         assert_eq!(queue.observe(&dispatch).await, RemoteResult::Absent);
+        // A committed absence report confirms retirement for pruning.
+        let report = RemoteProgress {
+            work: dispatch.work,
+            sequence: 4,
+            result: RemoteResult::Absent,
+        };
+        assert!(!queue.retirement_confirmed(&intent, &[]));
+        placement::Executor::acknowledge_terminal(&queue, report).unwrap();
+        assert!(queue.retirement_confirmed(&intent, &[]));
         receipt.generation = Uuid::from_u128(77);
         save(&path, &receipt, true).unwrap();
         assert_eq!(queue.result(&dispatch, None), RemoteResult::Unknown);

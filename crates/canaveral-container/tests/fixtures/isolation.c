@@ -8,15 +8,50 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int denied(int result) {
-    return result == -1 && errno == EPERM;
+static int denied(long result) {
+    return result == -1 && errno == ENOSYS;
+}
+
+static int data_path(void) {
+    char body[] = "nginx data path";
+    const char path[] = "/tmp/data-path";
+    int file = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (file < 0 || unlink(path) != 0) return 23;
+    struct iovec tail = {.iov_base = body + 1, .iov_len = sizeof(body) - 1};
+    // Keep the new kernel interface denied so libc can use positional I/O.
+    if (!denied(syscall(SYS_pwritev2, file, &tail, 1, 1L, 0L, 0))) return 24;
+    if (pwrite(file, body, 1, 0) != 1) return 25;
+    if (pwritev2(file, &tail, 1, 1, 0) != (ssize_t)tail.iov_len) return 26;
+    if (pwritev(file, &tail, 1, 1) != (ssize_t)tail.iov_len) return 27;
+    char positioned[sizeof(body)];
+    struct iovec read_back = {.iov_base = positioned, .iov_len = sizeof(positioned)};
+    if (!denied(syscall(SYS_preadv2, file, &read_back, 1, 0L, 0L, 0))) return 28;
+    if (preadv2(file, &read_back, 1, 0, 0) != (ssize_t)sizeof(positioned)
+        || memcmp(positioned, body, sizeof(body)) != 0) return 29;
+    memset(positioned, 0, sizeof(positioned));
+    if (preadv(file, &read_back, 1, 0) != (ssize_t)sizeof(positioned)
+        || memcmp(positioned, body, sizeof(body)) != 0) return 30;
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) return 31;
+    off_t offset = 0;
+    if (sendfile(sockets[0], file, &offset, sizeof(body)) != (ssize_t)sizeof(body)
+        || offset != (off_t)sizeof(body)) return 32;
+    char received[sizeof(body)];
+    if (recv(sockets[1], received, sizeof(received), MSG_WAITALL) != (ssize_t)sizeof(received)
+        || memcmp(received, body, sizeof(body)) != 0) return 33;
+    close(sockets[0]);
+    close(sockets[1]);
+    close(file);
+    return 0;
 }
 
 static int pids_limited(void) {
@@ -82,6 +117,9 @@ static int baseline(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--baseline") == 0) return baseline();
+    int data_path_status = data_path();
+    if (data_path_status != 0) return data_path_status;
+    if (!denied(syscall(SYS_clone3, NULL, 0))) return 34;
 #if defined(__x86_64__)
     pid_t child = (pid_t)syscall(SYS_fork);
     if (child == 0) _exit(0);

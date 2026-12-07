@@ -95,6 +95,10 @@ pub(crate) trait Executor: Send + Sync {
         &'a self,
         dispatch: &'a RemoteDispatch,
     ) -> std::pin::Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>>;
+
+    fn acknowledge_terminal(&self, _progress: RemoteProgress) -> Result<(), Failure> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -218,7 +222,12 @@ impl Member {
         let subject = self.journal.subject;
         if let Some(Stage::Report { progress }) = self.journal.active {
             match send_report(subject, progress, probe, exchange).await {
-                Ok(()) => self.forget_observation(progress.work)?,
+                Ok(()) => {
+                    if let Some(executor) = executor {
+                        acknowledge_terminal(executor, progress)?;
+                    }
+                    self.forget_observation(progress.work)?;
+                }
                 Err(Failure::Api(code)) if definitive_report_refusal(code) => {
                     log_report_refusal(progress, code);
                     self.after = None;
@@ -298,6 +307,9 @@ impl Member {
             progress.map(|progress| progress.result),
             Some(RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent)
         ) {
+            if let (Some(executor), Some(progress)) = (executor, progress) {
+                acknowledge_terminal(executor, progress)?;
+            }
             return Ok(());
         }
         let start = match self.journal.active {
@@ -398,6 +410,16 @@ impl Member {
         })?;
         Ok(())
     }
+}
+
+fn acknowledge_terminal(executor: &dyn Executor, progress: RemoteProgress) -> Result<(), Failure> {
+    if matches!(
+        progress.result,
+        RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent
+    ) {
+        executor.acknowledge_terminal(progress)?;
+    }
+    Ok(())
 }
 
 fn definitive_report_refusal(code: ErrorCode) -> bool {
@@ -526,12 +548,14 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         future::ready,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     struct FakeExecutor {
         starts: AtomicUsize,
         observes: AtomicUsize,
+        acknowledgements: AtomicUsize,
+        fail_acknowledgement: AtomicBool,
         observation: RemoteResult,
     }
 
@@ -540,12 +564,22 @@ mod tests {
             Self {
                 starts: 0.into(),
                 observes: 0.into(),
+                acknowledgements: 0.into(),
+                fail_acknowledgement: false.into(),
                 observation,
             }
         }
     }
 
     impl Executor for FakeExecutor {
+        fn acknowledge_terminal(&self, _: RemoteProgress) -> Result<(), Failure> {
+            if self.fail_acknowledgement.swap(false, Ordering::SeqCst) {
+                return Err(local("simulated acknowledgement write failure"));
+            }
+            self.acknowledgements.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
         fn start<'a>(
             &'a self,
             _: &'a RemoteDispatch,
@@ -569,6 +603,75 @@ mod tests {
             node_id: Uuid::from_u128(2),
             incarnation: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_cleanup_acknowledgement_requires_exact_committed_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let progress = RemoteProgress {
+            work: dispatch().work,
+            sequence: 3,
+            result: RemoteResult::Refused {
+                reason: RemoteRefusal::ExecutorRefused,
+            },
+        };
+        let executor = FakeExecutor::new(RemoteResult::Unknown);
+        let (probe, _unused) = mesh::probe_channel();
+        member
+            .set(Journal {
+                active: Some(Stage::Report { progress }),
+                ..member.journal
+            })
+            .unwrap();
+        let mut exchange = |request, _| {
+            let Request::Report { nonce, progress } = request else {
+                panic!("expected report")
+            };
+            ready(Ok(Reply::Reported {
+                nonce,
+                recipient: subject,
+                progress: RemoteProgress {
+                    sequence: progress.sequence + 1,
+                    ..progress
+                },
+            }))
+        };
+        assert!(member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .is_err());
+        assert_eq!(executor.acknowledgements.load(Ordering::SeqCst), 0);
+        let mut exchange = |request, _| {
+            let Request::Report {
+                nonce,
+                progress: submitted,
+            } = request
+            else {
+                panic!("expected retried report")
+            };
+            assert_eq!(submitted, progress);
+            ready(Ok(Reply::Reported {
+                nonce,
+                recipient: subject,
+                progress,
+            }))
+        };
+        executor.fail_acknowledgement.store(true, Ordering::SeqCst);
+        assert!(member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .is_err());
+        drop(member);
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        assert!(matches!(member.journal.active, Some(Stage::Report { .. })));
+        member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(executor.acknowledgements.load(Ordering::SeqCst), 1);
+        assert!(member.journal.active.is_none());
     }
 
     fn control() -> NodeActor {

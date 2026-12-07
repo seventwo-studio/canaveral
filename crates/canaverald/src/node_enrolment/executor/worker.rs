@@ -1,4 +1,4 @@
-use super::{endpoints, liveness, *};
+use super::{endpoints, liveness, recovery, *};
 use canaveral_container::{self as containers, registry, ContainerRuntime};
 use canaveral_network as network;
 use canaveral_supervisor::{self as ss, renewal as wire};
@@ -88,35 +88,7 @@ impl registry::RegistryCredentials for Anonymous {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cut {
-    generation: Uuid,
-    attachment: Option<network::AttachmentHandle>,
-    attach_issued: bool,
-    may_have_started: bool,
-    start_confirmed: bool,
-    #[serde(default)]
-    natural_exit: Option<(u16, u32)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    refusal: Option<String>,
-    done: bool,
-}
-
-impl Cut {
-    fn new(generation: Uuid) -> Self {
-        Self {
-            generation,
-            attachment: None,
-            attach_issued: false,
-            may_have_started: false,
-            start_confirmed: false,
-            natural_exit: None,
-            refusal: None,
-            done: false,
-        }
-    }
-}
+type Cut = recovery::Cut<network::AttachmentHandle>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,8 +166,6 @@ impl Networks {
         Ok(())
     }
 }
-
-const ACTIVE_EXECUTIONS: usize = 8;
 
 pub(super) fn container_floors() -> containers::AuthorityFloors {
     containers::AuthorityFloors::new(
@@ -374,6 +344,8 @@ struct Reaper {
     next: Option<std::time::Instant>,
     after: u64,
     query: Option<std::thread::JoinHandle<Result<Vec<Uuid>, Failure>>>,
+    recovery_after: u64,
+    recovery: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Host {
@@ -389,7 +361,7 @@ impl Host {
                 }
                 next_scan = std::time::Instant::now() + Duration::from_millis(250);
             }
-            if stopping && jobs.is_empty() && reaper.query.is_none() {
+            if stopping && jobs.is_empty() && reaper.query.is_none() && reaper.recovery.is_none() {
                 return Ok(());
             }
             // Native network effects retain their synchronous serialized
@@ -419,6 +391,19 @@ impl Host {
                 tracing::error!("host executor thread failed");
             }
         }
+        if reaper
+            .recovery
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+            && reaper
+                .recovery
+                .take()
+                .expect("finished recovery")
+                .join()
+                .is_err()
+        {
+            tracing::error!("host executor recovery thread failed");
+        }
         let retired = if reaper
             .query
             .as_ref()
@@ -437,10 +422,12 @@ impl Host {
         let mut queued = Vec::new();
         let mut held = BTreeSet::new();
         let mut done = Vec::new();
+        let mut recovery = Vec::new();
         for intent in self.queue.queued_intents()? {
             let permit = intent.dispatch.work.permit.id;
             let work = intent.dispatch.work;
-            if jobs.contains_key(&work.permit.id) {
+            if jobs.contains_key(&permit) {
+                held.insert(intent.dispatch.assignment_id);
                 continue;
             }
             let cut_file = self.queue.path(work, "execution");
@@ -461,38 +448,23 @@ impl Host {
                 }
             };
             if cut.done {
-                if cut.may_have_started
-                    && !cut.start_confirmed
-                    && cut.refusal.is_none()
-                    && !retired.contains(&intent.generation)
-                {
+                if cut.uncertain_start() && !retired.contains(&intent.generation) {
                     let assignment = intent.generation.try_into().map_err(engine_unavailable)?;
-                    if !self
-                        .networks()?
-                        .floors
-                        .fenced_assignments
-                        .contains(&assignment)
-                    {
+                    if !self.network.try_lock().is_ok_and(|network| {
+                        network.floors.fenced_assignments.contains(&assignment)
+                    }) {
                         held.insert(intent.dispatch.assignment_id);
                     }
                 }
                 done.push(intent);
                 continue;
             }
-            let assignment = intent.dispatch.assignment_id;
-            let uncertain_start =
-                cut.may_have_started && !cut.start_confirmed && cut.refusal.is_none();
-            if let Err(error) = self.clone().run_intent(intent, cut_file.clone(), Some(cut)) {
-                held.insert(assignment);
-                tracing::warn!(condition = "host_executor_execution_held", %error, "container recovery held");
-            } else if uncertain_start
-                && !load::<Cut>(&cut_file)
-                    .is_ok_and(|cut| cut.is_some_and(|cut| cut.done && cut.refusal.is_some()))
-            {
-                held.insert(assignment);
+            held.insert(intent.dispatch.assignment_id);
+            if reaper.recovery.is_none() {
+                recovery.push((intent, cut_file, cut));
             }
         }
-        if !retired.is_empty() {
+        if !done.is_empty() {
             if let Err(error) = self.reap_finished(&done, &retired) {
                 tracing::debug!(condition = "host_executor_prune_deferred", %error, "finished execution pruning deferred");
             }
@@ -526,12 +498,9 @@ impl Host {
         }
         // A held execution prevents another start of its slot.
         for (intent, cut_file) in queued {
-            if jobs.len() >= ACTIVE_EXECUTIONS || held.contains(&intent.dispatch.assignment_id) {
-                let condition = if jobs.len() >= ACTIVE_EXECUTIONS {
-                    "host_executor_execution_capacity"
-                } else {
-                    "host_executor_slot_held"
-                };
+            if let Some(condition) =
+                recovery::dispatch_refusal(jobs.len(), &held, intent.dispatch.assignment_id)
+            {
                 let mut cut = Cut::new(intent.generation);
                 cut.refusal = Some(condition.to_owned());
                 save(&cut_file, &cut, false)?;
@@ -542,6 +511,7 @@ impl Host {
             }
             let mut host = self.clone();
             let id = intent.dispatch.work.permit.id;
+            held.insert(intent.dispatch.assignment_id);
             let job = std::thread::Builder::new().name("host-execution".into()).spawn(move || {
                 if let Err(error) = host.run_intent(intent.clone(), cut_file.clone(), None) {
                     if cut_file.symlink_metadata().is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
@@ -557,6 +527,22 @@ impl Host {
                 }
             }).map_err(engine_unavailable)?;
             jobs.insert(id, job);
+        }
+        if !recovery.is_empty() {
+            let index = recovery.partition_point(|(intent, _, _)| {
+                intent.dispatch.work.permit.id <= reaper.recovery_after
+            });
+            let (intent, cut_file, cut) = recovery.swap_remove(index % recovery.len());
+            let permit = intent.dispatch.work.permit.id;
+            reaper.recovery_after = permit;
+            let mut host = self.clone();
+            reaper.recovery = Some(std::thread::Builder::new()
+                .name("host-executor-recovery".into())
+                .spawn(move || {
+                    if let Err(error) = host.run_intent(intent, cut_file, Some(cut)) {
+                        tracing::warn!(condition = "host_executor_execution_held", permit, %error, "container recovery held");
+                    }
+                }).map_err(engine_unavailable)?);
         }
         Ok(())
     }
@@ -706,17 +692,20 @@ impl Host {
 
     fn reap_finished(&self, done: &[Intent], fenced: &[Uuid]) -> Result<(), Failure> {
         let mut completed = Vec::new();
-        for intent in done
-            .iter()
-            .filter(|intent| fenced.contains(&intent.generation))
-        {
+        for intent in done {
+            if !self.queue.retirement_confirmed(intent, fenced) {
+                continue;
+            }
             match self.queue.prune_retired_sidecars(intent) {
                 Ok(()) => completed.push(intent),
                 Err(error) => tracing::debug!(condition = "host_executor_prune_deferred",
                     permit = intent.dispatch.work.permit.id, %error, "finished execution pruning deferred"),
             }
         }
-        let mut network = self.networks()?;
+        if completed.is_empty() {
+            return Ok(());
+        }
+        let mut network = self.network.try_lock().map_err(engine_unavailable)?;
         let mut next = network.floors.fenced_assignments.clone();
         for intent in &completed {
             next.remove(&intent.generation.try_into().map_err(engine_unavailable)?);
@@ -736,7 +725,7 @@ impl Host {
         for intent in completed {
             // Preserve the done cut until its launchable queue entry is gone.
             self.queue
-                .remove_execution_rows(intent, &["intent", "execution"])?;
+                .remove_execution_rows(intent, &["intent", "terminal-ack", "execution"])?;
         }
         Ok(())
     }
@@ -1052,24 +1041,26 @@ impl Host {
             .authority
             .ok_or_else(|| local("host_executor_lease_unavailable"))?;
         let mut installed = attachment_deadline(binding.report().origin.boot, deadline.due)?;
-        cut.attach_issued = true;
-        save(cut_file, cut, true)?;
-        let network::Outcome::Attached(handle, address) = self.networks()?.execute(
-            op(7),
-            network::Command::Attach(network::AttachmentSpec {
-                network: network_id,
-                assignment,
-                attachment: intent.generation.try_into().map_err(engine_unavailable)?,
-                service: format!("svc-{}", work.object.id)
-                    .try_into()
-                    .map_err(engine_unavailable)?,
-                replica: format!("svc-{}-{}", work.object.id, work.replica)
-                    .try_into()
-                    .map_err(engine_unavailable)?,
-                egress: network::Egress::None,
-                deadline: Some(installed),
-            }),
-            Some(&namespace),
+        let attachment = network::Command::Attach(network::AttachmentSpec {
+            network: network_id,
+            assignment,
+            attachment: intent.generation.try_into().map_err(engine_unavailable)?,
+            service: format!("svc-{}", work.object.id)
+                .try_into()
+                .map_err(engine_unavailable)?,
+            replica: format!("svc-{}-{}", work.object.id, work.replica)
+                .try_into()
+                .map_err(engine_unavailable)?,
+            egress: network::Egress::None,
+            deadline: Some(installed),
+        });
+        let network::Outcome::Attached(handle, address) = cut.issue(
+            recovery::Effect::Attach,
+            |cut| save(cut_file, cut, true),
+            || {
+                self.networks()?
+                    .execute(op(7), attachment, Some(&namespace))
+            },
         )?
         else {
             return Err(local("host_executor_attachment_unconfirmed"));
@@ -1103,10 +1094,14 @@ impl Host {
         }
         let mut probes =
             super::probes::Probes::open(&self.queue, intent, probe_namespace, address)?;
-        cut.may_have_started = true;
-        save(cut_file, cut, true)?;
-        driver.set_phase(Phase::Prepared)?;
-        let started = binding.dispatch(ss::Event::Start);
+        let started = cut.issue(
+            recovery::Effect::Start,
+            |cut| save(cut_file, cut, true),
+            || {
+                driver.set_phase(Phase::Prepared)?;
+                Ok(binding.dispatch(ss::Event::Start))
+            },
+        )?;
         if started.report.inventory.state != VmState::Running {
             return Err(local("host_executor_start_unconfirmed"));
         }
@@ -1490,93 +1485,15 @@ impl Host {
         cut_file: &Path,
         cut: &mut Cut,
     ) -> Result<(), Failure> {
-        let work = intent.dispatch.work;
-        let op = |offset| NonZeroU64::new(work.permit.id * 32 + offset).expect("positive op");
-        let request = |offset| containers::Request {
+        cut.clean(&mut Cleanup {
+            host: self,
+            intent,
             execution,
-            operation: op(offset),
-        };
-        if cut.may_have_started {
-            let mut runtime = self.runtime.try_lock().map_err(engine_unavailable)?;
-            // A replay can reach this cut after stop and destroy consumed the
-            // live inventory. Their receipts are checked below.
-            let _ = runtime.fence_execution(execution);
-            if !cut.start_confirmed
-                && cut.refusal.is_none()
-                && runtime.prove_unreleased(execution).unwrap_or(false)
-            {
-                cut.refusal = Some("host_executor_interrupted_before_start".to_owned());
-                save(cut_file, cut, true)?;
-            }
-        }
-        self.networks()?.publications.remove(&intent.generation);
-        let report = if cut.may_have_started && cut.refusal.is_none() {
-            self.write_receipt(intent, Uuid::nil(), Instant(0), RemoteResult::Unknown)
-        } else {
-            self.queue.refuse(
-                intent,
-                cut.refusal
-                    .as_deref()
-                    .unwrap_or("host_executor_interrupted_before_start"),
-            )
-        };
-        if cut.attach_issued {
-            let fence = self.networks()?.execute(
-                op(8),
-                network::Command::Fence(network_id, assignment),
-                None,
-            )?;
-            if fence != network::Outcome::Fenced {
-                return Err(local("host_executor_network_fence_unconfirmed"));
-            }
-        }
-        report?;
-        let mut runtime = self.runtime.try_lock().map_err(engine_unavailable)?;
-        let stopped = runtime
-            .stop(request(3), &container_floors())
-            .map_err(engine_unavailable)?;
-        match stopped {
-            containers::Outcome::Applied(containers::Effect::Stop) => {
-                let removed = runtime
-                    .destroy(request(4), &container_floors())
-                    .map_err(engine_unavailable)?;
-                if removed != containers::Outcome::Applied(containers::Effect::Destroy) {
-                    return Err(local("host_executor_destroy_unconfirmed"));
-                }
-            }
-            containers::Outcome::Refused(containers::Refusal::StaleExecution)
-                if !cut.may_have_started => {}
-            _ => return Err(local("host_executor_stop_unconfirmed")),
-        }
-        drop(runtime);
-        let attach = match (cut.attach_issued, cut.attachment) {
-            (true, None) => self.recover_attachment(op(9), network_id, assignment)?,
-            (_, handle) => handle,
-        };
-        if let Some(handle) = attach {
-            let detached = self.networks()?.execute(
-                op(10),
-                network::Command::Detach(
-                    handle,
-                    network::DetachProof {
-                        retired: handle,
-                        evidence: op(4),
-                    },
-                ),
-                None,
-            )?;
-            if detached != network::Outcome::Detached {
-                return Err(local("host_executor_detach_unconfirmed"));
-            }
-        }
-        let namespace = private.join("netns");
-        if namespace.exists() {
-            match rustix::mount::unmount(&namespace, rustix::mount::UnmountFlags::empty()) {
-                Ok(()) | Err(rustix::io::Errno::INVAL) => {}
-                Err(error) => return Err(engine_unavailable(error)),
-            }
-            private_file::remove_durable(&namespace).map_err(engine_unavailable)?;
-        }
+            network_id,
+            assignment,
+            private,
+            cut_file,
+        })?;
         if let Some((container, exit_status)) = cut.natural_exit {
             self.write_receipt(
                 intent,
@@ -1599,7 +1516,7 @@ impl Host {
         Ok(())
     }
     fn recover_attachment(
-        &mut self,
+        &self,
         operation: NonZeroU64,
         network_id: network::Network,
         assignment: network::AssignmentId,
@@ -1620,6 +1537,136 @@ impl Host {
             .iter()
             .find(|endpoint| endpoint.spec.assignment == assignment)
             .map(|endpoint| endpoint.handle))
+    }
+}
+
+struct Cleanup<'a> {
+    host: &'a Host,
+    intent: &'a Intent,
+    execution: containers::Execution,
+    network_id: network::Network,
+    assignment: network::AssignmentId,
+    private: &'a Path,
+    cut_file: &'a Path,
+}
+
+impl Cleanup<'_> {
+    fn op(&self, offset: u64) -> NonZeroU64 {
+        NonZeroU64::new(self.intent.dispatch.work.permit.id * 32 + offset).expect("positive op")
+    }
+}
+
+impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
+    fn fence_tasks(&mut self, need_proof: bool) -> Result<bool, Failure> {
+        let mut runtime = self.host.runtime.try_lock().map_err(engine_unavailable)?;
+        // Stop and destroy receipts allow replay after the cgroup is gone.
+        // A refusal still needs fresh positive containment and inventory proof.
+        let _ = runtime.fence_execution(self.execution);
+        Ok(need_proof && runtime.prove_unreleased(self.execution).unwrap_or(false))
+    }
+
+    fn save_cut(&mut self, cut: &Cut) -> Result<(), Failure> {
+        save(self.cut_file, cut, true)
+    }
+
+    fn withdraw_endpoints(&mut self) -> Result<(), Failure> {
+        self.host
+            .networks()?
+            .publications
+            .remove(&self.intent.generation);
+        Ok(())
+    }
+
+    fn report(&mut self, may_have_started: bool, refusal: Option<&str>) -> Result<(), Failure> {
+        if may_have_started && refusal.is_none() {
+            self.host
+                .write_receipt(self.intent, Uuid::nil(), Instant(0), RemoteResult::Unknown)
+        } else {
+            self.host.queue.refuse(
+                self.intent,
+                refusal.unwrap_or("host_executor_interrupted_before_start"),
+            )
+        }
+    }
+
+    fn fence_network(&mut self) -> Result<(), Failure> {
+        let fence = self.host.networks()?.execute(
+            self.op(8),
+            network::Command::Fence(self.network_id, self.assignment),
+            None,
+        )?;
+        if fence != network::Outcome::Fenced {
+            return Err(local("host_executor_network_fence_unconfirmed"));
+        }
+        Ok(())
+    }
+
+    fn remove_tasks(&mut self, may_have_started: bool) -> Result<(), Failure> {
+        let request = |offset| containers::Request {
+            execution: self.execution,
+            operation: self.op(offset),
+        };
+        let mut runtime = self.host.runtime.try_lock().map_err(engine_unavailable)?;
+        let stopped = runtime
+            .stop(request(3), &container_floors())
+            .map_err(engine_unavailable)?;
+        match stopped {
+            containers::Outcome::Applied(containers::Effect::Stop) => {
+                let removed = runtime
+                    .destroy(request(4), &container_floors())
+                    .map_err(engine_unavailable)?;
+                if removed != containers::Outcome::Applied(containers::Effect::Destroy) {
+                    return Err(local("host_executor_destroy_unconfirmed"));
+                }
+            }
+            containers::Outcome::Refused(containers::Refusal::StaleExecution)
+                if !may_have_started => {}
+            _ => return Err(local("host_executor_stop_unconfirmed")),
+        }
+        Ok(())
+    }
+
+    fn detach(
+        &mut self,
+        attach_issued: bool,
+        attachment: Option<network::AttachmentHandle>,
+    ) -> Result<(), Failure> {
+        let attach = match (attach_issued, attachment) {
+            (true, None) => {
+                self.host
+                    .recover_attachment(self.op(9), self.network_id, self.assignment)?
+            }
+            (_, handle) => handle,
+        };
+        if let Some(handle) = attach {
+            let detached = self.host.networks()?.execute(
+                self.op(10),
+                network::Command::Detach(
+                    handle,
+                    network::DetachProof {
+                        retired: handle,
+                        evidence: self.op(4),
+                    },
+                ),
+                None,
+            )?;
+            if detached != network::Outcome::Detached {
+                return Err(local("host_executor_detach_unconfirmed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn unpin(&mut self) -> Result<(), Failure> {
+        let namespace = self.private.join("netns");
+        if namespace.exists() {
+            match rustix::mount::unmount(&namespace, rustix::mount::UnmountFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::INVAL) => {}
+                Err(error) => return Err(engine_unavailable(error)),
+            }
+            private_file::remove_durable(&namespace).map_err(engine_unavailable)?;
+        }
+        Ok(())
     }
 }
 

@@ -731,7 +731,21 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
             executor::Worker::run_fixture(daemon, queue_path, config, ca, finished_worker)
         })
     };
-    let mut exchange = |request, probe| contact_placement(&state, &key, request, probe);
+    let client_exit = std::cell::Cell::new(None);
+    let mut exchange = |request, probe| {
+        let (state, key, client_exit) = (&state, &key, &client_exit);
+        async move {
+            let reply = contact_placement(state, key, request, probe).await?;
+            if let placement::Reply::Reported { progress, .. } = &reply {
+                if progress.work.object == client
+                    && matches!(progress.result, RemoteResult::Exited { .. })
+                {
+                    client_exit.set(Some(*progress));
+                }
+            }
+            Ok(reply)
+        }
+    };
     let endpoint_page = |object, consumer| placement::Request::ServiceEndpoints {
         nonce: Uuid::new_v4(),
         consumer,
@@ -838,6 +852,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     );
 
     let mut client_dispatch = None;
+    let mut client_generation = None;
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             planner
@@ -871,8 +886,16 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                     }
                 }
             }
-            if let Some(client) = client_dispatch.as_ref() {
-                match queue.observe(client).await {
+            if let Some(dispatch) = client_dispatch.as_ref() {
+                if client_generation.is_none() {
+                    client_generation = queue
+                        .intent(dispatch)
+                        .unwrap()
+                        .map(|intent| intent.generation);
+                }
+            }
+            if let Some(progress) = client_exit.get() {
+                match progress.result {
                     RemoteResult::Exited {
                         container: 0,
                         exit_status: 0,
@@ -889,20 +912,22 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     .await
     .expect("second attached workload did not resolve the name and verify HTTP 200");
     println!("attached client received HTTP 200 and verified hello-canaveral");
-    let client = client_dispatch.as_ref().unwrap();
-    let client_pin = local
-        .path()
-        .join("queue")
-        .join(
-            queue
-                .intent(client)
-                .unwrap()
-                .unwrap()
-                .generation
-                .to_string(),
-        )
-        .join("netns");
-    assert!(!client_pin.exists());
+    let progress = client_exit.get().unwrap();
+    let queue_path = local.path().join("queue");
+    let permit = progress.work.permit.id;
+    tokio::time::timeout(DEADLINE, async {
+        while ["intent", "execution", "receipt", "terminal-ack"]
+            .iter()
+            .any(|suffix| queue_path.join(format!("{permit}-{suffix}.json")).exists())
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("committed exit did not prune the client execution");
+    if let Some(generation) = client_generation {
+        assert!(!queue_path.join(generation.to_string()).exists());
+    }
     tokio::time::timeout(Duration::from_secs(45), async {
         let mut withdrew = false;
         loop {

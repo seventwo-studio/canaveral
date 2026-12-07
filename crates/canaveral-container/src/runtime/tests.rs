@@ -314,6 +314,12 @@ fn unreleased_proof_requires_prepared_inventory_and_containment() {
     assert!(!runtime.prove_unreleased(execution).unwrap());
     fake.0.lock().unwrap().contained = true;
     assert!(runtime.prove_unreleased(execution).unwrap());
+    fake.0.lock().unwrap().unavailable = true;
+    assert!(matches!(
+        runtime.prove_unreleased(execution),
+        Err(Error::EngineUnavailable)
+    ));
+    fake.0.lock().unwrap().unavailable = false;
     fake.0.lock().unwrap().stop_after = Some(1);
     assert_eq!(runtime.start(req(2), &floors).unwrap(), Outcome::Held);
     drop(runtime);

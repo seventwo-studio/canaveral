@@ -52,8 +52,7 @@ impl CgroupBudget {
                     // Apply both writes even if freeze reports an error.
                     // Continue across groups so one failure cannot leave
                     // another replica running.
-                    failed |= write(&group, "cgroup.freeze", "1").is_err();
-                    failed |= write(&group, "cgroup.kill", "1").is_err();
+                    failed |= request_containment(&group).is_err();
                     replicas.push(name.to_owned());
                 }
                 Ok(None) => {}
@@ -90,6 +89,12 @@ pub(super) fn frozen_and_empty(group: &File) -> Result<bool, Error> {
     let events = read(group, "cgroup.events")?;
     Ok(events.lines().any(|line| line == "frozen 1")
         && events.lines().any(|line| line == "populated 0"))
+}
+
+fn request_containment(group: &File) -> Result<(), Error> {
+    let frozen = write(group, "cgroup.freeze", "1");
+    let killed = write(group, "cgroup.kill", "1");
+    frozen.and(killed)
 }
 
 pub(super) struct Cgroups {
@@ -255,8 +260,21 @@ impl Cgroups {
         execution: Execution,
     ) -> Result<bool, Error> {
         self.verify()?;
-        open(&self.parent, &Self::replica(root, execution))?
-            .map_or(Ok(true), |group| frozen_and_empty(&group))
+        let Some(group) = open(&self.parent, &Self::replica(root, execution))? else {
+            return Ok(true);
+        };
+        // The kernel applies freeze asynchronously. Let it settle before
+        // cleanup consumes the prepared task inventory.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if frozen_and_empty(&group)? {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     pub(super) fn owns_replica(
@@ -276,8 +294,7 @@ impl Cgroups {
     pub(super) fn fence_replica(&self, root: Uuid, execution: Execution) -> Result<(), Error> {
         self.verify()?;
         if let Some(group) = open(&self.parent, &Self::replica(root, execution))? {
-            write(&group, "cgroup.freeze", "1")?;
-            write(&group, "cgroup.kill", "1")?;
+            request_containment(&group)?;
         }
         Ok(())
     }
@@ -321,6 +338,17 @@ fn service_must_be_outside_workload_subtree() {
         "canaveral-fixture"
     ));
     assert!(!outside_parent("2:pids:/", "canaveral-fixture"));
+}
+
+#[cfg(test)]
+#[test]
+fn containment_requests_kill_even_when_freeze_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let group = File::open(directory.path()).unwrap();
+    let kill = directory.path().join("cgroup.kill");
+    std::fs::write(&kill, "0").unwrap();
+    assert!(request_containment(&group).is_err());
+    assert_eq!(std::fs::read_to_string(kill).unwrap(), "1");
 }
 
 fn open(parent: &File, name: &str) -> Result<Option<File>, Error> {
