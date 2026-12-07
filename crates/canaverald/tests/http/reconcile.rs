@@ -1812,7 +1812,12 @@ async fn scale_keeps_slot_identity_and_retires_old_generations() {
         None,
     )
     .await;
-    f.create(permanent_spec(PermanentKind::Service)).await;
+    let mut spec = permanent_spec(PermanentKind::Service);
+    let PermanentConfig::Service(service) = &mut spec.workload else {
+        unreachable!()
+    };
+    service.containers[0].restart_policy = RestartPolicy::Always;
+    f.create(spec).await;
     let replacement = || Mutation::CreatePermanent {
         object: Object {
             id: id(4011),
@@ -1893,6 +1898,33 @@ async fn scale_keeps_slot_identity_and_retires_old_generations() {
         Applied::Rejected(ErrorCode::PermanentQuota)
     );
 
+    // The highest ordinal remains held while the retained slot restarts.
+    let View::Clock(at) = f.read(QueryKind::Clock).await.unwrap() else {
+        panic!("no clock");
+    };
+    f.fake.change(first, |engine| {
+        engine.exits = 1;
+        engine.state = DriverState::Exited {
+            container: Some("web".into()),
+            failed: true,
+        };
+    });
+    let mut reconciler = f.reconciler();
+    f.passes(&mut reconciler, 60).await;
+    testing::tick_to(&f.store, at + 11).await;
+    f.passes(&mut reconciler, 60).await;
+    assert_eq!(f.view().await.unwrap().permit, Some(first.permit));
+    testing::tick_to(&f.store, at + 12).await;
+    f.passes(&mut reconciler, 60).await;
+    let restarted = f.view().await.unwrap();
+    let new = restarted
+        .permit
+        .expect("retained slot must restart during held retirement");
+    assert_ne!(new, first.permit);
+    assert_eq!(new.reservation_revision, first.permit.reservation_revision);
+    assert_eq!(restarted.retiring_replica, Some(3));
+    assert_eq!(restarted.resource.observed[0].state, ReplicaState::Ready);
+
     f.fake.change(highest, |engine| {
         engine.state = DriverState::Running { ready: true }
     });
@@ -1900,10 +1932,10 @@ async fn scale_keeps_slot_identity_and_retires_old_generations() {
     let settled = f.view().await.unwrap();
     assert!(settled.retiring_replica.is_none());
     commit(&f.store, f.owner, replacement(), None).await;
-    assert_eq!(settled.permit, Some(first.permit));
+    assert_eq!(settled.permit, Some(new));
     assert_eq!(settled.resource.observed.len(), 1);
     f.fake
-        .change(first, |engine| assert_eq!(engine.calls.len(), 2));
+        .change(first, |engine| assert_eq!(engine.calls.len(), 4));
     for replica in [1, 2, 3] {
         assert_eq!(
             f.read(QueryKind::AssignmentNode {
@@ -2617,6 +2649,11 @@ async fn rejected_engine_counters_are_operator_readable() {
     let mut controller = f.reconciler();
     let work = f.grant(&mut controller).await;
     f.passes(&mut controller, 16).await;
+    // The counters change without a lifecycle transition.
+    let View::Clock(at) = f.read(QueryKind::Clock).await.unwrap() else {
+        panic!("no clock");
+    };
+    testing::tick_to(&f.store, at + 1).await;
     f.fake.change(work, |engine| engine.exits = 1);
     f.passes(&mut controller, 12).await;
     assert_eq!(f.view().await.unwrap().resource.observed[0].exits, 1);
@@ -3202,6 +3239,11 @@ async fn rejected_absence_cannot_clear_a_retiring_hold() {
     let mut controller = f.reconciler();
     let grant = f.grant(&mut controller).await;
     f.passes(&mut controller, 16).await;
+    // The counters change without a lifecycle transition.
+    let View::Clock(at) = f.read(QueryKind::Clock).await.unwrap() else {
+        panic!("no clock");
+    };
+    testing::tick_to(&f.store, at + 1).await;
     f.fake.change(grant, |engine| engine.exits = 1);
     f.passes(&mut controller, 12).await;
     assert_eq!(f.view().await.unwrap().resource.observed[0].exits, 1);

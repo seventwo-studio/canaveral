@@ -3155,7 +3155,7 @@ fn service_probe_pacing_survives_frozen_clock_and_exhausted_receipts() {
     ));
     for sequence in 2..18 {
         assert_eq!(
-            attempt(&mut tx, sequence + 10, probe(0, sequence, false), false),
+            attempt(&mut tx, sequence + 10, probe(0, sequence, true), false),
             Applied::Rejected(ErrorCode::PermanentReportStale)
         );
     }
@@ -3254,4 +3254,189 @@ fn service_without_probes_requires_a_fresh_running_sample_before_ready() {
         ),
         Applied::Rejected(ErrorCode::PermanentReportStale)
     );
+}
+
+fn observed_service(check: Option<HealthCheck>) -> (MemoryTransaction, Actor, PermanentWork) {
+    let (mut tx, owner, work) = service_probe_fixture(check);
+    for (serial, update) in [
+        (4, PermanentRunUpdate::Track { retiring: false }),
+        (
+            5,
+            PermanentRunUpdate::MarkDispatched {
+                operation_id: id(1_001),
+                unstarted: true,
+            },
+        ),
+        (6, running_observation(1, true)),
+    ] {
+        assert!(!matches!(
+            run(
+                &mut tx,
+                command(
+                    Actor::Node(HOST),
+                    serial,
+                    None,
+                    Mutation::UpdatePermanentRun { work, update }
+                )
+            ),
+            Applied::Rejected(_)
+        ));
+    }
+    (tx, owner, work)
+}
+
+fn running_observation(sequence: Version, ready: bool) -> PermanentRunUpdate {
+    PermanentRunUpdate::Observe(PermanentObservation {
+        sequence,
+        exits: 0,
+        restarts: 0,
+        uncertain_if_live: false,
+        state: PermanentObservationState::Running { ready },
+    })
+}
+
+fn report_without_receipt(tx: &mut MemoryTransaction, mutation: Mutation) -> Applied {
+    let mut prepared = command(Actor::Node(HOST), 99, None, mutation);
+    prepared.operation = None;
+    let Outcome::V1(applied) = apply(tx, Command::V2(prepared)).unwrap();
+    applied
+}
+
+fn service_endpoint_page(tx: &MemoryTransaction, object: Object) -> ServiceEndpointPage {
+    let View::ServiceEndpoints(page) = read_as(
+        tx,
+        Actor::Node(CONTROL),
+        QueryKind::ServiceEndpoints {
+            object,
+            consumer: None,
+            after: None,
+            limit: 1,
+        },
+    )
+    .unwrap() else {
+        panic!("no endpoint view")
+    };
+    page
+}
+
+#[test]
+fn service_heartbeat_extends_expiry_without_changing_edit_version() {
+    let (mut tx, owner, work) = observed_service(None);
+    let version = permanent::row(&tx, work.object)
+        .unwrap_or_else(|_| panic!("missing service"))
+        .version;
+    let before = service_endpoint_page(&tx, work.object);
+    maintenance::advance(&mut tx, before.clock + 1).unwrap();
+    let pinned = service_endpoint_page(&tx, work.object);
+    report_without_receipt(
+        &mut tx,
+        Mutation::UpdatePermanentRun {
+            work,
+            update: running_observation(2, true),
+        },
+    );
+    let refreshed = service_endpoint_page(&tx, work.object);
+    assert_eq!(refreshed.clock, pinned.clock);
+    assert_eq!(refreshed.revision, pinned.revision);
+    assert_eq!(
+        refreshed.items[0].valid_until,
+        pinned.items[0].valid_until + 1
+    );
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            8,
+            Some(version),
+            Mutation::EditPermanent {
+                object: work.object,
+                patch: serde_json::json!({"name":"renamed"}),
+                manager: PermanentManager::Direct,
+            },
+        ),
+    ));
+}
+
+#[test]
+fn frozen_clock_repeated_run_observations_do_not_write_state() {
+    let (mut tx, _, work) = observed_service(None);
+    let budget = ReceiptBudget::Observation(HOST);
+    tx.put(
+        RecordKey::ReceiptCount(budget),
+        Record::ReceiptCount(maintenance::quota(budget).unwrap()),
+    )
+    .unwrap();
+    let before = tx.clone();
+    for sequence in 2..=2_001 {
+        assert_eq!(
+            report_without_receipt(
+                &mut tx,
+                Mutation::UpdatePermanentRun {
+                    work,
+                    update: running_observation(sequence, true),
+                }
+            ),
+            Applied::Empty
+        );
+    }
+    assert!(
+        tx == before,
+        "same-tick duplicate observations changed replicated state"
+    );
+    assert!(matches!(
+        report_without_receipt(
+            &mut tx,
+            Mutation::UpdatePermanentRun {
+                work,
+                update: running_observation(2_002, false),
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert!(service_endpoint_page(&tx, work.object).items.is_empty());
+}
+
+#[test]
+fn frozen_clock_probe_failures_can_withdraw_but_cannot_flap() {
+    let (mut tx, _, work) = observed_service(Some(HealthCheck {
+        port: "status".into(),
+        interval_seconds: 10,
+        timeout_seconds: 2,
+        success_threshold: 1,
+        failure_threshold: 2,
+    }));
+    let probe = |container, sequence, passed| Mutation::ReportServiceProbe {
+        work,
+        report: ServiceProbeReport {
+            version: 1,
+            container,
+            sequence,
+            passed,
+        },
+    };
+    report_without_receipt(&mut tx, probe(0, 1, true));
+    report_without_receipt(&mut tx, probe(1, 1, true));
+    let before = service_endpoint_page(&tx, work.object);
+    assert_eq!(before.items.len(), 1);
+    assert_eq!(
+        report_without_receipt(&mut tx, probe(0, 2, false)),
+        Applied::Empty
+    );
+    let pending = service_endpoint_page(&tx, work.object);
+    assert_eq!(pending, before);
+    assert!(matches!(
+        report_without_receipt(&mut tx, probe(0, 3, false)),
+        Applied::Resource(_)
+    ));
+    let withdrawn = service_endpoint_page(&tx, work.object);
+    assert_eq!(withdrawn.clock, before.clock);
+    assert!(withdrawn.revision > before.revision && withdrawn.items.is_empty());
+    let before_repeats = tx.clone();
+    for (sequence, passed) in [(4, false), (5, true), (6, false)] {
+        assert_eq!(
+            report_without_receipt(&mut tx, probe(0, sequence, passed)),
+            Applied::Rejected(ErrorCode::PermanentReportStale)
+        );
+    }
+    assert!(tx == before_repeats);
 }
