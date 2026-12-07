@@ -1,9 +1,8 @@
-use super::{endpoints, *};
+use super::{endpoints, liveness, *};
 use canaveral_container::{self as containers, registry, ContainerRuntime};
 use canaveral_network as network;
 use canaveral_supervisor::{self as ss, renewal as wire};
 use canaveral_vm::{InstanceHandle, SupervisorToken, VmState};
-use canaverald::control_renewal::roster_from_verified_checkpoint;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -801,6 +800,14 @@ impl Host {
         // Once the cut exists, recovery only cleans up or publishes a refusal.
         save(&cut_file, &cut, false)?;
         let started = (|| {
+            let member = self.member()?;
+            let (subject, key) = member.local_identity()?;
+            if subject != self.queue.subject {
+                return Err(local("host_executor_enrolment_changed"));
+            }
+            let checkpoint = member.verified_checkpoint()?;
+            // Before any control contact, which would only answer unavailable.
+            let (control, roster) = sole_control_voter(checkpoint)?;
             self.refresh_floor(vec![intent.generation])?;
             if self
                 .networks()?
@@ -810,16 +817,6 @@ impl Host {
             {
                 return Err(local("host_executor_assignment_fenced"));
             }
-            let member = self.member()?;
-            let (subject, key) = member.local_identity()?;
-            if subject != self.queue.subject {
-                return Err(local("host_executor_enrolment_changed"));
-            }
-            let checkpoint = member.verified_checkpoint()?;
-            let roster = roster_from_verified_checkpoint(checkpoint).ok_or_else(crypto_error)?;
-            let [(&control, _)] = roster.keys.iter().collect::<Vec<_>>().as_slice() else {
-                return Err(local("host_executor_requires_single_control_voter"));
-            };
             let issuer = checkpoint
                 .peers
                 .get(&control)
@@ -1128,6 +1125,8 @@ impl Host {
         let mut renew = member::HeartbeatWorker::default();
         let mut next_endpoints = std::time::Instant::now();
         let mut next = std::time::Instant::now();
+        let mut lease: Option<(Uuid, Instant)> = None;
+        let mut last_renewal = None;
         loop {
             #[cfg(all(test, feature = "native-host-fixture"))]
             if let Some(control) = &self.fixture_control {
@@ -1140,6 +1139,11 @@ impl Host {
                 }
             }
             if self.runtime.try_lock().is_err() {
+                // Another execution's native mutation can hold the runtime.
+                if let Some((boot, due)) = lease {
+                    let cutoff = Instant(installed.millis.get() * 1_000_000);
+                    self.keep_started(intent, boot, due, cutoff, Duration::ZERO)?;
+                }
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -1149,15 +1153,19 @@ impl Host {
                 .armed
                 .filter(|_| report.inventory.state == VmState::Running)
             else {
-                tracing::debug!(
-                    permit = work.permit.id,
-                    outcome = ?tick.outcome,
-                    inventory = ?report.inventory.state,
-                    attachment_due_ms = installed.millis.get(),
-                    "worker lost its running lease"
-                );
+                self.queue.record_authority_loss(
+                    intent,
+                    liveness::AuthorityLoss::LeaseExpired,
+                    &(
+                        tick.outcome,
+                        report.inventory.state,
+                        last_renewal,
+                        installed.millis.get(),
+                    ),
+                )?;
                 return Ok(());
             };
+            lease = Some((report.origin.boot, armed.due));
             let certified = attachment_deadline(report.origin.boot, armed.due)?;
             if certified.millis > installed.millis {
                 let mut managed = self.networks()?;
@@ -1165,6 +1173,7 @@ impl Host {
                     controller, floors, ..
                 } = &mut *managed;
                 let result = controller.renew_deadline(handle, installed, certified, floors);
+                drop(managed);
                 let after = if matches!(result, Ok(network::Outcome::Updated)) {
                     Some(certified.millis.get())
                 } else {
@@ -1179,34 +1188,53 @@ impl Host {
                     ?result,
                     "project attachment renewal"
                 );
-                if after.is_none() {
-                    return Err(local("host_executor_attachment_renewal_unconfirmed"));
+                if after.is_some() {
+                    installed = certified;
+                } else {
+                    // Another execution's fence holds the shared controller
+                    // until its own cleanup fences that endpoint locally.
+                    let transient = matches!(
+                        result,
+                        Ok(network::Outcome::Refused(
+                            network::Refusal::Held | network::Refusal::Stale
+                        ))
+                    );
+                    let now = self
+                        .queue
+                        .sample()
+                        .map_or(Instant(u64::MAX), |(_, now)| now);
+                    let cutoff = Instant(installed.millis.get() * 1_000_000);
+                    if liveness::after_unconfirmed_renewal(transient, cutoff, now)
+                        == liveness::DeadlineRenewal::Lost
+                    {
+                        self.queue.record_authority_loss(
+                            intent,
+                            liveness::AuthorityLoss::AttachmentRenewalUnconfirmed,
+                            &(result, installed.millis.get(), now.0),
+                        )?;
+                        return Err(local("host_executor_attachment_renewal_unconfirmed"));
+                    }
                 }
-                installed = certified;
             }
             let cutoff = Instant(installed.millis.get() * 1_000_000);
             let Some((_, now)) = self.queue.sample() else {
+                self.queue.record_authority_loss(
+                    intent,
+                    liveness::AuthorityLoss::ClockUnavailable,
+                    &installed.millis.get(),
+                )?;
                 return Ok(());
             };
             if now >= cutoff {
-                tracing::debug!(
-                    permit = work.permit.id,
-                    lease_due_ns = armed.due.0,
-                    attachment_due_ms = installed.millis.get(),
-                    now_ns = now.0,
-                    "worker reached its attachment cutoff"
-                );
+                self.queue.record_authority_loss(
+                    intent,
+                    liveness::AuthorityLoss::AttachmentCutoff,
+                    &(armed.due.0, installed.millis.get(), now.0),
+                )?;
                 return Ok(());
             }
-            self.write_receipt(
-                intent,
-                report.origin.boot,
-                armed
-                    .due
-                    .min(cutoff)
-                    .min(Instant(now.0.saturating_add(3_000_000_000))),
-                RemoteResult::Started,
-            )?;
+            let boot = report.origin.boot;
+            self.keep_started(intent, boot, armed.due, cutoff, Duration::ZERO)?;
             if let Err(error) = probes.pass(&self.queue, intent) {
                 tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
                 if let Some(publication) = self.networks()?.publications.get_mut(&intent.generation)
@@ -1214,10 +1242,12 @@ impl Host {
                     publication.evidence.withdraw();
                 }
             } else if std::time::Instant::now() >= next_endpoints {
+                self.keep_started(intent, boot, armed.due, cutoff, endpoints::READ_BOUND)?;
                 self.refresh_endpoints(intent, probes.publication_expiry(now));
                 next_endpoints = std::time::Instant::now() + Duration::from_millis(700);
             }
             if std::time::Instant::now() >= next {
+                self.keep_started(intent, boot, armed.due, cutoff, DEADLINE)?;
                 if self.refresh_floor(vec![intent.generation]).is_ok()
                     && self
                         .networks()?
@@ -1225,12 +1255,24 @@ impl Host {
                         .fenced_assignments
                         .contains(&assignment)
                 {
+                    self.queue.record_authority_loss(
+                        intent,
+                        liveness::AuthorityLoss::AssignmentFenced,
+                        &intent.generation,
+                    )?;
                     return Ok(());
                 }
                 let member = self.member()?;
                 let (_, key) = member.local_identity()?;
                 let request = binding.renewal_client().record_request(None);
                 if let Some(heartbeat) = self.queue.track_renewal_recording(intent, request)? {
+                    self.keep_started(
+                        intent,
+                        boot,
+                        armed.due,
+                        cutoff,
+                        super::super::renewal::contact_budget(),
+                    )?;
                     let response = self.io.block_on(member::submit_heartbeat(
                         &member,
                         &key,
@@ -1248,6 +1290,18 @@ impl Host {
                             outcome = ?renewed.outcome,
                             "supervisor processed lease renewal"
                         );
+                        if renewed.outcome.is_some_and(|outcome| {
+                            !matches!(outcome, ss::Outcome::Accepted(_) | ss::Outcome::Replay(_))
+                        }) {
+                            tracing::warn!(
+                                condition = "host_executor_renewal_refused",
+                                permit = work.permit.id,
+                                outcome = ?renewed.outcome,
+                                lease_due_ns = armed.due.0,
+                                "supervisor refused a lease renewal"
+                            );
+                        }
+                        last_renewal = renewed.outcome;
                     }
                 }
                 next = std::time::Instant::now() + Duration::from_secs(4);
@@ -1267,8 +1321,12 @@ impl Host {
         std::thread::Builder::new()
             .name("host-executor-netns".into())
             .spawn(move || {
-                use rustix::thread::{unshare, UnshareFlags};
-                unshare(UnshareFlags::NEWNET)?;
+                // rustix deprecates the safe wrapper for `unshare_unsafe`, whose
+                // hazards come from unsharing file tables or credentials. A new
+                // network namespace on this dedicated thread has none, so keep
+                // the safe call instead of adding `unsafe`.
+                #[allow(deprecated)]
+                rustix::thread::unshare(rustix::thread::UnshareFlags::NEWNET)?;
                 rustix::mount::mount_bind("/proc/thread-self/ns/net", &target)
             })
             .map_err(engine_unavailable)?
@@ -1399,19 +1457,26 @@ impl Host {
         valid_through: Instant,
         result: RemoteResult,
     ) -> Result<(), Failure> {
-        let work = intent.dispatch.work;
-        save(
-            &self.queue.path(work, "receipt"),
-            &Receipt {
-                work,
-                generation: intent.generation,
-                boot,
-                valid_through,
-                result,
-                condition: None,
-            },
-            true,
-        )
+        self.queue.save_receipt(intent, boot, valid_through, result)
+    }
+
+    /// Rewrites the `Started` receipt so it stays current across a call that
+    /// can block for `blocking`, but never past the lease or the cutoff.
+    fn keep_started(
+        &self,
+        intent: &Intent,
+        boot: Uuid,
+        lease_due: Instant,
+        cutoff: Instant,
+        blocking: Duration,
+    ) -> Result<(), Failure> {
+        let Some((_, now)) = self.queue.sample() else {
+            return Ok(());
+        };
+        match liveness::started_until(now, lease_due, cutoff, blocking) {
+            Some(until) => self.write_receipt(intent, boot, until, RemoteResult::Started),
+            None => Ok(()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -255,10 +255,18 @@ staging reservations and admission within the engine's shared disk budget.
 Direct execution uses an enrolled Linux node with the container role and
 dedicated tenancy for the service organisation. Enable ordinary renewal on
 the sole control voter with `--ordinary-renewal true` or
-`CANAVERAL_CORE_ORDINARY_RENEWAL=true`. It defaults to off. This follows the
-lead's restrictive reading of A4 and Fencing. A dedicated node can also
-hold the VM role. Container executions always use the container admission
-binding. Shared nodes need a separate organisation runtime VM.
+`CANAVERAL_CORE_ORDINARY_RENEWAL=true`. It defaults to off.
+Control refuses to start renewal with `ordinary_renewal_requires_single_voter`
+unless its store has one committed voter, itself, with no learners or
+membership change in progress. The executor applies the same rule to its
+verified control checkpoint. With a second voter, including during a joint
+membership change, the supervisor refuses every launch with
+`ordinary_renewal_requires_single_voter` before it contacts control. The
+checkpoint does not list learners, so control alone enforces that part.
+This follows the lead's restrictive reading of A4 and Fencing. A dedicated
+node can also hold the VM role. Container executions always use the
+container admission binding. Shared nodes need a separate organisation
+runtime VM.
 
 Run the supervisor as a separate service, outside both the daemon's lifetime
 and the workload cgroup. On node 2, enrol the host and run both `serve` and
@@ -290,6 +298,7 @@ canaverald host-executor --state-dir /var/lib/canaveral/node \
 | Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
 | Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
 | Process | The declared `command` and `args` over the image's `Entrypoint` and `Cmd` give an absolute executable within the argument bounds | `host_executor_process_invalid` |
+| Control membership | Exactly one control voter in the verified checkpoint | `ordinary_renewal_requires_single_voter` |
 
 Every tool entry has a `path` and a hexadecimal `sha256`. The current native
 adapter needs root-owned trusted paths, namespace mount administration and
@@ -320,13 +329,28 @@ can be proven unreleased from its prepared inventory and cgroup state, the
 executor reports a refusal. A start that may have run stays held for its
 slot after cleanup until control reports a committed fence. When cleanup
 proves stop, destroy, detach and namespace removal and no natural exit was
-recorded, the receipt becomes `absent`; otherwise it stays unknown.
+recorded, the receipt becomes `absent` and keeps any loss condition for
+that execution; otherwise it stays unknown.
 
 An enrolled host supervises up to eight executions concurrently. Each uses
 its own binding and watchdog. The container and network journals serialize
 native mutations. A signed renewal first advances the watchdog, then
 replaces the exact attachment's kernel deadline after checking its previous
-live deadline and committed fence floor. An unconfirmed extension is fenced.
+live deadline and committed fence floor. Fencing one execution holds the
+shared project network until that execution's cleanup applies the fence
+locally. Another execution whose extension is refused as held or stale keeps
+its installed deadline and retries while that deadline has at least four
+seconds left. Any other unconfirmed extension, or one without that margin,
+ends the execution and is fenced. The worker rewrites the `Started` receipt
+before each control call so it stays current for the call's bound, never past
+the lease or the installed attachment deadline.
+When a running execution loses its authority, the worker logs a warning and
+records the condition in its local receipt: `host_executor_lease_expired`,
+`host_executor_attachment_cutoff_reached`,
+`host_executor_attachment_renewal_unconfirmed`,
+`host_executor_assignment_fenced` or `host_executor_boot_clock_unavailable`.
+Cleanup keeps that condition. Control still observes `unknown`. A renewal
+the supervisor refuses logs `host_executor_renewal_refused`.
 If the supervisor refuses to record a renewal request, the worker logs
 `host_executor_renewal_recording_failed` and records that condition and the
 cumulative count in `<permit>-renewal-status.json` in the private queue.
@@ -634,6 +658,19 @@ permanent service again after exit.
 version=$(cnv permanent --organisation "$ORG" --project "$PROJECT" service show "$CLIENT" | jq -er .version)
 cnv permanent --organisation "$ORG" --project "$PROJECT" service delete "$CLIENT" --version "$version"
 ~~~
+
+If a replica stops being ready or leaves the endpoint list, read the host
+executor journal on node 2 with
+`sudo journalctl -u canaveral-host-executor --since '10 minutes ago'`.
+A warning names the cause: `host_executor_lease_expired`,
+`host_executor_attachment_cutoff_reached`,
+`host_executor_attachment_renewal_unconfirmed`,
+`host_executor_assignment_fenced`, `host_executor_boot_clock_unavailable`
+or `host_executor_renewal_refused`. The same condition is in the replica's
+`<permit>-receipt.json` in the private queue. A renewal held by another
+execution's fence is retried and logs no warning unless the deadline margin
+runs out. A refusal with `ordinary_renewal_requires_single_voter` means
+control has a second voter or a learner.
 
 The native fixture uses the same enrolment, fixed-roster listener,
 digest catalogue, planner, placement handlers and worker. It supplies a

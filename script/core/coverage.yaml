@@ -28,6 +28,7 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::container_lease_binds_accepted_work_without_vm_fallback
           - canaverald-bin::node_enrolment::first_placement::tests::first_placement_checks_signed_horizon_and_full_committed_binding
           - canaverald-bin::node_enrolment::executor::tests::proven_absence_is_terminal_and_bound_to_the_exact_intent
+          - canaverald-bin::node_enrolment::executor::tests::authority_loss_is_named_in_the_receipt_and_survives_cleanup
           - command_roundtrip::command_roundtrip
   - capabilities:
       - feature:host-executor-proven-absence
@@ -84,6 +85,77 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::executor::tests::retired_queue_row_cleanup_resumes_and_preserves_a_namespace_pin
+  - capabilities:
+      - feature:host-executor-fence-held-renewal-retry
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::liveness::tests::held_or_stale_renewal_retries_only_while_the_installed_margin_remains
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::another_executions_fence_holds_renewal_only_until_its_local_fence
+  - capabilities:
+      - feature:host-executor-started-receipt-covers-blocking-calls
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::liveness::tests::started_receipt_covers_blocking_calls_but_never_the_lease_or_cutoff
+  - capabilities:
+      - feature:host-executor-named-authority-loss
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::authority_loss_is_named_in_the_receipt_and_survives_cleanup
+  - capabilities:
+      - feature:host-executor-single-control-voter-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::a_second_control_voter_is_refused_by_name_before_contact
+  - capabilities:
+      - feature:host-executor-handoff-refused-only-without-intent
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::a_failed_handoff_is_refused_only_while_no_intent_is_on_disk
+  - capabilities:
+      - feature:host-executor-endpoint-read-bound
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::a_read_slower_than_its_bound_is_not_published
+  - capabilities:
+      - feature:host-executor-stalled-endpoint-clock-withdraw
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::a_committed_clock_that_advanced_too_slowly_withdraws_evidence
+  - capabilities:
+      - feature:host-executor-probe-boot-match
+      - feature:host-executor-probe-after-started
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::probes::tests::a_probe_is_reported_only_after_started_and_only_from_this_boot
+  - capabilities:
+      - feature:host-executor-endpoint-reply-recipient
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::member::tests::endpoint_reply_for_another_recipient_is_rejected
+  - capabilities:
+      - feature:project-network-strictly-later-renewal
+      - feature:project-network-renewal-dispatch-margin
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::renewal_requires_a_strictly_later_deadline
+          - canaveral_network::tests::renewal_requires_the_old_deadline_to_cover_the_dispatch_margin
+  - capabilities:
+      - feature:lease-node-term-zero-roster-bootstrap-only
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::a_term_zero_roster_past_the_bootstrap_entry_cannot_renew]
   - capabilities:
       - network-effect:RenewDeadline
       - feature:project-network-exact-deadline-renewal

@@ -1202,6 +1202,48 @@ fn bootstrap_roster_renews_with_a_signed_nonzero_term() {
 }
 
 #[test]
+fn a_term_zero_roster_past_the_bootstrap_entry_cannot_renew() {
+    // Only the bootstrap roster at Raft (term 0, index 0) is unsigned by a term.
+    for index in [1, 7] {
+        let vm = TestVm::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = FileStore::new(dir.path().join("authority"));
+        let mut control = ScriptedControl::new();
+        control.roster.id = LogId {
+            term: 0,
+            index,
+            leader: Uuid::nil(),
+        };
+        store
+            .provision(
+                first_placement(TARGET)
+                    .with_renewal_configuration(control.configuration())
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut runner = open(
+            &vm,
+            &mut store,
+            origin(8, 0).boot,
+            limits(),
+            true,
+            true,
+            std::time::Duration::from_secs(2),
+        );
+        launch(&mut runner, POLICY.duration.0);
+        runner
+            .apply_renewal_configuration(Some(control.configuration()))
+            .unwrap();
+        vm.advance(SECOND);
+        assert_eq!(
+            runner.renewal_client().record_request(None),
+            Err(Outcome::WrongRenewalPolicy),
+            "index {index}"
+        );
+    }
+}
+
+#[test]
 fn file_journal_and_term_floor_are_durable_before_exposure() {
     use std::time::Duration;
 

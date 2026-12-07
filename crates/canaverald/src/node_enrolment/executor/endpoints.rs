@@ -163,4 +163,81 @@ mod tests {
         evidence.set(work, &page, Instant(7 * sec), Instant(7 * sec), local);
         assert_eq!(evidence.current(Instant(7 * sec)), None);
     }
+
+    fn published_page(work: PermanentWork, clock: u64, revision: u64) -> ServiceEndpointPage {
+        ServiceEndpointPage {
+            revision: Cursor(revision),
+            clock,
+            items: vec![ServiceEndpoint {
+                service_id: work.object.id,
+                service_name: format!("svc-{}", work.object.id),
+                replica_name: format!("svc-{}-{}", work.object.id, work.replica),
+                port_name: "http".into(),
+                port: 80,
+                assignment_id: permanent_assignment(work.object, work.replica),
+                execution: work,
+                valid_until: clock + MARGIN_SECONDS + 10,
+            }],
+            next_after: None,
+        }
+    }
+
+    #[test]
+    fn a_read_slower_than_its_bound_is_not_published() {
+        let (_, dispatch) = super::super::tests::fixture();
+        let work = dispatch.work;
+        let sec = 1_000_000_000;
+        let bound = READ_BOUND.as_nanos() as u64;
+        let local = Some(Instant(u64::MAX));
+        for (received, published) in [(sec + bound, Some(true)), (sec + bound + 1, None)] {
+            let mut evidence = Evidence::default();
+            evidence.set(
+                work,
+                &published_page(work, 9, 0),
+                Instant(0),
+                Instant(0),
+                local,
+            );
+            evidence.set(
+                work,
+                &published_page(work, 10, 1),
+                Instant(sec),
+                Instant(received),
+                local,
+            );
+            assert_eq!(
+                evidence.current(Instant(sec)),
+                published,
+                "received {received}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_committed_clock_that_advanced_too_slowly_withdraws_evidence() {
+        let (_, dispatch) = super::super::tests::fixture();
+        let work = dispatch.work;
+        let sec = 1_000_000_000;
+        let local = Some(Instant(u64::MAX));
+        // One committed tick may take at most 1 + CLOCK_TICK_CAP seconds.
+        let limit = (1 + u64::from(CLOCK_TICK_CAP)) * sec;
+        for (sent, published) in [(limit, Some(true)), (limit + 1, None)] {
+            let mut evidence = Evidence::default();
+            evidence.set(
+                work,
+                &published_page(work, 9, 0),
+                Instant(0),
+                Instant(0),
+                local,
+            );
+            evidence.set(
+                work,
+                &published_page(work, 10, 1),
+                Instant(sent),
+                Instant(sent),
+                local,
+            );
+            assert_eq!(evidence.current(Instant(sent)), published, "sent {sent}");
+        }
+    }
 }

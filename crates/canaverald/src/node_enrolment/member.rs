@@ -1534,6 +1534,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn endpoint_reply_for_another_recipient_is_rejected() {
+        use super::super::control::renewal_tests::{heartbeat_tls, HeartbeatTls};
+        let HeartbeatTls {
+            listener,
+            acceptor,
+            checkpoint,
+            key,
+            issued,
+            ..
+        } = heartbeat_tls().await;
+        let subject = issued.subject;
+        let state = MemberState {
+            installation_id: subject.installation_id,
+            node_id: subject.node_id,
+            endpoints: vec![listener.local_addr().unwrap()],
+            authorities: checkpoint.authorities.values().cloned().collect(),
+            bundle_revision: 0,
+            checkpoint: Some(checkpoint),
+            private_key: String::new(),
+            pending_mesh_key: None,
+            phase: Phase::Active {
+                certificate: issued,
+            },
+        };
+        let work = super::super::executor::tests::fixture().1.work;
+        let other = SubjectId {
+            incarnation: subject.incarnation + 1,
+            ..subject
+        };
+        for (recipient, accepted) in [(subject, true), (other, false)] {
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                let Request::PlacementV1 {
+                    request: placement::Request::ServiceEndpoints { nonce, object, .. },
+                } = read_frame(&mut stream, REQUEST_LIMIT).await.unwrap()
+                else {
+                    panic!("expected an endpoint read");
+                };
+                let reply = placement::Reply::Endpoints {
+                    nonce,
+                    controller: subject.actor(),
+                    recipient,
+                    object,
+                    page: ServiceEndpointPage {
+                        revision: Cursor(1),
+                        clock: 1,
+                        items: Vec::new(),
+                        next_after: None,
+                    },
+                };
+                write_frame(
+                    &mut stream,
+                    &Reply::PlacementV1 { reply },
+                    placement::REPLY_BYTES,
+                )
+                .await
+                .unwrap();
+            };
+            let request = placement::Request::ServiceEndpoints {
+                nonce: Uuid::new_v4(),
+                consumer: work,
+                object: work.object,
+                after: None,
+            };
+            let (probe, _unused) = mesh::probe_channel();
+            let ((), reply) = tokio::join!(server, contact_placement(&state, &key, request, probe));
+            assert_eq!(reply.is_ok(), accepted, "recipient {recipient:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn heartbeat_rejects_a_valid_signature_from_the_wrong_term() {
         use canaveral_supervisor::renewal::{LogId, RenewalGrant};
         let fixture = super::super::control::renewal_tests::heartbeat_tls().await;

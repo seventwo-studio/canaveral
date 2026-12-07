@@ -1,6 +1,8 @@
 use super::*;
 #[cfg(any(target_os = "linux", test))]
 use canaveral_supervisor::{BootClock, Instant};
+#[cfg(any(target_os = "linux", test))]
+use canaverald::control_renewal::roster_from_verified_checkpoint;
 use std::path::PathBuf;
 #[cfg(any(target_os = "linux", test))]
 use std::{future::Future, pin::Pin};
@@ -327,6 +329,104 @@ impl Queue {
 }
 
 #[cfg(any(target_os = "linux", test))]
+impl Queue {
+    /// Writes this execution's receipt. An `Unknown` receipt keeps a
+    /// condition already recorded for the same execution, so a named loss of
+    /// authority survives the cleanup that follows it.
+    fn save_receipt(
+        &self,
+        intent: &Intent,
+        boot: Uuid,
+        valid_through: Instant,
+        result: RemoteResult,
+    ) -> Result<(), Failure> {
+        let work = intent.dispatch.work;
+        let path = self.path(work, "receipt");
+        // An unknown rewrite and a proven absence after cleanup keep the same
+        // execution's loss condition, so the operator sees why the replica
+        // went away. Any other result clears it.
+        let condition = if matches!(result, RemoteResult::Unknown | RemoteResult::Absent) {
+            load::<Receipt>(&path)
+                .ok()
+                .flatten()
+                .filter(|receipt| receipt.work == work && receipt.generation == intent.generation)
+                .and_then(|receipt| receipt.condition)
+        } else {
+            None
+        };
+        save(
+            &path,
+            &Receipt {
+                work,
+                generation: intent.generation,
+                boot,
+                valid_through,
+                result,
+                condition,
+            },
+            true,
+        )
+    }
+
+    /// Reports by name, at warn level, that a running execution lost its
+    /// authority, and carries that condition in its receipt.
+    fn record_authority_loss(
+        &self,
+        intent: &Intent,
+        loss: liveness::AuthorityLoss,
+        detail: &dyn std::fmt::Debug,
+    ) -> Result<(), Failure> {
+        let work = intent.dispatch.work;
+        let condition = loss.condition();
+        tracing::warn!(
+            condition,
+            permit = work.permit.id,
+            ?detail,
+            "container execution lost its authority to run"
+        );
+        save(
+            &self.path(work, "receipt"),
+            &Receipt {
+                work,
+                generation: intent.generation,
+                boot: Uuid::nil(),
+                valid_through: Instant(0),
+                result: RemoteResult::Unknown,
+                condition: Some(condition.to_owned()),
+            },
+            true,
+        )
+    }
+}
+
+/// The executor's first placement and renewals are issued by the sole
+/// control voter, the same rule control applies before it starts ordinary
+/// renewal. A checkpoint with any other voter is refused by that rule's name
+/// before control is contacted. Learners are not in the checkpoint; control
+/// refuses those.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn sole_control_voter(
+    checkpoint: &Checkpoint,
+) -> Result<(Uuid, canaveral_supervisor::renewal::Roster), Failure> {
+    let single_voter = super::renewal::StartupRefusal::RequiresSingleVoter.condition();
+    let voters: std::collections::BTreeSet<_> = checkpoint.voter_sets.iter().flatten().collect();
+    if checkpoint.voter_sets.len() != 1 || voters.len() != 1 {
+        tracing::warn!(
+            condition = single_voter,
+            voters = voters.len(),
+            voter_sets = checkpoint.voter_sets.len(),
+            "container executor requires exactly one control voter"
+        );
+        return Err(local(single_voter));
+    }
+    let roster = roster_from_verified_checkpoint(checkpoint).ok_or_else(crypto_error)?;
+    let [(&control, _)] = roster.keys.iter().collect::<Vec<_>>().as_slice() else {
+        return Err(local(single_voter));
+    };
+    Ok((control, roster))
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn refused() -> RemoteResult {
     RemoteResult::Refused {
         reason: RemoteRefusal::ExecutorRefused,
@@ -413,6 +513,8 @@ impl Worker {
 
 #[cfg(any(target_os = "linux", test))]
 mod endpoints;
+#[cfg(any(target_os = "linux", test))]
+mod liveness;
 #[cfg(any(target_os = "linux", test))]
 mod probes;
 
@@ -503,6 +605,126 @@ pub(super) mod tests {
         let status: RenewalStatus = load(&path).unwrap().unwrap();
         assert_eq!(status.condition, None);
         assert_eq!(status.recording_failures, 2);
+    }
+
+    #[test]
+    fn authority_loss_is_named_in_the_receipt_and_survives_cleanup() {
+        let (subject, dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(directory.path().join("queue"), subject, None).unwrap();
+        queue.enqueue(&dispatch).unwrap();
+        let intent = queue.intent(&dispatch).unwrap().unwrap();
+        let path = queue.path(dispatch.work, "receipt");
+        let condition = || load::<Receipt>(&path).unwrap().unwrap().condition;
+        let boot = Uuid::from_u128(33);
+        let running = Some((boot, Instant(10)));
+        queue
+            .save_receipt(&intent, boot, Instant(50), RemoteResult::Started)
+            .unwrap();
+        assert_eq!(queue.result(&dispatch, running), RemoteResult::Started);
+        for loss in [
+            liveness::AuthorityLoss::LeaseExpired,
+            liveness::AuthorityLoss::AttachmentCutoff,
+            liveness::AuthorityLoss::AttachmentRenewalUnconfirmed,
+            liveness::AuthorityLoss::AssignmentFenced,
+            liveness::AuthorityLoss::ClockUnavailable,
+        ] {
+            queue
+                .record_authority_loss(&intent, loss, &"fixture")
+                .unwrap();
+            assert_eq!(queue.result(&dispatch, running), RemoteResult::Unknown);
+            assert_eq!(condition().as_deref(), Some(loss.condition()));
+            assert!(loss.condition().starts_with("host_executor_"));
+            // Cleanup rewrites an unknown receipt before it stops anything.
+            queue
+                .save_receipt(&intent, Uuid::nil(), Instant(0), RemoteResult::Unknown)
+                .unwrap();
+            assert_eq!(condition().as_deref(), Some(loss.condition()));
+        }
+        let reopened = Queue::open_with_clock(queue.root.clone(), subject, None).unwrap();
+        reopened
+            .save_receipt(&intent, Uuid::nil(), Instant(0), RemoteResult::Unknown)
+            .unwrap();
+        assert_eq!(
+            condition().as_deref(),
+            Some("host_executor_boot_clock_unavailable")
+        );
+        reopened
+            .save_receipt(&intent, Uuid::nil(), Instant(0), RemoteResult::Absent)
+            .unwrap();
+        assert_eq!(
+            condition().as_deref(),
+            Some("host_executor_boot_clock_unavailable")
+        );
+        assert_eq!(reopened.result(&dispatch, running), RemoteResult::Absent);
+        let exited = RemoteResult::Exited {
+            container: 0,
+            exit_status: 1,
+        };
+        reopened
+            .save_receipt(&intent, Uuid::nil(), Instant(0), exited)
+            .unwrap();
+        assert_eq!(condition(), None);
+        assert_eq!(reopened.result(&dispatch, running), exited);
+        // Another execution's condition is never carried over.
+        reopened
+            .record_authority_loss(&intent, liveness::AuthorityLoss::LeaseExpired, &"fixture")
+            .unwrap();
+        let other = Intent {
+            generation: Uuid::from_u128(99),
+            ..intent.clone()
+        };
+        reopened
+            .save_receipt(&other, Uuid::nil(), Instant(0), RemoteResult::Unknown)
+            .unwrap();
+        assert_eq!(condition(), None);
+    }
+
+    #[tokio::test]
+    async fn a_second_control_voter_is_refused_by_name_before_contact() {
+        let checkpoint = super::super::control::renewal_tests::heartbeat_tls()
+            .await
+            .checkpoint;
+        let [voters] = checkpoint.voter_sets.as_slice() else {
+            panic!("fixture has one voter set");
+        };
+        let sole = *voters.iter().next().unwrap();
+        let (control, roster) = sole_control_voter(&checkpoint).unwrap();
+        assert_eq!(control, sole);
+        assert_eq!(roster.keys.len(), 1);
+        let second = Uuid::from_u128(4242);
+        let mut joined = checkpoint.clone();
+        joined.voter_sets = vec![[sole, second].into_iter().collect()];
+        let authority = joined.authorities[&sole].clone();
+        joined.authorities.insert(second, authority);
+        let mut joint = checkpoint.clone();
+        joint.voter_sets.push([sole, second].into_iter().collect());
+        let mut replaced = checkpoint.clone();
+        replaced.voter_sets.push([second].into_iter().collect());
+        for checkpoint in [joined, joint, replaced] {
+            assert!(matches!(
+                sole_control_voter(&checkpoint),
+                Err(Failure::Local(name))
+                if name == super::super::renewal::StartupRefusal::RequiresSingleVoter.condition()
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_handoff_is_refused_only_while_no_intent_is_on_disk() {
+        let (subject, dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(directory.path().join("queue"), subject, None).unwrap();
+        let mut wrong = dispatch.clone();
+        wrong.work.permit.reservation_revision = None;
+        assert!(queue.enqueue(&wrong).is_err());
+        assert_eq!(queue.start(&wrong).await, refused());
+        // A conflicting intent reachable on disk can still be launched.
+        let mut conflicting = dispatch.clone();
+        conflicting.spec.name.push_str("-earlier");
+        queue.enqueue(&conflicting).unwrap();
+        assert!(queue.enqueue(&dispatch).is_err());
+        assert_eq!(queue.start(&dispatch).await, RemoteResult::Unknown);
     }
 
     pub(in crate::node_enrolment) fn fixture() -> (SubjectId, RemoteDispatch) {
