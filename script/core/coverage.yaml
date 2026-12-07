@@ -56,6 +56,15 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_natural_exit_reoffers_only_after_policy_backoff
           - command_roundtrip::command_roundtrip
   - capabilities:
+      - feature:remote-service-launch-edit-replacement
+      - feature:host-executor-superseded-terminal-receipt
+      - feature:host-executor-preserves-unacknowledged-terminal-receipt
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_launch_edits_wait_for_old_permit_cleanup_before_replacement
+          - canaverald-bin::node_enrolment::executor::tests::superseded_dispatch_observes_only_its_durable_terminal_receipt
+  - capabilities:
       - feature:container-launch-store-format-fence
     checks:
       - job: core/foundation

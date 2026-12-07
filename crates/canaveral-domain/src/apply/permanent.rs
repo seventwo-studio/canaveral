@@ -504,9 +504,14 @@ pub(super) fn clean_retired_remote_run(
     reader: &impl Reader,
     mut value: PermanentResource,
     work: PermanentWork,
-    exit_sequence: Option<Version>,
+    receipt: Option<RemoteProgress>,
 ) -> Decision<()> {
-    if let Some(sequence) = exit_sequence {
+    if let Some(RemoteProgress {
+        sequence,
+        result: RemoteResult::Exited { .. },
+        ..
+    }) = receipt
+    {
         let run = runs(reader, work.object)?;
         if run
             .get(&work.permit.id)
@@ -518,7 +523,12 @@ pub(super) fn clean_retired_remote_run(
             return Ok(());
         }
     }
-    update_run(plan, reader, &mut value, work, PermanentRunUpdate::Cleaned)?;
+    let change = if receipt.is_some() {
+        RunChange::Update(PermanentRunUpdate::Cleaned)
+    } else {
+        RunChange::CleanUnstarted
+    };
+    change_run(plan, reader, &mut value, work, change)?;
     storage::ensure_detached(reader, work.permit)?;
     plan.put(
         RecordKey::PermanentPermit(work.object, work.replica),
@@ -913,6 +923,7 @@ pub(super) fn retire_absent_remote_run(
 
 enum RunChange {
     Update(PermanentRunUpdate),
+    CleanUnstarted,
     RetireAbsent {
         sequence: Version,
         promote_committed_exit: bool,
@@ -968,6 +979,13 @@ fn change_run(
     );
     let update = match change {
         RunChange::Update(update) => update,
+        RunChange::CleanUnstarted => {
+            if !unobserved(&run, value) || run.hold.is_some() {
+                return Err(ErrorCode::PermanentBusy.into());
+            }
+            run.retiring = true;
+            PermanentRunUpdate::Cleaned
+        }
         RunChange::RetireAbsent { sequence, .. } => {
             if promote_committed_exit {
                 if !run.sample.is_some_and(|sample| {

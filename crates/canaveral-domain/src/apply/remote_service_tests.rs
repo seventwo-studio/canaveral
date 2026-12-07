@@ -1581,3 +1581,171 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
         }
     }
 }
+
+#[test]
+fn remote_launch_edits_wait_for_old_permit_cleanup_before_replacement() {
+    for field in ["command", "args", "image"] {
+        let (mut tx, object, owner, mut spec) = fixture_with_service();
+        let resolve = |generation, images| RemotePlacement::ResolveImages {
+            object,
+            generation,
+            images: Some(images),
+        };
+        let offer = |replica, generation| RemotePlacement::Offer {
+            object,
+            replica,
+            generation,
+            node: HOST,
+        };
+        let release = |replica| RemotePlacement::Release { object, replica };
+        attest(&mut tx, HOST);
+        remote(&mut tx, CONTROL, resolve(1, images()));
+        assert_eq!(place_replica(&mut tx, object, 0), HOST);
+        assert_eq!(place_replica(&mut tx, object, 1), HOST);
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        let report = |sequence, result| RemotePlacement::Report {
+            progress: RemoteProgress {
+                work,
+                sequence,
+                result,
+            },
+            enrolment_key: HOST_KEY.into(),
+        };
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(1, RemoteResult::Accepted)),
+            Applied::Empty
+        );
+        let started = resource_reply(remote(&mut tx, CONTROL, report(2, RemoteResult::Started)));
+        let PermanentConfig::Service(service) = &mut spec.workload else {
+            unreachable!();
+        };
+        let mut updated_images = images();
+        match field {
+            "command" => service.containers[0].command = Some(vec!["/bin/hello".into()]),
+            "args" => service.containers[0].args = Some(vec!["new".into()]),
+            "image" => {
+                service.containers[0].image.id = id(999);
+                updated_images.insert(id(999), updated_images[&id(990)].clone());
+            }
+            _ => unreachable!(),
+        }
+        let edited = resource_reply(run(
+            &mut tx,
+            command(
+                owner,
+                40,
+                Some(started.version),
+                Mutation::EditPermanent {
+                    object,
+                    manager: PermanentManager::Direct,
+                    patch: serde_json::to_value(&spec).unwrap(),
+                },
+            ),
+        ));
+        assert_eq!(edited.generation, 2, "{field}");
+        assert_eq!(edited.spec, spec);
+        attest(&mut tx, HOST);
+        // Resolving the new generation can replace the old pin while another
+        // replica still needs to finish reporting cleanup.
+        resource_reply(remote(&mut tx, CONTROL, resolve(2, updated_images.clone())));
+        let old = dispatch(&tx, HOST, None).0.unwrap();
+        assert_eq!(old.work, work);
+        assert!(old.images.is_empty());
+        assert_eq!(old.progress.unwrap().result, RemoteResult::Started);
+        let Collection::Permanent { project, .. } = object.collection else {
+            unreachable!();
+        };
+        assert!(!committed_container_work(
+            &tx,
+            &fixture_node(&tx, HOST),
+            project,
+            work,
+            container_launch_digest(&started.spec, &images())
+        )
+        .unwrap());
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(1, RemoteResult::Accepted)),
+            Applied::Rejected(ErrorCode::PermanentReportAuthority)
+        );
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(3, RemoteResult::Started)),
+            Applied::Empty
+        );
+        assert_eq!(
+            dispatch(&tx, HOST, None)
+                .0
+                .unwrap()
+                .progress
+                .unwrap()
+                .sequence,
+            2
+        );
+        remote(&mut tx, CONTROL, report(3, RemoteResult::Unknown));
+        assert_eq!(remote(&mut tx, CONTROL, offer(0, 1)), Applied::Empty);
+        assert_eq!(remote(&mut tx, CONTROL, offer(0, 2)), Applied::Empty);
+        assert_eq!(
+            remote(&mut tx, CONTROL, release(0)),
+            Applied::Rejected(ErrorCode::PermanentBusy)
+        );
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(5, RemoteResult::Absent)),
+            Applied::Rejected(ErrorCode::PermanentReportStale)
+        );
+        resource_reply(remote(&mut tx, CONTROL, report(4, RemoteResult::Absent)));
+        resource_reply(remote(&mut tx, CONTROL, offer(0, 1)));
+        assert!(permanent::report_permit(&tx, object, 0).unwrap().is_none());
+        assert!(matches!(
+            remote(&mut tx, CONTROL, release(0)),
+            Applied::Resource(Resource::Node(_))
+        ));
+
+        // Slot 1 was offered but never accepted, so it can retire without a
+        // host absence receipt. Neither old permit can be accepted again.
+        resource_reply(remote(&mut tx, CONTROL, offer(1, 1)));
+        assert!(permanent::report_permit(&tx, object, 1).unwrap().is_none());
+        assert!(matches!(
+            remote(&mut tx, CONTROL, release(1)),
+            Applied::Resource(Resource::Node(_))
+        ));
+        let View::ServicePlacement {
+            decision:
+                PlacementDecision::Place {
+                    node,
+                    expected_revision,
+                    ..
+                },
+            ..
+        } = placement(&tx, object, 0)
+        else {
+            panic!("expected placement for the edited generation");
+        };
+        assert_eq!(node, HOST);
+        assert!(matches!(
+            remote(
+                &mut tx,
+                CONTROL,
+                RemotePlacement::Reserve {
+                    object,
+                    replica: 0,
+                    generation: 2,
+                    node,
+                    ledger_revision: expected_revision,
+                }
+            ),
+            Applied::Resource(Resource::Node(_))
+        ));
+        let Applied::PermanentPermit(new) = remote(&mut tx, CONTROL, offer(0, 2)) else {
+            panic!("expected replacement after exact cleanup");
+        };
+        let replacement = dispatch(&tx, HOST, None).0.unwrap();
+        assert_ne!(new.id, work.permit.id);
+        assert_eq!(replacement.work.permit, new);
+        assert_eq!(replacement.spec, spec);
+        assert_eq!(replacement.images, updated_images);
+        assert!(replacement.progress.is_none());
+        assert_eq!(
+            remote(&mut tx, CONTROL, release(0)),
+            Applied::Rejected(ErrorCode::PermanentReportStale)
+        );
+    }
+}

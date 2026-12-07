@@ -694,6 +694,13 @@ or for a nonzero exit under `on_failure`. A successful exit under
 `on_failure` or any exit under `never` suppresses a replacement at that
 generation.
 
+Editing a running service's command, arguments or image withdraws the old
+permit's renewal. Control keeps receiving cleanup reports for that permit
+and waits for the host to confirm absence before replacing its replica.
+The host retains that receipt until control acknowledges it.
+The replacement uses a fresh permit and the edited generation's pinned
+image and launch settings.
+
 ~~~bash
 version=$(cnv permanent --organisation "$ORG" --project "$PROJECT" service show "$CLIENT" | jq -er .version)
 cnv permanent --organisation "$ORG" --project "$PROJECT" service delete "$CLIENT" --version "$version"

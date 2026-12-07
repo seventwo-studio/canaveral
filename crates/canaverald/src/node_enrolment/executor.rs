@@ -123,6 +123,16 @@ impl Queue {
     }
 
     pub(super) fn intent(&self, dispatch: &RemoteDispatch) -> Result<Option<Intent>, Failure> {
+        let intent = self.bound_intent(dispatch)?;
+        if intent.as_ref().is_some_and(|intent| {
+            intent.dispatch.spec != dispatch.spec || intent.dispatch.images != dispatch.images
+        }) {
+            return Err(local("host_executor_work_conflict"));
+        }
+        Ok(intent)
+    }
+
+    fn bound_intent(&self, dispatch: &RemoteDispatch) -> Result<Option<Intent>, Failure> {
         if dispatch.work.node() != self.subject.actor()
             || dispatch.work.permit.reservation_revision.is_none()
             || dispatch.assignment_id
@@ -137,8 +147,6 @@ impl Queue {
                 if intent.installation == self.subject.installation_id
                     && intent.dispatch.work == dispatch.work
                     && intent.dispatch.assignment_id == dispatch.assignment_id
-                    && intent.dispatch.spec == dispatch.spec
-                    && intent.dispatch.images == dispatch.images
                     && !intent.generation.is_nil() =>
             {
                 Ok(Some(intent))
@@ -149,6 +157,9 @@ impl Queue {
     }
 
     fn enqueue(&self, dispatch: &RemoteDispatch) -> Result<(), Failure> {
+        if Self::is_cleanup_dispatch(dispatch) {
+            return Err(local("host_executor_cleanup_only"));
+        }
         if self.intent(dispatch)?.is_some() {
             return Ok(());
         }
@@ -252,14 +263,19 @@ impl Queue {
     }
 
     fn retirement_confirmed(&self, intent: &Intent, fenced: &[Uuid]) -> bool {
+        let work = intent.dispatch.work;
+        if load::<TerminalAck>(&self.path(work, "terminal-ack")).is_ok_and(|ack| {
+            ack.is_some_and(|ack| ack.work == work && ack.generation == intent.generation)
+        }) {
+            return true;
+        }
+        // A fence withdraws execution authority immediately. Control can
+        // still need this receipt to release a superseded permit.
         fenced.contains(&intent.generation)
-            || load::<TerminalAck>(&self.path(intent.dispatch.work, "terminal-ack")).is_ok_and(
-                |ack| {
-                    ack.is_some_and(|ack| {
-                        ack.work == intent.dispatch.work && ack.generation == intent.generation
-                    })
-                },
-            )
+            && self
+                .path(work, "receipt")
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     }
 
     fn prune_retired_sidecars(&self, intent: &Intent) -> Result<(), Failure> {
@@ -374,6 +390,34 @@ impl Queue {
                 receipt.result
             }
             _ => RemoteResult::Unknown,
+        }
+    }
+
+    fn is_cleanup_dispatch(dispatch: &RemoteDispatch) -> bool {
+        dispatch.images.is_empty()
+            && dispatch
+                .progress
+                .is_some_and(|progress| progress.work == dispatch.work)
+    }
+
+    fn terminal_cleanup_result(&self, dispatch: &RemoteDispatch) -> RemoteResult {
+        let work = dispatch.work;
+        let Ok(Some(intent)) = self.bound_intent(dispatch) else {
+            return RemoteResult::Unknown;
+        };
+        let Ok(Some(receipt)) = load::<Receipt>(&self.path(work, "receipt")) else {
+            return RemoteResult::Unknown;
+        };
+        if receipt.work == work
+            && receipt.generation == intent.generation
+            && matches!(
+                receipt.result,
+                RemoteResult::Absent | RemoteResult::Exited { .. } | RemoteResult::Refused { .. }
+            )
+        {
+            receipt.result
+        } else {
+            RemoteResult::Unknown
         }
     }
 }
@@ -540,6 +584,9 @@ impl placement::Executor for Queue {
         let dispatch = dispatch.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
+                if Self::is_cleanup_dispatch(&dispatch) {
+                    return RemoteResult::Unknown;
+                }
                 if queue.enqueue(&dispatch).is_ok() {
                     return RemoteResult::Unknown;
                 }
@@ -575,6 +622,9 @@ impl placement::Executor for Queue {
         let dispatch = dispatch.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
+                if Self::is_cleanup_dispatch(&dispatch) {
+                    return queue.terminal_cleanup_result(&dispatch);
+                }
                 let clock = queue.sample();
                 let result = queue.result(&dispatch, clock);
                 if let (RemoteResult::Started, Some((boot, now))) = (result, clock) {
@@ -690,7 +740,7 @@ pub(super) mod tests {
         wrong.work.permit.reservation_revision = Some(99);
         queue.acknowledge_terminal(wrong).unwrap();
         assert!(!queue.retirement_confirmed(&intent, &[]));
-        assert!(queue.retirement_confirmed(&intent, &[intent.generation]));
+        assert!(!queue.retirement_confirmed(&intent, &[intent.generation]));
         report.result = RemoteResult::Exited {
             container: 0,
             exit_status: 0,
@@ -921,6 +971,11 @@ pub(super) mod tests {
                 generation: 1,
             },
         };
+        let manifest = RegistryBlob {
+            digest: format!("sha256:{}", "a".repeat(64)),
+            size: 642,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        };
         (
             subject,
             RemoteDispatch {
@@ -935,10 +990,82 @@ pub(super) mod tests {
                         replicas: 1,
                     }),
                 },
-                images: Default::default(),
+                images: [(
+                    Uuid::from_u128(9),
+                    RegistryImageDescriptor {
+                        name: RegistryRepository {
+                            registry: "registry.example".into(),
+                            repository: "fixture/hello".into(),
+                        },
+                        root: manifest.clone(),
+                        manifest,
+                        platform: RegistryPlatform::Arm64,
+                    },
+                )]
+                .into(),
                 progress: None,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn superseded_dispatch_observes_only_its_durable_terminal_receipt() {
+        let (subject, original) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(directory.path().join("queue"), subject, None).unwrap();
+        queue.enqueue(&original).unwrap();
+        let intent = queue.intent(&original).unwrap().unwrap();
+        let mut retiring = original.clone();
+        retiring.spec.name.push_str("-edited");
+        retiring.images.clear();
+        retiring.progress = Some(RemoteProgress {
+            work: original.work,
+            sequence: 3,
+            result: RemoteResult::Unknown,
+        });
+        assert!(queue.enqueue(&retiring).is_err());
+        assert_eq!(queue.start(&retiring).await, RemoteResult::Unknown);
+        assert_eq!(queue.observe(&retiring).await, RemoteResult::Unknown);
+        assert!(queue.retirement_confirmed(&intent, &[intent.generation]));
+        queue
+            .save_receipt(
+                &intent,
+                Uuid::from_u128(77),
+                Instant(u64::MAX),
+                RemoteResult::Started,
+            )
+            .unwrap();
+        assert_eq!(queue.observe(&retiring).await, RemoteResult::Unknown);
+        queue
+            .save_receipt(&intent, Uuid::nil(), Instant(0), RemoteResult::Absent)
+            .unwrap();
+        let reopened = Queue::open_with_clock(queue.root.clone(), subject, None).unwrap();
+        assert!(!reopened.retirement_confirmed(&intent, &[intent.generation]));
+        assert_eq!(reopened.observe(&retiring).await, RemoteResult::Absent);
+        reopened
+            .acknowledge_terminal(RemoteProgress {
+                work: retiring.work,
+                sequence: 4,
+                result: RemoteResult::Absent,
+            })
+            .unwrap();
+        assert!(reopened.retirement_confirmed(&intent, &[intent.generation]));
+
+        let mut wrong = retiring.clone();
+        wrong.work.permit.generation += 1;
+        wrong.progress.as_mut().unwrap().work = wrong.work;
+        assert_eq!(reopened.observe(&wrong).await, RemoteResult::Unknown);
+        wrong = retiring.clone();
+        wrong.assignment_id = Uuid::nil();
+        assert_eq!(reopened.observe(&wrong).await, RemoteResult::Unknown);
+        let wrong_intent = Intent {
+            generation: Uuid::from_u128(99),
+            ..intent
+        };
+        reopened
+            .save_receipt(&wrong_intent, Uuid::nil(), Instant(0), RemoteResult::Absent)
+            .unwrap();
+        assert_eq!(reopened.observe(&retiring).await, RemoteResult::Unknown);
     }
 
     #[tokio::test]

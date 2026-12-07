@@ -308,7 +308,11 @@ impl PlacementReconciler {
                                     ..
                                 }
                             )
-                        }))
+                        })
+                        || (permit.generation < resource.generation
+                            && run.first_dispatch.is_none()
+                            && run.sample.is_none()
+                            && run.hold.is_none()))
             })
         };
         if deleting {
@@ -348,6 +352,20 @@ impl PlacementReconciler {
                 )
                 .await?;
             }
+            return Ok(true);
+        }
+        if view
+            .reservation
+            .is_some_and(|held| held.generation < resource.generation)
+        {
+            submit(
+                store,
+                replicated,
+                self.controller,
+                RemotePlacement::Release { object, replica },
+                signal,
+            )
+            .await?;
             return Ok(true);
         }
         if view.restart_blocked {
