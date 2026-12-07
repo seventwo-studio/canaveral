@@ -25,6 +25,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
+          - canaveral_domain::remote_service::tests::container_launch_digest_golden
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::container_lease_binds_accepted_work_without_vm_fallback
           - canaverald-bin::node_enrolment::first_placement::tests::first_placement_checks_signed_horizon_and_full_committed_binding
           - canaverald-bin::node_enrolment::executor::tests::proven_absence_is_terminal_and_bound_to_the_exact_intent
