@@ -1267,7 +1267,9 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
         },
     );
     assert_eq!(place_replica(&mut tx, object, 0), HOST);
-    let work = dispatch(&tx, HOST, None).0.unwrap().work;
+    let offered = dispatch(&tx, HOST, None).0.unwrap();
+    let work = offered.work;
+    let launch = container_launch_digest(&offered.spec, &offered.images);
     let report = |sequence, result| RemotePlacement::Report {
         progress: RemoteProgress {
             work,
@@ -1286,6 +1288,56 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
         Applied::Empty
     );
     let started = resource_reply(remote(&mut tx, CONTROL, report(2, RemoteResult::Started)));
+    let execution_id = id(35);
+    let position = LeasePosition {
+        term: 1,
+        index: 20,
+        leader: CONTROL.node_id,
+    };
+    let admission = LeaseAdmission {
+        binding: LeaseBinding::Container { work, launch },
+        execution: ProtectedExecution {
+            installation_id: id(90),
+            workload_id: offered.assignment_id,
+            node: HOST,
+            generation: work.generation(),
+            execution_generation: execution_id,
+            epoch: LEASE_EPOCH,
+            boot_origin: id(36),
+            supervisor_origin: 1,
+        },
+        permit_id: work.permit.id,
+        admission: position,
+        required_revocation: 0,
+        roster: position,
+        voter_keys_digest: [8; 32],
+    };
+    assert_eq!(
+        apply(
+            &mut tx,
+            Command::V2(CommandV2 {
+                actor: Actor::Internal,
+                at: 0,
+                operation: None,
+                if_match: None,
+                mutation: Mutation::AdmitProtectedExecution { admission },
+            })
+        )
+        .unwrap(),
+        Applied::Empty.into()
+    );
+    let floor = |tx: &MemoryTransaction, node| {
+        read_as(
+            tx,
+            Actor::Internal,
+            QueryKind::ContainerFenceFloor {
+                node,
+                executions: vec![execution_id],
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(floor(&tx, HOST), View::ContainerFenceFloor(Vec::new()));
     let deleting = resource_reply(run(
         &mut tx,
         command(
@@ -1296,6 +1348,17 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
         ),
     ));
     assert_eq!(deleting.state, PermanentState::Deleting);
+    assert_eq!(deleting.generation, started.generation);
+    assert_eq!(deleting.spec.replica_count(), started.spec.replica_count());
+    assert_eq!(
+        floor(&tx, HOST),
+        View::ContainerFenceFloor(vec![execution_id])
+    );
+    assert_eq!(floor(&tx, SECOND), View::ContainerFenceFloor(Vec::new()));
+    assert_eq!(
+        crate::lease::retired_container_execution(&tx, work).unwrap(),
+        None
+    );
     attest(&mut tx, HOST);
     // The exact permit is still delivered so its host can report the end,
     // and renewal is withdrawn.
@@ -1306,7 +1369,6 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
     let Collection::Permanent { project, .. } = object.collection else {
         unreachable!()
     };
-    let launch = container_launch_digest(&delivered.spec, &delivered.images);
     assert!(!committed_container_work(&tx, &node, project, work, launch).unwrap());
     // Running reports are acknowledged without a transition.
     assert_eq!(
@@ -1334,6 +1396,25 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
         ),
         Applied::Rejected(ErrorCode::PermanentReportStale)
     );
+    // A retiring exit bypasses ordinary live-exit handling, so the
+    // report boundary itself must reject the first out-of-range ordinal.
+    let PermanentConfig::Service(service) = &started.spec.workload else {
+        panic!("expected service");
+    };
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            report(
+                3,
+                RemoteResult::Exited {
+                    container: u16::try_from(service.containers.len()).unwrap(),
+                    exit_status: 0,
+                },
+            ),
+        ),
+        Applied::Rejected(ErrorCode::InvalidRequest)
+    );
     // Lease loss: the host first reports unknown, so the run stays held and
     // the replica cannot be released.
     let _ = remote(&mut tx, CONTROL, report(3, RemoteResult::Unknown));
@@ -1359,6 +1440,10 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
         Applied::Rejected(ErrorCode::PermanentReportStale)
     );
     let resource = resource_reply(remote(&mut tx, CONTROL, report(4, RemoteResult::Absent)));
+    assert_eq!(
+        crate::lease::retired_container_execution(&tx, work).unwrap(),
+        Some(execution_id)
+    );
     assert!(!resource
         .conditions
         .iter()
@@ -1374,16 +1459,23 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
     assert!(dispatch(&tx, HOST, None).0.is_none());
     // The existing cleanup releases the permit, then the replica is
     // unassigned and the last replica confirms removal.
-    let _ = remote(
-        &mut tx,
-        CONTROL,
-        RemotePlacement::Offer {
-            object,
-            replica: 0,
-            generation: 1,
-            node: HOST,
-        },
+    let offer = RemotePlacement::Offer {
+        object,
+        replica: 0,
+        generation: 1,
+        node: HOST,
+    };
+    let progress_key = RecordKey::RemoteProgress(object, 0);
+    let committed_absence = tx.get(&progress_key).unwrap().unwrap();
+    // Model an inconsistent store that lost the terminal receipt but kept
+    // the run. The missing receipt must not make an observed run unstarted.
+    tx.put(progress_key.clone(), Record::Pruned).unwrap();
+    assert_eq!(
+        remote(&mut tx, CONTROL, offer.clone()),
+        Applied::Rejected(ErrorCode::PermanentBusy)
     );
+    tx.put(progress_key, committed_absence).unwrap();
+    let _ = remote(&mut tx, CONTROL, offer);
     let cleaned = execution(&tx);
     assert!(cleaned.permit.is_none() && cleaned.runs.is_empty());
     assert!(cleaned.reservation.is_some());
@@ -1485,6 +1577,22 @@ fn deletion_finishes_for_terminal_receipts_before_or_after_delete() {
             generation: 1,
             node: HOST,
         };
+        if before_delete && policy == RestartPolicy::Never {
+            let key = RecordKey::PermanentRuns(object);
+            let Some(Record::PermanentRuns(committed)) = tx.get(&key).unwrap() else {
+                panic!("expected committed run");
+            };
+            let mut older = committed.clone();
+            older[0].sample.as_mut().unwrap().sequence -= 1;
+            // A receipt may promote only the exit sample it committed,
+            // even if the remaining sample would accept a newer sequence.
+            tx.put(key.clone(), Record::PermanentRuns(older)).unwrap();
+            assert_eq!(
+                remote(&mut tx, CONTROL, offer.clone()),
+                Applied::Rejected(ErrorCode::PermanentReportStale)
+            );
+            tx.put(key, Record::PermanentRuns(committed)).unwrap();
+        }
         for _ in 0..2 {
             assert!(!matches!(
                 remote(&mut tx, CONTROL, offer.clone()),

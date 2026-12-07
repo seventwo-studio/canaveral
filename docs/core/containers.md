@@ -417,7 +417,8 @@ The existing certified cutoff still applies while recording fails.
 Finished queue files are pruned after control confirms a fence or commits a
 terminal report for their exact execution. The terminal acknowledgement also
 allows cleanup of a pre-launch refusal that never acquired a lease record.
-The fence floor includes committed drain and service generation replacement.
+The fence floor includes committed drain, service generation replacement,
+and service deletion.
 Malformed queue rows are flagged and skipped.
 A full execution set reports `host_executor_execution_capacity`. Known
 pre-launch refusals retain a condition in the local receipt and use
@@ -815,13 +816,16 @@ receives that exit after the host proves cleanup. If the shim or daemon
 disappears before returning a status and no verified status was saved, the
 host can still prove absence but cannot report an exit code.
 
-Deleting a remote service withdraws renewal authority, so its host loses
-the lease and cleans up. Control still delivers the exact dispatched permit
-while the service is deleting, and the host only observes it. Started and
-probe reports are acknowledged without a transition. `unknown` keeps the run
-held. A proven `absent`, in sequence, clears the hold, records the replica as
-stopped and retires the admission. The reconciler then cleans the run and
-releases the permit, unassigns the replica from its host, and confirms
-removal from the last replica once every replica is unbound. A natural exit
-or refusal first reported after deletion is refused. That replica keeps
-its permit and deletion waits; finishing it is not built yet.
+Deleting a remote service withdraws renewal authority and adds its admitted
+executions to the host's fence floor. The host can stop them on its next
+successful floor read. If control is unreachable, the lease deadline still
+bounds execution.
+
+Control keeps accepting cleanup reports for the exact dispatched permit.
+Started and probe reports are acknowledged without a transition, and
+`unknown` keeps the run held. A proven `absent` or `exited` receipt records
+that the replica stopped. A `refused` receipt can retire a launch that never
+produced a runtime observation. Control accepts these terminal receipts
+during deletion and retires the matching admission. The reconciler cleans
+the run, releases the permit and reservation, and removes the service once
+all replicas are unbound.

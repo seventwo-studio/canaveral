@@ -253,6 +253,21 @@ coverage:
           - canaveral_network::tests::renewal_flushes_intent_and_never_resurrects_an_attachment
           - canaveral_network::resolver::tests::unavailable_project_evidence_is_distinct_from_an_empty_answer
   - capabilities:
+      - feature:remote-service-delete-fences-live-execution
+    checks:
+      - job: core/foundation
+        tests: [canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_after_lease_loss_retires_the_exact_permit_and_finishes]
+      - job: core/host-executor-native
+        tests: [canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end]
+  - capabilities:
+      - feature:remote-service-retiring-exit-ordinal-bound
+      - feature:remote-service-cleanup-requires-consistent-execution-evidence
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_after_lease_loss_retires_the_exact_permit_and_finishes
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_finishes_for_terminal_receipts_before_or_after_delete
+  - capabilities:
       - feature:host-executor-concurrent-project-workloads
       - feature:host-executor-probed-http-200-through-project-dns
       - feature:host-executor-probe-withdrawal-without-restart

@@ -1131,6 +1131,116 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     );
     println!("server remained attached beyond its first certified horizon");
 
+    // Qualify live deletion separately so the first server can still prove
+    // watchdog containment after control is disconnected.
+    let deleting_object = Object {
+        id: Uuid::new_v4(),
+        ..object
+    };
+    let mut spec = dispatch.spec.clone();
+    spec.name = "delete-while-running".into();
+    let create = Mutation::CreatePermanent {
+        object: deleting_object,
+        manager: PermanentManager::Direct,
+        spec: Box::new(spec),
+    };
+    let mutate = |mutation, if_match| {
+        let operation = Some(Operation {
+            id: Uuid::new_v4(),
+            fingerprint: Fingerprint::of(&serde_json::to_vec(&mutation).unwrap()),
+        });
+        fixture.store.propose(Command::V2(CommandV2 {
+            actor: fixture.operator,
+            at: 0,
+            if_match,
+            operation,
+            mutation,
+        }))
+    };
+    let read_delete_target = || {
+        fixture.store.read(Query {
+            actor: fixture.operator,
+            at: 0,
+            kind: QueryKind::Get(Subject::Object(deleting_object)),
+        })
+    };
+    let created = mutate(create, None).await.unwrap();
+    assert!(
+        matches!(created, Outcome::V1(Applied::Resource(_))),
+        "{created:?}"
+    );
+    let version = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let passed = host_member
+                .pass(&probe, Some(&queue), &mut exchange)
+                .await
+                .is_ok();
+            planner
+                .step(&fixture.store, true, Some(&imports), None)
+                .await
+                .unwrap();
+            let View::Resource(Resource::Permanent(value)) =
+                read_delete_target().await.unwrap().unwrap().value
+            else {
+                panic!("expected deletion target");
+            };
+            let ready_and_renewed = value.observed.iter().any(|row| {
+                row.state == ReplicaState::Ready
+                    && control
+                        .extended_leases
+                        .lock()
+                        .unwrap()
+                        .contains_key(&row.permit_id)
+            });
+            if ready_and_renewed {
+                break value.version;
+            }
+            tokio::time::sleep(host_member.next_pause(passed)).await;
+        }
+    })
+    .await
+    .expect("deletion target did not become ready with a renewed lease");
+    let delete_started = std::time::Instant::now();
+    // Allow several floor-read and member passes plus cleanup, but require
+    // removal far sooner than a newly issued 90-second lease could expire.
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let deleting = mutate(
+            Mutation::DeletePermanent {
+                object: deleting_object,
+            },
+            Some(version),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(deleting, Outcome::V1(Applied::Resource(_))),
+            "{deleting:?}"
+        );
+        loop {
+            let passed = host_member
+                .pass(&probe, Some(&queue), &mut exchange)
+                .await
+                .is_ok();
+            planner
+                .step(&fixture.store, true, Some(&imports), None)
+                .await
+                .unwrap();
+            match read_delete_target().await.unwrap() {
+                Err(ErrorCode::NotFound) => break,
+                Ok(_) => {}
+                Err(error) => panic!("read of deleting service failed: {error:?}"),
+            }
+            tokio::time::sleep(host_member.next_pause(passed)).await;
+        }
+    })
+    .await
+    .expect("deleting a running service did not finish in 25 seconds with reachable control");
+    println!("removed running service in {:?}", delete_started.elapsed());
+    assert!(
+        namespace_pin.exists(),
+        "deletion stopped the unrelated server"
+    );
+
     let cgroup = server_cgroup(&root);
     control.park.store(true, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(8), async {

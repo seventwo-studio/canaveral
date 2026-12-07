@@ -1,9 +1,9 @@
 //! Committed admission for an already placed, lease-protected execution.
 use crate::{
     permanent_assignment, Collection, Command, ErrorCode, Fingerprint, HostRole, Mutation,
-    NodeActor, NodeState, Object, PermanentKind, PermanentProtection, PermanentWork, Reader,
-    Record, RecordKey, RemotePlacement, RemoteResult, Resource, StorageResult, StoreError, Subject,
-    Version,
+    NodeActor, NodeState, Object, PermanentKind, PermanentProtection, PermanentState,
+    PermanentWork, Reader, Record, RecordKey, RemotePlacement, RemoteResult, Resource,
+    StorageResult, StoreError, Subject, Version,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -235,7 +235,9 @@ pub(crate) fn container_fence_floor(
         }
         let replaced = match reader.get(&RecordKey::Subject(Subject::Object(work.object)))? {
             Some(Record::Resource(Resource::Permanent(value))) => {
-                value.generation != work.generation() || work.replica >= value.spec.replica_count()
+                value.state == PermanentState::Deleting
+                    || value.generation != work.generation()
+                    || work.replica >= value.spec.replica_count()
             }
             Some(Record::Pruned) | None => true,
             _ => return Err(StoreError::Corrupt),
