@@ -470,4 +470,77 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_probe_is_reported_only_after_started_and_only_from_this_boot() {
+        let (subject, mut dispatch) = super::super::tests::fixture();
+        let work = dispatch.work;
+        let PermanentConfig::Service(service) = &mut dispatch.spec.workload else {
+            panic!("fixture service");
+        };
+        service.containers.push(ServiceContainer {
+            name: "server".into(),
+            image: ImageRef {
+                id: Uuid::from_u128(124),
+            },
+            resources: Resources::default(),
+            ports: vec![ServicePort {
+                name: "http".into(),
+                port: 8080,
+            }],
+            health_check: Some(HealthCheck {
+                port: "http".into(),
+                interval_seconds: 5,
+                timeout_seconds: 1,
+                failure_threshold: 1,
+                success_threshold: 2,
+            }),
+            restart_policy: RestartPolicy::Never,
+            volumes: Vec::new(),
+            secrets: Vec::new(),
+        });
+        let path = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(path.path().join("queue"), subject, None).unwrap();
+        queue.enqueue(&dispatch).unwrap();
+        let intent = queue.intent(&dispatch).unwrap().unwrap();
+        let boot = Uuid::from_u128(37);
+        let report = ServiceProbeReport {
+            version: 1,
+            container: 0,
+            sequence: 1,
+            passed: true,
+        };
+        let progress = |sequence, result| {
+            Some(RemoteProgress {
+                work,
+                sequence,
+                result,
+            })
+        };
+        // A fresh sample cannot be reported before control saw Started.
+        record_test_sample(&queue, &intent, boot, Instant(5), report);
+        assert_eq!(
+            observed(
+                &queue,
+                &intent,
+                progress(1, RemoteResult::Accepted),
+                boot,
+                Instant(5)
+            )
+            .unwrap(),
+            RemoteResult::Started
+        );
+        // After Started, a sample from another boot is not this replica's.
+        record_test_sample(&queue, &intent, Uuid::from_u128(38), Instant(6), report);
+        let started = progress(2, RemoteResult::Started);
+        assert_eq!(
+            observed(&queue, &intent, started, boot, Instant(7)).unwrap(),
+            RemoteResult::Started
+        );
+        record_test_sample(&queue, &intent, boot, Instant(6), report);
+        assert_eq!(
+            observed(&queue, &intent, started, boot, Instant(7)).unwrap(),
+            RemoteResult::Probe { sample: report }
+        );
+    }
 }

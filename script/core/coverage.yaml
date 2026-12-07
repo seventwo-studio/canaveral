@@ -58,6 +58,50 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::executor::tests::a_second_control_voter_is_refused_by_name_before_contact
   - capabilities:
+      - feature:host-executor-handoff-refused-only-without-intent
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::a_failed_handoff_is_refused_only_while_no_intent_is_on_disk
+  - capabilities:
+      - feature:host-executor-endpoint-read-bound
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::a_read_slower_than_its_bound_is_not_published
+  - capabilities:
+      - feature:host-executor-stalled-endpoint-clock-withdraw
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::endpoints::tests::a_committed_clock_that_advanced_too_slowly_withdraws_evidence
+  - capabilities:
+      - feature:host-executor-probe-boot-match
+      - feature:host-executor-probe-after-started
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::probes::tests::a_probe_is_reported_only_after_started_and_only_from_this_boot
+  - capabilities:
+      - feature:host-executor-endpoint-reply-recipient
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::member::tests::endpoint_reply_for_another_recipient_is_rejected
+  - capabilities:
+      - feature:project-network-strictly-later-renewal
+      - feature:project-network-renewal-dispatch-margin
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::renewal_requires_a_strictly_later_deadline
+          - canaveral_network::tests::renewal_requires_the_old_deadline_to_cover_the_dispatch_margin
+  - capabilities:
+      - feature:lease-node-term-zero-roster-bootstrap-only
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::a_term_zero_roster_past_the_bootstrap_entry_cannot_renew]
+  - capabilities:
       - network-effect:RenewDeadline
       - feature:project-network-exact-deadline-renewal
       - feature:project-network-stale-dns-distinct-from-empty

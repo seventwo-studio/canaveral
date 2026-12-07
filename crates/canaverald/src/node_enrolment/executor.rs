@@ -696,6 +696,23 @@ pub(super) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_failed_handoff_is_refused_only_while_no_intent_is_on_disk() {
+        let (subject, dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(directory.path().join("queue"), subject, None).unwrap();
+        let mut wrong = dispatch.clone();
+        wrong.work.permit.reservation_revision = None;
+        assert!(queue.enqueue(&wrong).is_err());
+        assert_eq!(queue.start(&wrong).await, refused());
+        // A conflicting intent reachable on disk can still be launched.
+        let mut conflicting = dispatch.clone();
+        conflicting.spec.name.push_str("-earlier");
+        queue.enqueue(&conflicting).unwrap();
+        assert!(queue.enqueue(&dispatch).is_err());
+        assert_eq!(queue.start(&dispatch).await, RemoteResult::Unknown);
+    }
+
     pub(in crate::node_enrolment) fn fixture() -> (SubjectId, RemoteDispatch) {
         let subject = SubjectId {
             installation_id: Uuid::from_u128(1),
