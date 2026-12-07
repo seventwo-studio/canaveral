@@ -677,7 +677,9 @@ direction, and reaching it retires the transport as a server-initiated
 rekey does. Reopen the capability channel to authenticate against the
 existing pin. A command running when its transport retires has no exit
 report. It becomes unknown, and its pending record holds new commands for
-the rest of that execution. SSH messages
+the rest of that execution. Each such retirement logs the operator warning
+`ssh_transport_retired_at_rekey` with the lease and execution IDs. Long,
+high-volume command or terminal streams should expect it after 1 GiB. SSH messages
 advertise a 32 KiB maximum channel packet and window, with a four-message
 channel queue. The library bounds identification lines at 255 bytes and
 accepts at most 20 preceding lines. It rejects transport packet lengths above

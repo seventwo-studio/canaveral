@@ -1500,6 +1500,7 @@ coverage:
           - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
   - capabilities:
       - feature:ssh-no-time-rekey-and-byte-retirement
+      - feature:ssh-rekey-retirement-operator-warning
     checks:
       - job: core/foundation
         tests:

@@ -1550,9 +1550,49 @@ async fn ssh_auth_channel_open_and_subsystem_phases_have_deadlines() {
     futures_util::future::join_all(tests).await;
 }
 
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capture warnings as JSON lines on this test's thread. `#[tokio::test]`
+/// runs every spawned task on that thread.
+fn capture_warnings() -> (
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .json()
+        .with_writer(move || Capture(writer.clone()))
+        .finish();
+    (output, tracing::subscriber::set_default(subscriber))
+}
+
+fn warnings(output: &std::sync::Mutex<Vec<u8>>) -> Vec<serde_json::Value> {
+    output
+        .lock()
+        .unwrap()
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect()
+}
+
 #[tokio::test]
 async fn ssh_rekey_closes_the_unverified_transport() {
     let (key, credential) = key(52);
+    let (logs, _subscriber) = capture_warnings();
     let rig = FixtureSsh::new(key.public_key().clone(), false).await;
     rig.mode.send_replace(Mode::Rekey);
     let routes = Routes::new(false, &rig, credential, None).await;
@@ -1574,6 +1614,20 @@ async fn ssh_rekey_closes_the_unverified_transport() {
     .await
     .expect("server-initiated rekey must close the transport");
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
+    let retired: Vec<_> = warnings(&logs)
+        .into_iter()
+        .filter(|line| line["fields"]["condition"] == "ssh_transport_retired_at_rekey")
+        .collect();
+    assert_eq!(retired.len(), 1, "the operator must see the retirement");
+    assert_eq!(retired[0]["level"], "WARN");
+    assert_eq!(
+        retired[0]["fields"]["lease_id"],
+        routes.lease.id.to_string()
+    );
+    assert_eq!(
+        retired[0]["fields"]["execution_id"],
+        super::id(2702).to_string()
+    );
     // The retired transport ends the channel. The command had no exit
     // report, so the next channel stays held instead of running again.
     drop(h);

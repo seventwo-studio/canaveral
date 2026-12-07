@@ -273,6 +273,8 @@ impl From<russh::Error> for PeerError {
 pub(super) struct Peer {
     expected: Arc<Mutex<Option<SshHostKey>>>,
     initial_exchange_complete: bool,
+    lease: Uuid,
+    execution: Uuid,
 }
 
 impl client::Handler for Peer {
@@ -306,6 +308,14 @@ impl client::Handler for Peer {
     ) -> Result<(), Self::Error> {
         // russh 0.66 checks the server key only on the initial exchange.
         if self.initial_exchange_complete {
+            // Either side reached the 1 GiB AES-GCM byte limit, or the server
+            // asked to rekey. Running commands lose their exit evidence.
+            tracing::warn!(
+                condition = "ssh_transport_retired_at_rekey",
+                lease_id = %self.lease,
+                execution_id = %self.execution,
+                "SSH key re-exchange retired the transport; running commands become unknown and hold the execution"
+            );
             return Err(PeerError(ErrorCode::CapabilityChannelLost));
         }
         if !names.strict_kex() {
@@ -471,6 +481,8 @@ impl Connection {
             Peer {
                 expected: expected.clone(),
                 initial_exchange_complete: false,
+                lease: target.scope.lease_id,
+                execution,
             },
         ))
         .await?
