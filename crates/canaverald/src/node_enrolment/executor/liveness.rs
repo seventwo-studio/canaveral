@@ -359,6 +359,67 @@ mod tests {
         );
     }
 
+    /// The loop's 200 ms ticks and bounded calls keep a healthy task's
+    /// receipt valid at any instant a member report reads it, whatever the
+    /// report cadence; once ticks stop, it lapses one receipt period after
+    /// the last observation.
+    #[test]
+    fn a_healthy_receipt_never_lapses_between_reads_and_a_frozen_one_does() {
+        const MS: u64 = 1_000_000;
+        let far = Instant(1_000 * SEC);
+        let call = 50 * MS;
+        let extensions = [
+            Duration::ZERO,
+            Duration::from_secs(2),
+            Duration::from_secs(8),
+            Duration::from_millis(4_750),
+        ];
+        let mut now = 0;
+        let mut receipt = Instant(0);
+        let mut last_observed = 0;
+        let mut writes = Vec::new();
+        while now < 60 * SEC {
+            last_observed = now;
+            for (index, extension) in extensions.iter().enumerate() {
+                // Endpoint reads run every 700 ms, the floor and heartbeat
+                // every four seconds; each call takes 50 ms here.
+                let due = match index {
+                    0 => true,
+                    1 => now % (700 * MS) < 200 * MS,
+                    _ => now % (4 * SEC) < 200 * MS,
+                };
+                if !due {
+                    continue;
+                }
+                if let Some(until) =
+                    started_until(Instant(last_observed), Instant(now), far, far, *extension)
+                {
+                    receipt = until;
+                    writes.push((now, until));
+                }
+                now += call;
+            }
+            now += 200 * MS;
+        }
+        for window in writes.windows(2) {
+            let ((_, until), (next, _)) = (window[0], window[1]);
+            assert!(Instant(next) < until, "lapsed before the write at {next}");
+        }
+        // No tick after the last one: the receipt ends within one receipt
+        // period of that observation, at most.
+        assert!(receipt.0 <= last_observed + RECEIPT_NS + 8 * SEC);
+        assert_eq!(
+            started_until(
+                Instant(last_observed),
+                Instant(last_observed + RECEIPT_NS),
+                far,
+                far,
+                Duration::ZERO
+            ),
+            None
+        );
+    }
+
     #[test]
     fn observation_anchor_never_follows_the_tick() {
         let before = Instant(10 * SEC);

@@ -381,8 +381,13 @@ Readiness needs a fresh running sample and all configured probes ready.
 The implementation default is two consecutive passes to recover readiness.
 The configured failure threshold counts consecutive failures. A running
 sample has a nominal lifetime of 15 seconds. An individual probe has a nominal
-lifetime of three intervals plus its timeout. Both are measured from commit
-with the ten-second issuer margin. Expired samples withdraw
+lifetime of three intervals plus its timeout, and never less than 15
+seconds: probe results share the execution's report channel with running
+samples, so missing results cannot be detected sooner. Both are measured
+from commit with the ten-second issuer margin. A host reports a probe
+result in place of a running sample, only while its running receipt is
+current, so an accepted result also refreshes a current running
+observation. It never revives a lapsed one. Expired samples withdraw
 endpoints immediately and reconciliation refreshes the resource status.
 Probe failures and expiry leave lifecycle effects unchanged.
 
@@ -414,11 +419,16 @@ refresh is visible on re-reading at the pinned clock without an upsert.
 A committed fence or retirement that withdraws an endpoint also advances it.
 
 Consumers must re-read on revision or clock changes. For cached traffic
-decisions, start with `validUntil - clock` at the read. Subtract one second
-for clock granularity. Also subtract the ten-second issuer margin and bounds for delayed clock ticks,
-sampling through commit, and reading through applying the endpoint page.
-Freshness starts at commit time, so report delivery delay adds to the age
-of the evidence.
+decisions, start with `validUntil - clock` at the read and subtract
+`SERVICE_ENDPOINT_CONSUMER_MARGIN_SECONDS`, eleven seconds: one second for
+clock granularity and the ten-second issuer margin, since after the read
+the committed clock can still charge one in-flight tick and one accumulated
+interval. Count the remainder from before the request was sent. Do not also
+subtract the evidence's age: control set the lifetime from commit, and a
+consumer that subtracts it again leaves a healthy replica unserved between
+reports. Freshness starts at commit time, so report delivery delay adds to
+the age of the evidence, and a probe result can be up to its interval plus
+timeout old when reported.
 Expire the result with a monotonic timer even if no watch event arrives.
 A re-read at the same revision and clock may shorten the timer.
 Extending it requires a fresh read with an advanced revision or clock.

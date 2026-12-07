@@ -1,7 +1,9 @@
 use super::*;
 
-const REPORT_FRESH_NS: u64 = 3_000_000_000;
-const RUNNING_REFRESH_NS: u64 = 4_000_000_000;
+#[cfg(target_os = "linux")]
+/// How long the supervision loop's own running observation lets the host
+/// publish endpoints without a newer one. The loop samples every 200 ms.
+const LOCAL_RUNNING_NS: u64 = 3_000_000_000;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,9 +70,14 @@ pub(super) fn observed(
     now: Instant,
 ) -> Result<RemoteResult, Failure> {
     let work = intent.dispatch.work;
-    let has_checks = matches!(&intent.dispatch.spec.workload, PermanentConfig::Service(service)
-        if service.containers.iter().any(|member| member.health_check.is_some()));
-    if !has_checks {
+    let PermanentConfig::Service(service) = &intent.dispatch.spec.workload else {
+        return Ok(RemoteResult::Started);
+    };
+    if service
+        .containers
+        .iter()
+        .all(|member| member.health_check.is_none())
+    {
         return Ok(RemoteResult::Started);
     }
     if progress.is_some_and(|progress| progress.work != work) {
@@ -96,6 +103,11 @@ pub(super) fn observed(
         previous,
         Some(RemoteResult::Started | RemoteResult::Probe { .. })
     );
+    // The last observation already saw this committed progress, so control
+    // did not commit the report made from it, for example a probe refused
+    // after the running observation lapsed. Only a running sample can
+    // re-establish that observation.
+    let uncommitted = version.is_some() && ack.progress == version;
     if ack.progress != version || version.is_none() {
         ack.progress = version;
         match previous {
@@ -111,29 +123,52 @@ pub(super) fn observed(
         }
         save(&queue.path(work, "probe-acks"), &ack, true)?;
     }
-    if !started || now.0.saturating_sub(ack.started_at.0) >= RUNNING_REFRESH_NS {
+    if !started || uncommitted {
         return Ok(RemoteResult::Started);
     }
+    // Control counts a committed probe result as a running sample too, so
+    // every report can carry one. Checked containers share this channel:
+    // the one with the most results control has not seen goes first.
     let journal = read_samples(queue, intent)?;
     Ok(journal
         .rows
         .iter()
         .flatten()
-        .filter(|sample| {
+        .filter_map(|sample| {
             let ordinal = usize::from(sample.report.container);
-            sample.boot == boot
+            let window = service
+                .containers
+                .get(ordinal)?
+                .health_check
+                .as_ref()
+                .map(report_window_ns)?;
+            let seen = *ack.samples.get(ordinal)?;
+            (sample.boot == boot
                 && sample.at >= ack.after
                 && sample.at <= now
-                && now.0 - sample.at.0 <= REPORT_FRESH_NS
-                && ack
-                    .samples
-                    .get(ordinal)
-                    .is_some_and(|seen| *seen < sample.report.sequence)
+                && now.0 - sample.at.0 <= window
+                && seen < sample.report.sequence)
+                .then_some((
+                    sample.report.sequence - seen,
+                    std::cmp::Reverse(sample.at),
+                    sample,
+                ))
         })
-        .min_by_key(|sample| sample.at)
-        .map_or(RemoteResult::Started, |sample| RemoteResult::Probe {
-            sample: sample.report,
+        .max_by_key(|(unseen, older, _)| (*unseen, *older))
+        .map_or(RemoteResult::Started, |(_, _, sample)| {
+            RemoteResult::Probe {
+                sample: sample.report,
+            }
         }))
+}
+
+/// How long a probe result stays reportable: until the next probe of the
+/// same check, started one interval later, has had its whole timeout. A
+/// shorter window loses results whenever the report cadence and the probe
+/// interval fall out of phase.
+fn report_window_ns(check: &HealthCheck) -> u64 {
+    (u64::from(check.interval_seconds) + u64::from(check.timeout_seconds))
+        .saturating_mul(1_000_000_000)
 }
 
 #[cfg(target_os = "linux")]
@@ -211,7 +246,7 @@ mod linux {
             &self,
             observed_running: Instant,
         ) -> Option<Instant> {
-            let mut cutoff = Instant(observed_running.0.saturating_add(REPORT_FRESH_NS));
+            let mut cutoff = Instant(observed_running.0.saturating_add(LOCAL_RUNNING_NS));
             for check in &self.checks {
                 let at = check.passed_at?;
                 let window = 3 * check.interval.as_nanos() + check.timeout.as_nanos();
@@ -266,8 +301,12 @@ mod linux {
                 if check.pending.is_some()
                     || now < check.next
                     || slot.is_some_and(|sample| {
+                        // An unreported result holds back the next probe
+                        // for at most one interval, so a slow report
+                        // channel still sees every container's checks.
                         sample.boot == boot
-                            && now.0.saturating_sub(sample.at.0) <= REPORT_FRESH_NS
+                            && u128::from(now.0.saturating_sub(sample.at.0))
+                                <= check.interval.as_nanos()
                             && acknowledged
                                 .as_ref()
                                 .is_none_or(|ack| ack.samples[ordinal] < sample.report.sequence)
@@ -536,15 +575,186 @@ mod tests {
         );
         // After Started, a sample from another boot is not this replica's.
         record_test_sample(&queue, &intent, Uuid::from_u128(38), Instant(6), report);
-        let started = progress(2, RemoteResult::Started);
         assert_eq!(
-            observed(&queue, &intent, started, boot, Instant(7)).unwrap(),
+            observed(
+                &queue,
+                &intent,
+                progress(2, RemoteResult::Started),
+                boot,
+                Instant(7)
+            )
+            .unwrap(),
             RemoteResult::Started
         );
         record_test_sample(&queue, &intent, boot, Instant(6), report);
         assert_eq!(
-            observed(&queue, &intent, started, boot, Instant(7)).unwrap(),
+            observed(
+                &queue,
+                &intent,
+                progress(3, RemoteResult::Started),
+                boot,
+                Instant(7)
+            )
+            .unwrap(),
             RemoteResult::Probe { sample: report }
+        );
+    }
+
+    const SEC: u64 = 1_000_000_000;
+
+    fn checked(checks: &[(u16, u16)]) -> (tempfile::TempDir, Queue, Intent) {
+        let (subject, mut dispatch) = super::super::tests::fixture();
+        let PermanentConfig::Service(service) = &mut dispatch.spec.workload else {
+            panic!("fixture service");
+        };
+        for (index, (interval, timeout)) in checks.iter().enumerate() {
+            service.containers.push(ServiceContainer {
+                name: format!("server-{index}"),
+                image: ImageRef {
+                    id: Uuid::from_u128(124),
+                },
+                resources: Resources::default(),
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    port: 8080,
+                }],
+                health_check: Some(HealthCheck {
+                    port: "http".into(),
+                    interval_seconds: *interval,
+                    timeout_seconds: *timeout,
+                    failure_threshold: 1,
+                    success_threshold: 2,
+                }),
+                restart_policy: RestartPolicy::Never,
+                volumes: Vec::new(),
+                secrets: Vec::new(),
+                command: None,
+                args: None,
+            });
+        }
+        let path = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(path.path().join("queue"), subject, None).unwrap();
+        queue.enqueue(&dispatch).unwrap();
+        let intent = queue.intent(&dispatch).unwrap().unwrap();
+        (path, queue, intent)
+    }
+
+    fn sample(container: u16, sequence: Version) -> ServiceProbeReport {
+        ServiceProbeReport {
+            version: 1,
+            container,
+            sequence,
+            passed: true,
+        }
+    }
+
+    fn at(
+        queue: &Queue,
+        intent: &Intent,
+        sequence: Version,
+        result: RemoteResult,
+        now: u64,
+    ) -> RemoteResult {
+        let progress = RemoteProgress {
+            work: intent.dispatch.work,
+            sequence,
+            result,
+        };
+        observed(
+            queue,
+            intent,
+            Some(progress),
+            Uuid::from_u128(37),
+            Instant(now),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_report_can_carry_a_probe_result_within_interval_plus_timeout() {
+        let (_path, queue, intent) = checked(&[(5, 3)]);
+        let boot = Uuid::from_u128(37);
+        assert_eq!(
+            at(&queue, &intent, 1, RemoteResult::Accepted, SEC),
+            RemoteResult::Started
+        );
+        // Older than the former three-second window, inside interval plus timeout.
+        record_test_sample(&queue, &intent, boot, Instant(2 * SEC), sample(0, 1));
+        assert_eq!(
+            at(&queue, &intent, 2, RemoteResult::Started, 10 * SEC - 1),
+            RemoteResult::Probe {
+                sample: sample(0, 1)
+            }
+        );
+        // The next report carries the next result: no running sample is
+        // forced in between, since control counts a probe result as one.
+        record_test_sample(&queue, &intent, boot, Instant(19 * SEC), sample(0, 2));
+        let previous = RemoteResult::Probe {
+            sample: sample(0, 1),
+        };
+        assert_eq!(
+            at(&queue, &intent, 3, previous, 20 * SEC),
+            RemoteResult::Probe {
+                sample: sample(0, 2)
+            }
+        );
+        record_test_sample(&queue, &intent, boot, Instant(21 * SEC), sample(0, 3));
+        let previous = RemoteResult::Probe {
+            sample: sample(0, 2),
+        };
+        assert_eq!(
+            at(&queue, &intent, 4, previous, 29 * SEC + 1),
+            RemoteResult::Started
+        );
+    }
+
+    #[test]
+    fn a_report_control_did_not_commit_is_followed_by_a_running_sample() {
+        let (_path, queue, intent) = checked(&[(5, 3)]);
+        let boot = Uuid::from_u128(37);
+        at(&queue, &intent, 1, RemoteResult::Accepted, SEC);
+        record_test_sample(&queue, &intent, boot, Instant(2 * SEC), sample(0, 1));
+        let probe = RemoteResult::Probe {
+            sample: sample(0, 1),
+        };
+        assert_eq!(
+            at(&queue, &intent, 2, RemoteResult::Started, 3 * SEC),
+            probe
+        );
+        // Control refused that probe: progress is still at 2.
+        assert_eq!(
+            at(&queue, &intent, 2, RemoteResult::Started, 5 * SEC),
+            RemoteResult::Started
+        );
+        assert_eq!(
+            at(&queue, &intent, 3, RemoteResult::Started, 7 * SEC),
+            probe
+        );
+    }
+
+    #[test]
+    fn checked_containers_take_turns_by_unreported_results() {
+        let (_path, queue, intent) = checked(&[(5, 3), (5, 3)]);
+        let boot = Uuid::from_u128(37);
+        at(&queue, &intent, 1, RemoteResult::Accepted, SEC);
+        at(&queue, &intent, 2, RemoteResult::Started, 2 * SEC);
+        let acknowledged = |container, sequence| RemoteResult::Probe {
+            sample: sample(container, sequence),
+        };
+        at(&queue, &intent, 3, acknowledged(0, 4), 3 * SEC);
+        record_test_sample(&queue, &intent, boot, Instant(10 * SEC), sample(0, 5));
+        record_test_sample(&queue, &intent, boot, Instant(11 * SEC), sample(1, 3));
+        // Container 1 has two results control has not seen, container 0 one:
+        // the younger result goes first so container 1 is not starved.
+        assert_eq!(
+            at(&queue, &intent, 4, acknowledged(1, 1), 12 * SEC),
+            acknowledged(1, 3)
+        );
+        // With equal arrears the older result goes first.
+        record_test_sample(&queue, &intent, boot, Instant(12 * SEC), sample(1, 4));
+        assert_eq!(
+            at(&queue, &intent, 5, acknowledged(1, 3), 13 * SEC),
+            acknowledged(0, 5)
         );
     }
 }

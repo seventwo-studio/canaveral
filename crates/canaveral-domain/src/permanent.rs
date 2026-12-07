@@ -130,6 +130,16 @@ const fn probe_success_threshold() -> u8 {
 
 pub const SERVICE_OBSERVATION_STALE_SECONDS: Timestamp = 15;
 
+/// What a consumer of a service endpoint page subtracts from
+/// `valid_until - clock` before it treats the row as current on its own
+/// monotonic clock. After the read, the committed clock can still charge one
+/// in-flight tick and one accumulated interval, each at most
+/// [`crate::CLOCK_TICK_CAP`] seconds, plus under one second that whole-second
+/// ticks carry. A consumer that stops this much earlier never outlives the
+/// moment control withdraws the row by time.
+pub const SERVICE_ENDPOINT_CONSUMER_MARGIN_SECONDS: Timestamp =
+    1 + 2 * crate::CLOCK_TICK_CAP as Timestamp;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceProbeReport {

@@ -2853,6 +2853,13 @@ fn service_retirement_rejects_a_lower_ordinal_even_if_it_never_dispatched() {
 }
 
 fn service_probe_fixture(check: Option<HealthCheck>) -> (MemoryTransaction, Actor, PermanentWork) {
+    service_probe_fixture_with(check, true)
+}
+
+fn service_probe_fixture_with(
+    check: Option<HealthCheck>,
+    second_check: bool,
+) -> (MemoryTransaction, Actor, PermanentWork) {
     let (mut tx, _, owner, project) = fixture_with_project();
     let mut node = fixture_node(&tx, HOST);
     node.cluster.roles.host.insert(HostRole::Container);
@@ -2875,7 +2882,7 @@ fn service_probe_fixture(check: Option<HealthCheck>) -> (MemoryTransaction, Acto
             port: 8080,
         },
     ];
-    if let Some(mut other) = check.clone() {
+    if let Some(mut other) = check.clone().filter(|_| second_check) {
         other.port = "metrics".into();
         service.containers[1].ports.push(ServicePort {
             name: other.port.clone(),
@@ -3259,7 +3266,14 @@ fn service_without_probes_requires_a_fresh_running_sample_before_ready() {
 }
 
 fn observed_service(check: Option<HealthCheck>) -> (MemoryTransaction, Actor, PermanentWork) {
-    let (mut tx, owner, work) = service_probe_fixture(check);
+    observed_service_with(check, true)
+}
+
+fn observed_service_with(
+    check: Option<HealthCheck>,
+    second_check: bool,
+) -> (MemoryTransaction, Actor, PermanentWork) {
+    let (mut tx, owner, work) = service_probe_fixture_with(check, second_check);
     for (serial, update) in [
         (4, PermanentRunUpdate::Track { retiring: false }),
         (
@@ -3441,6 +3455,189 @@ fn frozen_clock_probe_failures_can_withdraw_but_cannot_flap() {
         );
     }
     assert!(tx == before_repeats);
+}
+
+/// One host report channel for one execution, as the executor drives it:
+/// a report every `cadence` seconds carries an unacknowledged probe result
+/// still inside its report window (interval plus timeout), from the checked
+/// container with the most unreported results, otherwise a running sample.
+/// Each container probes every interval and holds an unreported result for
+/// at most one interval.
+struct ReportChannel {
+    checked: usize,
+    interval: u16,
+    timeout: u16,
+    cadence: std::ops::RangeInclusive<u64>,
+}
+
+/// Drive real control with `channel` for six minutes of committed time and
+/// read the endpoint page every second. Returns the last report time.
+fn drive_report_channel(seed: u64, channel: &ReportChannel) -> (MemoryTransaction, u64, Object) {
+    eprintln!(
+        "report channel seed {seed} checked {} interval {} timeout {} cadence {:?}",
+        channel.checked, channel.interval, channel.timeout, channel.cadence
+    );
+    let (mut tx, _, work) = observed_service_with(
+        Some(HealthCheck {
+            port: "status".into(),
+            interval_seconds: channel.interval,
+            timeout_seconds: channel.timeout,
+            success_threshold: 2,
+            failure_threshold: 2,
+        }),
+        channel.checked == 2,
+    );
+    let mut rng = Rng(seed);
+    let interval = u64::from(channel.interval);
+    let window = interval + u64::from(channel.timeout);
+    let (low, high) = (*channel.cadence.start(), *channel.cadence.end());
+    let start = maintenance::clock(&tx).unwrap().at + 1;
+    let mut samples = [(0, 0); 2];
+    let mut acknowledged = [0; 2];
+    let mut next_probe = [start + rng.next(interval), start + rng.next(interval)];
+    let mut running = 1;
+    let mut next_report = start + rng.next(high);
+    let mut last_report = start;
+    let mut ready_at = None;
+    let mut least = u64::MAX;
+    for now in start..start + 360 {
+        maintenance::advance(&mut tx, now).unwrap();
+        for container in 0..channel.checked {
+            let (sequence, at) = samples[container];
+            let held = sequence > acknowledged[container] && now - at <= interval;
+            if now >= next_probe[container] && !held {
+                samples[container] = (sequence + 1, now);
+                next_probe[container] = now + interval;
+            }
+        }
+        if now >= next_report {
+            let pending = (0..channel.checked)
+                .filter(|&container| {
+                    let (sequence, at) = samples[container];
+                    sequence > acknowledged[container] && now - at <= window
+                })
+                .max_by_key(|&container| {
+                    let (sequence, at) = samples[container];
+                    (sequence - acknowledged[container], std::cmp::Reverse(at))
+                });
+            let mutation = if let Some(container) = pending {
+                acknowledged[container] = samples[container].0;
+                Mutation::ReportServiceProbe {
+                    work,
+                    report: ServiceProbeReport {
+                        version: 1,
+                        container: container as u16,
+                        sequence: samples[container].0,
+                        passed: true,
+                    },
+                }
+            } else {
+                running += 1;
+                Mutation::UpdatePermanentRun {
+                    work,
+                    update: running_observation(running, true),
+                }
+            };
+            let applied = report_without_receipt(&mut tx, mutation);
+            assert!(
+                !matches!(applied, Applied::Rejected(_)),
+                "seed {seed} at {now}: {applied:?}"
+            );
+            last_report = now;
+            next_report = now + low + rng.next(high - low + 1);
+        }
+        let page = service_endpoint_page(&tx, work.object);
+        match (page.items.first(), ready_at) {
+            (Some(_), None) => ready_at = Some(now),
+            (None, None) => assert!(now < start + 60, "seed {seed}: never ready"),
+            (None, Some(since)) => {
+                panic!("seed {seed}: replica ready since {since} withdrawn at {now}")
+            }
+            // A host reads at least once a second and serves until the read
+            // plus `valid_until - clock - margin`. One more second is slack.
+            (Some(item), Some(_)) => {
+                least = least.min(item.valid_until - page.clock);
+                assert!(
+                    item.valid_until - page.clock >= SERVICE_ENDPOINT_CONSUMER_MARGIN_SECONDS + 2,
+                    "seed {seed} at {now}: {} seconds left",
+                    item.valid_until - page.clock
+                )
+            }
+        }
+    }
+    eprintln!(
+        "least host window {} s",
+        least - SERVICE_ENDPOINT_CONSUMER_MARGIN_SECONDS
+    );
+    (tx, last_report, work.object)
+}
+
+#[test]
+fn a_healthy_replica_stays_resolvable_at_every_host_report_cadence() {
+    // A cadence of up to seven seconds covers a host with eight running
+    // executions; a quiet host reports about every three seconds. Checked
+    // containers share their execution's channel, so two of them each get
+    // a result through at most every other report.
+    for (index, channel) in [
+        ReportChannel {
+            checked: 1,
+            interval: 5,
+            timeout: 3,
+            cadence: 2..=7,
+        },
+        ReportChannel {
+            checked: 1,
+            interval: 1,
+            timeout: 1,
+            cadence: 2..=7,
+        },
+        ReportChannel {
+            checked: 1,
+            interval: 30,
+            timeout: 5,
+            cadence: 2..=7,
+        },
+        ReportChannel {
+            checked: 2,
+            interval: 5,
+            timeout: 3,
+            cadence: 2..=5,
+        },
+        ReportChannel {
+            checked: 2,
+            interval: 1,
+            timeout: 1,
+            cadence: 2..=5,
+        },
+    ]
+    .iter()
+    .enumerate()
+    {
+        for seed in 0..8 {
+            let seed = seed + 1_000 * index as u64;
+            let (mut tx, last, object) = drive_report_channel(seed, channel);
+            // Silence: the host window closes within the running lifetime
+            // plus issuer margin less the consumer margin, and control
+            // withdraws the row by time no later than the issuer deadline.
+            let host_bound =
+                last + SERVICE_OBSERVATION_STALE_SECONDS + 2 * u64::from(CLOCK_TICK_CAP)
+                    - SERVICE_ENDPOINT_CONSUMER_MARGIN_SECONDS;
+            for now in last + 1..last + 60 {
+                maintenance::advance(&mut tx, now).unwrap();
+                let page = service_endpoint_page(&tx, object);
+                let open = page.items.first().is_some_and(|item| {
+                    item.valid_until - page.clock > SERVICE_ENDPOINT_CONSUMER_MARGIN_SECONDS
+                });
+                assert!(
+                    !open || now < host_bound,
+                    "seed {seed}: host window open at {now}, last report {last}"
+                );
+                if now >= last + SERVICE_OBSERVATION_STALE_SECONDS + 2 * u64::from(CLOCK_TICK_CAP) {
+                    assert!(page.items.is_empty(), "seed {seed}: row kept at {now}");
+                }
+            }
+        }
+    }
 }
 
 #[path = "remote_service_tests.rs"]

@@ -1,10 +1,24 @@
 use super::*;
 
 // Use elapsed boot time from before the first read. The cap bounds how long
-// a missing page can be mistaken for an authoritative empty answer.
+// a missing page can be mistaken for an authoritative empty answer, and so
+// how long a committed withdrawal takes to reach the resolver.
 const CACHE_NANOS: u64 = 3_000_000_000;
 pub(super) const READ_BOUND: Duration = Duration::from_secs(2);
-const MARGIN_SECONDS: u64 = 1 + 3 * CLOCK_TICK_CAP as u64 + 3;
+// Counting from the read's send time, this stops before control can reach
+// `valid_until` on its committed clock. It must not also subtract evidence
+// age: control already set the lifetime from commit, and doing it twice
+// leaves a healthy replica unresolvable between reports.
+const MARGIN_SECONDS: u64 = canaveral_domain::SERVICE_ENDPOINT_CONSUMER_MARGIN_SECONDS;
+
+/// The resolver's answer for a name of a service this host runs: the
+/// current endpoint handles, or `None` for SERVFAIL while none is current.
+/// An existing service never gets NXDOMAIN: clients treat it as final, give
+/// up without retrying and may cache it, while a replica that is unready or
+/// whose evidence lapsed can be back within seconds.
+pub(super) fn answer<T>(handles: Vec<T>) -> Option<Vec<T>> {
+    (!handles.is_empty()).then_some(handles)
+}
 
 #[derive(Default)]
 pub(super) struct Evidence {
@@ -93,6 +107,21 @@ impl Evidence {
         self.until = None;
     }
 
+    /// A read that failed in transit cannot extend anything, but the last
+    /// answer still holds until its own bounded expiry, so one lost read
+    /// does not interrupt resolution. Any refusal from control, including
+    /// an unavailable committed clock, withdraws at once.
+    pub(super) fn failed(&mut self, error: &Failure) {
+        if !matches!(
+            error,
+            Failure::Network
+                | Failure::ControlLeader(_)
+                | Failure::Api(ErrorCode::Unavailable | ErrorCode::RateLimited)
+        ) {
+            self.withdraw();
+        }
+    }
+
     pub(super) fn current(&self, now: Instant) -> Option<bool> {
         self.until
             .filter(|until| now < *until)
@@ -103,6 +132,205 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SEC: u64 = 1_000_000_000;
+    const MS: u64 = 1_000_000;
+    /// When the simulated withdrawal happens, after four healthy minutes.
+    const EVENT: u64 = 240 * SEC;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        Healthy,
+        ProbeFailed,
+        LeaseLost,
+        Fenced,
+        ClockStopped,
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut x = self.0;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (x ^ (x >> 31)) % bound
+        }
+    }
+
+    /// Control as the host sees it through endpoint pages. The committed
+    /// clock ticks once a second at a seeded phase. Each report commit grants
+    /// the running lifetime plus the issuer margin from its commit second,
+    /// which is what a probe report or a running sample grants (the probe
+    /// lifetime is never shorter). A withdrawal empties the page and
+    /// advances the revision.
+    struct Control {
+        phase: u64,
+        commits: Vec<(u64, u64)>,
+        withdrawn: Option<u64>,
+        stalled: Option<u64>,
+    }
+
+    impl Control {
+        fn clock(&self, at: u64) -> u64 {
+            100 + (self.stalled.map_or(at, |stop| stop.min(at)) + self.phase) / SEC
+        }
+
+        fn page(&self, work: PermanentWork, at: u64) -> ServiceEndpointPage {
+            let clock = self.clock(at);
+            let withdrawn = self.withdrawn.is_some_and(|since| at >= since);
+            let mut page = published_page(work, clock, 1 + u64::from(withdrawn));
+            match self
+                .commits
+                .iter()
+                .rev()
+                .find(|(real, _)| *real <= at)
+                .map(|(_, second)| {
+                    second
+                        + canaveral_domain::SERVICE_OBSERVATION_STALE_SECONDS
+                        + 2 * u64::from(CLOCK_TICK_CAP)
+                }) {
+                Some(valid_until) if !withdrawn && valid_until > clock => {
+                    page.items[0].valid_until = valid_until;
+                }
+                _ => page.items.clear(),
+            }
+            page
+        }
+    }
+
+    /// Drive one execution's evidence for five minutes in 100 ms steps: a
+    /// report commit every two to seven seconds, an endpoint read every
+    /// 700 ms with occasional single lost reads, and `event` at four
+    /// minutes. Resolution must never lapse before the event; returns how
+    /// long after the event the answer was withdrawn.
+    fn simulate(seed: u64, event: Event) -> Option<u64> {
+        eprintln!("endpoint evidence seed {seed} event {event:?}");
+        let (_, dispatch) = super::super::tests::fixture();
+        let work = dispatch.work;
+        let mut rng = Rng(seed);
+        let mut control = Control {
+            phase: rng.below(SEC),
+            commits: Vec::new(),
+            withdrawn: None,
+            stalled: None,
+        };
+        let mut evidence = Evidence::default();
+        let (mut next_report, mut next_read, mut lost) = (0, rng.below(700 * MS), false);
+        let mut withdrawn_after = None;
+        for at in (0..300 * SEC).step_by(100 * MS as usize) {
+            if at == EVENT {
+                match event {
+                    Event::ProbeFailed => control.withdrawn = Some(at),
+                    Event::ClockStopped => control.stalled = Some(at),
+                    Event::Healthy | Event::LeaseLost | Event::Fenced => {}
+                }
+            }
+            if at >= next_report {
+                control.commits.push((at, control.clock(at)));
+                next_report = at + 2 * SEC + rng.below(5 * SEC + 1);
+            }
+            // A lost lease ends the supervision loop: nothing reads again.
+            let alive = !matches!(event, Event::LeaseLost) || at < EVENT;
+            if alive && at >= next_read {
+                lost = !lost && rng.below(10) == 0;
+                if lost {
+                    evidence.failed(&Failure::Network);
+                } else if matches!(event, Event::Fenced) && at >= EVENT {
+                    // A fenced consumer permit is no longer runnable.
+                    evidence.failed(&Failure::Api(ErrorCode::NotFound));
+                } else {
+                    let local = Some(Instant(at + 3 * SEC));
+                    let page = control.page(work, at);
+                    evidence.set(work, &page, Instant(at), Instant(at + 5 * MS), local);
+                }
+                next_read = at + 700 * MS;
+            }
+            let resolvable = evidence.current(Instant(at)) == Some(true);
+            let healthy = matches!(event, Event::Healthy) || at < EVENT;
+            if healthy && at >= 30 * SEC {
+                assert!(
+                    resolvable,
+                    "seed {seed}: healthy replica unresolvable at {at} ns"
+                );
+            }
+            if at >= EVENT && !resolvable && withdrawn_after.is_none() {
+                withdrawn_after = Some(at - EVENT);
+            }
+            if withdrawn_after.is_some() && at >= EVENT {
+                assert!(
+                    !resolvable,
+                    "seed {seed}: answer returned at {at} ns after {event:?}"
+                );
+            }
+        }
+        withdrawn_after
+    }
+
+    #[test]
+    fn a_healthy_replica_resolves_continuously_and_withdraws_within_bounds() {
+        for seed in 0..16 {
+            assert_eq!(simulate(seed, Event::Healthy), None);
+            // A committed failure reaches the resolver within the read cache.
+            assert!(simulate(seed, Event::ProbeFailed).unwrap() <= CACHE_NANOS);
+            // Without a supervision loop the last read expires on its own.
+            assert!(simulate(seed, Event::LeaseLost).unwrap() <= CACHE_NANOS);
+            // The next delivered read refuses the fenced consumer and
+            // withdraws at once; one read before it may have been lost.
+            assert!(simulate(seed, Event::Fenced).unwrap() <= 1_500 * MS);
+            // A committed clock that stops advancing expires one tick cap
+            // after the last read that saw it advance.
+            assert!(
+                simulate(seed, Event::ClockStopped).unwrap()
+                    <= (u64::from(CLOCK_TICK_CAP) + 1) * SEC
+            );
+        }
+    }
+
+    #[test]
+    fn an_existing_name_without_a_current_endpoint_is_unavailable_not_absent() {
+        assert_eq!(answer(Vec::<u8>::new()), None);
+        assert_eq!(answer(vec![1]), Some(vec![1]));
+    }
+
+    #[test]
+    fn only_a_failure_in_transit_keeps_the_last_bounded_answer() {
+        let (_, dispatch) = super::super::tests::fixture();
+        let work = dispatch.work;
+        let local = Some(Instant(u64::MAX));
+        for (error, kept) in [
+            (Failure::Network, true),
+            (Failure::Api(ErrorCode::Unavailable), true),
+            (Failure::Api(ErrorCode::RateLimited), true),
+            (Failure::Api(ErrorCode::NotFound), false),
+            (Failure::Api(ErrorCode::ServiceClockUnavailable), false),
+            (Failure::Local("host_executor_enrolment_changed"), false),
+        ] {
+            let mut evidence = Evidence::default();
+            evidence.set(
+                work,
+                &published_page(work, 9, 0),
+                Instant(0),
+                Instant(0),
+                local,
+            );
+            evidence.set(
+                work,
+                &published_page(work, 10, 1),
+                Instant(SEC),
+                Instant(SEC),
+                local,
+            );
+            evidence.failed(&error);
+            assert_eq!(
+                evidence.current(Instant(SEC + 2 * SEC)),
+                kept.then_some(true),
+                "{error:?}"
+            );
+            assert_eq!(evidence.current(Instant(SEC + CACHE_NANOS)), None);
+        }
+    }
 
     #[test]
     fn replay_cannot_extend_dns_and_another_permit_never_publishes() {

@@ -5,6 +5,15 @@ pub(super) const REPLY_BYTES: usize = 512 * 1024;
 pub(super) const ENDPOINT_PAGE_SIZE: u16 = 64;
 const JOURNAL: &str = "remote-dispatch.json";
 const OBSERVATION_PREFIX: &str = "remote-dispatch-observe-";
+/// The wait between full scans of this node's dispatches.
+const SCAN_PAUSE: Duration = Duration::from_secs(2);
+/// The wait between the requests of one scan. Each running execution takes
+/// a poll and a report per scan, so with N of them its report cadence is
+/// about `SCAN_PAUSE + (2N + 1) * SCAN_STEP` plus round trips: about 3 s
+/// alone and 7 s with the eight a host can run. A running sample leaves a
+/// consumer 14 s, so that keeps 7 s of slack. One request per step keeps
+/// the loop within 20 of a node's 32 placement requests per five seconds.
+const SCAN_STEP: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -149,6 +158,19 @@ impl Member {
             observations: directory.to_path_buf(),
             observation_after: 0,
         })
+    }
+
+    /// How long to wait before the next pass: a short step while a scan is
+    /// under way (a report to send or more dispatches to poll), otherwise
+    /// and after any failure a full pause.
+    pub(super) fn next_pause(&self, passed: bool) -> Duration {
+        let mid_scan =
+            self.after.is_some() || matches!(self.journal.active, Some(Stage::Report { .. }));
+        if passed && mid_scan {
+            SCAN_STEP
+        } else {
+            SCAN_PAUSE
+        }
     }
 
     fn set(&mut self, journal: Journal) -> Result<(), Failure> {
@@ -518,11 +540,9 @@ pub(super) async fn run_member<F, Fut>(
         std::future::pending::<()>().await;
         return;
     };
-    let mut timer = tokio::time::interval(Duration::from_secs(2));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        timer.tick().await;
-        let _ = member.pass(&probe, executor, &mut exchange).await;
+        let passed = member.pass(&probe, executor, &mut exchange).await.is_ok();
+        tokio::time::sleep(member.next_pause(passed)).await;
     }
 }
 
@@ -898,6 +918,90 @@ mod tests {
             .expect("new work blocked behind retired stage");
             assert_eq!(executor.starts.load(Ordering::SeqCst), 1);
             assert_eq!(member.observation_file(old.work).exists(), executing);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_running_execution_reports_within_seven_seconds_inside_its_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let dispatches: Vec<_> = (0..8u16)
+            .map(|replica| {
+                let mut next = dispatch();
+                next.work.replica = replica;
+                next.work.permit.id = 8 + u64::from(replica);
+                next.assignment_id = permanent_assignment(next.work.object, replica);
+                next.progress = Some(RemoteProgress {
+                    work: next.work,
+                    sequence: 2,
+                    result: RemoteResult::Started,
+                });
+                next
+            })
+            .collect();
+        let executor = FakeExecutor::new(RemoteResult::Started);
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let (probe, _probes) = mesh::probe_channel();
+        // Time advances only by the loop's own pauses: round trips are zero.
+        let clock = Cell::new(Duration::ZERO);
+        let requests = RefCell::new(Vec::new());
+        let reports = RefCell::new(std::collections::BTreeMap::<u64, Vec<Duration>>::new());
+        let mut exchange = |request, _: mesh::Probe| {
+            requests.borrow_mut().push(clock.get());
+            ready(match request {
+                Request::Poll { nonce, after } => {
+                    let index = after.map_or(0, |cursor| cursor.as_u128() as usize + 1);
+                    Ok(Reply::Dispatch {
+                        nonce,
+                        controller: control(),
+                        recipient: subject,
+                        epoch: EPOCH,
+                        revision: 10,
+                        dispatch: dispatches.get(index).cloned().map(Box::new),
+                        next_after: (index + 1 < dispatches.len())
+                            .then(|| Uuid::from_u128(index as u128)),
+                    })
+                }
+                Request::Report { nonce, progress } => {
+                    reports
+                        .borrow_mut()
+                        .entry(progress.work.permit.id)
+                        .or_default()
+                        .push(clock.get());
+                    Ok(Reply::Reported {
+                        nonce,
+                        recipient: subject,
+                        progress,
+                    })
+                }
+                _ => panic!("member loop sent an executor request"),
+            })
+        };
+        while clock.get() < Duration::from_secs(120) {
+            let passed = member
+                .pass(&probe, Some(&executor), &mut exchange)
+                .await
+                .is_ok();
+            assert!(passed);
+            clock.set(clock.get() + member.next_pause(passed));
+        }
+        let reports = reports.into_inner();
+        assert_eq!(reports.len(), dispatches.len());
+        for times in reports.values() {
+            let widest = times
+                .windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .max()
+                .unwrap();
+            assert!(widest <= Duration::from_secs(7), "{widest:?}");
+        }
+        let requests = requests.into_inner();
+        for (index, start) in requests.iter().enumerate() {
+            let within = requests[index..]
+                .iter()
+                .take_while(|at| **at - *start < MIN_HEARTBEAT)
+                .count();
+            assert!(within <= 20, "{within} requests in one window");
         }
     }
 
