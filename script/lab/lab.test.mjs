@@ -160,8 +160,40 @@ test('cluster profile sizes three guests and reserves host resources', t => {
   for (const arg of ['--cpus=2', '--memory=4', '--disk=16', '--nested-virt=false']) {
     assert.equal(lab.calls().filter(call => call === arg).length, 3);
   }
+  assert.equal(lab.calls().join(' ').match(/bash -s -- cluster/g)?.length, 3);
   lab.instance('cnv-lab-legacy');
   assert.match(create('cnv-lab-c4').stderr, /dedicated Lima home/);
+});
+
+test('cluster provisioning requests the mesh and project network tools', t => {
+  const lab = fixture(t);
+  const provision = fileURLToPath(new URL('./provision.sh', import.meta.url));
+  lab.executable('sudo', `#!/bin/bash
+for arg in "$@"; do
+  if [[ $arg == install ]]; then
+    printf '%s\\n' "$@"
+    exit 47
+  fi
+done
+`);
+  const packages = profile => {
+    const result = spawnSync('bash', [provision, profile], {
+      env: { ...process.env, PATH: `${join(lab.root, 'bin')}:${process.env.PATH}` },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 47, result.stderr);
+    return result.stdout.trim().split('\n');
+  };
+  const cluster = packages('cluster');
+  const standard = packages('default');
+  for (const name of ['iproute2', 'iputils-ping', 'kmod', 'tcpdump', 'wireguard-tools']) {
+    assert.ok(cluster.includes(name));
+    assert.ok(standard.includes(name));
+  }
+  for (const name of ['e2fsprogs', 'util-linux', 'nftables', 'conntrack', 'iputils-arping']) {
+    assert.ok(cluster.includes(name));
+    assert.ok(!standard.includes(name));
+  }
 });
 
 test('HTTP forwarding uses only an owned guest and one foreground loopback tunnel', t => {
