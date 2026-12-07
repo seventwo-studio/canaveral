@@ -320,7 +320,7 @@ by every permit. Changing that class advances desired generation. Ordinary
 placement and dispatch refuse protected execution. No public protection
 write is exposed by this package.
 
-The lead's restrictive reading of A4 and Fencing requires a separate
+The project's restrictive reading of A4 and Fencing requires a separate
 supervisor for a direct containerd execution on a dedicated Linux node.
 Its admission binds the exact committed project, service, replica, generation,
 node incarnation, reservation revision and permit. Ordinary renewal
@@ -343,7 +343,7 @@ PID and an uncertain Apple helper exit require further evidence.
 
 D36 makes a service replica the unit of placement and lifecycle. D37
 withdraws traffic on health failure while the execution and reservation
-stay in place. The lead's reading uses `always`, `on_failure` and `never` for
+stay in place. The project's reading uses `always`, `on_failure` and `never` for
 a container's confirmed exit. The whole replica is stopped and cleaned
 before an allowed restart uses a fresh permit on the same live reservation.
 Restart deadlines are 2, 4, 8, 16, 32 and 64 seconds apart, capped at 64
@@ -352,7 +352,7 @@ issuer margin. A lifecycle
 generation change or retirement resets this count. Restart deadlines use
 committed logical time.
 An absence without matching exit evidence keeps `exit_evidence_missing`.
-The lead's placement reading keeps deterministic placement with explicit
+The project's placement reading keeps deterministic placement with explicit
 exclusions. Automatic spread, rollouts and autoscaling remain separate.
 
 The adapter observes all members of the replica. It reports a whole-replica

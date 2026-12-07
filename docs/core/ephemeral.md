@@ -18,7 +18,7 @@ image or device before starting it. The domain validates the syntax of the
 reference and the requested access. It does not resolve images or configure
 networks.
 
-Under the lead's reading of the architecture, the operator sets each
+Under the project's reading of the architecture, the operator sets each
 organisation's ceiling. Organisation owners set policy within that ceiling.
 Project owners set policy within the organisation's effective limits. Each policy sets
 separate waiting and held quotas for count, CPU, memory, disk and GPU memory.
@@ -60,7 +60,7 @@ destruction or fencing. Fencing clears reservations, assignment indexes and
 held quota in the same commit, recording the terminal reason or `expired`
 for a live lease. It also marks the lease as fenced.
 
-The clock follows the lead's proposed design. Bootstrap establishes its
+The clock follows the project's proposed design. Bootstrap establishes its
 epoch once. The single-voter daemon measures elapsed seconds with a monotonic
 timer and proposes `AdvanceClock` on behalf of control. A tick compares the
 expected clock and adds between one and five seconds exactly once. Other
@@ -180,7 +180,7 @@ drain policy would need rules for contention between tenants.
 
 ## Preemption
 
-Under the lead's conservative reading of D11, priority preemption can select
+Under the project's conservative reading of D11, priority preemption can select
 victims only in the requesting organisation. Permanent failover stays
 cluster-wide. Preemption compares base priority. Queue aging affects admission
 order only. Work already ending or past its deadline counts toward projected

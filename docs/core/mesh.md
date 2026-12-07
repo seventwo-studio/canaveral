@@ -264,7 +264,7 @@ returning node's only authority-lane permissions until enrolled again. The
 TLS lane owns that restriction, proof of identity, lease validation and
 admission to that separate traffic path.
 
-The daemon's node-scoped mesh admission is the lead's reading of D10 and
+The daemon's node-scoped mesh admission is the project's reading of D10 and
 the network fence. A linearizable read must establish an active matching
 incarnation, its published WireGuard identity and the complete peer set.
 The control node replies on the existing authenticated enrolment TLS lane
