@@ -469,6 +469,51 @@ pub(super) fn track_offer(
     Ok(())
 }
 
+pub(super) fn retire_refused_remote_run(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    value: &mut PermanentResource,
+    work: PermanentWork,
+) -> Decision<()> {
+    let mut tracked = runs(reader, work.object)?;
+    let run = tracked
+        .get_mut(&work.permit.id)
+        .filter(|run| {
+            run.work == work
+                && run.sample.is_none()
+                && matches!(run.hold, None | Some(PermanentHold::Start))
+        })
+        .ok_or(ErrorCode::PermanentReportStale)?;
+    run.retiring = true;
+    run.hold = None;
+    run.resolution = Some(PermanentResolution::Absent);
+    let message = format!("Replica {}, permit {}", work.replica, work.permit.id);
+    value.conditions.retain(|condition| {
+        condition.reason != PermanentHold::Start.reason()
+            || condition.message.as_deref() != Some(message.as_str())
+    });
+    plan.put(
+        RecordKey::PermanentRuns(work.object),
+        Record::PermanentRuns(tracked.into_values().collect()),
+    );
+    Ok(())
+}
+
+pub(super) fn clean_retired_remote_run(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    mut value: PermanentResource,
+    work: PermanentWork,
+) -> Decision<()> {
+    update_run(plan, reader, &mut value, work, PermanentRunUpdate::Cleaned)?;
+    storage::ensure_detached(reader, work.permit)?;
+    plan.put(
+        RecordKey::PermanentPermit(work.object, work.replica),
+        Record::Pruned,
+    );
+    publish(plan, work.object, value)
+}
+
 fn run_key(work: PermanentWork) -> RecordKey {
     RecordKey::Subject(Subject::Object(obj(
         Collection::PermanentRuns { node: work.node() },

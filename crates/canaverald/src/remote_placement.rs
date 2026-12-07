@@ -266,7 +266,30 @@ impl PlacementReconciler {
             return Err(local("unexpected service execution state"));
         };
         let resource = &view.resource;
-        if resource.state != PermanentState::Desired || view.permit.is_some() {
+        if resource.state != PermanentState::Desired {
+            return Ok(true);
+        }
+        if let Some(permit) = view.permit {
+            if view.runs.iter().any(|run| {
+                run.work.permit == permit
+                    && run.retiring
+                    && run.hold.is_none()
+                    && run.resolution == Some(PermanentResolution::Absent)
+            }) {
+                submit(
+                    store,
+                    replicated,
+                    self.controller,
+                    RemotePlacement::Offer {
+                        object,
+                        replica,
+                        generation: permit.generation,
+                        node: permit.node,
+                    },
+                    signal,
+                )
+                .await?;
+            }
             return Ok(true);
         }
         let View::ServicePlacement {

@@ -308,7 +308,9 @@ Finished queue files are pruned after control confirms a fence for their
 exact execution. Malformed queue rows are flagged and skipped.
 A full execution set reports `host_executor_execution_capacity`. Known
 pre-launch refusals retain a condition in the local receipt and use
-`executor_refused` in the control report. An ambiguous launch stays unknown.
+`executor_refused` in the control report. Control resolves the exact
+unobserved run as absent and releases its permit before offering a fresh one.
+An ambiguous launch stays unknown.
 
 The host runs the declared named-port TCP probes from a disposable trusted
 thread in the replica's pinned network namespace. A failed probe withdraws

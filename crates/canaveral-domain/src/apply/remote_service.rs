@@ -455,6 +455,22 @@ pub(super) fn prepare(
             node,
         } => {
             let (value, _) = service(reader, object)?;
+            if let Some(permit) = permanent::report_permit(reader, object, replica)? {
+                let work = PermanentWork {
+                    object,
+                    replica,
+                    permit,
+                };
+                if permit.node == node
+                    && permit.generation == generation
+                    && progress(reader, work)?.is_some_and(|progress| {
+                        matches!(progress.result, RemoteResult::Refused { .. })
+                    })
+                {
+                    permanent::clean_retired_remote_run(&mut plan, reader, value, work)?;
+                }
+                return Ok(plan);
+            }
             let target = standing(reader, node)?;
             if node == controller
                 || value.generation != generation
@@ -464,9 +480,6 @@ pub(super) fn prepare(
                 || !registry_allowed(reader, value.project)?
             {
                 return Err(ErrorCode::PermanentReportAuthority.into());
-            }
-            if permanent::report_permit(reader, object, replica)?.is_some() {
-                return Ok(plan);
             }
             plan = permanent::prepare(
                 reader,
@@ -509,6 +522,15 @@ fn report(
     if node.cluster.identity.enrolment_public_key.as_deref() != Some(enrolment_key) {
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
+    let previous = progress(reader, work)?;
+    if previous == Some(next)
+        && matches!(
+            next.result,
+            RemoteResult::Exited { .. } | RemoteResult::Refused { .. }
+        )
+    {
+        return Ok(Plan::new(Applied::Empty));
+    }
     let identity = Identity::Node(work.node());
     let view = permanent::execution(reader, identity, work.object, work.replica)?;
     if view.permit != Some(work.permit)
@@ -520,12 +542,6 @@ fn report(
         || !eligible(&node, view.resource.project)
     {
         return Err(ErrorCode::PermanentReportAuthority.into());
-    }
-    let previous = progress(reader, work)?;
-    if previous == Some(next) && matches!(next.result, RemoteResult::Exited { .. }) {
-        // A terminal report can itself end runnable standing. Replaying the
-        // exact receipt cannot perform a new transition.
-        return Ok(Plan::new(Applied::Empty));
     }
     if !view.runnable {
         return Err(ErrorCode::PermanentReportAuthority.into());
@@ -623,6 +639,7 @@ fn report(
                 ..PermanentConditionType::HostUncertain.condition()
             });
             let mut plan = Plan::new(Applied::Empty);
+            permanent::retire_refused_remote_run(&mut plan, reader, &mut value, work)?;
             permanent::publish(&mut plan, work.object, value)?;
             plan.put(
                 RecordKey::RemoteProgress(work.object, work.replica),

@@ -11,6 +11,7 @@ coverage:
       - feature:host-executor-committed-dns-expiry
       - feature:host-executor-durable-probe-order
       - feature:host-executor-definitive-prelaunch-refusal
+      - feature:host-executor-refused-placement-reoffer
     checks:
       - job: core/foundation
         tests:

@@ -841,6 +841,18 @@ fn an_unobserved_start_can_be_refused_after_a_pending_handoff() {
             ));
         }
         let _ = remote(&mut tx, CONTROL, report(RemoteResult::Unknown));
+        let execution = |tx: &MemoryTransaction| {
+            let View::PermanentExecution(view) = read_as(
+                tx,
+                Actor::Node(HOST),
+                QueryKind::PermanentExecution { object, replica: 0 },
+            )
+            .unwrap() else {
+                panic!("expected execution");
+            };
+            view
+        };
+        assert_eq!(execution(&tx).runs[0].hold, Some(PermanentHold::Start));
         let reply = remote(
             &mut tx,
             CONTROL,
@@ -850,12 +862,45 @@ fn an_unobserved_start_can_be_refused_after_a_pending_handoff() {
         );
         if previously_started {
             assert_eq!(reply, Applied::Rejected(ErrorCode::PermanentReportStale));
+            let view = execution(&tx);
+            assert_eq!(view.runs[0].hold, Some(PermanentHold::Start));
+            assert_eq!(view.runs[0].resolution, None);
+            assert_eq!(view.permit, Some(work.permit));
         } else {
             let resource = resource_reply(reply);
             assert!(resource
                 .conditions
                 .iter()
                 .any(|entry| entry.reason == "remote_executor_refused"));
+            let view = execution(&tx);
+            let run = view.runs.iter().find(|run| run.work == work).unwrap();
+            assert_eq!(run.hold, None);
+            assert_eq!(run.resolution, Some(PermanentResolution::Absent));
+            assert!(run.retiring);
+            assert!(!view.runnable);
+            let offer = RemotePlacement::Offer {
+                object,
+                replica: 0,
+                generation: work.generation(),
+                node: HOST,
+            };
+            let _ = remote(&mut tx, CONTROL, offer.clone());
+            let View::PermanentExecution(cleared) = read_as(
+                &tx,
+                Actor::Node(CONTROL),
+                QueryKind::PermanentExecution { object, replica: 0 },
+            )
+            .unwrap() else {
+                panic!("expected execution");
+            };
+            assert!(cleared.permit.is_none() && cleared.runs.is_empty());
+            assert!(matches!(
+                remote(&mut tx, CONTROL, offer),
+                Applied::PermanentPermit(_)
+            ));
+            let fresh = dispatch(&tx, HOST, None).0.unwrap();
+            assert_ne!(fresh.work.permit.id, work.permit.id);
+            assert!(fresh.progress.is_none());
         }
     }
 }
