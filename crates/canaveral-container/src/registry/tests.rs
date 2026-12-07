@@ -318,8 +318,9 @@ fn nginx_unprivileged_linux_config_preserves_the_exact_argument_vector() {
         expected.command().unwrap(),
         ["/docker-entrypoint.sh", "nginx", "-g", "daemon off;"]
     );
-    // Under the OCI rule, declared args replace only Cmd and keep the
-    // image entrypoint script, and a declared command replaces both.
+    // Under the Kubernetes override rule, declared args replace only Cmd
+    // and keep the image entrypoint script, and a declared command replaces
+    // the entrypoint and drops Cmd.
     let service = |command: Option<&[&str]>, args: Option<&[&str]>| {
         let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         canaveral_domain::ServiceContainer {
@@ -341,7 +342,7 @@ fn nginx_unprivileged_linux_config_preserves_the_exact_argument_vector() {
     );
     assert_eq!(
         service(Some(&["/usr/sbin/nginx"]), None),
-        ["/usr/sbin/nginx", "nginx", "-g", "daemon off;"]
+        ["/usr/sbin/nginx"]
     );
     assert!(canaveral_domain::process_arguments_valid(&service(
         None, None

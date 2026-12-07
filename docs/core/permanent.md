@@ -39,11 +39,11 @@ leaves firmware and TPM capability unset until a driver can report them.
 A service has one to eight containers and one to 32 whole replicas.
 Zero replicas returns `invalid_request`. Container names, named TCP ports
 and port numbers are unique within the service.
-A container may declare `command` and `args` under the OCI rule: `command`
-replaces the image's `Entrypoint`, `args` replaces its `Cmd`, and the
-process is the resulting `Entrypoint` followed by `Cmd`. An omitted field
-keeps the image's value, so `command` alone still receives the image's
-`Cmd`; set `args` to an empty list to drop it. A declared `command` starts
+A container may declare `command` and `args` under the Kubernetes override
+rule: `command` replaces the image's `Entrypoint` and drops its `Cmd`,
+`args` replaces `Cmd`, and `args` alone keeps the image's `Entrypoint`. The
+process is the resulting entrypoint followed by its arguments, so `command`
+alone runs without arguments. A declared `command` starts
 with an absolute, normalized executable of at most 256 bytes. Together
 with `args` it has at most 64 items, each at most 4096 bytes without NUL,
 and at most 16384 bytes in total. Arguments alone continue the image's

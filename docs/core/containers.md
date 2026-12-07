@@ -220,8 +220,8 @@ its `Entrypoint`, `Cmd` and environment. It accepts the runtime's fixed
 working directory `/` and `Entrypoint` and `Cmd` items within the shared
 argument bounds, and uses Linux entries verbatim. `ArgsEscaped` has no
 Linux effect. A service container's declared `command` replaces
-`Entrypoint` and its `args` replace `Cmd`; the process is `Entrypoint`
-followed by `Cmd`. The host refuses a merged process that fails the
+`Entrypoint` and drops `Cmd`, its `args` replace `Cmd`, and `args` alone
+keep `Entrypoint`; the process is the entrypoint followed by its arguments. The host refuses a merged process that fails the
 control API's argument rule (absolute executable, at most 64 items of at
 most 4096 bytes each, 16384 bytes in total, no NUL) with
 `host_executor_process_invalid`. The runtime sets UID and GID 65534,
@@ -706,8 +706,8 @@ jq --arg image "$CLIENT_IMAGE" --arg url "http://svc-$SERVER.cnv:8080/" '
 cnv permanent --organisation "$ORG" --project "$PROJECT" service create "$CLIENT" --spec client.json
 ~~~
 
-The declared `command` replaces the image's empty `Entrypoint` and `args`
-replace its `Cmd`, so the client runs
+The declared `command` replaces the image's empty `Entrypoint` and drops
+its `Cmd`, and `args` supplies the arguments, so the client runs
 `/bin/wget -q -O- http://svc-<SERVER UUID>.cnv:8080/`. It resolves the
 server's project name and exits zero after an HTTP 2xx response. On node 1,
 search the control service journal

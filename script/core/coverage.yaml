@@ -7,7 +7,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_domain::permanent::process_tests::declared_process_bounds_are_enforced_at_the_api
-          - canaveral_domain::permanent::process_tests::overrides_follow_the_oci_entrypoint_and_cmd_rule
+          - canaveral_domain::permanent::process_tests::overrides_follow_the_kubernetes_command_and_args_rule
           - canaveral_domain::permanent::process_tests::absent_overrides_are_omitted_and_null_is_not_a_write_value
           - http::service_command_and_arguments_are_bounded_and_merge_patched
           - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level

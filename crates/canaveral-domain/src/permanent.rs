@@ -226,13 +226,17 @@ pub fn process_arguments_valid(argv: &[String]) -> bool {
 }
 
 impl ServiceContainer {
-    /// The OCI rule. `command` replaces `Entrypoint` and `args` replaces
-    /// `Cmd`; each absent field keeps the image's value. The process is the
-    /// resulting `Entrypoint` followed by `Cmd`.
+    /// The Kubernetes override rule. `command` replaces the image's
+    /// `Entrypoint` and drops its `Cmd`; `args` replaces `Cmd`; `args` alone
+    /// keeps the image's `Entrypoint`. The process is the resulting
+    /// entrypoint followed by its arguments.
     pub fn launch_arguments(&self, entrypoint: &[String], cmd: &[String]) -> Vec<String> {
-        let mut argv = self.command.as_deref().unwrap_or(entrypoint).to_vec();
-        argv.extend_from_slice(self.args.as_deref().unwrap_or(cmd));
-        argv
+        match &self.command {
+            Some(command) => {
+                [command.as_slice(), self.args.as_deref().unwrap_or_default()].concat()
+            }
+            None => [entrypoint, self.args.as_deref().unwrap_or(cmd)].concat(),
+        }
     }
 
     /// A declared command names the executable. Arguments alone continue
@@ -960,7 +964,7 @@ mod process_tests {
     }
 
     #[test]
-    fn overrides_follow_the_oci_entrypoint_and_cmd_rule() {
+    fn overrides_follow_the_kubernetes_command_and_args_rule() {
         let entrypoint = vec!["/docker-entrypoint.sh".to_owned()];
         let cmd = vec!["nginx".to_owned(), "-g".to_owned()];
         let launch = |command: Option<Vec<&str>>, args: Option<Vec<&str>>| {
@@ -970,9 +974,11 @@ mod process_tests {
             service.containers[0].launch_arguments(&entrypoint, &cmd)
         };
         assert_eq!(launch(None, None), ["/docker-entrypoint.sh", "nginx", "-g"]);
+        // A declared command drops the image's Cmd.
+        assert_eq!(launch(Some(vec!["/bin/wget"]), None), ["/bin/wget"]);
         assert_eq!(
-            launch(Some(vec!["/bin/wget"]), None),
-            ["/bin/wget", "nginx", "-g"]
+            launch(Some(vec!["/bin/wget"]), Some(vec!["-q"])),
+            ["/bin/wget", "-q"]
         );
         assert_eq!(
             launch(None, Some(vec!["-v"])),

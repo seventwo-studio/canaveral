@@ -338,7 +338,7 @@ pub struct PulledImage {
 
 /// Launch defaults derived from the verified config of the selected manifest.
 /// `Entrypoint` and `Cmd` stay separate so a declared command or argument
-/// list can replace either one under the OCI rule.
+/// list can replace them under the Kubernetes override rule.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImageProcess {
     pub entrypoint: Vec<String>,

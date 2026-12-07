@@ -1428,7 +1428,7 @@ impl Host {
                 );
                 local("host_executor_image_process_unsupported")
             })?;
-            // The OCI rule over the verified image config. The merged vector
+            // The Kubernetes override rule over the verified image config. The merged vector
             // is checked again with the rule the control API applies.
             let command = member.launch_arguments(&launch.entrypoint, &launch.cmd);
             if !canaveral_domain::process_arguments_valid(&command) {
