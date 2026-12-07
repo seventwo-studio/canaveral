@@ -152,6 +152,20 @@ impl Networks {
                     })
                     .map(|entry| entry.handle)
                     .collect();
+                if handles.is_empty() {
+                    for entry in publications.values().filter(|entry| {
+                        let object = entry.work.object.id;
+                        entry.network == network
+                            && (name.as_str() == format!("svc-{object}")
+                                || name.as_str() == format!("svc-{object}-{}", entry.work.replica))
+                    }) {
+                        tracing::debug!(
+                            permit = entry.work.permit.id,
+                            evidence = ?entry.evidence.current(now),
+                            "project DNS answered SERVFAIL"
+                        );
+                    }
+                }
                 endpoints::answer(handles)
             })
             .map_err(engine_unavailable)?;
@@ -346,6 +360,7 @@ impl Host {
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
         let mut reaper = Reaper::default();
+        let mut polled = std::time::Instant::now();
         loop {
             let stopping = finished();
             if std::time::Instant::now() >= next_scan {
@@ -360,6 +375,14 @@ impl Host {
             // Native network effects retain their synchronous serialized
             // journal. DNS does not queue behind an operation in flight.
             if let Ok(mut network) = self.network.try_lock() {
+                let gap = polled.elapsed();
+                if gap > Duration::from_millis(500) {
+                    tracing::debug!(
+                        gap_ms = gap.as_millis() as u64,
+                        "project DNS was not polled"
+                    );
+                }
+                polled = std::time::Instant::now();
                 if let Err(error) = network.poll_dns() {
                     tracing::debug!(%error, "project DNS unavailable");
                 }

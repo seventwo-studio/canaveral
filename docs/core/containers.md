@@ -798,9 +798,14 @@ in place of WireGuard. A three-node trial must verify the live mesh and
 public registry. Its client resolves the ready server from its own
 namespace every 250 ms for 45 seconds, longer than every report cadence,
 endpoint grant, margin and cache above, while the member loop runs at
-production pacing. One failed lookup or changed address fails the fixture,
-and DNS, connection and response failures each exit with their own status.
-Only then does it send its single request.
+production pacing, and only then sends its single request. One failed
+lookup or changed address fails the fixture. DNS that never answered, a
+connection failure, a response failure, an answer without the address, a
+changed address and a resolver that stayed silent each exit with their own
+status. Task output is not collected, so a second resolver run from the
+client's namespace logs every lookup with its time and response code, and
+the executor logs each endpoint read, each local probe result, each
+SERVFAIL and each gap in DNS polling.
 
 The fixture requires a committed exit code of zero from the HTTP client
 after it has renewed its lease. The host opens a containerd task wait before

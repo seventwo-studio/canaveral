@@ -17,6 +17,39 @@ const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
 /// cannot pass it.
 const STEADY_SECONDS: u64 = 45;
 
+/// A second resolver of the client's name, run from the client's network
+/// namespace with nsenter, that prints every lookup with its time, outcome
+/// and response code to the log. Task output is not collected, so this is
+/// how a failed run shows when and how project DNS stopped answering. It is
+/// killed on drop, before the namespace has to go.
+struct DnsWatch(std::process::Child);
+
+impl DnsWatch {
+    fn start(root: &Path, private: &Path, name: &str) -> Option<Self> {
+        let (namespace, resolver) = (private.join("netns"), private.join("resolv.conf"));
+        if !namespace.exists() || !resolver.exists() {
+            return None;
+        }
+        let child = std::process::Command::new("nsenter")
+            .arg(format!("--net={}", namespace.display()))
+            .arg(root.join("host-http"))
+            .args(["watch", name, &(STEADY_SECONDS + 30).to_string()])
+            .arg(resolver)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Some(Self(child))
+    }
+}
+
+impl Drop for DnsWatch {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex(bytes))
 }
@@ -871,6 +904,20 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let mut client_generation = None;
     let server_permit = dispatch.work.permit.id;
     let mut server_renewals_at_client_start = 0;
+    let mut dns_watch = None;
+    // Control, its clock and the member loop share this test's one runtime
+    // thread. Record when that thread stalls, since every endpoint read and
+    // renewal waits on it.
+    let stall_watch = tokio::spawn(async {
+        loop {
+            let before = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let late = before.elapsed().saturating_sub(Duration::from_millis(250));
+            if late > Duration::from_millis(300) {
+                tracing::info!(late_ms = late.as_millis() as u64, "fixture runtime stalled");
+            }
+        }
+    });
     tokio::time::timeout(Duration::from_secs(90 + STEADY_SECONDS), async {
         loop {
             // Qualify one client permit. A second attempt would run during
@@ -928,6 +975,13 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                         .unwrap_or(0);
                 }
             }
+            if let (None, Some(generation)) = (dns_watch.as_ref(), client_generation) {
+                dns_watch = DnsWatch::start(
+                    &root,
+                    &local.path().join("queue").join(generation.to_string()),
+                    &format!("svc-{}.cnv", object.id),
+                );
+            }
             if let Some(progress) = client_terminal.get() {
                 assert_eq!(
                     Some(progress.work),
@@ -952,14 +1006,20 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                         panic!("attached HTTP client connected but never verified the response")
                     }
                     RemoteResult::Exited { exit_status: 9, .. } => panic!(
-                        "project DNS stopped answering for the ready server during the \
-                         client's {STEADY_SECONDS} s of lookups"
+                        "project DNS answered the ready server's name without its \
+                         address during the client's {STEADY_SECONDS} s of lookups"
                     ),
                     RemoteResult::Exited {
                         exit_status: 10, ..
                     } => {
                         panic!("project DNS changed the ready server's address mid-run")
                     }
+                    RemoteResult::Exited {
+                        exit_status: 11, ..
+                    } => panic!(
+                        "project DNS did not reply within 1 s during the client's \
+                         {STEADY_SECONDS} s of lookups"
+                    ),
                     other => panic!("attached HTTP client outcome {other:?}"),
                 }
             }
@@ -968,6 +1028,8 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await
     .expect("second attached workload did not commit an exit after verifying HTTP 200");
+    drop(dns_watch);
+    stall_watch.abort();
     println!("attached client received HTTP 200 and verified hello-canaveral");
     let progress = client_terminal.get().unwrap();
     {

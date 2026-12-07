@@ -43,6 +43,13 @@ impl Evidence {
             .is_some_and(|(revision, clock)| revision > page.revision || clock > page.clock)
             || received.0.saturating_sub(sent.0) > READ_BOUND.as_nanos() as u64
         {
+            tracing::debug!(
+                permit = work.permit.id,
+                revision = ?page.revision,
+                clock = page.clock,
+                read_ms = received.0.saturating_sub(sent.0) / 1_000_000,
+                "endpoint evidence withdrawn: older page or slow read"
+            );
             self.withdraw();
             return;
         }
@@ -50,6 +57,11 @@ impl Evidence {
             // A readable clock may still have been stalled before the first
             // request. Require observed progress before publishing anything.
             self.clock_seen = Some(sent);
+            tracing::debug!(
+                permit = work.permit.id,
+                clock = page.clock,
+                "endpoint evidence waits for committed clock progress"
+            );
             return;
         };
         let same_version = previous == version;
@@ -62,6 +74,13 @@ impl Evidence {
                 .saturating_add(u64::from(CLOCK_TICK_CAP))
                 .saturating_mul(1_000_000_000);
             if elapsed > bound {
+                tracing::debug!(
+                    permit = work.permit.id,
+                    clock = page.clock,
+                    elapsed_ms = elapsed / 1_000_000,
+                    bound_ms = bound / 1_000_000,
+                    "endpoint evidence withdrawn: committed clock stalled"
+                );
                 self.withdraw();
                 return;
             }
@@ -101,6 +120,16 @@ impl Evidence {
         } else {
             Some(Instant(until))
         };
+        tracing::debug!(
+            permit = work.permit.id,
+            revision = ?page.revision,
+            clock = page.clock,
+            present = self.present,
+            same_version,
+            read_ms = received.0.saturating_sub(sent.0) / 1_000_000,
+            valid_ms = self.until.map(|until| until.0.saturating_sub(received.0) / 1_000_000),
+            "endpoint evidence"
+        );
     }
 
     pub(super) fn withdraw(&mut self) {

@@ -286,6 +286,13 @@ mod linux {
                     }
                     let sequence =
                         slot.map_or(1, |sample| sample.report.sequence.saturating_add(1));
+                    tracing::debug!(
+                        permit = intent.dispatch.work.permit.id,
+                        container = check.ordinal,
+                        sequence,
+                        passed,
+                        "local service probe result"
+                    );
                     *slot = Some(Sample {
                         boot: sample_boot,
                         at,
