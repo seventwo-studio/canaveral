@@ -431,7 +431,11 @@ it as a private file to `sudo canaverald join --system --state-dir "$STATE"
 --offer-file "$OFFER"`. Join saves the verified control checkpoint with
 the member identity. Member certificate renewal persists verified
 checkpoint updates. Adding either host as a Raft learner prevents startup
-with ordinary renewal enabled.
+with ordinary renewal enabled. Control does not refuse a membership change
+while renewal is enabled, but any change, even an endpoint update or a
+prepared intent that is later withdrawn, latches the renewal lane: no lease
+renews again and every container lease ends within its 90 seconds. Disable
+renewal and restart control before preparing any membership change.
 
 On the operator machine, use an existing operator login. Set `API` to the
 control origin and `SESSION` to the private session file. For a private
