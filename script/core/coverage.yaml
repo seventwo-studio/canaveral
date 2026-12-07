@@ -1487,6 +1487,12 @@ coverage:
           - http::capability_routes::ssh::ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin
           - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
   - capabilities:
+      - feature:ssh-refuses-server-opened-channels
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_refuses_every_channel_the_server_opens_toward_the_node
+  - capabilities:
       - trait:SshSecretResolver.resolve
       - feature:ssh-scoped-ed25519-credentials
     checks:

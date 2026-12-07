@@ -1328,6 +1328,65 @@ async fn ssh_rekey_closes_the_unverified_transport() {
     routes.server.stop().await;
 }
 
+#[tokio::test]
+async fn ssh_refuses_every_channel_the_server_opens_toward_the_node() {
+    let (key, credential) = key(53);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::OpenTowardNode);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let id: cap::CommandId = h
+        .invoke(
+            cap::Operation::CommandsRun,
+            Some(1),
+            process("/bin/sleep", &["100"]),
+        )
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        while rig.counts.reverse.lock().unwrap().len() < 7 {
+            rig.counts.entered.notified().await;
+        }
+    })
+    .await
+    .expect("the fixture must try every server-opened channel type");
+    let outcomes = rig.counts.reverse.lock().unwrap().clone();
+    let kinds: Vec<_> = outcomes.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "session",
+            "agent",
+            "x11",
+            "direct-tcpip",
+            "forwarded-tcpip",
+            "direct-streamlocal",
+            "forwarded-streamlocal"
+        ]
+    );
+    for (kind, outcome) in &outcomes {
+        assert_eq!(
+            outcome, "refused AdministrativelyProhibited",
+            "{kind} channel from the guest"
+        );
+    }
+    // Refusing the guest's channels leaves the node's own transport usable.
+    rig.mode.send_replace(Mode::Ready);
+    h.invoke::<cap::Empty>(
+        cap::Operation::CommandsCancel,
+        Some(2),
+        cap::CommandId {
+            command: id.command,
+        },
+    )
+    .await
+    .unwrap();
+    let status = inspect_until_complete(&mut h, id.command).await;
+    assert_eq!(status.state, cap::ProcessState::Cancelled);
+    assert_eq!(rig.counts.closed.load(Ordering::SeqCst), 0);
+    routes.server.stop().await;
+}
+
 struct Mixed {
     target: LeaseTarget,
     ssh: [Arc<SshProvider>; 2],

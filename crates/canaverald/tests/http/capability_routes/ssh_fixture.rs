@@ -29,6 +29,7 @@ pub(super) enum Mode {
     SftpRenameLost,
     RejectPty,
     Rekey,
+    OpenTowardNode,
 }
 
 pub(super) fn private(seed: u8, comment: &str) -> keys::PrivateKey {
@@ -56,6 +57,7 @@ pub(super) struct Counts {
     pub signal: AtomicUsize,
     pub commits: AtomicUsize,
     pub auth: AtomicUsize,
+    pub reverse: Mutex<Vec<(&'static str, String)>>,
     pub entered: tokio::sync::Notify,
 }
 
@@ -274,6 +276,9 @@ impl server::Handler for Handler {
             return Ok(());
         }
         session.channel_success(channel)?;
+        if self.armed(Mode::OpenTowardNode) {
+            tokio::spawn(open_toward_node(session.handle(), self.counts.clone()));
+        }
         if self.armed(Mode::CloseWithoutExit) {
             return session.close(channel);
         }
@@ -368,6 +373,49 @@ impl server::Handler for Handler {
         };
         self.files.spawn(sftp_server::run(connection, fs));
         Ok(())
+    }
+}
+
+/// A hostile server opens every channel type the protocol lets it open toward
+/// the client and records how the node answered each one.
+async fn open_toward_node(handle: server::Handle, counts: Arc<Counts>) {
+    type Opened<'a> = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Channel<server::Msg>, russh::Error>>
+                + Send
+                + 'a,
+        >,
+    >;
+    let attempts: [(&'static str, Opened<'_>); 7] = [
+        ("session", Box::pin(handle.channel_open_session())),
+        ("agent", Box::pin(handle.channel_open_agent())),
+        ("x11", Box::pin(handle.channel_open_x11("127.0.0.1", 6010))),
+        (
+            "direct-tcpip",
+            Box::pin(handle.channel_open_direct_tcpip("169.254.169.254", 80, "127.0.0.1", 1)),
+        ),
+        (
+            "forwarded-tcpip",
+            Box::pin(handle.channel_open_forwarded_tcpip("127.0.0.1", 22, "127.0.0.1", 2)),
+        ),
+        (
+            "direct-streamlocal",
+            Box::pin(handle.channel_open_direct_streamlocal("/var/run/docker.sock")),
+        ),
+        (
+            "forwarded-streamlocal",
+            Box::pin(handle.channel_open_forwarded_streamlocal("/tmp/agent.sock")),
+        ),
+    ];
+    for (kind, attempt) in attempts {
+        let outcome = match timeout(WAIT, attempt).await {
+            Ok(Ok(_)) => "accepted".to_owned(),
+            Ok(Err(russh::Error::ChannelOpenFailure(reason))) => format!("refused {reason:?}"),
+            Ok(Err(error)) => format!("error {error}"),
+            Err(_) => "stalled".to_owned(),
+        };
+        counts.reverse.lock().unwrap().push((kind, outcome));
+        counts.entered.notify_one();
     }
 }
 

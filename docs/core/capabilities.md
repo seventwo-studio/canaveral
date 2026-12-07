@@ -679,6 +679,13 @@ accepts at most 20 preceding lines. It rejects transport packet lengths above
 256 KiB plus 33 bytes of framing and padding before allocation. SFTP permits
 one outstanding request, 64 KiB packets and handles up to 256 bytes.
 
+The node never requests agent forwarding, X11, port forwarding or a remote
+listener. It refuses every channel the server opens toward it, whether
+session, agent, X11, direct or forwarded TCP/IP, or direct or forwarded Unix
+socket, as administratively prohibited before a channel exists. The library
+refuses unknown channel types. A refusal leaves the transport and its
+running commands intact.
+
 Secret resolution, attachment, identification and key exchange, authentication,
 channel and session requests, and each SFTP request have five-second phase
 deadlines. SSH keepalive probes run at ten-second intervals with a limit of
