@@ -9,6 +9,12 @@ use std::{collections::BTreeMap, path::PathBuf};
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
+/// How long the client resolves the ready server every 250 ms before its one
+/// request. Longer than every cadence and lifetime that keeps the answer:
+/// the report cadence, the 25 s running and 26 s probe grants, the 3 s read
+/// cache, the 5 s clock tick cap and the 4 s renewal cycle. A single
+/// well-timed lookup cannot pass it.
+const STEADY_SECONDS: u64 = 45;
 
 fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex(bytes))
@@ -827,7 +833,11 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                     volumes: Vec::new(),
                     secrets: Vec::new(),
                     command: Some(vec!["/hello".into()]),
-                    args: Some(vec!["fetch".into(), format!("svc-{}.cnv", object.id)]),
+                    args: Some(vec![
+                        "steady".into(),
+                        format!("svc-{}.cnv", object.id),
+                        STEADY_SECONDS.to_string(),
+                    ]),
                 }],
             }),
         }),
@@ -853,13 +863,18 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
 
     let mut client_dispatch = None;
     let mut client_generation = None;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(Duration::from_secs(90 + STEADY_SECONDS), async {
         loop {
             planner
                 .step(&fixture.store, true, Some(&imports), None)
                 .await
                 .unwrap();
-            let _ = host_member.pass(&probe, Some(&queue), &mut exchange).await;
+            // The member loop runs at its production pacing, so the client's
+            // sustained lookups see the real report cadence.
+            let passed = host_member
+                .pass(&probe, Some(&queue), &mut exchange)
+                .await
+                .is_ok();
             if client_dispatch.is_none() {
                 if let Ok(placement::Reply::Dispatch {
                     dispatch: Some(first),
@@ -900,13 +915,17 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                         container: 0,
                         exit_status: 0,
                     } => break,
+                    RemoteResult::Exited { exit_status: 7, .. } => panic!(
+                        "project DNS stopped answering for the ready server during \
+                         the client's {STEADY_SECONDS} s of lookups"
+                    ),
                     RemoteResult::Exited { exit_status, .. } => {
                         panic!("attached HTTP client failed with status {exit_status}")
                     }
                     _ => {}
                 }
             }
-            tokio::time::sleep(Duration::from_millis(750)).await;
+            tokio::time::sleep(host_member.next_pause(passed)).await;
         }
     })
     .await

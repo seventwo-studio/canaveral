@@ -765,7 +765,10 @@ The native fixture uses the same enrolment, fixed-roster listener,
 digest catalogue, planner, placement handlers and worker. It supplies a
 fixture TLS CA and loopback registry, and injects a verified mesh response
 in place of WireGuard. A three-node trial must verify the live mesh and
-public registry.
+public registry. Its client resolves the ready server from its own
+namespace every 250 ms for 45 seconds, longer than every cadence and grant
+above, while the member loop runs at production pacing; one failed lookup
+fails the fixture. Only then does it send its single request.
 
 Deleting a remote service withdraws renewal authority, so its host loses
 the lease and cleans up. Control still delivers the exact dispatched permit
