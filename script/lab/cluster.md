@@ -10,30 +10,52 @@ reserves four logical CPUs and 8 GiB for a host build worker, keeps
 50 GiB free on the Lima volume, and requires one-minute load below 12.
 
 Set `SOURCE` to the trusted source worktree and `REF` to the full daemon
-commit SHA. The image and package checks below can use a pinned source
-commit containing the ARM64 runtime pins while the daemon is being built.
+commit SHA. Run the following in Bash with the lab profile and home
+exported. Start c1 first, archive the ref into it, and build there.
 
 ```sh
+set -euo pipefail
 lab=script/lab/lab
-for guest in cnv-lab-c1 cnv-lab-c2 cnv-lab-c3; do
+ensure_guest() {
+  local guest=$1
   if [ -d "$CANAVERAL_LAB_HOME/$guest" ]; then
     "$lab" start "$guest"
   else
     "$lab" create "$guest"
   fi
-  "$lab" sync "$guest" "$SOURCE" "$REF"
-done
+}
+ensure_guest cnv-lab-c1
+"$lab" sync cnv-lab-c1 "$SOURCE" "$REF"
+"$lab" run cnv-lab-c1 -- cargo build --locked -p canaverald
 ```
 
-With the daemon ref synced, build it inside each guest.
+Start c2 and c3 through the same capacity checks. Stream the c1 binary
+to each guest and verify its SHA-256 before making it available there.
+Keep the printed digest with the rehearsal evidence.
 
 ```sh
-for guest in cnv-lab-c1 cnv-lab-c2 cnv-lab-c3; do
-  "$lab" run "$guest" -- cargo build --locked -p canaverald
+binary=/opt/canaveral-lab/target/debug/canaverald
+digest=$("$lab" run cnv-lab-c1 -- sha256sum "$binary" | awk 'NR == 1 {print $1}')
+[[ $digest =~ ^[0-9a-f]{64}$ ]]
+printf 'canaverald sha256 %s\n' "$digest"
+for guest in cnv-lab-c2 cnv-lab-c3; do
+  ensure_guest "$guest"
+  "$lab" run cnv-lab-c1 -- cat "$binary" |
+    "$lab" run "$guest" -- bash -ec '
+      destination=/opt/canaveral-lab/bin/canaverald
+      incoming=$(mktemp "$destination.XXXXXXXX")
+      trap '\''rm -f -- "$incoming"'\'' EXIT
+      cat >"$incoming"
+      printf "%s  %s\n" "$1" "$incoming" | sha256sum --check
+      chmod 0755 "$incoming"
+      mv -T -- "$incoming" "$destination"
+    ' bash "$digest"
 done
 ```
 
-In each fresh guest, run `"$lab" container-runtime "$guest"`. The
+For container workload rehearsals, sync a trusted ref with the ARM64
+runtime pins into each fresh guest before running
+`"$lab" container-runtime "$guest"`. The
 installer checks the sizes and SHA-256 digests in the synced ARM64 pins and installs
 containerd, ctr, containerd-shim-runc-v2 and runc under
 `/opt/canaveral-container-runtime`. This lab verified containerd **2.4.2**
