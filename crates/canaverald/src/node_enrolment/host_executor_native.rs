@@ -276,29 +276,6 @@ fn owned_tasks(root: &Path) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn client_verified_http(root: &Path, namespace: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(pin) = std::fs::metadata(namespace) else {
-        return false;
-    };
-    owned_tasks(root).lines().skip(1).any(|line| {
-        let Some(pid) = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|pid| pid.parse::<u32>().ok())
-        else {
-            return false;
-        };
-        let Ok(netns) = std::fs::metadata(format!("/proc/{pid}/ns/net")) else {
-            return false;
-        };
-        netns.dev() == pin.dev()
-            && netns.ino() == pin.ino()
-            && std::fs::read(format!("/proc/{pid}/root/tmp/cnv-http-verified"))
-                .is_ok_and(|bytes| bytes == b"HTTP 200 hello-canaveral\n")
-    })
-}
-
 fn server_cgroup(root: &Path) -> PathBuf {
     let tasks = owned_tasks(root);
     let mut tasks = tasks.lines().skip(1);
@@ -881,7 +858,6 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
 
     let mut client_dispatch = None;
     let mut client_generation = None;
-    let mut verified_http = false;
     let server_permit = dispatch.work.permit.id;
     let mut server_renewals_at_client_start = 0;
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -935,12 +911,6 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                         .copied()
                         .unwrap_or(0);
                 }
-                if let Some(generation) = client_generation {
-                    if !verified_http {
-                        let namespace = queue_path.join(generation.to_string()).join("netns");
-                        verified_http = client_verified_http(&root, &namespace);
-                    }
-                }
             }
             if let Some(progress) = client_terminal.get() {
                 assert_eq!(
@@ -953,18 +923,26 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                         container: 0,
                         exit_status: 0,
                     } => break,
-                    RemoteResult::Absent if verified_http => break,
-                    RemoteResult::Exited { exit_status: 6, .. } => panic!("attached HTTP client never got a usable DNS answer"),
-                    RemoteResult::Exited { exit_status: 7, .. } => panic!("attached HTTP client resolved DNS but could not connect"),
-                    RemoteResult::Exited { exit_status: 8, .. } => panic!("attached HTTP client connected but never verified the response"),
-                    other => panic!("attached HTTP client outcome {other:?}, verified response during execution: {verified_http}"),
+                    RemoteResult::Absent => {
+                        panic!("attached HTTP client disappeared without a committed exit code")
+                    }
+                    RemoteResult::Exited { exit_status: 6, .. } => {
+                        panic!("attached HTTP client never got a usable DNS answer")
+                    }
+                    RemoteResult::Exited { exit_status: 7, .. } => {
+                        panic!("attached HTTP client resolved DNS but could not connect")
+                    }
+                    RemoteResult::Exited { exit_status: 8, .. } => {
+                        panic!("attached HTTP client connected but never verified the response")
+                    }
+                    other => panic!("attached HTTP client outcome {other:?}"),
                 }
             }
             tokio::time::sleep(Duration::from_millis(750)).await;
         }
     })
     .await
-    .expect("second attached workload did not resolve the name and verify HTTP 200");
+    .expect("second attached workload did not commit an exit after verifying HTTP 200");
     println!("attached client received HTTP 200 and verified hello-canaveral");
     let progress = client_terminal.get().unwrap();
     {

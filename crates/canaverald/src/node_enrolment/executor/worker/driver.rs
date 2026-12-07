@@ -24,6 +24,15 @@ pub(super) struct ContainerDriver {
     pub(super) armed_until: AtomicU64,
     pub(super) forced: AtomicBool,
     pub(super) exit: Mutex<Option<(u16, u32)>>,
+    pub(super) exit_path: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NaturalExit {
+    pub(super) generation: Uuid,
+    pub(super) member: u16,
+    pub(super) status: u32,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -107,7 +116,23 @@ impl ContainerDriver {
                     _ => None,
                 })
             {
-                self.exit.lock().map_err(|_| UNKNOWN)?.get_or_insert(exit);
+                let mut known = self.exit.lock().map_err(|_| UNKNOWN)?;
+                if known.is_none() {
+                    // The supervisor can stop and delete the task immediately
+                    // after observe returns. Save the evidence first.
+                    *known = Some(exit);
+                    if let Err(error) = save(
+                        &self.exit_path,
+                        &NaturalExit {
+                            generation: self.generation,
+                            member: exit.0,
+                            status: exit.1,
+                        },
+                        true,
+                    ) {
+                        tracing::warn!(condition = "host_executor_exit_evidence_unavailable", %error, "could not save natural exit before cleanup");
+                    }
+                }
             }
         }
         let state = match observed.replica {

@@ -11,7 +11,7 @@ mod stop_watchdog;
 mod wire;
 pub use stop_watchdog::StopWatchdog;
 
-use crate::runtime::{Engine, EngineMember, ExclusionInventory, Probe, Target};
+use crate::runtime::{retain_member_exit, Engine, EngineMember, ExclusionInventory, Probe, Target};
 use crate::{spec, AttachedNetwork, AuthorityFloors, ContainerSpec, Effect, Error, Id, Runtime};
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -21,6 +21,7 @@ use std::io::{self, Seek};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 use wire as w;
 
@@ -100,6 +101,7 @@ struct Native {
     cgroups: Cgroups,
     disk: Disk,
     uid: u32,
+    exit_watches: Mutex<BTreeMap<String, rpc::ExitWatch>>,
 }
 
 impl Runtime {
@@ -113,7 +115,8 @@ impl Runtime {
         config.ctr.verify()?;
         config.shim.verify()?;
         config.runc.verify()?;
-        let executor = tokio::runtime::Builder::new_current_thread()
+        let executor = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()?;
         let disk = Disk::open(&config.image_disk, path)?;
@@ -125,6 +128,7 @@ impl Runtime {
             cgroups,
             disk,
             uid,
+            exit_watches: Mutex::new(BTreeMap::new()),
         };
         native.executor.block_on(native.check_version())?;
         native.cgroups.configure()?;
@@ -435,11 +439,34 @@ impl Native {
             .transpose()
     }
 
+    async fn waited_exit(&self, id: &str) -> Option<u32> {
+        let mut receipt = self.exit_watches.lock().ok()?.get(id)?.receiver.clone();
+        if receipt.borrow().is_none() {
+            // An empty cgroup can become visible just before the shim's
+            // Wait response. Give that response a bounded chance to arrive.
+            let _ = tokio::time::timeout(Duration::from_millis(150), receipt.changed()).await;
+        }
+        let value = *receipt.borrow();
+        value
+    }
+
+    fn remove_exit_watch(&self, id: &str) -> Result<(), Error> {
+        self.exit_watches
+            .lock()
+            .map_err(|_| Error::EngineUnavailable)?
+            .remove(id);
+        Ok(())
+    }
+
     fn task_in_cgroup(&self, target: &Target<'_>, id: &str, pid: u32) -> Result<bool, Error> {
         if pid == 0 || self.cgroup_empty(target, id)? {
             return Ok(false);
         }
-        let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        let membership = match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+            Ok(membership) => membership,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
         let path = self.cgroups.oci_path(target.root, target.execution, id);
         Ok(membership
             .lines()
@@ -559,23 +586,32 @@ impl Native {
                     if container.labels.get(STAMP) != Some(&target.stamp.to_string()) {
                         Unknown
                     } else {
-                        match self.task(&org, &id).await? {
-                            Some(task)
+                        match self.task(&org, &id).await {
+                            Ok(Some(task))
                                 if task.state == 2
                                     && self.task_in_cgroup(target, &id, task.pid)? =>
                             {
                                 Running
                             }
-                            Some(task) if task.state == 3 && task.exited_at.is_some() => {
+                            Ok(Some(task)) if task.state == 3 && task.exited_at.is_some() => {
                                 Exited(task.exit_status)
                             }
-                            None if self.cgroup_empty(target, &id)? => {
-                                match container.labels.get(PHASE).map(String::as_str) {
-                                    Some("prepared") => Prepared,
-                                    Some("stopped") => Stopped,
+                            task if self.cgroup_empty(target, &id)? => {
+                                let waited = self.waited_exit(&id).await;
+                                let inventory = match (
+                                    &task,
+                                    container.labels.get(PHASE).map(String::as_str),
+                                ) {
+                                    (Ok(None), Some("prepared")) => Prepared,
+                                    (Ok(None), Some("stopped")) => Stopped,
                                     _ => Unknown,
+                                };
+                                match (task, waited) {
+                                    (Err(error), None) => return Err(error),
+                                    _ => retain_member_exit(inventory, waited, true),
                                 }
                             }
+                            Err(error) => return Err(error),
                             _ => Unknown,
                         }
                     }
@@ -1122,6 +1158,7 @@ impl Native {
             {
                 return Err(Error::EngineUnavailable);
             }
+            self.remove_exit_watch(id)?;
         }
         if target.network.is_none() || effect == Effect::Destroy {
             self.cgroups.remove(target.root, target.execution)?;
@@ -1164,6 +1201,7 @@ impl Native {
         if self.task(org, id).await?.is_some() || !self.cgroup_empty(target, id)? {
             return Err(Error::EngineUnavailable);
         }
+        self.remove_exit_watch(id)?;
         let rootfs = required(
             self.rpc::<w::Mounts>(org, w::SNAPSHOTS, "Mounts", snapshot_key(id))
                 .await?,
@@ -1193,13 +1231,21 @@ impl Native {
     }
 
     async fn start_task(&self, target: &Target<'_>, org: &str, id: &str) -> Result<(), Error> {
+        let watch = self.socket()?.watch_exit(org, id).await?;
+        self.exit_watches
+            .lock()
+            .map_err(|_| Error::EngineUnavailable)?
+            .insert(id.into(), watch);
         required(
             self.rpc::<w::Empty>(org, w::TASKS, "Start", w::Name::from(id))
                 .await?,
         )?;
-        match required(self.task(org, id).await?)? {
-            task if task.state == 2 && self.task_in_cgroup(target, id, task.pid)? => Ok(()),
-            task if task.state == 3 && task.exited_at.is_some() => Ok(()),
+        match self.task(org, id).await {
+            Ok(Some(task)) if task.state == 2 && self.task_in_cgroup(target, id, task.pid)? => {
+                Ok(())
+            }
+            Ok(Some(task)) if task.state == 3 && task.exited_at.is_some() => Ok(()),
+            _ if self.cgroup_empty(target, id)? && self.waited_exit(id).await.is_some() => Ok(()),
             _ => Err(Error::EngineUnavailable),
         }
     }

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+CNV_CONTAINER_FIXTURE_LOGS=1
 source script/core/container-fixture.sh
 
 cc -std=c17 -O2 -Wall -Wextra -Werror -static -o "$downloads/host-http" \

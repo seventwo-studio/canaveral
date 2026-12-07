@@ -13,7 +13,7 @@ use std::{
 };
 
 mod driver;
-use driver::{ContainerDriver, Phase};
+use driver::{ContainerDriver, NaturalExit, Phase};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -782,7 +782,15 @@ impl Host {
         };
         let assignment = intent.generation.try_into().map_err(engine_unavailable)?;
         let private = self.queue.root.join(intent.generation.to_string());
+        let exit_path = private.join("natural-exit.json");
         if recovering {
+            if cut.may_have_started && cut.natural_exit.is_none() {
+                if let Ok(Some(exit)) = load::<NaturalExit>(&exit_path) {
+                    if exit.generation == intent.generation {
+                        cut.natural_exit = Some((exit.member, exit.status));
+                    }
+                }
+            }
             return self.cleanup(
                 &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
             );
@@ -853,6 +861,7 @@ impl Host {
                 armed_until: Default::default(),
                 forced: Default::default(),
                 exit: Mutex::new(None),
+                exit_path,
             });
             let mut binding = ss::DriverBinding::recover(
                 Arc::clone(&driver),
@@ -951,9 +960,7 @@ impl Host {
             let exit = driver.exit.lock().ok().and_then(|exit| *exit);
             if exit.is_some() {
                 cut.natural_exit = exit;
-                if save(&cut_file, &cut, true).is_err() {
-                    cut.natural_exit = None;
-                }
+                save(&cut_file, &cut, true)?;
             }
             started
         })();

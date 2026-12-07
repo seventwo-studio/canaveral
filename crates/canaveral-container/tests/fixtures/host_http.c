@@ -100,7 +100,7 @@ static int lookup(const char *name, struct in_addr *address) {
     return 1;
 }
 
-enum fetch_result { FETCH_OK, FETCH_DNS = 6, FETCH_TCP, FETCH_RESPONSE, FETCH_MARKER };
+enum fetch_result { FETCH_OK, FETCH_DNS = 6, FETCH_TCP, FETCH_RESPONSE };
 
 static enum fetch_result fetch(const char *name) {
     struct sockaddr_in server = { .sin_family = AF_INET, .sin_port = htons(port) };
@@ -136,12 +136,6 @@ int main(int argc, char **argv) {
     for (unsigned attempt = 0; attempt < 120; ++attempt) {
         enum fetch_result result = fetch(argv[2]);
         if (result == FETCH_OK) {
-            if (renew) {
-                FILE *marker = fopen("/tmp/cnv-http-verified", "wx");
-                if (!marker) return FETCH_MARKER;
-                int written = fputs("HTTP 200 hello-canaveral\n", marker);
-                if (fclose(marker) || written == EOF) return FETCH_MARKER;
-            }
             // The Linux fixture leaves time for independent host renewals.
             const struct timespec running = { .tv_sec = renew ? 12 : 2 };
             (void)nanosleep(&running, NULL);

@@ -402,8 +402,10 @@ records the condition in its local receipt: `host_executor_lease_expired`,
 Cleanup keeps that condition. Control still observes `unknown`.
 The task keeps running only while the supervisor reports it running under
 an armed lease, after a tick and after a renewal reply alike. A natural exit
-with exit evidence is not a loss of authority: no condition is recorded and
-cleanup records the exit. Otherwise the worker names the lease expired
+with exit evidence, including a status the task wait retained after the
+task left inventory, is not a loss of authority, even if the lease expires
+later: no condition is recorded and cleanup reports the exit only after it
+proves teardown. Otherwise the worker names the lease expired
 only when the supervisor confirmed that expiry for this execution, and a
 task that stopped without either is `host_executor_task_not_running`. A renewal
 the supervisor refuses logs `host_executor_renewal_refused`.
@@ -752,6 +754,14 @@ digest catalogue, planner, placement handlers and worker. It supplies a
 fixture TLS CA and loopback registry, and injects a verified mesh response
 in place of WireGuard. A three-node trial must verify the live mesh and
 public registry.
+
+The fixture requires a committed exit code of zero from the HTTP client
+after it has renewed its lease. The host opens a containerd task wait before
+start and retains the returned status if the task disappears from inventory.
+It saves a verified natural exit locally before deleting the task. Control
+receives that exit after the host proves cleanup. If the shim or daemon
+disappears before returning a status and no verified status was saved, the
+host can still prove absence but cannot report an exit code.
 
 Deleting a remote service withdraws renewal authority, so its host loses
 the lease and cleans up. Control still delivers the exact dispatched permit
