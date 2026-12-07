@@ -34,7 +34,8 @@ to each guest and verify its SHA-256 before making it available there.
 Keep the printed digest with the rehearsal evidence.
 
 ```sh
-binary=/opt/canaveral-lab/target/debug/canaverald
+binary=/opt/canaveral-lab/bin/canaverald
+"$lab" run cnv-lab-c1 -- install -m 0755 /opt/canaveral-lab/target/debug/canaverald "$binary"
 digest=$("$lab" run cnv-lab-c1 -- sha256sum "$binary" | awk 'NR == 1 {print $1}')
 [[ $digest =~ ^[0-9a-f]{64}$ ]]
 printf 'canaverald sha256 %s\n' "$digest"
@@ -168,23 +169,124 @@ cleaned up its task and mounts. The eventual service uses the same
 digest. An alternate image is `docker.io/library/httpd:2.4-alpine` on TCP/80.
 Resolve and verify its ARM64 manifest before using it.
 
-## Form the cluster and prove HTTP reachability
+## Form durable membership
 
-1. **DAEMON PLACEHOLDER** Start control on guest 1. Issue separate join
-   tokens, then join guests 2 and 3 over the lab network. Pass tokens
-   privately and omit them from evidence.
-2. **DAEMON PLACEHOLDER** Show the member view from each guest and confirm
-   all three see the same members and readiness.
-3. **DAEMON PLACEHOLDER** Deploy the digest-pinned service and a distinct
+Use the copied binary and a fresh private directory inside each guest.
+Start the durable single-voter control daemon in c1. Its tenant API and
+replication bind to loopback. The dedicated TLS enrolment listener and
+advertised mesh endpoint use the guest's Lima address.
+
+```sh
+base=/opt/canaveral-lab/formation
+"$lab" run cnv-lab-c1 -- bash -s -- "$binary" "$base" <<'GUEST'
+set -euo pipefail
+umask 077
+binary=$1
+base=$2
+mkdir -m 700 "$base"
+mkdir -m 700 "$base/state" "$base/runtime"
+address=$(ip -4 -o addr show dev eth0 scope global | awk 'NR == 1 {sub(/\/.*/, "", $4); print $4}')
+test -n "$address"
+nohup "$binary" --output json serve --state-dir "$base/state" --runtime-dir "$base/runtime" \
+  --node-name cnv-lab-c1 --bind 127.0.0.1:18080 --replication-bind 127.0.0.1:18444 \
+  --enrolment-bind "$address:18443" --mesh-advertise "$address:51820" \
+  </dev/null >"$base/daemon.log" 2>&1 &
+printf '%s\n' "$!" >"$base/daemon.pid"
+deadline=$((SECONDS + 30))
+until test -f "$base/state/operator-setup.token" &&
+  grep -Fq '"message":"control role listening"' "$base/daemon.log" &&
+  grep -Fq '"message":"node enrolment listening"' "$base/daemon.log"; do
+  (( SECONDS < deadline ))
+  sleep 1
+done
+cli() {
+  "$binary" --output json --api http://127.0.0.1:18080 --session-file "$base/session.json" "$@"
+}
+openssl rand -base64 36 >"$base/password"
+cli setup --credential-file "$base/state/operator-setup.token" --password-file "$base/password" \
+  --display-name "Cluster rehearsal operator" >"$base/account.json"
+cli login "$(jq -er .id "$base/account.json")" --password-file "$base/password" >/dev/null
+printf '%s\n' '{"control":false,"host":["vm"]}' >"$base/host-roles.json"
+GUEST
+```
+
+Pipe each new offer to the intended member's standard input. Keep shell
+tracing off. The host writes no copy of either offer.
+
+```sh
+for guest in cnv-lab-c2 cnv-lab-c3; do
+  "$lab" run cnv-lab-c1 -- bash -ec '
+    set -o pipefail
+    "$1" --output json --api http://127.0.0.1:18080 --session-file "$2/session.json" \
+      join-token create --name "$3" --roles-file "$2/host-roles.json" | jq -er .joinString
+  ' bash "$binary" "$base" "$guest" |
+    "$lab" run "$guest" -- bash -ec '
+      umask 077
+      mkdir -m 700 "$2"
+      mkdir -m 700 "$2/state" "$2/runtime"
+      "$1" --output json join --name "$3" --state-dir "$2/state" >"$2/join.json" 2>"$2/join.stderr"
+      jq -e "has(\"nodeId\") and has(\"installationId\")" "$2/join.json" >/dev/null
+    ' bash "$binary" "$base" "$guest"
+  "$lab" run "$guest" -- bash -s -- "$binary" "$base" <<'GUEST'
+set -euo pipefail
+umask 077
+address=$(ip -4 -o addr show dev eth0 scope global | awk 'NR == 1 {sub(/\/.*/, "", $4); print $4}')
+test -n "$address"
+nohup "$1" --output json serve --control false --state-dir "$2/state" --runtime-dir "$2/runtime" \
+  --mesh-advertise "$address:51820" </dev/null >"$2/daemon.log" 2>&1 &
+printf '%s\n' "$!" >"$2/daemon.pid"
+deadline=$((SECONDS + 30))
+until "$1" --output json status --local --state-dir "$2/state" --runtime-dir "$2/runtime" |
+  jq -e .daemonRunning >/dev/null; do
+  (( SECONDS < deadline ))
+  sleep 1
+done
+GUEST
+done
+
+"$lab" run cnv-lab-c1 -- bash -ec '
+  set -o pipefail
+  "$1" --output json --api http://127.0.0.1:18080 --session-file "$2/session.json" node list |
+    jq -e '"'"'.items | map({id,name,state:.cluster.state,incarnation:.cluster.incarnation,roles:.cluster.roles})
+      | if length == 3 and (map(.id) | unique | length) == 3 and all(.[]; .state == "active") then . else error("expected three distinct active nodes") end'"'"'
+' bash "$binary" "$base"
+for guest in cnv-lab-c1 cnv-lab-c2 cnv-lab-c3; do
+  "$lab" run "$guest" -- bash -ec '
+    set -o pipefail
+    "$1" --output json status --local --state-dir "$2/state" --runtime-dir "$2/runtime" |
+      jq "{daemonRunning,mesh}"
+    free -m
+  ' bash "$binary" "$base"
+done
+```
+
+## Qualify the managed mesh
+
+The membership rehearsal reached three active nodes. The mesh remains
+pending a documented cross-guest uplink setup. At the daemon ref,
+`docs/core/mesh.md` requires a managed outside bridge with an owned uplink
+and a permanent local ingress deny hook. The native fixture connects two
+namespaces within one guest with a veth. Before starting mesh workers across
+guests, provision the corresponding cross-guest uplinks with separate
+authority traffic, private bpffs and adapter lock directories as required by
+the operator documentation.
+
+Collect an open gate, peer revisions, handshake ages and verified direct
+paths from each node. Ping over the managed interface in all six directions.
+Restart the c2 daemon with its existing state and capture its mesh status again.
+
+## Prove HTTP reachability
+
+1. **DAEMON PLACEHOLDER** Deploy the digest-pinned service and a distinct
    HTTP client workload in the same project on the service's host.
    Set workload egress to none. Wait for readiness, fetch the service
    from the client workload, and require exactly 200.
-4. **DAEMON PLACEHOLDER** Expose the service through a guest-loopback
+2. **DAEMON PLACEHOLDER** Expose the service through a guest-loopback
    listener. In a separate Mac terminal, open a foreground tunnel with
    `lab forward cnv-lab-c1 18080 GUEST_HTTP_PORT` using the serving guest
    and its listener port. Fetch from `http://127.0.0.1:18080` on the Mac
    and require exactly 200. Stop the foreground tunnel with Ctrl-C.
-5. **DAEMON PLACEHOLDER** Remove the service and client and verify both
+3. **DAEMON PLACEHOLDER** Remove the service and client and verify both
    are gone. Stop the daemons, then stop the foreground containerd
    processes, release guest mounts and cgroups, and stop the three guests
    with `lab stop`. Retain the guests for the next run.
