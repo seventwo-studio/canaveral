@@ -1,6 +1,6 @@
 use super::{Api, Failure};
 use crate::{local, node_enrolment::Offer};
-use canaveral_domain::{CredentialKind, JoinMaterial, NodeBudgets, NodeRoles};
+use canaveral_domain::{CredentialKind, JoinMaterial, NodeBudgets, NodeRoles, NodeTenancy};
 use clap::Subcommand;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -39,6 +39,8 @@ pub(super) enum Node {
         roles_file: Option<PathBuf>,
         #[arg(long)]
         budgets_file: Option<PathBuf>,
+        #[arg(long)]
+        tenancy_file: Option<PathBuf>,
     },
     Remove {
         node_id: Uuid,
@@ -148,6 +150,7 @@ impl Node {
                 name,
                 roles_file,
                 budgets_file,
+                tenancy_file,
             } => {
                 let mut patch = serde_json::Map::new();
                 if let Some(name) = name {
@@ -159,8 +162,13 @@ impl Node {
                 if let Some(path) = budgets_file {
                     patch.insert("budgets".into(), json!(load::<NodeBudgets>(&path)?));
                 }
+                if let Some(path) = tenancy_file {
+                    patch.insert("tenancy".into(), json!(load::<NodeTenancy>(&path)?));
+                }
                 if patch.is_empty() {
-                    return Err(local("specify a node name, roles file or budgets file"));
+                    return Err(local(
+                        "specify a node name, roles file, budgets file or tenancy file",
+                    ));
                 }
                 api.patch(&format!("/nodes/{node_id}"), version, Value::Object(patch))
                     .await

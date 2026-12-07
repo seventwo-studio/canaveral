@@ -245,14 +245,18 @@ staging reservations and admission within the engine's shared disk budget.
 ## Enrolled Linux host supervisor
 
 Direct execution uses an enrolled Linux node with the container role and
-dedicated tenancy for the service organisation. The control node needs a
-replicated single-voter store and ordinary renewal enabled. This follows the
+dedicated tenancy for the service organisation. Enable ordinary renewal on
+the sole control voter with `--ordinary-renewal true` or
+`CANAVERAL_CORE_ORDINARY_RENEWAL=true`. It defaults to off. This follows the
 lead's restrictive reading of A4 and Fencing. A dedicated node can also
 hold the VM role. Container executions always use the container admission
 binding. Shared nodes need a separate organisation runtime VM.
 
 Run the supervisor as a separate service, outside both the daemon's lifetime
-and the workload cgroup. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
+and the workload cgroup. Run `join`, `serve` and `host-executor` as root on
+the executor host. They share root-owned state and queue directories of mode
+0700. The enrolment identity and queue records must belong to their reader
+and have mode 0600. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
 daemon and the supervisor to the same absolute private directory. The daemon
 durably queues the exact accepted dispatch. An observation reads receipts and
 never pulls or launches. Run the supervisor with the same enrolled state
@@ -278,6 +282,9 @@ Every tool entry has a `path` and a hexadecimal `sha256`. The current native
 adapter needs root-owned trusted paths, namespace mount administration and
 network administration. The worker writes a stub resolver configuration for
 the project gateway on port 53. It uses no external workload egress.
+The host and control process need DNS and HTTPS access to the named registry
+for image resolution and pull. Image size limits apply independently to the
+compressed and expanded bytes.
 
 A dedicated host may have both VM and container roles. Container admission
 still requires the dedicated tenancy and an exact committed container
@@ -317,6 +324,8 @@ thread in the replica's pinned network namespace. A failed probe withdraws
 readiness through the committed report path. The project resolver publishes
 addresses only while both the exact attachment and committed endpoint
 evidence are current. Its stub listens at the project gateway on UDP port 53.
+The stub publishes IPv4 A records. An AAAA query for an existing service
+returns an empty answer.
 
 The kernel continues to enforce the installed network deadline while the
 supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the
@@ -327,3 +336,265 @@ executor's exclusively delegated cgroup subtree, so malformed queue files
 and an unavailable engine cannot prevent it from requesting containment.
 Workload processes can continue until the supervisor restarts and the
 kernel confirms containment. The full host crash-cut matrix is pending.
+
+### Run a server and client on an enrolled three-node cluster
+
+Use node 1 as the sole Raft voter and control enrolment endpoint. It can
+also report host inventory. Service placement uses a remote enrolled host.
+Dedicate node 2 to the test organisation. Leave node 3 enrolled and shared
+so both workloads land on node 2. Project networking and `.cnv` DNS cover
+attachments on the same host. Follow the [Linux mesh setup](../../crates/canaverald/README.md#linux-mesh)
+for all three nodes and confirm `directPathVerified: true` from node 2 to
+node 1. For a fresh host, create its offer with `join-token create` and pass
+it as a private file to `sudo canaverald join --state-dir "$STATE"
+--offer-file "$OFFER"`. Join saves the verified control checkpoint with
+the member identity. Member certificate renewal persists verified
+checkpoint updates. Adding either host as a Raft learner prevents startup
+with ordinary renewal enabled.
+
+On the operator machine, use an existing operator login. Set `API` to the
+control origin and `SESSION` to the private session file. For a private
+API CA, set `CANAVERAL_CORE_CA_CERT` to its PEM file.
+Use a private working directory for the commands below.
+
+~~~bash
+umask 077
+cnv() { canaverald --api "$API" --session-file "$SESSION" --output json "$@"; }
+auth() { jq -r '"header = \"Authorization: Bearer " + .token + "\""' "$SESSION"; }
+curl_ca=()
+if [[ -n ${CANAVERAL_CORE_CA_CERT:-} ]]; then curl_ca=(--cacert "$CANAVERAL_CORE_CA_CERT"); fi
+request() { curl --fail-with-body --silent --show-error "${curl_ca[@]}" --config <(auth) "$@"; }
+id() { uuidgen | tr '[:upper:]' '[:lower:]'; }
+ORG=$(id)
+PROJECT=$(id)
+SERVER=$(id)
+CLIENT=$(id)
+SERVER_IMAGE=$(id)
+CLIENT_IMAGE=$(id)
+
+cnv org create hello-lab --id "$ORG" --self-owner
+cnv project --organisation "$ORG" create hello --id "$PROJECT"
+cnv key --organisation "$ORG" --project "$PROJECT" create hello \
+  --project-read --permanent-write > hello-key.json
+base="$API/api/v1/organisations/$ORG/projects/$PROJECT"
+request "$base/ephemeral-policy" |
+  jq '.imageSources = ["registry"]' > registry-policy.json
+request -X PUT -H 'Content-Type: application/json' \
+  -H "Operation-Id: $(uuidgen)" --data-binary @registry-policy.json \
+  "$base/ephemeral-policy"
+~~~
+
+The organisation policy and its installation ceiling must allow `registry`.
+New organisations allow it by default. The project key can read the project
+and submit permanent workloads. Use the owner session for policy changes.
+An image ID in a workload refers to a project row in the control import
+catalogue. The registry pull uses anonymous HTTPS and requires a public
+address. Use the registry's literal API host in the reference. For Docker
+Hub use `registry-1.docker.io`, for example
+`registry-1.docker.io/nginxinc/nginx-unprivileged@sha256:<index-digest>`.
+Control allows eight seconds to resolve the images for a service generation. The
+project API key provides API access only.
+
+Set `NODE2` to the enrolled host's node ID from `cnv node list`. Configure its
+container role, tenancy and permanent budget using the existing node
+revision. Permanent budgets start at zero. Inspect node 2 with
+`cnv node usage "$NODE2"` and set a permanent budget that covers both
+containers and fits within inventory. Keep node 3 shared.
+
+~~~bash
+version=$(cnv node show "$NODE2" | jq -er .version)
+printf '%s\n' '{"control":false,"host":["container"]}' > roles.json
+jq -n --arg org "$ORG" '{kind:"dedicated",organisationId:$org}' > tenancy.json
+jq -n '
+  {cpuMillicores:0,memoryBytes:0,diskBytes:0,gpuMemoryBytes:0} as $zero |
+  {permanent:($zero + {cpuMillicores:4000,memoryBytes:1073741824,diskBytes:536870912}),
+   ephemeral:$zero,headroom:$zero,failoverReserve:null}' > budgets.json
+cnv node update "$NODE2" --version "$version" --roles-file roles.json \
+  --tenancy-file tenancy.json --budgets-file budgets.json
+~~~
+
+On node 2, start a private containerd instance as root with the approved
+containerd and runc binaries. Install `ip`, `nsenter`, `nft` and `conntrack`.
+Use verified root-owned binaries from the
+[installer pins](../../crates/host-installer/src/pins.json). The standalone
+installer's generated unit uses umask 0077. The executor currently needs an
+engine that creates traversable snapshot directories, so use the private
+unit below with umask 0022 and enclosing directories of mode 0700. Prepare a
+dedicated cgroup v2 subtree with CPU, memory and PID controllers, and mount
+a separate bounded filesystem for the image root. Choose an RFC1918 range that the node
+reserves for project networks. This example uses a 512 MiB cache filesystem,
+an existing root-owned `/var/lib/canaveral-host` directory with mode 0700,
+and binaries under `/usr/local/bin`. Run in a root shell on the dedicated
+host. Run the filesystem creation commands once on a new path.
+Apply the forwarding sysctls in the namespace that runs the executor.
+These settings affect its whole network namespace. The rehearsal uses a
+dedicated Linux host for that namespace.
+
+~~~bash
+root=/var/lib/canaveral-host
+QUEUE="$root/queue"
+umask 077
+install -d -m 0700 "$root"/{run,state,images,queue}
+(set -o noclobber; : > "$root/cache.ext4") && truncate -s 512M "$root/cache.ext4" || exit 1
+mkfs.ext4 -q "$root/cache.ext4"
+mount -o loop,nodev,nosuid "$root/cache.ext4" "$root/images"
+chmod 0700 "$root/images"
+printf '%s\n' '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
+mkdir /sys/fs/cgroup/canaveral-executor
+sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 \
+  net.ipv4.conf.default.rp_filter=0
+if test -f /proc/sys/net/bridge/bridge-nf-call-iptables; then
+  sysctl -qw net.bridge.bridge-nf-call-iptables=0
+fi
+cat > "$root/containerd.toml" <<EOF
+version = 3
+root = "$root/images"
+state = "$root/state"
+disabled_plugins = ["io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime", "io.containerd.nri.v1.nri"]
+[grpc]
+  address = "$root/run/containerd.sock"
+EOF
+systemd-run --unit=canaveral-containerd --property=UMask=0022 \
+  --setenv=PATH=/usr/local/bin:/usr/sbin:/usr/bin \
+  /usr/local/bin/containerd --config "$root/containerd.toml"
+ctr --address "$root/run/containerd.sock" version
+chmod 0600 "$root/run/containerd.sock"
+tool() {
+  local path
+  path=$(readlink -f "$(command -v "$1")") || return
+  jq -n --arg path "$path" --arg sha "$(sha256sum "$path" | cut -d ' ' -f1)" \
+    '{path:$path,sha256:$sha}'
+}
+# Set VERSION to the installed, approved containerd version without the v prefix.
+jq -n --arg org "$ORG" --arg root "$root" --arg version "$VERSION" \
+  --argjson ctr "$(tool ctr)" --argjson shim "$(tool containerd-shim-runc-v2)" \
+  --argjson runc "$(tool runc)" --argjson ip "$(tool ip)" \
+  --argjson nft "$(tool nft)" --argjson nsenter "$(tool nsenter)" \
+  --argjson conntrack "$(tool conntrack)" '
+  {organisation:$org,runtimeRoot:($root+"/runtime"),networkRoot:($root+"/network"),
+   registryStaging:($root+"/registry-staging"),imageRoot:($root+"/images"),
+   containerdSocket:($root+"/run/containerd.sock"),containerdVersion:$version,
+   cgroupParent:"/sys/fs/cgroup/canaveral-executor",cpuMillis:1000,
+   memoryBytes:268435456,processLimit:64,imageCacheBytes:536870912,imageBytes:33554432,
+   range:{base:"10.80.0.0",prefix:24,project_prefix:28},
+   ctr:$ctr,shim:$shim,runc:$runc,ip:$ip,nft:$nft,nsenter:$nsenter,conntrack:$conntrack}' \
+  > "$root/executor.json"
+systemd-run --unit=canaveral-host-executor --property=Restart=on-failure \
+  "$(command -v canaverald)" host-executor --state-dir "$STATE" \
+    --queue "$QUEUE" --config "$root/executor.json"
+export CANAVERAL_HOST_EXECUTOR_QUEUE="$QUEUE"
+canaverald serve --state-dir "$STATE" --runtime-dir "$RUNTIME" \
+  --control false --host true --mesh-advertise "$MESH_ENDPOINT"
+~~~
+
+For service-managed `serve`, add the same queue variable to the existing
+host service environment and restart it with its existing mesh settings.
+Node 3 runs the same host-only `serve` command with its own state, runtime
+and mesh endpoint and no queue variable. The mesh workers run independently.
+Node 1 keeps its existing API, TLS, replication, enrolment and mesh
+arguments. Restart it once with `--ordinary-renewal true --registry-imports
+/etc/canaveral-core/hello-imports.json` after installing the catalogue below.
+
+Publish two Linux images for node 2's architecture to a public TLS registry.
+For a reproducible workload, compile
+[host_http.c](../../crates/canaveral-container/tests/fixtures/host_http.c)
+statically on the target architecture. Package it as `/hello` in two
+`FROM scratch` images. Set the server image's OCI entrypoint to
+`["/hello","serve"]` and the client's to
+`["/hello","fetch","svc-<SERVER UUID>.cnv"]`. Push both and record their
+immutable `repository@sha256:<digest>` references in `SERVER_REF` and
+`CLIENT_REF`. Set `ARCH` to node 2's inventory architecture (`aarch64` or
+`x86_64`). For example, on a Linux build machine of the same architecture
+with Docker Buildx and push access to the public repository `REPO`:
+
+~~~bash
+mkdir -p hello-build
+cc -std=c17 -O2 -static crates/canaveral-container/tests/fixtures/host_http.c \
+  -o hello-build/hello
+case "$ARCH" in aarch64) platform=linux/arm64 ;; x86_64) platform=linux/amd64 ;; esac
+printf 'FROM scratch\nCOPY hello /hello\nENTRYPOINT ["/hello","serve"]\n' \
+  > hello-build/server.Dockerfile
+printf 'FROM scratch\nCOPY hello /hello\nENTRYPOINT ["/hello","fetch","svc-%s.cnv"]\n' "$SERVER" \
+  > hello-build/client.Dockerfile
+for role in server client; do
+  docker buildx build --platform "$platform" --provenance=false --sbom=false \
+    --push --tag "$REPO:$role-$SERVER" --metadata-file "$role-image.json" \
+    --file "hello-build/$role.Dockerfile" hello-build
+done
+SERVER_REF="$REPO@$(jq -er '."containerimage.digest"' server-image.json)"
+CLIENT_REF="$REPO@$(jq -er '."containerimage.digest"' client-image.json)"
+~~~
+
+~~~bash
+jq -n --arg org "$ORG" --arg project "$PROJECT" \
+  --arg server "$SERVER_IMAGE" --arg client "$CLIENT_IMAGE" \
+  --arg serverRef "$SERVER_REF" --arg clientRef "$CLIENT_REF" '
+  {organisationId:$org, projectId:$project} as $scope |
+  [{project:$scope,imageId:$server,reference:$serverRef},
+   {project:$scope,imageId:$client,reference:$clientRef}]' > hello-imports.json
+~~~
+
+Copy the file to node 1. Set `CONTROL_USER` and `CONTROL_UNIT` to the
+running control daemon's user and systemd unit. Apply these settings to its
+existing service so it keeps the same cluster identity and addresses.
+
+~~~bash
+sudo install -d -m 0755 /etc/canaveral-core
+sudo install -o "$CONTROL_USER" -m 0600 hello-imports.json /etc/canaveral-core/hello-imports.json
+sudo systemctl edit "$CONTROL_UNIT"
+~~~
+
+~~~ini
+[Service]
+Environment=CANAVERAL_CORE_ORDINARY_RENEWAL=true
+Environment=CANAVERAL_CORE_REGISTRY_IMPORTS=/etc/canaveral-core/hello-imports.json
+~~~
+
+Run `sudo systemctl restart "$CONTROL_UNIT"`. Create the server, wait for
+a committed Ready observation and then create the client.
+
+~~~bash
+jq -n --arg arch "$ARCH" --arg image "$SERVER_IMAGE" '
+  {schemaVersion:1,name:"hello",workload:{kind:"service",config:{
+   architecture:$arch,replicas:1,containers:[{name:"hello",image:{id:$image},
+   resources:{cpuMillicores:250,memoryBytes:33554432,diskBytes:8388608,gpuMemoryBytes:0},
+   ports:[{name:"http",port:8080}],healthCheck:{port:"http",intervalSeconds:5,
+   timeoutSeconds:1,successThreshold:2,failureThreshold:1},
+   restartPolicy:"never",volumes:[],secrets:[]}]}}}' > server.json
+cnv permanent --organisation "$ORG" --project "$PROJECT" service create "$SERVER" --spec server.json
+for attempt in {1..45}; do
+  if cnv permanent --organisation "$ORG" --project "$PROJECT" service show "$SERVER" |
+    jq -e '.observed[] | select(.state == "ready")'; then
+    break
+  fi
+  sleep 2
+done
+cnv permanent --organisation "$ORG" --project "$PROJECT" service show "$SERVER" |
+  jq -e '.observed[] | select(.state == "ready")' || exit 1
+
+jq --arg image "$CLIENT_IMAGE" '
+  .name = "hello-client" | .workload.config.containers[0] |=
+  (.name = "client" | .image.id = $image | .ports = [] | .healthCheck = null)' \
+  server.json > client.json
+cnv permanent --organisation "$ORG" --project "$PROJECT" service create "$CLIENT" --spec client.json
+~~~
+
+The client resolves `svc-<SERVER UUID>.cnv` in the project and checks both
+HTTP 200 and `hello-canaveral`. On node 1, search the control service journal
+for `committed remote container exit` with the client service ID and an
+exit status of zero. Use `sudo journalctl -u "$CONTROL_UNIT" --since '5 minutes ago'`.
+Delete the client after verification, since reconciliation may offer a
+permanent service again after exit.
+
+~~~bash
+version=$(cnv permanent --organisation "$ORG" --project "$PROJECT" service show "$CLIENT" | jq -er .version)
+cnv permanent --organisation "$ORG" --project "$PROJECT" service delete "$CLIENT" --version "$version"
+~~~
+
+The native fixture uses the same enrolment, fixed-roster listener,
+digest catalogue, planner, placement handlers and worker. It supplies a
+fixture TLS CA and loopback registry, and injects a verified mesh response
+in place of WireGuard. A three-node trial must verify the live mesh and
+public registry. The remote deletion path withdraws renewal authority.
+Finalizing deletion and releasing a permit after lease-loss cleanup still
+requires committed stop evidence.

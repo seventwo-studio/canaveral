@@ -733,6 +733,134 @@ async fn nested_runtime_first_boot_and_restart() {
 }
 
 #[tokio::test]
+async fn serve_explicitly_enables_ordinary_renewal_on_the_committed_sole_voter() {
+    let work = WorkingDirectory::new();
+    let process = Daemon::command(&work, 0)
+        .args([
+            "--replication-bind",
+            "127.0.0.1:0",
+            "--enrolment-bind",
+            "127.0.0.1:0",
+            "--ordinary-renewal",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon::from_child(process).await;
+    assert!(daemon.enrolment.is_some());
+    daemon.login(&work).await;
+    let host = WorkingDirectory::new();
+    let node = join_replication_fixture(&daemon, &work, &host).await;
+    let enrolment: Value = serde_json::from_slice(
+        &std::fs::read(host.path().join("state/node-enrolment.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        enrolment["checkpoint"]["voterSets"][0]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    let organisation = Uuid::new_v4().to_string();
+    daemon
+        .cli(
+            &work,
+            &[
+                "org",
+                "create",
+                "executor",
+                "--self-owner",
+                "--id",
+                &organisation,
+            ],
+        )
+        .await;
+    let tenancy = json!({"kind":"dedicated","organisationId":organisation});
+    let file = work.path().join("tenancy.json");
+    std::fs::write(&file, tenancy.to_string()).unwrap();
+    let version = daemon.cli(&work, &["node", "show", &node]).await["version"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let updated = daemon
+        .cli(
+            &work,
+            &[
+                "node",
+                "update",
+                &node,
+                "--version",
+                &version,
+                "--tenancy-file",
+                file.to_str().unwrap(),
+            ],
+        )
+        .await;
+    assert_eq!(updated["cluster"]["tenancy"], tenancy);
+    daemon.stop("-TERM").await;
+
+    let process = Daemon::command(&work, 0)
+        .env("CANAVERAL_CORE_ORDINARY_RENEWAL", "true")
+        .spawn()
+        .unwrap();
+    let restarted = Daemon::from_child(process).await;
+    assert!(restarted.enrolment.is_some());
+    restarted.stop("-TERM").await;
+}
+
+#[tokio::test]
+async fn serve_refuses_ordinary_renewal_without_the_control_store_and_listener() {
+    for (name, args) in [
+        ("ordinary_renewal_requires_control", &[][..]),
+        ("ordinary_renewal_requires_replicated_store", &[][..]),
+        (
+            "ordinary_renewal_requires_enrolment_listener",
+            &["--replication-bind", "127.0.0.1:0"][..],
+        ),
+    ] {
+        let work = WorkingDirectory::new();
+        let mut command = Daemon::command(&work, 0);
+        if name == "ordinary_renewal_requires_control" {
+            std::fs::write(
+                &work.config,
+                br#"{"ordinary_renewal":true,"control":false}"#,
+            )
+            .unwrap();
+            // Base command explicitly enables control. Start a host-role
+            // command without that override so the file can select the role.
+            command = Command::new(BIN);
+            command.args(["serve", "--config"]).arg(&work.config);
+        } else {
+            if name == "ordinary_renewal_requires_replicated_store" {
+                let state = work.path().join("state");
+                std::fs::create_dir(&state).unwrap();
+                std::fs::set_permissions(&state, PermissionsExt::from_mode(0o700)).unwrap();
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(state.join("identity.json"))
+                    .unwrap()
+                    .write_all(br#"{"replicated":false}"#)
+                    .unwrap();
+            }
+            command
+                .env("CANAVERAL_CORE_ORDINARY_RENEWAL", "true")
+                .args(args);
+        }
+        let output = timeout(TIMEOUT, command.kill_on_drop(true).output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(name),
+            "{output:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn flat_store_is_refused_without_provisioning() {
     let work = WorkingDirectory::new();
     let state = work.path().join("state");
