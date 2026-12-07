@@ -1585,6 +1585,16 @@ coverage:
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]
   - capabilities:
+      - feature:project-network-mutations-after-peer-exit
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::ready_and_attach_complete_after_another_port_vanishes
+          - canaveral_network::tests::interrupted_attach_rolls_back_with_another_port_absent
+          - canaveral_network::tests::interrupted_attach_requires_the_new_port_for_positive_confirmation
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
       - feature:project-network-detach-after-namespace-exit
     checks:
       - job: core/project-network

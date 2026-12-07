@@ -25,7 +25,10 @@ held project and never grants network access to a pending attachment.
 Recovery can finish a confirmed attachment, or remove its owned partial
 objects and verify the prior inventory. In the latter case the old operation
 ID returns `InvalidTarget` and the caller can retry with a fresh ID and live
-namespace descriptor. Reopening checks engine inventory before restoring
+namespace descriptor. A known peer port can disappear while Ready or Attach
+completes. Ready checks the installed policy. Attach also verifies every
+remaining port and requires the new port to be present. The departed port’s
+address stays reserved until Detach completes. Reopening checks engine inventory before restoring
 names from a ready checkpoint. Recovery retires a missing generation only
 after the engine proves its ports and routes are gone and clears any owned
 rules and tracked flows. A boot change also retires lost pending generations

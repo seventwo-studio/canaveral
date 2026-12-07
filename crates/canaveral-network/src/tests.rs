@@ -86,7 +86,10 @@ impl Engine for Fake {
         }
         engine.calls += 1;
         if let Effect::Attach(endpoint, ..) = effect {
-            if engine.partial_port.is_some() {
+            // A vanished peer stays in the rule inventory. Only the new
+            // link is required for an Attach result.
+            if engine.partial_port.is_some() || engine.vanished.contains(&endpoint.spec.attachment)
+            {
                 return Ok(Confirmation::Unknown);
             }
             if std::mem::take(&mut engine.partial_attach) {
@@ -117,10 +120,13 @@ impl Engine for Fake {
         after: &Inventory,
     ) -> Result<Confirmation, Error> {
         let engine = self.0.lock().unwrap();
-        let confirmed = if matches!(effect, Effect::Remove(..)) {
-            engine.removed.contains(&after.network)
-        } else {
-            engine.projects.get(&after.network) == Some(after)
+        let confirmed = match effect {
+            Effect::Remove(..) => engine.removed.contains(&after.network),
+            Effect::Attach(endpoint, ..) => {
+                !engine.vanished.contains(&endpoint.spec.attachment)
+                    && engine.projects.get(&after.network) == Some(after)
+            }
+            _ => engine.projects.get(&after.network) == Some(after),
         };
         Ok(if confirmed && !engine.unavailable {
             Confirmation::Confirmed
@@ -140,16 +146,24 @@ impl Engine for Fake {
         }
         if let Effect::Attach(endpoint, ..) = effect {
             let mut engine = self.0.lock().unwrap();
+            if engine.unavailable {
+                return Ok(Confirmation::Unknown);
+            }
             if engine.partial_port == Some(endpoint.spec.attachment) {
                 engine.partial_port = None;
             }
-            return Ok(
-                if !engine.unavailable && engine.projects.get(&after.network) == before {
-                    Confirmation::Absent
-                } else {
-                    Confirmation::Unknown
-                },
-            );
+            if engine.projects.get(&after.network) == Some(after)
+                && engine.vanished.remove(&endpoint.spec.attachment)
+            {
+                engine
+                    .projects
+                    .insert(after.network, before.ok_or(Error::Engine)?.clone());
+            }
+            return Ok(if engine.projects.get(&after.network) == before {
+                Confirmation::Absent
+            } else {
+                Confirmation::Unknown
+            });
         }
         self.apply(root, effect, before, after, None)
     }
@@ -1196,4 +1210,106 @@ fn queued_dns_reply_cannot_follow_a_reused_address() {
         Command::Fence(network, replacement.assignment),
     );
     assert!(!driver.accepts_forwarded_reply(replacement, reused, now(1)));
+}
+
+fn with_spare_addresses(dir: &tempfile::TempDir, engine: &Fake) -> ProjectNetworks<Fake> {
+    ProjectNetworks::open(
+        &dir.path().canonicalize().unwrap(),
+        Range {
+            project_prefix: 29,
+            ..RANGE
+        },
+        &AuthorityFloors::empty(),
+        engine.clone(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn ready_and_attach_complete_after_another_port_vanishes() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = with_spare_addresses(&dir, &engine);
+    let net = network(1);
+    let service = spec(net, 12);
+    run(&mut driver, 1, Command::Ensure(net));
+    let (client, departed_address) = attach(&mut driver, 2, spec(net, 11));
+    let (server, server_address) = attach(&mut driver, 3, service.clone());
+    engine
+        .0
+        .lock()
+        .unwrap()
+        .vanished
+        .insert(client.attachment());
+
+    assert_eq!(
+        run(&mut driver, 4, Command::Ready(server, true)),
+        Outcome::Updated
+    );
+    assert_eq!(
+        driver.lookup(net, &service.service, now(1)),
+        [server_address]
+    );
+    let (next, new_address) = attach(&mut driver, 5, spec(net, 13));
+    assert_ne!(new_address, departed_address);
+    assert_eq!(detach(&mut driver, 6, client), Outcome::Detached);
+    assert_eq!(detach(&mut driver, 7, next), Outcome::Detached);
+    assert_eq!(detach(&mut driver, 8, server), Outcome::Detached);
+    assert_eq!(run(&mut driver, 9, Command::Remove(net)), Outcome::Removed);
+}
+
+#[test]
+fn interrupted_attach_rolls_back_with_another_port_absent() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = with_spare_addresses(&dir, &engine);
+    let net = network(1);
+    run(&mut driver, 1, Command::Ensure(net));
+    let (client, _) = attach(&mut driver, 2, spec(net, 11));
+    engine.0.lock().unwrap().partial_attach = true;
+    let attach_request = Command::Attach(spec(net, 12));
+    assert_eq!(
+        run(&mut driver, 3, attach_request.clone()),
+        Outcome::Refused(Refusal::Held)
+    );
+    engine
+        .0
+        .lock()
+        .unwrap()
+        .vanished
+        .insert(client.attachment());
+
+    drop(driver);
+    let mut driver = with_spare_addresses(&dir, &engine);
+    assert_eq!(
+        run(&mut driver, 3, attach_request),
+        Outcome::Refused(Refusal::InvalidTarget)
+    );
+    assert!(engine.0.lock().unwrap().partial_port.is_none());
+    assert_eq!(detach(&mut driver, 4, client), Outcome::Detached);
+    assert_eq!(run(&mut driver, 5, Command::Remove(net)), Outcome::Removed);
+}
+
+#[test]
+fn interrupted_attach_requires_the_new_port_for_positive_confirmation() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = with_spare_addresses(&dir, &engine);
+    let net = network(1);
+    run(&mut driver, 1, Command::Ensure(net));
+    let request = spec(net, 11);
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        run(&mut driver, 2, Command::Attach(request.clone())),
+        Outcome::Refused(Refusal::Held)
+    );
+    engine.0.lock().unwrap().vanished.insert(request.attachment);
+
+    drop(driver);
+    let mut driver = with_spare_addresses(&dir, &engine);
+    assert_eq!(
+        run(&mut driver, 2, Command::Attach(request)),
+        Outcome::Refused(Refusal::InvalidTarget)
+    );
+    assert_eq!(run(&mut driver, 3, Command::Remove(net)), Outcome::Removed);
 }

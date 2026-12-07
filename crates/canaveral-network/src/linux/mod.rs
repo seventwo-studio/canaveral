@@ -265,6 +265,12 @@ fn name_ok(name: &str) -> bool {
         && name.as_bytes()[0].is_ascii_alphanumeric()
 }
 
+enum PortReadBack {
+    All,
+    AllowAbsent,
+    Require(AttachmentHandle),
+}
+
 impl Linux {
     pub fn new(config: LinuxConfig) -> Result<Self, Error> {
         if config.dns_port == 0
@@ -759,32 +765,60 @@ impl Linux {
         Ok(())
     }
 
-    fn verified(&self, names: &Names, inventory: &Inventory) -> Result<bool, Error> {
-        let links = self.links()?;
-        if !self.bridge(names, &links)?
-            || !links
+    fn bridge_ready(&self, names: &Names, links: &[Link]) -> Result<bool, Error> {
+        Ok(self.bridge(names, links)?
+            && links
                 .iter()
-                .any(|link| link.ifname == names.bridge && link.is_up())
-            || !self.rules_match(names, inventory)?
-            || links
-                .iter()
-                .filter(|link| link.master.as_deref() == Some(&names.bridge))
-                .count()
-                != inventory.endpoints.len()
-        {
-            return Ok(false);
-        }
+                .any(|link| link.ifname == names.bridge && link.is_up()))
+    }
+
+    fn ports_match(
+        &self,
+        names: &Names,
+        inventory: &Inventory,
+        links: &[Link],
+        read_back: PortReadBack,
+    ) -> Result<bool, Error> {
+        let mut verified = BTreeSet::new();
         for endpoint in &inventory.endpoints {
             let port = names.port(endpoint);
-            if !self.port(names, &port, &links)?
-                || !links.iter().any(|link| {
-                    link.ifname == port.name && link.flags.iter().any(|flag| flag == "UP")
-                })
-            {
-                return Ok(false);
+            if self.port(names, &port, links)? {
+                if !links
+                    .iter()
+                    .any(|link| link.ifname == port.name && link.is_up())
+                    || !verified.insert(port.name)
+                {
+                    return Ok(false);
+                }
+            } else {
+                let required = match read_back {
+                    PortReadBack::All => true,
+                    PortReadBack::AllowAbsent => false,
+                    PortReadBack::Require(handle) => endpoint.handle == handle,
+                };
+                let peer = format!("vp{}", &port.name[2..]);
+                if required || links.iter().any(|link| link.ifname == peer) {
+                    return Ok(false);
+                }
             }
         }
-        Ok(true)
+        // Every remaining member has to be one of the verified owned links.
+        Ok(links
+            .iter()
+            .filter(|link| link.master.as_deref() == Some(&names.bridge))
+            .all(|link| verified.contains(&link.ifname)))
+    }
+
+    fn verified(
+        &self,
+        names: &Names,
+        inventory: &Inventory,
+        ports: PortReadBack,
+    ) -> Result<bool, Error> {
+        let links = self.links()?;
+        Ok(self.bridge_ready(names, &links)?
+            && self.rules_match(names, inventory)?
+            && self.ports_match(names, inventory, &links, ports)?)
     }
 }
 
@@ -836,13 +870,6 @@ impl Engine for Linux {
         target: Option<&NetNamespace>,
     ) -> Result<Confirmation, Error> {
         let names = Names::new(root, after.network);
-        if let Some(before) =
-            before.filter(|_| matches!(effect, Effect::Attach(..) | Effect::Ready(..)))
-        {
-            if !self.verified(&names, before)? {
-                return Ok(Confirmation::Unknown);
-            }
-        }
         match effect {
             Effect::Ensure(..) => self.add_bridge(&names, after).inspect_err(|error| {
                 fixture_note(format_args!(
@@ -851,6 +878,13 @@ impl Engine for Linux {
                 ));
             })?,
             Effect::Attach(endpoint, _, identity) => {
+                if !self.verified(
+                    &names,
+                    before.ok_or(Error::Engine)?,
+                    PortReadBack::AllowAbsent,
+                )? {
+                    return Ok(Confirmation::Unknown);
+                }
                 let target = target.ok_or(Error::Engine)?;
                 if target.identity()? != *identity {
                     return Err(Error::Engine);
@@ -962,7 +996,17 @@ impl Engine for Linux {
             })?;
             return Ok(Confirmation::Confirmed);
         }
-        if !self.verified(&names, after)? {
+        let verified = match effect {
+            // Readiness changes only the journal and the DNS projection.
+            Effect::Ready(..) => {
+                self.bridge_ready(&names, &self.links()?)? && self.rules_match(&names, after)?
+            }
+            Effect::Attach(endpoint, ..) => {
+                self.verified(&names, after, PortReadBack::Require(endpoint.handle))?
+            }
+            _ => self.verified(&names, after, PortReadBack::All)?,
+        };
+        if !verified {
             fixture_note(format_args!("{} held: expected an up, owned bridge, the intended nft tables, and {} up, owned ports", names.bridge, after.endpoints.len()));
             return Ok(Confirmation::Unknown);
         }
@@ -997,12 +1041,18 @@ impl Engine for Linux {
                     return Ok(Confirmation::Unknown);
                 }
                 self.remove_partial_port(&names, endpoint)?;
+                let links = self.links()?;
+                if !self.bridge_ready(&names, &links)?
+                    || !self.ports_match(&names, before, &links, PortReadBack::AllowAbsent)?
+                {
+                    return Ok(Confirmation::Unknown);
+                }
                 self.drain_flows(Subnet {
                     base: endpoint.address,
                     prefix: 32,
                 })?;
                 self.rules(&names, before)?;
-                if self.verified(&names, before)? {
+                if self.verified(&names, before, PortReadBack::AllowAbsent)? {
                     self.bind_resolver(before)?;
                     Ok(Confirmation::Absent)
                 } else {
@@ -1082,7 +1132,11 @@ impl Engine for Linux {
     }
 
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
-        if !self.verified(&Names::new(root, inventory.network), inventory)? {
+        if !self.verified(
+            &Names::new(root, inventory.network),
+            inventory,
+            PortReadBack::All,
+        )? {
             return Ok(Confirmation::Unknown);
         }
         self.bind_resolver(inventory)?;

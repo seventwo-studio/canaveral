@@ -757,7 +757,24 @@ mod linux {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(
+            lab.run(Command::Ready(client_handle, true)),
+            Outcome::Updated
+        );
+        let late_guest = Guest::new("fixture-after-exit");
+        let (late_handle, late_address) =
+            lab.attach(attachment(a, 17, "late", Egress::None), &late_guest);
+        assert_ne!(
+            late_address, a_addr,
+            "the departed port's address is still reserved"
+        );
+        assert_eq!(
+            lab.dns(&late_guest, a_net.gateway(), "client.cnv"),
+            client_addr.to_string()
+        );
+        println!("native packet proof: same-project Ready and Attach after another veth vanished");
         lab.detach(a_handle);
+        lab.detach(late_handle);
         assert_eq!(lab.dns(&client, a_net.gateway(), "web.cnv"), "rcode 3");
         println!("native packet proof: port-53 EDNS and detach after guest namespace disappears");
 
