@@ -1653,6 +1653,22 @@ fn dns_answers_from_the_published_view_while_a_renewal_holds_the_controller() {
     ));
     snapshot.fence(&BTreeSet::new());
     assert_eq!(addresses(answer(1)), server_address.octets());
+    // Adding to the fenced set keeps what it already holds.
+    snapshot.fence(&BTreeSet::from([spec(network, 11).assignment]));
+    snapshot.fence_more(&BTreeSet::from([spec(network, 99).assignment]));
+    assert!(matches!(
+        snapshot.view().serve(
+            network,
+            client_address,
+            &query,
+            now(1),
+            false,
+            |_, _, _, _| None
+        ),
+        DnsServe::Drop
+    ));
+    snapshot.fence(&BTreeSet::new());
+    assert_eq!(addresses(answer(1)), server_address.octets());
 
     // Any other operation in flight holds the project's DNS as before.
     let mut driver = controller.lock().unwrap();
@@ -1707,4 +1723,77 @@ fn completed_fence_republishes_the_view_for_other_projects() {
     );
     assert_eq!(driver.lookup(b, &name, now(1)), [address]);
     assert_eq!(driver.dns().view().ready(b, &name, now(1)), [address]);
+}
+
+/// Each authority guard on the resolver view holds on its own: a held
+/// project, a fence pending on a project's network, held authority and a
+/// foreign boot clock each answer nothing, while an unaffected project
+/// keeps answering.
+#[test]
+fn the_resolver_view_answers_nothing_without_authority() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let (a, b) = (network(1), network(2));
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let (first, first_address) = attach(&mut driver, 3, spec(a, 11));
+    let (second, second_address) = attach(&mut driver, 4, spec(b, 21));
+    run(&mut driver, 5, Command::Ready(first, true));
+    run(&mut driver, 6, Command::Ready(second, true));
+    let name: EndpointName = "web".to_owned().try_into().unwrap();
+    let ready = |driver: &ProjectNetworks<Fake>, network, at: Deadline| {
+        driver.dns().view().ready(network, &name, at)
+    };
+    assert_eq!(ready(&driver, a, now(1)), [first_address]);
+    assert_eq!(ready(&driver, b, now(1)), [second_address]);
+
+    // Another boot's clock.
+    let foreign = Deadline {
+        clock: Uuid::from_u128(193),
+        ..now(1)
+    };
+    assert!(ready(&driver, a, foreign).is_empty());
+
+    // Held authority: a floor fencing a live assignment holds every project.
+    let mut floors = driver.floors.clone();
+    floors.fenced_assignments.insert(spec(a, 11).assignment);
+    driver.refresh_floors(&floors).unwrap();
+    assert!(ready(&driver, a, now(1)).is_empty());
+    assert!(ready(&driver, b, now(1)).is_empty());
+    driver.refresh_floors(&AuthorityFloors::empty()).unwrap();
+    assert_eq!(ready(&driver, b, now(1)), [second_address]);
+
+    // A fence still pending on A's network holds A only.
+    engine.0.lock().unwrap().unavailable = true;
+    assert_eq!(
+        run(&mut driver, 7, Command::Fence(a, spec(a, 11).assignment)),
+        Outcome::Refused(Refusal::Held)
+    );
+    engine.0.lock().unwrap().unavailable = false;
+    assert!(ready(&driver, a, now(1)).is_empty());
+    assert_eq!(ready(&driver, b, now(1)), [second_address]);
+    drop(driver);
+
+    // A held project: B's port vanished, so reopening cannot audit it.
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let (first, first_address) = attach(&mut driver, 3, spec(a, 11));
+    let (second, _) = attach(&mut driver, 4, spec(b, 21));
+    run(&mut driver, 5, Command::Ready(first, true));
+    run(&mut driver, 6, Command::Ready(second, true));
+    drop(driver);
+    engine
+        .0
+        .lock()
+        .unwrap()
+        .vanished
+        .insert(spec(b, 21).attachment);
+    let driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    assert!(driver.state.projects[&b.project].held);
+    assert!(ready(&driver, b, now(1)).is_empty());
+    assert_eq!(ready(&driver, a, now(1)), [first_address]);
 }

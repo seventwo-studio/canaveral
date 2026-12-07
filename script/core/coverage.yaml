@@ -5349,6 +5349,7 @@ coverage:
         tests:
           - canaveral_network::tests::dns_answers_from_the_published_view_while_a_renewal_holds_the_controller
           - canaveral_network::tests::completed_fence_republishes_the_view_for_other_projects
+          - canaveral_network::tests::the_resolver_view_answers_nothing_without_authority
           - canaveral_network::tests::queued_dns_reply_cannot_follow_a_reused_address
       - job: core/host-executor-native
         tests:

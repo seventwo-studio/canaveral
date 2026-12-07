@@ -1687,6 +1687,13 @@ impl DnsSnapshot {
         }
     }
 
+    /// Add assignments to the fenced set without dropping any.
+    pub fn fence_more(&self, fenced: &BTreeSet<AssignmentId>) {
+        if let Ok(mut authority) = self.0.lock() {
+            authority.fenced.extend(fenced.iter().copied());
+        }
+    }
+
     fn publish(&self, view: DnsView) {
         if let Ok(mut authority) = self.0.lock() {
             authority.view = Arc::new(view);

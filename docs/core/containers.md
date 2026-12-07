@@ -840,7 +840,9 @@ A panic in any of them is logged at error level with the thread's name
 publication stands fail the execution (`host_executor_endpoint_reads_stopped`)
 rather than leave it resolving SERVFAIL. The DNS thread is restarted at most
 once a second (`host_executor_dns_thread_restarted`), since it keeps no state
-and every execution depends on it. A panicked renewal fails the execution;
+and every execution depends on it. Polling that starts failing warns once with
+`host_executor_dns_unavailable` and once when it recovers, and a gap over
+500 ms between polls warns with `host_executor_dns_poll_gap`. A panicked renewal fails the execution;
 a panicked fence-floor or retirement read counts as a failed read and is
 retried.
 

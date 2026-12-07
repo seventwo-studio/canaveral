@@ -122,8 +122,15 @@ boot clock. A caller floor that fences an assignment holds the resolver at
 once, before the controller refreshes with it. The enrolled executor polls a
 `DnsServer` every 20 ms on a thread of its own, which takes neither the
 controller lock nor the runtime lock, and supplies a separate live projection
-of committed endpoint handles. A lookup for a valid name is answered within
-one poll period while a renewal, an attachment, a pull or an unpack runs.
+of committed endpoint handles. A lookup is answered within one poll period
+while a renewal, an attachment, a pull or an unpack before the runtime lock
+runs. A create holds the container runtime lock, and the execution loop
+needs that lock to observe its task. A long create can therefore outlast the
+loop's local DNS bound, which ends 3 s after the last running sample. That
+happens when the first replica of an organisation on a host unpacks inside
+create, or when the import falls back to create after the preparer failed.
+After that, the other replicas' names answer SERVFAIL, not their addresses,
+until their loops observe their tasks again.
 `poll_dns` refreshes the floors and then serves the same way.
 For a name of a service the host runs, the answer is its current addresses
 or SERVFAIL. It is never NXDOMAIN: clients treat NXDOMAIN as final, stop

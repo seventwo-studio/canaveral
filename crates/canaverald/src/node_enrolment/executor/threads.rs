@@ -122,7 +122,9 @@ impl DnsPolling {
             while !stop.load(Ordering::Acquire) {
                 let gap = polled.elapsed();
                 if gap > Duration::from_millis(500) {
-                    tracing::debug!(
+                    tracing::warn!(
+                        thread = DNS_THREAD,
+                        condition = "host_executor_dns_poll_gap",
                         gap_ms = gap.as_millis() as u64,
                         "project DNS was not polled"
                     );

@@ -1236,6 +1236,11 @@ impl DnsServer {
         self.snapshot.fence(fenced);
     }
 
+    /// See [`DnsSnapshot::fence_more`].
+    pub fn fence_more(&self, fenced: &BTreeSet<AssignmentId>) {
+        self.snapshot.fence_more(fenced);
+    }
+
     /// Serve only current endpoints selected by the trusted committed
     /// projection. None means unavailable evidence and returns SERVFAIL.
     pub fn poll_committed(

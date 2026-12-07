@@ -195,13 +195,25 @@ fn start_dns(
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
 ) -> Result<threads::DnsPolling, Failure> {
+    let failing = std::sync::atomic::AtomicBool::new(false);
     threads::DnsPolling::start(move || {
+        use std::sync::atomic::Ordering;
         let served = dns.poll_committed(|network, name, clock| {
             let publications = publications.lock().ok()?;
             published_dns(&publications, network, name, clock)
         });
-        if let Err(error) = served {
-            tracing::debug!(%error, "project DNS unavailable");
+        match served {
+            // Warn once when polling starts failing, and once when it recovers.
+            Err(error) if !failing.swap(true, Ordering::AcqRel) => tracing::warn!(
+                condition = "host_executor_dns_unavailable",
+                %error,
+                "project DNS unavailable"
+            ),
+            Err(error) => tracing::debug!(%error, "project DNS unavailable"),
+            Ok(_) if failing.swap(false, Ordering::AcqRel) => {
+                tracing::warn!("project DNS available again")
+            }
+            Ok(_) => {}
         }
     })
     .map_err(engine_unavailable)
@@ -742,16 +754,21 @@ impl Host {
     /// Adds the fenced executions control returned to the local floor.
     fn apply_floor(&self, fenced: Vec<Uuid>) -> Result<(), Failure> {
         let subject = self.queue.subject;
+        let fenced = fenced
+            .into_iter()
+            .map(network::AssignmentId::try_from)
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(engine_unavailable)?;
+        // DNS holds first: a network operation in flight can keep the
+        // controller, and with it the floor below, for about a second.
+        self.dns.fence_more(&fenced);
         let mut network = self.networks()?;
         let mut next = network.floors.fenced_assignments.clone();
-        for id in fenced {
-            next.insert(id.try_into().map_err(engine_unavailable)?);
-        }
+        next.extend(fenced);
         if next.len() > 1024 {
             return Err(local("host_executor_fence_floor_full"));
         }
         if next != network.floors.fenced_assignments {
-            // DNS holds before the controller sees the floor.
             self.dns.fence(&next);
             save(
                 &self.queue.root.join("fence-floor.json"),
