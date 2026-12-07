@@ -1,4 +1,7 @@
-use crate::{image::Layer, Error};
+use crate::{
+    registry::{document::Layer, PullError},
+    Error,
+};
 use flate2::write::MultiGzDecoder;
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
@@ -32,6 +35,7 @@ impl<'a> LayerBudget<'a> {
             payload: 0,
             end_blocks: 0,
             lower_layers,
+            hash: Sha256::new(),
         };
         let stream = if layer.gzip {
             Stream::Gzip(Box::new(MultiGzDecoder::new(tar)))
@@ -60,18 +64,28 @@ impl<'a> LayerBudget<'a> {
         .map_err(|_| Error::ImageUnpackBudget)
     }
 
-    pub(crate) fn finish(self) -> Result<u64, Error> {
-        if self.received != self.layer.size
-            || self.layer.digest != format!("sha256:{:x}", self.hash.finalize())
-        {
-            return Err(Error::ImageUnpackBudget);
+    #[cfg(test)]
+    fn finish(self) -> Result<u64, Error> {
+        self.finish_with_diff(None)
+            .map_err(|_| Error::ImageUnpackBudget)
+    }
+
+    pub(crate) fn finish_with_diff(self, diff_id: Option<&str>) -> Result<u64, PullError> {
+        if self.received != self.layer.size {
+            return Err(PullError::SizeMismatch);
+        }
+        if self.layer.digest != format!("sha256:{:x}", self.hash.finalize()) {
+            return Err(PullError::DigestMismatch);
         }
         let tar = match self.stream {
             Stream::Tar(tar) => *tar,
-            Stream::Gzip(decoder) => decoder.finish().map_err(|_| Error::ImageUnpackBudget)?,
+            Stream::Gzip(decoder) => decoder.finish().map_err(|_| PullError::UnpackBudget)?,
         };
         if tar.header_len != 0 || tar.payload != 0 || tar.end_blocks < 2 {
-            return Err(Error::ImageUnpackBudget);
+            return Err(PullError::UnpackBudget);
+        }
+        if diff_id.is_some_and(|id| id != format!("sha256:{:x}", tar.hash.finalize())) {
+            return Err(PullError::DigestMismatch);
         }
         Ok(tar.remaining)
     }
@@ -85,6 +99,7 @@ struct TarBudget {
     payload: u64,
     end_blocks: usize,
     lower_layers: u64,
+    hash: Sha256,
 }
 
 impl TarBudget {
@@ -129,6 +144,7 @@ impl Write for TarBudget {
     fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
         let received = data.len();
         self.charge(received as u64)?;
+        self.hash.update(data);
         while !data.is_empty() {
             if self.payload != 0 {
                 let part = (data.len() as u64).min(self.payload) as usize;

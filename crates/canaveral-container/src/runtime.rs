@@ -1,4 +1,5 @@
 use crate::journal::{Boundary, Journal};
+use crate::registry::{PulledImage, RegistryProject};
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,9 +43,13 @@ pub(crate) struct Target<'a> {
     pub(crate) namespace_owner: Option<Execution>,
     pub(crate) spec: &'a ReplicaSpec,
     pub(crate) stamp: Uuid,
+    pub(crate) images: Option<&'a [PulledImage]>,
 }
 
 pub(crate) trait Engine: Send {
+    fn needs_registry_images(&self) -> bool {
+        true
+    }
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error>;
     fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error>;
     fn prune(
@@ -111,6 +116,7 @@ impl Entry {
             namespace_owner,
             spec: &self.spec,
             stamp: self.pending.map_or(self.stamp, |pending| pending.stamp),
+            images: None,
         }
     }
 
@@ -162,6 +168,7 @@ pub struct Runtime {
     committed_prefix: Option<OperationId>,
     execution_floors: BTreeMap<Execution, OperationId>,
     supervisor_key: Option<[u8; 32]>,
+    prepared_images: Option<Vec<PulledImage>>,
 }
 
 impl Runtime {
@@ -194,9 +201,31 @@ impl Runtime {
             committed_prefix: None,
             execution_floors: BTreeMap::new(),
             supervisor_key,
+            prepared_images: None,
         };
         runtime.refresh_floors(floors)?;
         Ok(runtime)
+    }
+
+    /// Supplies one-use bundles for the same project as the committed
+    /// placement, then invokes the ordinary journaled create entry point.
+    pub fn create_with_registry_images(
+        &mut self,
+        project: RegistryProject,
+        request: Request,
+        spec: ReplicaSpec,
+        images: Vec<PulledImage>,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        if project.organisation != request.execution.organisation
+            || images.iter().any(|image| image.project() != project)
+        {
+            return Ok(Outcome::Refused(Refusal::ImageNotPrepared));
+        }
+        self.prepared_images = Some(images);
+        let result = self.create(request, spec, floors);
+        self.prepared_images = None;
+        result
     }
 
     fn namespace_owner(&self, execution: Execution) -> Option<Execution> {
@@ -362,7 +391,10 @@ impl Runtime {
         let entry = &self.state.replicas[index];
         let namespace_owner = self.namespace_owner(entry.execution);
         let prior = (effect != Effect::Create).then_some(entry.stamp);
-        let target = entry.target(self.root, namespace_owner);
+        let mut target = entry.target(self.root, namespace_owner);
+        if effect == Effect::Create {
+            target.images = self.prepared_images.as_deref();
+        }
         match if pending.converging {
             self.engine.converge(&target, entry.stamp, effect)
         } else {
@@ -567,6 +599,7 @@ impl Runtime {
                 namespace_owner: self.namespace_owner(execution),
                 spec: &empty,
                 stamp: Uuid::nil(),
+                images: None,
             };
             let foreign = self.engine.probe(&target).map_or_else(
                 |_| Vec::new(),
@@ -792,6 +825,21 @@ impl ContainerRuntime for Runtime {
             .any(|digest| spec.containers.iter().any(|member| &member.image == digest))
         {
             return Ok(Outcome::Refused(Refusal::PruneInFlight));
+        }
+        if self.engine.needs_registry_images()
+            && !self.prepared_images.as_ref().is_some_and(|images| {
+                spec.containers.iter().all(|member| {
+                    images
+                        .iter()
+                        .any(|image| image.image_digest() == &member.image)
+                }) && images.iter().all(|image| {
+                    spec.containers
+                        .iter()
+                        .any(|member| image.image_digest() == &member.image)
+                })
+            })
+        {
+            return Ok(Outcome::Refused(Refusal::ImageNotPrepared));
         }
         let candidate = Entry {
             execution: request.execution,

@@ -73,6 +73,19 @@ printf '%s\n' "$cgroup" | sudo tee "$fixture/cgroup" >/dev/null
 cc -std=c17 -O2 -Wall -Wextra -Werror -static -o "$downloads/isolation" crates/canaveral-container/tests/fixtures/isolation.c
 "$downloads/isolation" --baseline
 sudo install -m 0755 -- "$downloads/isolation" "$fixture/isolation"
+cc -std=c17 -O2 -Wall -Wextra -Werror -static -o "$downloads/registry-hello" crates/canaveral-container/tests/fixtures/registry_hello.c
+sudo install -m 0755 -- "$downloads/registry-hello" "$fixture/registry-hello"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+  -subj /CN=Registry-Fixture-CA -addext basicConstraints=critical,CA:TRUE \
+  -keyout "$downloads/registry-ca.key" -out "$downloads/registry-ca.pem"
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -subj /CN=127.0.0.1 -keyout "$downloads/registry.key" -out "$downloads/registry.csr"
+printf '%s\n' 'subjectAltName=IP:127.0.0.1' 'extendedKeyUsage=serverAuth' > "$downloads/registry.ext"
+openssl x509 -req -CA "$downloads/registry-ca.pem" -CAkey "$downloads/registry-ca.key" \
+  -CAcreateserial -days 1 -in "$downloads/registry.csr" -extfile "$downloads/registry.ext" \
+  -outform DER -out "$downloads/registry-cert.der"
+openssl pkcs8 -topk8 -nocrypt -in "$downloads/registry.key" -outform DER -out "$downloads/registry-key.der"
+sudo install -m 0600 -- "$downloads"/registry-{ca.pem,cert.der,key.der} "$fixture"
 sudo tar -xzf "$downloads/containerd" --no-same-owner -C "$fixture"
 sudo install -m 0755 "$downloads/runc" "$fixture/bin/runc.real"
 cat >"$downloads/diagnostic-runc" <<'RUNC'
