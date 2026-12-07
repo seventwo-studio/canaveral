@@ -3,6 +3,17 @@ use super::*;
 const ADMISSION_SECONDS: u64 = 5;
 const ADMISSION_NANOS: u64 = ADMISSION_SECONDS * 1_000_000_000;
 
+fn value_reservation(
+    reader: &impl Reader,
+    workload_id: Uuid,
+) -> StorageResult<Option<PermanentReservation>> {
+    match reader.get(&RecordKey::PermanentReservation(workload_id))? {
+        Some(Record::PermanentReservation(reservation)) => Ok(Some(reservation)),
+        None => Ok(None),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
 fn service(reader: &impl Reader, object: Object) -> Decision<(PermanentResource, ServiceSpec)> {
     let value = permanent::row(reader, object)?;
     let PermanentConfig::Service(spec) = value.spec.workload.clone() else {
@@ -268,9 +279,24 @@ pub(super) fn dispatch(
         return Err(StoreError::Corrupt.into());
     };
     let view = permanent::execution(reader, identity, work.object, work.replica)?;
-    let dispatch = if view.runnable
+    // A deleting service still delivers its exact dispatched permit, so the
+    // host can report how it ended. The host only observes it: a dispatch
+    // that already has progress is never started again.
+    let retiring = view.resource.state == PermanentState::Deleting
+        && progress(reader, work)?.is_some_and(|entry| {
+            matches!(
+                entry.result,
+                RemoteResult::Accepted
+                    | RemoteResult::Started
+                    | RemoteResult::Probe { .. }
+                    | RemoteResult::Unknown
+            )
+        });
+    let dispatch = if (retiring
+        || (view.runnable
+            && view.volumes.access == VolumeAccess::Ready
+            && registry_allowed(reader, view.resource.project)?))
         && view.permit == Some(work.permit)
-        && view.volumes.access == VolumeAccess::Ready
         && eligible(&node, view.resource.project)
         && admitted(
             reader,
@@ -278,9 +304,7 @@ pub(super) fn dispatch(
             maintenance::clock(reader)?.at,
             controller,
             time,
-        )?
-        && registry_allowed(reader, view.resource.project)?
-    {
+        )? {
         pinned(reader, work.object, work.generation())?
             .map(|images| {
                 Ok::<_, StoreError>(Box::new(RemoteDispatch {
@@ -510,6 +534,40 @@ pub(super) fn prepare(
             };
             permanent::track_offer(&mut plan, reader, work)?;
         }
+        Release { object, replica } => {
+            let (value, _) = service(reader, object)?;
+            if value.state != PermanentState::Deleting || replica >= value.spec.replica_count() {
+                return Err(ErrorCode::PermanentReportStale.into());
+            }
+            // The run must be cleaned first: a permit still names an
+            // execution whose absence control has not committed.
+            if permanent::report_permit(reader, object, replica)?.is_some() {
+                return Err(ErrorCode::PermanentBusy.into());
+            }
+            let workload_id = permanent_assignment(object, replica);
+            if let Some(reservation) = value_reservation(reader, workload_id)? {
+                let ledger = mutation::node_ledger(reader, reservation.node.node_id)?;
+                return mutation::prepare(
+                    reader,
+                    identity,
+                    &nested(
+                        command,
+                        Mutation::Unassign {
+                            node: reservation.node,
+                            expected_revision: ledger.revision,
+                            workload_id,
+                        },
+                    ),
+                );
+            }
+            if replica + 1 == value.spec.replica_count() {
+                return mutation::prepare(
+                    reader,
+                    identity,
+                    &nested(command, Mutation::ConfirmPermanentRemoval { object }),
+                );
+            }
+        }
         Report { .. } => unreachable!(),
     }
     Ok(plan)
@@ -568,7 +626,20 @@ fn report(
     {
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
-    if !view.runnable {
+    // Deleting withdraws renewal. The host still reports how the exact
+    // dispatched permit ended: unknown keeps it held and a proven absence
+    // retires it so deletion can finish. Started and probe reports are
+    // acknowledged without a transition.
+    let deleting = view.resource.state == PermanentState::Deleting
+        && previous.is_some()
+        && matches!(
+            next.result,
+            RemoteResult::Started
+                | RemoteResult::Probe { .. }
+                | RemoteResult::Unknown
+                | RemoteResult::Absent
+        );
+    if !view.runnable && !deleting {
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
     if previous == Some(next) {
@@ -580,6 +651,9 @@ fn report(
         return Err(ErrorCode::PermanentReportStale.into());
     }
     use RemoteResult::*;
+    if deleting && matches!(next.result, Started | Probe { .. }) {
+        return Ok(Plan::new(Applied::Empty));
+    }
     let update = |update| Mutation::UpdatePermanentRun { work, update };
     let mutation = match (previous.map(|previous| previous.result), next.result) {
         (None, Accepted)

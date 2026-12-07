@@ -1221,3 +1221,153 @@ fn a_proven_absence_is_not_committed_container_work() {
         );
     }
 }
+
+#[test]
+fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
+    let (mut tx, object, owner, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    let work = dispatch(&tx, HOST, None).0.unwrap().work;
+    let report = |sequence, result| RemotePlacement::Report {
+        progress: RemoteProgress {
+            work,
+            sequence,
+            result,
+        },
+        enrolment_key: HOST_KEY.into(),
+    };
+    let release = |replica| RemotePlacement::Release { object, replica };
+    assert_eq!(
+        remote(&mut tx, CONTROL, release(0)),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    assert_eq!(
+        remote(&mut tx, CONTROL, report(1, RemoteResult::Accepted)),
+        Applied::Empty
+    );
+    let started = resource_reply(remote(&mut tx, CONTROL, report(2, RemoteResult::Started)));
+    let deleting = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            40,
+            Some(started.version),
+            Mutation::DeletePermanent { object },
+        ),
+    ));
+    assert_eq!(deleting.state, PermanentState::Deleting);
+    attest(&mut tx, HOST);
+    // The exact permit is still delivered so its host can report the end,
+    // and renewal is withdrawn.
+    let delivered = dispatch(&tx, HOST, None).0.unwrap();
+    assert_eq!(delivered.work, work);
+    assert_eq!(delivered.progress.unwrap().sequence, 2);
+    let node = fixture_node(&tx, HOST);
+    let Collection::Permanent { project, .. } = object.collection else {
+        unreachable!()
+    };
+    let launch = container_launch_digest(&delivered.spec, &delivered.images);
+    assert!(!committed_container_work(&tx, &node, project, work, launch).unwrap());
+    // Running reports are acknowledged without a transition.
+    assert_eq!(
+        remote(&mut tx, CONTROL, report(3, RemoteResult::Started)),
+        Applied::Empty
+    );
+    assert!(matches!(
+        tx.get(&RecordKey::RemoteProgress(object, 0)).unwrap(),
+        Some(Record::RemoteProgress(progress)) if progress.sequence == 2
+    ));
+    for refused in [
+        RemoteResult::Accepted,
+        RemoteResult::Exited {
+            container: 0,
+            exit_status: 0,
+        },
+        RemoteResult::Refused {
+            reason: RemoteRefusal::ExecutorRefused,
+        },
+    ] {
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(3, refused)),
+            Applied::Rejected(ErrorCode::PermanentReportAuthority)
+        );
+    }
+    // Lease loss: the host first reports unknown, so the run stays held and
+    // the replica cannot be released.
+    let _ = remote(&mut tx, CONTROL, report(3, RemoteResult::Unknown));
+    let execution = |tx: &MemoryTransaction| {
+        let View::PermanentExecution(view) = read_as(
+            tx,
+            Actor::Node(CONTROL),
+            QueryKind::PermanentExecution { object, replica: 0 },
+        )
+        .unwrap() else {
+            panic!("expected execution");
+        };
+        view
+    };
+    assert_eq!(execution(&tx).runs[0].hold, Some(PermanentHold::Start));
+    assert_eq!(
+        remote(&mut tx, CONTROL, release(0)),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    // Out-of-order absence is stale.
+    assert_eq!(
+        remote(&mut tx, CONTROL, report(5, RemoteResult::Absent)),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    let resource = resource_reply(remote(&mut tx, CONTROL, report(4, RemoteResult::Absent)));
+    assert!(!resource
+        .conditions
+        .iter()
+        .any(|entry| entry.reason == PermanentHold::Start.reason()));
+    let run = execution(&tx).runs[0];
+    assert_eq!(run.hold, None);
+    assert_eq!(run.resolution, Some(PermanentResolution::Absent));
+    assert!(run.retiring);
+    assert!(dispatch(&tx, HOST, None).0.is_none());
+    // The existing cleanup releases the permit, then the replica is
+    // unassigned and the last replica confirms removal.
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::Offer {
+            object,
+            replica: 0,
+            generation: 1,
+            node: HOST,
+        },
+    );
+    let cleaned = execution(&tx);
+    assert!(cleaned.permit.is_none() && cleaned.runs.is_empty());
+    assert!(cleaned.reservation.is_some());
+    assert_eq!(
+        remote(&mut tx, CONTROL, release(1)),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    assert!(matches!(
+        remote(&mut tx, CONTROL, release(0)),
+        Applied::Resource(Resource::Node(_))
+    ));
+    assert!(execution(&tx).reservation.is_none());
+    assert_eq!(remote(&mut tx, CONTROL, release(0)), Applied::Empty);
+    assert!(!matches!(
+        remote(&mut tx, CONTROL, release(1)),
+        Applied::Rejected(_)
+    ));
+    assert!(read_as(
+        &tx,
+        Actor::Node(CONTROL),
+        QueryKind::PermanentExecution { object, replica: 0 },
+    )
+    .is_err());
+}

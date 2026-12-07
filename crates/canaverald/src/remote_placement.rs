@@ -289,16 +289,41 @@ impl PlacementReconciler {
             return Err(local("unexpected service execution state"));
         };
         let resource = &view.resource;
-        if resource.state != PermanentState::Desired {
+        let deleting = resource.state == PermanentState::Deleting;
+        if resource.state != PermanentState::Desired && !deleting {
             return Ok(true);
         }
-        if let Some(permit) = view.permit {
-            if view.runs.iter().any(|run| {
+        let cleaned = |permit| {
+            view.runs.iter().any(|run| {
                 run.work.permit == permit
                     && run.retiring
                     && run.hold.is_none()
                     && run.resolution == Some(PermanentResolution::Absent)
-            }) {
+            })
+        };
+        if deleting {
+            // A held or still running permit waits for the host's ordered
+            // report; deletion has already withdrawn its renewal.
+            let action = match view.permit {
+                Some(permit) if cleaned(permit) => RemotePlacement::Offer {
+                    object,
+                    replica,
+                    generation: permit.generation,
+                    node: permit.node,
+                },
+                Some(_) => return Ok(true),
+                None if view.reservation.is_some() || replica + 1 == count => {
+                    RemotePlacement::Release { object, replica }
+                }
+                None => return Ok(true),
+            };
+            return match submit(store, replicated, self.controller, action, signal).await {
+                Ok(_) | Err(Failure::Api(ErrorCode::PermanentBusy)) => Ok(true),
+                Err(error) => Err(error),
+            };
+        }
+        if let Some(permit) = view.permit {
+            if cleaned(permit) {
                 submit(
                     store,
                     replicated,

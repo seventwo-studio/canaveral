@@ -199,6 +199,10 @@ pub enum RemotePlacement {
         progress: RemoteProgress,
         enrolment_key: String,
     },
+    /// Release one replica of a deleting service after its remote run is
+    /// cleaned: unassign it from its node, and from the last replica confirm
+    /// removal once every replica is unbound.
+    Release { object: Object, replica: u16 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

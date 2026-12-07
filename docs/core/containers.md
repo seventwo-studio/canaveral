@@ -712,6 +712,15 @@ The native fixture uses the same enrolment, fixed-roster listener,
 digest catalogue, planner, placement handlers and worker. It supplies a
 fixture TLS CA and loopback registry, and injects a verified mesh response
 in place of WireGuard. A three-node trial must verify the live mesh and
-public registry. The remote deletion path withdraws renewal authority.
-Finalizing deletion and releasing a permit after lease-loss cleanup still
-requires committed stop evidence.
+public registry.
+
+Deleting a remote service withdraws renewal authority, so its host loses
+the lease and cleans up. Control still delivers the exact dispatched permit
+while the service is deleting, and the host only observes it. Started and
+probe reports are acknowledged without a transition. `unknown` keeps the run
+held. A proven `absent`, in sequence, clears the hold, records the replica as
+stopped and retires the admission. The reconciler then cleans the run and
+releases the permit, unassigns the replica from its host, and confirms
+removal from the last replica once every replica is unbound. A natural exit
+or refusal first reported after deletion is refused. That replica keeps
+its permit and deletion waits; finishing it is not built yet.

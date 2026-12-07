@@ -160,6 +160,10 @@ fn samples() -> Golden {
             generation: 1,
             node: remote_node,
         }),
+        remote(RemotePlacement::Release {
+            object: remote_service,
+            replica: 0,
+        }),
         remote_report(RemoteResult::Exited {
             container: 0,
             exit_status: 2,
@@ -1418,6 +1422,13 @@ fn command_roundtrip() {
         .iter()
         .cloned()
     {
+        let action = &command["command"]["mutation"]["action"];
+        if !action.is_null() {
+            assert_eq!(
+                serde_json::from_value::<PredecessorStep>(action.clone()).is_err(),
+                action["step"] == "release"
+            );
+        }
         let result = &command["command"]["mutation"]["action"]["progress"]["result"];
         if !result.is_null() {
             let absent = result["state"] == "absent";
@@ -1454,7 +1465,8 @@ fn command_roundtrip() {
 }
 
 /// Raft format 27 decoders for content that format 28 changed. They must
-/// refuse the new absent result and the launch-bound container admission.
+/// refuse the new absent result, the launch-bound container admission and
+/// the deleting replica release step.
 /// The additive service `command` and `args` fields have no such content
 /// refusal, so the snapshot, frame and ALPN identities change with them.
 #[derive(Deserialize)]
@@ -1467,6 +1479,17 @@ enum PredecessorResult {
     Exited { container: u16, exit_status: u32 },
     Refused { reason: serde_json::Value },
     Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum PredecessorStep {
+    AttestMesh(serde_json::Map<String, serde_json::Value>),
+    ResolveImages(serde_json::Map<String, serde_json::Value>),
+    Reserve(serde_json::Map<String, serde_json::Value>),
+    Offer(serde_json::Map<String, serde_json::Value>),
+    Report(serde_json::Map<String, serde_json::Value>),
 }
 
 #[derive(Deserialize)]
