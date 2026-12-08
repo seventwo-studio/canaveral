@@ -341,6 +341,8 @@ pub enum PermanentConditionType {
     ManagementDrift,
     DeletionPending,
     ScalingDown,
+    /// Derived when a service is read; never stored.
+    PlacementBlocked,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -358,7 +360,7 @@ pub struct PermanentCondition {
 impl PermanentConditionType {
     pub fn condition(self) -> PermanentCondition {
         let reason = match self {
-            Self::ReferenceUnresolved => "resolver_pending",
+            Self::ReferenceUnresolved => "registry_resolution_unconfirmed",
             Self::VolumeNotReady => "volume_not_ready",
             Self::VolumeWriterBusy => "volume_writer_busy",
             Self::VolumeDetachHeld => "volume_detach_held",
@@ -369,6 +371,7 @@ impl PermanentConditionType {
             Self::ManagementDrift => "manager_changed",
             Self::DeletionPending => "removal_unconfirmed",
             Self::ScalingDown => "replica_retirement_pending",
+            Self::PlacementBlocked => PlacementBlockReason::NoEligibleHost.reason(),
         };
         PermanentCondition {
             kind: self,
@@ -422,6 +425,107 @@ pub struct PermanentResource {
     pub drift: Option<PermanentManager>,
     pub observed: Vec<ReplicaReport>,
     pub conditions: Vec<PermanentCondition>,
+    /// Derived from committed state when a service is read, one entry per
+    /// desired replica slot. Never stored: publishing clears it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replica_steps: Vec<ReplicaSteps>,
+}
+
+/// The public steps of one service replica slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplicaSteps {
+    pub replica: u16,
+    pub remote_placement: RemotePlacementStep,
+}
+
+/// Where control stands in placing one replica slot on a host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RemotePlacementStep {
+    /// No refusal is committed: control has not reserved a host yet.
+    Pending,
+    /// The slot holds a reservation for the current generation.
+    Placed {
+        node_id: Uuid,
+    },
+    Blocked {
+        reason: PlacementBlockReason,
+    },
+}
+
+/// Why no host can take a replica. Host reasons are declared in order of
+/// progress towards placement: when hosts refuse for different reasons the
+/// status shows the greatest. Service reasons apply before any host is
+/// considered.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementBlockReason {
+    NoEligibleHost,
+    TenancyNotDedicated,
+    PlatformUnsupported,
+    RoleMissing,
+    HostJoining,
+    HostRemoved,
+    HostFenced,
+    HostDraining,
+    HostNotEnrolled,
+    MeshAdmissionMissing,
+    VolumeHostMismatch,
+    CapacityHeld,
+    ArchitectureMismatch,
+    InsufficientBudget,
+    ImageSourceNotAllowed,
+    ImagesUnresolved,
+    VolumeUnavailable,
+}
+
+impl PlacementBlockReason {
+    pub const ALL: [Self; 17] = [
+        Self::NoEligibleHost,
+        Self::TenancyNotDedicated,
+        Self::PlatformUnsupported,
+        Self::RoleMissing,
+        Self::HostJoining,
+        Self::HostRemoved,
+        Self::HostFenced,
+        Self::HostDraining,
+        Self::HostNotEnrolled,
+        Self::MeshAdmissionMissing,
+        Self::VolumeHostMismatch,
+        Self::CapacityHeld,
+        Self::ArchitectureMismatch,
+        Self::InsufficientBudget,
+        Self::ImageSourceNotAllowed,
+        Self::ImagesUnresolved,
+        Self::VolumeUnavailable,
+    ];
+
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::NoEligibleHost => "no_eligible_host",
+            Self::TenancyNotDedicated => "tenancy_not_dedicated",
+            Self::PlatformUnsupported => "platform_unsupported",
+            Self::RoleMissing => "role_missing",
+            Self::HostJoining => "host_joining",
+            Self::HostRemoved => "host_removed",
+            Self::HostFenced => "host_fenced",
+            Self::HostDraining => "host_draining",
+            Self::HostNotEnrolled => "host_not_enrolled",
+            Self::MeshAdmissionMissing => "mesh_admission_missing",
+            Self::VolumeHostMismatch => "volume_host_mismatch",
+            Self::CapacityHeld => "capacity_held",
+            Self::ArchitectureMismatch => "architecture_mismatch",
+            Self::InsufficientBudget => "insufficient_budget",
+            Self::ImageSourceNotAllowed => "image_source_not_allowed",
+            Self::ImagesUnresolved => "images_unresolved",
+            Self::VolumeUnavailable => "volume_unavailable",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

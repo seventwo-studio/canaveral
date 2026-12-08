@@ -847,6 +847,50 @@ fn permanent_additive_responses_and_architecture_principle() {
 }
 
 #[test]
+fn placement_block_reasons_and_steps_match_contract() {
+    use canaveral_domain::{PlacementBlockReason, RemotePlacementStep, ReplicaSteps};
+    let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
+    let declared: Vec<String> = root["components"]["schemas"]["PlacementBlockReason"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap().to_owned())
+        .collect();
+    let actual: Vec<String> = PlacementBlockReason::ALL
+        .iter()
+        .map(|reason| reason.reason().to_owned())
+        .collect();
+    assert_eq!(actual, declared);
+    let schema = &root["components"]["schemas"]["ServiceReplicaSteps"];
+    let mut steps = vec![
+        RemotePlacementStep::Pending,
+        RemotePlacementStep::Placed {
+            node_id: Uuid::from_u128(7),
+        },
+    ];
+    steps.extend(
+        PlacementBlockReason::ALL
+            .into_iter()
+            .map(|reason| RemotePlacementStep::Blocked { reason }),
+    );
+    for remote_placement in steps {
+        let value = serde_json::to_value(ReplicaSteps {
+            replica: 3,
+            remote_placement,
+        })
+        .unwrap();
+        assert!(conforms(&root, schema, &value), "{value}");
+    }
+    for wrong in [
+        serde_json::json!({"replica":3,"remotePlacement":{"state":"placed"}}),
+        serde_json::json!({"replica":3,"remotePlacement":{"state":"blocked","reason":"later"}}),
+        serde_json::json!({"replica":32,"remotePlacement":{"state":"pending"}}),
+    ] {
+        assert!(!conforms(&root, schema, &wrong), "{wrong}");
+    }
+}
+
+#[test]
 fn permanent_condition_types_match_contract() {
     use canaveral_domain::PermanentConditionType::*;
     let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
@@ -864,6 +908,7 @@ fn permanent_condition_types_match_contract() {
         ManagementDrift,
         DeletionPending,
         ScalingDown,
+        PlacementBlocked,
     ] {
         let condition = serde_json::to_value(kind.condition()).unwrap();
         assert!(conforms(&root, schema, &condition), "{condition}");

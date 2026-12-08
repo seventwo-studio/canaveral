@@ -23,6 +23,18 @@ fn service(reader: &impl Reader, object: Object) -> Decision<(PermanentResource,
     Ok((value, spec))
 }
 
+/// How a host's mesh admission is checked. The controller also requires its
+/// own grant, observed recently on its boot clock. A status read has only
+/// committed state: any unexpired grant. No controller attests itself.
+#[derive(Clone, Copy)]
+pub(super) enum Gate {
+    Controller {
+        controller: NodeActor,
+        time: PlacementTime,
+    },
+    Committed,
+}
+
 fn admitted(
     reader: &impl Reader,
     node: &Node,
@@ -30,14 +42,23 @@ fn admitted(
     controller: NodeActor,
     time: PlacementTime,
 ) -> StorageResult<bool> {
+    admitted_by(reader, node, clock, Gate::Controller { controller, time })
+}
+
+fn admitted_by(reader: &impl Reader, node: &Node, clock: u64, gate: Gate) -> StorageResult<bool> {
     Ok(matches!(
         reader.get(&RecordKey::MeshPlacementAdmission(node.id))?,
         Some(Record::MeshPlacementAdmission(grant))
             if grant.node.incarnation == node.cluster.incarnation
                 && grant.identity_revision == node.cluster.identity.revision
-                && grant.controller == controller
-                && time.elapsed_since(grant.observed).is_some_and(|age| age < ADMISSION_NANOS)
                 && clock < grant.expires_at
+                && match gate {
+                    Gate::Controller { controller, time } => grant.controller == controller
+                        && time
+                            .elapsed_since(grant.observed)
+                            .is_some_and(|age| age < ADMISSION_NANOS),
+                    Gate::Committed => true,
+                }
     ))
 }
 
@@ -106,49 +127,253 @@ fn choose(
     }
     let held = replicas_by_node(reader, object, value, replica)?;
     let mut candidates = Vec::new();
+    for node in nodes(reader)? {
+        let gate = Gate::Controller { controller, time };
+        if let HostVerdict::Candidate(explanation) =
+            host_verdict(reader, &node, value, assignment, required, clock, gate)?
+        {
+            candidates.push((explanation, held.get(&node.id).copied().unwrap_or(0)));
+        }
+    }
+    Ok(scheduler::summarize_spread(candidates.into_iter()))
+}
+
+fn nodes(reader: &impl Reader) -> StorageResult<Vec<Node>> {
+    let mut nodes = Vec::new();
     let mut after = None;
     loop {
         let page = reader.objects(Collection::Nodes, after, 128)?;
         if page.is_empty() {
-            break;
+            return Ok(nodes);
         }
         for (index, record) in page {
             after = Some(index.id);
-            let Record::Resource(Resource::Node(node)) = record else {
-                continue;
-            };
-            let actor = NodeActor {
-                node_id: node.id,
-                incarnation: node.cluster.incarnation,
-            };
-            if node.id == controller.node_id
-                || !eligible(&node, value.project)
-                || required.is_some_and(|required| required != actor)
-                || !admitted(reader, &node, clock, controller, time)?
-            {
-                continue;
+            if let Record::Resource(Resource::Node(node)) = record {
+                nodes.push(node);
             }
-            let request = value
-                .spec
-                .placement_for(value.project, &node)
-                .ok_or(StoreError::Corrupt)?;
-            if !ephemeral::placement_allowed(reader, node.id, clock, assignment, &request)? {
-                continue;
-            }
-            let ledger = mutation::node_ledger(reader, node.id)?;
-            candidates.push((
-                scheduler::explain_node(
-                    &request,
-                    PlacementNode {
-                        node: &node,
-                        ledger: &ledger,
-                    },
-                ),
-                held.get(&node.id).copied().unwrap_or(0),
-            ));
         }
     }
-    Ok(scheduler::summarize_spread(candidates.into_iter()))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum HostVerdict {
+    /// The controller itself, or a host the service's organisation must not
+    /// learn about.
+    Hidden,
+    Refused(PlacementBlockReason),
+    /// Passed every host check; the scheduler explanation says whether its
+    /// budget fits.
+    Candidate(NodePlacementExplanation),
+}
+
+/// Judge one host for one replica slot. Placement takes only candidates;
+/// the public status also reads the refusals.
+pub(super) fn host_verdict(
+    reader: &impl Reader,
+    node: &Node,
+    value: &PermanentResource,
+    assignment: Uuid,
+    required: Option<NodeActor>,
+    clock: u64,
+    gate: Gate,
+) -> Decision<HostVerdict> {
+    use PlacementBlockReason::*;
+    let cluster = &node.cluster;
+    if matches!(gate, Gate::Controller { controller, .. } if controller.node_id == node.id) {
+        return Ok(HostVerdict::Hidden);
+    }
+    let container_role = cluster.roles.host.contains(&HostRole::Container);
+    if cluster.tenancy
+        != (NodeTenancy::Dedicated {
+            organisation_id: value.project.organisation_id,
+        })
+    {
+        // Another organisation's host stays invisible. A shared host that
+        // offers containers only says that it is not dedicated.
+        return Ok(
+            if cluster.tenancy == NodeTenancy::Shared && container_role {
+                HostVerdict::Refused(TenancyNotDedicated)
+            } else {
+                HostVerdict::Hidden
+            },
+        );
+    }
+    let actor = NodeActor {
+        node_id: node.id,
+        incarnation: cluster.incarnation,
+    };
+    let refusal = if node.inventory.platform != HostPlatform::Linux {
+        Some(PlatformUnsupported)
+    } else if !container_role {
+        Some(RoleMissing)
+    } else if cluster.state == NodeState::Joining {
+        Some(HostJoining)
+    } else if cluster.state == NodeState::Removed {
+        Some(HostRemoved)
+    } else if cluster.placement.fenced {
+        Some(HostFenced)
+    } else if cluster.placement.draining {
+        Some(HostDraining)
+    } else if cluster.identity.enrolment_public_key.is_none() {
+        Some(HostNotEnrolled)
+    } else if required.is_some_and(|required| required != actor) {
+        Some(VolumeHostMismatch)
+    } else if !admitted_by(reader, node, clock, gate)? {
+        Some(MeshAdmissionMissing)
+    } else {
+        None
+    };
+    debug_assert!(refusal.is_some() || eligible(node, value.project));
+    if let Some(reason) = refusal {
+        return Ok(HostVerdict::Refused(reason));
+    }
+    let request = value
+        .spec
+        .placement_for(value.project, node)
+        .ok_or(StoreError::Corrupt)?;
+    if !ephemeral::placement_allowed(reader, node.id, clock, assignment, &request)? {
+        return Ok(HostVerdict::Refused(CapacityHeld));
+    }
+    let ledger = mutation::node_ledger(reader, node.id)?;
+    Ok(HostVerdict::Candidate(scheduler::explain_node(
+        &request,
+        PlacementNode {
+            node,
+            ledger: &ledger,
+        },
+    )))
+}
+
+/// Scheduler refusals left once every host check has passed.
+fn allocation_refusal(code: ErrorCode) -> PlacementBlockReason {
+    match code {
+        ErrorCode::ArchitectureMismatch => PlacementBlockReason::ArchitectureMismatch,
+        _ => PlacementBlockReason::InsufficientBudget,
+    }
+}
+
+/// The public placement step of each desired replica slot, a pure function
+/// of committed state. A slot is placed while it holds a reservation for
+/// the current generation. Otherwise it is blocked when committed state
+/// leaves no host for it, and pending when a host qualifies or the slot is
+/// not control's to place now (older reservation, restart policy, failover
+/// protection). Among hosts that refuse, the greatest reason in progress
+/// order is shown.
+pub(super) fn replica_steps(
+    reader: &impl Reader,
+    object: Object,
+    value: &PermanentResource,
+) -> Decision<Vec<ReplicaSteps>> {
+    if value.state != PermanentState::Desired
+        || !matches!(value.spec.workload, PermanentConfig::Service(_))
+    {
+        return Ok(Vec::new());
+    }
+    let service_block = if !registry_allowed(reader, value.project)? {
+        Some(PlacementBlockReason::ImageSourceNotAllowed)
+    } else if pinned(reader, object, value.generation)?.is_none() {
+        Some(PlacementBlockReason::ImagesUnresolved)
+    } else {
+        None
+    };
+    let local = permanent::protection(reader, object)? == PermanentProtection::Local;
+    let clock = maintenance::clock(reader)?.at;
+    let nodes = nodes(reader)?;
+    let mut steps = Vec::new();
+    for replica in 0..value.spec.replica_count() {
+        let reservation = value_reservation(reader, permanent_assignment(object, replica))?;
+        let remote_placement = match reservation {
+            Some(held) if held.generation == value.generation => RemotePlacementStep::Placed {
+                node_id: held.node.node_id,
+            },
+            Some(_) => RemotePlacementStep::Pending,
+            None if !local
+                || permanent::restart_blocked(reader, object, replica, value.generation)? =>
+            {
+                RemotePlacementStep::Pending
+            }
+            None => match service_block {
+                Some(reason) => RemotePlacementStep::Blocked { reason },
+                None => host_step(reader, object, replica, value, &nodes, clock)?,
+            },
+        };
+        steps.push(ReplicaSteps {
+            replica,
+            remote_placement,
+        });
+    }
+    Ok(steps)
+}
+
+fn host_step(
+    reader: &impl Reader,
+    object: Object,
+    replica: u16,
+    value: &PermanentResource,
+    nodes: &[Node],
+    clock: u64,
+) -> Decision<RemotePlacementStep> {
+    let VolumesPlacement { required, blocked } = volume_target(reader, value, replica)?;
+    if blocked.is_some() {
+        return Ok(RemotePlacementStep::Blocked {
+            reason: PlacementBlockReason::VolumeUnavailable,
+        });
+    }
+    let assignment = permanent_assignment(object, replica);
+    let mut shown = None;
+    for node in nodes {
+        let reason = match host_verdict(
+            reader,
+            node,
+            value,
+            assignment,
+            required,
+            clock,
+            Gate::Committed,
+        )? {
+            HostVerdict::Hidden => continue,
+            HostVerdict::Refused(reason) => reason,
+            HostVerdict::Candidate(NodePlacementExplanation {
+                decision: PlacementDecision::Place { .. },
+                ..
+            }) => return Ok(RemotePlacementStep::Pending),
+            HostVerdict::Candidate(NodePlacementExplanation {
+                decision: PlacementDecision::Blocked { reason, .. },
+                ..
+            }) => allocation_refusal(reason),
+        };
+        shown = shown.max(Some(reason));
+    }
+    Ok(RemotePlacementStep::Blocked {
+        reason: shown.unwrap_or(PlacementBlockReason::NoEligibleHost),
+    })
+}
+
+/// Add the derived placement status to a service read. A blocked slot also
+/// raises one `placement_blocked` condition naming the lowest blocked slot.
+pub(super) fn project_status(
+    reader: &impl Reader,
+    object: Object,
+    value: &mut PermanentResource,
+) -> Decision<()> {
+    permanent::strip_retired_conditions(value);
+    value.replica_steps = replica_steps(reader, object, value)?;
+    if let Some((replica, reason)) =
+        value
+            .replica_steps
+            .iter()
+            .find_map(|step| match step.remote_placement {
+                RemotePlacementStep::Blocked { reason } => Some((step.replica, reason)),
+                _ => None,
+            })
+    {
+        value.conditions.push(PermanentCondition {
+            reason: reason.reason().into(),
+            message: Some(format!("Replica {replica}")),
+            ..PermanentConditionType::PlacementBlocked.condition()
+        });
+    }
+    Ok(())
 }
 
 /// Count the service's other replica slots that hold a committed assignment

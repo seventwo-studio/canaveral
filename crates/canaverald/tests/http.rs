@@ -4964,15 +4964,32 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
         assert_eq!(list["items"][0], created);
         let cursor = list["watchCursor"].as_str().unwrap();
         let show = call(&["show", object]);
-        assert_eq!(
-            cli(
-                &server,
-                &session,
-                &show.iter().map(String::as_str).collect::<Vec<_>>()
-            )
-            .await,
-            created
-        );
+        let mut shown = cli(
+            &server,
+            &session,
+            &show.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        if kind == PermanentKind::Service {
+            // `service show` adds each slot's placement step; nothing is
+            // pinned here, so every slot is blocked on its images.
+            let blocked = json!({"state":"blocked","reason":"images_unresolved"});
+            let steps = shown
+                .as_object_mut()
+                .unwrap()
+                .remove("replicaSteps")
+                .unwrap();
+            let steps = steps.as_array().unwrap();
+            assert_eq!(steps.len(), usize::from(spec.replica_count()));
+            for (replica, step) in steps.iter().enumerate() {
+                assert_eq!(step, &json!({"replica":replica,"remotePlacement":blocked}));
+            }
+            assert_eq!(
+                shown["conditions"].as_array_mut().unwrap().pop().unwrap(),
+                json!({"type":"placement_blocked","reason":"images_unresolved","message":"Replica 0"})
+            );
+        }
+        assert_eq!(shown, created);
         let stack = id(999).to_string();
         let adopt = call(&["adopt", object, "--version", "1", "--stack", &stack]);
         let managed = cli(
@@ -5133,7 +5150,11 @@ async fn permanent_partial_writes_require_versions_and_redact_write_only_receipt
         current["spec"]["workload"]["config"]["containers"][0]["name"],
         "web"
     );
-    assert_eq!(current["conditions"][0]["type"], "reference_unresolved");
+    let conditions = current["conditions"].as_array().unwrap();
+    assert!(!conditions
+        .iter()
+        .any(|condition| condition["type"] == "reference_unresolved"));
+    assert_eq!(conditions.last().unwrap()["type"], "placement_blocked");
     let conflict = server.send(Method::DELETE, &path, key, None, Some(1)).await;
     conflict.code(ErrorCode::VersionConflict);
     assert_eq!(conflict.headers["etag"], "\"2\"");
@@ -5171,6 +5192,68 @@ async fn permanent_partial_writes_require_versions_and_redact_write_only_receipt
         .await
         .code(ErrorCode::InvalidRequest);
 
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn service_read_shows_derived_placement_steps_to_project_readers() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let owner = f.auth("project_owner");
+    let path = format!("{}/services/{}", f.project_path(), id(498));
+    let spec = serde_json::to_value(permanent_spec(PermanentKind::Service)).unwrap();
+    server
+        .send(Method::PUT, &path, owner, Some(json!({"spec":spec})), None)
+        .await
+        .assert_status(201);
+    // No image is pinned, so every slot is blocked before any host is judged.
+    let replicas = spec["workload"]["config"]["replicas"].as_u64().unwrap();
+    let expected: Vec<_> = (0..replicas)
+        .map(|replica| {
+            json!({"replica":replica,"remotePlacement":{"state":"blocked","reason":"images_unresolved"}})
+        })
+        .collect();
+    for actor in ["project_owner", "member", "viewer", "project_key"] {
+        let shown = server
+            .send(Method::GET, &path, f.auth(actor), None, None)
+            .await
+            .json();
+        assert_eq!(shown["replicaSteps"], json!(expected), "{actor}");
+        let conditions = shown["conditions"].as_array().unwrap();
+        assert!(conditions.contains(&json!({
+            "type":"placement_blocked","reason":"images_unresolved","message":"Replica 0"
+        })));
+        assert!(!conditions
+            .iter()
+            .any(|condition| condition["reason"] == "resolver_pending"));
+    }
+    // Pages carry the stored record, without the derived steps.
+    let page = server
+        .send(
+            Method::GET,
+            &format!("{}/services", f.project_path()),
+            owner,
+            None,
+            None,
+        )
+        .await
+        .json();
+    assert!(page["items"][0].get("replicaSteps").is_none());
+    assert!(!page["items"][0]["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|condition| condition["type"] == "placement_blocked"));
+    server
+        .send(
+            Method::GET,
+            &path,
+            f.auth("foreign_organisation_owner"),
+            None,
+            None,
+        )
+        .await
+        .code(ErrorCode::NotFound);
     server.stop().await;
 }
 

@@ -154,7 +154,8 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
         let command_create = command(owner, 1, None, create(object, spec.clone(), manager));
         let created = resource_reply(run(&mut tx, command_create.clone()));
         assert_eq!(created.generation, 1);
-        assert!(created
+        // Nothing claims an unresolved reference until resolution fails.
+        assert!(!created
             .conditions
             .iter()
             .any(|condition| condition.kind == PermanentConditionType::ReferenceUnresolved));
