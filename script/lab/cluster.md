@@ -283,7 +283,14 @@ done
 ```
 
 Inspect the guest's forward chains before and after the change. The
-provisioner leaves the firewall as configured. A guest without a forwarding
+provisioner leaves the firewall as configured.
+
+A `systemd-networkd` restart, for example by unattended upgrades, removes
+the peer routes that prepare installed on `eth0`. The gate stays open,
+but the WireGuard peers stop receiving and no direct path verifies. Check
+`ip -4 route show proto 99` in each guest before a run. Re-add any missing
+`198.18.124.N/32 via <peer LAN address> proto 99` route exactly as prepare
+printed it. A guest without a forwarding
 filter can now forward any routable IPv4 transit traffic.
 
 Sync the daemon's exact ref into each guest so the route provisioner and
@@ -363,7 +370,8 @@ are still active in the control inventory.
 
 Read the pinned source's `docs/core/containers.md` three-node runbook
 and `docs/core/workload-networks.md` before starting the supervisor.
-Use c1 for control and c2 for direct container placement. Leave c3 shared.
+Use c1 for control only and c2 for direct container placement. Add c3 as
+a second container host for the spread check, as described below.
 The c1 bootstrap node has no member enrolment file, so starting its
 supervisor at `ca7774b2` returned `host_executor_enrolment_missing`.
 
@@ -402,6 +410,20 @@ cgroup outside the daemon, supervisor, and containerd. Follow the runbook
 for forwarding, reverse-path filtering, and the optional bridge netfilter
 sysctl in the executor's network namespace. Reserve a project range that
 doesn't overlap guest prefixes or existing non-default routes.
+
+### Add c3 as a second container host
+
+c3 joined as a root member with the container role, so it needs no new
+enrolment. Repeat c2's host setup in c3: the private containerd unit, the
+bounded image cache filesystem, the executor cgroup and the forwarding
+sysctls. Copy c2's executor configuration and give c3 its own project
+range, for example `10.82.0.0/24`; the pinned tool digests must match.
+Stop c3's member unit and start it again with the same arguments and
+`CANAVERAL_HOST_EXECUTOR_QUEUE` set, wait for the gate and both direct
+paths, then start the host executor unit. Last, give c3 the dedicated
+tenancy and permanent budget with `node update` from the operator session.
+The c1 bootstrap node has no member enrolment file, so it can't run a host
+executor.
 
 ## Submit the digest-pinned service
 
@@ -522,6 +544,18 @@ listener. Delete the client and then the server with `service delete` and
 the current version. Poll until the service returns 404. Record the same
 inventory again, then recreate the server and probe it.
 
+## Check replica spreading
+
+With c2 and c3 both container hosts, create a copy of the server spec
+under another name with two replicas. Map each replica's permit to its
+host by the `<permit>-intent.json` file in that host's executor queue.
+Expect one replica per host. Scale to three replicas (two plus one), then
+to two, then to one, then back to two. The new replica must land on the
+host left without one. After each step, resolve the service name from a
+task on each host and fetch every answer. A host resolves only its own
+replicas; cross-host resolution isn't built. Delete the service at the
+end.
+
 ## Result at 021928ad (single-machine rehearsal)
 
 These results come from three guests on one Mac. They are not
@@ -622,6 +656,37 @@ stayed active and both member gates reopened with two verified paths.
   `host_executor_dns_thread_restarted`, `host_executor_dns_unavailable`
   or `host_executor_dns_poll_gap` condition. Its only warnings were the
   two fences.
+
+## Result at f38e30e4 (single-machine rehearsal)
+
+The same three guests on one Mac ran this result too. It is not
+separate-machine acceptance. The new binary opened the existing store on
+all three guests. c3 became a second container host; c1 stayed control
+only.
+
+- Overnight, unattended upgrades restarted `systemd-networkd` in every
+  guest and removed the mesh peer routes. The gates stayed open, but no
+  direct path verified until the routes were re-added; then all six paths
+  verified.
+- For the single-host checks, c3's permanent budget was set to zero so
+  every service landed on c2. Project DNS answered 1200 of 1200 queries
+  at 250 ms with one server and 1200 of 1200 for each of two parallel
+  servers, with no readiness change. While both ran, c2 logged
+  `lease renewal contact failed` with `RateLimited` seven times; no lease
+  was lost.
+- Deleting the running second server took 8 seconds. Under capture, the
+  client resolved A 10.81.0.194, fetched `HTTP/1.1 200 OK`, and control
+  committed `exit_status 0`. Deleting the running nginx took 9 seconds;
+  the recreated server was Ready in 36 seconds. The daemon restart reopened
+  the gate in 7 seconds and kept the same task.
+- With c3's budget restored, a two-replica service placed one replica on
+  each host. Three replicas placed one on c2 and two on c3. Scaling 3, 2,
+  1, 2 kept the c2 replica and placed the new one on c3, the host left
+  without one. Deleting the service took 9 seconds.
+- Each host resolved the service name only to its own replicas: c2 to its
+  one address and c3 to one or both of its own. Every address answered
+  HTTP 200 from a task on the same host. Cross-host resolution isn't
+  built.
 
 Remove the client and server through Canaveral after verification. Check
 that the task, namespace, veth, rules and DNS answer are gone before
