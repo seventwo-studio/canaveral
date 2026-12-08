@@ -592,6 +592,7 @@ coverage:
           - ci-scoping::gate tests run the full suite
           - ci-scoping::shared parser dependencies run the full suite
           - ci-scoping::unknown core tools run the full suite
+          - ci-scoping::code owners run the full suite
           - ci-scoping::lease models and lab harness select their own core jobs when present
           - coverage-checker::optional core jobs must use their scope when present
           - ci-scoping::standalone Linux probe and nightly soak scripts are scoped to their workflows

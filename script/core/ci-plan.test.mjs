@@ -47,6 +47,7 @@ for (const [label, paths, enabled, full, inputs] of [
   ['shared parser dependencies run the full suite', ['script/core/package-lock.json'], [], true],
   ['unknown core tools run the full suite', ['script/core/check-coverage-extra.mjs'], [], true],
   ['validate workflow', ['.github/workflows/validate.yaml'], [], true],
+  ['code owners run the full suite', ['.github/CODEOWNERS'], [], true],
   ['full event or failed comparison', null, [], true],
 ]) test(label, () => {
   const result = classify(paths, cargo, inputs);

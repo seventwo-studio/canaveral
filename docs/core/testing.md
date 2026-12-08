@@ -223,11 +223,15 @@ map and run the core tooling tests before pushing.
   Require a pull request, block direct pushes and force pushes, and avoid
   administrator or automation bypass for this gate.
 - Require review from Code Owners for `.github/workflows/**`,
-  `.github/actions/**`, `script/core/**` and the CODEOWNERS file itself. Include the root Cargo and npm manifests
-  and lockfiles, toolchain pins, and license policy. Set
-  owners for those paths in the protected base branch's `.github/CODEOWNERS`.
-  Dismiss stale approvals when code changes and require approval of the most
-  recent reviewable push from someone other than its author.
+  `.github/actions/**`, `script/core/**` and the CODEOWNERS file itself.
+  Include the root Cargo and npm manifests and lockfiles, toolchain pins, and
+  license policy. [`.github/CODEOWNERS`](../../.github/CODEOWNERS) sets
+  owners for those paths and for the runtime qualification inputs. The file
+  alone enforces nothing: GitHub requires these reviews only when the target
+  branch's protection or ruleset turns on "Require review from Code Owners",
+  and that setting is not enabled yet. Dismiss stale approvals when code
+  changes and require approval of the most recent reviewable push from
+  someone other than its author.
 - Use an organization or repository ruleset that requires a full validation
   workflow from a protected source outside the candidate branch. The trusted
   workflow and its gate must be controlled by the protected source and use the
