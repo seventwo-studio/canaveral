@@ -556,6 +556,30 @@ task on each host and fetch every answer. A host resolves only its own
 replicas; cross-host resolution isn't built. Delete the service at the
 end.
 
+## Check placement status
+
+From 1b42a89b, `service show` reports each replica's placement under
+`replicaSteps[].remotePlacement`: `state` is `pending`, `placed` or
+`blocked`, `nodeId` names the host of a placed replica, and `reason`
+explains a blocked one. Compare `nodeId` with the host whose executor
+queue holds the permit's `<permit>-intent.json`.
+
+Create a copy of the server spec whose container asks for more CPU than
+any host's permanent budget, for example 2000 millicores against 1000.
+Expect `state: blocked` and a `placement_blocked` condition with reason
+`insufficient_budget`. Edit the service back to 100 millicores; the
+condition must clear and the replica must become Ready. Delete the
+service.
+
+Draining or fencing a host needs a membership change, which this recipe
+avoids, so only the budget case is checked.
+
+Then create a two-replica service, one replica per host, and restart
+c3's supervisor unit alone. The c3 replica must stop, and a new permit
+must reach Ready on c3. Control must commit no exit for the old permit.
+`observed` must show `exits: 0` for both replicas, and the private
+containerd on c3 must list only the new task.
+
 ## Result at 021928ad (single-machine rehearsal)
 
 These results come from three guests on one Mac. They are not
@@ -687,6 +711,46 @@ only.
   one address and c3 to one or both of its own. Every address answered
   HTTP 200 from a task on the same host. Cross-host resolution isn't
   built.
+
+## Result at 1b42a89b (single-machine rehearsal)
+
+The same three guests on one Mac ran this result too. It is not
+separate-machine acceptance. The same binary was installed on all three
+guests, and the existing store opened without changes. The mesh routes were
+intact before the swap. Both gates reopened with two verified paths.
+The supervisor restart that installed the binary replaced the running nginx
+replica with a new permit. That permit was Ready 35 seconds after the restart,
+with no conditions.
+
+- Two `executor-native` runs, the containerd/runc fixture and the network
+  packet and coverage fixtures passed in c1. The client watcher answered
+  187 of 187 queries in each run, 30 ms at most. No thread panicked,
+  stopped or restarted, and the logs show no DNS polling gap.
+- With c3's budget set to zero, project DNS answered 480 of 480 queries at
+  250 ms over two minutes, with no readiness change. Under capture, the
+  client fetched `HTTP/1.1 200 OK` and control committed `exit_status 0`.
+  Deleting the running nginx took 8 seconds, and the recreated server was
+  Ready in 32 seconds.
+- With c3's budget restored, the spread check repeated the f38e30e4
+  placement exactly: 1+1, then 1+2, then 1+1, then c2 only, then the new
+  replica on c3. Deleting the service took 9 seconds. Each host still
+  resolved only its own replicas.
+- `replicaSteps` named the right host for every placed replica, matching
+  the host that ran and later fenced each permit.
+- A 2000-millicore service showed `blocked` with `placement_blocked` /
+  `insufficient_budget`. After an edit to 100 millicores, it was Ready on
+  c3 in 32 seconds with no conditions.
+- The client showed `blocked` with `images_unresolved` for about two
+  seconds while its image was resolved, then `placed`.
+- Restarting c3's supervisor while a two-replica service ran stopped the
+  c3 replica. A new permit was Ready on c3 31 seconds later. Control
+  committed no exit for the old permit. `observed` showed `exits: 0` for
+  both replicas, and c3's containerd held only the new task.
+- After the swap, the only warnings were one `assignment_fenced` per
+  deleted or scaled-down permit and one `execution_held`
+  (`host_executor_engine_unavailable`) on c3, 88 ms after a fence during
+  the scale from 3 to 2. The shim exited 242 ms later and the scale-down
+  settled normally.
 
 Remove the client and server through Canaveral after verification. Check
 that the task, namespace, veth, rules and DNS answer are gone before
