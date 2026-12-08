@@ -271,6 +271,49 @@ it can establish an equivalent project access proof and supply verified,
 immutable bytes for local import. The daemon still needs per-project
 staging reservations and admission within the engine's shared disk budget.
 
+## Replica placement
+
+Control places a service one replica slot at a time. A host is a candidate
+only when it passes every existing check: Linux, the container role,
+dedicated tenancy for the service's organisation, active and neither
+draining nor fenced, an enrolment key, a current mesh placement admission
+to this controller, the image architecture, no conflicting capacity hold
+and room in its permanent budget. The controller itself is never a
+candidate.
+
+Among the candidates, control prefers the host that already holds the
+fewest replicas of the same service. Ties keep the existing order: a host
+that needs no failover reserve first, then the lowest node ID. Three
+replicas on three eligible hosts land on three hosts; three replicas on two
+eligible hosts land two and one. Spreading only orders candidates. It never
+makes an ineligible or full host placeable, and with fewer eligible hosts
+than replicas the replicas share hosts. It compares replicas of one service
+only, so two single-replica services, as in the trial below, still land on
+the same host. The service definition has no setting for it.
+
+A slot counts on a host while it holds a committed assignment there: from
+the commit of its reservation (admitted), through its offer and run, while
+it retires after a scale-down, until its release prunes the assignment,
+whatever generation reserved it. The slot being placed never counts against
+itself. The count reads only committed state and `Reserve` derives the
+choice again when it applies, so every control node computes the same host
+and a replay gives the same placement. A proposal read before another
+replica committed is refused with `no_eligible_node`.
+
+Running replicas are never moved to rebalance. A replica lost with its host
+is placed again by the same rule once the committed fence releases its
+assignment, so it prefers a host without a replica of the service. Scale-down
+retires the highest slot first, wherever it runs. The slot number is the
+replica's identity in its reservation, permit and execution records, and
+the replica span only shrinks from the top, so retiring from the host that
+holds the most replicas would need slots retired out of order. That is not
+built.
+
+Spreading does not yet give cross-host reachability. A service name
+resolves only for clients on a host that runs a replica of that service, and
+then only to the replicas on that host; cross-host resolution is not built.
+A client on a host without a replica cannot reach the service by name.
+
 ## Enrolled Linux host supervisor
 
 Direct execution uses an enrolled Linux node with the container role and
