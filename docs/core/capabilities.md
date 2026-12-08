@@ -674,14 +674,17 @@ AES-GCM, and no compression. The library exposes the server key only during
 the initial exchange, so any key re-exchange retires the transport. The node
 never rekeys on elapsed time. It keeps the AES-GCM limit of 1 GiB in each
 direction, and reaching it retires the transport as a server-initiated
-rekey does. Only the job on that transport is affected; the next job opens
-a fresh transport that authenticates against the existing pin. A command
-running when its transport retires has no exit
-report. It becomes unknown, and its pending record holds new commands for
-the rest of that execution. Each such retirement logs the operator warning
-`ssh_transport_retired_at_rekey` with the lease and execution IDs. A single
-long, high-volume command or terminal stream should expect it after 1 GiB
-on its transport. SSH messages
+rekey does. SSH is the compatibility route and keeps this limit. Only the
+job on that transport is affected; the next job opens a fresh transport
+that authenticates against the existing pin. A command or terminal running
+when its transport retires has no exit report and becomes unknown, and a
+command's pending record holds new commands for the rest of that
+execution. A file call in flight fails with `capability_channel_lost`, and
+the next file call opens a new transport. Each such retirement logs the
+operator warning `ssh_transport_retired_at_rekey` with the lease and
+execution IDs. A job that moves more than 1 GiB in one direction should
+expect it. Larger transfers need a separate transport route without this
+rekey limit, which is not built yet. SSH messages
 advertise a 32 KiB maximum channel packet and window, with a four-message
 channel queue. The library bounds identification lines at 255 bytes and
 accepts at most 20 preceding lines. It rejects transport packet lengths above

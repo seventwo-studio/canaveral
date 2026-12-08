@@ -1513,6 +1513,7 @@ coverage:
         tests:
           - http::capability_routes::ssh::ssh_stalled_reader_blocks_only_its_own_job
           - http::capability_routes::ssh::ssh_failed_handshake_affects_only_its_own_job
+          - http::capability_routes::ssh::ssh_file_session_reopens_after_its_transport_retires
           - http::capability_routes::ssh::ssh_rekey_closes_the_unverified_transport
           - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
   - capabilities:

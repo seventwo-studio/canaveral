@@ -1949,6 +1949,38 @@ async fn ssh_failed_handshake_affects_only_its_own_job() {
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 2);
     routes.server.stop().await;
 }
+
+#[tokio::test]
+async fn ssh_file_session_reopens_after_its_transport_retires() {
+    let (key, credential) = key(78);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    std::fs::write(rig.root.join("kept"), b"kept").unwrap();
+    rig.mode.send_replace(Mode::Rekey);
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    assert_eq!(kept_bytes(&mut h).await, 4);
+    // The server's rekey retires the file session's transport.
+    transports_closed(&rig, 1).await;
+    rig.mode.send_replace(Mode::Ready);
+    // The next file call opens a new transport on the same capability channel.
+    assert_eq!(kept_bytes(&mut h).await, 4);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 2);
+    routes.server.stop().await;
+}
+
+async fn kept_bytes(h: &mut Harness<'_>) -> u64 {
+    let info: cap::FileInfo = h
+        .invoke(
+            cap::Operation::FilesStat,
+            None,
+            cap::Path {
+                path: "kept".into(),
+            },
+        )
+        .await
+        .unwrap();
+    info.bytes
+}
 struct Mixed {
     target: LeaseTarget,
     ssh: [Arc<SshProvider>; 2],
