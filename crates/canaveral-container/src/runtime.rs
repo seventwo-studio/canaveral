@@ -39,6 +39,26 @@ pub(crate) fn retain_member_exit(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn natural_exits_at_cutoff(
+    execution: Execution,
+    members: &[ContainerSpec],
+    states: Vec<EngineMember>,
+    live: &BTreeSet<String>,
+) -> Vec<(u16, u32)> {
+    members
+        .iter()
+        .zip(states)
+        .enumerate()
+        .filter_map(|(ordinal, (member, state))| match state {
+            EngineMember::Exited(status) if !live.contains(&execution.object(&member.name)) => {
+                Some((u16::try_from(ordinal).ok()?, status))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) struct Probe {
     pub(crate) states: Vec<EngineMember>,
     pub(crate) other: Vec<String>,
@@ -416,6 +436,41 @@ impl Runtime {
         let observation = self.inspect(execution, Readiness::Unknown)?;
         self.journal.store(&self.state)?;
         Ok(observation)
+    }
+
+    /// Sample owned tasks after containment but before their records are
+    /// removed. A task that was live at the cutoff cannot supply a natural
+    /// exit code, even when the engine now reports it as exited.
+    #[cfg(target_os = "linux")]
+    pub fn exits_before_fence(
+        &mut self,
+        execution: Execution,
+        cutoffs: &ExitCutoffs,
+    ) -> Result<Vec<(u16, u32)>, Error> {
+        let Some(live) = cutoffs.live_members(self.root, execution) else {
+            return Ok(Vec::new());
+        };
+        self.journal.healthy()?;
+        let index = self.find(execution).ok_or(Error::NoEffect)?;
+        let entry = &self.state.replicas[index];
+        // An in-flight Start could still put a task into a group after the
+        // snapshot. An exit from that task cannot be attributed to the cut.
+        if entry.phase != Phase::Started || entry.pending.is_some() {
+            return Ok(Vec::new());
+        }
+        let target = entry.target(self.root, self.namespace_owner(execution));
+        let probe = self.engine.probe(&target)?;
+        if !self.untracked(execution, probe.other).is_empty()
+            || probe.states.contains(&EngineMember::Foreign)
+        {
+            return Ok(Vec::new());
+        }
+        Ok(natural_exits_at_cutoff(
+            execution,
+            &entry.spec.containers,
+            probe.states,
+            live,
+        ))
     }
 
     /// A preparer for `execution`'s images, once its organisation's engine
@@ -891,10 +946,11 @@ impl Runtime {
         {
             let status = members
                 .iter()
-                .find_map(|member| match member.lifecycle {
+                .filter_map(|member| match member.lifecycle {
                     Lifecycle::Exited { status, .. } if status != 0 => Some(status),
                     _ => None,
                 })
+                .max()
                 .unwrap_or(0);
             Lifecycle::Exited {
                 status,

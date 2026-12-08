@@ -104,6 +104,27 @@ impl StopWatchdog {
         self.shared.changed.notify_one();
     }
 
+    /// Fence this exact replica and remember which member cgroups were
+    /// already empty before the kill. The watchdog may have fenced first.
+    pub fn fence_with_exit_cutoff(&self) -> cgroup::ExitCutoffs {
+        let mut cutoffs = cgroup::ExitCutoffs::default();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !state.fenced && now().is_some_and(|now| now < state.deadline) {
+            let (_, live) = cgroup::contain_with_exit_cutoff(&self.shared.group);
+            cutoffs.record(
+                cgroup::Cgroups::replica(self.shared.root, self.shared.execution),
+                live,
+            );
+        }
+        state.fenced = true;
+        self.shared.changed.notify_one();
+        cutoffs
+    }
+
     /// Kernel evidence only. The caller also waits for pending engine calls
     /// and reconciles task inventory before it may report a definitive stop.
     pub fn frozen_and_empty(&self) -> Result<bool, Error> {

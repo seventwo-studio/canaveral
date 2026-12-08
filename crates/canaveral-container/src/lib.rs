@@ -25,7 +25,8 @@ pub use attached_network::AttachedNetwork;
 use attached_network::AttachedNetwork;
 #[cfg(target_os = "linux")]
 pub use native::{
-    CgroupBudget, Containerd, ContainerdConfig, ImageDiskBudget, StopWatchdog, VerifiedTool,
+    CgroupBudget, Containerd, ContainerdConfig, ExitCutoffs, ImageDiskBudget, StopWatchdog,
+    VerifiedTool,
 };
 #[cfg(any(target_os = "linux", test))]
 pub use runtime::{ImagePreparer, Runtime};

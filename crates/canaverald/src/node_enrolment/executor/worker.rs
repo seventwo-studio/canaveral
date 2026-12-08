@@ -13,7 +13,8 @@ use std::{
 };
 
 mod driver;
-use driver::{ContainerDriver, NaturalExit, Phase};
+use driver::{ContainerDriver, Phase};
+use recovery::NaturalExit;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -110,6 +111,7 @@ struct Host {
     state_dir: PathBuf,
     queue: Queue,
     runtime: Arc<Mutex<containers::Runtime>>,
+    restart_cutoffs: Arc<containers::ExitCutoffs>,
     network: Arc<Mutex<Networks>>,
     /// Serves project DNS on a thread of its own; it never takes `network`.
     dns: network::DnsServer,
@@ -304,7 +306,7 @@ impl Worker {
                 processes: settings.process_limit,
             },
         };
-        cgroups
+        let restart_cutoffs = cgroups
             .contain_on_restart()
             .map_err(|_| local("host_executor_restart_containment_unconfirmed"))?;
 
@@ -372,6 +374,7 @@ impl Worker {
             settings: Arc::new(settings),
             io: Arc::new(threads::io_runtime().map_err(engine_unavailable)?),
             runtime: Arc::new(Mutex::new(runtime)),
+            restart_cutoffs: Arc::new(restart_cutoffs),
             dns: network.dns_server(),
             publications: Arc::default(),
             network: Arc::new(Mutex::new(Networks {
@@ -881,11 +884,15 @@ impl Host {
         let private = self.queue.root.join(intent.generation.to_string());
         let exit_path = private.join("natural-exit.json");
         if recovering {
-            if cut.may_have_started && cut.natural_exit.is_none() {
-                if let Ok(Some(exit)) = load::<NaturalExit>(&exit_path) {
-                    if exit.generation == intent.generation {
-                        cut.natural_exit = Some((exit.member, exit.status));
-                    }
+            if cut.may_have_started && !cut.done {
+                let exits = self
+                    .runtime
+                    .try_lock()
+                    .map_err(engine_unavailable)?
+                    .exits_before_fence(execution, &self.restart_cutoffs)
+                    .unwrap_or_default();
+                if cut.recover_exits(&exit_path, exits) {
+                    save(&cut_file, &cut, true)?;
                 }
             }
             return self.cleanup(
@@ -1053,7 +1060,9 @@ impl Host {
                 &mut binding,
             );
             drop(binding);
-            driver.fence();
+            if driver.fence_natural_end().is_err() {
+                driver.fence();
+            }
             let exit = driver.exit.lock().ok().and_then(|exit| *exit);
             if exit.is_some() {
                 cut.natural_exit = exit;

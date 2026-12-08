@@ -679,13 +679,20 @@ fn record_exit_restart(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitObservation {
+    Member,
+    RemoteReplica,
+    PromoteCommitted,
+}
+
 fn accept_observation(
     plan: &mut Plan,
     reader: &impl Reader,
     value: &mut PermanentResource,
     run: &mut PermanentRun,
     sample: PermanentObservation,
-    promote_committed_exit: bool,
+    exit_observation: ExitObservation,
 ) -> Decision<(bool, bool)> {
     use PermanentObservationState::*;
     let work = run.work;
@@ -697,7 +704,8 @@ fn accept_observation(
     if !(1..=MAX_API_INTEGER).contains(&sample.sequence)
         || run.sample.is_some_and(|last| {
             sample.sequence < last.sequence
-                || (sample.sequence == last.sequence && !promote_committed_exit)
+                || (sample.sequence == last.sequence
+                    && exit_observation != ExitObservation::PromoteCommitted)
         })
     {
         return Err(ErrorCode::PermanentReportStale.into());
@@ -772,14 +780,24 @@ fn accept_observation(
             container, failed, ..
         } = sample.state
         {
-            let policy = match (&value.spec.workload, container) {
-                (PermanentConfig::Vm(_), None) => RestartPolicy::Always,
+            let restarts = |policy| {
+                policy == RestartPolicy::Always || (policy == RestartPolicy::OnFailure && failed)
+            };
+            let restart = match (&value.spec.workload, container) {
+                (PermanentConfig::Vm(_), None) => true,
                 (PermanentConfig::Service(service), Some(index)) => {
-                    service
+                    let member = service
                         .containers
                         .get(usize::from(index))
-                        .ok_or(ErrorCode::InvalidRequest)?
-                        .restart_policy
+                        .ok_or(ErrorCode::InvalidRequest)?;
+                    if exit_observation == ExitObservation::RemoteReplica {
+                        service
+                            .containers
+                            .iter()
+                            .any(|member| restarts(member.restart_policy))
+                    } else {
+                        restarts(member.restart_policy)
+                    }
                 }
                 _ => return Err(ErrorCode::InvalidRequest.into()),
             };
@@ -790,8 +808,7 @@ fn accept_observation(
                 run.exit = Some(PermanentExit {
                     count: sample.exits,
                     observed_at: maintenance::clock(reader)?.at,
-                    restart: policy == RestartPolicy::Always
-                        || (policy == RestartPolicy::OnFailure && failed),
+                    restart,
                 });
             }
         }
@@ -971,13 +988,14 @@ fn change_run(
         sample: None,
         exit: None,
     });
-    let promote_committed_exit = matches!(
-        change,
+    let exit_observation = match change {
+        RunChange::RemoteExit(_) => ExitObservation::RemoteReplica,
         RunChange::RetireAbsent {
             promote_committed_exit: true,
             ..
-        }
-    );
+        } => ExitObservation::PromoteCommitted,
+        _ => ExitObservation::Member,
+    };
     let update = match change {
         RunChange::Update(update) => update,
         RunChange::RemoteExit(sample) => {
@@ -996,7 +1014,7 @@ fn change_run(
             PermanentRunUpdate::Cleaned
         }
         RunChange::RetireAbsent { sequence, .. } => {
-            if promote_committed_exit {
+            if exit_observation == ExitObservation::PromoteCommitted {
                 if !run.sample.is_some_and(|sample| {
                     sample.sequence == sequence
                         && matches!(
@@ -1085,14 +1103,8 @@ fn change_run(
             Some(run)
         }
         PermanentRunUpdate::Observe(sample) => {
-            (report_changed, freshness_changed) = accept_observation(
-                plan,
-                reader,
-                value,
-                &mut run,
-                sample,
-                promote_committed_exit,
-            )?;
+            (report_changed, freshness_changed) =
+                accept_observation(plan, reader, value, &mut run, sample, exit_observation)?;
             Some(run)
         }
         PermanentRunUpdate::Resolve(resolution) => {

@@ -27,14 +27,6 @@ pub(super) struct ContainerDriver {
     pub(super) exit_path: PathBuf,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct NaturalExit {
-    pub(super) generation: Uuid,
-    pub(super) member: u16,
-    pub(super) status: u32,
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Phase {
     Empty,
@@ -100,40 +92,15 @@ impl ContainerDriver {
             .clock
             .sample_non_decreasing()
             .is_some_and(|(_, now)| now.0 < self.armed_until.load(Ordering::Acquire));
-        if authorized
-            && !self.forced.load(Ordering::Acquire)
-            && !observed.held
-            && observed.foreign.is_empty()
-        {
-            if let Some(exit) = observed
-                .members
-                .iter()
-                .enumerate()
-                .find_map(|(ordinal, member)| match member.lifecycle {
+        if authorized && !self.forced.load(Ordering::Acquire) && observed.foreign.is_empty() {
+            self.record_exits(observed.members.iter().enumerate().filter_map(
+                |(ordinal, member)| match member.lifecycle {
                     Lifecycle::Exited { status, .. } => {
                         Some((u16::try_from(ordinal).ok()?, status))
                     }
                     _ => None,
-                })
-            {
-                let mut known = self.exit.lock().map_err(|_| UNKNOWN)?;
-                if known.is_none() {
-                    // The supervisor can stop and delete the task immediately
-                    // after observe returns. Save the evidence first.
-                    *known = Some(exit);
-                    if let Err(error) = save(
-                        &self.exit_path,
-                        &NaturalExit {
-                            generation: self.generation,
-                            member: exit.0,
-                            status: exit.1,
-                        },
-                        true,
-                    ) {
-                        tracing::warn!(condition = "host_executor_exit_evidence_unavailable", %error, "could not save natural exit before cleanup");
-                    }
-                }
-            }
+                },
+            ))?;
         }
         let state = match observed.replica {
             Lifecycle::Running if !observed.held => VmState::Running,
@@ -143,6 +110,44 @@ impl ContainerDriver {
             _ => VmState::LaunchUnknown,
         };
         Ok(Observation::new(state, Some(self.generation)))
+    }
+
+    fn record_exits(
+        &self,
+        observed: impl IntoIterator<Item = (u16, u32)>,
+    ) -> canaveral_vm::Result<()> {
+        let mut known = self.exit.lock().map_err(|_| UNKNOWN)?;
+        let exit = NaturalExit::accumulate(*known, observed);
+        if exit != *known {
+            *known = exit;
+            if let Some(exit) = exit {
+                if let Err(error) = NaturalExit::persist(&self.exit_path, self.generation, exit) {
+                    tracing::warn!(condition = "host_executor_exit_evidence_unavailable", %error, "could not save natural exit before cleanup");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn fence_natural_end(&self) -> canaveral_vm::Result<()> {
+        let natural_end = self.exit.lock().map_err(|_| UNKNOWN)?.is_some();
+        let cutoff = if natural_end {
+            self.watchdog
+                .lock()
+                .map_err(|_| UNKNOWN)?
+                .as_ref()
+                .map(|guard| guard.fence_with_exit_cutoff())
+        } else {
+            None
+        };
+        self.fence();
+        if let Some(cutoff) = cutoff {
+            let mut runtime = self.runtime.lock().map_err(|_| UNKNOWN)?;
+            if let Ok(exits) = runtime.exits_before_fence(self.execution, &cutoff) {
+                self.record_exits(exits)?;
+            }
+        }
+        Ok(())
     }
 
     fn now(&self) -> canaveral_vm::Result<ContinuousInstant> {
@@ -359,7 +364,7 @@ impl Driver for Binding<'_> {
     }
     fn force_stop(&self, run: &RunRef) -> canaveral_vm::Result<StopOutcome> {
         self.exact(run)?;
-        self.0.fence();
+        self.0.fence_natural_end()?;
         let mut runtime = self.0.runtime.lock().map_err(|_| UNKNOWN)?;
         match runtime
             .stop(self.0.operation(3), &container_floors())

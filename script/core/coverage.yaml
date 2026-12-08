@@ -268,6 +268,20 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_after_lease_loss_retires_the_exact_permit_and_finishes
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_finishes_for_terminal_receipts_before_or_after_delete
   - capabilities:
+      - feature:remote-replica-exit-status-and-restart-policy
+      - feature:host-executor-natural-exit-recovery-across-member-exits
+      - container-operation:Runtime.exits_before_fence
+      - container-operation:StopWatchdog.fence_with_exit_cutoff
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_natural_exit_reoffers_only_after_policy_backoff
+          - canaverald-bin::node_enrolment::executor::recovery::tests::natural_exit_evidence_is_order_independent_across_supervisor_restart
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::containment_exit_is_excluded_by_membership_and_not_by_status_code]
+      - job: core/container-native
+        tests: [canaveral_container::native::cgroup::containment_requests_kill_even_when_freeze_fails]
+  - capabilities:
       - feature:host-executor-concurrent-project-workloads
       - feature:host-executor-probed-http-200-through-project-dns
       - feature:host-executor-probe-withdrawal-without-restart
