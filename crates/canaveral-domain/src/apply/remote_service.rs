@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 const ADMISSION_SECONDS: u64 = 5;
 const ADMISSION_NANOS: u64 = ADMISSION_SECONDS * 1_000_000_000;
@@ -103,6 +104,7 @@ fn choose(
     if let Some(reason) = volume_block {
         return Ok(blocked(reason));
     }
+    let held = replicas_by_node(reader, object, value, replica)?;
     let mut candidates = Vec::new();
     let mut after = None;
     loop {
@@ -134,16 +136,47 @@ fn choose(
                 continue;
             }
             let ledger = mutation::node_ledger(reader, node.id)?;
-            candidates.push(scheduler::explain_node(
-                &request,
-                PlacementNode {
-                    node: &node,
-                    ledger: &ledger,
-                },
+            candidates.push((
+                scheduler::explain_node(
+                    &request,
+                    PlacementNode {
+                        node: &node,
+                        ledger: &ledger,
+                    },
+                ),
+                held.get(&node.id).copied().unwrap_or(0),
             ));
         }
     }
-    Ok(scheduler::summarize(candidates.into_iter()))
+    Ok(scheduler::summarize_spread(candidates.into_iter()))
+}
+
+/// Count the service's other replica slots that hold a committed assignment
+/// on each node. A slot counts from the commit of its reservation (admitted)
+/// through running, retiring and cleanup until its release prunes the
+/// assignment, whatever generation reserved it. Slots of a scale-down that
+/// have not been released yet count too. The slot being placed never counts.
+/// Everything read here is committed state, so every control node and every
+/// replay of `Reserve` derives the same counts.
+fn replicas_by_node(
+    reader: &impl Reader,
+    object: Object,
+    value: &PermanentResource,
+    replica: u16,
+) -> StorageResult<BTreeMap<Uuid, u16>> {
+    let span = permanent::retiring_replica(reader, object, value)?
+        .map_or(value.spec.replica_count(), |last| last + 1);
+    let mut held = BTreeMap::new();
+    for other in (0..span).filter(|other| *other != replica) {
+        match reader.get(&RecordKey::AssignmentNode(permanent_assignment(
+            object, other,
+        )))? {
+            Some(Record::AssignmentNode(node)) => *held.entry(node).or_default() += 1,
+            None => {}
+            _ => return Err(StoreError::Corrupt),
+        }
+    }
+    Ok(held)
 }
 
 struct VolumesPlacement {

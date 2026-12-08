@@ -33,8 +33,19 @@ fn fixture_with_service() -> (MemoryTransaction, Object, Actor, PermanentSpec) {
 fn fixture_with_restart_policy(
     restart_policy: Option<RestartPolicy>,
 ) -> (MemoryTransaction, Object, Actor, PermanentSpec) {
+    fixture_with_hosts(&[HOST, SECOND], 2, restart_policy)
+}
+
+fn fixture_with_hosts(
+    hosts: &[NodeActor],
+    replicas: u16,
+    restart_policy: Option<RestartPolicy>,
+) -> (MemoryTransaction, Object, Actor, PermanentSpec) {
     let (mut tx, _, owner, project) = fixture_with_project();
-    for host in [HOST, SECOND] {
+    for &host in hosts {
+        if mutation::current_node(&tx, host).is_err() {
+            put_node(&mut tx, node(host, false));
+        }
         let mut node = fixture_node(&tx, host);
         node.cluster.roles.host.insert(HostRole::Container);
         node.cluster.tenancy = NodeTenancy::Dedicated {
@@ -50,10 +61,11 @@ fn fixture_with_restart_policy(
     }
     let object = object(project, PermanentKind::Service, 1_401);
     let mut desired = spec(PermanentKind::Service, 16);
-    if let (Some(policy), PermanentConfig::Service(service)) =
-        (restart_policy, &mut desired.workload)
-    {
-        service.containers[0].restart_policy = policy;
+    if let PermanentConfig::Service(service) = &mut desired.workload {
+        service.replicas = replicas;
+        if let Some(policy) = restart_policy {
+            service.containers[0].restart_policy = policy;
+        }
     }
     resource_reply(run(
         &mut tx,
@@ -120,6 +132,25 @@ fn placement(tx: &MemoryTransaction, object: Object, replica: u16) -> View {
 }
 
 fn place_replica(tx: &mut MemoryTransaction, object: Object, replica: u16) -> NodeActor {
+    let node = reserve_replica(tx, object, replica);
+    assert!(matches!(
+        remote(
+            tx,
+            CONTROL,
+            RemotePlacement::Offer {
+                object,
+                replica,
+                generation: 1,
+                node,
+            }
+        ),
+        Applied::PermanentPermit(_)
+    ));
+    node
+}
+
+/// Commit the reservation only: the replica is admitted, not yet offered.
+fn reserve_replica(tx: &mut MemoryTransaction, object: Object, replica: u16) -> NodeActor {
     let View::ServicePlacement {
         decision:
             PlacementDecision::Place {
@@ -146,19 +177,6 @@ fn place_replica(tx: &mut MemoryTransaction, object: Object, replica: u16) -> No
             }
         ),
         Applied::Resource(Resource::Node(_))
-    ));
-    assert!(matches!(
-        remote(
-            tx,
-            CONTROL,
-            RemotePlacement::Offer {
-                object,
-                replica,
-                generation: 1,
-                node,
-            }
-        ),
-        Applied::PermanentPermit(_)
     ));
     node
 }
@@ -248,12 +266,12 @@ fn pin_precedes_every_permit_and_resolution_failure_holds() {
     );
 
     assert_eq!(place_replica(&mut tx, object, 0), HOST);
-    assert_eq!(place_replica(&mut tx, object, 1), HOST);
+    assert_eq!(place_replica(&mut tx, object, 1), SECOND);
     let (first, next) = dispatch(&tx, HOST, None);
-    let (second, _) = dispatch(&tx, HOST, next);
+    assert!(dispatch(&tx, HOST, next).0.is_none());
+    let (second, _) = dispatch(&tx, SECOND, None);
     assert_eq!(first.unwrap().images, images());
     assert_eq!(second.unwrap().images, images());
-    assert!(dispatch(&tx, SECOND, None).0.is_none());
     assert!(matches!(
         read_resource(&tx, owner, object),
         Ok(View::Resource(_))
@@ -329,6 +347,273 @@ fn only_current_committed_qualified_host_is_chosen() {
     let later = maintenance::clock(&tx).unwrap().at + 5;
     maintenance::advance(&mut tx, later).unwrap();
     assert_eq!(winner(&tx), None);
+}
+
+/// Container hosts, each attested to `CONTROL`, and a service whose images are
+/// pinned, so placement depends only on eligibility, capacity and spreading.
+fn spread_fixture(hosts: &[NodeActor], replicas: u16) -> (MemoryTransaction, Object) {
+    let (mut tx, object, _, _) = fixture_with_hosts(hosts, replicas, None);
+    for &host in hosts {
+        attest(&mut tx, host);
+    }
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    ));
+    (tx, object)
+}
+
+fn chosen(tx: &MemoryTransaction, object: Object, replica: u16) -> Option<NodeActor> {
+    match placement(tx, object, replica) {
+        View::ServicePlacement {
+            decision: PlacementDecision::Place { node, .. },
+            ..
+        } => Some(node),
+        _ => None,
+    }
+}
+
+fn assigned(tx: &MemoryTransaction, object: Object, replica: u16) -> Option<Uuid> {
+    match tx
+        .get(&RecordKey::AssignmentNode(permanent_assignment(
+            object, replica,
+        )))
+        .unwrap()
+    {
+        Some(Record::AssignmentNode(node)) => Some(node),
+        None => None,
+        other => panic!("unexpected assignment record {other:?}"),
+    }
+}
+
+#[test]
+fn three_replicas_spread_over_three_hosts() {
+    let (mut tx, object) = spread_fixture(&[HOST, SECOND, THIRD], 3);
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    assert_eq!(place_replica(&mut tx, object, 1), SECOND);
+    assert_eq!(place_replica(&mut tx, object, 2), THIRD);
+
+    // The rule depends on what each host holds, not on the slot number.
+    let (mut tx, object) = spread_fixture(&[HOST, SECOND, THIRD], 3);
+    assert_eq!(place_replica(&mut tx, object, 2), HOST);
+    assert_eq!(place_replica(&mut tx, object, 0), SECOND);
+    assert_eq!(place_replica(&mut tx, object, 1), THIRD);
+}
+
+#[test]
+fn three_replicas_on_two_hosts_land_two_and_one() {
+    let (mut tx, object) = spread_fixture(&[HOST, SECOND], 3);
+    // An admitted replica (reservation committed, no permit yet) counts the
+    // same as one that has been offered to its host.
+    assert_eq!(reserve_replica(&mut tx, object, 0), HOST);
+    assert_eq!(chosen(&tx, object, 1), Some(SECOND));
+    // A slot never counts against itself, so re-reading the admitted slot
+    // still names the host it holds.
+    assert_eq!(chosen(&tx, object, 0), Some(HOST));
+    assert_eq!(place_replica(&mut tx, object, 1), SECOND);
+    // With fewer eligible hosts than replicas, hosts are shared, starting
+    // again from the existing order.
+    assert_eq!(place_replica(&mut tx, object, 2), HOST);
+    let layout: Vec<_> = (0..3)
+        .map(|replica| assigned(&tx, object, replica))
+        .collect();
+    assert_eq!(
+        layout,
+        [Some(HOST.node_id), Some(SECOND.node_id), Some(HOST.node_id)]
+    );
+}
+
+#[test]
+fn spreading_never_chooses_an_ineligible_host() {
+    let (mut tx, object) = spread_fixture(&[HOST, SECOND], 2);
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    let second = fixture_node(&tx, SECOND);
+    assert_eq!(chosen(&tx, object, 1), Some(SECOND));
+    let variants: [fn(&mut Node); 10] = [
+        // Tenancy.
+        |node| node.cluster.tenancy = NodeTenancy::Shared,
+        |node| {
+            node.cluster.tenancy = NodeTenancy::Dedicated {
+                organisation_id: id(4_040),
+            }
+        },
+        // Capacity budget: none at all, then one millicore short of a replica.
+        |node| node.cluster.budgets.permanent = Resources::default(),
+        |node| node.cluster.budgets.permanent = amounts([31, 320, 420, 510]),
+        // Gates: the mesh admission no longer matches, holds, removal, role.
+        |node| node.cluster.identity.revision += 1,
+        |node| node.cluster.placement.draining = true,
+        |node| node.cluster.placement.fenced = true,
+        |node| node.cluster.state = NodeState::Removed,
+        |node| {
+            node.cluster.roles.host.remove(&HostRole::Container);
+        },
+        |node| node.inventory.architecture = "x86_64".into(),
+    ];
+    for variant in variants {
+        let mut node = second.clone();
+        variant(&mut node);
+        put_node(&mut tx, node);
+        assert_eq!(chosen(&tx, object, 1), Some(HOST));
+    }
+    put_node(&mut tx, second);
+    assert_eq!(chosen(&tx, object, 1), Some(SECOND));
+}
+
+fn spread_replay() -> (MemoryTransaction, Object) {
+    let (mut tx, object) = spread_fixture(&[HOST, SECOND, THIRD], 5);
+    for replica in [3, 0, 4, 1, 2] {
+        place_replica(&mut tx, object, replica);
+    }
+    (tx, object)
+}
+
+#[test]
+fn spread_placement_is_a_pure_function_of_committed_state() {
+    // Replaying the same committed commands gives the same placement and the
+    // same capacity ledgers.
+    let (first, object) = spread_replay();
+    let (second, _) = spread_replay();
+    let layout = |tx: &MemoryTransaction| -> Vec<_> {
+        (0..5)
+            .map(|replica| assigned(tx, object, replica))
+            .collect()
+    };
+    assert_eq!(
+        layout(&first),
+        [
+            Some(SECOND.node_id),
+            Some(HOST.node_id),
+            Some(SECOND.node_id),
+            Some(HOST.node_id),
+            Some(THIRD.node_id),
+        ]
+    );
+    assert_eq!(layout(&first), layout(&second));
+    for host in [HOST, SECOND, THIRD] {
+        assert_eq!(
+            mutation::node_ledger(&first, host.node_id).unwrap(),
+            mutation::node_ledger(&second, host.node_id).unwrap()
+        );
+    }
+
+    // `Reserve` derives the choice again from committed state when it applies.
+    // A controller that read before another replica committed cannot place
+    // on the host that now holds it, even with that host's current revision.
+    let (mut tx, object) = spread_fixture(&[HOST, SECOND], 2);
+    assert_eq!(chosen(&tx, object, 1), Some(HOST));
+    assert_eq!(reserve_replica(&mut tx, object, 0), HOST);
+    assert_eq!(chosen(&tx, object, 1), chosen(&tx, object, 1));
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::Reserve {
+                object,
+                replica: 1,
+                generation: 1,
+                node: HOST,
+                ledger_revision: revision,
+            }
+        ),
+        Applied::Rejected(ErrorCode::NoEligibleNode)
+    );
+    assert_eq!(assigned(&tx, object, 1), None);
+    assert_eq!(reserve_replica(&mut tx, object, 1), SECOND);
+}
+
+#[test]
+fn replacement_after_host_loss_prefers_a_host_without_a_replica() {
+    let (mut tx, object) = spread_fixture(&[HOST, SECOND, THIRD], 2);
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    assert_eq!(place_replica(&mut tx, object, 1), SECOND);
+    // Losing SECOND: the committed fence releases its reservations.
+    fence(&mut tx, 2, SECOND);
+    assert_eq!(assigned(&tx, object, 1), None);
+    // HOST comes first in the existing order but already runs replica 0.
+    assert_eq!(chosen(&tx, object, 1), Some(THIRD));
+    assert_eq!(reserve_replica(&mut tx, object, 1), THIRD);
+    // The surviving replica is never moved to rebalance.
+    assert_eq!(assigned(&tx, object, 0), Some(HOST.node_id));
+}
+
+fn fence(tx: &mut MemoryTransaction, seq: u64, node: NodeActor) {
+    let revision = mutation::node_ledger(tx, node.node_id).unwrap().revision;
+    assert!(matches!(
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                seq,
+                None,
+                Mutation::SetPlacementHold {
+                    node,
+                    expected_revision: revision,
+                    hold: PlacementHold {
+                        fenced: true,
+                        draining: false,
+                    },
+                },
+            ),
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+}
+
+#[test]
+fn a_retiring_replica_counts_until_its_release() {
+    let (mut tx, object, owner, _) = fixture_with_hosts(&[HOST, SECOND, THIRD], 2, None);
+    for host in [HOST, SECOND, THIRD] {
+        attest(&mut tx, host);
+    }
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    ));
+    assert_eq!(reserve_replica(&mut tx, object, 0), HOST);
+    assert_eq!(reserve_replica(&mut tx, object, 1), SECOND);
+    let version = permanent::row(&tx, object).ok().unwrap().version;
+    let scaled = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            3,
+            Some(version),
+            patch_spec(
+                object,
+                serde_json::json!({"workload":{"config":{"replicas":1}}}),
+            ),
+        ),
+    ));
+    assert_eq!(
+        permanent::retiring_replica(&tx, object, &scaled).unwrap(),
+        Some(1)
+    );
+    fence(&mut tx, 4, HOST);
+    assert_eq!(assigned(&tx, object, 0), None);
+    // Replica 1 is retiring but still holds SECOND.
+    assert_eq!(chosen(&tx, object, 0), Some(THIRD));
+    assert!(matches!(
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::Release { object, replica: 1 }
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+    assert_eq!(assigned(&tx, object, 1), None);
+    assert_eq!(chosen(&tx, object, 0), Some(SECOND));
 }
 
 #[test]

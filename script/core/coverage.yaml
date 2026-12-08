@@ -88,6 +88,20 @@ coverage:
           - canaverald-bin::remote_placement::tests::visits_highest_retiring_slot_before_desired_replicas
           - canaverald-bin::node_enrolment::executor::tests::executor_observes_exact_durable_work_without_launching
   - capabilities:
+      - feature:service-replica-spreading
+      - feature:service-replica-replacement-spreads
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::scheduler::tests::spread_count_orders_only_placeable_candidates
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::three_replicas_spread_over_three_hosts
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::three_replicas_on_two_hosts_land_two_and_one
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::spreading_never_chooses_an_ineligible_host
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::spread_placement_is_a_pure_function_of_committed_state
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::replacement_after_host_loss_prefers_a_host_without_a_replica
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_retiring_replica_counts_until_its_release
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::pin_precedes_every_permit_and_resolution_failure_holds
+  - capabilities:
       - feature:container-launch-store-format-fence
     checks:
       - job: core/foundation
