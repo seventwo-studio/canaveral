@@ -1230,6 +1230,7 @@ fn samples() -> Golden {
             ]
             .into_iter()
             .collect(),
+            replica_steps: Vec::new(),
         }))
     });
     let resources = [

@@ -102,6 +102,28 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_retiring_replica_counts_until_its_release
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::pin_precedes_every_permit_and_resolution_failure_holds
   - capabilities:
+      - feature:service-placement-status
+      - feature:service-placement-blocked-reasons
+      - feature:service-placement-status-tenant-isolation
+      - feature:service-resolver-pending-removed
+      - state:PermanentConditionType.PlacementBlocked
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::placement_status_names_the_host_and_clears_once_placed
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::every_placement_block_reason_is_reachable_and_shown
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::the_shown_reason_is_the_furthest_progress_and_other_tenants_stay_hidden
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::placement_status_is_a_pure_function_of_committed_state
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::resolver_pending_is_gone_from_new_and_stored_services
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_lifecycle_matrix_uses_real_apply_and_observation_authority
+          - command_roundtrip::command_roundtrip
+          - http::service_read_shows_derived_placement_steps_to_project_readers
+          - http::permanent_cli_and_project_watch_use_the_same_resource_versions
+          - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
+          - contract_lint::placement_block_reasons_and_steps_match_contract
+          - contract_lint::permanent_condition_types_match_contract
+          - canaverald-bin::cli::permanent::tests::service_show_prints_each_replica_placement_step_and_reason
+  - capabilities:
       - feature:container-launch-store-format-fence
     checks:
       - job: core/foundation

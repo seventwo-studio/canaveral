@@ -351,7 +351,7 @@ fn reservation_for_permit(
 
 fn conditions(value: &PermanentResource) -> Vec<PermanentCondition> {
     use PermanentConditionType::*;
-    let mut result = BTreeSet::from([ReferenceUnresolved]);
+    let mut result = BTreeSet::new();
     if matches!(value.spec.workload, PermanentConfig::Route(_)) {
         result.insert(PublicationPending);
     }
@@ -1403,6 +1403,16 @@ fn is_run_condition(condition: &PermanentCondition) -> bool {
     .any(|hold| condition.reason == hold.reason())
 }
 
+/// Drop conditions that no code sets any more from a stored record that
+/// predates their removal. `resolver_pending` was always present and said
+/// nothing; image pins are committed by digest.
+pub(super) fn strip_retired_conditions(value: &mut PermanentResource) {
+    value.conditions.retain(|condition| {
+        !(condition.kind == PermanentConditionType::ReferenceUnresolved
+            && condition.reason == "resolver_pending")
+    });
+}
+
 pub(super) fn publish(
     plan: &mut Plan,
     object: Object,
@@ -1419,13 +1429,8 @@ pub(super) fn publish(
                 "no_executor" | "remote_executor_refused"
             )
     }));
-    if projected
-        .iter()
-        .any(|condition| condition.reason == "registry_resolution_unconfirmed")
-    {
-        projected.retain(|condition| condition.reason != "resolver_pending");
-    }
     value.conditions = projected;
+    value.replica_steps.clear();
     let list_key = RecordKey::Subject(Subject::Object(obj(
         Collection::PermanentLive {
             project: value.project,
@@ -1548,6 +1553,7 @@ pub(super) fn prepare(
                 drift: None,
                 observed: Vec::new(),
                 conditions: Vec::new(),
+                replica_steps: Vec::new(),
             },
         )?;
         redact_write(&mut plan, identity);

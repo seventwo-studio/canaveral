@@ -1,4 +1,5 @@
 use super::*;
+use crate::apply::remote_service::{host_verdict, Gate, HostVerdict};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 const HOST_KEY: &str = "fixture-host-spki";
@@ -2526,4 +2527,558 @@ fn remote_scale_down_releases_only_after_cleanup_and_finishes_deletion() {
             );
         }
     }
+}
+
+fn status_fixture(hosts: &[NodeActor], replicas: u16) -> (MemoryTransaction, Object, Actor) {
+    let (mut tx, object, owner, _) = fixture_with_hosts(hosts, replicas, None);
+    for &host in hosts {
+        attest(&mut tx, host);
+    }
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    ));
+    (tx, object, owner)
+}
+
+fn shown(tx: &MemoryTransaction, owner: Actor, object: Object) -> PermanentResource {
+    let View::Resource(Resource::Permanent(value)) =
+        read_as(tx, owner, QueryKind::Get(Subject::Object(object))).unwrap()
+    else {
+        panic!("not a permanent resource");
+    };
+    *value
+}
+
+fn steps(tx: &MemoryTransaction, owner: Actor, object: Object) -> Vec<RemotePlacementStep> {
+    let value = shown(tx, owner, object);
+    assert!(value
+        .replica_steps
+        .iter()
+        .map(|step| step.replica)
+        .eq(0..value.spec.replica_count()));
+    value
+        .replica_steps
+        .iter()
+        .map(|step| step.remote_placement)
+        .collect()
+}
+
+fn blocked_condition(value: &PermanentResource) -> Option<(String, Option<String>)> {
+    let mut found = value
+        .conditions
+        .iter()
+        .filter(|condition| condition.kind == PermanentConditionType::PlacementBlocked);
+    let first = found
+        .next()
+        .map(|condition| (condition.reason.clone(), condition.message.clone()));
+    assert!(found.next().is_none(), "one placement_blocked condition");
+    first
+}
+
+fn blocked(reason: PlacementBlockReason) -> RemotePlacementStep {
+    RemotePlacementStep::Blocked { reason }
+}
+
+const PENDING: RemotePlacementStep = RemotePlacementStep::Pending;
+
+fn placed(node: NodeActor) -> RemotePlacementStep {
+    RemotePlacementStep::Placed {
+        node_id: node.node_id,
+    }
+}
+
+#[test]
+fn placement_status_names_the_host_and_clears_once_placed() {
+    let (mut tx, object, owner) = status_fixture(&[HOST, SECOND], 2);
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(blocked_condition(&shown(&tx, owner, object)), None);
+    // With both slots blocked, the one condition names the lowest slot.
+    let originals = [HOST, SECOND].map(|host| fixture_node(&tx, host));
+    for original in &originals {
+        let mut node = original.clone();
+        node.cluster.placement.draining = true;
+        put_node(&mut tx, node);
+    }
+    let draining = blocked(PlacementBlockReason::HostDraining);
+    assert_eq!(steps(&tx, owner, object), [draining, draining]);
+    assert_eq!(
+        blocked_condition(&shown(&tx, owner, object)),
+        Some(("host_draining".into(), Some("Replica 0".into())))
+    );
+    for original in originals {
+        put_node(&mut tx, original);
+    }
+    assert_eq!(reserve_replica(&mut tx, object, 0), HOST);
+    assert_eq!(steps(&tx, owner, object), [placed(HOST), PENDING]);
+
+    // SECOND has no budget and HOST's budget holds replica 0 exactly.
+    let second = fixture_node(&tx, SECOND);
+    let mut empty = second.clone();
+    empty.cluster.budgets.permanent = Resources::default();
+    put_node(&mut tx, empty);
+    let mut host = fixture_node(&tx, HOST);
+    host.cluster.budgets.permanent = amounts([32, 320, 420, 510]);
+    put_node(&mut tx, host);
+    let value = shown(&tx, owner, object);
+    assert_eq!(
+        steps(&tx, owner, object),
+        [
+            placed(HOST),
+            blocked(PlacementBlockReason::InsufficientBudget)
+        ]
+    );
+    assert_eq!(
+        blocked_condition(&value),
+        Some(("insufficient_budget".into(), Some("Replica 1".into())))
+    );
+    // The status is derived on read: the stored record carries none of it.
+    let stored = permanent::row(&tx, object).ok().unwrap();
+    assert!(stored.replica_steps.is_empty());
+    assert_eq!(blocked_condition(&stored), None);
+    assert_eq!(stored.version, value.version);
+    // Publishing never stores the derived status, even if handed it.
+    let mut plan = Plan::new(Applied::Empty);
+    permanent::publish(&mut plan, object, value.clone())
+        .ok()
+        .unwrap();
+    let Applied::Resource(Resource::Permanent(published)) = plan.outcome else {
+        panic!("no published resource");
+    };
+    assert!(published.replica_steps.is_empty());
+    assert_eq!(blocked_condition(&published), None);
+
+    put_node(&mut tx, second);
+    assert_eq!(steps(&tx, owner, object), [placed(HOST), PENDING]);
+    assert_eq!(blocked_condition(&shown(&tx, owner, object)), None);
+    assert_eq!(reserve_replica(&mut tx, object, 1), SECOND);
+    assert_eq!(steps(&tx, owner, object), [placed(HOST), placed(SECOND)]);
+
+    // A new generation: reservations of the previous one are being replaced,
+    // and a new slot waits for the new generation's image pins.
+    let PermanentConfig::Service(mut service) = value.spec.workload.clone() else {
+        unreachable!();
+    };
+    service.containers[0].command = Some(vec!["/bin/true".into()]);
+    let edited = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            3,
+            Some(value.version),
+            patch_spec(
+                object,
+                serde_json::json!({"workload":{"config":{
+                    "replicas":3,
+                    "containers":service.containers,
+                }}}),
+            ),
+        ),
+    ));
+    assert_eq!(edited.generation, 2);
+    assert!(edited.replica_steps.is_empty());
+    assert_eq!(
+        steps(&tx, owner, object),
+        [
+            PENDING,
+            PENDING,
+            blocked(PlacementBlockReason::ImagesUnresolved)
+        ]
+    );
+}
+
+#[test]
+fn every_placement_block_reason_is_reachable_and_shown() {
+    use PlacementBlockReason::*;
+    let (mut tx, object, owner) = status_fixture(&[HOST], 1);
+    let shows = |tx: &MemoryTransaction, reason: PlacementBlockReason| {
+        assert_eq!(steps(tx, owner, object), [blocked(reason)], "{reason:?}");
+        assert_eq!(
+            blocked_condition(&shown(tx, owner, object)),
+            Some((reason.reason().into(), Some("Replica 0".into())))
+        );
+    };
+    let mut reached = BTreeSet::new();
+    let host = fixture_node(&tx, HOST);
+    assert_eq!(steps(&tx, owner, object), [PENDING]);
+    type Variant = (PlacementBlockReason, fn(&mut Node));
+    let variants: [Variant; 12] = [
+        (NoEligibleHost, |node| {
+            node.cluster.tenancy = NodeTenancy::Dedicated {
+                organisation_id: id(4_040),
+            }
+        }),
+        (TenancyNotDedicated, |node| {
+            node.cluster.tenancy = NodeTenancy::Shared
+        }),
+        (PlatformUnsupported, |node| {
+            node.inventory.platform = HostPlatform::Macos
+        }),
+        (RoleMissing, |node| {
+            node.cluster.roles.host.remove(&HostRole::Container);
+        }),
+        (HostJoining, |node| node.cluster.state = NodeState::Joining),
+        (HostRemoved, |node| node.cluster.state = NodeState::Removed),
+        (HostFenced, |node| node.cluster.placement.fenced = true),
+        (HostDraining, |node| node.cluster.placement.draining = true),
+        (HostNotEnrolled, |node| {
+            node.cluster.identity.enrolment_public_key = None
+        }),
+        (MeshAdmissionMissing, |node| {
+            node.cluster.identity.revision += 1
+        }),
+        (ArchitectureMismatch, |node| {
+            node.inventory.architecture = "x86_64".into()
+        }),
+        (InsufficientBudget, |node| {
+            node.cluster.budgets.permanent = Resources::default()
+        }),
+    ];
+    for (reason, variant) in variants {
+        let mut node = host.clone();
+        variant(&mut node);
+        put_node(&mut tx, node);
+        shows(&tx, reason);
+        reached.insert(reason);
+    }
+    // A slot that control will not place now stays pending even when no
+    // host could take it: a suppressed restart, then failover protection.
+    let mut full = host.clone();
+    full.cluster.budgets.permanent = Resources::default();
+    put_node(&mut tx, full);
+    shows(&tx, InsufficientBudget);
+    for (key, record) in [
+        (
+            RecordKey::PermanentRestart(object, 0),
+            Record::PermanentRestart(PermanentRestart {
+                generation: 1,
+                retry_at: None,
+            }),
+        ),
+        (
+            RecordKey::PermanentProtection(object),
+            Record::PermanentProtection(PermanentProtection::FailoverProtected),
+        ),
+    ] {
+        tx.put(key.clone(), record).unwrap();
+        assert_eq!(steps(&tx, owner, object), [PENDING]);
+        assert_eq!(blocked_condition(&shown(&tx, owner, object)), None);
+        tx.put(key, Record::Pruned).unwrap();
+        shows(&tx, InsufficientBudget);
+    }
+    put_node(&mut tx, host.clone());
+    assert_eq!(steps(&tx, owner, object), [PENDING]);
+
+    // An unexpired ephemeral preemption hold keeps the host for its trigger.
+    let scope = object.collection.project().unwrap();
+    let hold = serde_json::from_value(serde_json::json!({
+        "trigger": EphemeralPreemption::HigherPriority {
+            project: scope,
+            request_id: id(4_041),
+        },
+        "expires_at": maintenance::clock(&tx).unwrap().at + 100,
+        "deadline_key": object,
+        "victims": [],
+    }))
+    .unwrap();
+    tx.put(
+        RecordKey::EphemeralHold(HOST.node_id),
+        Record::EphemeralHold(hold),
+    )
+    .unwrap();
+    shows(&tx, CapacityHeld);
+    reached.insert(CapacityHeld);
+    tx.put(RecordKey::EphemeralHold(HOST.node_id), Record::Pruned)
+        .unwrap();
+    assert_eq!(steps(&tx, owner, object), [PENDING]);
+
+    // A volume on another host: the only qualified host is the wrong one.
+    let value = permanent::row(&tx, object).ok().unwrap();
+    let clock = maintenance::clock(&tx).unwrap().at;
+    let verdict = |required| {
+        host_verdict(
+            &tx,
+            &host,
+            &value,
+            permanent_assignment(object, 0),
+            required,
+            clock,
+            Gate::Committed,
+        )
+        .ok()
+        .unwrap()
+    };
+    assert!(matches!(verdict(None), HostVerdict::Candidate(_)));
+    assert_eq!(
+        verdict(Some(SECOND)),
+        HostVerdict::Refused(VolumeHostMismatch)
+    );
+    reached.insert(VolumeHostMismatch);
+
+    // A volume that cannot be attached blocks the replica before any host.
+    let mut stored = value.clone();
+    if let PermanentConfig::Service(service) = &mut stored.spec.workload {
+        service.containers[0].volumes = vec![VolumeRef { id: id(4_042) }];
+    }
+    put_resource(
+        &mut tx,
+        Subject::Object(object),
+        Resource::Permanent(Box::new(stored)),
+    );
+    shows(&tx, VolumeUnavailable);
+    reached.insert(VolumeUnavailable);
+    put_resource(
+        &mut tx,
+        Subject::Object(object),
+        Resource::Permanent(Box::new(value)),
+    );
+    assert_eq!(steps(&tx, owner, object), [PENDING]);
+
+    // Project policy without registry images, then images not yet pinned.
+    let policy_scope = EphemeralScope::Project { project: scope };
+    let allowed = ephemeral::policy(&tx, policy_scope).ok().unwrap();
+    let mut denied = allowed.clone();
+    denied.image_sources.remove(&ImageSource::Registry);
+    tx.put(
+        RecordKey::EphemeralPolicy(policy_scope),
+        Record::EphemeralPolicy(denied),
+    )
+    .unwrap();
+    shows(&tx, ImageSourceNotAllowed);
+    reached.insert(ImageSourceNotAllowed);
+    // Policy is the cause when the pins are missing too.
+    let pins = tx
+        .get(&RecordKey::PinnedServiceImages(object))
+        .unwrap()
+        .unwrap();
+    tx.put(RecordKey::PinnedServiceImages(object), Record::Pruned)
+        .unwrap();
+    shows(&tx, ImageSourceNotAllowed);
+    tx.put(RecordKey::PinnedServiceImages(object), pins)
+        .unwrap();
+    tx.put(
+        RecordKey::EphemeralPolicy(policy_scope),
+        Record::EphemeralPolicy(allowed),
+    )
+    .unwrap();
+    tx.put(RecordKey::PinnedServiceImages(object), Record::Pruned)
+        .unwrap();
+    shows(&tx, ImagesUnresolved);
+    reached.insert(ImagesUnresolved);
+
+    // Expiry of the committed admission also closes the gate.
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    ));
+    assert_eq!(steps(&tx, owner, object), [PENDING]);
+    let later = maintenance::clock(&tx).unwrap().at + 5;
+    maintenance::advance(&mut tx, later).unwrap();
+    shows(&tx, MeshAdmissionMissing);
+
+    assert_eq!(reached, PlacementBlockReason::ALL.into_iter().collect());
+    for reason in PlacementBlockReason::ALL {
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            serde_json::json!(reason.reason())
+        );
+    }
+}
+
+#[test]
+fn the_shown_reason_is_the_furthest_progress_and_other_tenants_stay_hidden() {
+    use PlacementBlockReason::*;
+    let (mut tx, object, owner) = status_fixture(&[HOST, SECOND], 1);
+    let host = fixture_node(&tx, HOST);
+    let second = fixture_node(&tx, SECOND);
+    let set = |tx: &mut MemoryTransaction, base: &Node, change: fn(&mut Node)| {
+        let mut node = base.clone();
+        change(&mut node);
+        put_node(tx, node);
+    };
+    let draining: fn(&mut Node) = |node| node.cluster.placement.draining = true;
+    let no_budget: fn(&mut Node) = |node| node.cluster.budgets.permanent = Resources::default();
+    let no_role: fn(&mut Node) = |node| {
+        node.cluster.roles.host.remove(&HostRole::Container);
+    };
+    // Whichever host refuses with the further reason, that reason is shown.
+    for (first, other) in [(draining, no_budget), (no_budget, draining)] {
+        set(&mut tx, &host, first);
+        set(&mut tx, &second, other);
+        assert_eq!(steps(&tx, owner, object), [blocked(InsufficientBudget)]);
+    }
+    for (first, other) in [(draining, no_role), (no_role, draining)] {
+        set(&mut tx, &host, first);
+        set(&mut tx, &second, other);
+        assert_eq!(steps(&tx, owner, object), [blocked(HostDraining)]);
+    }
+    // One qualified host is enough for the slot to be pending.
+    set(&mut tx, &host, draining);
+    put_node(&mut tx, second.clone());
+    assert_eq!(steps(&tx, owner, object), [PENDING]);
+
+    // A host dedicated to another organisation is invisible whatever its
+    // state, budget or role: the status is the one with no such host.
+    set(&mut tx, &host, no_budget);
+    let foreign: [fn(&mut Node); 4] = [
+        |node| {
+            node.cluster.tenancy = NodeTenancy::Dedicated {
+                organisation_id: id(4_040),
+            }
+        },
+        |node| {
+            node.cluster.tenancy = NodeTenancy::Dedicated {
+                organisation_id: id(4_040),
+            };
+            node.cluster.budgets.permanent = Resources::default();
+        },
+        |node| {
+            node.cluster.tenancy = NodeTenancy::Dedicated {
+                organisation_id: id(4_040),
+            };
+            node.cluster.placement.fenced = true;
+        },
+        |node| {
+            node.cluster.tenancy = NodeTenancy::Dedicated {
+                organisation_id: id(4_040),
+            };
+            node.cluster.roles.host.clear();
+        },
+    ];
+    let mut views = Vec::new();
+    for change in foreign {
+        set(&mut tx, &second, change);
+        let mut value = shown(&tx, owner, object);
+        value.version = 0;
+        views.push(value);
+    }
+    assert!(views.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(
+        views[0].replica_steps[0].remote_placement,
+        blocked(InsufficientBudget)
+    );
+    // With no host of its own, the service sees only that none is eligible.
+    set(&mut tx, &host, foreign[0]);
+    assert_eq!(steps(&tx, owner, object), [blocked(NoEligibleHost)]);
+}
+
+fn status_replay() -> (MemoryTransaction, Object, Actor) {
+    let (mut tx, object, owner) = status_fixture(&[HOST, SECOND, THIRD], 3);
+    reserve_replica(&mut tx, object, 1);
+    let mut third = fixture_node(&tx, THIRD);
+    third.cluster.placement.draining = true;
+    put_node(&mut tx, third);
+    for host in [HOST, SECOND] {
+        let mut node = fixture_node(&tx, host);
+        node.cluster.budgets.permanent = amounts([32, 320, 420, 510]);
+        put_node(&mut tx, node);
+    }
+    reserve_replica(&mut tx, object, 0);
+    (tx, object, owner)
+}
+
+#[test]
+fn placement_status_is_a_pure_function_of_committed_state() {
+    let (mut tx, object, owner) = status_replay();
+    let (other, _, _) = status_replay();
+    let view = shown(&tx, owner, object);
+    assert_eq!(view, shown(&other, owner, object));
+    assert_eq!(view, shown(&tx, owner, object));
+    assert_eq!(
+        view.replica_steps
+            .iter()
+            .map(|step| step.remote_placement)
+            .collect::<Vec<_>>(),
+        [
+            placed(SECOND),
+            placed(HOST),
+            blocked(PlacementBlockReason::InsufficientBudget)
+        ]
+    );
+    // Retrying a refused proposal commits nothing and changes nothing.
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    for _ in 0..3 {
+        assert_eq!(
+            remote(
+                &mut tx,
+                CONTROL,
+                RemotePlacement::Reserve {
+                    object,
+                    replica: 2,
+                    generation: 1,
+                    node: HOST,
+                    ledger_revision: revision,
+                }
+            ),
+            Applied::Rejected(ErrorCode::NoEligibleNode)
+        );
+        assert_eq!(shown(&tx, owner, object), view);
+    }
+}
+
+#[test]
+fn resolver_pending_is_gone_from_new_and_stored_services() {
+    let (mut tx, object, owner) = status_fixture(&[HOST], 1);
+    let created = permanent::row(&tx, object).ok().unwrap();
+    assert!(!created
+        .conditions
+        .iter()
+        .any(|condition| condition.reason == "resolver_pending"));
+    // A record stored before the removal still carries it until rewritten.
+    let mut old = created.clone();
+    old.conditions.insert(
+        0,
+        PermanentCondition {
+            reason: "resolver_pending".into(),
+            ..PermanentConditionType::ReferenceUnresolved.condition()
+        },
+    );
+    for subject in [
+        Subject::Object(object),
+        Subject::Object(obj(
+            Collection::PermanentLive {
+                project: created.project,
+                resource_kind: PermanentKind::Service,
+            },
+            object.id,
+        )),
+    ] {
+        put_resource(&mut tx, subject, Resource::Permanent(Box::new(old.clone())));
+    }
+    let read = shown(&tx, owner, object);
+    assert_eq!(read.conditions, created.conditions);
+    let View::Page(page) = read_as(
+        &tx,
+        owner,
+        QueryKind::List {
+            collection: object.collection,
+            after: None,
+            limit: 10,
+        },
+    )
+    .unwrap() else {
+        panic!("no page");
+    };
+    let [Resource::Permanent(listed)] = page.items.as_slice() else {
+        panic!("one service");
+    };
+    assert_eq!(listed.conditions, created.conditions);
+    assert!(listed.replica_steps.is_empty());
+    // Image resolution failure still names its own reason.
+    assert_eq!(
+        PermanentConditionType::ReferenceUnresolved
+            .condition()
+            .reason,
+        "registry_resolution_unconfirmed"
+    );
 }

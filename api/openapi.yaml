@@ -4169,6 +4169,55 @@ components:
       enum: [ desired, deleting ]
     PermanentReplicaState:
       enum: [ starting, ready, not_ready, stopped, uncertain ]
+    PlacementBlockReason:
+      description: Why no host can take a service replica. See docs/core/containers.md.
+      enum:
+        [
+          no_eligible_host,
+          tenancy_not_dedicated,
+          platform_unsupported,
+          role_missing,
+          host_joining,
+          host_removed,
+          host_fenced,
+          host_draining,
+          host_not_enrolled,
+          mesh_admission_missing,
+          volume_host_mismatch,
+          capacity_held,
+          architecture_mismatch,
+          insufficient_budget,
+          image_source_not_allowed,
+          images_unresolved,
+          volume_unavailable
+        ]
+    RemotePlacementStep:
+      description: Derived from committed state when the service is read.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [ state ]
+          properties:
+            state: { const: pending }
+        - type: object
+          additionalProperties: false
+          required: [ state, nodeId ]
+          properties:
+            state: { const: placed }
+            nodeId: { $ref: "#/components/schemas/Id" }
+        - type: object
+          additionalProperties: false
+          required: [ state, reason ]
+          properties:
+            state: { const: blocked }
+            reason: { $ref: "#/components/schemas/PlacementBlockReason" }
+    ServiceReplicaSteps:
+      type: object
+      additionalProperties: false
+      required: [ replica, remotePlacement ]
+      properties:
+        replica: { type: integer, minimum: 0, maximum: 31 }
+        remotePlacement: { $ref: "#/components/schemas/RemotePlacementStep" }
     VolumeBytes:
       type: integer
       minimum: 4096
@@ -4288,7 +4337,8 @@ components:
           host_uncertain,
           management_drift,
           deletion_pending,
-          scaling_down
+          scaling_down,
+          placement_blocked
         ]
     PermanentCondition:
       type: object
@@ -4437,6 +4487,12 @@ components:
           minItems: 0
           maxItems: 7
           uniqueItems: true
+        replicaSteps:
+          description: Present on a single service read while the service is desired. Absent from pages, watch events and write responses.
+          type: array
+          items: { $ref: "#/components/schemas/ServiceReplicaSteps" }
+          minItems: 1
+          maxItems: 32
     ServicePage:
       type: object
       required: [ items, nextCursor, watchCursor ]

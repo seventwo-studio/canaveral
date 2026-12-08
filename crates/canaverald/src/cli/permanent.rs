@@ -357,6 +357,57 @@ mod tests {
     }
 
     #[test]
+    fn service_show_prints_each_replica_placement_step_and_reason() {
+        let reference = json!({"id":Uuid::from_u128(2)});
+        let mut shown = response_fixture(json!({"kind":"service","config":{
+            "architecture":"aarch64","replicas":3,"containers":[{"name":"web","image":reference,
+            "resources":canaveral_domain::Resources::default(),"ports":[],"healthCheck":null,
+            "restartPolicy":"on_failure","volumes":[],"secrets":[]}]}}));
+        let node = Uuid::from_u128(7);
+        shown["replicaSteps"] = json!([
+            {"replica":0,"remotePlacement":{"state":"placed","nodeId":node}},
+            {"replica":1,"remotePlacement":{"state":"blocked","reason":"insufficient_budget"}},
+            {"replica":2,"remotePlacement":{"state":"pending"}},
+        ]);
+        shown["conditions"] = json!([{"type":"placement_blocked",
+            "reason":"insufficient_budget","message":"Replica 1"}]);
+        // `service show` prints the validated response as it came.
+        assert!(validate_response(&shown, Kind::Service, false).is_ok());
+        let parsed: canaveral_domain::PermanentResource =
+            serde_json::from_value(shown.clone()).unwrap();
+        use canaveral_domain::{PlacementBlockReason, RemotePlacementStep::*};
+        assert_eq!(
+            parsed
+                .replica_steps
+                .iter()
+                .map(|step| (step.replica, step.remote_placement))
+                .collect::<Vec<_>>(),
+            [
+                (0, Placed { node_id: node }),
+                (
+                    1,
+                    Blocked {
+                        reason: PlacementBlockReason::InsufficientBudget
+                    }
+                ),
+                (2, Pending),
+            ]
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), shown);
+        for bad in [
+            json!({"state":"blocked","reason":"no_such_reason"}),
+            json!({"state":"placed"}),
+        ] {
+            let mut wrong = shown.clone();
+            wrong["replicaSteps"][1]["remotePlacement"] = bad;
+            assert!(matches!(
+                validate_response(&wrong, Kind::Service, false),
+                Err(Failure::Network)
+            ));
+        }
+    }
+
+    #[test]
     fn all_permanent_cli_responses_accept_additive_fields_at_each_level() {
         let reference = json!({"id":Uuid::from_u128(2)});
         let service = json!({"kind":"service","config":{"architecture":"aarch64","replicas":1,

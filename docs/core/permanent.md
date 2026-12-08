@@ -150,7 +150,8 @@ The reconciliation package must expose a current-grant check for the node
 to use, including after a delayed reply or restart.
 
 Stack apply and export reuse this API. File format, transfer and prune
-semantics, automatic spread and rolling updates remain open. No default
+semantics and rolling updates remain open. Service replicas spread across
+eligible hosts ([replica placement](containers.md#replica-placement)). No default
 failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
@@ -464,9 +465,11 @@ registry access must also be allowed by the effective project policy. This
 path uses anonymous reads of public repositories. A missing binding or
 uncertain resolution leaves `registry_resolution_unconfirmed` and issues
 no permit. Later replicas of the same generation reuse the committed pins.
-The generic `resolver_pending` condition can remain visible after image
-descriptors are committed. Check node usage for a reservation and the
-selected host's executor journal for launch refusals.
+A service read shows each replica's placement step and any
+`placement_blocked` reason ([placement status](containers.md#placement-status)).
+Check the selected host's executor journal for launch refusals. The
+always-present `resolver_pending` condition is gone; reads drop it from
+records stored before its removal.
 
 The operator `GET /api/v1/placement` endpoint explains the supplied capacity
 request. `workloadKind=isolated_service` asks for a VM-backed runtime and
