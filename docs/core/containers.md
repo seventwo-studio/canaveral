@@ -314,6 +314,67 @@ resolves only for clients on a host that runs a replica of that service, and
 then only to the replicas on that host; cross-host resolution is not built.
 A client on a host without a replica cannot reach the service by name.
 
+### Placement status
+
+A single service read (`GET` on the service, `cnv permanent ... service show`) carries
+`replicaSteps`: one entry per desired replica slot with its
+`remotePlacement` step. Control computes it from committed state when the
+service is read and never stores it, so every control node at the same
+committed index returns the same status, a replay returns it again and a
+refused proposal or a retry changes nothing. Pages, watch events and write
+responses carry the stored record without it.
+
+| `state` | Meaning |
+| --- | --- |
+| `pending` | Not yet decided. A host qualifies and control has not reserved it, or the slot is not control's to place now: it still holds a reservation of an older generation, its restart policy has suppressed a replacement, or it has failover protection. |
+| `placed` | The slot holds a reservation for the current generation on `nodeId`. |
+| `blocked` | Committed state leaves no host for the slot; `reason` says why. |
+
+While a slot is blocked the service also has one `placement_blocked`
+condition with the lowest blocked slot's reason and the message
+`Replica N`. It disappears when no slot is blocked. Reasons are public
+vocabulary:
+
+| `reason` | Cause |
+| --- | --- |
+| `image_source_not_allowed` | Project policy does not allow registry images. |
+| `images_unresolved` | The current generation's images are not pinned yet. |
+| `volume_unavailable` | An attached volume is not ready or is held by another writer. |
+| `no_eligible_host` | No host dedicated to the organisation, and no shared container host, exists. |
+| `tenancy_not_dedicated` | A container host is shared, not dedicated to the organisation. |
+| `platform_unsupported` | The host is not Linux. |
+| `role_missing` | The host does not offer the container role. |
+| `host_joining` | The host has not finished joining. |
+| `host_removed` | The host is removed. |
+| `host_fenced` | The host is fenced. |
+| `host_draining` | The host is draining. |
+| `host_not_enrolled` | The host has no enrolment key. |
+| `mesh_admission_missing` | No unexpired committed mesh admission for the host's current incarnation and identity. |
+| `volume_host_mismatch` | The slot's volume lives on another host. |
+| `capacity_held` | An ephemeral preemption hold reserves the host for another request. |
+| `architecture_mismatch` | The host's architecture differs from the service's. |
+| `insufficient_budget` | The host's permanent budget or capacity cannot hold the replica. |
+
+The first three apply to the whole service and are checked first, in that
+order. The rest come from judging each host. When hosts refuse for
+different reasons, the status shows the one furthest down this table,
+whatever the hosts' order; one host that can take the replica makes the
+slot `pending`. No reason names a host.
+
+A host dedicated to another organisation contributes nothing, whatever its
+state, budget or role, so the status is the same as if it did not exist.
+A shared host reports only `tenancy_not_dedicated`, and only when it
+offers the container role. The other reasons come from hosts dedicated to
+the service's organisation, so `insufficient_budget` can reflect use by
+another project of the same organisation. Readers are the project's
+owners, members and viewers and project keys with project read; other
+organisations get the same answer as for a missing service.
+
+The controller also requires that it observed the host's mesh admission
+within five seconds on its own boot clock. That observation is not
+committed, so the status cannot see it: a slot can show `pending` while
+the controller still waits for a fresh admission.
+
 ## Enrolled Linux host supervisor
 
 Direct execution uses an enrolled Linux node with the container role and
