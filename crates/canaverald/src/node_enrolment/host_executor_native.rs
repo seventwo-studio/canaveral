@@ -17,15 +17,22 @@ const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
 /// cannot pass it.
 const STEADY_SECONDS: u64 = 45;
 
-/// A second resolver of the client's name, run from the client's network
-/// namespace with nsenter, that prints every lookup with its time, outcome
-/// and response code to the log. Task output is not collected, so this is
-/// how a failed run shows when and how project DNS stopped answering. It is
-/// killed on drop, before the namespace has to go.
+/// A resolver of one name, run from a member's network namespace with
+/// nsenter, that prints every lookup with its time, outcome and response
+/// code, to the log or to `output`. Task output is not collected, so this is
+/// how a run shows when and how project DNS stopped answering. It is killed
+/// on drop, before the namespace has to go.
 struct DnsWatch(std::process::Child);
 
 impl DnsWatch {
-    fn start(root: &Path, private: &Path, name: &str) -> Option<Self> {
+    fn start(
+        root: &Path,
+        private: &Path,
+        name: &str,
+        label: &str,
+        seconds: u64,
+        output: Option<&Path>,
+    ) -> Option<Self> {
         let (namespace, resolver) = (private.join("netns"), private.join("resolv.conf"));
         if !namespace.exists() || !resolver.exists() {
             return None;
@@ -33,10 +40,14 @@ impl DnsWatch {
         let child = std::process::Command::new("nsenter")
             .arg(format!("--net={}", namespace.display()))
             .arg(root.join("host-http"))
-            .args(["watch", name, &(STEADY_SECONDS + 30).to_string()])
+            .args(["watch", name, &seconds.to_string()])
             .arg(resolver)
+            .arg(label)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
+            .stderr(output.map_or_else(std::process::Stdio::inherit, |path| {
+                std::fs::File::create(path).unwrap().into()
+            }))
             .spawn()
             .unwrap();
         Some(Self(child))
@@ -48,6 +59,50 @@ impl Drop for DnsWatch {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// The server's own name, looked up from its namespace through the client's
+/// life and cleanup. The resolver answered every lookup, never with
+/// NXDOMAIN, always with one address when it named one, and the lookups
+/// went on past the client's cleanup. SERVFAIL is allowed: the server is
+/// deliberately unready for a while after it serves its one GET. Before
+/// member-level fences, the client's cleanup fence silenced the whole
+/// project for 0.85 to 2 s.
+fn check_server_dns(log: &str, client_ended: std::time::SystemTime, pruned: std::time::SystemTime) {
+    let seconds = |at: std::time::SystemTime| {
+        at.duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    };
+    let (mut addresses, mut after, mut last) = (std::collections::BTreeSet::new(), 0, 0.0_f64);
+    for line in log.lines() {
+        println!("{line}");
+        // server-dns <seconds> #<n> <outcome> rcode=<r> address=<a> took_ms=<t>
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        assert!(fields.len() == 7 && fields[0] == "server-dns", "{line}");
+        let at: f64 = fields[1].parse().unwrap();
+        assert_ne!(
+            fields[3], "silent",
+            "project DNS went silent for the server during the client's life or cleanup: {line}"
+        );
+        assert_ne!(
+            fields[4], "rcode=3",
+            "NXDOMAIN for the server's name: {line}"
+        );
+        if fields[3] == "ok" {
+            addresses.insert(fields[5].to_owned());
+        }
+        if at >= seconds(client_ended) {
+            after += 1;
+        }
+        last = last.max(at);
+    }
+    assert_eq!(addresses.len(), 1, "the server resolved to {addresses:?}");
+    assert!(after >= 8, "only {after} lookups after the client ended");
+    assert!(
+        last >= seconds(pruned),
+        "the watcher stopped before the client's cleanup finished"
+    );
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -905,6 +960,20 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let server_permit = dispatch.work.permit.id;
     let mut server_renewals_at_client_start = 0;
     let mut dns_watch = None;
+    // A second watcher resolves the server's own name from the server's
+    // namespace through the client's whole life and cleanup. An operation
+    // or a fence for the client takes only the client out of project DNS,
+    // so the resolver must never go silent for the server.
+    let server_dns = local.path().join("server-dns.log");
+    let server_watch = DnsWatch::start(
+        &root,
+        namespace_pin.parent().unwrap(),
+        &format!("svc-{}.cnv", object.id),
+        "server-dns",
+        STEADY_SECONDS + 300,
+        Some(&server_dns),
+    )
+    .expect("the server's namespace and resolver are pinned");
     // Control, its clock and the member loop share this test's one runtime
     // thread. Record when that thread stalls, since every endpoint read and
     // renewal waits on it.
@@ -980,6 +1049,9 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                     &root,
                     &local.path().join("queue").join(generation.to_string()),
                     &format!("svc-{}.cnv", object.id),
+                    "client-dns",
+                    STEADY_SECONDS + 30,
+                    None,
                 );
             }
             if let Some(progress) = client_terminal.get() {
@@ -1028,6 +1100,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await
     .expect("second attached workload did not commit an exit after verifying HTTP 200");
+    let client_ended = std::time::SystemTime::now();
     drop(dns_watch);
     stall_watch.abort();
     println!("attached client received HTTP 200 and verified hello-canaveral");
@@ -1080,6 +1153,15 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     if let Some(generation) = client_generation {
         assert!(!queue_path.join(generation.to_string()).exists());
     }
+    let pruned = std::time::SystemTime::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop(server_watch);
+    check_server_dns(
+        &std::fs::read_to_string(&server_dns).unwrap(),
+        client_ended,
+        pruned,
+    );
+    println!("project DNS answered the server throughout the client's life and cleanup");
     tokio::time::timeout(Duration::from_secs(45), async {
         let mut withdrew = false;
         loop {

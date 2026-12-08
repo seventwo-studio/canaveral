@@ -830,6 +830,14 @@ the executor logs each endpoint read, each local probe result, each
 SERVFAIL and each gap in DNS polling. DNS is polled on its own thread from
 the published network view, so a project attachment renewal holding the
 network controller no longer opens such a gap.
+A third resolver runs from the server's namespace for the client's whole life
+and cleanup and logs to a file the fixture reads. Every one of its lookups
+must get a reply, never NXDOMAIN, and at most one address, and the lookups
+must continue until the client's execution is pruned. SERVFAIL is allowed,
+because the server is deliberately unready for a while after its one GET.
+The client's attach, fence and detach are member-level, so they never
+silence the server; before that change, the client's cleanup fence silenced
+the whole project for 0.85 to 2 s.
 
 The executor's helper threads (endpoint reads, project DNS, fence-floor
 reads, renewals and retirement reads) are plain OS threads with no ambient

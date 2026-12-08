@@ -5343,6 +5343,17 @@ coverage:
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]
   - capabilities:
+      - feature:project-dns-member-level-fences-and-operations
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::member_fences_and_operations_silence_only_their_member
+          - canaveral_network::tests::the_resolver_view_answers_nothing_without_authority
+          - canaveral_network::tests::completed_fence_republishes_the_view_for_other_projects
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
+  - capabilities:
       - feature:project-dns-answers-from-published-view-during-network-operations
     checks:
       - job: core/project-network
