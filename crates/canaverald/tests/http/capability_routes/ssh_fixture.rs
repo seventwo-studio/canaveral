@@ -59,6 +59,7 @@ pub(super) struct Counts {
     pub signal: AtomicUsize,
     pub commits: AtomicUsize,
     pub auth: AtomicUsize,
+    pub flooded: AtomicUsize,
     pub reverse: Mutex<Vec<(&'static str, String)>>,
     pub windows: Mutex<Vec<(u32, u32)>>,
     pub entered: tokio::sync::Notify,
@@ -321,6 +322,11 @@ impl server::Handler for Handler {
         } else if line.contains("/bin/yes") || line.ends_with("'/dev/zero'") {
             session.data(channel, vec![b'X'; 192 * 1024])?;
             self.waiting.insert(channel);
+        } else if line.ends_with("'/dev/urandom'") {
+            tokio::spawn(flood(session.handle(), channel, self.counts.clone()));
+            self.waiting.insert(channel);
+        } else if line.ends_with("'/dev/random'") {
+            tokio::spawn(stream_then_exit(session.handle(), channel));
         } else {
             self.waiting.insert(channel);
         }
@@ -409,6 +415,30 @@ impl server::Handler for Handler {
         self.files.spawn(sftp_server::run(connection, fs));
         Ok(())
     }
+}
+
+/// Send output until the channel closes, so a reader that stops reading
+/// falls behind and stalls.
+async fn flood(handle: server::Handle, channel: ChannelId, counts: Arc<Counts>) {
+    const CHUNK: usize = 32 * 1024;
+    while handle.data(channel, vec![b'Z'; CHUNK]).await.is_ok() {
+        counts.flooded.fetch_add(CHUNK, Ordering::SeqCst);
+        counts.entered.notify_one();
+    }
+}
+
+/// Bytes the fixture's `/dev/random` command writes before it exits.
+pub(super) const STREAMED: usize = 1024 * 1024;
+
+/// Write `STREAMED` bytes as the server's window allows, then exit and close.
+async fn stream_then_exit(handle: server::Handle, channel: ChannelId) {
+    for _ in 0..STREAMED / (32 * 1024) {
+        if handle.data(channel, vec![b'B'; 32 * 1024]).await.is_err() {
+            return;
+        }
+    }
+    let _ = handle.exit_status_request(channel, 0).await;
+    let _ = handle.close(channel).await;
 }
 
 /// RFC 4254 lets output follow an exit report. Send it, and then close, when

@@ -22,7 +22,8 @@ pub use capability_host::{
     LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence, LifecycleStatus,
     NetworkEvent, NetworkHandle, NetworkOperation, ProviderBindings, RfbEndpoint, RfbProvider,
     RfbSocket, SshBinding, SshCredential, SshEndpoint, SshHostKey, SshKey, SshProjectSecret,
-    SshProvider, SshSecretResolver, SshSocket, SshUnresolved, TargetAdvertisement, TargetConnector,
+    SshProvider, SshSecretResolver, SshSocket, SshTransports, SshUnresolved, TargetAdvertisement,
+    TargetConnector,
 };
 pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;

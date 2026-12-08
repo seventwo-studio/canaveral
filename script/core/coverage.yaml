@@ -1493,7 +1493,7 @@ coverage:
       - job: core/foundation
         tests:
           - http::capability_routes::ssh::ssh_cancel_after_an_exit_status_keeps_trailing_output
-          - http::capability_routes::ssh::ssh_evicted_cancelled_command_closes_its_channel
+          - http::capability_routes::ssh::ssh_acknowledged_cancel_closes_its_channel_and_transport
           - canaverald::capability_host::ssh::process::tests::only_an_acknowledged_signal_cancel_discards_later_output
           - http::capability_routes::ssh::ssh_passes_the_shared_process_checks
           - http::capability_routes::ssh::ssh_passes_the_shared_file_checks
@@ -1506,6 +1506,34 @@ coverage:
         tests:
           - canaverald::capability_host::ssh::transport::tests::the_client_never_rekeys_on_time_and_keeps_the_byte_limits
           - http::capability_routes::ssh::ssh_rekey_closes_the_unverified_transport
+  - capabilities:
+      - feature:ssh-per-job-transport-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_stalled_reader_blocks_only_its_own_job
+          - http::capability_routes::ssh::ssh_failed_handshake_affects_only_its_own_job
+          - http::capability_routes::ssh::ssh_rekey_closes_the_unverified_transport
+          - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
+  - capabilities:
+      - feature:ssh-transport-bounds-refuse-without-queueing
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_transport_bound_refuses_instead_of_queueing
+          - canaverald::capability_host::ssh::transport::tests::each_bound_refuses_its_extra_transport_without_waiting
+  - capabilities:
+      - feature:ssh-job-transport-closed-on-every-exit
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_acknowledged_cancel_closes_its_channel_and_transport
+          - http::capability_routes::ssh::ssh_refuses_every_channel_the_server_opens_toward_the_node
+          - http::capability_routes::ssh::ssh_process_timeout_without_an_exit_report_is_unknown
+          - http::capability_routes::ssh::ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin
+          - http::capability_routes::ssh::ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel
+          - http::capability_routes::ssh::ssh_output_flood_is_bounded_and_lease_end_closes_the_transport
+          - canaverald::capability_host::ssh::transport::tests::a_panicking_job_task_closes_its_transport_and_returns_its_permits
   - capabilities:
       - feature:ssh-liveness-probe-bounded
     checks:

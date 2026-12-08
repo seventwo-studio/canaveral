@@ -1,7 +1,7 @@
 use super::{
     pending::Pending,
     process::{acknowledge, close_channel},
-    transport::{deadline, Connection},
+    transport::{deadline, Connection, Dialer},
     CapabilityResult,
 };
 use canaveral_capability::{
@@ -59,9 +59,18 @@ pub(super) struct Files {
 }
 
 impl Files {
-    async fn remote(&mut self, connection: &Connection) -> CapabilityResult<&Sftp> {
+    /// The file session holds its own transport. One that has closed is
+    /// replaced on the next call; the call that saw it close already failed.
+    async fn remote(&mut self, dialer: &Dialer) -> CapabilityResult<&Sftp> {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|sftp| sftp.connection.handle.is_closed())
+        {
+            self.session = None;
+        }
         if self.session.is_none() {
-            self.session = Some(Sftp::open(connection).await?);
+            self.session = Some(Sftp::open(dialer).await?);
         }
         self.session.as_ref().ok_or(ErrorCode::Internal)
     }
@@ -75,7 +84,7 @@ impl Files {
 
     pub async fn invoke(
         &mut self,
-        connection: &Connection,
+        dialer: &Dialer,
         request: Request,
         limits: &Limits,
         pending: &Arc<Pending<1>>,
@@ -83,20 +92,12 @@ impl Files {
         let reply = match request.operation {
             Operation::FilesList => {
                 let args = request.args().map_err(super::contract_error)?;
-                Reply::from_result(Ok(self
-                    .remote(connection)
-                    .await?
-                    .list(args, limits)
-                    .await?))
+                Reply::from_result(Ok(self.remote(dialer).await?.list(args, limits).await?))
             }
             Operation::FilesStat => {
                 let args: canaveral_capability::Path =
                     request.args().map_err(super::contract_error)?;
-                let attrs = self
-                    .remote(connection)
-                    .await?
-                    .lookup(&args.path, false)
-                    .await?;
+                let attrs = self.remote(dialer).await?.lookup(&args.path, false).await?;
                 let name = args
                     .path
                     .rsplit('/')
@@ -110,7 +111,7 @@ impl Files {
                 if args.limit == 0 || args.limit > limits.chunk_bytes {
                     return Err(ErrorCode::CapabilityLimitExceeded);
                 }
-                let sftp = self.remote(connection).await?;
+                let sftp = self.remote(dialer).await?;
                 let handle = sftp.open_read(&args.path).await?;
                 let read = sftp
                     .read(&handle, args.offset, args.limit, limits.file_bytes)
@@ -121,7 +122,7 @@ impl Files {
             Operation::FilesWrite => {
                 let args: Write = request.args().map_err(super::contract_error)?;
                 pending.check()?;
-                self.remote(connection)
+                self.remote(dialer)
                     .await?
                     .write(
                         &args.path,
@@ -139,7 +140,7 @@ impl Files {
                 pending.check()?;
                 let args: canaveral_capability::Path =
                     request.args().map_err(super::contract_error)?;
-                let sftp = self.remote(connection).await?;
+                let sftp = self.remote(dialer).await?;
                 let attrs = sftp.lookup(&args.path, false).await?;
                 if attrs.is_dir() {
                     checked(sftp.raw.rmdir(args.path)).await?;
@@ -150,8 +151,8 @@ impl Files {
                 }
                 Reply::from_result(Ok(Empty {}))
             }
-            Operation::FilesUpload => self.upload(connection, request, limits, pending).await?,
-            Operation::FilesDownload => self.download(connection, request, limits).await?,
+            Operation::FilesUpload => self.upload(dialer, request, limits, pending).await?,
+            Operation::FilesDownload => self.download(dialer, request, limits).await?,
             _ => return Err(ErrorCode::CapabilityUnsupported),
         };
         Ok(reply)
@@ -159,7 +160,7 @@ impl Files {
 
     async fn upload(
         &mut self,
-        connection: &Connection,
+        dialer: &Dialer,
         request: Request,
         limits: &Limits,
         pending: &Arc<Pending<1>>,
@@ -174,7 +175,7 @@ impl Files {
                 check_mode(intent.mode)?;
                 let verifier = Verifier::new(intent.manifest.clone(), limits.transfer_bytes)
                     .map_err(super::contract_error)?;
-                self.remote(connection)
+                self.remote(dialer)
                     .await?
                     .destination(&intent.path, intent.replace)
                     .await?;
@@ -216,7 +217,7 @@ impl Files {
                     .ok_or(ErrorCode::CapabilityNotFound)?;
                 upload.verifier.finish().map_err(super::contract_error)?;
                 let intent = &upload.intent;
-                self.remote(connection)
+                self.remote(dialer)
                     .await?
                     .write(
                         &intent.path,
@@ -240,7 +241,7 @@ impl Files {
 
     async fn download(
         &mut self,
-        connection: &Connection,
+        dialer: &Dialer,
         request: Request,
         limits: &Limits,
     ) -> CapabilityResult<Reply> {
@@ -248,7 +249,7 @@ impl Files {
         match args {
             Download::Open(args) => {
                 self.admit(limits)?;
-                let sftp = self.remote(connection).await?;
+                let sftp = self.remote(dialer).await?;
                 let handle = sftp.open_read(&args.path).await?;
                 let max = limits.transfer_bytes;
                 let data = sftp.snapshot(&handle, max).await;
@@ -299,10 +300,13 @@ fn mutation(request: &Request) -> CapabilityResult<u64> {
 struct Sftp {
     raw: RawSftpSession,
     atomic_replace: bool,
+    // Declared last so the SFTP session drops before its transport.
+    connection: Connection,
 }
 
 impl Sftp {
-    async fn open(connection: &Connection) -> CapabilityResult<Self> {
+    async fn open(dialer: &Dialer) -> CapabilityResult<Self> {
+        let connection = dialer.connect().await?;
         let mut channel = connection.channel().await?;
         let accepted = async {
             deadline(channel.request_subsystem(true, "sftp"))
@@ -315,6 +319,7 @@ impl Sftp {
             Ok(true) => {}
             result => {
                 close_channel(&channel).await?;
+                connection.close().await;
                 return Err(result.err().unwrap_or(ErrorCode::CapabilityUnsupported));
             }
         }
@@ -337,6 +342,7 @@ impl Sftp {
                 .extensions
                 .get("posix-rename@openssh.com")
                 .is_some_and(|version| version == "1"),
+            connection,
         })
     }
 

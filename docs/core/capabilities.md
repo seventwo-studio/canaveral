@@ -674,12 +674,14 @@ AES-GCM, and no compression. The library exposes the server key only during
 the initial exchange, so any key re-exchange retires the transport. The node
 never rekeys on elapsed time. It keeps the AES-GCM limit of 1 GiB in each
 direction, and reaching it retires the transport as a server-initiated
-rekey does. Reopen the capability channel to authenticate against the
-existing pin. A command running when its transport retires has no exit
+rekey does. Only the job on that transport is affected; the next job opens
+a fresh transport that authenticates against the existing pin. A command
+running when its transport retires has no exit
 report. It becomes unknown, and its pending record holds new commands for
 the rest of that execution. Each such retirement logs the operator warning
-`ssh_transport_retired_at_rekey` with the lease and execution IDs. Long,
-high-volume command or terminal streams should expect it after 1 GiB. SSH messages
+`ssh_transport_retired_at_rekey` with the lease and execution IDs. A single
+long, high-volume command or terminal stream should expect it after 1 GiB
+on its transport. SSH messages
 advertise a 32 KiB maximum channel packet and window, with a four-message
 channel queue. The library bounds identification lines at 255 bytes and
 accepts at most 20 preceding lines. It rejects transport packet lengths above
@@ -693,6 +695,25 @@ socket, as administratively prohibited before a channel exists. The library
 refuses unknown channel types. A refusal leaves the transport and its
 running commands intact.
 
+Each command, terminal and file session opens its own SSH transport. The
+node attaches through the endpoint, checks the host key against the pin,
+resolves the credential and authenticates for every job, and closes the
+transport when the job ends: on exit, an acknowledged cancel, its deadline,
+eviction, the end of its capability channel, or a failure of the task that
+reads it. A command whose output nobody reads pauses only its own transport,
+so other jobs on the same target keep running. The cost is one attachment,
+key exchange and authentication per job, and a project secret is resolved
+for each one. Handshakes on one target run one at a time, so a slow
+handshake delays other calls on that target but not on others. A failed
+handshake fails only the job that needed it. A target holds at most five
+transports: two commands, two terminals and one file session. A node holds
+at most 64 across all targets, or the bound it passes to every provider in
+`SshTransports::new`. A job over either bound is refused at once with
+`limit_exceeded` and the operator warning `ssh_transport_limit_reached`,
+which names the bound, `target` or `node`, with the lease and execution
+IDs. Nothing queues. A closed file session transport is replaced on the
+next file call.
+
 Secret resolution, attachment, identification and key exchange, authentication,
 channel and session requests, and each SFTP request have five-second phase
 deadlines. The node probes each SSH transport with one ping at a time: ten seconds
@@ -700,25 +721,27 @@ after the last answer it sends a ping, and when no answer arrives within
 twenty seconds it closes the transport, so probes never queue behind a
 server that keeps sending but never answers. The inactivity timeout is five
 minutes. The node rechecks
-the lease before dispatch and drops the transport on lease end, revocation
-or Lifecycle transition. The SSH service and the supervisor remain responsible
+the lease before dispatch and drops every transport on lease end,
+revocation or Lifecycle transition. The SSH service and the supervisor remain responsible
 for reaping remote processes that survive a channel close.
 
 Commands and Terminal require a POSIX login shell and pass literal arguments.
 The adapter quotes the arguments and supplies only `TERM`, `LANG`, `LC_ALL`,
 and `LC_CTYPE` from the caller's environment. There are two command and two
 PTY slots. Stdout, stderr and PTY replay are bounded to 128 KiB each.
-A full command buffer pauses SSH reads until inspect advances its cursor.
+A full command buffer pauses reads on that command's own transport until
+inspect advances its cursor.
 Finished jobs retain their slot until both output cursors acknowledge their
 bytes. Cancellation preserves buffered output and can discard further
 remote output to read a pending exit report. Its reply requires an SSH exit
 status or signal. An already received report survives a missing close
 packet. A close or deadline without an exit report yields an unknown outcome.
-A cancel acknowledged by a termination signal reports `cancelled` at once
-and discards output that arrives later. A cancel that finds an exit status
+A cancel acknowledged by a termination signal reports `cancelled` at once,
+discards output that arrives later and closes the command's channel and
+transport. A cancel that finds an exit status
 returns at once, but the command stays running until its channel closes,
 because SSH can deliver output after the exit status. Evicting or dropping
-a command closes its channel.
+a command closes its channel and transport.
 
 The SSH adapter runs the shared contract checks the agent runs for
 unsupported operations, processes, files, output backpressure and process

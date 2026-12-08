@@ -1,6 +1,6 @@
 use super::{
     pending::{Attempt, Pending},
-    transport::{deadline, Connection},
+    transport::{deadline, Connection, Dialer},
     CapabilityResult, MAX_SSH_JOBS,
 };
 use canaveral_capability::{
@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::Notify, task::JoinHandle, time::Instant};
+use tokio::{sync::Notify, time::Instant};
 
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -169,25 +169,16 @@ pub(super) struct Job {
     writer: Arc<ChannelWriteHalf<client::Msg>>,
     status: Arc<Mutex<Status>>,
     completion: Arc<Notify>,
-    task: JoinHandle<()>,
     progress: Arc<Notify>,
+    stop: Arc<Notify>,
     view: View,
 }
 
 impl Drop for Job {
+    /// A job evicted or dropped while its channel is open still owns a
+    /// transport. Its pump closes the channel and the transport.
     fn drop(&mut self) {
-        let open = !self.task.is_finished();
-        self.task.abort();
-        // A job evicted or dropped before its channel closed still owns a
-        // server channel. Dropping the halves sends nothing, so close it.
-        if open {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let writer = self.writer.clone();
-                runtime.spawn(async move {
-                    let _ = deadline(writer.close()).await;
-                });
-            }
-        }
+        self.stop.notify_one();
     }
 }
 
@@ -214,7 +205,7 @@ impl View {
 
 impl Job {
     pub async fn open(
-        connection: &Connection,
+        dialer: &Dialer,
         spec: Process,
         dimensions: Option<(u16, u16)>,
         limits: &Limits,
@@ -228,6 +219,7 @@ impl Job {
         if let Some((rows, cols)) = dimensions {
             window(rows, cols)?;
         }
+        let connection = dialer.connect().await?;
         let mut channel = connection.channel().await?;
         if let Some((rows, cols)) = dimensions {
             let accepted = async {
@@ -241,6 +233,7 @@ impl Job {
                 Ok(true) => {}
                 result => {
                     close_channel(&channel).await?;
+                    connection.close().await;
                     return Err(result.err().unwrap_or(ErrorCode::CapabilityUnsupported));
                 }
             }
@@ -252,6 +245,7 @@ impl Job {
             Ok(attempt) => attempt,
             Err(error) => {
                 close_channel(&channel).await?;
+                connection.close().await;
                 return Err(error);
             }
         };
@@ -267,6 +261,7 @@ impl Job {
                 attempt.settle()?;
             }
             close_channel(&channel).await?;
+            connection.close().await;
             return Err(ErrorCode::CapabilityPermissionDenied);
         }
         let (reader, writer) = channel.split();
@@ -274,18 +269,21 @@ impl Job {
         let status = Arc::new(Mutex::new(Status::default()));
         let completion = Arc::new(Notify::new());
         let progress = Arc::new(Notify::new());
+        let stop = Arc::new(Notify::new());
         let cap = if terminal {
             limits.terminal_replay_bytes
         } else {
             limits.process_output_bytes
         } as usize;
         let end = Instant::now() + Duration::from_millis(spec.timeout_ms.into());
-        let task = tokio::spawn(pump(
+        tokio::spawn(pump(
+            connection,
             reader,
             writer.clone(),
             status.clone(),
             completion.clone(),
             progress.clone(),
+            stop.clone(),
             attempt,
             cap,
             terminal,
@@ -295,8 +293,8 @@ impl Job {
             writer,
             status,
             completion,
-            task,
             progress,
+            stop,
             view: View {
                 last_progress: Instant::now(),
                 acknowledged: None,
@@ -486,12 +484,32 @@ async fn buffer(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How a job's channel stopped being read.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Ended {
+    /// The server closed the channel.
+    Closed,
+    /// A termination signal acknowledged a cancel; later output is discarded.
+    Cancelled,
+    /// The command's deadline passed.
+    Expired,
+    /// The job was evicted or its session dropped.
+    Stopped,
+}
+
+/// Read one job's channel on the job's own transport, then close both. The
+/// transport belongs to this task alone, so an unread buffer here pauses no
+/// other job, and the transport closes on every exit path: a normal close,
+/// cancel, deadline, eviction, or a panic that drops the task.
+#[allow(clippy::too_many_arguments)]
 async fn pump(
+    connection: Connection,
     mut reader: russh::ChannelReadHalf,
     writer: Arc<ChannelWriteHalf<client::Msg>>,
     status: Arc<Mutex<Status>>,
     completion: Arc<Notify>,
     progress: Arc<Notify>,
+    stop: Arc<Notify>,
     mut attempt: Option<Attempt<MAX_SSH_JOBS>>,
     cap: usize,
     terminal: bool,
@@ -513,31 +531,40 @@ async fn pump(
                 ChannelMsg::Close => break,
                 _ => continue,
             };
-            let Ok(mut state) = status.lock() else { return };
+            let Ok(mut state) = status.lock() else {
+                return Ended::Stopped;
+            };
             if state.exit.is_none() {
                 if let Some(attempt) = attempt.take() {
                     let _ = attempt.settle();
                 }
                 state.exit = Some(exit);
                 completion.notify_one();
+                if state.cancelled && matches!(exit, Exit::Signal) {
+                    return Ended::Cancelled;
+                }
             }
         }
+        Ended::Closed
     };
-    let expired = tokio::time::timeout_at(end, run).await.is_err();
-    let mut needs_cleanup = expired;
+    let ended = tokio::select! {
+        biased;
+        _ = stop.notified() => Ended::Stopped,
+        ran = tokio::time::timeout_at(end, run) => ran.unwrap_or(Ended::Expired),
+    };
     if let Ok(mut state) = status.lock() {
-        needs_cleanup |= state.exit.is_none();
         state.finish();
     }
     drop(attempt);
     completion.notify_one();
-    if needs_cleanup {
+    if ended != Ended::Closed {
         let unknown = status.lock().is_ok_and(|state| state.exit.is_none());
-        if unknown {
+        if unknown && ended == Ended::Expired {
             let _ = deadline(writer.signal(Sig::KILL)).await;
         }
         let _ = deadline(writer.close()).await;
     }
+    connection.close().await;
 }
 
 #[cfg(test)]

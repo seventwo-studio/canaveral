@@ -16,14 +16,17 @@ mod pending;
 mod process;
 mod transport;
 
-use transport::{Connection, Pin};
+use transport::{Dialer, Pin};
 pub use transport::{
     SshCredential, SshEndpoint, SshHostKey, SshKey, SshProjectSecret, SshSecretResolver, SshSocket,
+    SshTransports,
 };
 
 const MAX_SSH_TRANSFER_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SSH_TRANSFERS: u32 = 2;
 const MAX_SSH_JOBS: usize = 2;
+/// Two commands, two terminals and one file session, each on its own transport.
+const MAX_SSH_TARGET_TRANSPORTS: usize = 2 * MAX_SSH_JOBS + 1;
 
 const PROCESS_OPERATIONS: &[Operation] = &[
     Operation::CommandsRun,
@@ -71,7 +74,6 @@ pub enum SshUnresolved {
 
 struct Session {
     channel: Uuid,
-    connection: Connection,
     commands: BTreeMap<u64, process::Job>,
     terminals: BTreeMap<u64, process::Job>,
     files: files::Files,
@@ -79,9 +81,7 @@ struct Session {
 
 pub struct SshProvider {
     binding: SshBinding,
-    endpoint: Arc<dyn SshEndpoint>,
-    credential: SshCredential,
-    pin: Pin,
+    dialer: Dialer,
     pending_exec: Arc<pending::Pending<MAX_SSH_JOBS>>,
     pending_publish: Arc<pending::Pending<1>>,
     limits: Limits,
@@ -117,6 +117,7 @@ impl SshProvider {
         binding: SshBinding,
         endpoint: Arc<dyn SshEndpoint>,
         credential: SshCredential,
+        transports: SshTransports,
     ) -> io::Result<Arc<Self>> {
         if binding.execution.is_nil()
             || binding.account.is_empty()
@@ -136,11 +137,19 @@ impl SshProvider {
             binding.execution,
             rustix::fs::FlockOperation::NonBlockingLockShared,
         )?;
-        Ok(Arc::new(Self {
-            binding,
+        let dialer = Dialer {
             endpoint,
             credential,
             pin,
+            target: binding.target,
+            execution: binding.execution,
+            account: binding.account.clone(),
+            per_target: Arc::new(tokio::sync::Semaphore::new(MAX_SSH_TARGET_TRANSPORTS)),
+            node: transports,
+        };
+        Ok(Arc::new(Self {
+            binding,
+            dialer,
             pending_exec,
             pending_publish,
             limits: Limits {
@@ -253,7 +262,7 @@ impl SshProvider {
                 let id = mutation(&request)?;
                 let spec = request.args().map_err(contract_error)?;
                 let job = process::Job::open(
-                    &session.connection,
+                    &self.dialer,
                     spec,
                     None,
                     &self.limits,
@@ -292,7 +301,7 @@ impl SshProvider {
                 let args: canaveral_capability::TerminalOpen =
                     request.args().map_err(contract_error)?;
                 let job = process::Job::open(
-                    &session.connection,
+                    &self.dialer,
                     args.process,
                     Some((args.rows, args.cols)),
                     &self.limits,
@@ -349,12 +358,7 @@ impl SshProvider {
             _ => {
                 session
                     .files
-                    .invoke(
-                        &session.connection,
-                        request,
-                        &self.limits,
-                        &self.pending_publish,
-                    )
+                    .invoke(&self.dialer, request, &self.limits, &self.pending_publish)
                     .await?
             }
         };
@@ -393,27 +397,13 @@ impl HostCapabilityProvider for SshProvider {
                 return Err(ErrorCode::CapabilityUnsupported);
             }
             let mut slot = self.session.lock().await;
-            if slot.is_none() {
-                let key = self.credential.key(target).await?;
-                let connection = Connection::connect(
-                    &*self.endpoint,
-                    target,
-                    self.binding.execution,
-                    &self.pin,
-                    &self.binding.account,
-                    key,
-                )
-                .await?;
-                *slot = Some(Session {
-                    channel,
-                    connection,
-                    commands: BTreeMap::new(),
-                    terminals: BTreeMap::new(),
-                    files: files::Files::default(),
-                });
-            }
-            let session = slot.as_mut().ok_or(ErrorCode::Internal)?;
-            if session.channel != channel || session.connection.handle.is_closed() {
+            let session = slot.get_or_insert_with(|| Session {
+                channel,
+                commands: BTreeMap::new(),
+                terminals: BTreeMap::new(),
+                files: files::Files::default(),
+            });
+            if session.channel != channel {
                 return Err(ErrorCode::CapabilityChannelLost);
             }
             self.dispatch(session, request).await

@@ -2,7 +2,7 @@ use super::ssh_fixture::{private, FixtureSsh, Mode};
 use super::*;
 use canaverald::{
     ProviderBindings, SshBinding, SshCredential, SshHostKey, SshKey, SshProjectSecret, SshProvider,
-    SshSecretResolver, SshUnresolved,
+    SshSecretResolver, SshTransports, SshUnresolved,
 };
 use russh::keys::ssh_key::LineEnding;
 use std::os::unix::fs::PermissionsExt;
@@ -60,6 +60,25 @@ impl Routes {
         credential: impl FnOnce(ProjectScope) -> SshCredential,
         host_key: Option<SshHostKey>,
     ) -> Self {
+        Self::bounded(
+            sftp,
+            endpoint,
+            account,
+            credential,
+            host_key,
+            SshTransports::default(),
+        )
+        .await
+    }
+
+    async fn bounded(
+        sftp: bool,
+        endpoint: Arc<dyn canaverald::SshEndpoint>,
+        account: &str,
+        credential: impl FnOnce(ProjectScope) -> SshCredential,
+        host_key: Option<SshHostKey>,
+        transports: SshTransports,
+    ) -> Self {
         let fixture = Fixture::build().await;
         seed_ephemeral_matrix(&fixture, "submitEphemeral").await;
         let (base, lease) = reserve(&fixture, 2700, 2701, 1).await;
@@ -84,6 +103,7 @@ impl Routes {
             },
             endpoint,
             credential(fixture.project),
+            transports,
         )
         .unwrap();
         let server = start(
@@ -637,6 +657,7 @@ async fn ssh_process_timeout_without_an_exit_report_is_unknown() {
     )
     .await
     .unwrap();
+    transports_closed(&rig, 1).await;
     routes.server.stop().await;
 }
 
@@ -713,7 +734,7 @@ async fn ssh_cancel_after_an_exit_status_keeps_trailing_output() {
 }
 
 #[tokio::test]
-async fn ssh_evicted_cancelled_command_closes_its_channel() {
+async fn ssh_acknowledged_cancel_closes_its_channel_and_transport() {
     use cap::Operation::*;
     let (key, credential) = key(58);
     let rig = FixtureSsh::new(key.public_key().clone(), true).await;
@@ -747,23 +768,19 @@ async fn ssh_evicted_cancelled_command_closes_its_channel() {
         .await
         .unwrap();
     assert_eq!(cancelled.state, cap::ProcessState::Cancelled);
-    let _: cap::CommandId = h
-        .invoke(CommandsRun, Some(3), process("/bin/sleep", &["100"]))
-        .await
-        .unwrap();
-    assert_eq!(rig.counts.channel_closes.load(Ordering::SeqCst), 0);
-    // A third command evicts the drained one, which must close its channel.
-    let _: cap::CommandId = h
-        .invoke(CommandsRun, Some(4), process("/bin/sleep", &["100"]))
-        .await
-        .unwrap();
-    timeout(WAIT, async {
-        while rig.counts.channel_closes.load(Ordering::SeqCst) == 0 {
-            rig.counts.entered.notified().await;
-        }
-    })
-    .await
-    .expect("the evicted command's channel must be closed");
+    // Later output is discarded, so the node closes the channel and the
+    // job's transport itself instead of waiting for the deadline.
+    transports_closed(&rig, 1).await;
+    assert_eq!(rig.counts.channel_closes.load(Ordering::SeqCst), 1);
+    // Evicting the drained command later finds nothing left open, and the
+    // next command dials a transport of its own.
+    for mutation in [3, 4] {
+        let _: cap::CommandId = h
+            .invoke(CommandsRun, Some(mutation), process("/bin/sleep", &["100"]))
+            .await
+            .unwrap();
+    }
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 3);
     assert_eq!(rig.counts.channel_closes.load(Ordering::SeqCst), 1);
     routes.server.stop().await;
 }
@@ -827,6 +844,7 @@ async fn ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel() {
         Err(cap::Error::InvalidRequest)
     );
     assert_eq!(rig.counts.channel_opens.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 0);
     rig.mode.send_replace(Mode::RejectPty);
     args.rows = 24;
     assert_eq!(
@@ -843,6 +861,7 @@ async fn ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel() {
     .unwrap();
     assert_eq!(rig.counts.channel_opens.load(Ordering::SeqCst), 1);
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 0);
+    transports_closed(&rig, 1).await;
     routes.server.stop().await;
 }
 
@@ -1218,6 +1237,7 @@ async fn ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_
             SshCredential::Injected(Arc::new(
                 SshKey::from_openssh(&key.to_openssh(LineEnding::LF).unwrap()).unwrap(),
             )),
+            SshTransports::default(),
         )
         .unwrap();
         let server = start(
@@ -1244,10 +1264,33 @@ async fn ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_
                 None,
             )
             .await
+            .code(ErrorCode::CapabilityUnavailable);
+        // The held run opened no transport. A file call dials its own,
+        // which verifies the server key against the disk pin.
+        let stat = CapabilityCall {
+            channel: new.channel,
+            request: cap::Request::new(
+                cap::Operation::FilesStat,
+                None,
+                cap::Path {
+                    path: "absent".into(),
+                },
+            )
+            .unwrap(),
+        };
+        server
+            .send(
+                Method::PUT,
+                &format!("{base}/capabilities/files.stat"),
+                &token,
+                Some(json!(stat)),
+                None,
+            )
+            .await
             .code(if changed {
                 ErrorCode::CapabilitySshHostKeyChanged
             } else {
-                ErrorCode::CapabilityUnavailable
+                ErrorCode::CapabilityNotFound
             });
         if changed {
             assert_eq!(rig.counts.auth.load(Ordering::SeqCst), auth_before);
@@ -1268,6 +1311,7 @@ async fn ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin() {
         .http_call(ad.channel, run_request(1))
         .await
         .code(ErrorCode::CapabilityPermissionDenied);
+    transports_closed(&rig, 1).await;
     assert_eq!(
         private_state(routes._private.path()),
         [format!("ssh-{}.lock", id(2702))]
@@ -1289,6 +1333,7 @@ async fn ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin() {
         [format!("ssh-{}.lock", id(2702))]
     );
     assert_eq!(rig.counts.auth.load(Ordering::SeqCst), 1);
+    transports_closed(&rig, 2).await;
     routes.server.stop().await;
 }
 
@@ -1343,18 +1388,14 @@ async fn ssh_output_flood_is_bounded_and_lease_end_closes_the_transport() {
         ws_frame(&mut socket).await["problem"]["code"],
         "capability_lease_ended"
     );
-    timeout(WAIT, async {
-        while rig.counts.closed.load(Ordering::SeqCst) != 1 {
-            rig.counts.entered.notified().await;
-        }
-    })
-    .await
-    .unwrap();
+    // The two backpressure commands closed their transports when cancelled;
+    // lease end closes the terminal's.
+    transports_closed(&rig, 3).await;
     routes
         .http_call(channel, run_request(4))
         .await
         .code(ErrorCode::NotFound);
-    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 3);
     routes.server.stop().await;
 }
 
@@ -1628,22 +1669,18 @@ async fn ssh_rekey_closes_the_unverified_transport() {
         retired[0]["fields"]["execution_id"],
         super::id(2702).to_string()
     );
-    // The retired transport ends the channel. The command had no exit
-    // report, so the next channel stays held instead of running again.
-    drop(h);
+    // The rekey retires only that job's transport. The command had no exit
+    // report, so it is unknown and new commands stay held on the same
+    // capability channel instead of running again.
     rig.mode.send_replace(Mode::Ready);
-    let lost = target(&routes.server, &routes.base, &routes.key).await;
+    let status = inspect_until_complete(&mut h, id.command).await;
+    assert_eq!(status.state, cap::ProcessState::Unknown);
     routes
-        .http_call(lost.channel, run_request(2))
-        .await
-        .code(ErrorCode::CapabilityChannelLost);
-    let retry = target(&routes.server, &routes.base, &routes.key).await;
-    assert_ne!(retry.channel, lost.channel);
-    routes
-        .http_call(retry.channel, run_request(2))
+        .http_call(h.ad.channel, run_request(2))
         .await
         .code(ErrorCode::CapabilityUnavailable);
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 1);
     routes.server.stop().await;
 }
 
@@ -1702,10 +1739,216 @@ async fn ssh_refuses_every_channel_the_server_opens_toward_the_node() {
     .unwrap();
     let status = inspect_until_complete(&mut h, id.command).await;
     assert_eq!(status.state, cap::ProcessState::Cancelled);
-    assert_eq!(rig.counts.closed.load(Ordering::SeqCst), 0);
+    // The cancel travelled over the job's transport after the refusals; once
+    // acknowledged, that transport closes.
+    transports_closed(&rig, 1).await;
     routes.server.stop().await;
 }
 
+/// Wait until the fixture has seen `count` transports end, then check none
+/// is still open.
+async fn transports_closed(rig: &FixtureSsh, count: usize) {
+    transports_settled(rig, count, 0).await;
+}
+
+/// Wait until the fixture has seen `closed` transports end, then check that
+/// exactly `open` remain.
+async fn transports_settled(rig: &FixtureSsh, closed: usize, open: usize) {
+    timeout(WAIT, async {
+        while rig.counts.closed.load(Ordering::SeqCst) < closed {
+            rig.counts.entered.notified().await;
+        }
+    })
+    .await
+    .expect("every ended job transport must close");
+    assert_eq!(rig.counts.closed.load(Ordering::SeqCst), closed);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), closed + open);
+}
+
+#[tokio::test]
+async fn ssh_stalled_reader_blocks_only_its_own_job() {
+    use cap::Operation::*;
+    let (key, credential) = key(75);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    // Nobody reads this command, so its output buffer fills and its reader
+    // stops while the server keeps sending.
+    let stalled: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/cat", &["/dev/urandom"]))
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        while rig.counts.flooded.load(Ordering::SeqCst) < 256 * 1024 {
+            rig.counts.entered.notified().await;
+        }
+    })
+    .await
+    .expect("the flood must outrun the unread output buffer");
+    // A second command on the same target streams 1 MiB and exits. On a
+    // shared transport its output would interleave with the flood, and the
+    // unread channel's full queue would stop the transport after about
+    // 288 KiB of the flood: 128 KiB buffered, one 32 KiB message waiting for
+    // room and four queued.
+    let streamed: cap::CommandId = h
+        .invoke(CommandsRun, Some(2), process("/bin/cat", &["/dev/random"]))
+        .await
+        .expect("a stalled reader must not block another job's transport");
+    let mut output = Vec::new();
+    let status = timeout(WAIT, async {
+        loop {
+            let status: cap::CommandStatus = h
+                .invoke(
+                    CommandsInspect,
+                    None,
+                    cap::Inspect {
+                        command: streamed.command,
+                        stdout: output.len() as u64,
+                        stderr: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            output.extend_from_slice(status.stdout.data.as_slice());
+            if status.state != cap::ProcessState::Running && status.stdout.eof {
+                return status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the second job must deliver its full output");
+    assert_eq!(status.state, cap::ProcessState::Exited);
+    assert_eq!(status.code, Some(0));
+    assert_eq!(output.len(), super::ssh_fixture::STREAMED);
+    assert!(output.iter().all(|byte| *byte == b'B'));
+    let still: cap::CommandStatus = h
+        .invoke(
+            CommandsInspect,
+            None,
+            cap::Inspect {
+                command: stalled.command,
+                stdout: 0,
+                stderr: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(still.state, cap::ProcessState::Running);
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(3),
+        cap::CommandId {
+            command: stalled.command,
+        },
+    )
+    .await
+    .unwrap();
+    transports_closed(&rig, 2).await;
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_transport_bound_refuses_instead_of_queueing() {
+    use cap::Operation::*;
+    let (key, credential) = key(76);
+    let (logs, _subscriber) = capture_warnings();
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::bounded(
+        false,
+        rig.endpoint.clone(),
+        "fixture",
+        |_| credential,
+        None,
+        SshTransports::new(std::num::NonZeroU16::MIN),
+    )
+    .await;
+    let mut h = routes.client().await;
+    let first: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    routes
+        .http_call(h.ad.channel, run_request(2))
+        .await
+        .code(ErrorCode::CapabilityLimitExceeded);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 1);
+    let refused: Vec<_> = warnings(&logs)
+        .into_iter()
+        .filter(|line| line["fields"]["condition"] == "ssh_transport_limit_reached")
+        .collect();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["fields"]["bound"], "node");
+    assert_eq!(
+        refused[0]["fields"]["lease_id"],
+        routes.lease.id.to_string()
+    );
+    assert_eq!(
+        refused[0]["fields"]["execution_id"],
+        super::id(2702).to_string()
+    );
+    // Closing the first transport returns its place.
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(3),
+        cap::CommandId {
+            command: first.command,
+        },
+    )
+    .await
+    .unwrap();
+    transports_closed(&rig, 1).await;
+    let _: cap::CommandId = h
+        .invoke(CommandsRun, Some(4), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 2);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_failed_handshake_affects_only_its_own_job() {
+    use cap::Operation::*;
+    let (key, credential) = key(77);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let running: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    // The next connection presents another host key. Each transport checks
+    // the pin, so that job alone is refused before authentication.
+    let original = rig.host.lock().unwrap().clone();
+    *rig.host.lock().unwrap() = private(39, "");
+    let auth = rig.counts.auth.load(Ordering::SeqCst);
+    routes
+        .http_call(h.ad.channel, run_request(2))
+        .await
+        .code(ErrorCode::CapabilitySshHostKeyChanged);
+    assert_eq!(rig.counts.auth.load(Ordering::SeqCst), auth);
+    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
+    transports_settled(&rig, 1, 1).await;
+    // The running job and the capability channel are unaffected.
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(3),
+        cap::CommandId {
+            command: running.command,
+        },
+    )
+    .await
+    .unwrap();
+    let status = inspect_until_complete(&mut h, running.command).await;
+    assert_eq!(status.state, cap::ProcessState::Cancelled);
+    *rig.host.lock().unwrap() = original;
+    let _: cap::CommandId = h
+        .invoke(CommandsRun, Some(4), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 2);
+    routes.server.stop().await;
+}
 struct Mixed {
     target: LeaseTarget,
     ssh: [Arc<SshProvider>; 2],
@@ -1848,6 +2091,7 @@ async fn ssh_and_rfb_share_lifecycle_binding_and_restart_fences_old_channels() {
             },
             rig.endpoint.clone(),
             credential,
+            SshTransports::default(),
         )
         .unwrap()
     };
@@ -2006,27 +2250,30 @@ async fn ssh_openssh_unprivileged_smoke() {
         Some(expected),
     )
     .await;
-    let fixture = async {
-        let socket = timeout(WAIT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap()
-            .0
-            .into_std()
-            .unwrap();
-        socket.set_nonblocking(false).unwrap();
-        let reader = OwnedFd::from(socket.try_clone().unwrap());
-        let writer = OwnedFd::from(socket);
-        tokio::process::Command::new(daemon)
-            .args(["-i", "-e", "-f"])
-            .arg(&config)
-            .stdin(Stdio::from(reader))
-            .stdout(Stdio::from(writer))
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
-    };
+    // Each job dials its own transport, so serve every connection with its
+    // own inetd-mode daemon and keep them to check that each one ends.
+    let daemons = Arc::new(Mutex::new(Vec::new()));
+    let accepting = tokio::spawn({
+        let daemons = daemons.clone();
+        async move {
+            loop {
+                let socket = listener.accept().await.unwrap().0.into_std().unwrap();
+                socket.set_nonblocking(false).unwrap();
+                let reader = OwnedFd::from(socket.try_clone().unwrap());
+                let writer = OwnedFd::from(socket);
+                let child = tokio::process::Command::new(daemon)
+                    .args(["-i", "-e", "-f"])
+                    .arg(&config)
+                    .stdin(Stdio::from(reader))
+                    .stdout(Stdio::from(writer))
+                    .stderr(Stdio::inherit())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                daemons.lock().unwrap().push(child);
+            }
+        }
+    });
     let request = async {
         let mut h = routes.client().await;
         let command: cap::CommandId = h
@@ -2054,11 +2301,14 @@ async fn ssh_openssh_unprivileged_smoke() {
             .unwrap();
         shared_processes(&mut h).await;
     };
-    let ((), mut child) = timeout(WAIT * 2, async { tokio::join!(request, fixture) })
-        .await
-        .unwrap();
+    timeout(WAIT * 2, request).await.unwrap();
     routes.server.stop().await;
-    timeout(WAIT, child.wait()).await.unwrap().unwrap();
+    accepting.abort();
+    let daemons = std::mem::take(&mut *daemons.lock().unwrap());
+    assert!(daemons.len() > 1, "each job has its own transport");
+    for mut child in daemons {
+        timeout(WAIT, child.wait()).await.unwrap().unwrap();
+    }
     eprintln!("OpenSSH smoke: ran unprivileged on a private 127.0.0.1 attachment");
 }
 
