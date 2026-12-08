@@ -2012,3 +2012,50 @@ fn member_fences_and_operations_silence_only_their_member() {
     assert!(names(&driver, &api).is_empty(), "a removed project holds B");
     assert!(!replies(&driver, b_address));
 }
+
+/// A view filtered by caller-fenced assignments is built once and reused
+/// until the controller publishes or the fenced set changes, and each
+/// rebuild reflects the change.
+#[test]
+fn the_filtered_view_is_cached_until_a_publish_or_fence_change() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let (a, b) = (network(1), network(2));
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let (first, _) = attach(&mut driver, 3, spec(a, 11));
+    let (second, address) = attach(&mut driver, 4, spec(b, 21));
+    run(&mut driver, 5, Command::Ready(first, true));
+    run(&mut driver, 6, Command::Ready(second, true));
+    let name: EndpointName = "web".to_owned().try_into().unwrap();
+    let snapshot = driver.dns();
+    snapshot.fence_more(&BTreeSet::from([spec(a, 11).assignment]));
+    let filtered = snapshot.view();
+    assert!(
+        Arc::ptr_eq(&filtered, &snapshot.view()),
+        "reused per lookup"
+    );
+    assert!(filtered.ready(a, &name, now(1)).is_empty());
+    assert_eq!(filtered.ready(b, &name, now(1)), [address]);
+
+    driver.publish();
+    let republished = snapshot.view();
+    assert!(
+        !Arc::ptr_eq(&filtered, &republished),
+        "a publish rebuilds it"
+    );
+    assert!(republished.ready(a, &name, now(1)).is_empty());
+
+    snapshot.fence_more(&BTreeSet::from([spec(b, 21).assignment]));
+    assert!(
+        snapshot.view().ready(b, &name, now(1)).is_empty(),
+        "a fence rebuilds it"
+    );
+    snapshot.unfence(&BTreeSet::from([
+        spec(a, 11).assignment,
+        spec(b, 21).assignment,
+    ]));
+    assert_eq!(snapshot.view().ready(b, &name, now(1)), [address]);
+    assert!(snapshot.fenced().is_empty());
+}

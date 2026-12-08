@@ -5384,11 +5384,19 @@ coverage:
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]
   - capabilities:
+      - feature:host-executor-dns-fence-copy-add-only-and-bounded
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::fence_floor::tests::concurrent_adds_never_drop_an_uncommitted_assignment
+          - canaverald-bin::node_enrolment::executor::fence_floor::tests::every_fenced_assignment_leaves_the_copy_on_commit_or_reap
+  - capabilities:
       - feature:project-dns-member-level-fences-and-operations
     checks:
       - job: core/project-network
         tests:
           - canaveral_network::tests::member_fences_and_operations_silence_only_their_member
+          - canaveral_network::tests::the_filtered_view_is_cached_until_a_publish_or_fence_change
           - canaveral_network::tests::the_resolver_view_answers_nothing_without_authority
           - canaveral_network::tests::completed_fence_republishes_the_view_for_other_projects
       - job: core/host-executor-native

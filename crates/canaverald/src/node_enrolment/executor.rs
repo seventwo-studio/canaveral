@@ -662,6 +662,8 @@ impl Worker {
 #[cfg(any(target_os = "linux", test))]
 mod endpoints;
 #[cfg(any(target_os = "linux", test))]
+mod fence_floor;
+#[cfg(any(target_os = "linux", test))]
 mod liveness;
 #[cfg(any(target_os = "linux", test))]
 mod probes;

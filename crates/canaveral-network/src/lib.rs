@@ -1736,6 +1736,8 @@ pub(crate) struct DnsView {
 struct DnsAuthority {
     view: Arc<DnsView>,
     fenced: BTreeSet<AssignmentId>,
+    /// `view` without the members of `fenced`, kept until either changes.
+    filtered: Option<Arc<DnsView>>,
 }
 
 /// The published resolver view. The controller replaces it under a lock it
@@ -1747,23 +1749,42 @@ pub struct DnsSnapshot(Arc<Mutex<DnsAuthority>>);
 impl DnsSnapshot {
     /// Replace the assignments the caller's floor fences. Until the
     /// controller refreshes with that floor, their members are left out of
-    /// every view, as queriers and as answers.
+    /// every view, as queriers and as answers. A caller with more than one
+    /// thread adding assignments uses `fence_more` and `unfence` instead:
+    /// a replacement drops what another thread added and has not committed.
     pub fn fence(&self, fenced: &BTreeSet<AssignmentId>) {
-        if let Ok(mut authority) = self.0.lock() {
-            authority.fenced.clone_from(fenced);
-        }
+        self.change(|set| set.clone_from(fenced));
     }
 
     /// Add assignments to the fenced set without dropping any.
     pub fn fence_more(&self, fenced: &BTreeSet<AssignmentId>) {
+        self.change(|set| set.extend(fenced.iter().copied()));
+    }
+
+    /// Remove only these assignments from the fenced set.
+    pub fn unfence(&self, assignments: &BTreeSet<AssignmentId>) {
+        self.change(|set| set.retain(|assignment| !assignments.contains(assignment)));
+    }
+
+    /// The assignments fenced ahead of the controller.
+    pub fn fenced(&self) -> BTreeSet<AssignmentId> {
+        self.0
+            .lock()
+            .map(|authority| authority.fenced.clone())
+            .unwrap_or_default()
+    }
+
+    fn change(&self, change: impl FnOnce(&mut BTreeSet<AssignmentId>)) {
         if let Ok(mut authority) = self.0.lock() {
-            authority.fenced.extend(fenced.iter().copied());
+            change(&mut authority.fenced);
+            authority.filtered = None;
         }
     }
 
     fn publish(&self, view: DnsView) {
         if let Ok(mut authority) = self.0.lock() {
             authority.view = Arc::new(view);
+            authority.filtered = None;
         }
     }
 
@@ -1771,13 +1792,20 @@ impl DnsSnapshot {
     /// answers nothing.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn view(&self) -> Arc<DnsView> {
-        match self.0.lock() {
-            Ok(authority) if authority.view.assignments.is_disjoint(&authority.fenced) => {
-                authority.view.clone()
-            }
-            Ok(authority) => Arc::new(authority.view.without(&authority.fenced)),
-            Err(_) => Arc::default(),
+        let Ok(mut authority) = self.0.lock() else {
+            return Arc::default();
+        };
+        if authority.view.assignments.is_disjoint(&authority.fenced) {
+            return authority.view.clone();
         }
+        let DnsAuthority {
+            view,
+            fenced,
+            filtered,
+        } = &mut *authority;
+        filtered
+            .get_or_insert_with(|| Arc::new(view.without(fenced)))
+            .clone()
     }
 }
 

@@ -1231,14 +1231,9 @@ pub struct DnsServer {
 }
 
 impl DnsServer {
-    /// See [`DnsSnapshot::fence`].
-    pub fn fence(&self, fenced: &BTreeSet<AssignmentId>) {
-        self.snapshot.fence(fenced);
-    }
-
-    /// See [`DnsSnapshot::fence_more`].
-    pub fn fence_more(&self, fenced: &BTreeSet<AssignmentId>) {
-        self.snapshot.fence_more(fenced);
+    /// The view this resolver answers from, and its fenced set.
+    pub fn snapshot(&self) -> &DnsSnapshot {
+        &self.snapshot
     }
 
     /// Serve only current endpoints selected by the trusted committed

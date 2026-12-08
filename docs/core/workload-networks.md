@@ -132,7 +132,12 @@ the host until the member is fenced locally; only DNS narrows. An Ensure or
 Remove cannot be pending while a member is live: Ensure needs an absent or
 removed project, and Remove needs an empty one. A member's own endpoint also
 leaves DNS when its committed deadline passes. A caller floor reaches the
-resolver before the controller refreshes with it. The enrolled executor polls a
+resolver before the controller refreshes with it. Each executor thread adds or
+removes only its own assignments in the resolver's copy, never replacing it,
+so one thread's commit cannot drop another's fence that has not reached the
+controller. An assignment leaves the copy once the controller's floor holds
+it, or when its execution is reaped; a failed commit leaves it fenced until
+then. The enrolled executor polls a
 `DnsServer` every 20 ms on a thread of its own, which takes neither the
 controller lock nor the runtime lock, and supplies a separate live projection
 of committed endpoint handles. A lookup is answered within one poll period
