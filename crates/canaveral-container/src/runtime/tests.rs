@@ -15,6 +15,26 @@ fn retained_exit_survives_missing_task_without_faking_stop_proof() {
     assert_eq!(retain_member_exit(Exited(42), Some(0), true), Exited(42));
 }
 
+#[test]
+fn containment_exit_is_excluded_by_membership_and_not_by_status_code() {
+    let execution = req(1).execution;
+    let members = replica().containers;
+    let live = BTreeSet::from([execution.object(&members[1].name)]);
+    let exited = |first, second| vec![EngineMember::Exited(first), EngineMember::Exited(second)];
+    assert_eq!(
+        natural_exits_at_cutoff(execution, &members, exited(0, 137), &live),
+        vec![(0, 0)],
+    );
+    assert_eq!(
+        natural_exits_at_cutoff(execution, &members, exited(137, 137), &live),
+        vec![(0, 137)],
+    );
+    assert_eq!(
+        natural_exits_at_cutoff(execution, &members, exited(0, 17), &BTreeSet::new()),
+        vec![(0, 0), (1, 17)],
+    );
+}
+
 #[derive(Clone, Copy)]
 struct Object {
     root: Uuid,

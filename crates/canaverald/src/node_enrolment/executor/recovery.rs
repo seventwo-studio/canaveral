@@ -34,6 +34,49 @@ pub(super) struct Cut<A> {
     pub(super) done: bool,
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NaturalExit {
+    pub(super) generation: Uuid,
+    pub(super) member: u16,
+    pub(super) status: u32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl NaturalExit {
+    pub(super) fn accumulate(
+        prior: Option<(u16, u32)>,
+        observed: impl IntoIterator<Item = (u16, u32)>,
+    ) -> Option<(u16, u32)> {
+        prior
+            .into_iter()
+            .chain(observed)
+            .max_by_key(|&(member, status)| (status, std::cmp::Reverse(member)))
+    }
+
+    fn recover(path: &Path, generation: Uuid) -> Option<(u16, u32)> {
+        let saved = load::<Self>(path).ok()??;
+        (saved.generation == generation).then_some((saved.member, saved.status))
+    }
+
+    pub(super) fn persist(
+        path: &Path,
+        generation: Uuid,
+        (member, status): (u16, u32),
+    ) -> Result<(), Failure> {
+        save(
+            path,
+            &Self {
+                generation,
+                member,
+                status,
+            },
+            true,
+        )
+    }
+}
+
 pub(super) enum Effect {
     Attach,
     Start,
@@ -51,6 +94,19 @@ impl<A: Copy> Cut<A> {
             refusal: None,
             done: false,
         }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn recover_exits(
+        &mut self,
+        path: &Path,
+        observed: impl IntoIterator<Item = (u16, u32)>,
+    ) -> bool {
+        let saved = NaturalExit::recover(path, self.generation);
+        let exit = NaturalExit::accumulate(self.natural_exit, saved.into_iter().chain(observed));
+        let changed = self.natural_exit != exit;
+        self.natural_exit = exit;
+        changed
     }
 
     pub(super) fn issue<T>(
@@ -109,6 +165,46 @@ pub(super) trait Cleanup<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_exit_evidence_is_order_independent_across_supervisor_restart() {
+        for (members, expected_status) in [
+            ([(0, 0), (1, 0)], 0),
+            ([(0, 0), (1, 17)], 17),
+            ([(0, 17), (1, 0)], 17),
+            ([(0, 23), (1, 17)], 23),
+            ([(0, 17), (1, 23)], 23),
+            ([(0, 137), (1, 17)], 137),
+        ] {
+            let expected = members
+                .iter()
+                .copied()
+                .find(|&(_, status)| status == expected_status);
+            for [first, second] in [members, [members[1], members[0]]] {
+                assert_eq!(NaturalExit::accumulate(None, [first, second]), expected);
+
+                // Only the first status was observed by the old process.
+                // The second exits during the outage, before the next
+                // process's restart fence, and is verified during recovery.
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("natural-exit.json");
+                let generation = Uuid::new_v4();
+                let cut_file = dir.path().join("execution.json");
+                let mut cut = Cut::<u8>::new(generation);
+                cut.may_have_started = true;
+                cut.start_confirmed = true;
+                save(&cut_file, &cut, false).unwrap();
+                NaturalExit::persist(&path, generation, first).unwrap();
+
+                assert_eq!(NaturalExit::recover(&path, Uuid::new_v4()), None);
+                let mut recovered = load::<Cut<u8>>(&cut_file).unwrap().unwrap();
+                assert!(recovered.recover_exits(&path, []));
+                assert_eq!(recovered.natural_exit, Some(first));
+                recovered.recover_exits(&path, [second]);
+                assert_eq!(recovered.natural_exit, expected);
+            }
+        }
+    }
 
     #[derive(Default)]
     struct Fake {

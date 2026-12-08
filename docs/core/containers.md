@@ -830,6 +830,36 @@ or for a nonzero exit under `on_failure`. A successful exit under
 `on_failure` or any exit under `never` suppresses a replacement at that
 generation.
 
+### Exit and restart for a remote replica
+
+Any member's natural exit ends the replica. The host fences the entire
+replica, stops the still-running members and proves cleanup before reporting
+the exit. Statuses caused by that containment do not count as workload
+failures. A health check failure withdraws readiness without stopping members.
+
+For a service with mixed member policies, the replica policy is the
+strongest declared policy. Any `always` selects `always`. Otherwise any
+`on_failure` selects `on_failure`. All members must declare `never` for the
+replica to use `never`.
+
+| Proven natural member exit codes up to the fence | Replica outcome | `always` | `on_failure` | `never` | Still-running members |
+| --- | --- | --- | --- | --- | --- |
+| At least one exit, all zero | Succeeded | Restart after backoff | Stay stopped | Stay stopped | Fence and stop |
+| At least one nonzero exit, with or without zero exits | Failed | Restart after backoff | Restart after backoff | Stay stopped | Fence and stop |
+| No proven natural exit | No exit outcome | No exit-policy decision | No exit-policy decision | No exit-policy decision | Contain if authority is lost or on supervisor restart |
+
+Control commits the highest proven natural exit code. This preserves the
+actual failure code for a single failure and is deterministic when several
+members fail. For equal codes the reported member ordinal is the lowest
+matching ordinal, for attribution only. The outcome and restart decision
+are independent of observation order and ordinal.
+
+During restart, the supervisor fences surviving cgroups before contacting
+containerd. It merges exit evidence persisted before the crash with statuses
+it can verify for members already empty at that fence. If a shim no longer
+has a member's status, or the pre-kill evidence is unavailable, the host
+cannot include that status.
+
 Editing a running service's command, arguments or image withdraws the old
 permit's renewal. Control keeps receiving cleanup reports for that permit
 and waits for the host to confirm absence before replacing its replica.
@@ -873,6 +903,14 @@ the executor logs each endpoint read, each local probe result, each
 SERVFAIL and each gap in DNS polling. DNS is polled on its own thread from
 the published network view, so a project attachment renewal holding the
 network controller no longer opens such a gap.
+A third resolver runs from the server's namespace for the client's whole life
+and cleanup and logs to a file the fixture reads. Every one of its lookups
+must get a reply, never NXDOMAIN, and at most one address, and the lookups
+must continue until the client's execution is pruned. SERVFAIL is allowed,
+because the server is deliberately unready for a while after its one GET.
+The client's attach, fence and detach are member-level, so they never
+silence the server; before that change, the client's cleanup fence silenced
+the whole project for 0.85 to 2 s.
 
 The executor's helper threads (endpoint reads, project DNS, fence-floor
 reads, renewals and retirement reads) are plain OS threads with no ambient

@@ -282,6 +282,20 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_after_lease_loss_retires_the_exact_permit_and_finishes
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_finishes_for_terminal_receipts_before_or_after_delete
   - capabilities:
+      - feature:remote-replica-exit-status-and-restart-policy
+      - feature:host-executor-natural-exit-recovery-across-member-exits
+      - container-operation:Runtime.exits_before_fence
+      - container-operation:StopWatchdog.fence_with_exit_cutoff
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_natural_exit_reoffers_only_after_policy_backoff
+          - canaverald-bin::node_enrolment::executor::recovery::tests::natural_exit_evidence_is_order_independent_across_supervisor_restart
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::containment_exit_is_excluded_by_membership_and_not_by_status_code]
+      - job: core/container-native
+        tests: [canaveral_container::native::cgroup::containment_requests_kill_even_when_freeze_fails]
+  - capabilities:
       - feature:host-executor-concurrent-project-workloads
       - feature:host-executor-probed-http-200-through-project-dns
       - feature:host-executor-probe-withdrawal-without-restart
@@ -5356,6 +5370,17 @@ coverage:
           - canaveral_network::tests::queued_dns_reply_cannot_follow_a_reused_address
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-dns-member-level-fences-and-operations
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::member_fences_and_operations_silence_only_their_member
+          - canaveral_network::tests::the_resolver_view_answers_nothing_without_authority
+          - canaveral_network::tests::completed_fence_republishes_the_view_for_other_projects
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
   - capabilities:
       - feature:project-dns-answers-from-published-view-during-network-operations
     checks:

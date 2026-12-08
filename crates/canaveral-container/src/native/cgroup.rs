@@ -2,6 +2,7 @@ use crate::{Error, Execution, Limits};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -15,6 +16,27 @@ pub(super) const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
 
+/// Members that could still have been killed by a particular containment
+/// request. A missing replica entry supplies no natural-exit evidence.
+#[derive(Default)]
+pub struct ExitCutoffs(BTreeMap<String, BTreeSet<String>>);
+
+impl ExitCutoffs {
+    pub(super) fn record(&mut self, replica: String, live: Option<BTreeSet<String>>) {
+        if let Some(live) = live {
+            self.0.insert(replica, live);
+        }
+    }
+
+    pub(crate) fn live_members(
+        &self,
+        root: Uuid,
+        execution: Execution,
+    ) -> Option<&BTreeSet<String>> {
+        self.0.get(&Cgroups::replica(root, execution))
+    }
+}
+
 /// An empty, separately delegated cgroup outside the engine and daemon's
 /// own service cgroups. The adapter applies the aggregate workload budget.
 pub struct CgroupBudget {
@@ -25,10 +47,11 @@ pub struct CgroupBudget {
 impl CgroupBudget {
     /// Contain surviving workloads in this executor's exclusively delegated
     /// subtree before contacting the engine or replaying its journal.
-    pub fn contain_on_restart(&self) -> Result<(), Error> {
+    pub fn contain_on_restart(&self) -> Result<ExitCutoffs, Error> {
         let groups = Cgroups::open(self)?;
         let mut failed = false;
         let mut replicas = Vec::new();
+        let mut cutoffs = ExitCutoffs::default();
         for entry in fs::Dir::read_from(&groups.parent)? {
             let Ok(entry) = entry else {
                 failed = true;
@@ -52,7 +75,9 @@ impl CgroupBudget {
                     // Apply both writes even if freeze reports an error.
                     // Continue across groups so one failure cannot leave
                     // another replica running.
-                    failed |= request_containment(&group).is_err();
+                    let (result, live) = contain_with_exit_cutoff(&group);
+                    failed |= result.is_err();
+                    cutoffs.record(name.to_owned(), live);
                     replicas.push(name.to_owned());
                 }
                 Ok(None) => {}
@@ -81,7 +106,7 @@ impl CgroupBudget {
         if failed || !replicas.is_empty() {
             return Err(Error::EngineUnavailable);
         }
-        Ok(())
+        Ok(cutoffs)
     }
 }
 
@@ -95,6 +120,41 @@ fn request_containment(group: &File) -> Result<(), Error> {
     let frozen = write(group, "cgroup.freeze", "1");
     let killed = write(group, "cgroup.kill", "1");
     frozen.and(killed)
+}
+
+/// Request containment regardless of whether an exit cutoff can be sampled.
+pub(super) fn contain_with_exit_cutoff(
+    group: &File,
+) -> (Result<(), Error>, Option<BTreeSet<String>>) {
+    let first = read(group, "cgroup.freeze").is_ok_and(|value| value.trim() == "0");
+    let frozen = write(group, "cgroup.freeze", "1");
+    let live = if first && frozen.is_ok() {
+        live_members(group).ok()
+    } else {
+        None
+    };
+    let killed = write(group, "cgroup.kill", "1");
+    (frozen.and(killed), live)
+}
+
+fn live_members(group: &File) -> Result<BTreeSet<String>, Error> {
+    let mut live = BTreeSet::new();
+    for entry in fs::Dir::read_from(group)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| Error::EngineUnavailable)?;
+        if !name.starts_with("cnv-") {
+            continue;
+        }
+        if let Some(member) = open(group, name)? {
+            if !empty(&member)? {
+                live.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(live)
 }
 
 pub(super) struct Cgroups {
@@ -194,7 +254,7 @@ impl Cgroups {
         }
     }
 
-    fn replica(root: Uuid, execution: Execution) -> String {
+    pub(super) fn replica(root: Uuid, execution: Execution) -> String {
         let mut hash = Sha256::new();
         hash.update(root.as_bytes());
         hash.update(execution.owner());
@@ -349,6 +409,23 @@ fn containment_requests_kill_even_when_freeze_fails() {
     std::fs::write(&kill, "0").unwrap();
     assert!(request_containment(&group).is_err());
     assert_eq!(std::fs::read_to_string(kill).unwrap(), "1");
+
+    std::fs::write(directory.path().join("cgroup.freeze"), "0").unwrap();
+    for (name, value) in [
+        ("cnv-natural", "populated 0"),
+        ("cnv-killed", "populated 1"),
+    ] {
+        let member = directory.path().join(name);
+        std::fs::create_dir(&member).unwrap();
+        std::fs::write(member.join("cgroup.events"), value).unwrap();
+    }
+    let (result, live) = contain_with_exit_cutoff(&group);
+    result.unwrap();
+    assert_eq!(live.unwrap(), BTreeSet::from(["cnv-killed".to_owned()]));
+    // Replaying the fence cannot classify already killed members as natural.
+    let (result, live) = contain_with_exit_cutoff(&group);
+    result.unwrap();
+    assert!(live.is_none());
 }
 
 fn open(parent: &File, name: &str) -> Result<Option<File>, Error> {

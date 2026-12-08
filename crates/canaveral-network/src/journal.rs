@@ -162,6 +162,11 @@ impl Journal {
             .optional()?)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_healthy(&mut self, healthy: bool) {
+        self.healthy = healthy;
+    }
+
     pub(crate) fn healthy(&self) -> Result<(), Error> {
         if self.healthy {
             Ok(())

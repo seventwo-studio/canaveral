@@ -33,13 +33,19 @@ fn fixture_with_service() -> (MemoryTransaction, Object, Actor, PermanentSpec) {
 fn fixture_with_restart_policy(
     restart_policy: Option<RestartPolicy>,
 ) -> (MemoryTransaction, Object, Actor, PermanentSpec) {
-    fixture_with_hosts(&[HOST, SECOND], 2, restart_policy)
+    fixture_with_restart_policies(restart_policy.map(|policy| [policy; 2]))
+}
+
+fn fixture_with_restart_policies(
+    policies: Option<[RestartPolicy; 2]>,
+) -> (MemoryTransaction, Object, Actor, PermanentSpec) {
+    fixture_with_hosts(&[HOST, SECOND], 2, policies)
 }
 
 fn fixture_with_hosts(
     hosts: &[NodeActor],
     replicas: u16,
-    restart_policy: Option<RestartPolicy>,
+    policies: Option<[RestartPolicy; 2]>,
 ) -> (MemoryTransaction, Object, Actor, PermanentSpec) {
     let (mut tx, _, owner, project) = fixture_with_project();
     for &host in hosts {
@@ -63,8 +69,10 @@ fn fixture_with_hosts(
     let mut desired = spec(PermanentKind::Service, 16);
     if let PermanentConfig::Service(service) = &mut desired.workload {
         service.replicas = replicas;
-        if let Some(policy) = restart_policy {
-            service.containers[0].restart_policy = policy;
+        if let Some(policies) = policies {
+            for (member, policy) in service.containers.iter_mut().zip(policies) {
+                member.restart_policy = policy;
+            }
         }
     }
     resource_reply(run(
@@ -1913,13 +1921,20 @@ fn deletion_finishes_for_terminal_receipts_before_or_after_delete() {
 
 #[test]
 fn remote_natural_exit_reoffers_only_after_policy_backoff() {
-    for (policy, exit_status, restarts) in [
-        (RestartPolicy::Never, 1, false),
-        (RestartPolicy::OnFailure, 0, false),
-        (RestartPolicy::OnFailure, 1, true),
-        (RestartPolicy::Always, 0, true),
+    use RestartPolicy::{Always, Never, OnFailure};
+    for (policies, container, exit_status, restarts) in [
+        ([Never, Never], 0, 0, false),
+        ([Never, Never], 1, 17, false),
+        ([OnFailure, OnFailure], 0, 0, false),
+        ([OnFailure, OnFailure], 1, 17, true),
+        ([Always, Always], 0, 0, true),
+        ([Always, Always], 1, 17, true),
+        ([Never, Always], 0, 0, true),
+        ([Always, Never], 1, 0, true),
+        ([OnFailure, Never], 1, 17, true),
+        ([Never, OnFailure], 0, 17, true),
     ] {
-        let (mut tx, object, _, _) = fixture_with_restart_policy(Some(policy));
+        let (mut tx, object, _, _) = fixture_with_restart_policies(Some(policies));
         attest(&mut tx, HOST);
         remote(
             &mut tx,
@@ -1941,7 +1956,7 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
             (
                 4,
                 RemoteResult::Exited {
-                    container: 0,
+                    container,
                     exit_status,
                 },
             ),
@@ -1962,6 +1977,29 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
                 Applied::Rejected(_)
             ));
         }
+        assert_eq!(
+            tx.get(&RecordKey::RemoteProgress(object, 0)).unwrap(),
+            Some(Record::RemoteProgress(RemoteProgress {
+                work,
+                sequence: 4,
+                result: RemoteResult::Exited {
+                    container,
+                    exit_status
+                },
+            })),
+        );
+        let View::PermanentExecution(view) = read_as(
+            &tx,
+            Actor::Node(CONTROL),
+            QueryKind::PermanentExecution { object, replica: 0 },
+        )
+        .unwrap() else {
+            panic!("expected execution");
+        };
+        assert!(matches!(
+            view.runs[0].sample.unwrap().state,
+            PermanentObservationState::Exited { failed, .. } if failed == (exit_status != 0)
+        ));
         let exited = permanent::row(&tx, object).ok().unwrap();
         assert!(!exited
             .conditions
