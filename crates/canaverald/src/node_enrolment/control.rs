@@ -1334,7 +1334,7 @@ async fn placement_reply(
             if nonce.is_nil() || progress.work.node() != subject.actor() {
                 return Err(Failure::Api(ErrorCode::PermanentReportAuthority));
             }
-            crate::remote_placement::submit(
+            let applied = crate::remote_placement::submit(
                 store,
                 services.replicated,
                 controller,
@@ -1345,16 +1345,25 @@ async fn placement_reply(
                 services.signal,
             )
             .await?;
-            if let RemoteResult::Exited {
-                container,
-                exit_status,
-            } = progress.result
+            if let (
+                RemoteResult::Exited {
+                    container,
+                    exit_status,
+                },
+                Applied::Resource(Resource::Permanent(value)),
+            ) = (progress.result, applied)
             {
-                tracing::info!(
-                    service = %progress.work.object.id, permit = progress.work.permit.id,
-                    node = %subject.node_id, container, exit_status,
-                    "committed remote container exit"
-                );
+                if value.observed.iter().any(|row| {
+                    row.permit_id == progress.work.permit.id
+                        && row.state == canaveral_domain::ReplicaState::NotReady
+                        && row.exits > 0
+                }) {
+                    tracing::info!(
+                        service = %progress.work.object.id, permit = progress.work.permit.id,
+                        node = %subject.node_id, container, exit_status,
+                        "committed remote container exit"
+                    );
+                }
             }
             placement::Reply::Reported {
                 nonce,

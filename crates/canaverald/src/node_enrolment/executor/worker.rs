@@ -14,7 +14,7 @@ use std::{
 
 mod driver;
 use driver::{ContainerDriver, Phase};
-use recovery::NaturalExit;
+use recovery::{ArmedDeadline, NaturalExit};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -112,6 +112,7 @@ struct Host {
     queue: Queue,
     runtime: Arc<Mutex<containers::Runtime>>,
     restart_cutoffs: Arc<containers::ExitCutoffs>,
+    restart_contained_at: Option<(Uuid, Instant)>,
     network: Arc<Mutex<Networks>>,
     /// Serves project DNS on a thread of its own; it never takes `network`.
     dns: network::DnsServer,
@@ -309,6 +310,8 @@ impl Worker {
         let restart_cutoffs = cgroups
             .contain_on_restart()
             .map_err(|_| local("host_executor_restart_containment_unconfirmed"))?;
+        let restart_contained_at =
+            BootClock::open().and_then(|clock| clock.sample_non_decreasing());
 
         let (subject, _) = member::MemberState::read(&self.state_dir)?
             .ok_or_else(|| local("host_executor_enrolment_missing"))?
@@ -375,6 +378,7 @@ impl Worker {
             io: Arc::new(threads::io_runtime().map_err(engine_unavailable)?),
             runtime: Arc::new(Mutex::new(runtime)),
             restart_cutoffs: Arc::new(restart_cutoffs),
+            restart_contained_at,
             dns: network.dns_server(),
             publications: Arc::default(),
             network: Arc::new(Mutex::new(Networks {
@@ -884,16 +888,18 @@ impl Host {
         let private = self.queue.root.join(intent.generation.to_string());
         let exit_path = private.join("natural-exit.json");
         if recovering {
-            if cut.may_have_started && !cut.done {
-                let exits = self
-                    .runtime
-                    .try_lock()
-                    .map_err(engine_unavailable)?
-                    .exits_before_fence(execution, &self.restart_cutoffs)
-                    .unwrap_or_default();
-                if cut.recover_exits(&exit_path, exits) {
-                    save(&cut_file, &cut, true)?;
-                }
+            if cut.may_have_started
+                && !cut.done
+                && cut.recover_exits(&exit_path, self.restart_contained_at, || {
+                    Ok(self
+                        .runtime
+                        .try_lock()
+                        .map_err(engine_unavailable)?
+                        .exits_before_fence(execution, &self.restart_cutoffs)
+                        .unwrap_or_default())
+                })?
+            {
+                save(&cut_file, &cut, true)?;
             }
             return self.cleanup(
                 &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
@@ -1236,6 +1242,10 @@ impl Host {
             return Err(local("host_executor_start_unconfirmed"));
         }
         cut.start_confirmed = true;
+        cut.armed_deadline = started.report.armed.map(|armed| ArmedDeadline {
+            boot: started.report.origin.boot,
+            due: armed.due,
+        });
         save(cut_file, cut, true)?;
         self.publications()?.insert(
             intent.generation,
@@ -1511,6 +1521,14 @@ impl Host {
                 next = std::time::Instant::now() + Duration::from_secs(4);
                 if let Some(response) = response.as_ref() {
                     let renewed = binding.dispatch(ss::Event::Renewal(response));
+                    let armed_deadline = renewed.report.armed.map(|armed| ArmedDeadline {
+                        boot: renewed.report.origin.boot,
+                        due: armed.due,
+                    });
+                    if cut.armed_deadline != armed_deadline {
+                        cut.armed_deadline = armed_deadline;
+                        save(cut_file, cut, true)?;
+                    }
                     // Dispatch checks inventory before applying a grant.
                     // A workload can exit while the reply is in flight.
                     if let liveness::TickVerdict::Ended(loss) = liveness::after_observation(

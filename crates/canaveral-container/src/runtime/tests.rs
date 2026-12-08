@@ -1006,6 +1006,24 @@ fn reviewed_exited_member_does_not_report_replica_exit() {
 }
 
 #[test]
+fn replica_exit_status_is_the_maximum_in_either_member_order() {
+    for statuses in [[17, 23], [23, 17]] {
+        let (_dir, fake, mut driver) = fixture();
+        advance(&mut driver, 2);
+        for (member, status) in replica().containers.iter().zip(statuses) {
+            let id = req(1).execution.object(&member.name);
+            fake.0.lock().unwrap().objects.get_mut(&id).unwrap().state =
+                EngineMember::Exited(status);
+        }
+        let observed = observe(&mut driver, 3, Readiness::Unknown);
+        assert!(matches!(
+            observed.replica,
+            Lifecycle::Exited { status: 23, .. }
+        ));
+    }
+}
+
+#[test]
 fn reviewed_capacity_refusal_binds_operation() {
     let (_dir, _fake, mut driver) = fixture();
     driver

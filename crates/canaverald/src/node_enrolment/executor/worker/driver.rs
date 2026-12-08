@@ -130,6 +130,7 @@ impl ContainerDriver {
     }
 
     pub(super) fn fence_natural_end(&self) -> canaveral_vm::Result<()> {
+        let deadline = self.armed_until.load(Ordering::Acquire);
         let natural_end = self.exit.lock().map_err(|_| UNKNOWN)?.is_some();
         let cutoff = if natural_end {
             self.watchdog
@@ -140,8 +141,12 @@ impl ContainerDriver {
         } else {
             None
         };
+        let before_deadline = self
+            .clock
+            .sample_non_decreasing()
+            .is_some_and(|(_, at)| at.0 < deadline);
         self.fence();
-        if let Some(cutoff) = cutoff {
+        if let Some(cutoff) = cutoff.filter(|_| before_deadline) {
             let mut runtime = self.runtime.lock().map_err(|_| UNKNOWN)?;
             if let Ok(exits) = runtime.exits_before_fence(self.execution, &cutoff) {
                 self.record_exits(exits)?;

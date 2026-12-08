@@ -17,8 +17,8 @@ pub(super) fn dispatch_refusal(
     }
 }
 
-// Keep the existing execution cut encoding. The attachment is generic so the
-// same recovery path can be tested without the Linux network adapter.
+// The attachment is generic so the same recovery path can be tested
+// without the Linux network adapter.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cut<A> {
@@ -27,11 +27,20 @@ pub(super) struct Cut<A> {
     pub(super) attach_issued: bool,
     pub(super) may_have_started: bool,
     pub(super) start_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) armed_deadline: Option<ArmedDeadline>,
     #[serde(default)]
     pub(super) natural_exit: Option<(u16, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) refusal: Option<String>,
     pub(super) done: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ArmedDeadline {
+    pub(super) boot: Uuid,
+    pub(super) due: Instant,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -90,6 +99,7 @@ impl<A: Copy> Cut<A> {
             attach_issued: false,
             may_have_started: false,
             start_confirmed: false,
+            armed_deadline: None,
             natural_exit: None,
             refusal: None,
             done: false,
@@ -100,13 +110,20 @@ impl<A: Copy> Cut<A> {
     pub(super) fn recover_exits(
         &mut self,
         path: &Path,
-        observed: impl IntoIterator<Item = (u16, u32)>,
-    ) -> bool {
+        contained_at: Option<(Uuid, Instant)>,
+        observe: impl FnOnce() -> Result<Vec<(u16, u32)>, Failure>,
+    ) -> Result<bool, Failure> {
+        // The post-containment boot-time sample upper-bounds every natural
+        // exit we can recover from the pre-kill cgroup snapshot.
+        let observed = match (self.armed_deadline, contained_at) {
+            (Some(armed), Some((boot, at))) if armed.boot == boot && at < armed.due => observe()?,
+            _ => Vec::new(),
+        };
         let saved = NaturalExit::recover(path, self.generation);
         let exit = NaturalExit::accumulate(self.natural_exit, saved.into_iter().chain(observed));
         let changed = self.natural_exit != exit;
         self.natural_exit = exit;
-        changed
+        Ok(changed)
     }
 
     pub(super) fn issue<T>(
@@ -193,16 +210,76 @@ mod tests {
                 let mut cut = Cut::<u8>::new(generation);
                 cut.may_have_started = true;
                 cut.start_confirmed = true;
+                let boot = Uuid::new_v4();
+                cut.armed_deadline = Some(ArmedDeadline {
+                    boot,
+                    due: Instant(100),
+                });
                 save(&cut_file, &cut, false).unwrap();
                 NaturalExit::persist(&path, generation, first).unwrap();
 
                 assert_eq!(NaturalExit::recover(&path, Uuid::new_v4()), None);
                 let mut recovered = load::<Cut<u8>>(&cut_file).unwrap().unwrap();
-                assert!(recovered.recover_exits(&path, []));
+                assert!(recovered
+                    .recover_exits(&path, None, || Ok(Vec::new()))
+                    .unwrap());
                 assert_eq!(recovered.natural_exit, Some(first));
-                recovered.recover_exits(&path, [second]);
+                recovered
+                    .recover_exits(&path, Some((boot, Instant(99))), || Ok(vec![second]))
+                    .unwrap();
                 assert_eq!(recovered.natural_exit, expected);
             }
+        }
+    }
+
+    #[test]
+    fn recovery_needs_a_same_boot_cutoff_before_the_armed_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("natural-exit.json");
+        let generation = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        NaturalExit::persist(&path, generation, (0, 0)).unwrap();
+        for (armed_deadline, at) in [
+            (None, Some((boot, Instant(99)))),
+            (
+                Some(ArmedDeadline {
+                    boot,
+                    due: Instant(100),
+                }),
+                None,
+            ),
+            (
+                Some(ArmedDeadline {
+                    boot,
+                    due: Instant(100),
+                }),
+                Some((Uuid::new_v4(), Instant(99))),
+            ),
+            (
+                Some(ArmedDeadline {
+                    boot,
+                    due: Instant(100),
+                }),
+                Some((boot, Instant(100))),
+            ),
+            (
+                Some(ArmedDeadline {
+                    boot,
+                    due: Instant(100),
+                }),
+                Some((boot, Instant(101))),
+            ),
+        ] {
+            let mut cut = Cut::<u8>::new(generation);
+            cut.armed_deadline = armed_deadline;
+            // None encodes a legacy cut without the field.
+            let cut_file = dir.path().join("execution.json");
+            save(&cut_file, &cut, true).unwrap();
+            let mut cut = load::<Cut<u8>>(&cut_file).unwrap().unwrap();
+            assert!(cut
+                .recover_exits(&path, at, || panic!("unproven restart exit"))
+                .unwrap());
+            assert_eq!(cut.natural_exit, Some((0, 0)));
         }
     }
 

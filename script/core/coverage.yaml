@@ -282,6 +282,19 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_after_lease_loss_retires_the_exact_permit_and_finishes
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::deletion_finishes_for_terminal_receipts_before_or_after_delete
   - capabilities:
+      - feature:host-executor-restart-exit-requires-live-saved-arm
+      - feature:remote-container-fenced-lease-excludes-exit-policy
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::recovery::tests::recovery_needs_a_same_boot_cutoff_before_the_armed_deadline
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::committed_terminal_report_retires_only_the_exact_container_admission
+  - capabilities:
+      - feature:container-replica-exit-code-is-order-independent
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::replica_exit_status_is_the_maximum_in_either_member_order]
+  - capabilities:
       - feature:remote-replica-exit-status-and-restart-policy
       - feature:host-executor-natural-exit-recovery-across-member-exits
       - container-operation:Runtime.exits_before_fence

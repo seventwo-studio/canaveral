@@ -854,11 +854,16 @@ members fail. For equal codes the reported member ordinal is the lowest
 matching ordinal, for attribution only. The outcome and restart decision
 are independent of observation order and ordinal.
 
-During restart, the supervisor fences surviving cgroups before contacting
-containerd. It merges exit evidence persisted before the crash with statuses
-it can verify for members already empty at that fence. If a shim no longer
-has a member's status, or the pre-kill evidence is unavailable, the host
-cannot include that status.
+On restart, the supervisor fences surviving cgroups before contacting
+containerd. It accepts additional statuses only for members already empty
+at that fence, and only if a boot-time sample after containment has the
+same boot ID as the saved arm and is strictly earlier than its deadline.
+A missing arm, an older execution file, a changed boot, an unavailable
+clock or a fence at or after the deadline leaves only exit evidence
+already saved under authority. A missing shim status cannot be recovered.
+Control rejects new exit reports for a fenced permit. For a retired lease
+whose permit still accepts cleanup, a new exit report records absence
+without applying exit-based restart policy.
 
 Editing a running service's command, arguments or image withdraws the old
 permit's renewal. Control keeps receiving cleanup reports for that permit

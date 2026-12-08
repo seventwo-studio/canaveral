@@ -673,6 +673,20 @@ fn report(
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
     let previous = progress(reader, work)?;
+    let reported_result = next.result;
+    // A terminal receipt accounts for cleanup, but a newly reported exit
+    // after committed retirement cannot decide this replica's restart policy.
+    let next = if previous != Some(next)
+        && matches!(next.result, RemoteResult::Exited { .. })
+        && crate::lease::retired_container_execution(reader, work)?.is_some()
+    {
+        RemoteProgress {
+            result: RemoteResult::Absent,
+            ..next
+        }
+    } else {
+        next
+    };
     if previous == Some(next)
         && matches!(
             next.result,
@@ -728,7 +742,7 @@ fn report(
     if retiring && matches!(next.result, Started | Probe { .. }) {
         return Ok(Plan::new(Applied::Empty));
     }
-    if let Exited { container, .. } = next.result {
+    if let Exited { container, .. } = reported_result {
         let PermanentConfig::Service(spec) = &view.resource.spec.workload else {
             return Err(StoreError::Corrupt.into());
         };

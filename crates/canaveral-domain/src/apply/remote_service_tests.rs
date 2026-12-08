@@ -1151,15 +1151,28 @@ fn remote_exit_evidence_and_no_executor_refusals_are_durable() {
 
 #[test]
 fn committed_terminal_report_retires_only_the_exact_container_admission() {
-    for terminal in [
-        RemoteResult::Exited {
-            container: 0,
-            exit_status: 0,
-        },
-        RemoteResult::Refused {
-            reason: RemoteRefusal::ExecutorRefused,
-        },
-        RemoteResult::Absent,
+    for (terminal, pre_retired) in [
+        (
+            RemoteResult::Exited {
+                container: 0,
+                exit_status: 0,
+            },
+            false,
+        ),
+        (
+            RemoteResult::Exited {
+                container: 0,
+                exit_status: 17,
+            },
+            true,
+        ),
+        (
+            RemoteResult::Refused {
+                reason: RemoteRefusal::ExecutorRefused,
+            },
+            false,
+        ),
+        (RemoteResult::Absent, false),
     ] {
         let (mut tx, object, _, _) = fixture_with_service();
         attest(&mut tx, HOST);
@@ -1240,6 +1253,47 @@ fn committed_terminal_report_retires_only_the_exact_container_admission() {
             Applied::Resource(_)
         ));
         assert_eq!(crate::lease_admission(&tx, id).unwrap(), Some(admission));
+        if pre_retired {
+            let fence = RecordKey::PermanentExecutionFence(work.permit.id);
+            tx.put(fence.clone(), Record::ExecutionRevision(work.permit.id))
+                .unwrap();
+            assert_eq!(
+                remote(&mut tx, CONTROL, report(HOST_KEY, 3, terminal)),
+                Applied::Rejected(ErrorCode::PermanentReportAuthority)
+            );
+            tx.put(fence, Record::Pruned).unwrap();
+            assert_eq!(
+                apply(
+                    &mut tx,
+                    Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        operation: None,
+                        if_match: None,
+                        mutation: Mutation::RetireProtectedExecution {
+                            execution_generation: id
+                        },
+                    })
+                )
+                .unwrap(),
+                Applied::Empty.into()
+            );
+            assert_eq!(
+                remote(
+                    &mut tx,
+                    CONTROL,
+                    report(
+                        HOST_KEY,
+                        3,
+                        RemoteResult::Exited {
+                            container: u16::MAX,
+                            exit_status: 17
+                        }
+                    ),
+                ),
+                Applied::Rejected(ErrorCode::InvalidRequest)
+            );
+        }
         assert!(matches!(
             remote(&mut tx, CONTROL, report(HOST_KEY, 3, terminal)),
             Applied::Resource(_)
@@ -1257,6 +1311,23 @@ fn committed_terminal_report_retires_only_the_exact_container_admission() {
             remote(&mut tx, CONTROL, report(HOST_KEY, 3, terminal)),
             Applied::Empty
         );
+        if pre_retired {
+            assert_eq!(
+                tx.get(&RecordKey::RemoteProgress(work.object, work.replica))
+                    .unwrap(),
+                Some(Record::RemoteProgress(RemoteProgress {
+                    work,
+                    sequence: 3,
+                    result: RemoteResult::Absent,
+                })),
+            );
+            assert_eq!(
+                tx.get(&RecordKey::PermanentRestart(work.object, work.replica))
+                    .unwrap(),
+                None
+            );
+            continue;
+        }
         // A replay of the exact committed terminal report still retires an
         // admission the first report left in place, such as one committed
         // by a release that did not retire on report.
