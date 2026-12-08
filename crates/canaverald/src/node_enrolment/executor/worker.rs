@@ -136,6 +136,35 @@ struct Publication {
     evidence: endpoints::Evidence,
 }
 
+/// The local fence floor, persisted beside the queue and held in the
+/// controller.
+struct LocalFloor<'a> {
+    network: std::sync::MutexGuard<'a, Networks>,
+    path: PathBuf,
+    subject: SubjectId,
+}
+
+impl fence_floor::Floor for LocalFloor<'_> {
+    fn fenced(&self) -> &BTreeSet<network::AssignmentId> {
+        &self.network.floors.fenced_assignments
+    }
+
+    fn commit(&mut self, next: BTreeSet<network::AssignmentId>) -> Result<(), Failure> {
+        save(
+            &self.path,
+            &FenceFloor {
+                subject: self.subject,
+                fenced: next.clone(),
+            },
+            true,
+        )?;
+        let mut floors = self.network.floors.clone();
+        floors.fenced_assignments = next;
+        self.network.set_floors(floors);
+        Ok(())
+    }
+}
+
 impl Networks {
     fn execute(
         &mut self,
@@ -316,7 +345,7 @@ impl Worker {
         let queue = Queue::open(self.queue, subject)?;
         let mut network_floors = network_floors();
         if let Some(record) = load::<FenceFloor>(&queue.root.join("fence-floor.json"))? {
-            if record.subject != subject || record.fenced.len() > 1024 {
+            if record.subject != subject || record.fenced.len() > fence_floor::MAX_FENCED {
                 return Err(local("host_executor_fence_floor_invalid"));
             }
             network_floors.fenced_assignments = record.fenced;
@@ -756,36 +785,24 @@ impl Host {
 
     /// Adds the fenced executions control returned to the local floor.
     fn apply_floor(&self, fenced: Vec<Uuid>) -> Result<(), Failure> {
-        let subject = self.queue.subject;
         let fenced = fenced
             .into_iter()
             .map(network::AssignmentId::try_from)
             .collect::<Result<BTreeSet<_>, _>>()
             .map_err(engine_unavailable)?;
-        // DNS drops these members first: a network operation in flight can
-        // keep the controller, and with it the floor below, for about a second.
-        self.dns.fence_more(&fenced);
-        let mut network = self.networks()?;
-        let mut next = network.floors.fenced_assignments.clone();
-        next.extend(fenced);
-        if next.len() > 1024 {
-            return Err(local("host_executor_fence_floor_full"));
+        fence_floor::add(
+            self.dns.snapshot(),
+            || Ok(self.local_floor(self.networks()?)),
+            &fenced,
+        )
+    }
+
+    fn local_floor<'a>(&self, network: std::sync::MutexGuard<'a, Networks>) -> LocalFloor<'a> {
+        LocalFloor {
+            network,
+            path: self.queue.root.join("fence-floor.json"),
+            subject: self.queue.subject,
         }
-        if next != network.floors.fenced_assignments {
-            self.dns.fence(&next);
-            save(
-                &self.queue.root.join("fence-floor.json"),
-                &FenceFloor {
-                    subject,
-                    fenced: next.clone(),
-                },
-                true,
-            )?;
-            let mut floors = network.floors.clone();
-            floors.fenced_assignments = next;
-            network.set_floors(floors);
-        }
-        Ok(())
     }
 
     fn reap_finished(&self, done: &[Intent], fenced: &[Uuid]) -> Result<(), Failure> {
@@ -803,26 +820,14 @@ impl Host {
         if completed.is_empty() {
             return Ok(());
         }
-        let mut network = self.network.try_lock().map_err(engine_unavailable)?;
-        let mut next = network.floors.fenced_assignments.clone();
-        for intent in &completed {
-            next.remove(&intent.generation.try_into().map_err(engine_unavailable)?);
-        }
-        if next != network.floors.fenced_assignments {
-            save(
-                &self.queue.root.join("fence-floor.json"),
-                &FenceFloor {
-                    subject: self.queue.subject,
-                    fenced: next.clone(),
-                },
-                true,
-            )?;
-            let mut floors = network.floors.clone();
-            floors.fenced_assignments = next.clone();
-            network.set_floors(floors);
-            self.dns.fence(&next);
-        }
-        drop(network);
+        let reaped = completed
+            .iter()
+            .map(|intent| network::AssignmentId::try_from(intent.generation))
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(engine_unavailable)?;
+        let mut floor = self.local_floor(self.network.try_lock().map_err(engine_unavailable)?);
+        fence_floor::remove(self.dns.snapshot(), &mut floor, &reaped)?;
+        drop(floor);
         for intent in completed {
             // Preserve the done cut until its launchable queue entry is gone.
             self.queue
