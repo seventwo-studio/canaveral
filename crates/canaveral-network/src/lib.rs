@@ -511,6 +511,8 @@ pub struct ProjectNetworks<E> {
     state: State,
     floors: AuthorityFloors,
     authority_held: bool,
+    /// The host-level part of `authority_held`: DNS answers nothing.
+    dns_held: bool,
     dns: DnsSnapshot,
 }
 
@@ -552,6 +554,7 @@ impl<E: Engine> ProjectNetworks<E> {
             state,
             floors: floors.clone(),
             authority_held: false,
+            dns_held: false,
             dns: DnsSnapshot::default(),
         };
         controller.refresh(floors)?;
@@ -876,10 +879,67 @@ impl<E: Engine> ProjectNetworks<E> {
     }
 
     /// Scoped, ready addresses for the local resolver. Expiry is evaluated at
-    /// lookup even when the caller has not performed recovery.
+    /// lookup even when the caller has not performed recovery. It answers
+    /// from the same members as the published resolver view.
     pub fn lookup(&self, network: Network, name: &EndpointName, now: Deadline) -> Vec<Ipv4Addr> {
-        self.active_project(network, now)
-            .map_or_else(Vec::new, |project| ready_addresses(project, name, now))
+        if !self.dns_serving() || self.state.boot != now.clock {
+            return Vec::new();
+        }
+        self.state
+            .projects
+            .get(&network.project)
+            .filter(|project| project.network == network)
+            .and_then(|project| self.answerable(&network.project, project))
+            .map_or_else(Vec::new, |project| ready_addresses(&project, name, now))
+    }
+
+    /// Whether DNS may answer on this host at all. This is the authority hold
+    /// without its member-level part, which removes only the members it
+    /// names (see [`Self::answerable`]).
+    fn dns_serving(&self) -> bool {
+        self.journal.healthy().is_ok() && !self.dns_held
+    }
+
+    /// The members of `project` DNS may name and answer, or None when the
+    /// project itself has no authority.
+    ///
+    /// Project-level: removal, a held project (its installed inventory could
+    /// not be confirmed) and a pending Ensure or Remove, which change the
+    /// bridge and subnet every member uses. Member-level: a pending Attach,
+    /// Ready or Detach removes the member it names, a fence pending on the
+    /// project network removes the members of its assignment, and a floor
+    /// that retires an attachment or fences an assignment removes those
+    /// members. Each of these rewrites only the named member's port, rules
+    /// entry or readiness; every other member's committed state stays
+    /// installed. A pending deadline renewal removes nothing: the committed
+    /// deadline it replaces stays installed and every lookup checks it.
+    fn answerable(&self, id: &ProjectId, project: &Project) -> Option<Project> {
+        if project.removed || project.held {
+            return None;
+        }
+        let pending = match self.state.pending.get(id).map(|pending| &pending.effect) {
+            None | Some(Effect::RenewDeadline(..)) => None,
+            Some(
+                Effect::Attach(endpoint, ..)
+                | Effect::Ready(endpoint, _)
+                | Effect::Detach(endpoint),
+            ) => Some(endpoint.spec.attachment),
+            Some(Effect::Ensure(..) | Effect::Remove(..) | Effect::Fence(..)) => return None,
+        };
+        let fenced: BTreeSet<_> = self
+            .state
+            .fences
+            .values()
+            .filter(|(subject, _)| *subject == project.network)
+            .map(|(_, assignment)| *assignment)
+            .collect();
+        let mut project = project.clone();
+        project.endpoints.retain(|_, endpoint| {
+            Some(endpoint.spec.attachment) != pending
+                && !fenced.contains(&endpoint.spec.assignment)
+                && !self.member_stale(endpoint)
+        });
+        Some(project)
     }
 
     /// The resolver's view of this controller. It is published at every
@@ -919,31 +979,17 @@ impl<E: Engine> ProjectNetworks<E> {
         result
     }
 
-    /// Publish what DNS may answer. A project with an operation in flight or
-    /// a fence pending on its network answers nothing. A deadline renewal is
-    /// the exception: the committed deadline it replaces stays installed
-    /// until it is replaced, and every lookup checks it against the clock.
+    /// Publish what DNS may answer: the members [`Self::answerable`] keeps,
+    /// while the host serves at all.
     fn publish(&self) {
-        let serving = self.journal.healthy().is_ok() && !self.authority_held;
-        let projects =
-            self.state
-                .projects
-                .iter()
-                .filter(|(id, project)| {
-                    serving
-                        && !project.removed
-                        && !project.held
-                        && self.state.pending.get(id).is_none_or(|pending| {
-                            matches!(pending.effect, Effect::RenewDeadline(..))
-                        })
-                        && !self
-                            .state
-                            .fences
-                            .values()
-                            .any(|(subject, _)| *subject == project.network)
-                })
-                .map(|(id, project)| (*id, project.clone()))
-                .collect();
+        let serving = self.dns_serving();
+        let projects = self
+            .state
+            .projects
+            .iter()
+            .filter(|_| serving)
+            .filter_map(|(id, project)| Some((*id, self.answerable(id, project)?)))
+            .collect();
         let assignments = self
             .state
             .projects
@@ -980,6 +1026,7 @@ impl<E: Engine> ProjectNetworks<E> {
             || incoming.fenced_assignments.len() > MAX_FENCED
         {
             self.authority_held = true;
+            self.dns_held = true;
             return Err(Error::AuthorityFloor);
         }
         let last_prefix = self.floors.sealed_through;
@@ -988,6 +1035,7 @@ impl<E: Engine> ProjectNetworks<E> {
         let now = self.engine.now()?;
         if now.clock.is_nil() {
             self.authority_held = true;
+            self.dns_held = true;
             return Err(Error::Engine);
         }
         self.update_authority_hold(now);
@@ -995,17 +1043,30 @@ impl<E: Engine> ProjectNetworks<E> {
     }
 
     fn update_authority_hold(&mut self, now: Deadline) {
-        self.authority_held = self.state.boot != now.clock
-            || self
-                .state
+        let projects = || {
+            self.state
                 .projects
                 .values()
-                .any(|project| self.stale(project))
-            || self
-                .state
-                .pending
-                .values()
-                .any(|pending| self.stale(&pending.committed));
+                .chain(
+                    self.state
+                        .pending
+                        .values()
+                        .map(|pending| &pending.committed),
+                )
+                .filter(|project| !project.removed)
+        };
+        // A retired network generation, or another boot, holds DNS for the
+        // whole host. A floor naming one member holds operations but takes
+        // only that member out of DNS.
+        self.dns_held = self.state.boot != now.clock
+            || projects().any(|project| !self.current(project.network));
+        self.authority_held = self.dns_held
+            || projects().any(|project| {
+                project
+                    .endpoints
+                    .values()
+                    .any(|endpoint| self.member_stale(endpoint))
+            });
         // Every caller has saved before this; DNS must see the hold change.
         self.publish();
     }
@@ -1013,16 +1074,22 @@ impl<E: Engine> ProjectNetworks<E> {
     fn stale(&self, project: &Project) -> bool {
         !project.removed
             && (!self.current(project.network)
-                || project.endpoints.values().any(|endpoint| {
-                    self.floors
-                        .retired_attachments
-                        .contains(&endpoint.spec.attachment)
-                        || (endpoint.state != EndpointState::Fenced
-                            && self
-                                .floors
-                                .fenced_assignments
-                                .contains(&endpoint.spec.assignment))
-                }))
+                || project
+                    .endpoints
+                    .values()
+                    .any(|endpoint| self.member_stale(endpoint)))
+    }
+
+    /// A floor retired this attachment or fenced this live assignment.
+    fn member_stale(&self, endpoint: &Endpoint) -> bool {
+        self.floors
+            .retired_attachments
+            .contains(&endpoint.spec.attachment)
+            || (endpoint.state != EndpointState::Fenced
+                && self
+                    .floors
+                    .fenced_assignments
+                    .contains(&endpoint.spec.assignment))
     }
 
     fn check_range(&self) -> Result<(), Error> {
@@ -1660,7 +1727,7 @@ pub(crate) struct DnsView {
     serving: bool,
     projects: BTreeMap<ProjectId, Project>,
     /// Every assignment with an unfenced endpoint, so a newer caller floor
-    /// holds the resolver as the controller's own refresh would.
+    /// removes its members as the controller's own refresh would.
     assignments: BTreeSet<AssignmentId>,
 }
 
@@ -1679,8 +1746,8 @@ pub struct DnsSnapshot(Arc<Mutex<DnsAuthority>>);
 
 impl DnsSnapshot {
     /// Replace the assignments the caller's floor fences. Until the
-    /// controller refreshes with that floor, a view naming one of them
-    /// answers nothing.
+    /// controller refreshes with that floor, their members are left out of
+    /// every view, as queriers and as answers.
     pub fn fence(&self, fenced: &BTreeSet<AssignmentId>) {
         if let Ok(mut authority) = self.0.lock() {
             authority.fenced.clone_from(fenced);
@@ -1700,14 +1767,16 @@ impl DnsSnapshot {
         }
     }
 
-    /// The current view, or one that answers nothing.
+    /// The current view without the caller-fenced members, or one that
+    /// answers nothing.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn view(&self) -> Arc<DnsView> {
         match self.0.lock() {
             Ok(authority) if authority.view.assignments.is_disjoint(&authority.fenced) => {
                 authority.view.clone()
             }
-            _ => Arc::default(),
+            Ok(authority) => Arc::new(authority.view.without(&authority.fenced)),
+            Err(_) => Arc::default(),
         }
     }
 }
@@ -1724,6 +1793,19 @@ pub(crate) enum DnsServe {
 
 #[cfg(any(target_os = "linux", test))]
 impl DnsView {
+    /// This view without the members of `fenced`.
+    fn without(&self, fenced: &BTreeSet<AssignmentId>) -> Self {
+        let mut view = self.clone();
+        for project in view.projects.values_mut() {
+            project
+                .endpoints
+                .retain(|_, endpoint| !fenced.contains(&endpoint.spec.assignment));
+        }
+        view.assignments
+            .retain(|assignment| !fenced.contains(assignment));
+        view
+    }
+
     fn project(&self, network: Network, now: Deadline) -> Option<&Project> {
         if !self.serving || self.boot != now.clock {
             return None;

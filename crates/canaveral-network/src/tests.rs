@@ -1690,9 +1690,10 @@ fn dns_answers_from_the_published_view_while_a_renewal_holds_the_controller() {
     ));
 }
 
-/// Fencing one project's assignment clears the authority hold its floor
-/// set, and the resolver view must follow: the other project resolves
-/// again as soon as the fence completes, not at the next operation.
+/// A floor fencing one member holds operations until the member is fenced
+/// locally, but takes only that member out of DNS: the other project
+/// resolves throughout, and once the fence completes `lookup` and the view
+/// still agree.
 #[test]
 fn completed_fence_republishes_the_view_for_other_projects() {
     let dir = directory();
@@ -1711,7 +1712,10 @@ fn completed_fence_republishes_the_view_for_other_projects() {
     let mut floors = driver.floors.clone();
     floors.fenced_assignments.insert(spec(a, 11).assignment);
     driver.refresh_floors(&floors).unwrap();
-    assert!(driver.dns().view().ready(b, &name, now(1)).is_empty());
+    assert!(driver.authority_held);
+    assert!(driver.dns().view().ready(a, &name, now(1)).is_empty());
+    assert!(driver.lookup(a, &name, now(1)).is_empty());
+    assert_eq!(driver.dns().view().ready(b, &name, now(1)), [address]);
     assert_eq!(
         run_with(
             &mut driver,
@@ -1721,6 +1725,9 @@ fn completed_fence_republishes_the_view_for_other_projects() {
         ),
         Outcome::Fenced
     );
+    assert!(!driver.authority_held);
+    assert!(driver.dns().view().ready(a, &name, now(1)).is_empty());
+    assert!(driver.lookup(a, &name, now(1)).is_empty());
     assert_eq!(driver.lookup(b, &name, now(1)), [address]);
     assert_eq!(driver.dns().view().ready(b, &name, now(1)), [address]);
 }
@@ -1754,14 +1761,25 @@ fn the_resolver_view_answers_nothing_without_authority() {
         ..now(1)
     };
     assert!(ready(&driver, a, foreign).is_empty());
+    assert!(driver.lookup(a, &name, foreign).is_empty());
 
-    // Held authority: a floor fencing a live assignment holds every project.
+    // Held authority: a retired network generation holds every project.
     let mut floors = driver.floors.clone();
-    floors.fenced_assignments.insert(spec(a, 11).assignment);
+    floors.retired_networks.insert(a);
     driver.refresh_floors(&floors).unwrap();
     assert!(ready(&driver, a, now(1)).is_empty());
     assert!(ready(&driver, b, now(1)).is_empty());
+    assert!(driver.lookup(b, &name, now(1)).is_empty());
     driver.refresh_floors(&AuthorityFloors::empty()).unwrap();
+    assert_eq!(ready(&driver, b, now(1)), [second_address]);
+
+    // An unhealthy journal holds every project.
+    driver.journal.set_healthy(false);
+    driver.publish();
+    assert!(ready(&driver, b, now(1)).is_empty());
+    assert!(driver.lookup(b, &name, now(1)).is_empty());
+    driver.journal.set_healthy(true);
+    driver.publish();
     assert_eq!(ready(&driver, b, now(1)), [second_address]);
 
     // A fence still pending on A's network holds A only.
@@ -1796,4 +1814,201 @@ fn the_resolver_view_answers_nothing_without_authority() {
     assert!(driver.state.projects[&b.project].held);
     assert!(ready(&driver, b, now(1)).is_empty());
     assert_eq!(ready(&driver, a, now(1)), [first_address]);
+}
+
+/// A member's own fence or pending operation takes only that member out of
+/// project DNS, as an answer and as a querier; the other members of the
+/// project keep resolving, and `lookup` agrees with the published view.
+#[test]
+fn member_fences_and_operations_silence_only_their_member() {
+    let dir = directory();
+    let engine = Fake::default();
+    let range = Range {
+        project_prefix: 28,
+        ..RANGE
+    };
+    let mut driver = ProjectNetworks::open(
+        &dir.path().canonicalize().unwrap(),
+        range,
+        &AuthorityFloors::empty(),
+        engine.clone(),
+    )
+    .unwrap();
+    let project = network(1);
+    let (web, api): (EndpointName, EndpointName) = (
+        "web".to_owned().try_into().unwrap(),
+        "api".to_owned().try_into().unwrap(),
+    );
+    run(&mut driver, 1, Command::Ensure(project));
+    let (b, b_address) = attach(
+        &mut driver,
+        2,
+        AttachmentSpec {
+            service: api.clone(),
+            ..spec(project, 21)
+        },
+    );
+    let (a, a_address) = attach(&mut driver, 3, spec(project, 11));
+    run(&mut driver, 4, Command::Ready(b, true));
+    run(&mut driver, 5, Command::Ready(a, true));
+    let query = |name: &str| dns_query(&[name, "cnv"]);
+    // What one name resolves to, from the published view and from lookup,
+    // which must agree.
+    let names = |driver: &ProjectNetworks<Fake>, name: &EndpointName| {
+        let view = driver.dns().view().ready(project, name, now(1));
+        assert_eq!(
+            view,
+            driver.lookup(project, name, now(1)),
+            "view and lookup"
+        );
+        view
+    };
+    // Whether a querier at `source` gets a reply at all.
+    let replies = |driver: &ProjectNetworks<Fake>, source: Ipv4Addr| {
+        matches!(
+            driver.dns().view().serve(
+                project,
+                source,
+                &query("api"),
+                now(1),
+                false,
+                |view, network, name, now| { Some(view.ready(network, name, now)) }
+            ),
+            DnsServe::Reply(..)
+        )
+    };
+    let b_resolves = |driver: &ProjectNetworks<Fake>| {
+        assert_eq!(names(driver, &api), [b_address]);
+        assert!(replies(driver, b_address), "B is answered");
+    };
+    let a_silent = |driver: &ProjectNetworks<Fake>| {
+        assert!(names(driver, &web).is_empty(), "A is never named");
+        assert!(!replies(driver, a_address), "A is never answered");
+    };
+    b_resolves(&driver);
+    assert_eq!(names(&driver, &web), [a_address]);
+    assert!(replies(&driver, a_address));
+
+    // A pending Ready of A.
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        run(&mut driver, 6, Command::Ready(a, false)),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(matches!(
+        driver.state.pending[&project.project].effect,
+        Effect::Ready(..)
+    ));
+    b_resolves(&driver);
+    a_silent(&driver);
+    run(&mut driver, 7, Command::Recover);
+    run(&mut driver, 8, Command::Ready(a, true));
+    assert_eq!(names(&driver, &web), [a_address]);
+
+    // A pending Attach of a new member C, which is never named either.
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        run(&mut driver, 9, Command::Attach(spec(project, 13))),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(matches!(
+        driver.state.pending[&project.project].effect,
+        Effect::Attach(..)
+    ));
+    b_resolves(&driver);
+    assert_eq!(names(&driver, &web), [a_address]);
+    assert!(names(&driver, &"web-13".to_owned().try_into().unwrap()).is_empty());
+    run(&mut driver, 10, Command::Recover);
+
+    // A floor fencing A, before the controller fences it locally, and the
+    // same assignment fenced in the resolver ahead of the controller.
+    let mut floors = driver.floors.clone();
+    floors
+        .fenced_assignments
+        .insert(spec(project, 11).assignment);
+    driver.refresh_floors(&floors).unwrap();
+    b_resolves(&driver);
+    a_silent(&driver);
+    driver.refresh_floors(&AuthorityFloors::empty()).unwrap();
+    assert_eq!(names(&driver, &web), [a_address]);
+    driver
+        .dns()
+        .fence_more(&BTreeSet::from([spec(project, 11).assignment]));
+    b_resolves(&driver);
+    assert!(driver.dns().view().ready(project, &web, now(1)).is_empty());
+    assert!(!replies(&driver, a_address));
+    driver.dns().fence(&BTreeSet::new());
+
+    // A's cleanup: its fence pending, then complete, then its detach pending.
+    engine.0.lock().unwrap().unavailable = true;
+    assert_eq!(
+        run(
+            &mut driver,
+            11,
+            Command::Fence(project, spec(project, 11).assignment)
+        ),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(!driver.state.fences.is_empty(), "the fence is pending");
+    engine.0.lock().unwrap().unavailable = false;
+    b_resolves(&driver);
+    a_silent(&driver);
+    run(&mut driver, 12, Command::Recover);
+    assert!(driver.state.fences.is_empty(), "the fence completed");
+    b_resolves(&driver);
+    a_silent(&driver);
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(detach(&mut driver, 13, a), Outcome::Refused(Refusal::Held));
+    assert!(matches!(
+        driver.state.pending[&project.project].effect,
+        Effect::Detach(..)
+    ));
+    b_resolves(&driver);
+    a_silent(&driver);
+    run(&mut driver, 14, Command::Recover);
+    assert!(driver.state.pending.is_empty());
+    assert!(!driver.state.projects[&project.project]
+        .endpoints
+        .contains_key(&a.attachment));
+    b_resolves(&driver);
+    a_silent(&driver);
+
+    // Ensure and Remove stay project-level. Neither can be pending while a
+    // member is live (Ensure needs an absent or removed project, Remove an
+    // empty one), so build that state directly.
+    let installed = driver.state.projects[&project.project].clone();
+    for effect in [
+        Effect::Ensure(project, installed.subnet),
+        Effect::Remove(project, installed.subnet),
+    ] {
+        driver.state.pending.insert(
+            project.project,
+            Pending {
+                id: None,
+                effect,
+                committed: installed.clone(),
+                success: Outcome::Updated,
+            },
+        );
+        driver.publish();
+        assert!(
+            names(&driver, &api).is_empty(),
+            "a project-level operation holds B"
+        );
+        assert!(!replies(&driver, b_address));
+    }
+    driver.state.pending.clear();
+    driver.publish();
+    b_resolves(&driver);
+    // A removed project keeps no members; a tombstone that did would still
+    // answer nothing.
+    driver
+        .state
+        .projects
+        .get_mut(&project.project)
+        .unwrap()
+        .removed = true;
+    driver.publish();
+    assert!(names(&driver, &api).is_empty(), "a removed project holds B");
+    assert!(!replies(&driver, b_address));
 }

@@ -114,12 +114,25 @@ one-second window. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
 The resolver answers from a view the network controller publishes at every
 journal write and authority refresh, never from the controller itself, so a
-network operation in flight does not delay a lookup. A project with an
-operation in flight or a pending fence answers nothing, as before; a deadline
-renewal is the exception, because the committed deadline it replaces stays
-installed until the renewal commits and every lookup checks it against the
-boot clock. A caller floor that fences an assignment holds the resolver at
-once, before the controller refreshes with it. The enrolled executor polls a
+network operation in flight does not delay a lookup. `lookup` answers from
+the same members as the view.
+
+What takes a member out of DNS is scoped to what it changes. A member that
+is out of DNS is neither named in an answer nor answered as a querier.
+
+| Scope | Cause | Why |
+| --- | --- | --- |
+| Host | Journal unhealthy, another boot's clock, a floor that retires a network generation, or a floor the controller cannot take | Nothing the controller holds can be trusted |
+| Project | Project removed or held (installed inventory unconfirmed), or a pending Ensure or Remove | These change the bridge and subnet every member uses |
+| Member | A pending Attach, Ready or Detach; a fence pending on the project network; a floor that retires its attachment or fences its assignment, in the controller or ahead of it in the resolver | Each rewrites only that member's port, rule entry or readiness, and every other member's committed state stays installed |
+| None | A pending deadline renewal | The committed deadline it replaces stays installed until the renewal commits, and every lookup checks it against the boot clock |
+
+A member-level floor still holds every non-recovery network operation on
+the host until the member is fenced locally; only DNS narrows. An Ensure or
+Remove cannot be pending while a member is live: Ensure needs an absent or
+removed project, and Remove needs an empty one. A member's own endpoint also
+leaves DNS when its committed deadline passes. A caller floor reaches the
+resolver before the controller refreshes with it. The enrolled executor polls a
 `DnsServer` every 20 ms on a thread of its own, which takes neither the
 controller lock nor the runtime lock, and supplies a separate live projection
 of committed endpoint handles. A lookup is answered within one poll period

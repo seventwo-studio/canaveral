@@ -198,8 +198,10 @@ static int steady(const char *name, unsigned long seconds) {
 
 // The fixture's observer: from a namespace it joined with nsenter, look up
 // `name` every 250 ms for `seconds` through the nameserver in `config`, and
-// print one timestamped line per lookup. It never fails on a lookup.
-static int watch(const char *name, unsigned long seconds, const char *config) {
+// print one timestamped line per lookup, starting with `label`. It never
+// fails on a lookup.
+static int watch(const char *name, unsigned long seconds, const char *config,
+                 const char *label) {
     const struct timespec step = { .tv_nsec = 250000000 };
     for (unsigned long sample = 0; sample < seconds * 4; ++sample) {
         struct timespec sent, done;
@@ -211,8 +213,8 @@ static int watch(const char *name, unsigned long seconds, const char *config) {
         char text[INET_ADDRSTRLEN] = "-";
         if (result == LOOKUP_OK) (void)inet_ntop(AF_INET, &address, text, sizeof text);
         long took = (done.tv_sec - sent.tv_sec) * 1000 + (done.tv_nsec - sent.tv_nsec) / 1000000;
-        (void)fprintf(stderr, "client-dns %lld.%03ld #%lu %s rcode=%d address=%s took_ms=%ld\n",
-                      (long long)sent.tv_sec, sent.tv_nsec / 1000000, sample,
+        (void)fprintf(stderr, "%s %lld.%03ld #%lu %s rcode=%d address=%s took_ms=%ld\n",
+                      label, (long long)sent.tv_sec, sent.tv_nsec / 1000000, sample,
                       result == LOOKUP_OK ? "ok"
                           : result == LOOKUP_SILENT ? "silent" : "no-address",
                       rcode, text, took);
@@ -232,8 +234,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "serve")) return serve();
     if (argc == 4 && !strcmp(argv[1], "steady"))
         return seconds_argument(argv[3], &seconds) ? steady(argv[2], seconds) : 5;
-    if (argc == 5 && !strcmp(argv[1], "watch"))
-        return seconds_argument(argv[3], &seconds) ? watch(argv[2], seconds, argv[4]) : 5;
+    if ((argc == 5 || argc == 6) && !strcmp(argv[1], "watch"))
+        return seconds_argument(argv[3], &seconds)
+            ? watch(argv[2], seconds, argv[4], argc == 6 ? argv[5] : "client-dns") : 5;
     if (argc != 3 || strcmp(argv[1], "fetch")) return 5;
     const struct timespec retry = { .tv_nsec = 100000000 };
     enum fetch_result furthest = FETCH_DNS;

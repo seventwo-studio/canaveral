@@ -762,8 +762,8 @@ impl Host {
             .map(network::AssignmentId::try_from)
             .collect::<Result<BTreeSet<_>, _>>()
             .map_err(engine_unavailable)?;
-        // DNS holds first: a network operation in flight can keep the
-        // controller, and with it the floor below, for about a second.
+        // DNS drops these members first: a network operation in flight can
+        // keep the controller, and with it the floor below, for about a second.
         self.dns.fence_more(&fenced);
         let mut network = self.networks()?;
         let mut next = network.floors.fenced_assignments.clone();
