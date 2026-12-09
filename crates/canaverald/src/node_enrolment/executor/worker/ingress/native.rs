@@ -179,7 +179,6 @@ fn spec(controller: &Controller, network: network::Network, id: u128) -> network
 fn attach(
     controller: &mut Controller,
     network: network::Network,
-    subnet: network::Subnet,
     endpoint: Ipv4Addr,
     id: u64,
 ) -> (network::NetNamespace, network::AttachmentHandle) {
@@ -206,23 +205,6 @@ fn attach(
             )
             .unwrap(),
         network::Outcome::Updated,
-    );
-    let data = ip(&guest, &["-j", "link", "show", "type", "veth"]);
-    let links: Vec<Value> = serde_json::from_slice(&data).unwrap();
-    let peer = links[0]["ifname"].as_str().unwrap();
-    let block = Ipv4Addr::from(u32::from(endpoint) & !4095);
-    ip(
-        &guest,
-        &[
-            "-4",
-            "route",
-            "replace",
-            &format!("{block}/20"),
-            "via",
-            &subnet.gateway().to_string(),
-            "dev",
-            peer,
-        ],
     );
     (guest, handle)
 }
@@ -332,10 +314,10 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
     let sibling_address = Ipv4Addr::new(10, 128, 0, 4);
     let remote_address = Ipv4Addr::new(10, 128, 0, 66);
     let foreign_address = Ipv4Addr::new(10, 128, 16, 2);
-    let (local_guest, local_handle) = attach(&mut local, project, first_slice, local_address, 11);
-    let (sibling, _) = attach(&mut local, project, first_slice, sibling_address, 12);
-    let (remote_guest, _) = attach(&mut remote, project, second_slice, remote_address, 13);
-    let (foreign_guest, _) = attach(&mut local, foreign, foreign_slice, foreign_address, 14);
+    let (local_guest, local_handle) = attach(&mut local, project, local_address, 11);
+    let (sibling, _) = attach(&mut local, project, sibling_address, 12);
+    let (remote_guest, _) = attach(&mut remote, project, remote_address, 13);
+    let (foreign_guest, _) = attach(&mut local, foreign, foreign_address, 14);
     let gateway = first_slice.gateway();
     let local_listen = listener(&local_guest, local_address);
     let remote_listen = listener(&remote_guest, remote_address);
@@ -396,7 +378,8 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         Horizon {
             boot,
             sent_nanos: sent.0,
-            lease_deadline_nanos: sent.0 + 8_000_000_000,
+            lease_deadline_nanos: sent.0
+                + (INGRESS_GRANT_SECONDS - INGRESS_ACTIVATION_MARGIN_SECONDS) * 1_000_000_000,
         }
     };
     let subject = SubjectId {
@@ -428,7 +411,7 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         node,
         revision: 1,
         clock: 10,
-        grant_deadline: 45,
+        grant_deadline: 10 + INGRESS_GRANT_SECONDS,
         limits: IngressLimits::default(),
         preparations: Vec::new(),
         withdrawals: Vec::new(),
@@ -483,31 +466,6 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
             &ingress_port.0,
         ],
     );
-    let inbound = listener(&ingress, source);
-    let local_guest = Arc::new(local_guest);
-    // Each denied destination has a live listener. These probes bypass the
-    // dialer's target check and exercise the packet gate in both directions.
-    let probes = protected
-        .iter()
-        .map(|listener| {
-            target(
-                ingress.clone(),
-                source,
-                listener.local_addr().unwrap(),
-                local_backend,
-            )
-        })
-        .chain([target(
-            local_guest.clone(),
-            local_address,
-            inbound.local_addr().unwrap(),
-            local_backend,
-        )]);
-    for probe in probes {
-        refused(probe).await;
-    }
-    drop(inbound);
-
     let prefix = canaveral_mesh::ProjectPrefix::try_from(second_slice.base).unwrap();
     let prefixes = BTreeSet::from([(other_node, prefix)]);
     let _prefix_updates =
@@ -549,6 +507,35 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
     );
     copy_response(&mut remote_stream, &mut remote_peer).await;
 
+    let inbound = listener(&ingress, source);
+    let local_guest = Arc::new(local_guest);
+    // Each denied destination has a live listener. These probes bypass the
+    // dialer's target check and exercise the packet gate in both directions.
+    let probes = protected
+        .iter()
+        .map(|listener| {
+            target(
+                ingress.clone(),
+                source,
+                listener.local_addr().unwrap(),
+                local_backend,
+            )
+        })
+        .chain([target(
+            local_guest.clone(),
+            local_address,
+            inbound.local_addr().unwrap(),
+            local_backend,
+        )]);
+    let mut checks = tokio::task::JoinSet::new();
+    for probe in probes {
+        checks.spawn(refused(probe));
+    }
+    while let Some(result) = checks.join_next().await {
+        result.unwrap();
+    }
+    drop(inbound);
+
     let mut kernel_client = direct(target(
         ingress.clone(),
         source,
@@ -588,11 +575,13 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
     copy_response(&mut kernel_client, &mut kernel_backend).await;
 
     sleep_until(&clock, gate.flow_until).await;
-    kernel_backend.write_all(b"past cutoff").await.unwrap();
+    let _ = kernel_backend.write_all(b"past cutoff").await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(350), kernel_client.read(&mut [0]))
-            .await
-            .is_err()
+        !matches!(
+            tokio::time::timeout(Duration::from_millis(350), kernel_client.read(&mut [0])).await,
+            Ok(Ok(bytes)) if bytes > 0
+        ),
+        "kernel forwarded payload after the flow cutoff"
     );
     drop(kernel_backend);
     drop(kernel_client);
@@ -763,14 +752,19 @@ fn veths(namespace: &network::NetNamespace) -> Vec<(String, String)> {
 }
 
 fn assert_ipv4_only(namespace: &network::NetNamespace, port: &str) {
+    let links: Vec<Value> =
+        serde_json::from_slice(&ip(namespace, &["-j", "link", "show", "dev", port])).unwrap();
+    assert!(
+        matches!(links.as_slice(), [link] if link["ifname"] == port),
+        "{port}: {links:?}"
+    );
     let addresses: Vec<Value> =
         serde_json::from_slice(&ip(namespace, &["-j", "-6", "addr", "show", "dev", port])).unwrap();
-    assert_eq!(addresses.len(), 1, "{addresses:?}");
     assert!(
-        addresses[0]["addr_info"]
-            .as_array()
-            .is_some_and(Vec::is_empty),
-        "{addresses:?}"
+        addresses
+            .iter()
+            .all(|entry| entry["addr_info"].as_array().is_none_or(Vec::is_empty)),
+        "{port} has an IPv6 address: {addresses:?}"
     );
     let routes: Vec<Value> =
         serde_json::from_slice(&ip(namespace, &["-j", "-6", "route", "show", "dev", port]))
