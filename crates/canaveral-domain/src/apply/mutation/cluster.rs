@@ -999,6 +999,7 @@ pub(super) fn prepare(
             }
             if hold.fenced {
                 permanent::fence(&mut plan, reader, *node)?;
+                project_network::fence(&mut plan, reader, *node)?;
             }
             for key in released {
                 let RecordKey::AssignmentNode(workload) = key else {
@@ -1101,5 +1102,6 @@ fn unassign(
     plan.put(key, Record::Pruned);
     plan.put(RecordKey::AssignmentRevision(workload_id), Record::Pruned);
     plan.put(RecordKey::PermanentReservation(workload_id), Record::Pruned);
+    project_network::retire_member(&mut plan, reader, node, workload_id)?;
     Ok(plan)
 }

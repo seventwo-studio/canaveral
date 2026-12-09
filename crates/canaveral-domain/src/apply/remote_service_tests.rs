@@ -127,6 +127,29 @@ fn attest(tx: &mut MemoryTransaction, node: NodeActor) {
     );
 }
 
+fn confirm_network_cleanup(tx: &mut MemoryTransaction, object: Object, node: NodeActor) {
+    let project = object.collection.project().unwrap();
+    let slice = committed_project_network(tx, project)
+        .unwrap()
+        .unwrap()
+        .slices()
+        .find(|slice| slice.node == node)
+        .unwrap();
+    assert!(slice.empty);
+    assert_eq!(
+        remote(
+            tx,
+            CONTROL,
+            RemotePlacement::ReleaseNetwork {
+                project,
+                node,
+                generation: slice.generation,
+            }
+        ),
+        Applied::Empty
+    );
+}
+
 fn placement(tx: &MemoryTransaction, object: Object, replica: u16) -> View {
     read_as(
         tx,
@@ -622,6 +645,8 @@ fn a_retiring_replica_counts_until_its_release() {
         Applied::Resource(Resource::Node(_))
     ));
     assert_eq!(assigned(&tx, object, 1), None);
+    assert_eq!(chosen(&tx, object, 0), Some(THIRD));
+    confirm_network_cleanup(&mut tx, object, SECOND);
     assert_eq!(chosen(&tx, object, 0), Some(SECOND));
 }
 
@@ -2239,6 +2264,7 @@ fn remote_launch_edits_wait_for_old_permit_cleanup_before_replacement() {
             remote(&mut tx, CONTROL, release(1)),
             Applied::Resource(Resource::Node(_))
         ));
+        confirm_network_cleanup(&mut tx, object, HOST);
         let View::ServicePlacement {
             decision:
                 PlacementDecision::Place {
@@ -2797,6 +2823,63 @@ fn every_placement_block_reason_is_reachable_and_shown() {
         .unwrap();
     assert_eq!(steps(&tx, owner, object), [PENDING]);
 
+    tx.put(
+        RecordKey::ProjectNetworkSlots,
+        Record::ProjectNetworkSlots((0..=u8::MAX).collect()),
+    )
+    .unwrap();
+    shows(&tx, ProjectNetworkExhausted);
+    reached.insert(ProjectNetworkExhausted);
+    tx.put(RecordKey::ProjectNetworkSlots, Record::Pruned)
+        .unwrap();
+    tx.put(
+        RecordKey::ProjectNetworkHost(HOST.node_id),
+        Record::ProjectNetworkHost(
+            (0..MAX_HOST_PROJECT_NETWORKS)
+                .map(|index| ProjectScope {
+                    project_id: id(4500 + index as u128),
+                    ..scope
+                })
+                .collect(),
+        ),
+    )
+    .unwrap();
+    shows(&tx, HostProjectNetworkLimit);
+    reached.insert(HostProjectNetworkLimit);
+    tx.put(RecordKey::ProjectNetworkHost(HOST.node_id), Record::Pruned)
+        .unwrap();
+
+    let mut network_fixture = tx.clone();
+    let assignment = permanent_assignment(object, 0);
+    let mut plan = Plan::new(Applied::Empty);
+    project_network::reserve(&mut plan, &network_fixture, scope, HOST, assignment)
+        .ok()
+        .unwrap();
+    for (key, value) in plan.writes {
+        network_fixture.put(key, value).unwrap();
+    }
+    network_fixture
+        .put(
+            RecordKey::PermanentReservation(assignment),
+            Record::PermanentReservation(PermanentReservation {
+                object,
+                node: HOST,
+                replica: 0,
+                generation: 1,
+            }),
+        )
+        .unwrap();
+    let mut plan = Plan::new(Applied::Empty);
+    project_network::retire_member(&mut plan, &network_fixture, HOST, assignment).unwrap();
+    for (key, value) in plan.writes {
+        network_fixture.put(key, value).unwrap();
+    }
+    network_fixture
+        .put(RecordKey::PermanentReservation(assignment), Record::Pruned)
+        .unwrap();
+    shows(&network_fixture, ProjectNetworkCleanupPending);
+    reached.insert(ProjectNetworkCleanupPending);
+
     // A volume on another host: the only qualified host is the wrong one.
     let value = permanent::row(&tx, object).ok().unwrap();
     let clock = maintenance::clock(&tx).unwrap().at;
@@ -3080,5 +3163,108 @@ fn resolver_pending_is_gone_from_new_and_stored_services() {
             .condition()
             .reason,
         "registry_resolution_unconfirmed"
+    );
+}
+
+#[test]
+fn routed_prefixes_follow_committed_reservations_and_exact_cleanup() {
+    let (mut tx, object, _) = status_fixture(&[HOST, SECOND], 2);
+    let project = object.collection.project().unwrap();
+    let first = reserve_replica(&mut tx, object, 0);
+    let second = reserve_replica(&mut tx, object, 1);
+    let network = committed_project_network(&tx, project).unwrap().unwrap();
+    let first_slice = network.slices().find(|slice| slice.node == first).unwrap();
+    let second_slice = network.slices().find(|slice| slice.node == second).unwrap();
+    assert_eq!(first_slice.prefix, 26);
+    assert_eq!(
+        first_slice.base.octets()[..3],
+        second_slice.base.octets()[..3]
+    );
+    assert_ne!(first_slice.base, second_slice.base);
+    let first_work = permanent_assignment(object, 0);
+    assert_eq!(
+        network.address(first, first_work),
+        Some("10.128.0.2".parse().unwrap())
+    );
+    assert_eq!(network.address(second, first_work), None);
+    assert_eq!(
+        network.address(
+            NodeActor {
+                incarnation: first.incarnation + 1,
+                ..first
+            },
+            first_work
+        ),
+        None,
+    );
+
+    let cleanup = RemotePlacement::ReleaseNetwork {
+        project,
+        node: first,
+        generation: first_slice.generation,
+    };
+    assert_eq!(
+        remote(&mut tx, CONTROL, cleanup.clone()),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+
+    let held = mutation::node_ledger(&tx, first.node_id).unwrap();
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                9_301,
+                None,
+                Mutation::Unassign {
+                    node: first,
+                    workload_id: first_work,
+                    expected_revision: held.revision,
+                }
+            ),
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+    let network = committed_project_network(&tx, project).unwrap().unwrap();
+    assert!(
+        network
+            .slices()
+            .find(|slice| slice.node == first)
+            .unwrap()
+            .empty
+    );
+    assert_eq!(network.address(first, first_work), None);
+    assert_eq!(
+        committed_host_networks(&tx, first.node_id).unwrap(),
+        [project]
+    );
+
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ReleaseNetwork {
+                project,
+                node: first,
+                generation: first_slice.generation + 1,
+            }
+        ),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    assert_eq!(remote(&mut tx, CONTROL, cleanup.clone()), Applied::Empty);
+    assert!(committed_host_networks(&tx, first.node_id)
+        .unwrap()
+        .is_empty());
+
+    attest(&mut tx, first);
+    attest(&mut tx, second);
+    assert_eq!(reserve_replica(&mut tx, object, 0), first);
+    let network = committed_project_network(&tx, project).unwrap().unwrap();
+    let new = network.slices().find(|slice| slice.node == first).unwrap();
+    assert_eq!(new.base, first_slice.base);
+    assert!(new.generation > first_slice.generation);
+    assert_eq!(
+        remote(&mut tx, CONTROL, cleanup),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
     );
 }

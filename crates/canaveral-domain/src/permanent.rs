@@ -477,6 +477,9 @@ pub enum PlacementBlockReason {
     MeshAdmissionMissing,
     VolumeHostMismatch,
     CapacityHeld,
+    ProjectNetworkExhausted,
+    HostProjectNetworkLimit,
+    ProjectNetworkCleanupPending,
     ArchitectureMismatch,
     InsufficientBudget,
     ImageSourceNotAllowed,
@@ -485,7 +488,7 @@ pub enum PlacementBlockReason {
 }
 
 impl PlacementBlockReason {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::NoEligibleHost,
         Self::TenancyNotDedicated,
         Self::PlatformUnsupported,
@@ -498,6 +501,9 @@ impl PlacementBlockReason {
         Self::MeshAdmissionMissing,
         Self::VolumeHostMismatch,
         Self::CapacityHeld,
+        Self::ProjectNetworkExhausted,
+        Self::HostProjectNetworkLimit,
+        Self::ProjectNetworkCleanupPending,
         Self::ArchitectureMismatch,
         Self::InsufficientBudget,
         Self::ImageSourceNotAllowed,
@@ -519,6 +525,9 @@ impl PlacementBlockReason {
             Self::MeshAdmissionMissing => "mesh_admission_missing",
             Self::VolumeHostMismatch => "volume_host_mismatch",
             Self::CapacityHeld => "capacity_held",
+            Self::ProjectNetworkExhausted => "project_network_exhausted",
+            Self::HostProjectNetworkLimit => "host_project_network_limit",
+            Self::ProjectNetworkCleanupPending => "project_network_cleanup_pending",
             Self::ArchitectureMismatch => "architecture_mismatch",
             Self::InsufficientBudget => "insufficient_budget",
             Self::ImageSourceNotAllowed => "image_source_not_allowed",

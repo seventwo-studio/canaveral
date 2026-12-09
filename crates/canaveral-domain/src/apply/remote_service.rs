@@ -227,6 +227,9 @@ pub(super) fn host_verdict(
     if let Some(reason) = refusal {
         return Ok(HostVerdict::Refused(reason));
     }
+    if let Some(reason) = project_network::refusal(reader, value.project, actor, assignment)? {
+        return Ok(HostVerdict::Refused(reason));
+    }
     let request = value
         .spec
         .placement_for(value.project, node)
@@ -728,7 +731,7 @@ pub(super) fn prepare(
             ) {
                 return Err(ErrorCode::NoEligibleNode.into());
             }
-            return mutation::prepare(
+            plan = mutation::prepare(
                 reader,
                 identity,
                 &nested(
@@ -741,7 +744,14 @@ pub(super) fn prepare(
                         expected_revision: ledger_revision,
                     },
                 ),
-            );
+            )?;
+            project_network::reserve(
+                &mut plan,
+                reader,
+                value.project,
+                node,
+                permanent_assignment(object, replica),
+            )?;
         }
         Offer {
             object,
@@ -861,6 +871,14 @@ pub(super) fn prepare(
                     &nested(command, Mutation::ConfirmPermanentRemoval { object }),
                 );
             }
+        }
+        ReleaseNetwork {
+            project,
+            node,
+            generation,
+        } => {
+            mutation::current_node(reader, node)?;
+            project_network::release(&mut plan, reader, project, node, generation)?;
         }
         Report { .. } => unreachable!(),
     }

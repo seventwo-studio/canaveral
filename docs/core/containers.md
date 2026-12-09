@@ -350,6 +350,9 @@ vocabulary:
 | `host_draining` | The host is draining. |
 | `host_not_enrolled` | The host has no enrolment key. |
 | `mesh_admission_missing` | No unexpired committed mesh admission for the host's current incarnation and identity. |
+| `project_network_exhausted` | The cluster project pool, project host slices or the host slice addresses are exhausted. |
+| `host_project_network_limit` | The host already holds eight project slices. |
+| `project_network_cleanup_pending` | The prior host slice is awaiting confirmed removal. |
 | `volume_host_mismatch` | The slot's volume lives on another host. |
 | `capacity_held` | An ephemeral preemption hold reserves the host for another request. |
 | `architecture_mismatch` | The host's architecture differs from the service's. |

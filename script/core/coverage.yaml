@@ -103,6 +103,7 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::pin_precedes_every_permit_and_resolution_failure_holds
   - capabilities:
       - feature:service-placement-status
+      - feature:committed-project-network-prefixes
       - feature:service-placement-blocked-reasons
       - feature:service-placement-status-tenant-isolation
       - feature:service-resolver-pending-removed
@@ -112,6 +113,7 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::placement_status_names_the_host_and_clears_once_placed
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::every_placement_block_reason_is_reachable_and_shown
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::routed_prefixes_follow_committed_reservations_and_exact_cleanup
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::the_shown_reason_is_the_furthest_progress_and_other_tenants_stay_hidden
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::placement_status_is_a_pure_function_of_committed_state
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::resolver_pending_is_gone_from_new_and_stored_services
@@ -125,6 +127,7 @@ coverage:
           - canaverald-bin::cli::permanent::tests::service_show_prints_each_replica_placement_step_and_reason
   - capabilities:
       - feature:container-launch-store-format-fence
+      - feature:project-network-store-format-fence
     checks:
       - job: core/foundation
         tests:

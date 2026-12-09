@@ -39,7 +39,7 @@ retired project with a newer generation.
 ## Authority and recovery
 
 The controller persists intent before dispatch and records positive completion
-before acknowledging it. The `CNVNET03` checkpoint and its independent SQLite
+before acknowledging it. The `CNVNET04` checkpoint and its independent SQLite
 watermark use rollback journals with `synchronous=EXTRA` and full sync enabled.
 A save commits the candidate, commits its digest to the watermark, then
 promotes the candidate. The format stores pending intents by project and

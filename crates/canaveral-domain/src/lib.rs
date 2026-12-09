@@ -17,9 +17,10 @@ mod store;
 mod wire;
 
 pub use apply::{
-    apply, read_view, scan_changes, validate_setup_note, Maintenance, PruneTarget, Reader,
+    apply, committed_host_networks, committed_project_network, read_view, scan_changes,
+    validate_setup_note, Maintenance, ProjectNetwork, ProjectNetworkSlice, PruneTarget, Reader,
     ReceiptBudget, ReceiptKey, ReceiptPrincipal, Record, RecordKey, SetupRecord, Transaction,
-    PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    MAX_HOST_PROJECT_NETWORKS, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 pub use authorization::*;
 pub use cluster::*;
