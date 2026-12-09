@@ -8,7 +8,7 @@ fn at_committed_clock(tx: &mut MemoryTransaction, mut command: CommandV2) -> App
 fn projected(
     tx: &mut MemoryTransaction,
     node: NodeActor,
-    observations: Vec<IngressObservation>,
+    observations: impl Into<IngressObservations>,
 ) -> IngressProjection {
     let identity_revision = fixture_node(tx, node).cluster.identity.revision;
     let applied = at_committed_clock(
@@ -20,7 +20,7 @@ fn projected(
             Mutation::IssueIngressProjection {
                 node,
                 identity_revision,
-                observations,
+                observations: observations.into(),
             },
         ),
     );
@@ -239,7 +239,7 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
                 Mutation::IssueIngressProjection {
                     node: HOST,
                     identity_revision: 0,
-                    observations: Vec::new(),
+                    observations: IngressObservations::default(),
                 }
             )
         ),
@@ -360,10 +360,10 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
     let continuing = projected(
         &mut tx,
         HOST,
-        vec![IngressObservation {
-            listener: IngressRetirement { route, generation },
-            state: IngressRuntimeState::Listening,
-        }],
+        IngressObservations::Complete(BTreeMap::from([(
+            IngressRuntimeState::Listening,
+            vec![generation],
+        )])),
     );
     assert_eq!(continuing.publications[0].project_connections, 512);
     assert_eq!(

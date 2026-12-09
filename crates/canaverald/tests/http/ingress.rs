@@ -105,7 +105,7 @@ pub(super) async fn seed(f: &Fixture, withdraw: bool) {
         Mutation::IssueIngressProjection {
             node,
             identity_revision: host.cluster.identity.revision,
-            observations: Vec::new(),
+            observations: IngressObservations::default(),
         },
         None,
         time(),

@@ -1801,7 +1801,7 @@ async fn ingress_snapshot_uses_authenticated_ingress_node_over_mtls() {
                 &mut connection,
                 ingress::Request::Snapshot {
                     nonce,
-                    observations: Vec::new(),
+                    observations: IngressObservations::Complete(Default::default()),
                 },
             )
             .await

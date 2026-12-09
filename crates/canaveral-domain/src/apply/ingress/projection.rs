@@ -1,17 +1,15 @@
 use super::*;
+use std::collections::BTreeMap;
 
 pub(super) fn issue(
     reader: &impl Reader,
     identity: Identity,
     node: NodeActor,
     identity_revision: Version,
-    observations: &[IngressObservation],
+    observations: &IngressObservations,
 ) -> Decision<Plan> {
     if !matches!(identity, Identity::Node(caller) if caller == node) {
         return Err(ErrorCode::Unauthenticated.into());
-    }
-    if observations.len() > MAX_INGRESS_OBSERVATIONS {
-        return Err(ErrorCode::InvalidRequest.into());
     }
     let host = mutation::current_node(reader, node)?;
     if host.cluster.identity.revision != identity_revision {
@@ -34,7 +32,18 @@ pub(super) fn issue(
             Record::ExecutionRevision(clock.saturating_add(5)),
         );
     }
-    report_observations(&mut plan, reader, node, clock, observations)?;
+    let mut reported = match observations {
+        IngressObservations::Legacy(observations) => {
+            if observations.len() > MAX_INGRESS_OBSERVATIONS {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            report_observations(&mut plan, reader, node, clock, observations)?;
+            None
+        }
+        IngressObservations::Complete(groups) => Some(complete_states(groups)?),
+    };
+    let report_until = clock.saturating_add(INGRESS_OBSERVATION_SECONDS);
+    let mut accepted = BTreeMap::new();
     let mut publications = Vec::new();
     let mut preparations = Vec::new();
     let mut candidates = Vec::new();
@@ -133,7 +142,7 @@ pub(super) fn issue(
                         },
                         state: IngressRuntimeState::NoReadyReplica,
                     },
-                    until: clock.saturating_add(3),
+                    until: clock.saturating_add(INGRESS_OBSERVATION_SECONDS),
                 },
             );
         } else if matches!(reader.get(&key)?, Some(Record::IngressObservation { observation, .. })
@@ -183,6 +192,18 @@ pub(super) fn issue(
             .iter_mut()
             .find(|row| row.node == node && !row.withdrawn)
             .ok_or(StoreError::Corrupt)?;
+        if !publication.backends.is_empty()
+            && attachment
+                .grant_deadline
+                .is_some_and(|deadline| deadline >= report_until)
+        {
+            if let Some(state) = reported
+                .as_mut()
+                .and_then(|states| states.remove(&claim.generation))
+            {
+                accepted.insert(claim.generation, state);
+            }
+        }
         publications.push(publication);
         if attachment
             .grant_deadline
@@ -191,6 +212,9 @@ pub(super) fn issue(
             attachment.grant_deadline = Some(grant_deadline);
             save_claim(&mut plan, claim);
         }
+    }
+    if reported.is_some() {
+        save_complete_report(&mut plan, reader, node, report_until, accepted)?;
     }
     publications.sort_unstable_by_key(|publication| publication.route);
     withdrawals.sort_unstable_by_key(|retirement| retirement.route);
@@ -286,6 +310,44 @@ fn backends(
     Ok(backends)
 }
 
+fn complete_states(
+    groups: &BTreeMap<IngressRuntimeState, Vec<Version>>,
+) -> Decision<BTreeMap<Version, IngressRuntimeState>> {
+    let mut states = BTreeMap::new();
+    for (&state, generations) in groups {
+        if state == IngressRuntimeState::NoReadyReplica {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
+        for &generation in generations {
+            if states.insert(generation, state).is_some()
+                || states.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE)
+            {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+        }
+    }
+    Ok(states)
+}
+
+fn save_complete_report(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    node: NodeActor,
+    until: Timestamp,
+    states: BTreeMap<Version, IngressRuntimeState>,
+) -> StorageResult<()> {
+    let states: Vec<_> = states.into_iter().collect();
+    let key = RecordKey::IngressReportedStates(node);
+    if !matches!(reader.get(&key)?, Some(Record::IngressReportedStates(old)) if old == states) {
+        plan.put(key, Record::IngressReportedStates(states));
+    }
+    let key = RecordKey::IngressReportUntil(node);
+    if revision(reader, &key)? < until {
+        plan.put(key, Record::ExecutionRevision(until));
+    }
+    Ok(())
+}
+
 fn report_observations(
     plan: &mut Plan,
     reader: &impl Reader,
@@ -312,7 +374,7 @@ fn report_observations(
         else {
             continue;
         };
-        let until = deadline.min(clock.saturating_add(3));
+        let until = deadline.min(clock.saturating_add(INGRESS_OBSERVATION_SECONDS));
         if until > clock {
             plan.put(
                 RecordKey::IngressObservation(route, node),
@@ -340,15 +402,32 @@ pub(super) fn observed_reason(
         {
             continue;
         }
-        let Some(Record::IngressObservation { observation, until }) =
-            reader.get(&RecordKey::IngressObservation(claim.route, attachment.node))?
-        else {
+        let legacy =
+            match reader.get(&RecordKey::IngressObservation(claim.route, attachment.node))? {
+                Some(Record::IngressObservation { observation, until })
+                    if until > now && observation.listener.generation == claim.generation =>
+                {
+                    Some(observation.state)
+                }
+                _ => None,
+            };
+        let state = if legacy == Some(IngressRuntimeState::NoReadyReplica) {
+            legacy
+        } else if revision(reader, &RecordKey::IngressReportUntil(attachment.node))? > now {
+            match reader.get(&RecordKey::IngressReportedStates(attachment.node))? {
+                Some(Record::IngressReportedStates(states)) => states
+                    .binary_search_by_key(&claim.generation, |&(generation, _)| generation)
+                    .ok()
+                    .map(|index| states[index].1),
+                _ => return Err(StoreError::Corrupt.into()),
+            }
+        } else {
+            legacy
+        };
+        let Some(state) = state else {
             continue;
         };
-        if until <= now || observation.listener.generation != claim.generation {
-            continue;
-        }
-        match observation.state {
+        match state {
             IngressRuntimeState::Listening => available = true,
             IngressRuntimeState::NoReadyReplica => no_ready = true,
             IngressRuntimeState::ListenerAddressInUse => {
@@ -368,4 +447,126 @@ pub(super) fn observed_reason(
     Ok(available
         .then_some(IngressReason::Serving)
         .or_else(|| no_ready.then_some(IngressReason::NoReadyReplica)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MemoryTransaction;
+
+    #[test]
+    fn complete_ingress_status_stays_serving_at_the_maximum_node_limit() {
+        let limits = IngressLimits {
+            node_listeners: MAX_INGRESS_LISTENERS_PER_NODE,
+            node_refreshes_per_five_seconds: MIN_INGRESS_REFRESHES_PER_FIVE_SECONDS,
+            ..IngressLimits::default()
+        };
+        let node = NodeActor {
+            node_id: Uuid::from_u128(1),
+            incarnation: 1,
+        };
+        let claims: Vec<_> = (1..=limits.node_listeners)
+            .map(|index| {
+                let project = ProjectScope {
+                    organisation_id: Uuid::from_u128(2),
+                    project_id: Uuid::from_u128(
+                        u128::from(index.div_ceil(MAX_INGRESS_ROUTES_PER_PROJECT)) + 2,
+                    ),
+                };
+                IngressClaim {
+                    route: obj(
+                        Collection::Permanent {
+                            project,
+                            resource_kind: PermanentKind::Route,
+                        },
+                        Uuid::from_u128(u128::from(index)),
+                    ),
+                    route_generation: 1,
+                    generation: u64::from(index),
+                    port: 9000 + index,
+                    withdrawal_reason: None,
+                    attachments: vec![IngressAttachment {
+                        node,
+                        addresses: vec!["192.0.2.1".parse().unwrap()],
+                        assignment_id: Uuid::from_u128(u128::from(index)),
+                        address: "10.128.0.2".parse().unwrap(),
+                        slice_generation: 1,
+                        grant_deadline: Some(50),
+                        withdrawal_requested: false,
+                        withdrawn: false,
+                    }],
+                }
+            })
+            .collect();
+        let states = complete_states(&BTreeMap::from([(
+            IngressRuntimeState::Listening,
+            claims.iter().map(|claim| claim.generation).collect(),
+        )]))
+        .unwrap_or_else(|_| panic!("full report should fit"));
+        assert!(matches!(
+            complete_states(&BTreeMap::from([(
+                IngressRuntimeState::Listening,
+                (1..=u64::from(limits.node_listeners) + 1).collect(),
+            )])),
+            Err(Failure::Rejected(ErrorCode::InvalidRequest))
+        ));
+        let mut tx = MemoryTransaction::default();
+        let tick = |tx: &mut MemoryTransaction, at| {
+            tx.put(
+                RecordKey::Maintenance,
+                Record::Maintenance(Maintenance {
+                    at,
+                    ..Maintenance::default()
+                }),
+            )
+            .unwrap();
+        };
+        let assert_serving = |tx: &MemoryTransaction| {
+            for claim in &claims {
+                let reason = observed_reason(tx, claim)
+                    .unwrap_or_else(|_| panic!("expected readable status"))
+                    .unwrap_or(IngressReason::ListenerPending);
+                assert_eq!(status_with(claim, reason).state, IngressState::Serving);
+            }
+        };
+        // Include acknowledgement and preparation time at the slowest allowed
+        // rate. Check every intervening committed clock tick before the next write.
+        let interval = limits.refresh_interval_millis() + INGRESS_ACK_BUDGET_MILLIS + 500;
+        let mut next_tick = 0;
+        for cycle in 0..=20 {
+            let at = (cycle * interval).div_ceil(1_000);
+            while next_tick <= at {
+                tick(&mut tx, next_tick);
+                if cycle > 0 {
+                    assert_serving(&tx);
+                }
+                next_tick += 1;
+            }
+            let mut plan = Plan::new(Applied::Empty);
+            save_complete_report(
+                &mut plan,
+                &tx,
+                node,
+                at + INGRESS_OBSERVATION_SECONDS,
+                states.clone(),
+            )
+            .unwrap();
+            assert_eq!(plan.writes.len(), if cycle == 0 { 2 } else { 1 });
+            if cycle == 0 {
+                let record = &plan.writes[0].1;
+                let round_trip: Record =
+                    serde_json::from_slice(&serde_json::to_vec(record).unwrap()).unwrap();
+                assert_eq!(&round_trip, record);
+            }
+            for (key, value) in plan.writes {
+                tx.put(key, value).unwrap();
+            }
+            assert_serving(&tx);
+        }
+        let last = (20 * interval).div_ceil(1_000);
+        tick(&mut tx, last + INGRESS_OBSERVATION_SECONDS);
+        assert!(observed_reason(&tx, &claims[0])
+            .unwrap_or_else(|_| panic!("expected readable status"))
+            .is_none());
+    }
 }

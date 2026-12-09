@@ -62,6 +62,7 @@ coverage:
   - capabilities:
       - feature:ingress-tcp-forwarding-deadline-and-budgets
       - feature:ingress-refresh-admission
+      - feature:ingress-max-node-status-freshness
       - feature:ingress-ack-refresh-budget-and-io-retry
     checks:
       - job: core/foundation
@@ -78,6 +79,8 @@ coverage:
           - canaverald::ingress::tests::public_ingress_bind_refuses_wildcard_loopback_and_mapped_loopback
           - canaverald-bin::node_enrolment::ingress::tests::ingress_withdrawal_journal_recovers_and_discards_an_older_incarnation
           - canaverald-bin::node_enrolment::ingress::tests::ingress_withdrawal_acks_share_one_refresh_budget
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_reports_every_listener_in_one_bounded_request
+          - canaveral_domain::apply::ingress::projection::tests::complete_ingress_status_stays_serving_at_the_maximum_node_limit
           - canaverald-bin::node_enrolment::ingress::tests::ingress_driver_retries_after_a_withdrawal_journal_io_error
           - canaverald-bin::node_enrolment::control::ingress_control::tests::refresh_limit_is_rolling_configurable_and_node_scoped
   - capabilities:

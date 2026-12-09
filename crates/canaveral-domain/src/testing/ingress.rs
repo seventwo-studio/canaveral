@@ -336,7 +336,7 @@ pub async fn ingress_conformance_at_checkpoint<F, Fut>(
             Mutation::IssueIngressProjection {
                 node,
                 identity_revision: 0,
-                observations: Vec::new(),
+                observations: IngressObservations::default(),
             }
         )
         .await,
@@ -576,6 +576,24 @@ pub async fn ingress_conformance_at_checkpoint<F, Fut>(
         )
         .await,
         Applied::Rejected(ErrorCode::IngressRefreshRateTooLow)
+    );
+    assert_eq!(
+        send(
+            store,
+            at,
+            operator,
+            684,
+            None,
+            Mutation::SetIngressLimits {
+                limits: IngressLimits {
+                    node_listeners: MAX_INGRESS_LISTENERS_PER_NODE,
+                    node_refreshes_per_five_seconds: MIN_INGRESS_REFRESHES_PER_FIVE_SECONDS,
+                    ..IngressLimits::default()
+                }
+            },
+        )
+        .await,
+        Applied::Empty
     );
     for (seq, idle) in [(679, 0), (680, MAX_INGRESS_IDLE_SECONDS + 1)] {
         assert_eq!(

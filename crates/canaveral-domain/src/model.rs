@@ -495,7 +495,7 @@ pub enum Mutation {
     IssueIngressProjection {
         node: NodeActor,
         identity_revision: Version,
-        observations: Vec<crate::IngressObservation>,
+        observations: crate::IngressObservations,
     },
     SetIngressLimits {
         limits: crate::IngressLimits,

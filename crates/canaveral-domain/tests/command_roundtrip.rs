@@ -188,7 +188,8 @@ fn samples() -> Golden {
                         generation: 1,
                     },
                     state: IngressRuntimeState::ProjectConnectionShareExhausted,
-                }],
+                }]
+                .into(),
             },
         ),
         (
