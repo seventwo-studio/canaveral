@@ -1382,7 +1382,8 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
 
     // Qualify a natural nonzero exit and the separate node-local output read.
     {
-        use canaverald::container_output::{Read, Slot, Tail};
+        use crate::node_enrolment::output::confirmed_natural_exit_slot;
+        use canaverald::container_output::{Read, Tail};
         let failed_object = Object {
             id: Uuid::new_v4(),
             ..object
@@ -1407,17 +1408,47 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         .await
         .unwrap();
         assert!(matches!(created, Outcome::V1(Applied::Resource(_))));
-        let (generation, reservation_revision) =
-            tokio::time::timeout(Duration::from_secs(60), async {
-                loop {
-                    planner
-                        .step(&fixture.store, true, Some(&imports), None)
-                        .await
-                        .unwrap();
-                    let passed = host_member
-                        .pass(&probe, Some(&queue), &mut exchange)
-                        .await
-                        .is_ok();
+        let committed = std::cell::Cell::new(None);
+        let mut exit_exchange = |request, probe| {
+            let (state, key, committed) = (&state, &key, &committed);
+            async move {
+                let reply = contact_placement(state, key, request, probe).await?;
+                if let placement::Reply::Reported { progress, .. } = &reply {
+                    if progress.work.object == failed_object
+                        && matches!(
+                            progress.result,
+                            RemoteResult::Exited { .. }
+                                | RemoteResult::Absent
+                                | RemoteResult::Refused { .. }
+                        )
+                    {
+                        committed.set(Some(*progress));
+                    }
+                }
+                Ok(reply)
+            }
+        };
+        let slot = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                planner
+                    .step(&fixture.store, true, Some(&imports), None)
+                    .await
+                    .unwrap();
+                let passed = host_member
+                    .pass(&probe, Some(&queue), &mut exit_exchange)
+                    .await
+                    .is_ok();
+                if let Some(progress) = committed.get() {
+                    let work = progress.work;
+                    assert_eq!(work.node(), subject.actor());
+                    assert_eq!(work.replica, 0);
+                    assert_eq!(
+                        progress.result,
+                        RemoteResult::Exited {
+                            container: 0,
+                            exit_status: 42
+                        }
+                    );
                     let view = fixture
                         .store
                         .read(Query {
@@ -1425,7 +1456,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                             at: 0,
                             kind: QueryKind::PermanentExecution {
                                 object: failed_object,
-                                replica: 0,
+                                replica: work.replica,
                             },
                         })
                         .await
@@ -1434,31 +1465,45 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                     let View::PermanentExecution(execution) = view.value else {
                         panic!("expected failure execution");
                     };
-                    if execution
-                        .resource
-                        .observed
-                        .iter()
-                        .any(|row| row.stop_evidence == Some(StopEvidence::ExitConfirmed))
+                    // The exit code is in the accepted reply. Reconciliation
+                    // projects the corresponding cleaned execution as absent.
+                    if let Some(slot) =
+                        confirmed_natural_exit_slot(work, &execution.resource.observed)
+                            .filter(|_| execution.permit.is_none())
                     {
+                        assert!(
+                            execution.restart_blocked,
+                            "never policy must suppress replacement"
+                        );
+                        assert_eq!(
+                            execution.reservation,
+                            Some(PermanentReservation {
+                                object: work.object,
+                                replica: work.replica,
+                                generation: work.generation(),
+                                node: work.node(),
+                            })
+                        );
+                        assert_eq!(
+                            execution.reservation_revision,
+                            work.permit.reservation_revision
+                        );
                         assert!(!serde_json::to_string(&execution.resource)
                             .unwrap()
                             .contains("fixture: known container stderr"));
-                        break (
-                            execution.resource.generation,
-                            execution.reservation_revision.unwrap(),
-                        );
+                        break slot;
                     }
-                    tokio::time::sleep(host_member.next_pause(passed)).await;
                 }
-            })
-            .await
-            .expect("fixture failure did not commit exit evidence");
-        let slot = Slot {
-            object: failed_object,
-            generation,
-            reservation_revision,
-            replica: 0,
-        };
+                tokio::time::sleep(host_member.next_pause(passed)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "fixture did not reconcile the confirmed failure exit; last terminal reply: {:?}",
+                committed.get()
+            )
+        });
         let mut tails = output_relay
             .read(
                 subject.actor(),

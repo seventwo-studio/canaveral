@@ -253,6 +253,66 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_natural_exit_resolves_to_the_retained_tail() {
+        use crate::node_enrolment::output::confirmed_natural_exit_slot;
+
+        let (_, dispatch) = crate::node_enrolment::executor::tests::fixture();
+        let work = dispatch.work;
+        let committed_slot = Slot {
+            object: work.object,
+            generation: work.generation(),
+            reservation_revision: work.permit.reservation_revision.unwrap(),
+            replica: work.replica,
+        };
+        let permit = Uuid::from_u128(10);
+        let mut retained = Retained::default();
+        let member = MemberOutput {
+            member: "web".into(),
+            stdout: StreamTail {
+                text: String::new(),
+                truncated: false,
+            },
+            stderr: StreamTail {
+                text: "known stderr line\n".into(),
+                truncated: false,
+            },
+        };
+        retained.stage(permit, vec![member]);
+        assert!(retained.read(committed_slot).is_none());
+        // The worker publishes the tail after local cleanup, before it reports
+        // the terminal result to control.
+        retained.complete(committed_slot, permit, true);
+
+        let mut observation = ReplicaReport {
+            permit_id: work.permit.id,
+            replica: work.replica,
+            generation: work.generation(),
+            sequence: 1,
+            state: ReplicaState::NotReady,
+            exits: 1,
+            restarts: 0,
+            stop_evidence: None,
+        };
+        assert!(confirmed_natural_exit_slot(work, std::slice::from_ref(&observation)).is_none());
+        observation.state = ReplicaState::Stopped;
+        observation.stop_evidence = Some(StopEvidence::AbsenceConfirmed);
+        let wrong_permit = ReplicaReport {
+            permit_id: work.permit.id + 1,
+            ..observation.clone()
+        };
+        assert!(confirmed_natural_exit_slot(work, &[wrong_permit]).is_none());
+        let slot = confirmed_natural_exit_slot(work, &[observation]).expect("confirmed exit slot");
+        assert_eq!(slot, committed_slot);
+        let Some(Tail::Exited { members }) = retained.read(slot) else {
+            panic!("expected retained exit tail");
+        };
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].member, "web");
+        assert!(members[0].stdout.text.is_empty());
+        assert_eq!(members[0].stderr.text, "known stderr line\n");
+    }
+
+    #[test]
     fn exit_tail_is_scoped_and_published_only_after_confirmed_cleanup() {
         let mut retained = Retained::default();
         let correct = slot(1, 3);

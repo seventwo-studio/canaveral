@@ -25,6 +25,8 @@ coverage:
           - canaverald-bin::node_enrolment::output::tests::output_serve_refuses_foreign_offers_and_invalid_host_answers
           - canaverald-bin::node_enrolment::executor::output::tests::retained_sweep_runs_once_each_thirty_seconds
           - canaverald-bin::node_enrolment::executor::output::tests::exit_tail_is_scoped_and_published_only_after_confirmed_cleanup
+          - canaverald-bin::node_enrolment::executor::output::tests::confirmed_natural_exit_resolves_to_the_retained_tail
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_natural_exit_reoffers_only_after_policy_backoff
           - canaverald-bin::cli::permanent::tests::logs_command_escapes_untrusted_service_output
       - job: core/host-executor-native
         tests:

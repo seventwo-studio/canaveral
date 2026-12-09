@@ -2110,9 +2110,54 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
         };
         let exit_at = maintenance::clock(&tx).unwrap().at;
         let retry_at = issuer_deadline(exit_at, 2).unwrap();
-        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
-        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
-        assert!(permanent::report_permit(&tx, object, 0).unwrap().is_none());
+        if policies == [Never, Never] && exit_status != 0 {
+            let report = exited
+                .observed
+                .iter()
+                .find(|row| row.permit_id == work.permit.id)
+                .unwrap();
+            assert_eq!(report.exits, 1);
+            assert_eq!(report.state, ReplicaState::NotReady);
+            assert_eq!(report.stop_evidence, None);
+        }
+        let stopped = resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        let report = stopped
+            .observed
+            .iter()
+            .find(|row| row.permit_id == work.permit.id)
+            .unwrap();
+        assert_eq!(
+            (report.replica, report.generation),
+            (work.replica, work.generation())
+        );
+        assert_eq!(report.exits, 1);
+        assert_eq!(report.state, ReplicaState::Stopped);
+        assert_eq!(report.stop_evidence, Some(StopEvidence::AbsenceConfirmed));
+        let cleaned = resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        assert!(cleaned.observed.contains(report));
+        let View::PermanentExecution(cleaned) = read_as(
+            &tx,
+            Actor::Node(CONTROL),
+            QueryKind::PermanentExecution { object, replica: 0 },
+        )
+        .unwrap() else {
+            panic!("expected cleaned execution");
+        };
+        assert!(cleaned.permit.is_none() && cleaned.runs.is_empty());
+        assert!(cleaned.restart_blocked);
+        assert_eq!(
+            cleaned.reservation,
+            Some(PermanentReservation {
+                object: work.object,
+                replica: work.replica,
+                generation: work.generation(),
+                node: work.node(),
+            })
+        );
+        assert_eq!(
+            cleaned.reservation_revision,
+            work.permit.reservation_revision
+        );
         assert_eq!(
             tx.get(&RecordKey::PermanentRestart(object, 0)).unwrap(),
             Some(Record::PermanentRestart(PermanentRestart {

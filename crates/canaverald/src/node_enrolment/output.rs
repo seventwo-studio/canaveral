@@ -4,6 +4,28 @@ use canaverald::container_output::{Relay, Slot, Tail, FRAME_BYTES};
 pub(super) const RETAINED_SLOTS: usize = 32;
 pub(super) const OFFER_BYTES: usize = 32 * 1024;
 
+// A committed natural exit is projected as confirmed absence after cleanup.
+#[cfg(test)]
+pub(super) fn confirmed_natural_exit_slot(
+    work: PermanentWork,
+    observed: &[ReplicaReport],
+) -> Option<Slot> {
+    observed.iter().find(|row| {
+        row.permit_id == work.permit.id
+            && row.generation == work.generation()
+            && row.replica == work.replica
+            && row.state == ReplicaState::Stopped
+            && row.stop_evidence == Some(StopEvidence::AbsenceConfirmed)
+            && row.exits == 1
+    })?;
+    Some(Slot {
+        object: work.object,
+        generation: work.generation(),
+        replica: work.replica,
+        reservation_revision: work.permit.reservation_revision?,
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Answer {
