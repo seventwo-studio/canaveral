@@ -286,6 +286,12 @@ coverage:
           - canaveral_store::database::writer_hold_tests::a_long_writer_hold_is_named_busy_while_held_and_for_five_seconds_after
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:daemon-logs-raft-from-warn
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::tests::raft_logs_from_warn_and_the_daemon_from_info
+  - capabilities:
       - feature:raft-store-names-startup-timeout-and-tasks-outliving-shutdown
     checks:
       - job: core/foundation

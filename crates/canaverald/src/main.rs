@@ -43,13 +43,24 @@ fn main() -> ExitCode {
     run(args)
 }
 
+/// INFO for the daemon. Raft's own INFO lines narrate every heartbeat and
+/// command, about ten a second on a control node, so its crate logs from
+/// WARN up.
+fn log_filter() -> tracing_subscriber::filter::Targets {
+    tracing_subscriber::filter::Targets::new()
+        .with_default(tracing::Level::INFO)
+        .with_target("openraft", tracing::Level::WARN)
+}
+
 #[tokio::main]
 async fn run(args: Args) -> ExitCode {
+    use tracing_subscriber::layer::SubscriberExt;
     let subscriber = tracing_subscriber::fmt()
         .json()
         .with_writer(std::io::stderr)
         .with_max_level(tracing::Level::INFO)
-        .finish();
+        .finish()
+        .with(log_filter());
     tracing::subscriber::set_global_default(subscriber).expect("install daemon logger");
     let output = args.output;
     match cli::run(args).await {
@@ -77,4 +88,21 @@ async fn run(args: Args) -> ExitCode {
 
 fn local(message: &'static str) -> Failure {
     Failure::Local(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::Level;
+
+    #[test]
+    fn raft_logs_from_warn_and_the_daemon_from_info() {
+        let filter = super::log_filter();
+        assert!(!filter.would_enable("openraft::core::raft_core", &Level::INFO));
+        assert!(!filter.would_enable("openraft", &Level::INFO));
+        assert!(filter.would_enable("openraft::raft", &Level::WARN));
+        assert!(filter.would_enable("openraft::raft", &Level::ERROR));
+        assert!(filter.would_enable("canaverald::node_enrolment::executor", &Level::INFO));
+        assert!(filter.would_enable("canaveral_store", &Level::INFO));
+        assert!(!filter.would_enable("canaverald::api", &Level::DEBUG));
+    }
 }
