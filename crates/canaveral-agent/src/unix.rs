@@ -1,13 +1,15 @@
 use crate::{
     files::{json, Files},
     processes::Processes,
-    ServedTarget, OPERATIONS,
+    DeferredReply, ServedTarget, OPERATIONS,
 };
 use canaveral_agent_protocol::Binding;
 use canaveral_capability::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path as OsPath;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -18,6 +20,7 @@ pub struct Agent {
     processes: Processes,
     advertisement: Advertisement,
     managed_transfer_limits: Option<Limits>,
+    file_worker: Arc<Semaphore>,
     receipts: BTreeMap<u64, (String, Reply)>,
     watermark: u64,
 }
@@ -86,6 +89,7 @@ impl Agent {
                 },
             },
             managed_transfer_limits: None,
+            file_worker: Arc::new(Semaphore::new(1)),
             receipts: BTreeMap::new(),
             watermark: 0,
         })
@@ -94,7 +98,7 @@ impl Agent {
     fn call(&mut self, request: &Request, id: u64) -> Result<Value> {
         use Operation::*;
         let limits = &self.advertisement.limits;
-        let transfer_limits = self.managed_transfer_limits.as_ref().unwrap_or(limits);
+        let transfer_limits = limits;
         let files = &mut self.files;
         let processes = &mut self.processes;
         match request.operation {
@@ -131,33 +135,109 @@ impl Agent {
     }
 
     fn invoke_checked(&mut self, request: Request) -> Result<Reply> {
+        let Some(id) = self.request_identity(&request)? else {
+            return Ok(Reply::from_result(self.call(&request, 0)));
+        };
+        let fingerprint = Self::fingerprint(&request)?;
+        if let Some(reply) = self.replay(id, &fingerprint) {
+            return Ok(reply);
+        }
+        let reply = Reply::from_result(self.call(&request, id));
+        Ok(self.record(id, fingerprint, reply))
+    }
+
+    fn prepare_file_work(
+        &mut self,
+        request: &Request,
+    ) -> std::result::Result<DeferredReply<Self>, Reply> {
+        let id = self
+            .request_identity(request)
+            .map_err(Reply::Error)?
+            .ok_or(Reply::Error(Error::InvalidRequest))?;
+        let fingerprint = Self::fingerprint(request).map_err(Reply::Error)?;
+        if let Some(reply) = self.replay(id, &fingerprint) {
+            return Err(reply);
+        }
+        let permit = self
+            .file_worker
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Reply::Error(Error::LimitExceeded))?;
+        self.tick().map_err(Reply::Error)?;
+        let limits = self
+            .managed_transfer_limits
+            .as_ref()
+            .ok_or(Reply::Error(Error::InvalidRequest))?;
+        let work = match request.operation {
+            Operation::FilesUpload => match request.args().map_err(Reply::Error)? {
+                Upload::Finish(transfer) => self.files.verify_upload(transfer),
+                _ => Err(Error::InvalidRequest),
+            },
+            Operation::FilesDownload => match request.args().map_err(Reply::Error)? {
+                Download::Open(args) => self.files.copy_download(args, id, limits),
+                _ => Err(Error::InvalidRequest),
+            },
+            _ => Err(Error::InvalidRequest),
+        };
+        let work = match work {
+            Ok(work) => work,
+            Err(error) => return Err(self.record(id, fingerprint, Reply::Error(error))),
+        };
+        Ok(DeferredReply::spawn(move |cancelled| {
+            // This injection is available only in debug builds of the real agent.
+            #[cfg(debug_assertions)]
+            if let Some(gate) = std::env::var_os("CANAVERAL_TEST_FILE_WORK_GATE") {
+                let gate = std::path::PathBuf::from(gate);
+                while !gate.exists() && !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(10));
+                }
+            }
+            let outcome = work(&cancelled);
+            drop(permit);
+            Box::new(move |agent: &mut Self, cancelled| {
+                let reply = if cancelled {
+                    Reply::Error(Error::Cancelled)
+                } else {
+                    Reply::from_result(outcome.and_then(|complete| complete(&mut agent.files)))
+                };
+                agent.record(id, fingerprint, reply)
+            })
+        }))
+    }
+
+    fn request_identity(&self, request: &Request) -> Result<Option<u64>> {
         if request.version != VERSION {
             return Err(Error::InvalidRequest);
         }
         if !self.advertisement.supports(request.operation) {
             return Err(Error::CapabilityUnsupported);
         }
-        let mutating = request.requires_mutation()?;
-        let id = match (mutating, request.mutation) {
-            (false, None) => return Ok(Reply::from_result(self.call(&request, 0))),
-            (true, Some(id)) if id > 0 => id,
-            _ => return Err(Error::InvalidRequest),
-        };
-        let encoded = serde_json::to_vec(&request).map_err(|_| Error::InvalidRequest)?;
-        let fingerprint = Manifest::of(&encoded).sha256;
-        if id <= self.watermark {
-            return match self.receipts.get(&id) {
-                Some((old, reply)) if old == &fingerprint => Ok(reply.clone()),
-                _ => Err(Error::Conflict),
-            };
+        match (request.requires_mutation()?, request.mutation) {
+            (false, None) => Ok(None),
+            (true, Some(id)) if id > 0 => Ok(Some(id)),
+            _ => Err(Error::InvalidRequest),
         }
-        let reply = Reply::from_result(self.call(&request, id));
+    }
+
+    fn fingerprint(request: &Request) -> Result<String> {
+        let encoded = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
+        Ok(Manifest::of(&encoded).sha256)
+    }
+
+    fn replay(&self, id: u64, fingerprint: &str) -> Option<Reply> {
+        (id <= self.watermark).then(|| match self.receipts.get(&id) {
+            Some((old, reply)) if old == fingerprint => reply.clone(),
+            _ => Reply::Error(Error::Conflict),
+        })
+    }
+
+    fn record(&mut self, id: u64, fingerprint: String, reply: Reply) -> Reply {
         self.watermark = id;
         self.receipts.insert(id, (fingerprint, reply.clone()));
         if self.receipts.len() > self.advertisement.limits.receipts as usize {
             self.receipts.pop_first();
         }
-        Ok(reply)
+        reply
     }
 }
 
@@ -216,6 +296,16 @@ impl Target for Agent {
 }
 
 impl ServedTarget for Agent {
+    fn defer(
+        &mut self,
+        request: &Request,
+    ) -> Option<std::result::Result<DeferredReply<Self>, Reply>> {
+        if !request.managed_file_work() || self.managed_transfer_limits.is_none() {
+            return None;
+        }
+        Some(self.prepare_file_work(request))
+    }
+
     fn accepts(&self, binding: &Binding) -> bool {
         binding.target == self.target && binding.generation == self.generation
     }

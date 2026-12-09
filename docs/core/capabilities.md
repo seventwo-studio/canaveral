@@ -449,7 +449,8 @@ change notifications and every second. Version 1 exchanges no file data.
 The data protocol must use a separate admission pool and transport lane so
 a blocked data writer cannot delay the control connection.
 
-The data framing uses the separate `canaveral-capability-data/1` ALPN.
+The data listener negotiates `canaveral-capability-data/2` for reusable
+lanes and `canaveral-capability-data/1` for one operation per connection.
 A grant on an already authenticated transfer carries an eight-byte
 big-endian offset and a four-byte big-endian byte count. One chunk may
 answer it, using the same header and carrying exactly the stated number
@@ -471,24 +472,36 @@ connection slots. Keep the listener mesh-private. An unauthenticated
 connection can occupy one of the 32 slots for up to five seconds during
 the TLS handshake.
 
-The daemon supervisor can bind the data ALPN to a second private
-listener and supply its address to the enrolled client. One connection
-relays one upload or download operation on the existing discovered
-channel. The connection negotiates the smaller configured chunk size.
-It carries at most 128 KiB of encoded request or reply assembled in
-credit-controlled chunks. At the defaults, the encoded message and
-one receive chunk require at most 160 KiB per lane, or 5 MiB across
-32 lanes, excluding decoded application and TLS buffers. An operation
-has a 15-second data exchange deadline. The host checks trust and
-lease authority before receiving the operation and before dispatch,
-then rechecks both and the guest generation before responding. A
-publication retry can use the recorded outcome for its original channel
-even after the channel closes. Clients use the existing
-`canaveral.capability.v1` WebSocket and the advertised channel for all
-managed upload and download steps. Each 32 KiB operation opens a new
-mutual-TLS connection, so a 64 MiB transfer uses about 2,048 handshakes
-for its data steps. Connection reuse with continuing authority checks is
-deferred.
+The daemon supervisor binds the data ALPN to a second private listener
+and supplies its address to the enrolled client. A version 2 connection
+is bound to the same lease, guest generation, channel, direction and
+transfer ID for every operation. It processes one operation at a time
+and negotiates the smaller configured chunk size. A new lane can resume
+the transfer at its confirmed offset after a connection loss. The host
+closes an idle lane after 30 seconds. The client retires cached lanes
+before that and can reclaim an idle lane to admit a different transfer.
+
+A lane carries at most 128 KiB of encoded request or reply assembled in
+credit-controlled chunks. At the defaults, the encoded message and one
+receive chunk require at most 160 KiB per lane, or 5 MiB across 32 lanes,
+excluding decoded application and TLS buffers. Version 1 exchanges and
+ordinary version 2 operations have a 15-second deadline. Version 2
+allows 120 seconds of guest work for upload Finish and download Open,
+with a 135-second relay reply budget. The guest continues to process
+heartbeats and cancellation frames during that work. Long operations
+need a guest agent with the blocking worker. A lost publication reply
+still uses the receipt for its original channel.
+
+The host checks trust and committed lease authority before dispatch,
+then rechecks both and the guest generation before responding. An
+independent check runs every second and on change notifications even
+while a lane waits for credit or a guest reply. Each such check fails
+closed after five seconds. The host stops sending transfer data within
+11 seconds once revocation is visible to an authoritative read. That
+allows five seconds for a check already in flight, one polling interval
+and five seconds for the next check. Bytes already sent can still
+arrive. Clients use the existing `canaveral.capability.v1` WebSocket
+and the advertised channel for every managed transfer step.
 
 A Linux or macOS guest supervisor opts in by supplying
 `managed-stage-parent:PATH` at agent launch. The parent must be outside
@@ -511,11 +524,15 @@ applies its own `StagingLimits`. Both sides must be configured explicitly
 to allow more than 64 MiB, up to 2 GiB. The guest advertises its limit
 only after opening the private stage. Ordinary file reads and writes
 keep their existing limits, and SSH keeps its 1 GiB transfer limit.
-Upload verification and download snapshot creation currently run on the
-guest’s request loop. The hosted child-agent test snapshots the 64 MiB
-default within the exchange deadline. Slow native disks are unverified.
-Keeping guest heartbeats live during slow file I/O and validating larger
-transfers on native storage are follow-up work.
+The managed guest verifies and syncs staged uploads and copies download
+snapshots on a blocking worker. The live request alone can commit the
+verified upload by rename or link. Disconnect or cancellation prevents a
+worker result from starting publication, and a worker checks for
+cancellation between reads. Tests hold file work in the real agent past
+the previous 15-second relay deadline and copy a 128 MiB snapshot.
+The 64 MiB default remains the tested setting for ordinary deployments.
+Larger configured transfers still need native storage measurements in
+both directions.
 
 The host refuses immediately with `job_limit`, `target_limit` or
 `node_limit` after authority verification when the corresponding admission

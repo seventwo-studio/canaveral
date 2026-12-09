@@ -1,9 +1,75 @@
 use super::*;
-use canaveral_agent_protocol::MAX_FRAME_BYTES;
+use canaveral_agent_protocol::{MANAGED_FILE_WORK_TIMEOUT, MAX_FRAME_BYTES};
 use canaveral_domain::Verifier;
+use std::collections::BTreeSet;
 use tokio::time::Instant;
 
 type Peer = rustls::pki_types::CertificateDer<'static>;
+
+type ClientLane = data::DataLane<tokio_rustls::client::TlsStream<TcpStream>>;
+type TransferKey = (LeaseScope, Uuid, bool, u64);
+type TransferReply = super::super::CapabilityResult<contract::Reply>;
+
+const DATA_IDLE: Duration = Duration::from_secs(30);
+const CLIENT_DATA_IDLE: Duration = Duration::from_secs(25);
+const SLOW_REPLY: Duration = MANAGED_FILE_WORK_TIMEOUT.saturating_add(CONTROL_TIMEOUT);
+
+struct CachedLane {
+    caller: CapabilityCaller,
+    lane: ClientLane,
+    used: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct CachedLanes {
+    idle: BTreeMap<TransferKey, CachedLane>,
+    in_use: BTreeSet<TransferKey>,
+}
+
+struct CheckedOut<'a> {
+    lanes: &'a Mutex<CachedLanes>,
+    key: TransferKey,
+}
+
+impl Drop for CheckedOut<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut lanes) = self.lanes.lock() {
+            lanes.in_use.remove(&self.key);
+        }
+    }
+}
+
+struct DataBinding {
+    open: Open,
+    generation: NonZeroU64,
+    reusable: bool,
+    transfer: Option<u64>,
+}
+
+fn transfer_id(request: &contract::Request) -> Option<(bool, u64)> {
+    use contract::{Download, Operation, Upload};
+    match request.operation {
+        Operation::FilesUpload => Some((
+            false,
+            match request.args().ok()? {
+                Upload::Begin(_) => request.mutation?,
+                Upload::Chunk(args) => args.transfer,
+                Upload::Finish(args) | Upload::Abort(args) | Upload::Status(args) => args.transfer,
+                Upload::Unknown => return None,
+            },
+        )),
+        Operation::FilesDownload => Some((
+            true,
+            match request.args().ok()? {
+                Download::Open(_) => request.mutation?,
+                Download::Read(args) => args.transfer,
+                Download::Close(args) => args.transfer,
+                Download::Unknown => return None,
+            },
+        )),
+        _ => None,
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,95 +128,186 @@ impl<S: Store + 'static> Host<S> {
         socket: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
         let (stream, peer) = self.accept_peer(socket, data::ALPN).await?;
+        let reusable = stream.get_ref().1.alpn_protocol() == Some(data::REUSE_ALPN);
         let mut lane = self.data.open(stream)?;
-        let header: DataOpen = timeout(CAPABILITY_CONNECT_TIMEOUT, read_frame(lane.transport()?))
+        let first: DataOpen = timeout(CAPABILITY_CONNECT_TIMEOUT, read_frame(lane.transport()?))
             .await
             .map_err(|_| Refusal::Unavailable)??;
+        let channel = first.channel;
         let open = Open {
-            target: header.target,
-            verifier: header.verifier,
+            target: first.target,
+            verifier: first.verifier,
             action: Action::Prepare {
-                channel: header.channel,
-                operation: header.operation,
+                channel: first.channel,
+                operation: first.operation,
             },
         };
-        let chunk = header.chunk_bytes.min(lane.chunk_bytes());
-        let expiry = Instant::now() + CONTROL_TIMEOUT;
-        let result = tokio::time::timeout_at(expiry, async {
-            tokio::select! {
-                biased;
-                refusal = self.monitor(&peer, &open) => Err(refusal),
-                result = self.relay(&peer, &open, header.bytes, chunk, &mut lane, expiry) => result,
+        let generation = async {
+            self.validate(&peer, &open).await?;
+            self.hop
+                .connector
+                .managed_agent_generation(open.target)
+                .ok_or(Refusal::TargetUnavailable)
+        }
+        .await;
+        let result = match generation {
+            Ok(generation) => {
+                let mut binding = DataBinding {
+                    open,
+                    generation,
+                    reusable,
+                    transfer: None,
+                };
+                tokio::select! {
+                    biased;
+                    refusal = self.monitor_data(&peer, &open, generation) => {
+                        if reusable {
+                            // Drop immediately. A partial exchange must not delay revocation.
+                            if let Ok(session) = self.hop.session(
+                                CapabilityCaller { target: open.target, verifier: open.verifier },
+                                Some(channel),
+                            ) {
+                                session.revoke.notify_one();
+                            }
+                            return Err(refusal);
+                        }
+                        Err(refusal)
+                    }
+                    result = self.relay_stream(&peer, &mut binding, first, &mut lane) => result,
+                }
             }
-        })
-        .await
-        .unwrap_or(Err(Refusal::Unavailable));
+            Err(refusal) => Err(refusal),
+        };
         if let Err(reason) = result {
-            // A partial frame has already retired the socket. Only send a
-            // refusal if the lane is still positioned on a frame boundary.
             if lane.transport().is_ok() {
                 lane.write_control(&DataResponse::Refused { reason })
                     .await?;
             }
-            return Err(reason);
         }
-        Ok(())
+        result
+    }
+
+    async fn monitor_data(&self, peer: &[Peer], open: &Open, generation: NonZeroU64) -> Refusal {
+        let mut changes = self.hop.changes.subscribe();
+        let mut poll = interval(CAPABILITY_REVOCATION_POLL);
+        poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        poll.tick().await;
+        loop {
+            tokio::select! {
+                _ = poll.tick() => {}
+                _ = changes.changed() => {}
+            }
+            let result = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+                let cluster = tls::Cluster::load(&*self.hop.store).await?;
+                self.credentials.verify_current_host(&cluster, self.node)?;
+                self.validate_in(&cluster, peer, open).await
+            })
+            .await
+            .unwrap_or(Err(Refusal::Unavailable));
+            if let Err(refusal) =
+                result.and_then(|()| self.check_generation(open.target, generation))
+            {
+                return refusal;
+            }
+        }
+    }
+
+    async fn relay_stream(
+        self: &Arc<Self>,
+        peer: &[Peer],
+        binding: &mut DataBinding,
+        mut header: DataOpen,
+        lane: &mut data::DataLane<impl AsyncRead + AsyncWrite + Unpin>,
+    ) -> Result<()> {
+        loop {
+            let last = self.relay(peer, binding, &header, lane).await?;
+            if !binding.reusable || last {
+                return Ok(());
+            }
+            header = timeout(DATA_IDLE, read_frame(lane.transport()?))
+                .await
+                .map_err(|_| Refusal::Unavailable)??;
+        }
     }
 
     async fn relay(
         self: &Arc<Self>,
         peer: &[Peer],
-        open: &Open,
-        bytes: usize,
-        chunk: u32,
+        binding: &mut DataBinding,
+        header: &DataOpen,
         lane: &mut data::DataLane<impl AsyncRead + AsyncWrite + Unpin>,
-        expiry: Instant,
-    ) -> Result<()> {
-        check_length(bytes)?;
-        if chunk == 0 {
-            return Err(Refusal::Protocol);
-        }
+    ) -> Result<bool> {
+        let open = &binding.open;
         let Action::Prepare { channel, operation } = open.action else {
             return Err(Refusal::Protocol);
         };
-        self.validate(peer, open).await?;
-        let _slot = self.data_jobs.take(open.target.scope)?;
+        if header.target != open.target
+            || !header.verifier.matches(open.verifier)
+            || header.channel != channel
+            || header.operation != operation
+        {
+            return Err(Refusal::Protocol);
+        }
+        check_length(header.bytes)?;
+        let chunk = header.chunk_bytes.min(lane.chunk_bytes());
+        if chunk == 0 {
+            return Err(Refusal::Protocol);
+        }
         if !matches!(
             operation,
             contract::Operation::FilesUpload | contract::Operation::FilesDownload
         ) {
             return Err(Refusal::UnsupportedOperation);
         }
+        let expires = Instant::now() + CONTROL_TIMEOUT;
+        let _slot = self.data_jobs.take(open.target.scope)?;
+        self.check_generation(open.target, binding.generation)?;
         lane.write_control(&DataResponse::Ready { chunk_bytes: chunk })
             .await?;
-        let call: CapabilityCall = receive_message(lane, bytes, chunk, expiry).await?;
+        let call: CapabilityCall = receive_message(lane, header.bytes, chunk, expires).await?;
         if call.channel != channel || call.request.operation != operation {
             return Err(Refusal::Protocol);
         }
+        let (_, transfer) = transfer_id(&call.request).ok_or(Refusal::Protocol)?;
+        if binding
+            .transfer
+            .is_some_and(|expected| transfer != expected)
+        {
+            return Err(Refusal::Protocol);
+        }
+        binding.transfer = Some(transfer);
         self.validate(peer, open).await?;
-        let generation = self
-            .hop
-            .connector
-            .managed_agent_generation(open.target)
-            .ok_or(Refusal::TargetUnavailable)?;
+        self.check_generation(open.target, binding.generation)?;
         let caller = CapabilityCaller {
             target: open.target,
             verifier: open.verifier,
         };
-        let receipt = self
-            .retained
-            .publication_receipt(open.target.scope, &call, generation);
-        let reply = match receipt {
-            Err(error) => Err(error),
-            Ok(Some(reply)) => Ok(reply),
-            Ok(None) => self.forward(peer, caller, call, generation).await?,
+        let long_work = call.request.managed_file_work();
+        let finish = matches!(operation, contract::Operation::FilesUpload) && long_work;
+        let reply_expires = if binding.reusable && long_work {
+            Instant::now() + SLOW_REPLY
+        } else {
+            expires
         };
-        self.validate(peer, open).await?;
-        self.check_generation(open.target, generation)?;
-        let reply = encode(&reply)?;
-        lane.write_control(&DataResponse::Reply { bytes: reply.len() })
-            .await?;
-        send_message(lane, &reply, chunk, expiry).await
+        tokio::time::timeout_at(reply_expires, async {
+            let receipt =
+                self.retained
+                    .publication_receipt(open.target.scope, &call, binding.generation);
+            let reply = match receipt {
+                Err(error) => Err(error),
+                Ok(Some(reply)) => Ok(reply),
+                Ok(None) => self.forward(peer, caller, call, binding.generation).await?,
+            };
+            self.validate(peer, open).await?;
+            self.check_generation(open.target, binding.generation)?;
+            let reply = encode(&reply)?;
+            lane.write_control(&DataResponse::Reply { bytes: reply.len() })
+                .await?;
+            send_message(lane, &reply, chunk, reply_expires).await
+        })
+        .await
+        .map_err(|_| Refusal::Unavailable)??;
+        Ok(finish)
     }
 
     async fn forward(
@@ -210,6 +367,7 @@ impl<S: Store + 'static> Client<S> {
         endpoint: impl Fn(NodeActor) -> Option<SocketAddr> + Send + Sync + 'static,
     ) -> Result<Self> {
         self.data = data::DataAdmission::new(limits)?;
+        self.data_lanes = Mutex::default();
         self.data_endpoint = Some(Arc::new(endpoint));
         Ok(self)
     }
@@ -223,6 +381,88 @@ impl<S: Store + 'static> Client<S> {
 
     pub(crate) fn has_data_route(&self) -> bool {
         self.data_endpoint.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_address(
+        &self,
+        caller: CapabilityCaller,
+        call: &CapabilityCall,
+    ) -> Option<SocketAddr> {
+        let (download, id) = transfer_id(&call.request)?;
+        self.data_lanes
+            .lock()
+            .ok()?
+            .idle
+            .get_mut(&(caller.target.scope, call.channel, download, id))?
+            .lane
+            .transport()
+            .ok()?
+            .get_ref()
+            .0
+            .local_addr()
+            .ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_cached_lane(
+        &self,
+        caller: CapabilityCaller,
+        call: &CapabilityCall,
+    ) -> Option<ClientLane> {
+        let (download, id) = transfer_id(&call.request)?;
+        self.data_lanes
+            .lock()
+            .ok()?
+            .idle
+            .remove(&(caller.target.scope, call.channel, download, id))
+            .map(|cached| cached.lane)
+    }
+
+    fn checkout(
+        &self,
+        key: TransferKey,
+        caller: CapabilityCaller,
+    ) -> super::super::CapabilityResult<(CheckedOut<'_>, Option<ClientLane>)> {
+        let mut lanes = self.data_lanes.lock().map_err(|_| ErrorCode::Internal)?;
+        if !lanes.in_use.insert(key) {
+            return Err(ErrorCode::CapabilityBusy);
+        }
+        lanes
+            .idle
+            .retain(|_, cached| cached.used.elapsed() < CLIENT_DATA_IDLE);
+        let cached = lanes.idle.remove(&key).filter(|cached| {
+            cached.caller.target == caller.target && cached.caller.verifier.matches(caller.verifier)
+        });
+        if cached.is_none() && !self.data.available() {
+            let oldest = lanes
+                .idle
+                .iter()
+                .min_by_key(|(_, lane)| lane.used)
+                .map(|(key, _)| *key);
+            if let Some(oldest) = oldest {
+                lanes.idle.remove(&oldest);
+            }
+        }
+        Ok((
+            CheckedOut {
+                lanes: &self.data_lanes,
+                key,
+            },
+            cached.map(|entry| entry.lane),
+        ))
+    }
+
+    async fn data_lane(
+        &self,
+        caller: CapabilityCaller,
+        address: SocketAddr,
+    ) -> super::super::CapabilityResult<(ClientLane, bool)> {
+        let stream = self
+            .connect_to(caller.target.node, address, data::REUSE_ALPN)
+            .await?;
+        let reusable = stream.get_ref().1.alpn_protocol() == Some(data::REUSE_ALPN);
+        Ok((self.data.open(stream)?, reusable))
     }
 
     /// Forward one existing file operation. Socket loss after sending an
@@ -241,71 +481,113 @@ impl<S: Store + 'static> Client<S> {
         call.request
             .validate_arguments()
             .map_err(super::super::contract_error)?;
+        let (download, transfer) = transfer_id(&call.request).ok_or(ErrorCode::InvalidRequest)?;
+        let key = (caller.target.scope, call.channel, download, transfer);
         if let Some(action) = cancel_action(&call) {
+            if let Ok(mut lanes) = self.data_lanes.lock() {
+                lanes.idle.remove(&key);
+            }
             return match self.call(caller, action).await? {
                 Response::Transfer(outcome) => outcome,
                 _ => Err(Refusal::Protocol.into()),
             };
         }
-        let publication = call.request.operation == contract::Operation::FilesUpload
-            && matches!(call.request.args(), Ok(contract::Upload::Finish(_)));
+        let long_work = call.request.managed_file_work();
+        let publication = !download && long_work;
         let address = self
             .data_endpoint
             .as_ref()
             .and_then(|endpoint| endpoint(caller.target.node))
             .ok_or(ErrorCode::CapabilityRemote)?;
         let request = encode(&call)?;
-        let stream = self
-            .connect_to(caller.target.node, address, data::ALPN)
-            .await?;
-        let mut lane = self.data.open(stream)?;
-        let request_header = DataOpen {
-            target: caller.target,
-            verifier: caller.verifier,
-            channel: call.channel,
-            operation: call.request.operation,
-            bytes: request.len(),
-            chunk_bytes: lane.chunk_bytes(),
+        let (_in_use, cached) = self.checkout(key, caller)?;
+        let had_cached = cached.is_some();
+        let (mut lane, mut reusable) = match cached {
+            Some(lane) => (lane, true),
+            None => self.data_lane(caller, address).await?,
         };
-        write_frame(lane.transport()?, &request_header).await?;
-        let expiry = Instant::now() + CONTROL_TIMEOUT;
-        let mut sent = false;
-        let outcome = tokio::time::timeout_at(expiry, async {
-            let chunk = match read_frame(lane.transport()?).await? {
-                DataResponse::Ready { chunk_bytes }
-                    if (1..=lane.chunk_bytes()).contains(&chunk_bytes) =>
-                {
-                    chunk_bytes
-                }
-                DataResponse::Refused { reason } => return Err(transfer_refusal(reason)),
-                _ => return Err(Refusal::Protocol.into()),
-            };
-            sent = true;
+        let mut exchange = begin_exchange(&mut lane, caller, &call, request.len()).await;
+        if had_cached && matches!(exchange, Err(ErrorCode::CapabilityUnavailable)) {
+            // No operation bytes were sent. The idle peer may have already closed.
+            drop(lane);
+            (lane, reusable) = self.data_lane(caller, address).await?;
+            exchange = begin_exchange(&mut lane, caller, &call, request.len()).await;
+        }
+        let (chunk, expiry) = exchange?;
+        let outcome = async {
             send_message(&mut lane, &request, chunk, expiry).await?;
             drop(request);
-            match read_frame(lane.transport()?).await? {
-                DataResponse::Reply { bytes } => receive_message::<
-                    super::super::CapabilityResult<contract::Reply>,
-                >(&mut lane, bytes, chunk, expiry)
-                .await
-                .map_err(Into::into),
-                DataResponse::Refused { reason } => Err(transfer_refusal(reason)),
-                _ => Err(Refusal::Protocol.into()),
+            let reply_expires = if reusable && long_work {
+                Instant::now() + SLOW_REPLY
+            } else {
+                expiry
+            };
+            tokio::time::timeout_at(reply_expires, async {
+                match read_frame(lane.transport()?).await? {
+                    DataResponse::Reply { bytes } => {
+                        receive_message::<TransferReply>(&mut lane, bytes, chunk, reply_expires)
+                            .await
+                            .map_err(Into::into)
+                    }
+                    DataResponse::Refused { reason } => Err(transfer_refusal(reason)),
+                    _ => Err(Refusal::Protocol.into()),
+                }
+            })
+            .await
+            .unwrap_or(Err(ErrorCode::CapabilityUnavailable))
+        }
+        .await;
+        if reusable && !publication && outcome.is_ok() {
+            if let Ok(mut lanes) = self.data_lanes.lock() {
+                lanes.idle.insert(
+                    key,
+                    CachedLane {
+                        caller,
+                        lane,
+                        used: Instant::now(),
+                    },
+                );
             }
-        })
-        .await
-        .unwrap_or(Err(ErrorCode::CapabilityUnavailable));
+        }
         match outcome {
             Ok(Ok(contract::Reply::Unknown | contract::Reply::Error(contract::Error::Unknown)))
                 if publication =>
             {
                 Err(ErrorCode::CapabilityPublishUncertain)
             }
-            Err(_) if sent && publication => Err(ErrorCode::CapabilityPublishUncertain),
-            Err(ErrorCode::CapabilityUnavailable) if sent => Err(ErrorCode::CapabilityChannelLost),
+            Err(_) if publication => Err(ErrorCode::CapabilityPublishUncertain),
+            Err(ErrorCode::CapabilityUnavailable) => Err(ErrorCode::CapabilityChannelLost),
             Ok(result) => result,
             Err(error) => Err(error),
         }
+    }
+}
+
+async fn begin_exchange(
+    lane: &mut ClientLane,
+    caller: CapabilityCaller,
+    call: &CapabilityCall,
+    length: usize,
+) -> super::super::CapabilityResult<(u32, Instant)> {
+    let header = DataOpen {
+        target: caller.target,
+        verifier: caller.verifier,
+        channel: call.channel,
+        operation: call.request.operation,
+        bytes: length,
+        chunk_bytes: lane.chunk_bytes(),
+    };
+    let expiry = Instant::now() + CONTROL_TIMEOUT;
+    lane.write_control(&header).await?;
+    match tokio::time::timeout_at(expiry, read_frame(lane.transport()?))
+        .await
+        .map_err(|_| Refusal::Unavailable)??
+    {
+        DataResponse::Ready { chunk_bytes } if (1..=lane.chunk_bytes()).contains(&chunk_bytes) => {
+            Ok((chunk_bytes, expiry))
+        }
+        DataResponse::Refused { reason } => Err(transfer_refusal(reason)),
+        _ => Err(Refusal::Protocol.into()),
     }
 }
 

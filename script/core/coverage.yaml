@@ -2449,6 +2449,8 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald::capability_host::remote::tests::separate_data_listener_forwards_both_file_directions_on_one_guest_session
+          - canaverald::capability_host::remote::tests::reusable_data_lane_stops_on_change_and_poll_during_credit_wait
+          - canaverald::capability_host::remote::tests::reusable_relay_completes_slow_snapshot_from_real_agent
   - capabilities:
       - feature:bulk-guest-configured-byte-bound
     checks:
@@ -2456,6 +2458,7 @@ coverage:
         tests:
           - canaveral_agent::unix::tests::managed_transfer_bound_is_explicit_and_does_not_change_default_limits
           - agent_conformance::managed_child_snapshots_default_ceiling_within_the_relay_deadline
+          - agent_conformance::managed_child_heartbeats_continue_during_slow_copy_and_verify
   - capabilities:
       - feature:bulk-data-retained-staging-admission
       - feature:bulk-data-uncertain-publication-receipts

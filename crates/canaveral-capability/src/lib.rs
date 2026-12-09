@@ -184,6 +184,16 @@ impl Request {
         })
     }
 
+    pub fn managed_file_work(&self) -> bool {
+        matches!(
+            (
+                self.operation,
+                self.arguments.get("step").and_then(Value::as_str)
+            ),
+            (Operation::FilesUpload, Some("finish")) | (Operation::FilesDownload, Some("open"))
+        )
+    }
+
     pub fn requires_mutation(&self) -> Result<bool> {
         use Operation::*;
         Ok(match self.operation {

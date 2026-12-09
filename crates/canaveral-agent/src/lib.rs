@@ -23,7 +23,7 @@ mod network;
 mod server;
 #[cfg(unix)]
 pub use broker::{broker_from_fd, serve_broker};
-pub use server::{serve, serve_with_tick, ServedTarget, TICK};
+pub use server::{serve, serve_with_tick, DeferredReply, ServedTarget, TICK};
 
 pub const OPERATIONS: &[canaveral_capability::Operation] = &{
     use canaveral_capability::Operation::*;

@@ -1137,6 +1137,8 @@ async fn separate_data_listener_forwards_both_file_directions_on_one_guest_sessi
     let (cut, mut disconnected) = tokio::sync::oneshot::channel();
     let client = async {
         let mut cut = Some(cut);
+        let mut previous_upload = None;
+        let mut previous_download = None;
         for (index, (request, expected)) in actions.iter().enumerate() {
             let call = || CapabilityCall {
                 channel: route.channel,
@@ -1164,10 +1166,28 @@ async fn separate_data_listener_forwards_both_file_directions_on_one_guest_sessi
             .await
             .unwrap();
             assert_eq!(result.as_ref(), Ok(expected));
+            let address = lab
+                .client
+                .cached_address(lab.caller, &call())
+                .expect("reusable data lane");
+            let previous = if request.operation == contract::Operation::FilesUpload {
+                &mut previous_upload
+            } else {
+                &mut previous_download
+            };
+            if let Some(previous) = previous.replace(address) {
+                if index == 2 {
+                    assert_ne!(previous, address, "socket was cut");
+                } else {
+                    assert_eq!(previous, address, "transfer opened another TLS connection");
+                }
+            }
         }
-        let _data = (0..data::MAX_NODE_STREAMS)
-            .map(|_| lab.client.data.open(tokio::io::duplex(16).0).unwrap())
-            .collect::<Vec<_>>();
+        let mut occupied = Vec::new();
+        while let Ok(lane) = lab.client.data.open(tokio::io::duplex(16).0) {
+            occupied.push(lane);
+        }
+        assert!(!lab.client.data.available());
         for request in &control_actions {
             let call = CapabilityCall {
                 channel: route.channel,
@@ -1668,7 +1688,10 @@ async fn guest_without_managed_staging_cannot_advertise_the_route() {
 #[tokio::test]
 async fn stalled_host_data_listener_keeps_control_slots_available() {
     let mut lab = Loopback::start_with_data_limits(
-        AdmissionLimits::default(),
+        AdmissionLimits {
+            per_job: 1,
+            ..AdmissionLimits::default()
+        },
         [],
         data::DataLimits {
             streams: 1,
@@ -1678,33 +1701,47 @@ async fn stalled_host_data_listener_keeps_control_slots_available() {
     .await;
     let channel = lab.open_files().await;
     let (begin, position) = begin_upload(channel, 1);
-    answer_transfer(&mut lab, begin, position).await;
-    let endpoint = lab.client.data_endpoint.as_ref().unwrap()(HOST).unwrap();
-    let mut data = lab
-        .client
-        .connect_to(HOST, endpoint, data::ALPN)
-        .await
-        .unwrap();
+    answer_transfer(&mut lab, begin.clone(), position).await;
+
+    // Begin left the only admitted data connection open. Hold its next
+    // chunk after the receiver grants credit so it still owns the slot
+    // when the control connection cancels the transfer.
+    let mut lane = lab.client.take_cached_lane(lab.caller, &begin).unwrap();
+    let data = lane.transport().unwrap();
+    assert_eq!(data.get_ref().1.alpn_protocol(), Some(data::REUSE_ALPN));
+    let status = upload_call(
+        channel,
+        None,
+        contract::Upload::Status(contract::TransferId { transfer: 1 }),
+    );
+    let size = serde_json::to_vec(&status).unwrap().len();
     write_frame(
-        &mut data,
+        data,
         &serde_json::json!({
             "target": lab.caller.target,
             "verifier": lab.caller.verifier,
             "channel": channel,
             "operation": contract::Operation::FilesUpload,
-            "bytes": 1,
+            "bytes": size,
             "chunk_bytes": 1,
         }),
     )
     .await
     .unwrap();
-    let ready: serde_json::Value = read_frame(&mut data).await.unwrap();
+    let ready: serde_json::Value = read_frame(data).await.unwrap();
     assert_eq!(ready["kind"], "ready");
-    // Its credit is outstanding. The second real data connection cannot
-    // complete TLS, but the control listener can still close the transfer.
+    assert_eq!(ready["chunk_bytes"], 1);
+    timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+        assert_eq!(data.read_u64().await.unwrap(), 0);
+        assert_eq!(data.read_u32().await.unwrap(), 1);
+    })
+    .await
+    .unwrap();
+
+    let endpoint = lab.client.data_endpoint.as_ref().unwrap()(HOST).unwrap();
     assert!(lab
         .client
-        .connect_to(HOST, endpoint, data::ALPN)
+        .connect_to(HOST, endpoint, data::REUSE_ALPN)
         .await
         .is_err());
     let abort = upload_call(
@@ -1718,7 +1755,339 @@ async fn stalled_host_data_listener_keeps_control_slots_available() {
         contract::Reply::from_result(Ok(contract::Empty {})),
     )
     .await;
-    drop(data);
+    assert!(!lab.service.data.available());
+    drop(lane);
     lab.stop.send_replace(());
     lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reusable_data_lane_stops_on_change_and_poll_during_credit_wait() {
+    for notify in [true, false] {
+        let (nodes, client_leaf, host_leaf) = credentials();
+        let kind = CredentialKind::LeaseKey;
+        let token = kind.generate().unwrap();
+        let caller = CapabilityCaller {
+            target: LeaseTarget {
+                scope: scope(4),
+                node: HOST,
+            },
+            verifier: kind.verifier(&token).unwrap(),
+        };
+        let store = Arc::new(State::new(nodes, caller));
+        let changes = ChangeSignal::default();
+        let (_stop, shutdown) = watch::channel(());
+        let guest = Arc::new(Guest {
+            generation: 1.into(),
+            ..Guest::default()
+        });
+        let local =
+            LocalCapabilityHop::start(store.clone(), HOST, guest, changes.clone(), shutdown).await;
+        let host = Arc::new(Host::new(local, host_leaf, AdmissionLimits::default()).unwrap());
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(
+            client_leaf
+                .client_for(
+                    tls::Cluster::load(&*store).await.unwrap(),
+                    HOST,
+                    data::REUSE_ALPN,
+                )
+                .unwrap(),
+        ));
+        let (incoming, outgoing) = tokio::io::duplex(16 * 1024);
+        let serving = tokio::spawn(async move { host.data_connection(incoming).await });
+        let mut client = connector
+            .connect(
+                rustls::pki_types::ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into()),
+                outgoing,
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.get_ref().1.alpn_protocol(), Some(data::REUSE_ALPN));
+        write_frame(
+            &mut client,
+            &serde_json::json!({
+                "target": caller.target,
+                "verifier": caller.verifier,
+                "channel": Uuid::from_u128(8),
+                "operation": contract::Operation::FilesUpload,
+                "bytes": 1,
+                "chunk_bytes": 1,
+            }),
+        )
+        .await
+        .unwrap();
+        let ready: serde_json::Value = read_frame(&mut client).await.unwrap();
+        assert_eq!(ready["kind"], "ready");
+        let mut credit = [0; 12];
+        client.read_exact(&mut credit).await.unwrap();
+        assert_eq!(credit[11], 1);
+
+        store.deadline.store(0, SeqCst);
+        if notify {
+            changes.notify();
+        }
+        let stopped = timeout(Duration::from_secs(3), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped, Err(Refusal::Lease(BulkLeaseRefusal::Expired)));
+        assert!(client.read_u8().await.is_err());
+    }
+}
+
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn reusable_relay_completes_slow_snapshot_from_real_agent() {
+    struct ChildGuest(Mutex<Option<AgentConnection>>, NonZeroU64);
+
+    impl TargetConnector for ChildGuest {
+        fn managed_agent_generation(&self, _: LeaseTarget) -> Option<NonZeroU64> {
+            Some(self.1)
+        }
+
+        fn connect(&self, _: LeaseTarget) -> CapabilityFuture<'_, AgentConnection> {
+            Box::pin(async {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or(ErrorCode::CapabilityChannelLost)
+            })
+        }
+    }
+
+    use std::{ffi::OsString, process::Stdio};
+    const SIZE: u64 = 128 * 1024 * 1024;
+    let (nodes, client_leaf, host_leaf) = credentials();
+    let kind = CredentialKind::LeaseKey;
+    let token = kind.generate().unwrap();
+    let caller = CapabilityCaller {
+        target: LeaseTarget {
+            scope: scope(4),
+            node: HOST,
+        },
+        verifier: kind.verifier(&token).unwrap(),
+    };
+
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let private = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let gate = private.path().join("release-file-work");
+    std::fs::File::create(root.path().join("source"))
+        .unwrap()
+        .set_len(SIZE)
+        .unwrap();
+    let mut stage = OsString::from("managed-stage-parent:");
+    stage.push(private.path().as_os_str());
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("canaveral-agent");
+    let mut child = tokio::process::Command::new(binary)
+        .arg(root.path())
+        .arg(rustix::process::getuid().as_raw().to_string())
+        .arg(rustix::process::getgid().as_raw().to_string())
+        .arg(caller.target.scope.lease_id.to_string())
+        .arg(stage)
+        .arg(format!("managed-transfer-bytes:{SIZE}"))
+        .env("CANAVERAL_TEST_FILE_WORK_GATE", &gate)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut reader = child.stdout.take().unwrap();
+    let generation = NonZeroU64::new(
+        timeout(CAPABILITY_CONNECT_TIMEOUT, reader.read_u64())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let guest = Arc::new(ChildGuest(
+        Mutex::new(Some(AgentConnection {
+            generation,
+            reader: Box::new(reader),
+            writer: Box::new(child.stdin.take().unwrap()),
+        })),
+        generation,
+    ));
+    let store = Arc::new(State::new(nodes, caller));
+    let (stop, shutdown) = watch::channel(());
+    let local = LocalCapabilityHop::start(
+        store.clone(),
+        HOST,
+        guest,
+        ChangeSignal::default(),
+        shutdown,
+    )
+    .await;
+    let mut session = local.session(caller, None).unwrap();
+    assert!(session
+        .ready()
+        .await
+        .unwrap()
+        .guest_transfer(contract::Operation::FilesDownload));
+    let host = Arc::new(
+        Host::new(local, host_leaf, AdmissionLimits::default())
+            .unwrap()
+            .with_staging_limits(StagingLimits {
+                per_transfer: SIZE,
+                per_target: SIZE,
+                per_node: SIZE,
+            })
+            .unwrap(),
+    );
+
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        client_leaf
+            .client_for(
+                tls::Cluster::load(&*store).await.unwrap(),
+                HOST,
+                data::REUSE_ALPN,
+            )
+            .unwrap(),
+    ));
+    let (incoming, outgoing) = tokio::io::duplex(16 * 1024);
+    let daemon = host.clone();
+    let serving = tokio::spawn(async move { daemon.data_connection(incoming).await });
+    let socket = connector
+        .connect(
+            rustls::pki_types::ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into()),
+            outgoing,
+        )
+        .await
+        .unwrap();
+    let mut lane = data::DataAdmission::default().open(socket).unwrap();
+    let request = serde_json::to_vec(&CapabilityCall {
+        channel: session.channel,
+        request: contract::Request::new(
+            contract::Operation::FilesDownload,
+            Some(1),
+            contract::Download::Open(contract::DownloadOpen {
+                path: "source".into(),
+            }),
+        )
+        .unwrap(),
+    })
+    .unwrap();
+    let chunk_bytes = lane.chunk_bytes();
+    write_frame(
+        lane.transport().unwrap(),
+        &serde_json::json!({
+            "target": caller.target,
+            "verifier": caller.verifier,
+            "channel": session.channel,
+            "operation": contract::Operation::FilesDownload,
+            "bytes": request.len(),
+            "chunk_bytes": chunk_bytes,
+        }),
+    )
+    .await
+    .unwrap();
+    let ready: serde_json::Value = read_frame(lane.transport().unwrap()).await.unwrap();
+    assert_eq!(ready["kind"], "ready");
+    lane.send(0, &request, tokio::time::Instant::now() + CONTROL_TIMEOUT)
+        .await
+        .unwrap();
+
+    {
+        let download = async {
+            let header: serde_json::Value = read_frame(lane.transport().unwrap()).await.unwrap();
+            assert_eq!(header["kind"], "reply");
+            let length = header["bytes"].as_u64().unwrap() as u32;
+            let body = lane
+                .receive(0, length, tokio::time::Instant::now() + CONTROL_TIMEOUT)
+                .await
+                .unwrap();
+            let reply: super::super::CapabilityResult<contract::Reply> =
+                serde_json::from_slice(&body).unwrap();
+            reply.unwrap().decode::<contract::DownloadReady>().unwrap()
+        };
+        tokio::pin!(download);
+        tokio::select! {
+            result = &mut download => panic!("parked snapshot completed: {result:?}"),
+            () = tokio::time::sleep(CONTROL_TIMEOUT + Duration::from_secs(1)) => {}
+        }
+        let open = Open {
+            target: caller.target,
+            verifier: caller.verifier,
+            action: Action::Discover,
+        };
+        assert!(matches!(
+            timeout(CAPABILITY_CONNECT_TIMEOUT, host.dispatch(&open, generation))
+                .await
+                .unwrap(),
+            Ok(Response::Route(_))
+        ));
+        std::fs::write(&gate, []).unwrap();
+        assert_eq!(
+            timeout(wire::MANAGED_FILE_WORK_TIMEOUT, &mut download)
+                .await
+                .unwrap()
+                .manifest
+                .bytes,
+            SIZE
+        );
+    }
+    for offset in [0, SIZE - 1] {
+        let request = serde_json::to_vec(&CapabilityCall {
+            channel: session.channel,
+            request: contract::Request::new(
+                contract::Operation::FilesDownload,
+                None,
+                contract::Download::Read(contract::DownloadRead {
+                    transfer: 1,
+                    offset,
+                    limit: 1,
+                }),
+            )
+            .unwrap(),
+        })
+        .unwrap();
+        write_frame(
+            lane.transport().unwrap(),
+            &serde_json::json!({
+                "target": caller.target,
+                "verifier": caller.verifier,
+                "channel": session.channel,
+                "operation": contract::Operation::FilesDownload,
+                "bytes": request.len(),
+                "chunk_bytes": chunk_bytes,
+            }),
+        )
+        .await
+        .unwrap();
+        let ready: serde_json::Value = read_frame(lane.transport().unwrap()).await.unwrap();
+        assert_eq!(ready["kind"], "ready");
+        lane.send(0, &request, tokio::time::Instant::now() + CONTROL_TIMEOUT)
+            .await
+            .unwrap();
+        let header: serde_json::Value = read_frame(lane.transport().unwrap()).await.unwrap();
+        assert_eq!(header["kind"], "reply");
+        let length = header["bytes"].as_u64().unwrap() as u32;
+        let body = lane
+            .receive(0, length, tokio::time::Instant::now() + CONTROL_TIMEOUT)
+            .await
+            .unwrap();
+        let reply: super::super::CapabilityResult<contract::Reply> =
+            serde_json::from_slice(&body).unwrap();
+        let range = reply.unwrap().decode::<contract::ByteRange>().unwrap();
+        assert_eq!(range.data.as_slice(), &[0]);
+        assert_eq!(range.offset, offset);
+        assert_eq!(range.eof, offset + 1 == SIZE);
+    }
+    drop(lane);
+    stop.send_replace(());
+    let _ = timeout(CAPABILITY_CONNECT_TIMEOUT, serving)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(timeout(CAPABILITY_CONNECT_TIMEOUT, child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
 }

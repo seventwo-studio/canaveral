@@ -14,6 +14,7 @@ use tokio::{
 
 /// ALPN for the data connection. The control protocol retains its own ALPN.
 pub const ALPN: &[u8] = b"canaveral-capability-data/1";
+pub(super) const REUSE_ALPN: &[u8] = b"canaveral-capability-data/2";
 pub const MAX_NODE_STREAMS: usize = 32;
 
 /// One chunk of credit per data stream. The operator can reduce these
@@ -70,6 +71,10 @@ impl DataAdmission {
     }
 
     /// Refuse immediately when all data slots are occupied.
+    pub(super) fn available(&self) -> bool {
+        self.slots.available_permits() != 0
+    }
+
     pub fn open<S>(&self, stream: S) -> Result<DataLane<S>> {
         let permit = self
             .slots
@@ -118,8 +123,10 @@ impl Window {
     }
 
     async fn write(&self, stream: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
-        stream.write_u64(self.offset).await?;
-        stream.write_u32(self.bytes).await
+        let mut bytes = [0; 12];
+        bytes[..8].copy_from_slice(&self.offset.to_be_bytes());
+        bytes[8..].copy_from_slice(&self.bytes.to_be_bytes());
+        stream.write_all(&bytes).await
     }
 }
 

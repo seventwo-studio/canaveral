@@ -29,6 +29,12 @@ impl NodeCredentials {
         Self { leaf, key }
     }
 
+    pub(super) fn verify_current_host(&self, cluster: &Cluster, target: NodeActor) -> Result<()> {
+        cluster
+            .verify_host(target, &self.leaf, &[], UnixTime::now())
+            .map_err(|_| Refusal::TargetUnavailable)
+    }
+
     pub(super) fn server(&self, cluster: &Cluster, protocol: &[u8]) -> Result<ServerConfig> {
         let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])

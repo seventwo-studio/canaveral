@@ -180,7 +180,7 @@ enum Action {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Open {
     target: LeaseTarget,
@@ -335,6 +335,9 @@ impl<S: Store + 'static> Host<S> {
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 (socket, _) = crate::transport::accept_resilient(&mut accept, &mut retry_at) => {
                     if connections.len() < limit {
+                        if protocol == data::ALPN && socket.set_nodelay(true).is_err() {
+                            continue;
+                        }
                         let host = Arc::clone(&self);
                                                 connections.spawn(async move {
                             let _ = if protocol == data::ALPN {
@@ -382,8 +385,11 @@ impl<S: Store + 'static> Host<S> {
     )> {
         let cluster = tls::Cluster::load(&*self.hop.store).await?;
         cluster.host(self.node)?;
-        let acceptor =
-            tokio_rustls::TlsAcceptor::from(Arc::new(self.credentials.server(&cluster, protocol)?));
+        let mut config = self.credentials.server(&cluster, protocol)?;
+        if protocol == data::ALPN {
+            config.alpn_protocols.insert(0, data::REUSE_ALPN.to_vec());
+        }
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let stream = timeout(CAPABILITY_CONNECT_TIMEOUT, acceptor.accept(socket))
             .await
             .map_err(|_| Refusal::Unavailable)?
@@ -392,7 +398,11 @@ impl<S: Store + 'static> Host<S> {
         let peer = tls::peer(
             session.alpn_protocol(),
             session.peer_certificates(),
-            protocol,
+            if protocol == data::ALPN && session.alpn_protocol() == Some(data::REUSE_ALPN) {
+                data::REUSE_ALPN
+            } else {
+                protocol
+            },
         )?
         .to_vec();
         // Authenticate before accepting a lease proof from this connection.
@@ -405,7 +415,17 @@ impl<S: Store + 'static> Host<S> {
         peer: &[rustls::pki_types::CertificateDer<'_>],
         open: &Open,
     ) -> Result<()> {
-        let control = tls::Cluster::load(&*self.hop.store).await?.control(peer)?;
+        let cluster = tls::Cluster::load(&*self.hop.store).await?;
+        self.validate_in(&cluster, peer, open).await
+    }
+
+    async fn validate_in(
+        &self,
+        cluster: &tls::Cluster,
+        peer: &[rustls::pki_types::CertificateDer<'_>],
+        open: &Open,
+    ) -> Result<()> {
+        let control = cluster.control(peer)?;
         if open.target.node.node_id != self.node.node_id {
             return Err(Refusal::WrongExecution);
         }
@@ -609,6 +629,7 @@ pub struct Client<S> {
     credentials: NodeCredentials,
     endpoint: ResolveEndpoint,
     data_endpoint: Option<ResolveEndpoint>,
+    data_lanes: Mutex<relay::CachedLanes>,
     data: data::DataAdmission,
 }
 
@@ -624,6 +645,7 @@ impl<S: Store + 'static> Client<S> {
             endpoint: Arc::new(endpoint),
             data_endpoint: None,
             data: data::DataAdmission::default(),
+            data_lanes: Mutex::default(),
         }
     }
 
@@ -670,13 +692,18 @@ impl<S: Store + 'static> Client<S> {
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let cluster = tls::Cluster::load(&*self.store).await?;
         cluster.host(target)?;
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(
-            self.credentials.client_for(cluster, target, protocol)?,
-        ));
+        let mut config = self.credentials.client_for(cluster, target, protocol)?;
+        if protocol == data::REUSE_ALPN {
+            config.alpn_protocols.push(data::ALPN.to_vec());
+        }
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         timeout(CAPABILITY_CONNECT_TIMEOUT, async {
             let socket = TcpStream::connect(address)
                 .await
                 .map_err(|_| Refusal::Unavailable)?;
+            if matches!(protocol, data::ALPN | data::REUSE_ALPN) {
+                socket.set_nodelay(true).map_err(|_| Refusal::Unavailable)?;
+            }
             let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
             let stream = connector
                 .connect(name, socket)
@@ -686,7 +713,11 @@ impl<S: Store + 'static> Client<S> {
             let (leaf, intermediates) = tls::peer(
                 session.alpn_protocol(),
                 session.peer_certificates(),
-                protocol,
+                if protocol == data::REUSE_ALPN && session.alpn_protocol() == Some(data::ALPN) {
+                    data::ALPN
+                } else {
+                    protocol
+                },
             )?
             .split_first()
             .ok_or(Refusal::TargetUnavailable)?;

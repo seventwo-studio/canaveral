@@ -194,6 +194,8 @@ type ChildClient = Client<tokio::process::ChildStdout, tokio::process::ChildStdi
 async fn launch_child(
     root: &OsPath,
     staging: Option<&OsPath>,
+    transfer_bytes: Option<u64>,
+    work_gate: Option<&OsPath>,
 ) -> (ChildClient, tokio::process::Child) {
     let (uid, gid) = identity();
     use tokio::io::AsyncReadExt;
@@ -206,6 +208,12 @@ async fn launch_child(
         let mut argument = std::ffi::OsString::from("managed-stage-parent:");
         argument.push(parent.as_os_str());
         command.arg(argument);
+    }
+    if let Some(limit) = transfer_bytes {
+        command.arg(format!("managed-transfer-bytes:{limit}"));
+    }
+    if let Some(gate) = work_gate {
+        command.env("CANAVERAL_TEST_FILE_WORK_GATE", gate);
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -240,7 +248,7 @@ async fn stop_child(mut client: ChildClient, child: tokio::process::Child) {
 #[tokio::test]
 async fn child_process_conformance() {
     let root = workspace();
-    let (mut client, child) = launch_child(root.path(), None).await;
+    let (mut client, child) = launch_child(root.path(), None, None, None).await;
     tokio::time::timeout(OBSERVE, suite(&mut client))
         .await
         .unwrap();
@@ -255,7 +263,7 @@ async fn managed_child_snapshots_default_ceiling_within_the_relay_deadline() {
         .unwrap()
         .set_len(DEFAULT_MANAGED_TRANSFER_BYTES)
         .unwrap();
-    let (mut client, child) = launch_child(root.path(), Some(private.path())).await;
+    let (mut client, child) = launch_child(root.path(), Some(private.path()), None, None).await;
     assert!(client.advertisement().managed_staging);
     let ready: DownloadReady = tokio::time::timeout(
         Duration::from_secs(15),
@@ -288,6 +296,153 @@ async fn managed_child_snapshots_default_ceiling_within_the_relay_deadline() {
     assert!(bytes.eof);
     client.progress().await;
     stop_child(client, child).await;
+}
+
+#[cfg(debug_assertions)]
+async fn read_managed_reply(client: &mut ChildClient) -> Message {
+    let mut heartbeat = tokio::time::interval(wire::KEEPALIVE_INTERVAL);
+    let mut nonce = 1u64;
+    let reply = async {
+        loop {
+            let frame = {
+                let read = wire::receive(&mut client.reader, wire::MANAGED_FILE_WORK_TIMEOUT);
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        result = &mut read => break result.unwrap(),
+                        _ = heartbeat.tick() => {
+                            nonce += 1;
+                            let ping = Message::Ping { nonce };
+                            client.session.outgoing(&ping).unwrap();
+                            wire::send(&mut client.writer, &ping, OBSERVE).await.unwrap();
+                        }
+                    }
+                }
+            };
+            client.session.incoming(&frame).unwrap();
+            if !matches!(frame, Message::Pong { .. }) {
+                return frame;
+            }
+        }
+    };
+    tokio::time::timeout(wire::MANAGED_FILE_WORK_TIMEOUT, reply)
+        .await
+        .unwrap()
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn managed_child_heartbeats_continue_during_slow_copy_and_verify() {
+    const BYTES: u64 = 128 * 1024 * 1024;
+    let private = workspace();
+    let gate = private.path().join("release-file-work");
+    let source = workspace();
+    let sink = workspace();
+    let upload_stage = workspace();
+    let download_stage = workspace();
+    std::fs::File::create(source.path().join("source"))
+        .unwrap()
+        .set_len(BYTES)
+        .unwrap();
+    let (mut downloader, download_child) = launch_child(
+        source.path(),
+        Some(download_stage.path()),
+        Some(BYTES),
+        Some(&gate),
+    )
+    .await;
+    let (mut uploader, upload_child) = launch_child(
+        sink.path(),
+        Some(upload_stage.path()),
+        Some(BYTES),
+        Some(&gate),
+    )
+    .await;
+
+    let begin = Upload::Begin(UploadBegin {
+        path: "published".into(),
+        manifest: Manifest::of(b"verify this"),
+        replace: false,
+        mode: 0o600,
+    });
+    let started: TransferPosition = invoke(&mut uploader, Operation::FilesUpload, Some(1), begin)
+        .await
+        .unwrap();
+    let _: TransferPosition = invoke(
+        &mut uploader,
+        Operation::FilesUpload,
+        Some(2),
+        Upload::Chunk(UploadChunk {
+            transfer: started.transfer,
+            offset: 0,
+            data: Bytes::new(b"verify this".to_vec()).unwrap(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let download = Request::new(
+        Operation::FilesDownload,
+        Some(1),
+        Download::Open(DownloadOpen {
+            path: "source".into(),
+        }),
+    )
+    .unwrap();
+    let publish = Request::new(
+        Operation::FilesUpload,
+        Some(3),
+        Upload::Finish(TransferId {
+            transfer: started.transfer,
+        }),
+    )
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    tokio::join!(
+        downloader.send(Message::Request {
+            id: 1,
+            request: download
+        }),
+        uploader.send(Message::Request {
+            id: 3,
+            request: publish
+        }),
+    );
+    tokio::join!(downloader.progress(), uploader.progress());
+    // Hold both workers beyond the old relay deadline, then prove they
+    // are still answering rather than relying on eventual completion.
+    tokio::time::sleep_until(started + Duration::from_secs(16)).await;
+    tokio::join!(downloader.progress(), uploader.progress());
+    assert!(!sink.path().join("published").exists());
+    std::fs::write(&gate, []).unwrap();
+
+    let (download, publish) = tokio::join!(
+        async {
+            let reply = read_managed_reply(&mut downloader).await;
+            stop_child(downloader, download_child).await;
+            reply
+        },
+        async {
+            let reply = read_managed_reply(&mut uploader).await;
+            stop_child(uploader, upload_child).await;
+            reply
+        },
+    );
+    let Message::Reply { id: 1, reply } = download else {
+        panic!("expected snapshot")
+    };
+    assert_eq!(
+        reply.decode::<DownloadReady>().unwrap().manifest.bytes,
+        BYTES
+    );
+    let Message::Reply { id: 3, reply } = publish else {
+        panic!("expected publication")
+    };
+    assert_eq!(reply.decode::<TransferPosition>().unwrap().offset, 11);
+    assert_eq!(
+        std::fs::read(sink.path().join("published")).unwrap(),
+        b"verify this"
+    );
 }
 
 async fn invoke<T: serde::de::DeserializeOwned>(

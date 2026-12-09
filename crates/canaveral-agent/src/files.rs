@@ -9,6 +9,7 @@ use std::io::{Read as _, Seek, SeekFrom, Write as _};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::Path as OsPath;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -193,22 +194,8 @@ impl Staging {
         })
     }
 
-    fn publish_private(
-        &mut self,
-        parent: &File,
-        name: &str,
-        replace: bool,
-        mode: Mode,
-    ) -> Result<()> {
-        let staging = self.name.as_deref().ok_or(Error::Io)?;
-        let staged =
-            fs::statat(&self.parent, staging, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
-        let opened = fs::fstat(&self.file).map_err(os_error)?;
-        if !same_inode(&staged, &opened) || opened.st_nlink != 1 {
-            return Err(Error::Conflict);
-        }
-        fs::fchmod(&self.file, mode).map_err(os_error)?;
-        self.file.sync_all().map_err(io_error)?;
+    fn publish_private(&mut self, parent: &File, name: &str, replace: bool) -> Result<()> {
+        let staging = self.check_private_stage()?;
         if replace {
             fs::renameat(&self.parent, staging, parent, name).map_err(os_error)?;
             self.name = None;
@@ -222,6 +209,23 @@ impl Staging {
         self.parent.sync_all().map_err(|_| Error::Io)
     }
 
+    fn check_private_stage(&self) -> Result<&str> {
+        let staging = self.name.as_deref().ok_or(Error::Io)?;
+        let staged =
+            fs::statat(&self.parent, staging, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+        let opened = fs::fstat(&self.file).map_err(os_error)?;
+        if !same_inode(&staged, &opened) || opened.st_nlink != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(staging)
+    }
+
+    fn prepare_publish(&self, mode: Mode) -> Result<()> {
+        self.check_private_stage()?;
+        fs::fchmod(&self.file, mode).map_err(os_error)?;
+        self.file.sync_all().map_err(io_error)
+    }
+
     fn unlink_staging(&mut self) -> Result<()> {
         if let Some(name) = &self.name {
             fs::unlinkat(&self.parent, name.as_str(), AtFlags::empty()).map_err(os_error)?;
@@ -230,15 +234,17 @@ impl Staging {
         Ok(())
     }
 
-    fn verify(&mut self, manifest: &Manifest) -> Result<()> {
+    fn verify(&mut self, manifest: &Manifest, cancelled: Option<&AtomicBool>) -> Result<()> {
         let before = self.file.metadata().map_err(io_error)?;
         if before.len() != manifest.bytes {
             return Err(Error::IntegrityMismatch);
         }
         self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
         let mut digest = Sha256::new();
-        let read = std::io::copy(&mut (&mut self.file).take(manifest.bytes + 1), &mut digest)
-            .map_err(io_error)?;
+        let read = copy_digest(&mut self.file, &mut digest, manifest.bytes, cancelled)?;
+        if let Some(cancelled) = cancelled {
+            check_running(cancelled)?;
+        }
         if read != manifest.bytes
             || self.file.metadata().map_err(io_error)?.len() != manifest.bytes
             || format!("{:x}", digest.finalize()) != manifest.sha256
@@ -316,6 +322,93 @@ fn file_mode(value: u16) -> Result<Mode> {
     Ok(Mode::from_bits_truncate(value))
 }
 
+fn check_running(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+fn copy_digest(
+    source: &mut File,
+    destination: &mut impl std::io::Write,
+    maximum: u64,
+    cancelled: Option<&AtomicBool>,
+) -> Result<u64> {
+    let mut source = source.take(maximum + 1);
+    let mut bytes = 0;
+    let mut buffer = vec![0; CHUNK_BYTES];
+    loop {
+        if let Some(cancelled) = cancelled {
+            check_running(cancelled)?;
+        }
+        let count = match source.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            count => count.map_err(io_error)?,
+        };
+        if count == 0 {
+            return Ok(bytes);
+        }
+        bytes += count as u64;
+        if bytes > maximum {
+            return Ok(bytes);
+        }
+        destination.write_all(&buffer[..count]).map_err(io_error)?;
+    }
+}
+
+struct Snapshot {
+    source: File,
+    file: File,
+    maximum: u64,
+    lifetime: Lifetime,
+}
+
+impl Snapshot {
+    fn copy(mut self, cancelled: Option<&AtomicBool>) -> Result<Transfer<PendingDownload>> {
+        let mut digest = Sha256::new();
+        let mut writer = HashWriter {
+            file: &mut self.file,
+            digest: &mut digest,
+        };
+        let bytes = copy_digest(&mut self.source, &mut writer, self.maximum, cancelled)?;
+        if bytes > self.maximum {
+            return Err(Error::LimitExceeded);
+        }
+        let manifest = Manifest {
+            bytes,
+            sha256: format!("{:x}", digest.finalize()),
+        };
+        Ok(Transfer {
+            lifetime: self.lifetime,
+            value: PendingDownload {
+                file: self.file,
+                manifest,
+            },
+        })
+    }
+}
+
+struct HashWriter<'a> {
+    file: &'a mut File,
+    digest: &'a mut Sha256,
+}
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let count = self.file.write(data)?;
+        self.digest.update(&data[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub(crate) type FileCompletion = Box<dyn FnOnce(&mut Files) -> Result<serde_json::Value> + Send>;
+pub(crate) type FileWork = Box<dyn FnOnce(&AtomicBool) -> Result<FileCompletion> + Send>;
+
 struct PendingUpload {
     destination: Option<File>,
     path: String,
@@ -323,6 +416,16 @@ struct PendingUpload {
     mode: Mode,
     stage: Staging,
     check: Verifier,
+}
+
+impl PendingUpload {
+    fn verify(&mut self, cancelled: Option<&AtomicBool>) -> Result<()> {
+        self.stage.verify(self.check.manifest(), cancelled)?;
+        if self.destination.is_some() {
+            self.stage.prepare_publish(self.mode)?;
+        }
+        Ok(())
+    }
 }
 
 struct PendingDownload {
@@ -640,7 +743,7 @@ impl Files {
         }
         self.root.allow_destination(&parent, name)?;
         if destination.is_some() {
-            stage.publish_private(&parent, name, replace, mode)
+            stage.publish_private(&parent, name, replace)
         } else {
             stage.publish(name, replace, mode)
         }
@@ -734,21 +837,9 @@ impl Files {
                     .offset(),
             ),
             Upload::Finish(args) => {
-                let mut upload = self
-                    .uploads
-                    .remove(&args.transfer)
-                    .ok_or(Error::NotFound)?
-                    .value;
-                upload.check.finish()?;
-                upload.stage.verify(upload.check.manifest())?;
-                self.publish(
-                    &upload.path,
-                    upload.destination.as_ref(),
-                    &mut upload.stage,
-                    upload.replace,
-                    upload.mode,
-                )?;
-                (args.transfer, upload.check.offset())
+                let mut upload = self.take_upload(args.transfer)?;
+                upload.value.verify(None)?;
+                return self.finish_upload(args.transfer, upload);
             }
             Upload::Abort(args) => {
                 self.uploads.remove(&args.transfer).ok_or(Error::NotFound)?;
@@ -759,6 +850,92 @@ impl Files {
         json(TransferPosition { transfer, offset })
     }
 
+    fn take_upload(&mut self, transfer: u64) -> Result<Transfer<PendingUpload>> {
+        let upload = self.uploads.remove(&transfer).ok_or(Error::NotFound)?;
+        upload.value.check.finish()?;
+        Ok(upload)
+    }
+
+    fn finish_upload(
+        &self,
+        transfer: u64,
+        pending: Transfer<PendingUpload>,
+    ) -> Result<serde_json::Value> {
+        let mut upload = pending.value;
+        self.publish(
+            &upload.path,
+            upload.destination.as_ref(),
+            &mut upload.stage,
+            upload.replace,
+            upload.mode,
+        )?;
+        json(TransferPosition {
+            transfer,
+            offset: upload.check.offset(),
+        })
+    }
+
+    fn snapshot(&self, args: DownloadOpen, limits: &Limits) -> Result<Snapshot> {
+        let lifetime = self.admit(limits)?;
+        let source = self.root.regular(&args.path)?;
+        let maximum = limits.file_bytes.min(limits.transfer_bytes);
+        if source.metadata().map_err(io_error)?.len() > maximum {
+            return Err(Error::LimitExceeded);
+        }
+        let mut stage = match &self.managed {
+            Some(stages) => stages.stage()?,
+            None => Staging::new(self.directory("")?)?,
+        };
+        stage.unlink_staging()?;
+        Ok(Snapshot {
+            source,
+            file: stage.file.try_clone().map_err(io_error)?,
+            maximum,
+            lifetime,
+        })
+    }
+
+    fn finish_download(
+        &mut self,
+        identity: u64,
+        snapshot: Transfer<PendingDownload>,
+    ) -> Result<serde_json::Value> {
+        let manifest = snapshot.value.manifest.clone();
+        self.downloads.insert(identity, snapshot);
+        json(DownloadReady {
+            transfer: identity,
+            manifest,
+        })
+    }
+
+    pub(crate) fn verify_upload(&mut self, transfer: TransferId) -> Result<FileWork> {
+        let mut upload = self.take_upload(transfer.transfer)?;
+        Ok(Box::new(move |cancelled| {
+            upload.value.verify(Some(cancelled))?;
+            Ok(Box::new(move |files: &mut Files| {
+                upload.lifetime.check_absolute()?;
+                files.finish_upload(transfer.transfer, upload)
+            }))
+        }))
+    }
+
+    pub(crate) fn copy_download(
+        &self,
+        args: DownloadOpen,
+        identity: u64,
+        limits: &Limits,
+    ) -> Result<FileWork> {
+        let snapshot = self.snapshot(args, limits)?;
+        Ok(Box::new(move |cancelled| {
+            let mut snapshot = snapshot.copy(Some(cancelled))?;
+            Ok(Box::new(move |files: &mut Files| {
+                snapshot.lifetime.check_absolute()?;
+                snapshot.lifetime.touch();
+                files.finish_download(identity, snapshot)
+            }))
+        }))
+    }
+
     pub fn download(
         &mut self,
         args: Download,
@@ -767,52 +944,8 @@ impl Files {
     ) -> Result<serde_json::Value> {
         match args {
             Download::Open(args) => {
-                let lifetime = self.admit(limits)?;
-                let source = self.root.regular(&args.path)?;
-                let max = limits.file_bytes.min(limits.transfer_bytes);
-                if source.metadata().map_err(io_error)?.len() > max {
-                    return Err(Error::LimitExceeded);
-                }
-                let mut stage = match &self.managed {
-                    Some(stages) => stages.stage()?,
-                    None => Staging::new(self.directory("")?)?,
-                };
-                stage.unlink_staging()?;
-                let mut file = stage.file.try_clone().map_err(io_error)?;
-                let mut digest = Sha256::new();
-                let mut source = source.take(max + 1);
-                let mut bytes = 0;
-                let mut buffer = vec![0; CHUNK_BYTES];
-                loop {
-                    let count = source.read(&mut buffer).map_err(io_error)?;
-                    if count == 0 {
-                        break;
-                    }
-                    bytes += count as u64;
-                    if bytes > max {
-                        return Err(Error::LimitExceeded);
-                    }
-                    digest.update(&buffer[..count]);
-                    file.write_all(&buffer[..count]).map_err(io_error)?;
-                }
-                let manifest = Manifest {
-                    bytes,
-                    sha256: format!("{:x}", digest.finalize()),
-                };
-                self.downloads.insert(
-                    identity,
-                    Transfer {
-                        lifetime,
-                        value: PendingDownload {
-                            file,
-                            manifest: manifest.clone(),
-                        },
-                    },
-                );
-                json(DownloadReady {
-                    transfer: identity,
-                    manifest,
-                })
+                let snapshot = self.snapshot(args, limits)?.copy(None)?;
+                self.finish_download(identity, snapshot)
             }
             Download::Read(args) => {
                 let pending = self
