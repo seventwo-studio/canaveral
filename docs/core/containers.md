@@ -1159,6 +1159,11 @@ A deliberate stop of the host executor should show `absent` with
 replica. An `exited` line from that stop would mean containment was
 counted as a crash.
 
+Control's placement reconciler runs one pass every 2 s. After it hands
+the old permit back for cleanup it looks at the same slot again in that
+pass, at most three times, so the start offer lands in the same pass as
+the cleanup offer. Reserving a host and offering its first permit still
+take one pass each.
 Editing a running service's command, arguments or image withdraws the old
 permit's renewal. Control keeps receiving cleanup reports for that permit
 and waits for the host to confirm absence before replacing its replica.

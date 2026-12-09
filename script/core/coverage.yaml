@@ -535,6 +535,12 @@ coverage:
           - canaverald-bin::node_enrolment::executor::probes::tests::a_report_control_did_not_commit_is_followed_by_a_running_sample
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:control-offers-the-replacement-in-the-cleanup-pass
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::a_cleanup_offer_and_its_start_offer_land_in_one_pass
+  - capabilities:
       - feature:a-policy-suppressed-remote-slot-releases-its-reservation
     checks:
       - job: core/foundation

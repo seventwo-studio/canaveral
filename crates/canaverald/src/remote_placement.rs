@@ -43,6 +43,19 @@ pub(crate) const REPLACEMENT_OFFERED: &str = "control_replacement_offered";
 /// Bounds the reservations remembered for the offer milestone. Forgetting
 /// one only labels a later offer `reservation=kept`.
 const RESERVED_REMEMBERED: usize = 4096;
+/// The most visits one slot gets in a pass: two cleanup offers, which a
+/// committed exit can need to retire and then release the old permit, then
+/// the start offer.
+const SLOT_VISITS: usize = 3;
+
+/// What one visit to a slot did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Visit {
+    /// Handed the old permit back for cleanup; the slot can move on now.
+    CleanedUp,
+    /// Anything else.
+    Done,
+}
 
 /// Why a slot's next execution is held.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -448,6 +461,33 @@ impl PlacementReconciler {
         let Some((object, replica)) = self.next_slot() else {
             return Ok(true);
         };
+        // A cleanup offer retires the old permit, so the same slot is
+        // visited again at once: its start offer does not wait for the next
+        // scan. Each visit makes at most one offer, and a slot gets at most
+        // SLOT_VISITS visits in a pass.
+        for _ in 0..SLOT_VISITS {
+            if self
+                .visit(store, replicated, imports, signal, object, replica)
+                .await?
+                != Visit::CleanedUp
+            {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    /// One look at a slot: read its committed state and submit at most one
+    /// placement action.
+    async fn visit(
+        &mut self,
+        store: &SqliteStore,
+        replicated: bool,
+        imports: Option<&ImportCatalogue>,
+        signal: Option<&ChangeSignal>,
+        object: Object,
+        replica: u16,
+    ) -> Result<Visit, Failure> {
         let View::PermanentExecution(view) = self
             .read(store, QueryKind::PermanentExecution { object, replica })
             .await?
@@ -458,10 +498,10 @@ impl PlacementReconciler {
         let deleting = resource.state == PermanentState::Deleting;
         let scaling_down = view.retiring_replica == Some(replica);
         if !scaling_down && replica >= resource.spec.replica_count() {
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         if resource.state != PermanentState::Desired && !deleting {
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         let ready_to_clean = |permit| {
             view.runs.iter().any(|run| {
@@ -509,17 +549,17 @@ impl PlacementReconciler {
                     generation: permit.generation,
                     node: permit.node,
                 },
-                Some(_) => return Ok(true),
+                Some(_) => return Ok(Visit::Done),
                 None if scaling_down
                     || view.reservation.is_some()
                     || replica + 1 == resource.spec.replica_count() =>
                 {
                     RemotePlacement::Release { object, replica }
                 }
-                None => return Ok(true),
+                None => return Ok(Visit::Done),
             };
             return match submit(store, replicated, self.controller, action, signal).await {
-                Ok(_) | Err(Failure::Api(ErrorCode::PermanentBusy)) => Ok(true),
+                Ok(_) | Err(Failure::Api(ErrorCode::PermanentBusy)) => Ok(Visit::Done),
                 Err(error) => Err(error),
             };
         }
@@ -545,8 +585,9 @@ impl PlacementReconciler {
                     permit.generation,
                     Offer::Cleanup,
                 );
+                return Ok(Visit::CleanedUp);
             }
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         // An older generation's reservation, or one the restart policy
         // leaves unused at this generation, goes back to the host's budget
@@ -565,10 +606,10 @@ impl PlacementReconciler {
                 signal,
             )
             .await?;
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         if view.restart_blocked {
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         let View::ServicePlacement {
             images_pinned,
@@ -592,7 +633,7 @@ impl PlacementReconciler {
             // Resolve once per service generation. Other replicas will read
             // the same committed pin on their own passes.
             if replica != 0 {
-                return Ok(true);
+                return Ok(Visit::Done);
             }
             let images = if let (true, Some(imports), PermanentConfig::Service(spec)) =
                 (registry_allowed, imports, &resource.spec.workload)
@@ -636,7 +677,7 @@ impl PlacementReconciler {
                 ledger_revision: expected_revision,
             }
         } else {
-            return Ok(true);
+            return Ok(Visit::Done);
         };
         let milestone = match &action {
             RemotePlacement::Offer { node, .. } => Some((REPLACEMENT_OFFERED, *node)),
@@ -671,7 +712,7 @@ impl PlacementReconciler {
             }
             None => {}
         }
-        Ok(true)
+        Ok(Visit::Done)
     }
 }
 

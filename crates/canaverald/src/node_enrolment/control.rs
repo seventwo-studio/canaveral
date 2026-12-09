@@ -2906,6 +2906,281 @@ mod tests {
         }
     }
 
+    /// After a host proves its replica absent, as on an executor restart,
+    /// control hands the old permit back for cleanup and offers the new one
+    /// in the same pass: the replacement no longer waits for the next 2 s
+    /// scan. One pass is what the reconciler runs on one tick.
+    #[tokio::test]
+    async fn a_cleanup_offer_and_its_start_offer_land_in_one_pass() {
+        use crate::node_enrolment::member::{contact_placement, MemberState};
+        use crate::remote_placement::{submit, PlacementReconciler};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("store");
+        let (store, operator) = fixture(directory.path(), &db).await;
+        let authority = control_identity(&store, directory.path(), true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let controller = authority.node;
+        let trusted = [authority.certificate.clone()];
+        let (endpoint, stop, _listener) =
+            test_listener(&store, directory.path(), TestPeers::default()).await;
+        let mut inventory = canaverald::inventory(directory.path(), true).await.unwrap();
+        inventory.platform = HostPlatform::Linux;
+        inventory.architecture = "aarch64".into();
+        let project = ProjectScope {
+            organisation_id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+        };
+        let object = Object {
+            collection: Collection::Permanent {
+                project,
+                resource_kind: PermanentKind::Service,
+            },
+            id: Uuid::new_v4(),
+        };
+        let image_id = Uuid::new_v4();
+        let resources = Resources {
+            cpu_millicores: 1,
+            memory_bytes: 4096,
+            disk_bytes: 0,
+            gpu_memory_bytes: 0,
+        };
+        let spec = PermanentSpec {
+            schema_version: 1,
+            name: "one-pass".into(),
+            workload: PermanentConfig::Service(ServiceSpec {
+                architecture: "aarch64".into(),
+                replicas: 1,
+                containers: vec![ServiceContainer {
+                    name: "web".into(),
+                    image: ImageRef { id: image_id },
+                    resources,
+                    ports: vec![],
+                    health_check: None,
+                    restart_policy: RestartPolicy::Always,
+                    volumes: vec![],
+                    secrets: vec![],
+                    command: None,
+                    args: None,
+                }],
+            }),
+        };
+        for (command, label) in [
+            (
+                Mutation::CreateOrganisation {
+                    organisation_id: project.organisation_id,
+                    name: "Fixture organisation".into(),
+                    first_owner_id: Uuid::new_v4(),
+                    setup: None,
+                },
+                "organisation",
+            ),
+            (
+                Mutation::CreateProject {
+                    project,
+                    name: "Fixture project".into(),
+                    first_owner_id: Uuid::new_v4(),
+                },
+                "project",
+            ),
+            (
+                Mutation::CreatePermanent {
+                    object,
+                    spec: Box::new(spec),
+                    manager: PermanentManager::Direct,
+                },
+                "service",
+            ),
+        ] {
+            assert!(matches!(
+                propose(
+                    store.as_ref(),
+                    None,
+                    operator,
+                    command,
+                    operation(label.as_bytes())
+                )
+                .await
+                .unwrap(),
+                Applied::Resource(_)
+            ));
+        }
+        let (signing, certificate) = enrol_host(
+            &store,
+            operator,
+            &inventory,
+            endpoint,
+            &trusted,
+            [31; 32],
+            (HostRole::Container, None),
+        )
+        .await;
+        let subject = certificate.subject;
+        let current = cluster(&*store).await.unwrap();
+        let version = current
+            .nodes
+            .iter()
+            .find(|node| node.id == subject.node_id)
+            .unwrap()
+            .version;
+        assert!(matches!(
+            store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at: now(),
+                    if_match: Some(version),
+                    operation: operation(subject.node_id.as_bytes()),
+                    mutation: Mutation::ConfigureNode {
+                        node: subject.actor(),
+                        name: None,
+                        roles: None,
+                        budgets: Some(NodeBudgets {
+                            permanent: resources,
+                            ..NodeBudgets::default()
+                        }),
+                        tenancy: Some(NodeTenancy::Dedicated {
+                            organisation_id: project.organisation_id
+                        }),
+                    },
+                }))
+                .await
+                .unwrap(),
+            Outcome::V1(Applied::Resource(_))
+        ));
+        let current = cluster(&*store).await.unwrap();
+        publish_mesh(
+            &store,
+            false,
+            None,
+            current,
+            subject,
+            &mesh::Request {
+                nonce: Uuid::new_v4(),
+                public_key: [31; 32],
+                endpoint: SocketAddr::from(([192, 0, 2, 31], 51820)),
+                publish_new_key: true,
+                previous_public: None,
+                floor: None,
+                applied: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (probe, mut probes) = mesh::probe_channel();
+        let probe_task = tokio::spawn(async move {
+            while let Some((_, response)) = probes.recv().await {
+                let _ = response.send(Some(15_000));
+            }
+        });
+        let state = MemberState::placement_fixture(endpoint, trusted[0].clone(), certificate);
+        let poll = || async {
+            match contact_placement(
+                &state,
+                &signing,
+                placement::Request::Poll {
+                    nonce: Uuid::new_v4(),
+                    after: None,
+                },
+                probe.clone(),
+            )
+            .await
+            {
+                Ok(placement::Reply::Dispatch { dispatch, .. }) => Ok(dispatch),
+                Ok(_) => panic!("unexpected placement reply"),
+                Err(error) => Err(error),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !matches!(poll().await, Ok(None)) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("control did not observe the host");
+        let blob = RegistryBlob {
+            digest: format!("sha256:{}", "cd".repeat(32)),
+            size: 900,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        };
+        submit(
+            &store,
+            false,
+            controller,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(
+                    [(
+                        image_id,
+                        RegistryImageDescriptor {
+                            name: RegistryRepository {
+                                registry: "registry.example".into(),
+                                repository: "fixture/one-pass".into(),
+                            },
+                            root: blob.clone(),
+                            manifest: blob,
+                            platform: RegistryPlatform::Arm64,
+                        },
+                    )]
+                    .into(),
+                ),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        // A pass is what one 2 s tick runs: steps until the cursor has
+        // walked every service.
+        let mut reconciler = PlacementReconciler::new(controller);
+        macro_rules! pass {
+            () => {
+                for _ in 0..64 {
+                    if !reconciler.step(&store, false, None, None).await.unwrap() {
+                        break;
+                    }
+                }
+            };
+        }
+        // Reserving and offering the first permit take a pass each.
+        pass!();
+        pass!();
+        let first = poll().await.unwrap().expect("first permit offered");
+        let work = first.work;
+        for (sequence, result) in [
+            (1, RemoteResult::Accepted),
+            (2, RemoteResult::Started),
+            (3, RemoteResult::Unknown),
+            (4, RemoteResult::Absent),
+        ] {
+            contact_placement(
+                &state,
+                &signing,
+                placement::Request::Report {
+                    nonce: Uuid::new_v4(),
+                    progress: RemoteProgress {
+                        work,
+                        sequence,
+                        result,
+                    },
+                },
+                probe.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        pass!();
+        let replacement = poll()
+            .await
+            .unwrap()
+            .expect("replacement offered in the same pass");
+        assert_ne!(replacement.work.permit.id, work.permit.id);
+        assert!(replacement.progress.is_none());
+        let _ = stop.send(());
+        probe_task.abort();
+    }
+
     #[tokio::test]
     async fn two_hosts_pull_durable_service_placement_over_mtls() {
         use crate::node_enrolment::member::{contact_placement, MemberState};
