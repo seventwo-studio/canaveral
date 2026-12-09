@@ -264,6 +264,10 @@ impl Serve {
             return Err(local("invalid node certificate renewal interval"));
         }
         let member = node_enrolment::MemberState::read(&state)?;
+        let member = match member {
+            Some(_) if node_enrolment::BootstrapReplica::is_first_voter(&state)? => None,
+            member => member,
+        };
         let learner = if let Some(member) = member {
             if ordinary_renewal.enabled() {
                 return Err(local("ordinary_renewal_requires_single_voter"));
@@ -273,7 +277,7 @@ impl Serve {
             {
                 let monitor = Monitor::start(&state, &runtime)?;
                 return tokio::select! {
-                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh, None, signals.wait()) => result,
+                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh.member(), None, signals.wait()) => result,
                     _ = monitor.run_member() => Err(local("local status monitor stopped")),
                 };
             }
@@ -452,6 +456,17 @@ impl Serve {
             if ordinary_renewal.enabled() {
                 enrolment.enable_ordinary_renewal(&store).await?;
             }
+            let first_host = replica.as_ref().filter(|replica| {
+                replica.is_bootstrap()
+                    && host
+                    && ordinary_renewal.enabled()
+                    && env::var_os("CANAVERAL_HOST_EXECUTOR_QUEUE").is_some()
+            });
+            let member_mesh = first_host.map(|_| {
+                let member_mesh = mesh.clone().member();
+                enrolment.set_local_placement_probe(member_mesh.probe.clone());
+                member_mesh
+            });
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
             let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
                 certificate_seconds, change_signal.clone(), stop_receiver);
@@ -465,7 +480,7 @@ impl Serve {
             }
 
             let inventory = async {
-                if host {
+                if host && first_host.is_none() {
                     bootstrap.node.report(&*store, &state, change_signal.clone()).await;
                 } else {
                     std::future::pending::<()>().await;
@@ -503,6 +518,19 @@ impl Serve {
                 Ok(())
             };
             let run = async {
+                let mesh_and_host = async {
+                    if let Some((replica, member_mesh)) = first_host.zip(member_mesh) {
+                        let member = replica.host_member(&state, &store).await?;
+                        node_enrolment::run_member(
+                            member, &state, &runtime, renewal, member_mesh, None, std::future::pending(),
+                        ).await
+                    } else {
+                        node_enrolment::run_local_mesh(
+                            &store, &state, &runtime, mesh, replication.is_some(), change_signal.as_ref(),
+                        ).await;
+                        Err(local("local mesh supervision stopped"))
+                    }
+                };
                 let replica_transport = async {
                     if let (Some(transport), Some(replica)) = (&replication, &replica) {
                         transport.refresh(&store, replica, change_signal.as_ref()).await;
@@ -515,7 +543,7 @@ impl Serve {
                     _ = inventory => Err(local("host role stopped")),
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
                     _ = crate::remote_placement::run(&store, bootstrap.node.actor(), replication.is_some(), imports, change_signal.as_ref()), if control => Err(local("remote placement controller stopped")),
-                    _ = node_enrolment::run_local_mesh(&store, &state, &runtime, mesh, replication.is_some(), change_signal.as_ref()) => Err(local("local mesh supervision stopped")),
+                    result = mesh_and_host => result,
                     () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());

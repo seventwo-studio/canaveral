@@ -44,6 +44,15 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    pub(crate) fn member(self) -> MemberMesh {
+        let (probe, requests) = probe_channel();
+        MemberMesh {
+            config: self,
+            probe,
+            requests,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Failure> {
         if self
             .advertise
@@ -539,7 +548,13 @@ pub(crate) fn clear_status(runtime: &Path) -> Result<(), Failure> {
 }
 
 type ProbeRequest = (Uuid, tokio::sync::oneshot::Sender<Option<u64>>);
-pub(super) type Probe = tokio::sync::mpsc::Sender<ProbeRequest>;
+pub(crate) type Probe = tokio::sync::mpsc::Sender<ProbeRequest>;
+
+pub(crate) struct MemberMesh {
+    pub(super) config: Config,
+    pub(crate) probe: Probe,
+    pub(super) requests: tokio::sync::mpsc::Receiver<ProbeRequest>,
+}
 
 pub(super) fn probe_channel() -> (Probe, tokio::sync::mpsc::Receiver<ProbeRequest>) {
     tokio::sync::mpsc::channel(1)
@@ -555,27 +570,81 @@ pub(super) async fn probe_grant(probe: &Probe, controller: Uuid) -> Option<u64> 
 }
 
 impl Status {
-    fn grant_remaining(&self, controller: Uuid) -> Option<u64> {
+    fn grant_remaining(&self, subject: SubjectId, controller: Uuid) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let clock = canaveral_mesh::linux::LinuxClock::open().ok()?;
+            self.grant_at(subject, controller, clock.boot_id(), clock.now())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (subject, controller);
+            None
+        }
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn grant_at(
+        &self,
+        subject: SubjectId,
+        controller: Uuid,
+        boot: Uuid,
+        now: Duration,
+    ) -> Option<u64> {
+        // The worker session is bound to this subject. A local controller has
+        // no WireGuard peer, but still needs the worker's live kernel gate.
         if !matches!(self.gate, GateState::Open)
-            || !self
-                .peers
-                .iter()
-                .any(|peer| peer.node_id == controller && peer.direct_path_verified)
+            || (controller != subject.node_id
+                && !self
+                    .peers
+                    .iter()
+                    .any(|peer| peer.node_id == controller && peer.direct_path_verified))
         {
             return None;
         }
-        #[cfg(target_os = "linux")]
-        {
-            let (boot, until) = self.kernel_deadline?;
-            let clock = canaveral_mesh::linux::LinuxClock::open().ok()?;
-            if clock.boot_id() != boot {
-                return None;
-            }
-            until.checked_sub(clock.now())?.as_millis().try_into().ok()
+        let (gate_boot, until) = self.kernel_deadline?;
+        if boot != gate_boot || now >= until {
+            return None;
         }
-        #[cfg(not(target_os = "linux"))]
-        None
+        (until - now).as_millis().try_into().ok()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn self_probe_requires_an_open_gate_on_the_current_boot() {
+    let subject = SubjectId {
+        installation_id: Uuid::from_u128(1),
+        node_id: Uuid::from_u128(2),
+        incarnation: 1,
+    };
+    let boot = Uuid::from_u128(3);
+    let now = Duration::from_secs(10);
+    let mut status = Status::unavailable();
+    status.kernel_deadline = Some((boot, now + Duration::from_secs(15)));
+    assert_eq!(status.grant_at(subject, subject.node_id, boot, now), None);
+    status.gate = GateState::Open;
+    assert_eq!(
+        status.grant_at(subject, subject.node_id, boot, now),
+        Some(15_000)
+    );
+    assert_eq!(
+        status.grant_at(subject, subject.node_id, Uuid::from_u128(4), now),
+        None
+    );
+    assert_eq!(
+        status.grant_at(
+            subject,
+            subject.node_id,
+            boot,
+            now + Duration::from_secs(15)
+        ),
+        None
+    );
+    assert_eq!(
+        status.grant_at(subject, Uuid::from_u128(5), boot, now),
+        None
+    );
 }
 
 pub(super) async fn drive<F, Fut>(
@@ -617,7 +686,7 @@ pub(super) async fn drive<F, Fut>(
             } => {
                 if let Some((controller, reply)) = request {
                     let remain = match &mut client {
-                        Some(client) => client.status().await.ok().and_then(|status| status.grant_remaining(controller)),
+                        Some(client) => client.status().await.ok().and_then(|status| status.grant_remaining(subject, controller)),
                         None => None,
                     };
                     let _ = reply.send(remain);

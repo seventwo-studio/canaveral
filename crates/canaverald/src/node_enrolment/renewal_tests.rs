@@ -763,6 +763,120 @@ pub(super) fn serve_renewal_listener(
 }
 
 #[tokio::test]
+async fn same_node_poll_requires_the_server_s_local_mesh_gate() {
+    let fixture = RenewalFixture::start().await;
+    let (local_probe, mut local_requests) = mesh::probe_channel();
+    let subject = fixture.subject;
+    let remaining = Arc::new(AtomicU64::new(0));
+    let observed = remaining.clone();
+    let local_worker = tokio::spawn(async move {
+        while let Some((node, reply)) = local_requests.recv().await {
+            assert_eq!(node, subject.node_id);
+            let _ = reply.send(Some(observed.load(Ordering::Acquire)));
+        }
+    });
+    let (client_probe, mut client_requests) = mesh::probe_channel();
+    let client = tokio::spawn(async move {
+        while let Some((_, reply)) = client_requests.recv().await {
+            let _ = reply.send(Some(15_000));
+        }
+    });
+    let mut listener = Listener {
+        socket: Some(fixture.listener),
+        ..Listener::new(None)
+    };
+    listener.set_replicated();
+    listener
+        .enable_ordinary_renewal(&fixture.store)
+        .await
+        .unwrap();
+    listener.set_local_placement_probe(local_probe);
+    let (stop, receiver) = tokio::sync::watch::channel(());
+    let directory = fixture.directory.path();
+    let server = listen(
+        listener,
+        fixture.store.clone(),
+        directory,
+        true,
+        600,
+        None,
+        receiver,
+    );
+    let exercise = async {
+        let mesh_key = mesh::LocalKey::generate().unwrap();
+        let public_key = STANDARD
+            .decode(mesh_key.public_string())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        mesh::IdentityFile::open_or_create(directory, subject, Some(mesh_key)).unwrap();
+        let state = MemberState::bootstrap(
+            directory,
+            subject,
+            &STANDARD.encode(fixture.key.serialize_der()),
+            fixture.checkpoint,
+        )
+        .await
+        .unwrap();
+        member::contact_mesh(
+            &state,
+            &fixture.key,
+            mesh::Request {
+                nonce: Uuid::new_v4(),
+                public_key,
+                endpoint: "192.0.2.33:51820".parse().unwrap(),
+                publish_new_key: true,
+                previous_public: None,
+                floor: None,
+                applied: None,
+            },
+        )
+        .await
+        .unwrap();
+        let poll = || {
+            member::contact_placement(
+                &state,
+                &fixture.key,
+                placement::Request::Poll {
+                    nonce: Uuid::new_v4(),
+                    after: None,
+                },
+                client_probe.clone(),
+            )
+        };
+        assert!(matches!(
+            poll().await,
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        remaining.store(15_000, Ordering::Release);
+        assert!(matches!(
+            poll().await,
+            Ok(placement::Reply::Dispatch { controller, recipient, dispatch: None, .. })
+                if controller == subject.actor() && recipient == subject
+        ));
+        remaining.store(9_999, Ordering::Release);
+        assert!(matches!(
+            poll().await,
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        local_worker.abort();
+        assert!(matches!(
+            poll().await,
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        stop.send(()).unwrap();
+    };
+    tokio::join!(server, exercise);
+    client.abort();
+    Arc::try_unwrap(fixture.store)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn same_term_retry_over_mtls_survives_queue_cancellation_and_reply_loss() {
     let fixture = RenewalFixture::start_with_compaction(CompactionOptions {
         entries: None,

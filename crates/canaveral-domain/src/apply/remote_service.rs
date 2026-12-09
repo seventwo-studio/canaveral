@@ -25,7 +25,7 @@ fn service(reader: &impl Reader, object: Object) -> Decision<(PermanentResource,
 
 /// How a host's mesh admission is checked. The controller also requires its
 /// own grant, observed recently on its boot clock. A status read has only
-/// committed state: any unexpired grant. No controller attests itself.
+/// committed state: any unexpired grant.
 #[derive(Clone, Copy)]
 pub(super) enum Gate {
     Controller {
@@ -157,8 +157,7 @@ fn nodes(reader: &impl Reader) -> StorageResult<Vec<Node>> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum HostVerdict {
-    /// The controller itself, or a host the service's organisation must not
-    /// learn about.
+    /// A host the service's organisation must not learn about.
     Hidden,
     Refused(PlacementBlockReason),
     /// Passed every host check; the scheduler explanation says whether its
@@ -179,9 +178,6 @@ pub(super) fn host_verdict(
 ) -> Decision<HostVerdict> {
     use PlacementBlockReason::*;
     let cluster = &node.cluster;
-    if matches!(gate, Gate::Controller { controller, .. } if controller.node_id == node.id) {
-        return Ok(HostVerdict::Hidden);
-    }
     let container_role = cluster.roles.host.contains(&HostRole::Container);
     if cluster.tenancy
         != (NodeTenancy::Dedicated {
@@ -631,8 +627,7 @@ pub(super) fn prepare(
             observed,
         } => {
             let target = standing(reader, node)?;
-            if node == controller
-                || target.cluster.identity.mesh_endpoint().is_none()
+            if target.cluster.identity.mesh_endpoint().is_none()
                 || target.cluster.identity.revision != identity_revision
                 || time
                     .elapsed_since(observed)
@@ -781,8 +776,7 @@ pub(super) fn prepare(
                 return Ok(plan);
             }
             let target = standing(reader, node)?;
-            if node == controller
-                || value.generation != generation
+            if value.generation != generation
                 || !eligible(&target, value.project)
                 || pinned(reader, object, generation)?.is_none()
                 || !admitted(reader, &target, clock, controller, time)?

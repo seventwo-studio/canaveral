@@ -317,6 +317,41 @@ impl BootstrapReplica {
         present(&directory.join(BOOTSTRAP_FILE))
     }
 
+    pub(crate) fn is_first_voter(directory: &Path) -> Result<bool, Failure> {
+        Ok(load::<Provision>(&directory.join(BOOTSTRAP_FILE))?
+            .is_some_and(|provision| provision.admission.is_none()))
+    }
+
+    pub(crate) fn is_bootstrap(&self) -> bool {
+        self.provision.admission.is_none()
+    }
+
+    pub(crate) async fn host_member(
+        &self,
+        directory: &Path,
+        store: &SqliteStore,
+    ) -> Result<MemberState, Failure> {
+        let subject = SubjectId {
+            installation_id: self.authority.installation,
+            node_id: self.authority.node.node_id,
+            incarnation: self.authority.node.incarnation,
+        };
+        let checkpoint = control_proof::current(store)
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+        let key = key_from_base64(&self.provision.node_key)?;
+        if !self.is_bootstrap()
+            || !matches!(checkpoint.voter_sets.as_slice(), [sole] if sole.len() == 1 && sole.contains(&subject.node_id))
+            || checkpoint.authorities.get(&subject.node_id) != Some(&self.authority.certificate)
+            || checkpoint.leaf_pins.get(&subject.node_id) != Some(&key.subject_public_key_info())
+        {
+            return Err(local(
+                "first voter host identity does not match the checkpoint",
+            ));
+        }
+        MemberState::bootstrap(directory, subject, &self.provision.node_key, checkpoint).await
+    }
+
     pub(crate) fn learner_request(
         directory: &Path,
         bind: SocketAddr,
@@ -980,6 +1015,7 @@ mod tests {
         };
         save(&path.join(BOOTSTRAP_FILE), &replica.provision, false).unwrap();
         save(&path.join(CA_FILE), &replica.authority, false).unwrap();
+        assert!(!BootstrapReplica::is_first_voter(path).unwrap());
         for _ in 0..2 {
             let (store, transport) = replica
                 .open(

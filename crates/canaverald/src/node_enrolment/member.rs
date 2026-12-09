@@ -88,6 +88,59 @@ impl MemberState {
         save(&directory.join(FILE), self, replace)
     }
 
+    fn finish_enrolment(
+        &mut self,
+        directory: &Path,
+        subject: SubjectId,
+        certificate: Issued,
+        trust: Trust,
+        replace: bool,
+    ) -> Result<(), Failure> {
+        self.update_trust(trust, Some(&certificate))?;
+        mesh::IdentityFile::open_or_create(directory, subject, self.pending_mesh_key.take())?;
+        self.phase = Phase::Active { certificate };
+        self.write(directory, replace)
+    }
+
+    pub(super) async fn bootstrap(
+        directory: &Path,
+        subject: SubjectId,
+        private_key: &str,
+        checkpoint: Checkpoint,
+    ) -> Result<Self, Failure> {
+        let key = key_from_base64(private_key)?;
+        if let Some(state) = Self::read(directory)? {
+            let (enrolled, saved_key) = state.local_identity()?;
+            if enrolled != subject || public_key(&saved_key) != public_key(&key) {
+                return Err(local("member enrolment does not match the first voter"));
+            }
+            return Ok(state);
+        }
+
+        let (endpoints, authorities) = checkpoint.enrolment_material();
+        let (certificate, trust) = reanchor(&endpoints, &authorities, &key, subject).await?;
+        let certificate = certificate.ok_or_else(crypto_error)?;
+        if trust.checkpoint.as_ref() != Some(&checkpoint) {
+            return Err(local("first voter enrolment checkpoint changed"));
+        }
+        let mut state = Self {
+            installation_id: subject.installation_id,
+            node_id: subject.node_id,
+            endpoints,
+            authorities,
+            bundle_revision: 0,
+            checkpoint: None,
+            private_key: private_key.to_owned(),
+            pending_mesh_key: None,
+            phase: Phase::Active {
+                certificate: certificate.clone(),
+            },
+        };
+        check_issued(&state, &key, &certificate, Some(subject.incarnation))?;
+        state.finish_enrolment(directory, subject, certificate, trust, false)?;
+        Ok(state)
+    }
+
     pub(super) fn local_identity(&self) -> Result<(SubjectId, KeyPair), Failure> {
         let Phase::Active { certificate } = &self.phase else {
             return Err(local("node enrolment must finish before control admission"));
@@ -245,10 +298,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
     let subject = check_issued(&state, &key, &certificate, None)?.0;
     state.endpoints = offer.endpoints;
     state.authorities = offer.authorities;
-    state.update_trust(trust, Some(&certificate))?;
-    mesh::IdentityFile::open_or_create(&directory, subject, state.pending_mesh_key.take())?;
-    state.phase = Phase::Active { certificate };
-    state.write(&directory, true)?;
+    state.finish_enrolment(&directory, subject, certificate, trust, true)?;
     #[cfg(test)]
     crash_boundary("certificate");
     Ok(
@@ -435,11 +485,12 @@ async fn verify_update(
     Err(unavailable())
 }
 async fn reanchor(
-    state: &MemberState,
+    endpoints: &[SocketAddr],
+    authorities: &[PublicControlCa],
     key: &KeyPair,
     subject: SubjectId,
 ) -> Result<(Option<Issued>, Trust), Failure> {
-    let mut stream = connect(&state.endpoints, &state.authorities, None).await?;
+    let mut stream = connect(endpoints, authorities, None).await?;
     let exporter = stream
         .get_ref()
         .1
@@ -467,7 +518,7 @@ async fn contact(
     let (subject, expiry) = check_issued(state, key, certificate, None)?;
     let now = now();
     let result = if expiry <= now {
-        reanchor(state, key, subject).await
+        reanchor(&state.endpoints, &state.authorities, key, subject).await
     } else {
         let inventory = canaverald::inventory(directory, true)
             .await
@@ -493,7 +544,7 @@ async fn contact(
             Err(Failure::Api(code)) if code != ErrorCode::InvalidCredentials => {
                 Err(Failure::Api(code))
             }
-            Err(_) => reanchor(state, key, subject).await,
+            Err(_) => reanchor(&state.endpoints, &state.authorities, key, subject).await,
             ok => ok,
         }
     };
@@ -537,7 +588,7 @@ pub(crate) async fn run_member(
     directory: &Path,
     runtime: &Path,
     renew_before: u64,
-    mesh_config: mesh::Config,
+    mesh: mesh::MemberMesh,
     protected_execution: Option<HostHeartbeats>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), Failure> {
@@ -551,7 +602,6 @@ pub(crate) async fn run_member(
     let (observed, latest) = tokio::sync::watch::channel(state.clone());
     let mesh_latest = latest.clone();
     let placement_latest = latest.clone();
-    let (mesh_probe, probe_requests) = mesh::probe_channel();
     #[cfg(target_os = "linux")]
     let executor = std::env::var_os("CANAVERAL_HOST_EXECUTOR_QUEUE").and_then(|path| {
         match super::executor::Queue::open(path.into(), subject) {
@@ -572,11 +622,11 @@ pub(crate) async fn run_member(
     tokio::select! {
         _ = shutdown => Ok(()),
         _ = report_inventory(&mut state, directory, key, renew_before, observed) => Ok(()),
-        _ = mesh::drive(mesh_config, directory, runtime, subject, Some(probe_requests), |request| {
+        _ = mesh::drive(mesh.config, directory, runtime, subject, Some(mesh.requests), |request| {
             let state = mesh_latest.borrow().clone();
             async move { contact_mesh(&state, key, request).await }
         }) => Ok(()),
-        _ = super::placement::run_member(directory, subject, mesh_probe, executor, |request, probe| {
+        _ = super::placement::run_member(directory, subject, mesh.probe, executor, |request, probe| {
             let state = placement_latest.borrow().clone();
             async move { contact_placement(&state, key, request, probe).await }
         }) => Ok(()),

@@ -100,6 +100,10 @@ impl Daemon {
     }
 
     fn base_command(work: &WorkingDirectory, port: u16) -> Command {
+        Self::base_command_with_host(work, port, "false")
+    }
+
+    fn base_command_with_host(work: &WorkingDirectory, port: u16, host: &str) -> Command {
         let mut command = Command::new(BIN);
         command
             .args([
@@ -113,7 +117,7 @@ impl Daemon {
             .arg(&work.config)
             .arg("--state-dir")
             .arg(work.path().join("state"))
-            .args(["--control", "true", "--host", "false"])
+            .args(["--control", "true", "--host", host])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -805,6 +809,104 @@ async fn serve_explicitly_enables_ordinary_renewal_on_the_committed_sole_voter()
         .unwrap();
     let restarted = Daemon::from_child(process).await;
     assert!(restarted.enrolment.is_some());
+    restarted.stop("-TERM").await;
+}
+
+#[tokio::test]
+async fn first_voter_enrols_as_host_and_reopens_with_ordinary_renewal() {
+    let work = WorkingDirectory::new();
+    let state = work.path().join("state");
+    let enrolment = state.join("node-enrolment.json");
+    let start = || {
+        let mut command = Daemon::base_command_with_host(&work, 0, "true");
+        command
+            .arg("--runtime-dir")
+            .arg(work.path().join("run"))
+            .env("CANAVERAL_HOST_EXECUTOR_QUEUE", work.path().join("queue"))
+            .args([
+                "--ordinary-renewal",
+                "true",
+                "--enrolment-bind",
+                "127.0.0.1:0",
+            ]);
+        command
+    };
+    let mut daemon = Daemon::from_child(start().spawn().unwrap()).await;
+    let first = timeout(TIMEOUT, async {
+        loop {
+            match std::fs::read(&enrolment) {
+                Ok(bytes) => break serde_json::from_slice::<Value>(&bytes).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("could not read bootstrap member identity: {error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("first voter did not persist its member identity");
+    let marker: Value =
+        serde_json::from_slice(&std::fs::read(state.join("identity.json")).unwrap()).unwrap();
+    assert_eq!(first["node_id"], marker["nodeId"]);
+    assert_eq!(first["installation_id"], marker["installationId"]);
+    assert_eq!(first["phase"]["certificate"]["subject"]["incarnation"], 1);
+    assert_eq!(
+        first["checkpoint"]["voterSets"],
+        json!([[marker["nodeId"]]])
+    );
+    assert_eq!(
+        std::fs::metadata(&enrolment).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    daemon.login(&work).await;
+
+    let joined = WorkingDirectory::new();
+    join_replication_fixture(&daemon, &work, &joined).await;
+    let rejected = timeout(
+        TIMEOUT,
+        Daemon::command(&joined, 0)
+            .args([
+                "--ordinary-renewal",
+                "true",
+                "--replication-bind",
+                "127.0.0.1:0",
+            ])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr)
+        .contains("ordinary_renewal_requires_single_voter"));
+    daemon.kill().await;
+
+    let restarted = Daemon::from_child(
+        start()
+            .args(["--node-renew-before-seconds", "86400"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(restarted.enrolment, daemon.enrolment);
+    let renewed = timeout(TIMEOUT, async {
+        loop {
+            let state: Value = serde_json::from_slice(&std::fs::read(&enrolment).unwrap()).unwrap();
+            if state["phase"]["certificate"]["certificate"]
+                != first["phase"]["certificate"]["certificate"]
+            {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("restarted control daemon did not renew its member certificate");
+    assert_eq!(
+        renewed["phase"]["certificate"]["subject"],
+        first["phase"]["certificate"]["subject"]
+    );
+    assert_eq!(renewed["checkpoint"], first["checkpoint"]);
+    assert!(renewed["private_key"].is_string() && renewed["private_key"] == first["private_key"]);
     restarted.stop("-TERM").await;
 }
 

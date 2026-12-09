@@ -216,6 +216,68 @@ fn dispatch(
 }
 
 #[test]
+fn controller_can_host_only_with_fresh_admission_and_normal_eligibility() {
+    let (mut tx, object, _, _) = fixture_with_hosts(&[CONTROL], 1, None);
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    ));
+    let blocked = |tx: &MemoryTransaction| {
+        assert!(matches!(
+            placement(tx, object, 0),
+            View::ServicePlacement {
+                decision: PlacementDecision::Blocked { .. },
+                ..
+            }
+        ));
+    };
+    blocked(&tx);
+    attest(&mut tx, CONTROL);
+
+    let original = fixture_node(&tx, CONTROL);
+    for deny in [
+        |node: &mut Node| node.cluster.tenancy = NodeTenancy::Shared,
+        |node: &mut Node| {
+            node.cluster.roles.host.remove(&HostRole::Container);
+        },
+        |node: &mut Node| node.cluster.budgets.permanent = Resources::default(),
+        |node: &mut Node| node.cluster.identity.revision += 1,
+    ] {
+        let mut node = original.clone();
+        deny(&mut node);
+        put_node(&mut tx, node);
+        blocked(&tx);
+    }
+    put_node(&mut tx, original.clone());
+    assert_eq!(reserve_replica(&mut tx, object, 0), CONTROL);
+    let offer = || RemotePlacement::Offer {
+        object,
+        replica: 0,
+        generation: 1,
+        node: CONTROL,
+    };
+    let mut node = original;
+    node.cluster.identity.revision += 1;
+    put_node(&mut tx, node);
+    assert_eq!(
+        remote(&mut tx, CONTROL, offer()),
+        Applied::Rejected(ErrorCode::PermanentReportAuthority)
+    );
+    attest(&mut tx, CONTROL);
+    assert!(matches!(
+        remote(&mut tx, CONTROL, offer()),
+        Applied::PermanentPermit(_)
+    ));
+    let (dispatch, _) = dispatch(&tx, CONTROL, None);
+    assert_eq!(dispatch.unwrap().work.node(), CONTROL);
+}
+
+#[test]
 fn pin_precedes_every_permit_and_resolution_failure_holds() {
     let (mut tx, object, owner, _) = fixture_with_service();
     attest(&mut tx, HOST);

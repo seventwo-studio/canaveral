@@ -4,8 +4,8 @@ use super::gate::KernelGate;
 use super::{context, netlink, program, wire};
 use crate::{
     Adapter, AdapterCapabilities, AppliedRevision, ContinuousClock, Enforcement, Gate,
-    InterfaceConfig, NodeId, Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram, Scope,
-    Tick, MAX_REGISTRATIONS,
+    InterfaceConfig, Mesh, NodeId, Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram,
+    RevisionStore, Scope, Tick, MAX_REGISTRATIONS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -110,6 +110,24 @@ pub struct LinuxAdapter {
     uplink: u32,
     relay_sockets: BTreeMap<SocketAddr, RelaySocket>,
     mark_sequence: u32,
+}
+
+impl<S: RevisionStore> Mesh<LinuxAdapter, LinuxClock, S> {
+    /// Read back the live kernel grant for the installed plan.
+    pub fn kernel_grant_open(&self) -> bool {
+        let Some(grant) = self.gate else {
+            return false;
+        };
+        let gate = &self.adapter.gate;
+        gate.verify().is_ok()
+            && gate.state().is_ok_and(|state| {
+                state.stamp == self.enforced()
+                    && state.epoch == grant.epoch
+                    && state.required == grant.required_revision
+                    && u128::from(state.deadline) == grant.deadline.as_nanos()
+                    && crate::admits(self.clock.now(), state.stamp, Some(grant))
+            })
+    }
 }
 
 impl LinuxAdapter {

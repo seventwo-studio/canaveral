@@ -4029,6 +4029,24 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::committed_terminal_report_retires_only_the_exact_container_admission
   - capabilities:
+      - feature:bootstrap-host-enrolment-and-daemon-restart
+      - feature:bootstrap-host-mesh-placement
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::first_voter_enrols_as_host_and_reopens_with_ordinary_renewal
+          - canaverald-bin::node_enrolment::mesh::self_probe_requires_an_open_gate_on_the_current_boot
+          - canaverald-bin::node_enrolment::control::renewal_tests::same_node_poll_requires_the_server_s_local_mesh_gate
+          - canaverald-bin::node_enrolment::control::replica::tests::learner_reinstalls_seed_pins_on_restart_before_catch_up
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::controller_can_host_only_with_fresh_admission_and_normal_eligibility
+      - job: core/linux-mesh-wire
+        tests: [mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire]
+  - capabilities:
+      - feature:bootstrap-host-native-renewal-and-containment
+    checks:
+      - job: core/host-executor-native
+        tests: [canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end]
+  - capabilities:
       - feature:lease-control-bounded-concurrent-renewal
       - feature:lease-control-store-queue-overflow-not-submitted
       - feature:lease-control-keyed-confirmation-retention
@@ -5484,6 +5502,8 @@ coverage:
         tests: [project_network_native::single_node_project_packets]
 
 unhosted:
+  - capability: bootstrap-host-native-dual-role-lifecycle
+    reason: Requires a single Linux voter with the real mesh worker and container executor to rehearse complete daemon and supervisor process restarts and control loss during a running workload.
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
   - capability: vm-native-firmware-tap-cgroup

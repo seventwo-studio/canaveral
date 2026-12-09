@@ -399,12 +399,12 @@ container admission binding. Shared nodes need a separate organisation
 runtime VM.
 
 Run the supervisor as a separate service, outside both the daemon's lifetime
-and the workload cgroup. On node 2, enrol the host and run both `serve` and
-`host-executor` as root. The enrolment identity and the queue must have
-the same owner as both processes. Keep state and queue directories
-root-owned with mode 0700 and their files with mode 0600. For a host
-enrolled as another user, follow the re-enrolment procedure with a fresh
-root-owned state directory and the prior node ID and incarnation.
+and the workload cgroup. Run both `serve` and `host-executor` as root
+on the container host. The enrolment identity and queue must have the same
+owner as both processes. Keep state and queue directories root-owned with
+mode 0700 and their files with mode 0600. For a joined host enrolled as
+another user, follow the re-enrolment procedure with a fresh root-owned
+state directory and the prior node ID and incarnation.
 Running `serve` as root gives the network-facing daemon full root. It
 parses control replies and mesh traffic and holds the enrolment key, so a
 flaw there is no longer contained by an unprivileged account. It needs root
@@ -415,18 +415,47 @@ queue directory with mode 2770 and files with mode 0660, shared with an
 unprivileged daemon through a dedicated group. That is not built. Both
 processes currently require owner equality and mode 0600 on every queue and
 identity file, and the change would need its own review.
-The control bootstrap node uses a separate identity and cannot use its
-control state to start this executor. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
-daemon and the supervisor to the same absolute private directory. The daemon
-durably queues the exact accepted dispatch. An observation reads receipts and
-never pulls or launches. Run the supervisor with the same enrolled state
-directory and its own private configuration file.
+Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the daemon and pass the same absolute
+private directory to the supervisor. The daemon durably queues the exact
+accepted dispatch. An observation reads receipts and never pulls or launches.
+Run the supervisor with the daemon's enrolled state directory and its own
+private configuration file.
 
 ```sh
 canaverald host-executor --state-dir /var/lib/canaveral/node \
   --queue /var/lib/canaveral/host-executor \
   --config /etc/canaveral/host-executor.json
 ```
+
+### Use the first control node as the container host
+
+1. Use the existing first Linux voter's root-owned state directory. Keep its
+   API, TLS and replication settings. The committed enrolment endpoint must
+   be reachable at an IP directly bound on this machine. For a new
+   installation, set `--enrolment-bind` to that concrete address on the
+   first boot. The same-node check expects the TLS connection to use that
+   address locally.
+2. Prepare and start the independent mesh worker for this node's existing
+   ID, then start `serve` with `--control true --host true --ordinary-renewal true`,
+   its mesh configuration and `CANAVERAL_HOST_EXECUTOR_QUEUE` pointing to
+   the private queue. Wait for `node-enrolment.json` in the daemon's state
+   directory and use `canaverald status --local --state-dir "$STATE"
+   --runtime-dir "$RUNTIME"` to confirm that the mesh gate is open. The
+   daemon proves possession of the existing voter key through TLS reanchor
+   and saves the member identity for the same node and incarnation.
+3. Configure the node's roles as `{"control":true,"host":["container"]}`
+   (include `"vm"` if used), set the dedicated tenancy and permanent budget,
+   and prepare containerd, the image cache and the workload cgroup as in the
+   runbook below. Start the separate supervisor with the same state and
+   queue. When following the joined-host examples below, use the first
+   node's ID and paths for the executor setup.
+
+The controller authenticates the placement challenge on the local TLS
+connection and reads the mesh worker's live kernel gate before committing
+or reusing an admission. The node still needs fresh admissions and
+container leases. Restarting `serve` reuses the enrolled identity.
+If control remains down, the independent supervisor and cgroup watchdog
+contain the workloads by their existing deadlines.
 
 | Configuration | Requirement | Condition |
 | --- | --- | --- |

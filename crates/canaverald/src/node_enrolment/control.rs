@@ -461,6 +461,7 @@ pub(crate) struct Listener {
     replicated: bool,
     renewal: OrdinaryRenewal,
     renewal_lane: Option<Arc<renewal::Lane>>,
+    local_placement_probe: Option<mesh::Probe>,
     #[cfg(test)]
     fail_once: bool,
     #[cfg(test)]
@@ -485,6 +486,7 @@ impl Listener {
             replicated: false,
             renewal: OrdinaryRenewal::default(),
             renewal_lane: None,
+            local_placement_probe: None,
             #[cfg(test)]
             fail_once: false,
             #[cfg(test)]
@@ -536,6 +538,10 @@ impl Listener {
 
     pub(crate) fn set_replicated(&mut self) {
         self.replicated = true;
+    }
+
+    pub(crate) fn set_local_placement_probe(&mut self, probe: mesh::Probe) {
+        self.local_placement_probe = Some(probe);
     }
 
     async fn accept(&mut self) -> Option<(TcpStream, SocketAddr)> {
@@ -727,13 +733,18 @@ pub(crate) async fn listen(
                 let replicated = listener.replicated;
                 let renewal = listener.renewal;
                 let renewal_lane = Arc::clone(&renewal_lane);
+                let local_placement_probe = listener.local_placement_probe.clone();
                 connections.spawn(async move {
                     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
                     drop((prefix_slot, slot));
                     let Ok(Ok(stream)) = tls else { return; };
                     let authenticated = stream.get_ref().1.peer_certificates().is_some();
                     let Ok(_slot) = Arc::clone(&slots[usize::from(authenticated)]).try_acquire_owned() else { return };
-                    let services = Services { store: &store, ca: &ca, issuance: &issuance, lifetime, signal: signal.as_ref(), limits: &limits, replicated, renewal, renewal_lane: &renewal_lane };
+                    let services = Services {
+                        store: &store, ca: &ca, issuance: &issuance, lifetime,
+                        signal: signal.as_ref(), limits: &limits, replicated, renewal,
+                        renewal_lane: &renewal_lane, local_placement_probe: local_placement_probe.as_ref(),
+                    };
                     let _ = tokio::time::timeout(DEADLINE - HANDSHAKE_TIMEOUT, connection(stream, peer, &captured, services)).await;
                 });
             }
@@ -1062,6 +1073,7 @@ struct Services<'a> {
     replicated: bool,
     renewal: OrdinaryRenewal,
     renewal_lane: &'a Arc<renewal::Lane>,
+    local_placement_probe: Option<&'a mesh::Probe>,
 }
 
 async fn connection(
@@ -1268,6 +1280,26 @@ async fn placement_reply(
             let answer: placement::Proof = read_frame(stream, REQUEST_LIMIT).await?;
             if answer.challenge != challenge || !(10_000..=20_000).contains(&answer.remaining_ms) {
                 return Err(Failure::Api(ErrorCode::Unavailable));
+            }
+            if subject.actor() == controller {
+                // A proof from the TLS peer alone cannot establish local kernel
+                // state. Check the configured local worker again after the nonce
+                // is answered, before even reusing a cached admission.
+                let socket = stream.get_ref().0;
+                let local = socket.local_addr().map_err(|_| Failure::Network)?;
+                let peer = socket.peer_addr().map_err(|_| Failure::Network)?;
+                if local.ip() != peer.ip() {
+                    return Err(Failure::Api(ErrorCode::Unavailable));
+                }
+                let probe = services
+                    .local_placement_probe
+                    .ok_or(Failure::Api(ErrorCode::Unavailable))?;
+                if !mesh::probe_grant(probe, controller.node_id)
+                    .await
+                    .is_some_and(|remaining| (10_000..=20_000).contains(&remaining))
+                {
+                    return Err(Failure::Api(ErrorCode::Unavailable));
+                }
             }
             let grant = MeshPlacementAdmission {
                 node: subject.actor(),

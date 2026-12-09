@@ -417,7 +417,9 @@ mod native {
                     Condition::AwaitingMeshAdmission
                 },
                 gate: match running.deadline {
-                    Some(deadline) if now < deadline && stamp.is_some() => GateState::Open,
+                    Some(deadline) if now < deadline && running.mesh.kernel_grant_open() => {
+                        GateState::Open
+                    }
                     Some(_) => GateState::Expired,
                     None => GateState::Closed,
                 },
