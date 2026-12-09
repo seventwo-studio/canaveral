@@ -363,9 +363,15 @@ vocabulary:
 
 The first three apply to the whole service and are checked first, in that
 order. The rest come from judging each host. When hosts refuse for
-different reasons, the status shows the one furthest down this table,
-whatever the hosts' order; one host that can take the replica makes the
-slot `pending`. No reason names a host.
+different reasons, a host that could take the replica once its state,
+admission or use changes counts before one that never could: a shared,
+non-Linux, role-less or removed host, another architecture, or a budget
+below the replica even with nothing reserved. Within the group that counts,
+the status shows the reason furthest down this table, whatever the hosts'
+order. A host with a closed mesh gate is therefore reported as
+`mesh_admission_missing` even when another host has no budget at all,
+while `insufficient_budget` from budget in use still outranks it. One host
+that can take the replica makes the slot `pending`. No reason names a host.
 
 A host dedicated to another organisation contributes nothing, whatever its
 state, budget or role, so the status is the same as if it did not exist.

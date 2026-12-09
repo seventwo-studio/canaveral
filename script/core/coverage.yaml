@@ -105,6 +105,7 @@ coverage:
       - feature:service-placement-status
       - feature:committed-project-network-prefixes
       - feature:service-placement-blocked-reasons
+      - feature:service-placement-reason-prefers-hosts-that-could-place
       - feature:service-placement-status-tenant-isolation
       - feature:service-resolver-pending-removed
       - state:PermanentConditionType.PlacementBlocked

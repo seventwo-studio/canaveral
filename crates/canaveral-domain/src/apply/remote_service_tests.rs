@@ -3117,16 +3117,24 @@ fn the_shown_reason_is_the_furthest_progress_and_other_tenants_stay_hidden() {
     let no_role: fn(&mut Node) = |node| {
         node.cluster.roles.host.remove(&HostRole::Container);
     };
-    // Whichever host refuses with the further reason, that reason is shown.
-    for (first, other) in [(draining, no_budget), (no_budget, draining)] {
-        set(&mut tx, &host, first);
-        set(&mut tx, &second, other);
-        assert_eq!(steps(&tx, owner, object), [blocked(InsufficientBudget)]);
-    }
-    for (first, other) in [(draining, no_role), (no_role, draining)] {
-        set(&mut tx, &host, first);
-        set(&mut tx, &second, other);
-        assert_eq!(steps(&tx, owner, object), [blocked(HostDraining)]);
+    let no_admission: fn(&mut Node) = |node| node.cluster.identity.revision += 1;
+    let other_architecture: fn(&mut Node) = |node| node.inventory.architecture = "x86_64".into();
+    // A host that could take the replica once its state, admission or use
+    // changes is shown over one that never could, in either host order:
+    // a budget below the replica even when empty, another architecture or
+    // a missing role. Among the rest the furthest reason is shown.
+    for (could, never, reason) in [
+        (draining, no_budget, HostDraining),
+        (no_admission, no_budget, MeshAdmissionMissing),
+        (no_admission, other_architecture, MeshAdmissionMissing),
+        (draining, no_role, HostDraining),
+        (no_role, no_budget, InsufficientBudget),
+    ] {
+        for (first, other) in [(could, never), (never, could)] {
+            set(&mut tx, &host, first);
+            set(&mut tx, &second, other);
+            assert_eq!(steps(&tx, owner, object), [blocked(reason)], "{reason:?}");
+        }
     }
     // One qualified host is enough for the slot to be pending.
     set(&mut tx, &host, draining);
