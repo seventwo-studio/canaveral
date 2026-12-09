@@ -5299,9 +5299,14 @@ coverage:
   - capabilities:
       - network-error:ModeChanged
       - feature:project-network-mode-change-requires-drain
+      - feature:project-network-slice-generation-in-both-modes
+      - feature:project-network-journal-directed-slice-cleanup
     checks:
       - job: core/project-network
-        tests: [canaveral_network::tests::a_mode_change_is_refused_until_the_host_is_drained]
+        tests:
+          - canaveral_network::tests::a_mode_change_is_refused_until_the_host_is_drained
+          - canaveral_network::tests::a_drained_host_switches_mode_and_takes_the_same_project_again
+          - canaveral_network::tests::a_local_removal_is_acknowledged_after_a_switch_to_routed
   - capabilities:
       - feature:host-executor-mesh-prefix-refresh-timer
     checks:

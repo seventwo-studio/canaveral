@@ -333,15 +333,15 @@ pub(super) fn run() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(!a.driver.cleanup_routed(project, a_slice, Some(a_address), &a.floors).unwrap());
-    assert!(!a.driver.cleanup_routed(project, a_slice, None, &a.floors).unwrap());
+    assert!(!a.driver.cleanup_slice(project, a_slice, Some(a_address), &a.floors).unwrap());
+    assert!(!a.driver.cleanup_slice(project, a_slice, None, &a.floors).unwrap());
     a.detach(a_handle);
-    assert!(a.driver.cleanup_routed(project, a_slice, Some(a_address), &a.floors).unwrap());
+    assert!(a.driver.cleanup_slice(project, a_slice, Some(a_address), &a.floors).unwrap());
     b.detach(b_handle);
     b.detach(q_handle);
-    assert!(a.driver.cleanup_routed(project, a_slice, None, &a.floors).unwrap());
-    assert!(a.driver.cleanup_routed(project, a_slice, None, &a.floors).unwrap());
-    assert!(b.driver.cleanup_routed(project, b_slice, None, &b.floors).unwrap());
-    assert!(b.driver.cleanup_routed(other, other_slice, None, &b.floors).unwrap());
+    assert!(a.driver.cleanup_slice(project, a_slice, None, &a.floors).unwrap());
+    assert!(a.driver.cleanup_slice(project, a_slice, None, &a.floors).unwrap());
+    assert!(b.driver.cleanup_slice(project, b_slice, None, &b.floors).unwrap());
+    assert!(b.driver.cleanup_slice(other, other_slice, None, &b.floors).unwrap());
     ip(&["link", "del", TRANSIT]);
 }

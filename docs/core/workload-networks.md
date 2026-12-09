@@ -306,16 +306,37 @@ mesh namespace, so an executor of the other mode would find them gone and
 retire them while their kernel state remains. The executor therefore
 refuses to start while its journal holds networks of the other mode, with
 `host_executor_network_mode_change_requires_drain`, and logs each one as
-`project/generation`. To switch a host:
+`project/generation`.
+
+Both modes name a host network by the generation of the project's committed
+slice on that host, so a local placement also asks control for its slice.
+Control gives a host a new slice, with a new generation, only after the host
+has cleaned and released the old one. A retired network of either mode
+therefore never blocks the next placement of the same project, in the same
+mode or after a switch. The cleanup sweep follows the journal, not the
+current mode: a local network is removed by its own subnet, and a removal the
+other mode already confirmed is acknowledged without being observed again.
+
+To switch a host:
 
 1. Remove, or move to other hosts, every service replica placed on it.
-   There is no operator drain hold for hosts yet.
-2. Keep the executor running in its current mode until its cleanup sweep
-   has removed every project network. A committed retirement waits three
-   seconds before its cleanup.
+   There is no operator drain hold for hosts yet. A replica that stays
+   keeps its network, and step 3 names it.
+2. Keep the executor running in its current mode while its cleanup sweep
+   removes each empty network. A committed retirement waits three seconds
+   before its cleanup. If the host stops before control acknowledges a
+   removal, the new mode acknowledges it; nothing is left to do by hand.
 3. Stop the executor, change `routedNetwork`, and start it. If it refuses
-   with the condition above, start it again in the old mode, let cleanup
-   finish for the projects it names, and retry.
+   with `host_executor_network_mode_change_requires_drain`, a network or an
+   unfinished removal of the other mode remains: start it again in the old
+   mode, remove the replicas of the projects it names, wait for cleanup and
+   retry.
+4. After the switch, `host_executor_network_binding_unconfirmed` on a
+   placement means the executor could not read that placement's committed
+   slice and address from control; check that control is reachable.
+   `host_executor_network_unavailable` from creating the network means the
+   journal refused the slice's generation as already retired. Control never
+   reuses a released slice, so report it as a defect.
 
 When the last reservation leaves, the slice stops authorizing traffic.
 The host waits at least three seconds after observing the committed

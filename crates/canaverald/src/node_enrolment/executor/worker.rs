@@ -994,22 +994,22 @@ impl Host {
         let recovering = old.is_some();
         let mut cut = old.unwrap_or_else(|| Cut::new(intent.generation));
         let project_id = project.project_id.try_into().map_err(engine_unavailable)?;
-        let network_binding = if !recovering && self.settings.routed_network.is_some() {
+        // Local and routed networks are both named by the committed slice
+        // generation. Control allocates a new slice, with a new generation,
+        // after the host cleans an old one, so a retired network of either
+        // mode never blocks the next placement of the same project.
+        let network_binding = if recovering {
+            None
+        } else {
             let binding = self.routed_binding(work, project_id)?;
             cut.network_generation = Some(binding.network.generation);
-            Some(binding)
-        } else {
-            None
+            self.settings.routed_network.is_some().then_some(binding)
         };
         let network_id = network::Network {
             project: project_id,
             generation: cut.network_generation.unwrap_or(NonZeroU64::MIN),
         };
-        if recovering
-            && cut.attach_issued
-            && self.settings.routed_network.is_some()
-            && cut.network_generation.is_none()
-        {
+        if recovering && cut.attach_issued && cut.network_generation.is_none() {
             return Err(local("host_executor_network_binding_unconfirmed"));
         }
         let assignment = intent.generation.try_into().map_err(engine_unavailable)?;
