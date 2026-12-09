@@ -58,12 +58,78 @@ struct Connections {
         std::sync::OnceLock<Arc<dyn crate::replication::MembershipDomainEffect>>,
     trust: tokio::sync::watch::Sender<crate::replication::AppliedTrust>,
     gate_fault: std::sync::atomic::AtomicBool,
+    writer_holds: WriterHolds,
     renewal_commit_pending: std::sync::atomic::AtomicBool,
     loss_commit_pending: std::sync::atomic::AtomicBool,
     loss_prefix_held: tokio::sync::watch::Sender<bool>,
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
+}
+
+/// A writer hold at least this long counts as a busy writer.
+pub(crate) const WRITER_BUSY: std::time::Duration = std::time::Duration::from_secs(1);
+/// A busy hold is still named this long after it ends.
+pub(crate) const WRITER_BUSY_RECENT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Times writer holds for diagnostics only; nothing waits on them.
+pub(crate) struct WriterHolds {
+    base: std::time::Instant,
+    // Milliseconds since `base` plus one; zero when not held or never.
+    since: std::sync::atomic::AtomicU64,
+    slow_end: std::sync::atomic::AtomicU64,
+}
+
+impl WriterHolds {
+    pub(crate) fn new() -> Self {
+        Self {
+            base: std::time::Instant::now(),
+            since: Default::default(),
+            slow_end: Default::default(),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.base.elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1)
+    }
+
+    pub(crate) fn hold(&self) -> WriterHold<'_> {
+        self.since
+            .store(self.now(), std::sync::atomic::Ordering::Release);
+        WriterHold(self)
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.busy_at(self.now())
+    }
+
+    fn busy_at(&self, now: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let busy = WRITER_BUSY.as_millis() as u64;
+        let recent = WRITER_BUSY_RECENT.as_millis() as u64;
+        let since = self.since.load(Acquire);
+        let slow_end = self.slow_end.load(Acquire);
+        (since != 0 && now.saturating_sub(since) >= busy)
+            || (slow_end != 0 && now.saturating_sub(slow_end) < recent)
+    }
+
+    fn release(&self, now: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        let since = self.since.swap(0, AcqRel);
+        if since != 0 && now.saturating_sub(since) >= WRITER_BUSY.as_millis() as u64 {
+            self.slow_end.store(now, Release);
+        }
+    }
+}
+
+pub(crate) struct WriterHold<'a>(&'a WriterHolds);
+
+impl Drop for WriterHold<'_> {
+    fn drop(&mut self) {
+        self.0.release(self.0.now());
+    }
 }
 
 pub(crate) struct Handle {
@@ -320,6 +386,7 @@ impl Database {
                 membership_domain_effect: Default::default(),
                 trust: tokio::sync::watch::Sender::new(crate::replication::AppliedTrust::default()),
                 gate_fault: Default::default(),
+                writer_holds: WriterHolds::new(),
                 renewal_commit_pending: Default::default(),
                 loss_commit_pending: Default::default(),
                 loss_prefix_held: tokio::sync::watch::Sender::new(false),
@@ -360,14 +427,13 @@ impl Database {
     ) -> StorageResult<T> {
         let connections = self.connections.clone();
         tokio::task::spawn_blocking(move || {
-            work(
-                connections
-                    .writer
-                    .lock()
-                    .map_err(|_| StoreError::Unavailable)?
-                    .as_mut()
-                    .ok_or(StoreError::Unavailable)?,
-            )
+            let mut writer = connections
+                .writer
+                .lock()
+                .map_err(|_| StoreError::Unavailable)?;
+            let handle = writer.as_mut().ok_or(StoreError::Unavailable)?;
+            let _held = connections.writer_holds.hold();
+            work(handle)
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
@@ -494,6 +560,12 @@ impl Database {
         gate: Arc<dyn crate::replication::ConsensusGate>,
     ) {
         let _ = self.connections.gate.set((local, gate));
+    }
+
+    /// Whether the writer is held now, or was released within
+    /// `WRITER_BUSY_RECENT`, after a hold of at least `WRITER_BUSY`.
+    pub(crate) fn writer_busy(&self) -> bool {
+        self.connections.writer_holds.busy()
     }
 
     pub(crate) fn gate_faulted(&self) -> bool {
@@ -1015,4 +1087,33 @@ fn migrate(
 
 pub(crate) fn sql_index(value: u64) -> StorageResult<i64> {
     i64::try_from(value).map_err(|_| StoreError::Corrupt)
+}
+
+#[cfg(test)]
+mod writer_hold_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_writer_hold_is_named_busy_while_held_and_for_five_seconds_after() {
+        let holds = WriterHolds::new();
+        let ms = |duration: std::time::Duration| duration.as_millis() as u64;
+        assert!(!holds.busy_at(1));
+        holds.since.store(1, std::sync::atomic::Ordering::Release);
+        assert!(!holds.busy_at(ms(WRITER_BUSY)));
+        assert!(holds.busy_at(1 + ms(WRITER_BUSY)));
+        // A short hold leaves nothing behind.
+        holds.release(500);
+        assert!(!holds.busy_at(501));
+        holds
+            .since
+            .store(1_000, std::sync::atomic::Ordering::Release);
+        let end = 1_000 + ms(WRITER_BUSY) + 2_000;
+        holds.release(end);
+        assert!(holds.busy_at(end));
+        assert!(holds.busy_at(end + ms(WRITER_BUSY_RECENT) - 1));
+        assert!(!holds.busy_at(end + ms(WRITER_BUSY_RECENT)));
+        // A real hold through the guard starts and ends cleanly.
+        drop(holds.hold());
+        assert_eq!(holds.since.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
 }

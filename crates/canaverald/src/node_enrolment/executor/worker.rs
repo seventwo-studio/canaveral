@@ -676,6 +676,15 @@ impl Host {
                 && reaper.recovery.is_none()
                 && reaper.network_sweep.idle()
             {
+                // A host that stops idle, such as one drained before its
+                // removal, does not wait out the settle period.
+                if self
+                    .queue
+                    .queued_intents()
+                    .is_ok_and(|intents| intents.is_empty())
+                {
+                    self.retire_namespace(&mut reaper.namespace);
+                }
                 return Ok(());
             }
             dns.check();
@@ -684,6 +693,15 @@ impl Host {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn retire_namespace(&self, retirement: &mut NamespaceRetirement) {
+        let outcome = self
+            .runtime
+            .lock()
+            .map_err(|_| ())
+            .and_then(|mut runtime| runtime.retire_empty_namespace().map_err(|_| ()));
+        retirement.record(std::time::Instant::now(), outcome);
     }
 
     fn pass(
@@ -739,19 +757,13 @@ impl Host {
         let mut recovery = Vec::new();
         let intents = self.queue.queued_intents()?;
         // With no execution queued or running, nothing can be unpacking
-        // images into the namespace, so this journal's emptied one can go.
-        let now = std::time::Instant::now();
-        if intents.is_empty()
-            && jobs.is_empty()
-            && reaper.recovery.is_none()
-            && reaper.namespace.due(now)
-        {
-            let outcome = self
-                .runtime
-                .lock()
-                .map_err(|_| ())
-                .and_then(|mut runtime| runtime.retire_empty_namespace().map_err(|_| ()));
-            reaper.namespace.record(now, outcome);
+        // images into the namespace, so this journal's emptied one can go
+        // once the host has stayed idle long enough that no replacement is
+        // on its way.
+        if !intents.is_empty() || !jobs.is_empty() || reaper.recovery.is_some() {
+            reaper.namespace.busy();
+        } else if reaper.namespace.due(std::time::Instant::now()) {
+            self.retire_namespace(&mut reaper.namespace);
         }
         for intent in intents {
             let permit = intent.dispatch.work.permit.id;

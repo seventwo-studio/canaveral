@@ -265,7 +265,10 @@ mod tests {
     /// literal in the executor's sources, so renaming one in code alone fails.
     #[test]
     fn documented_condition_names_exist_in_the_executor() {
-        let runbook = include_str!("../../../../../docs/core/containers.md");
+        let runbooks = [
+            include_str!("../../../../../docs/core/containers.md"),
+            include_str!("../../../../../docs/core/cluster.md"),
+        ];
         let sources = [
             include_str!("../executor.rs"),
             include_str!("worker.rs"),
@@ -277,11 +280,22 @@ mod tests {
             include_str!("../placement.rs"),
             include_str!("endpoints.rs"),
             include_str!("project_endpoints.rs"),
+            include_str!("../control.rs"),
+            include_str!("../../../../canaveral-store/src/lib.rs"),
         ];
         // Only production code counts, not the literals these tests pin.
         let sources = sources.map(|source| source.split("mod tests {").next().unwrap());
         let mut names = std::collections::BTreeSet::new();
-        for prefix in ["host_executor_", "placement_poll_"] {
+        let prefixes = [
+            "host_executor_",
+            "placement_poll_",
+            "control_store_",
+            "raft_store_",
+        ];
+        for (runbook, prefix) in runbooks
+            .iter()
+            .flat_map(|runbook| prefixes.map(|prefix| (*runbook, prefix)))
+        {
             let mut rest = runbook;
             while let Some(start) = rest.find(prefix) {
                 let tail = &rest[start..];
