@@ -247,6 +247,33 @@ fn direct(target: Target) -> tokio::net::TcpStream {
     tokio::net::TcpStream::from_std(socket).unwrap()
 }
 
+fn dump_probe_state(namespace: &network::NetNamespace, backend: Ipv4Addr) {
+    enter(namespace, move || {
+        let backend = backend.to_string();
+        for (program, args) in [
+            (
+                "/usr/sbin/nft",
+                &["list", "table", "inet", "cnv_ingress"][..],
+            ),
+            ("/usr/sbin/ip", &["-d", "link", "show"][..]),
+            ("/usr/sbin/ip", &["-4", "addr", "show"][..]),
+            ("/usr/sbin/ip", &["-4", "route", "show"][..]),
+            ("/usr/sbin/ip", &["-4", "neigh", "show"][..]),
+            ("/usr/sbin/conntrack", &["-L", "-d", backend.as_str()][..]),
+        ] {
+            match Process::new(program).args(args).output() {
+                Ok(output) => eprintln!(
+                    "{program} {args:?}: {}\n{}{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                ),
+                Err(error) => eprintln!("{program} {args:?}: {error}"),
+            }
+        }
+    });
+}
+
 async fn refused(target: Target) {
     let socket = std::thread::spawn(move || open_socket(&target))
         .join()
@@ -525,14 +552,11 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
     assert_eq!(prepared.ports.len(), 1);
     assert!(prepared.address_in_use.is_empty());
     let gate = prepared.gates[&(route, remote_backend.permit)];
-    assert_eq!(
-        gate.accept_until / 1_000_000,
-        (current.sent_nanos + 3_000_000_000) / 1_000_000
-    );
-    assert_eq!(
-        gate.flow_until / 1_000_000,
-        current.lease_deadline_nanos / 1_000_000
-    );
+    let requested_accept = current.sent_nanos + 3_000_000_000;
+    assert!(gate.accept_until <= requested_accept);
+    assert!(requested_accept - gate.accept_until < 1_010_000_000);
+    assert!(gate.flow_until <= current.lease_deadline_nanos);
+    assert!(current.lease_deadline_nanos - gate.flow_until < 1_010_000_000);
     engine
         .reconcile_prepared(current, projection.clone(), prepared)
         .await
@@ -632,8 +656,11 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         ));
     }
 
+    // The packet cutoff may round down before the attachment lease expires.
+    sleep_until(&clock, current.lease_deadline_nanos).await;
     let (current, prepared) =
         wait_for_listener(&platform, &projection, horizon, route, local_backend.permit).await;
+    let reopened_gate = prepared.gates[&(route, local_backend.permit)];
     drop(prepared);
     assert!(
         veths(&ingress).is_empty(),
@@ -651,10 +678,26 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         )
     };
     let probe = direct(exact());
-    let (accepted, _) = tokio::time::timeout(WAIT, local_listen.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let (accepted, _) = match tokio::time::timeout(WAIT, local_listen.accept()).await {
+        Ok(result) => result.unwrap(),
+        Err(error) => {
+            eprintln!(
+                "probe {:?} to {:?}, socket error {:?}",
+                probe.local_addr(),
+                probe.peer_addr(),
+                probe.take_error()
+            );
+            eprintln!(
+                "reopened gate {reopened_gate:?}, boot-clock sample {:?}",
+                clock.sample_non_decreasing()
+            );
+            eprintln!("ingress namespace:");
+            dump_probe_state(&ingress, local_address);
+            eprintln!("mesh namespace:");
+            dump_probe_state(&first, local_address);
+            panic!("local backend did not accept the post-cutoff probe: {error}");
+        }
+    };
     drop((probe, accepted));
     let mut empty = projection.clone();
     empty.publications[0].project_connections = 0;

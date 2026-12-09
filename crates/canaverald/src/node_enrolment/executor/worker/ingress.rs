@@ -635,7 +635,7 @@ impl LinuxPlatform {
             installed = backends.is_ok(),
             "ingress packet gate installation finished"
         );
-        let backends = backends?;
+        let (backends, fresh, deadline) = backends?;
         live.gate = Some(InstalledGate {
             backends,
             window: GateWindow {
@@ -747,7 +747,7 @@ impl LinuxPlatform {
         local: &LocalBackends,
         fresh: network::Deadline,
         deadline: network::Deadline,
-    ) -> io::Result<Vec<IngressBackend>> {
+    ) -> io::Result<(Vec<IngressBackend>, network::Deadline, network::Deadline)> {
         let mut network = self.host.networks()?;
         let Networks { controller, floors } = &mut *network;
         let endpoint = controller
@@ -777,7 +777,7 @@ impl LinuxPlatform {
         } else {
             deadline
         };
-        controller
+        let (fresh, deadline) = controller
             .gate_ingress(
                 &endpoint,
                 &live.namespace,
@@ -787,7 +787,7 @@ impl LinuxPlatform {
                 floors,
             )
             .map_err(network_error)?;
-        Ok(admitted)
+        Ok((admitted, fresh, deadline))
     }
 
     fn retire_blocking(&self, retirement: IngressRetirement) -> io::Result<()> {

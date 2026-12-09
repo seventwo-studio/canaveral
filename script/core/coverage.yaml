@@ -34,6 +34,12 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::executor::worker::ingress::native::routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse
   - capabilities:
+      - feature:ingress-kernel-cutoff-rounding
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::ingress_deadline::tests::ingress_cutoff_remains_live_after_a_readback_crosses_the_second_boundary
+  - capabilities:
       - feature:ingress-executor-retry-and-fair-cleanup
     checks:
       - job: core/host-executor-native
