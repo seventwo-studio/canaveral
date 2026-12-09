@@ -57,22 +57,25 @@ pub(super) fn spawn<T: Send + 'static>(
 }
 
 /// Read every `period` until `apply` reports the publication gone. `read`
-/// builds each request on this thread and it runs on `io` under `bound`.
+/// builds each request on this thread, with the context its answer needs,
+/// and the request runs on `io` under `bound`. A request still unanswered
+/// at `bound` failed in transit: `apply` gets its context with
+/// `Failure::Network`, as for any other read control never answered.
 /// The thread ends only through `apply` or a panic; its owner treats any
 /// other end as a failure.
-pub(super) fn spawn_reads<T, F>(
+pub(super) fn spawn_reads<C, T, F>(
     io: Arc<tokio::runtime::Runtime>,
     bound: Duration,
     period: Duration,
-    mut read: impl FnMut() -> Result<F, Failure> + Send + 'static,
-    mut apply: impl FnMut(Result<T, Failure>) -> bool + Send + 'static,
+    mut read: impl FnMut() -> Result<(C, F), Failure> + Send + 'static,
+    mut apply: impl FnMut(Result<(C, Result<T, Failure>), Failure>) -> bool + Send + 'static,
 ) -> std::io::Result<JoinHandle<Option<()>>>
 where
     F: Future<Output = Result<T, Failure>>,
 {
     spawn("host-endpoint-reads", move || loop {
         let next = std::time::Instant::now() + period;
-        let result = read().and_then(|request| bounded(&io, bound, request));
+        let result = read().map(|(context, request)| (context, bounded(&io, bound, request)));
         if !apply(result) {
             return;
         }
@@ -265,7 +268,8 @@ mod tests {
     /// a plain OS thread and the shared runtime built by `io_runtime`. Each
     /// read sleeps on the runtime's timer under the read bound, so a timer
     /// or timeout built outside the runtime panics the thread and the read
-    /// never completes. A read past its bound is a network failure.
+    /// never completes. A read past its bound is a network failure that
+    /// keeps its context, so its owner can record it as failed in transit.
     #[test]
     fn endpoint_reads_complete_on_a_plain_thread_under_their_bound() {
         outside_runtime();
@@ -280,13 +284,14 @@ mod tests {
                 outside_runtime();
                 reads += 1;
                 let read = reads;
-                Ok(async move {
+                Ok(((), async move {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     Ok(read)
-                })
+                }))
             },
-            move |result: Result<u32, Failure>| {
-                sent.send(result.ok()).unwrap();
+            move |result: Result<((), Result<u32, Failure>), Failure>| {
+                sent.send(result.ok().and_then(|(_, read)| read.ok()))
+                    .unwrap();
                 false
             },
         )
@@ -302,9 +307,10 @@ mod tests {
             io,
             Duration::from_millis(50),
             Duration::from_millis(10),
-            || Ok(std::future::pending::<Result<(), Failure>>()),
+            || Ok((7_u8, std::future::pending::<Result<(), Failure>>())),
             move |result| {
-                sent.send(matches!(result, Err(Failure::Network))).unwrap();
+                sent.send(matches!(result, Ok((7, Err(Failure::Network)))))
+                    .unwrap();
                 false
             },
         )
@@ -322,7 +328,7 @@ mod tests {
             io,
             endpoints::READ_BOUND,
             Duration::from_millis(10),
-            || -> Result<std::future::Ready<Result<(), Failure>>, Failure> {
+            || -> Result<((), std::future::Ready<Result<(), Failure>>), Failure> {
                 panic!("read failed")
             },
             |_| true,
