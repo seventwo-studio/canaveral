@@ -225,6 +225,12 @@ pub trait Adapter {
     fn install(&mut self, enforcement: &Enforcement) -> io::Result<()>;
     /// Read the native projection, including the exact overlay and project routes.
     fn read_back(&self) -> io::Result<Option<Enforcement>>;
+    /// Check, read-only, the host configuration the adapter depends on but
+    /// does not install. An error [`NeedsOperator::is`] marks cannot be
+    /// repaired by reinstalling the projection.
+    fn check_host(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn peer_stats(&self, peer: PeerIdentity) -> io::Result<Option<PeerStats>>;
     fn kernel_endpoints(&self) -> io::Result<BTreeMap<PublicKey, Option<SocketAddr>>>;
     fn set_path(&mut self, peer: PeerIdentity, path: Option<Path>) -> io::Result<()>;
@@ -251,7 +257,34 @@ pub enum MeshError {
     ReadBackMismatch,
     Adapter(io::Error),
     Journal(io::Error),
+    /// Host configuration changed in a way only an operator can restore.
+    NeedsOperator(io::Error),
 }
+
+/// Host configuration the adapter depends on but does not own changed, such
+/// as the WireGuard listen port or mark or an unrecognised route through the
+/// tunnel. Reinstalling the projection cannot restore it and would rewrite
+/// peers and routes on every attempt; an operator has to.
+#[derive(Debug)]
+pub struct NeedsOperator(pub String);
+
+impl NeedsOperator {
+    pub fn error(kind: io::ErrorKind, message: impl Into<String>) -> io::Error {
+        io::Error::new(kind, Self(message.into()))
+    }
+
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl std::fmt::Display for NeedsOperator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NeedsOperator {}
 
 impl std::fmt::Display for MeshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -264,6 +297,7 @@ impl std::fmt::Display for MeshError {
             Self::ReadBackMismatch => "mesh adapter read-back differs",
             Self::Adapter(_) => "mesh adapter failed",
             Self::Journal(_) => "mesh revision store failed",
+            Self::NeedsOperator(_) => "mesh host configuration needs an operator",
         })
     }
 }
@@ -344,6 +378,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             return Err(MeshError::StaleRevision);
         }
         let (enforcement, rotations) = self.project(&plan)?;
+        self.check_host()?;
         let gate = self.gate.take();
         // Take live authority away before any mutation whose outcome could be uncertain.
         let previous = self.verified.take();
@@ -454,6 +489,14 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         })
     }
 
+    fn check_host(&self) -> Result<(), MeshError> {
+        match self.adapter.check_host() {
+            Err(error) if NeedsOperator::is(&error) => Err(MeshError::NeedsOperator(error)),
+            // Anything else surfaces in the install that follows.
+            _ => Ok(()),
+        }
+    }
+
     fn begin_repair(&mut self, cause: MeshError) {
         if let Some(plan) = self.verified.take() {
             self.repair = Some(Repair {
@@ -481,6 +524,9 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         }
         fenced?;
         let enforcement = self.recorded_projection(stamp)?;
+        // Drift only an operator can restore would be rewritten on every
+        // attempt. The repair stays pending and the gate fenced.
+        self.check_host()?;
         self.save_repair(true)?;
         self.install_projection(&enforcement)?;
         self.save_repair(false)?;

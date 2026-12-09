@@ -77,24 +77,11 @@ impl RouteChanges {
                 Err(error)
             };
         }
-        if bytes as usize > buffer.len() {
-            return Ok(true);
-        }
-        Ok(
-            wire::messages(&buffer[..bytes as usize]).map_or(true, |messages| {
-                messages.into_iter().any(|message| {
-                    matches!(message.kind, wire::NEW_ROUTE | wire::DEL_ROUTE)
-                        && wire::attrs(message.data.get(12..).unwrap_or_default()).map_or(
-                            true,
-                            |fields| {
-                                fields.iter().any(|field| {
-                                    field.0 == 4
-                                        && wire::u32_at(field.1, 0).ok() == Some(self.index)
-                                })
-                            },
-                        )
-                })
-            }),
+        let truncated = bytes as usize > buffer.len();
+        wire::route_change(
+            &buffer[..(bytes as usize).min(buffer.len())],
+            truncated,
+            self.index,
         )
     }
 }

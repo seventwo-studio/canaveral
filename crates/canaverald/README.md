@@ -488,7 +488,8 @@ interface. Watch for these warning conditions:
 | Condition | Meaning |
 | --- | --- |
 | `mesh_enforcement_diverged` | Installed peers or routes differ from the journal; admission is fenced. |
-| `mesh_enforcement_repair_failed` | Reinstalling the journaled projection failed; admission stays fenced and retries back off from 2 s to 30 s; a newer plan ends the repair. A conflicting foreign route needs an operator. |
+| `mesh_enforcement_repair_failed` | Reinstalling the journaled projection failed; admission stays fenced and retries back off from 2 s to 30 s; a newer plan ends the repair. |
+| `mesh_enforcement_needs_operator` | The WireGuard device identity, listen port or fwmark changed, or an unrecognised route goes through the tunnel. The worker rewrites nothing; admission stays fenced until an operator restores the host, then the next check repairs it. Logged once per episode. |
 | `mesh_enforcement_repaired` | The journaled projection is back and verified; admission resumes on the next fresh grant. |
 | `mesh_route_notifications_unavailable` | Route change notifications stopped; checks continue every three seconds. |
 

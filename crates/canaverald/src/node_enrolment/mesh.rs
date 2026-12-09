@@ -22,7 +22,9 @@ pub(super) const REPLY_BYTES: usize = 512 * 1024;
 #[cfg(target_os = "linux")]
 fn worker_error(stage: &'static str, error: &canaveral_mesh::MeshError) {
     match error {
-        canaveral_mesh::MeshError::Adapter(cause) | canaveral_mesh::MeshError::Journal(cause) => {
+        canaveral_mesh::MeshError::Adapter(cause)
+        | canaveral_mesh::MeshError::Journal(cause)
+        | canaveral_mesh::MeshError::NeedsOperator(cause) => {
             tracing::warn!(stage, %error, %cause, "mesh worker error");
         }
         _ => tracing::warn!(stage, %error, "mesh worker error"),
@@ -470,9 +472,11 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mesh =
             |f: &mut std::fmt::Formatter<'_>, stage: &str, error: &canaveral_mesh::MeshError| {
-                use canaveral_mesh::MeshError::{Adapter, Journal};
+                use canaveral_mesh::MeshError::{Adapter, Journal, NeedsOperator};
                 match error {
-                    Adapter(cause) | Journal(cause) => write!(f, "{stage}: {error}: {cause}"),
+                    Adapter(cause) | Journal(cause) | NeedsOperator(cause) => {
+                        write!(f, "{stage}: {error}: {cause}")
+                    }
                     _ => write!(f, "{stage}: {error}"),
                 }
             };
@@ -522,6 +526,8 @@ struct Running<A, C, S> {
 struct RepairRetry {
     failures: u32,
     not_before: Option<Duration>,
+    /// The drift needing an operator was reported in this episode.
+    needs_operator: bool,
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -617,6 +623,20 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
                     condition = "mesh_enforcement_repaired",
                     "mesh projection restored and verified, awaiting fresh admission"
                 );
+            }
+            // Reinstalling cannot restore this drift, so nothing is rewritten
+            // and no backoff grows: the next check finds the drift cleared or
+            // still there. Report it once per episode.
+            Err(canaveral_mesh::MeshError::NeedsOperator(cause)) => {
+                self.deadline = None;
+                if !self.retry.needs_operator {
+                    self.retry.needs_operator = true;
+                    tracing::warn!(
+                        condition = "mesh_enforcement_needs_operator",
+                        %cause,
+                        "mesh host configuration changed outside the worker; admission stays closed until an operator restores it"
+                    );
+                }
             }
             // The gate stays closed. An outstanding challenge stays valid: only
             // a plan above the durable floor can answer it while the repair is

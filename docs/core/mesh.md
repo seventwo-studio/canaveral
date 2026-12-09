@@ -446,8 +446,9 @@ The Linux mesh worker also checks every three seconds while serving the local
 authority connection. IPv4 and IPv6 rtnetlink notifications for its WireGuard
 routes can trigger an earlier check, at most once per 500 ms; a notification
 sooner than that defers the check to the end of the 500 ms, so none is lost.
-If notifications stop, the worker logs `mesh_route_notifications_unavailable`
-at warning level and keeps the three-second check.
+If notifications stop, or a receive on the notification socket returns zero
+bytes (a closed socket), the worker logs `mesh_route_notifications_unavailable`
+at warning level, drops the socket and keeps the three-second check.
 Notifications only prompt a read-back. The periodic check also catches WireGuard
 peer changes and missed route notifications. These are polling intervals. A
 stalled worker or netlink operation can delay detection until the native grant
@@ -469,6 +470,15 @@ check. Repair still runs on the worker's request loop, so one attempt,
 bounded by the netlink timeout, can delay a reply. Repair reinstalls only the
 projection the journal recorded for the confirmed revision; a peer or route
 the journal lacks is removed, never kept.
+Some drift no reinstall can restore: a changed WireGuard device identity,
+listen port or fwmark, or a route through the tunnel the worker does not
+recognise (another table, protocol or type, or a duplicate). Before each
+repair attempt and each new plan, the adapter checks for it read-only. When it
+finds it, nothing is rewritten and no revision is reserved: the worker logs
+`mesh_enforcement_needs_operator` once for the episode, keeps admission
+fenced and checks again on every three-second tick without backoff. A repair
+that succeeds after an operator restores the host ends the episode, and a
+later drift logs the condition again.
 It clears previous path observations, and admission requires a fresh authenticated
 grant. The same committed revision can serve that grant after a successful repair
 in the running worker. A restart or uncertain journal write requires authority

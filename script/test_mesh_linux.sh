@@ -611,6 +611,24 @@ command_to 1 'path 2' '^OK path$'
 gate_applied 1 60000
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 
+if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
+  stage "a changed listen port needs an operator and is never rewritten"
+  port=$(ip netns exec "$a" wg show mesh-wg listen-port)
+  ip netns exec "$a" wg set mesh-wg listen-port $((port + 1))
+  # The spare peer's deleted route is restorable drift. It stays deleted
+  # while the port drift holds, which shows no repair rewrote the projection.
+  ip -n "$a" route del 10.123.42.3/32 dev mesh-wg proto 99
+  command_to 1 'needs-operator' '^OK needs-operator$'
+  assert_closed_wire needs-operator
+  [[ -z $(ip -n "$a" route show exact 10.123.42.3/32 dev mesh-wg) ]]
+  ip netns exec "$a" wg set mesh-wg listen-port "$port"
+  command_to 1 'repair 5 reported' '^OK repair 5$'
+  [[ -n $(ip -n "$a" route show exact 10.123.42.3/32 dev mesh-wg) ]]
+  command_to 1 'path 2' '^OK path$'
+  gate_applied 1 60000
+  expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+fi
+
 stage "expired grant drops A's egress while the daemon is stopped"
 gate_applied 1 5000
 deadline=$(awk '/^OK gate / { deadline=$3 } END { print deadline }' "$scratch/1.log")

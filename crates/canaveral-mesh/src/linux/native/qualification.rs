@@ -395,15 +395,34 @@ fn linux_wire_fixture() {
                 mesh.set_gate(None).unwrap();
                 println!("OK close");
             }
-            ["repair", revision] => {
+            ["repair", revision, flags @ ..] => {
                 let revision: u64 = revision.parse().unwrap();
+                // After needs-operator, the divergence was already reported.
+                let reported = flags == ["reported"];
                 let mut detected = false;
                 assert!(mesh.reconcile(|_| detected = true).unwrap());
-                assert!(detected);
+                assert_eq!(detected, !reported);
                 assert_eq!(mesh.enforced().unwrap().revision, revision);
                 assert_eq!(mesh.adapter.gate.state().unwrap().deadline, 0);
                 assert!(!mesh.reconcile(|_| panic!("continued drift")).unwrap());
                 println!("OK repair {revision}");
+            }
+            ["needs-operator"] => {
+                for attempt in 0..3 {
+                    let mut detected = false;
+                    let error = mesh
+                        .reconcile(|_| detected = true)
+                        .expect_err("drift needing an operator must not repair");
+                    assert!(
+                        matches!(&error, crate::MeshError::NeedsOperator(cause)
+                            if crate::NeedsOperator::is(cause)),
+                        "{error:?}"
+                    );
+                    assert_eq!(detected, attempt == 0);
+                    assert!(mesh.enforced().is_none());
+                    assert_eq!(mesh.adapter.gate.state().unwrap().deadline, 0);
+                }
+                println!("OK needs-operator");
             }
             ["pause-renewal"] => {
                 mesh.adapter.gate.pause_renewal.set(true);

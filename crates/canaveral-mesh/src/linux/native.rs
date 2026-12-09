@@ -577,6 +577,21 @@ impl LinuxAdapter {
         Ok(())
     }
 
+    /// The device settings install does not restore: a change needs an
+    /// operator.
+    fn check_device(&self, device: &wire::Device) -> io::Result<()> {
+        if device.name.as_deref() != Some(self.config.wireguard.as_str())
+            || device.mark != Some(0)
+            || self.device != device.port.zip(device.public_key)
+        {
+            return Err(crate::NeedsOperator::error(
+                io::ErrorKind::Other,
+                "WireGuard device identity, listen port or mark changed",
+            ));
+        }
+        Ok(())
+    }
+
     fn reconcile_routes(
         &self,
         index: u32,
@@ -765,6 +780,16 @@ impl Adapter for LinuxAdapter {
         Ok(())
     }
 
+    fn check_host(&self) -> io::Result<()> {
+        // Unlike read_back, this runs whether or not a stamp is installed: a
+        // failed install clears the stamp, and the drift must still show.
+        let index = self.index()?;
+        let frames =
+            netlink::generic()?.request(self.family, wire::DUMP, &wire::get_peers(index))?;
+        self.check_device(&wire::device(index, &frames)?)?;
+        overlay_routes(index, &self.overlay_addresses).map(drop)
+    }
+
     fn read_back(&self) -> io::Result<Option<Enforcement>> {
         let Some(stamp) = self.gate.state()?.stamp else {
             return Ok(None);
@@ -772,15 +797,7 @@ impl Adapter for LinuxAdapter {
         let index = self.index()?;
         let frames =
             netlink::generic()?.request(self.family, wire::DUMP, &wire::get_peers(index))?;
-        let device = wire::device(index, &frames)?;
-        if device.name.as_deref() != Some(self.config.wireguard.as_str())
-            || device.mark != Some(0)
-            || self.device != device.port.zip(device.public_key)
-        {
-            return Err(io::Error::other(
-                "WireGuard device identity, listen port or mark changed",
-            ));
-        }
+        self.check_device(&wire::device(index, &frames)?)?;
         let peers: BTreeMap<_, _> = wire::peers(index, frames)?
             .into_iter()
             .map(|(key, peer)| (key, peer.projection()))
@@ -1242,7 +1259,10 @@ fn overlay_routes(
     for data in netlink::route()?.request(wire::GET_ROUTE, wire::DUMP, &[0; 12])? {
         if let Some(address) = wire::overlay_route(&data, index, addresses)? {
             if !routes.insert(address) {
-                return Err(invalid("duplicate Linux WireGuard route"));
+                return Err(crate::NeedsOperator::error(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Linux WireGuard route",
+                ));
             }
         }
     }

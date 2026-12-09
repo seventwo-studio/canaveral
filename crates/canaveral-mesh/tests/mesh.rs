@@ -448,6 +448,53 @@ fn repairs_only_the_confirmed_projection_and_requires_a_fresh_gate() {
 }
 
 #[test]
+fn drift_needing_an_operator_stays_fenced_without_rewrites() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 1);
+    let remote = peer(2, address(2));
+    let stamp = mesh.apply(plan(1, [remote.clone()])).unwrap();
+    let expected = wire.snapshot().unwrap();
+    let packet = packet(remote.identity, 1);
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    assert!(wire.release_overlay(packet));
+    let installs = wire.installs();
+
+    wire.drift_host(true);
+    let mut alerts = 0;
+    assert!(matches!(
+        mesh.reconcile(|_| alerts += 1),
+        Err(MeshError::NeedsOperator(_))
+    ));
+    assert_eq!(alerts, 1);
+    assert_eq!(mesh.enforced(), None);
+    assert!(!wire.release_overlay(packet));
+    for _ in 0..3 {
+        assert!(matches!(
+            mesh.reconcile(|_| panic!("reported twice")),
+            Err(MeshError::NeedsOperator(_))
+        ));
+        mesh.set_gate(Some(gate(1, 100))).unwrap();
+        assert!(!wire.release_overlay(packet));
+    }
+    // A newer plan is refused before it reserves a revision or rewrites.
+    assert!(matches!(
+        mesh.apply(plan(2, [remote.clone()])),
+        Err(MeshError::NeedsOperator(_))
+    ));
+    assert_eq!(wire.installs(), installs);
+
+    // Once an operator restores the host, the pending repair completes.
+    wire.drift_host(false);
+    assert!(mesh.reconcile(|_| panic!("already reported")).unwrap());
+    assert_eq!(wire.installs(), installs + 1);
+    assert_eq!(mesh.enforced(), Some(stamp));
+    assert_eq!(wire.snapshot(), Some(expected));
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    assert!(wire.release_overlay(packet));
+    assert_eq!(mesh.apply(plan(2, [remote])).unwrap().revision, 2);
+}
+
+#[test]
 fn repair_journal_uncertainty_requires_new_authority() {
     struct FailingRepairStore(TestStore, Rc<Cell<Option<usize>>>);
 

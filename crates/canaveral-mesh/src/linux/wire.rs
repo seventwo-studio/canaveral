@@ -585,14 +585,44 @@ pub fn overlay_route(
             destination.map_or_else(|| "default".into(), |address| address.to_string());
         format!("unmanaged route through Linux WireGuard interface: destination={destination}/{} table={table} protocol={protocol} scope={scope} type={kind}", header[1])
     };
+    // The worker cannot remove a route it does not own, so this drift needs
+    // an operator rather than another rewrite.
     match route(data, index) {
         Ok(Some(address)) => Ok(Some(address)),
-        Ok(None) => Err(io::Error::new(io::ErrorKind::InvalidData, unexpected())),
-        Err(error) => Err(io::Error::new(
+        Ok(None) => Err(crate::NeedsOperator::error(
+            io::ErrorKind::InvalidData,
+            unexpected(),
+        )),
+        Err(error) => Err(crate::NeedsOperator::error(
             error.kind(),
             format!("{}: {error}", unexpected()),
         )),
     }
+}
+
+/// Whether one receive on the route notification socket may concern the
+/// interface. Unreadable or truncated input counts as a change, since the
+/// worker verifies by dump. A zero-byte receive means the socket closed.
+pub fn route_change(received: &[u8], truncated: bool, index: u32) -> io::Result<bool> {
+    if truncated {
+        return Ok(true);
+    }
+    if received.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "route notification socket closed",
+        ));
+    }
+    Ok(messages(received).map_or(true, |messages| {
+        messages.into_iter().any(|message| {
+            matches!(message.kind, NEW_ROUTE | DEL_ROUTE)
+                && attrs(message.data.get(12..).unwrap_or_default()).map_or(true, |fields| {
+                    fields
+                        .iter()
+                        .any(|field| field.0 == 4 && u32_at(field.1, 0).ok() == Some(index))
+                })
+        })
+    }))
 }
 
 pub fn family_request() -> Vec<u8> {
@@ -1220,7 +1250,9 @@ mod tests {
             assert_ne!(reported, KernelRoute::expected(target));
             assert_eq!(reported.delete_request(7), mutated);
             mutated[5] = 4;
-            assert!(overlay_route(&mutated, 7, &BTreeSet::new()).is_err());
+            assert!(crate::NeedsOperator::is(
+                &overlay_route(&mutated, 7, &BTreeSet::new()).unwrap_err()
+            ));
         }
     }
 
@@ -1261,9 +1293,36 @@ mod tests {
         automatic_prefix[1] = 64;
         automatic_prefix[5] = 2;
         let error = overlay_route(&automatic_prefix, index, &owned).unwrap_err();
+        assert!(crate::NeedsOperator::is(&error));
         assert!(error
             .to_string()
             .contains("destination=fe80::/64 table=254 protocol=2 scope=0 type=1"));
+    }
+
+    #[test]
+    fn route_notifications_close_on_an_empty_receive() {
+        let message = |kind: u16, data: &[u8]| {
+            let mut bytes = u32::try_from(16 + data.len())
+                .unwrap()
+                .to_ne_bytes()
+                .to_vec();
+            bytes.extend(kind.to_ne_bytes());
+            bytes.extend([0; 10]);
+            bytes.extend(data);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            bytes
+        };
+        let host = TunnelRoute::Host("fd00::2".parse().unwrap());
+        let ours = message(NEW_ROUTE, &route_request(7, host));
+        assert!(route_change(&ours, false, 7).unwrap());
+        assert!(route_change(&message(DEL_ROUTE, &route_request(7, host)), false, 7).unwrap());
+        assert!(!route_change(&ours, false, 8).unwrap());
+        assert!(!route_change(&message(NEW_ADDR, &route_request(7, host)), false, 7).unwrap());
+        // Unreadable or truncated input asks for a check by dump.
+        assert!(route_change(&[1, 2, 3], false, 8).unwrap());
+        assert!(route_change(&ours, true, 8).unwrap());
+        let closed = route_change(&[], false, 7).unwrap_err();
+        assert_eq!(closed.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

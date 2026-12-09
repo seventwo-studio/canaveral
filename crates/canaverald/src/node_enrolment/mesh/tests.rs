@@ -399,6 +399,58 @@ fn repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan() {
 }
 
 #[test]
+fn drift_needing_an_operator_is_reported_once_and_never_rewritten() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let peer = Uuid::from_u128(3);
+    let first = plan(local, 10, machine.running.challenge());
+    machine.receive(first).unwrap();
+    let needs_operator = (
+        "WARN".to_owned(),
+        "mesh_enforcement_needs_operator".to_owned(),
+    );
+
+    for revision in [11, 12] {
+        let installs = machine.data.installs();
+        machine.data.drift_host(true);
+        let (changed, events) = conditions(|| machine.running.reconcile());
+        assert!(changed);
+        assert_eq!(
+            events,
+            [
+                ("WARN".to_owned(), "mesh_enforcement_diverged".to_owned()),
+                needs_operator.clone(),
+            ]
+        );
+        assert!(!machine.packet(peer, [31; 32], 9));
+        // Later checks, at once and past any backoff, report and rewrite
+        // nothing while the drift stays.
+        for step in [0, 1, 60] {
+            time.set(time.get() + Duration::from_secs(step));
+            let (_, events) = conditions(|| machine.running.reconcile());
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(machine.data.installs(), installs);
+        }
+        assert!(!machine.packet(peer, [31; 32], 9));
+        // The next check after an operator restores the host repairs it,
+        // and a later drift is a new episode reported again.
+        machine.data.drift_host(false);
+        let (changed, events) = conditions(|| machine.running.reconcile());
+        assert!(changed);
+        assert_eq!(
+            events,
+            [("WARN".to_owned(), "mesh_enforcement_repaired".to_owned())]
+        );
+        assert_eq!(machine.data.installs(), installs + 1);
+        let renewal = plan(local, revision, machine.running.challenge());
+        machine.receive(renewal).unwrap();
+        assert!(machine.packet(peer, [31; 32], 9));
+    }
+}
+
+#[test]
 fn a_journal_fault_during_repair_admits_an_observed_revision_above_the_floor() {
     let temp = tempfile::tempdir().unwrap();
     let time = Cell::new(Duration::from_secs(3));
