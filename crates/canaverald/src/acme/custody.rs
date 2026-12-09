@@ -10,13 +10,26 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use uuid::Uuid;
 
 /// Kept outside the control database and its snapshots.
-pub struct WrappingKey(LessSafeKey);
+pub struct WrappingKey {
+    cipher: LessSafeKey,
+    check_tag: [u8; 32],
+}
 
 impl WrappingKey {
     pub fn from_bytes(bytes: &Zeroizing<[u8; 32]>) -> Self {
-        Self(LessSafeKey::new(
+        let cipher = LessSafeKey::new(
             UnboundKey::new(&CHACHA20_POLY1305, &bytes[..]).expect("fixed wrapping key length"),
-        ))
+        );
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes[..]);
+        let tag = ring::hmac::sign(&key, b"canaveral-hostname-wrapping-key-check-v1");
+        Self {
+            cipher,
+            check_tag: tag.as_ref().try_into().expect("fixed HMAC length"),
+        }
+    }
+
+    pub(super) fn check_tag(&self) -> [u8; 32] {
+        self.check_tag
     }
 
     fn seal(
@@ -30,7 +43,7 @@ impl WrappingKey {
         let mut nonce = [0; 12];
         getrandom::fill(&mut nonce).map_err(|_| AuthorityError::Unavailable)?;
         let mut ciphertext = Zeroizing::new(plaintext.to_vec());
-        self.0
+        self.cipher
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(identity),
@@ -54,7 +67,7 @@ impl WrappingKey {
         }
         let mut bytes = Zeroizing::new(wrapped.ciphertext.clone());
         let length = self
-            .0
+            .cipher
             .open_in_place(
                 Nonce::assume_unique_for_key(wrapped.nonce),
                 Aad::from(identity),

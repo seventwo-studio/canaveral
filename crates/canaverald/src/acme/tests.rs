@@ -28,6 +28,8 @@ struct FakeAuthority {
     finalise_calls: usize,
     certificate: String,
     lose_create_reply: bool,
+    validation_problem: Option<(u16, &'static str)>,
+    finalise_problem: Option<(u16, &'static str)>,
 }
 
 impl FakeAuthority {
@@ -41,6 +43,8 @@ impl FakeAuthority {
             finalise_calls: 0,
             certificate: issued.cert.pem(),
             lose_create_reply: false,
+            validation_problem: None,
+            finalise_problem: None,
         }))
     }
 
@@ -62,6 +66,10 @@ impl FakeAuthority {
         json!({"type":"http-01", "url":url("/challenge/1"), "token":TOKEN,
             "status":if self.phase == Phase::Pending {"pending"} else {"valid"}})
     }
+}
+
+fn problem(kind: &str) -> Value {
+    json!({ "type": format!("urn:ietf:params:acme:error:{kind}") })
 }
 
 struct FakeHttp(Arc<Mutex<FakeAuthority>>);
@@ -146,15 +154,29 @@ impl HttpClient for FakeHttp {
                 "/challenge/1" => {
                     assert_eq!(payload, json!({}));
                     authority.validation_calls += 1;
-                    authority.phase = Phase::Ready;
-                    authority.challenge()
+                    if let Some((status, kind)) = authority.validation_problem {
+                        response = response
+                            .status(status)
+                            .header("Content-Type", "application/problem+json");
+                        problem(kind)
+                    } else {
+                        authority.phase = Phase::Ready;
+                        authority.challenge()
+                    }
                 }
                 "/finalise/1" => {
                     assert!(!payload["csr"].as_str().unwrap().is_empty());
                     assert_eq!(authority.phase, Phase::Ready);
                     authority.finalise_calls += 1;
-                    authority.phase = Phase::Valid;
-                    return Err("fixture lost finalise reply".into());
+                    if let Some((status, kind)) = authority.finalise_problem {
+                        response = response
+                            .status(status)
+                            .header("Content-Type", "application/problem+json");
+                        problem(kind)
+                    } else {
+                        authority.phase = Phase::Valid;
+                        return Err("fixture lost finalise reply".into());
+                    }
                 }
                 "/certificate/1" => {
                     return Ok(BytesResponse::from(
@@ -264,6 +286,42 @@ async fn lost_finalise_reply_recovers_the_existing_order_before_sending_a_csr() 
         ),
         (1, 1, 1)
     );
+}
+
+#[tokio::test]
+async fn authority_distinguishes_rejected_posts_from_uncertain_outcomes() {
+    let fake = FakeAuthority::new();
+    let authority = adapter(fake.clone(), &AccountKey::generate().unwrap()).await;
+    let locator = authority.new_order(HOSTNAME).await.unwrap();
+    let challenge = authority
+        .inspect(&locator, HOSTNAME)
+        .await
+        .unwrap()
+        .challenge
+        .unwrap();
+    fake.lock().unwrap().validation_problem = Some((403, "unauthorized"));
+    assert_eq!(
+        authority
+            .validate(&locator, HOSTNAME, &challenge, async { Ok(()) })
+            .await,
+        Err(AuthorityError::Rejected)
+    );
+
+    let request = CertificateRequest::new(HOSTNAME, &rcgen::KeyPair::generate().unwrap()).unwrap();
+    fake.lock().unwrap().phase = Phase::Ready;
+    for (problem, expected) in [
+        ((400, "badCSR"), AuthorityError::Rejected),
+        ((403, "orderNotReady"), AuthorityError::Uncertain),
+        ((500, "serverInternal"), AuthorityError::Uncertain),
+    ] {
+        fake.lock().unwrap().finalise_problem = Some(problem);
+        assert_eq!(
+            authority
+                .finalise(&locator, &request, async { Ok(()) })
+                .await,
+            Err(expected)
+        );
+    }
 }
 
 #[tokio::test]

@@ -11,10 +11,69 @@ use canaveral_domain::{
 };
 use canaveral_store::{replication::LeaderCommandAuthority, SqliteStore};
 use futures_util::{stream, StreamExt};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const WORKERS: usize = 4;
 const INTERVAL: Duration = Duration::from_secs(1);
+const MIN_RETRY_SECONDS: u64 = 5;
+const MAX_RETRY_SECONDS: u64 = 300;
+
+#[derive(Default)]
+struct RouteRetries(BTreeMap<Object, RouteRetry>);
+
+struct RouteRetry {
+    attempt: Uuid,
+    delay: u64,
+    until: Timestamp,
+}
+
+impl RouteRetries {
+    fn ready(&self, route: Object, attempt: Uuid, at: Timestamp) -> bool {
+        self.0
+            .get(&route)
+            .is_none_or(|retry| retry.attempt != attempt || at >= retry.until)
+    }
+
+    fn record(
+        &mut self,
+        route: Object,
+        attempt: Uuid,
+        at: Timestamp,
+        result: Result<(), AuthorityError>,
+    ) {
+        match result {
+            Err(AuthorityError::Unavailable | AuthorityError::Uncertain) => {
+                let delay = self
+                    .0
+                    .get(&route)
+                    .filter(|retry| retry.attempt == attempt)
+                    .map_or(MIN_RETRY_SECONDS, |retry| {
+                        (retry.delay * 2).min(MAX_RETRY_SECONDS)
+                    });
+                self.0.insert(
+                    route,
+                    RouteRetry {
+                        attempt,
+                        delay,
+                        until: at.saturating_add(delay),
+                    },
+                );
+            }
+            Ok(()) => {
+                self.0.remove(&route);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn prune(&mut self, at: Timestamp) {
+        // Keep the delay through the next eligible retry. Forget entries for
+        // routes that have disappeared from the order work index.
+        self.0
+            .retain(|_, retry| at <= retry.until.saturating_add(MAX_RETRY_SECONDS));
+    }
+}
 
 /// Run on an explicitly enabled control node. Followers and controls without
 /// the committed ingress clock do not dispatch work.
@@ -26,6 +85,8 @@ pub async fn run_hostname_orders(
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut missing_key = false;
+    let mut account = None;
+    let mut retries = RouteRetries::default();
     loop {
         interval.tick().await;
         let Ok(permit) = require_ephemeral_clock(store).await else {
@@ -40,6 +101,7 @@ pub async fn run_hostname_orders(
                 key
             }
             Err(_) => {
+                account = None;
                 if !missing_key {
                     tracing::warn!(
                         condition = "hostname_wrapping_key_unavailable",
@@ -50,6 +112,13 @@ pub async fn run_hostname_orders(
                 continue;
             }
         };
+        let key_tag = wrapping.check_tag();
+        if account
+            .as_ref()
+            .is_some_and(|(cached_tag, _)| *cached_tag != key_tag)
+        {
+            account = None;
+        }
         let scheduler = Scheduler {
             store,
             directory,
@@ -58,30 +127,56 @@ pub async fn run_hostname_orders(
             wrapping: &wrapping,
         };
         let mut after = None;
-        let mut account = None;
+        let mut account_error = None;
+        let Ok(at) = scheduler.clock().await else {
+            continue;
+        };
+        retries.prune(at);
         while let Ok(View::HostnameOrderWork { routes, next_after }) = scheduler
             .read(QueryKind::Hostname(HostnameQuery::Work { after }))
             .await
         {
             let pending = stream::iter(routes)
-                .map(|route| scheduler.prepare(route))
+                .map(|route| scheduler.prepare_due(route, &retries, at))
                 .buffer_unordered(WORKERS)
                 .filter_map(|result| async { result.ok().flatten() })
                 .collect::<Vec<_>>()
                 .await;
             if !pending.is_empty() {
-                if account.is_none() {
-                    account = wrapping.account(store, directory, true).await.ok();
-                }
-                if let Some(authority) = &account {
-                    stream::iter(pending)
-                        .for_each_concurrent(WORKERS, |(claim, order)| {
-                            let scheduler = &scheduler;
-                            async move {
-                                let _ = scheduler.step(&claim, &order, authority).await;
-                            }
-                        })
-                        .await;
+                let authority = match (&account, account_error) {
+                    (Some((_, authority)), _) => Ok(authority),
+                    (_, Some(error)) => Err(error),
+                    _ => match wrapping.account(store, directory, true).await {
+                        Ok(authority) => Ok(&account.insert((key_tag, authority)).1),
+                        Err(error) => {
+                            tracing::debug!(%error, "managed certificate account could not be opened");
+                            account_error = Some(error);
+                            Err(error)
+                        }
+                    },
+                };
+                let results = match authority {
+                    Ok(authority) => {
+                        stream::iter(pending)
+                            .map(|(claim, order)| {
+                                let scheduler = &scheduler;
+                                async move {
+                                    let result = scheduler.step(&claim, &order, authority).await;
+                                    (claim.route, order.attempt_id, result)
+                                }
+                            })
+                            .buffer_unordered(WORKERS)
+                            .collect::<Vec<_>>()
+                            .await
+                    }
+                    Err(error) => pending
+                        .into_iter()
+                        .map(|(claim, order)| (claim.route, order.attempt_id, Err(error)))
+                        .collect(),
+                };
+                let completed_at = scheduler.clock().await.unwrap_or(at);
+                for (route, attempt, result) in results {
+                    retries.record(route, attempt, completed_at, result);
                 }
             }
             if next_after.is_none() || scheduler.check_leader().await.is_err() {
@@ -236,6 +331,19 @@ impl Scheduler<'_> {
         Ok(false)
     }
 
+    async fn prepare_due(
+        &self,
+        route: Object,
+        retries: &RouteRetries,
+        at: Timestamp,
+    ) -> Result<Option<(Box<HostnameClaim>, Box<HostnameOrder>)>, AuthorityError> {
+        // Apply cancellation and deadline cleanup even while authority I/O is paused.
+        Ok(self
+            .prepare(route)
+            .await?
+            .filter(|(_, order)| retries.ready(route, order.attempt_id, at)))
+    }
+
     async fn prepare(
         &self,
         route: Object,
@@ -307,7 +415,7 @@ impl Scheduler<'_> {
             return self.create(claim, order, authority).await;
         }
         if order.state == State::ChallengePublished {
-            return self.validate(claim, order, authority).await;
+            return self.validate(claim.route, authority).await;
         }
         let locator = OrderLocator::from_stored(
             self.directory,
@@ -366,7 +474,7 @@ impl Scheduler<'_> {
                 .await
             }
             (State::ChallengeAnswered, Phase::Pending) if order.challenge.is_some() => {
-                self.validate(claim, order, authority).await
+                self.validate(claim.route, authority).await
             }
             (State::ChallengeAnswered, Phase::Ready) => {
                 if !self.proof_for(claim, order).await? {
@@ -490,22 +598,10 @@ impl Scheduler<'_> {
 
     async fn validate(
         &self,
-        claim: &HostnameClaim,
-        order: &HostnameOrder,
+        route: Object,
         authority: &impl OrderAuthority,
     ) -> Result<(), AuthorityError> {
-        match validate_published_challenge(self.store, authority, self.directory, claim.route).await
-        {
-            Err(error) if rejected(error) => {
-                self.update(
-                    claim,
-                    order,
-                    Update::Fail {
-                        reason: Failure::ValidationRejected,
-                    },
-                )
-                .await
-            }
+        match validate_published_challenge(self.store, authority, self.directory, route).await {
             Err(AuthorityError::ChallengeNotAcknowledged | AuthorityError::ChallengeTimedOut) => {
                 Ok(())
             }
@@ -616,16 +712,6 @@ fn command(mutation: Mutation) -> Command {
         if_match: None,
         mutation,
     })
-}
-
-fn rejected(error: AuthorityError) -> bool {
-    matches!(
-        error,
-        AuthorityError::Rejected
-            | AuthorityError::InvalidAuthorization
-            | AuthorityError::InvalidChallenge
-            | AuthorityError::InvalidCertificate
-    )
 }
 
 #[cfg(test)]

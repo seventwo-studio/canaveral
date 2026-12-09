@@ -601,6 +601,24 @@ fn order_times(
     }
 }
 
+fn require_order_nodes(
+    reader: &impl Reader,
+    claim: &HostnameClaim,
+    project: ProjectScope,
+) -> Decision<()> {
+    for binding in &claim.nodes {
+        let host = mutation::current_node(reader, binding.node)?;
+        if binding.withdrawn
+            || !ingress::eligible(&host, project)
+            || count(reader, &RecordKey::IngressFence(binding.node))? >= claim.generation
+        {
+            return Err(ErrorCode::IngressNodeUnavailable.into());
+        }
+        require_shared_ports(reader, binding.node, &WEB_PORTS)?;
+    }
+    Ok(())
+}
+
 fn begin_order(
     reader: &impl Reader,
     claim: &mut HostnameClaim,
@@ -621,16 +639,7 @@ fn begin_order(
     }
     let limits = limits(reader)?;
     let project = ingress::route_project(claim.route)?;
-    for binding in &claim.nodes {
-        let host = mutation::current_node(reader, binding.node)?;
-        if binding.withdrawn
-            || !ingress::eligible(&host, project)
-            || count(reader, &RecordKey::IngressFence(binding.node))? >= claim.generation
-        {
-            return Err(ErrorCode::IngressNodeUnavailable.into());
-        }
-        require_shared_ports(reader, binding.node, &WEB_PORTS)?;
-    }
+    require_order_nodes(reader, claim, project)?;
     for (scope, limit, error) in [
         (
             Some(project),
@@ -1018,7 +1027,11 @@ fn order_work(reader: &impl Reader, after: Option<Uuid>) -> Decision<View> {
         {
             continue;
         }
-        routes.push(route);
+        match require_order_nodes(reader, &claim, project) {
+            Ok(()) => routes.push(route),
+            Err(Failure::Rejected(_)) => continue,
+            Err(error) => return Err(error),
+        }
     }
     Ok(View::HostnameOrderWork { routes, next_after })
 }

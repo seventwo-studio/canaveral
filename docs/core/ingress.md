@@ -361,8 +361,12 @@ on each advertised address must be available to the certificate authority.
 
 The worker scans verified claims, rechecks their TXT proof before sending a
 new order or a CSR, and records the authority URL and encrypted leaf key
-before progressing. The successor reads the stored order before retrying
-finalisation. A creation with no recorded URL shows `creation_uncertain`
+before progressing. The scan waits for every advertised node to be eligible
+and to have both shared ports reserved before starting an attempt. Temporary
+authority errors pause requests for the route for five committed seconds,
+doubling on repeated errors up to five minutes. This delay is kept in memory
+and clears after a successful step. The successor reads the stored order
+before retrying finalisation. A creation with no recorded URL shows `creation_uncertain`
 after 60 committed seconds from the attempt start. A known URL can be recorded
 by the former leader against the exact attempt and revision while it remains
 authorized to propose.

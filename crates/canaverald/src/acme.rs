@@ -346,16 +346,7 @@ impl OrderAuthority for AcmeAuthority {
         let identifiers = [Identifier::Dns(hostname.into())];
         let request = NewOrder::new(&identifiers);
         // Keep the locator even if later authorization retrieval fails.
-        let order =
-            match tokio::time::timeout(OPERATION_TIMEOUT, self.account.new_order(&request)).await {
-                Ok(Ok(order)) => order,
-                Ok(Err(instant_acme::Error::Api(problem)))
-                    if definitive_create_refusal(problem.r#type.as_deref()) =>
-                {
-                    return Err(AuthorityError::Rejected)
-                }
-                _ => return Err(AuthorityError::Uncertain),
-            };
+        let order = order_post(self.account.new_order(&request), definitive_create_refusal).await?;
         OrderLocator::from_stored(self.directory, order.url().into())
             .map_err(|_| AuthorityError::Uncertain)
     }
@@ -437,7 +428,7 @@ impl OrderAuthority for AcmeAuthority {
             ChallengeStatus::Valid | ChallengeStatus::Processing => authorize.await,
             ChallengeStatus::Pending => {
                 authorize.await?;
-                bounded(handle.set_ready(), AuthorityError::Uncertain).await
+                order_post(handle.set_ready(), definitive_order_refusal).await
             }
         }
     }
@@ -454,9 +445,9 @@ impl OrderAuthority for AcmeAuthority {
         match order.state().status {
             OrderStatus::Ready => {
                 authorize.await?;
-                bounded(
+                order_post(
                     order.finalize_csr(request.as_der()),
-                    AuthorityError::Uncertain,
+                    definitive_order_refusal,
                 )
                 .await?;
                 Ok(order.state().status.into())
@@ -503,6 +494,37 @@ fn definitive_create_refusal(kind: Option<&str>) -> bool {
                 | "unauthorized"
                 | "accountDoesNotExist"
         )
+    )
+}
+
+fn definitive_order_refusal(kind: Option<&str>) -> bool {
+    definitive_create_refusal(kind)
+        || matches!(
+            kind.and_then(|kind| kind.strip_prefix("urn:ietf:params:acme:error:")),
+            Some("badCSR" | "incorrectResponse" | "malformed")
+        )
+}
+
+async fn order_post<T>(
+    future: impl Future<Output = Result<T, instant_acme::Error>>,
+    definitive: impl FnOnce(Option<&str>) -> bool,
+) -> Result<T, AuthorityError> {
+    match tokio::time::timeout(OPERATION_TIMEOUT, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(instant_acme::Error::Api(problem))) if definitive(problem.r#type.as_deref()) => {
+            Err(AuthorityError::Rejected)
+        }
+        _ => Err(AuthorityError::Uncertain),
+    }
+}
+
+fn rejected(error: AuthorityError) -> bool {
+    matches!(
+        error,
+        AuthorityError::Rejected
+            | AuthorityError::InvalidAuthorization
+            | AuthorityError::InvalidChallenge
+            | AuthorityError::InvalidCertificate
     )
 }
 

@@ -12,15 +12,19 @@ use canaveral_store::{
     replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock},
     OpenOptions,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 
 const AT: Timestamp = 100;
 const TEST_SEED: u64 = 241;
 
-struct Dns(Mutex<Vec<Vec<u8>>>);
+struct Dns(Mutex<Vec<Vec<u8>>>, AtomicUsize);
 impl HostnameTxtResolver for Dns {
     fn lookup<'a>(&'a self, name: &'a str) -> TxtLookup<'a> {
         assert_eq!(name, "_canaveral.app.example.com.");
+        self.1.fetch_add(1, Ordering::Relaxed);
         Box::pin(std::future::ready(Ok(self.0.lock().unwrap().clone())))
     }
 }
@@ -29,18 +33,28 @@ struct Authority(Mutex<AuthorityState>);
 struct AuthorityState {
     phase: Phase,
     creates: usize,
+    inspections: usize,
+    validations: usize,
     finalises: usize,
     certificate: Option<String>,
     lose_creation_reply: bool,
+    inspect_error: Option<AuthorityError>,
+    reject_validation: bool,
+    reject_csr: bool,
 }
 impl Default for Authority {
     fn default() -> Self {
         Self(Mutex::new(AuthorityState {
             phase: Phase::Pending,
             creates: 0,
+            inspections: 0,
+            validations: 0,
             finalises: 0,
             certificate: None,
             lose_creation_reply: false,
+            inspect_error: None,
+            reject_validation: false,
+            reject_csr: false,
         }))
     }
 }
@@ -68,7 +82,12 @@ impl OrderAuthority for Authority {
         hostname: &str,
     ) -> Result<Observation, AuthorityError> {
         assert_eq!(hostname, "app.example.com");
-        let phase = self.0.lock().unwrap().phase;
+        let mut state = self.0.lock().unwrap();
+        state.inspections += 1;
+        if let Some(error) = state.inspect_error {
+            return Err(error);
+        }
+        let phase = state.phase;
         Ok(Observation {
             phase,
             challenge: (phase == Phase::Pending).then(|| {
@@ -89,7 +108,12 @@ impl OrderAuthority for Authority {
         authorize: impl Future<Output = Result<(), AuthorityError>> + Send,
     ) -> Result<(), AuthorityError> {
         authorize.await?;
-        self.0.lock().unwrap().phase = Phase::Ready;
+        let mut state = self.0.lock().unwrap();
+        state.validations += 1;
+        if state.reject_validation {
+            return Err(AuthorityError::Rejected);
+        }
+        state.phase = Phase::Ready;
         Ok(())
     }
 
@@ -103,6 +127,9 @@ impl OrderAuthority for Authority {
         let mut state = self.0.lock().unwrap();
         assert_eq!(state.phase, Phase::Ready);
         state.finalises += 1;
+        if state.reject_csr {
+            return Err(AuthorityError::Rejected);
+        }
         let mut csr =
             rcgen::CertificateSigningRequestParams::from_der(&request.as_der().into()).unwrap();
         csr.params.not_before = time::OffsetDateTime::from_unix_timestamp(AT as i64 - 1).unwrap();
@@ -156,6 +183,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::with_ports(vec![80, 443]).await
+    }
+
+    async fn with_ports(ports: Vec<u16>) -> Self {
         eprintln!("hostname worker fixture seed {TEST_SEED}");
         let directory = tempfile::tempdir().unwrap();
         let identity = PeerIdentity {
@@ -289,10 +320,7 @@ impl Fixture {
                 None,
                 Mutation::SetSharedWebListeners {
                     node_id: node.node_id,
-                    listeners: SharedWebListeners {
-                        addresses,
-                        ports: vec![80, 443]
-                    },
+                    listeners: SharedWebListeners { addresses, ports },
                 }
             )
             .await,
@@ -376,7 +404,10 @@ impl Fixture {
             .await,
             Applied::HostnameStatus(_)
         ));
-        let dns = Dns(Mutex::new(vec![status.txt_value.into_bytes()]));
+        let dns = Dns(
+            Mutex::new(vec![status.txt_value.into_bytes()]),
+            AtomicUsize::new(0),
+        );
         let wrapping = WrappingKey::from_bytes(&Zeroizing::new([2; 32]));
         Self {
             store,
@@ -450,7 +481,17 @@ impl Fixture {
     }
 
     async fn tick(&self, authority: &Authority) -> Result<(), AuthorityError> {
+        self.tick_with_retries(authority, &mut RouteRetries::default())
+            .await
+    }
+
+    async fn tick_with_retries(
+        &self,
+        authority: &Authority,
+        retries: &mut RouteRetries,
+    ) -> Result<(), AuthorityError> {
         let scheduler = self.scheduler().await;
+        let at = scheduler.clock().await?;
         let View::HostnameOrderWork { routes, .. } = scheduler
             .read(QueryKind::Hostname(HostnameQuery::Work { after: None }))
             .await?
@@ -458,8 +499,10 @@ impl Fixture {
             panic!("missing work query")
         };
         for route in routes {
-            if let Some((claim, order)) = scheduler.prepare(route).await? {
-                scheduler.step(&claim, &order, authority).await?;
+            if let Some((claim, order)) = scheduler.prepare_due(route, retries, at).await? {
+                let result = scheduler.step(&claim, &order, authority).await;
+                retries.record(route, order.attempt_id, scheduler.clock().await?, result);
+                result?;
             }
         }
         Ok(())
@@ -523,6 +566,119 @@ async fn write(
         .await
         .unwrap();
     applied
+}
+
+#[tokio::test]
+async fn worker_skips_orders_for_nodes_without_port_80() {
+    let fixture = Fixture::with_ports(vec![443]).await;
+    let authority = Authority::default();
+    let (claim, _) = fixture.order().await;
+    fixture.tick(&authority).await.unwrap();
+    let (current, order) = fixture.order().await;
+    assert_eq!(fixture.dns.1.load(Ordering::Relaxed), 0);
+    assert_eq!(current.proof_revision, claim.proof_revision);
+    assert!(order.is_none());
+    fixture.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_backs_off_authority_outages_on_the_committed_clock() {
+    let fixture = Fixture::start().await;
+    let authority = Authority::default();
+    let mut retries = RouteRetries::default();
+    fixture
+        .tick_with_retries(&authority, &mut retries)
+        .await
+        .unwrap(); // Begin
+    fixture
+        .tick_with_retries(&authority, &mut retries)
+        .await
+        .unwrap(); // record locator
+    let mut at = AT;
+    let expected_delays = [5, 10, 20, 40, 80, 160, 300, 300];
+    for (calls, delay) in expected_delays.into_iter().enumerate() {
+        let error = if calls == 0 {
+            AuthorityError::Uncertain
+        } else {
+            AuthorityError::Unavailable
+        };
+        authority.0.lock().unwrap().inspect_error = Some(error);
+        assert_eq!(
+            fixture.tick_with_retries(&authority, &mut retries).await,
+            Err(error)
+        );
+        fixture
+            .tick_with_retries(&authority, &mut retries)
+            .await
+            .unwrap();
+        fixture.advance_to(at + delay - 1).await;
+        fixture
+            .tick_with_retries(&authority, &mut retries)
+            .await
+            .unwrap();
+        assert_eq!(authority.0.lock().unwrap().inspections, calls + 1);
+        at += delay;
+        fixture.advance_to(at).await;
+    }
+    authority.0.lock().unwrap().inspect_error = None;
+    fixture
+        .tick_with_retries(&authority, &mut retries)
+        .await
+        .unwrap();
+    assert_eq!(
+        authority.0.lock().unwrap().inspections,
+        expected_delays.len() + 1
+    );
+    assert!(retries.0.is_empty());
+    fixture.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_records_a_rejected_csr_once() {
+    let fixture = Fixture::start().await;
+    let authority = Authority::default();
+    {
+        let mut state = authority.0.lock().unwrap();
+        state.phase = Phase::Ready;
+        state.reject_csr = true;
+    }
+    for _ in 0..5 {
+        fixture.tick(&authority).await.unwrap();
+    }
+    let (claim, order) = fixture.order().await;
+    let failed = order.unwrap();
+    assert!(claim.order_attempt.is_none());
+    assert_eq!(failed.state, State::Failed);
+    assert_eq!(failed.failure, Some(Failure::FinalisationRejected));
+    let retry_at = failed.retry_at.unwrap();
+    assert_eq!(
+        retry_at,
+        AT + canaveral_domain::HOSTNAME_ORDER_RETRY_SECONDS
+    );
+    fixture.advance_to(retry_at - 1).await;
+    fixture.tick(&authority).await.unwrap();
+    assert_eq!(authority.0.lock().unwrap().finalises, 1);
+    assert_eq!(*fixture.order().await.1.unwrap(), *failed);
+    fixture.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_records_a_validation_refusal_after_confirmation() {
+    let fixture = Fixture::start().await;
+    let authority = Authority::default();
+    authority.0.lock().unwrap().reject_validation = true;
+    for _ in 0..3 {
+        fixture.tick(&authority).await.unwrap();
+    }
+    let initial = fixture.projection(None).await;
+    fixture.projection(Some(initial.revision)).await;
+    fixture.tick(&authority).await.unwrap();
+    fixture.tick(&authority).await.unwrap();
+    let (claim, order) = fixture.order().await;
+    assert!(claim.order_attempt.is_none());
+    assert_eq!(order.unwrap().failure, Some(Failure::ValidationRejected));
+    assert_eq!(authority.0.lock().unwrap().validations, 1);
+    fixture.store.shutdown().await.unwrap();
 }
 
 #[tokio::test]

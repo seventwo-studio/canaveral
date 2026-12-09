@@ -8,6 +8,7 @@ use canaveral_store::SqliteStore;
 /// Drive validation for the persisted order using the local control leader.
 /// An order worker can call again after an uncertain result. Each call checks
 /// fresh acknowledgements immediately before the authority would validate.
+/// A definitive refusal is committed as a failed order.
 pub async fn validate_published_challenge(
     store: &SqliteStore,
     authority: &impl OrderAuthority,
@@ -43,7 +44,7 @@ pub async fn validate_published_challenge(
         return Err(AuthorityError::ChallengeNotAcknowledged);
     };
 
-    let commit = async |update| {
+    let commit = async |expected_revision, update| {
         let receipt = store
             .propose_leader_command(
                 leader,
@@ -56,7 +57,7 @@ pub async fn validate_published_challenge(
                         route,
                         generation: claim.generation,
                         attempt_id: order.attempt_id,
-                        expected_revision: order.revision,
+                        expected_revision,
                         update,
                     },
                 }),
@@ -86,9 +87,12 @@ pub async fn validate_published_challenge(
             .challenge_deadline
             .is_none_or(|deadline| clock >= deadline)
     {
-        commit(HostnameOrderUpdate::Fail {
-            reason: HostnameOrderFailure::ChallengeTimedOut,
-        })
+        commit(
+            order.revision,
+            HostnameOrderUpdate::Fail {
+                reason: HostnameOrderFailure::ChallengeTimedOut,
+            },
+        )
         .await?;
         return Err(AuthorityError::ChallengeTimedOut);
     }
@@ -100,12 +104,26 @@ pub async fn validate_published_challenge(
             .clone()
             .ok_or(AuthorityError::InvalidLocator)?,
     )?;
-    authority
-        .validate(
-            &locator,
-            &claim.hostname,
-            &challenge.response,
-            commit(HostnameOrderUpdate::ConfirmChallenge),
-        )
+    let mut revision = order.revision;
+    let authorize = async {
+        let confirmed_revision = revision.checked_add(1).ok_or(unavailable)?;
+        commit(revision, HostnameOrderUpdate::ConfirmChallenge).await?;
+        revision = confirmed_revision;
+        Ok(())
+    };
+    match authority
+        .validate(&locator, &claim.hostname, &challenge.response, authorize)
         .await
+    {
+        Err(error) if rejected(error) => {
+            commit(
+                revision,
+                HostnameOrderUpdate::Fail {
+                    reason: HostnameOrderFailure::ValidationRejected,
+                },
+            )
+            .await
+        }
+        result => result,
+    }
 }
