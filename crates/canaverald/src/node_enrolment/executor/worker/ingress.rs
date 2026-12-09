@@ -689,16 +689,20 @@ impl LinuxPlatform {
                     .ensure_ingress(row.network, row.subnet, floors)
                     .map_err(network_error)?;
                 let namespace = Arc::new(network::NetNamespace::ingress().map_err(network_error)?);
-                let name: network::EndpointName = "canaveral-ingress"
+                let attachment = Uuid::new_v4();
+                let service = "canaveral-ingress"
                     .to_owned()
+                    .try_into()
+                    .map_err(network_error)?;
+                let replica = format!("ingress-{}", attachment.simple())
                     .try_into()
                     .map_err(network_error)?;
                 let spec = network::AttachmentSpec {
                     network: row.network,
-                    attachment: Uuid::new_v4().try_into().map_err(network_error)?,
+                    attachment: attachment.try_into().map_err(network_error)?,
                     assignment: row.assignment,
-                    service: name.clone(),
-                    replica: name,
+                    service,
+                    replica,
                     egress: network::Egress::None,
                     deadline: Some(deadline),
                 };
