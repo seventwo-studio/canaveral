@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    capability_host::{wire, AgentConnection, RefusingConnector},
-    ApiConfig,
+    capability_host::{wire, AgentConnection, RefusingConnector, TargetConnector},
+    ApiConfig, ChangeSignal,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use canaveral_domain::{
@@ -98,7 +98,20 @@ fn credentials() -> (Vec<Node>, NodeCredentials, NodeCredentials) {
     let (host, host_leaf) = identity(HOST, &issuer);
     control.cluster.control_ca =
         Some(PublicControlCa::from_base64(&STANDARD.encode(ca.der())).unwrap());
-    (vec![control, host], control_leaf, host_leaf)
+    let other_key = KeyPair::generate().unwrap();
+    let mut other_ca = CertificateParams::default();
+    other_ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let other_public = other_ca.self_signed(&other_key).unwrap();
+    let other_issuer = Issuer::new(other_ca, other_key);
+    let other = NodeActor {
+        node_id: Uuid::from_u128(13),
+        incarnation: 1,
+    };
+    let (mut other, _) = identity(other, &other_issuer);
+    other.cluster.roles.control = true;
+    other.cluster.control_ca =
+        Some(PublicControlCa::from_base64(&STANDARD.encode(other_public.der())).unwrap());
+    (vec![control, host, other], control_leaf, host_leaf)
 }
 
 struct State {
@@ -106,7 +119,10 @@ struct State {
     caller: CapabilityCaller,
     clock: AtomicU64,
     revoked: AtomicBool,
-    hold: AtomicBool,
+    hold: AtomicU64,
+    revoke_after_read: AtomicBool,
+    deadline: AtomicU64,
+    bulk_reads: AtomicU64,
     checking: Notify,
     release: Notify,
 }
@@ -118,7 +134,10 @@ impl State {
             caller,
             clock: AtomicU64::new(1),
             revoked: AtomicBool::new(false),
-            hold: AtomicBool::new(false),
+            hold: AtomicU64::new(0),
+            revoke_after_read: AtomicBool::new(false),
+            deadline: AtomicU64::new(1000),
+            bulk_reads: AtomicU64::new(0),
             checking: Notify::new(),
             release: Notify::new(),
         }
@@ -152,17 +171,35 @@ impl Store for State {
                 verifier,
             } => {
                 assert_eq!(control, CONTROL);
-                if self.hold.swap(false, SeqCst) {
+                self.bulk_reads.fetch_add(1, SeqCst);
+                if self.hold.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)) == Ok(1) {
                     self.checking.notify_one();
                     self.release.notified().await;
                 }
-                View::BulkLease(if target.scope != self.caller.target.scope {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.iter().find(|node| node.id == target.node.node_id);
+                let deadline = self.deadline.load(SeqCst);
+                let result = if target.scope != self.caller.target.scope {
                     Err(BulkLeaseRefusal::WrongTenant)
+                } else if target.node.node_id != self.caller.target.node.node_id {
+                    Err(BulkLeaseRefusal::WrongExecution)
+                } else if !node
+                    .is_some_and(|node| node.cluster.incarnation == target.node.incarnation)
+                {
+                    Err(BulkLeaseRefusal::StaleIncarnation)
+                } else if node.is_some_and(|node| node.cluster.placement.fenced) {
+                    Err(BulkLeaseRefusal::Fenced)
+                } else if self.clock.load(SeqCst) >= deadline {
+                    Err(BulkLeaseRefusal::Expired)
                 } else if self.revoked.load(SeqCst) || !verifier.matches(self.caller.verifier) {
                     Err(BulkLeaseRefusal::Revoked)
                 } else {
-                    Ok(1000)
-                })
+                    Ok(deadline)
+                };
+                if result.is_ok() && self.revoke_after_read.swap(false, SeqCst) {
+                    self.revoked.store(true, SeqCst);
+                }
+                View::BulkLease(result)
             }
             _ => panic!("unexpected fixture query"),
         };
@@ -216,6 +253,7 @@ impl TargetConnector for Guest {
 
 struct Loopback {
     client: Client<State>,
+    local: Arc<LocalCapabilityHop<State>>,
     store: Arc<State>,
     caller: CapabilityCaller,
     token: String,
@@ -228,6 +266,13 @@ struct Loopback {
 
 impl Loopback {
     async fn start(limits: AdmissionLimits) -> Self {
+        Self::start_with_accept_errors(limits, []).await
+    }
+
+    async fn start_with_accept_errors(
+        limits: AdmissionLimits,
+        failures: impl IntoIterator<Item = i32, IntoIter: Send + 'static>,
+    ) -> Self {
         let (nodes, control_leaf, host_leaf) = credentials();
         let kind = CredentialKind::LeaseKey;
         let token = kind.generate().unwrap();
@@ -248,27 +293,47 @@ impl Loopback {
         });
         let (stop, shutdown) = watch::channel(());
         let changes = ChangeSignal::default();
-        let host = Host::new(
+        let local = LocalCapabilityHop::start(
             store.clone(),
             HOST,
-            host_leaf,
             guest.clone(),
-            limits,
             changes.clone(),
             shutdown.clone(),
         )
-        .await
-        .unwrap();
+        .await;
+        let host = Host::new(local.clone(), host_leaf, limits).unwrap();
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let host = tokio::spawn(Arc::new(host).serve(listener, shutdown));
+        let host = Arc::new(host);
+        let mut failures = failures.into_iter().peekable();
+        let host = if failures.peek().is_none() {
+            tokio::spawn(host.serve(listener, shutdown))
+        } else {
+            tokio::spawn(async move {
+                host.serve_accepting(
+                    || {
+                        let failure = failures.next();
+                        let listener = &listener;
+                        async move {
+                            match failure {
+                                Some(code) => Err(std::io::Error::from_raw_os_error(code)),
+                                None => listener.accept().await,
+                            }
+                        }
+                    },
+                    shutdown,
+                )
+                .await
+            })
+        };
         let client = Client::new(control_store, control_leaf, move |node| {
             (node == HOST).then_some(endpoint)
         });
         Self {
             client,
+            local,
             store,
             caller,
             token,
@@ -339,6 +404,7 @@ async fn receive(stream: &mut (impl AsyncRead + Unpin)) -> Response {
 #[tokio::test]
 async fn control_api_discovers_remote_guest_and_prepares_only_file_operations() {
     let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let local = lab.local.session(lab.caller, None).unwrap();
     let mut stream = lab.open().await;
     let binding = lab.guest_hello().await;
     answer_guest(&mut lab.agent, binding).await;
@@ -350,6 +416,7 @@ async fn control_api_discovers_remote_guest_and_prepares_only_file_operations() 
         Some(FileTransferRoute::ManagedAgent)
     );
     assert!(route.advertisement.operations.is_empty());
+    assert_eq!(route.channel, local.channel);
     assert_eq!(
         lab.client
             .prepare(lab.caller, route.channel, contract::Operation::FilesUpload)
@@ -373,8 +440,15 @@ async fn control_api_discovers_remote_guest_and_prepares_only_file_operations() 
         .await
         .unwrap();
     let address = http.local_addr().unwrap();
-    let router = crate::router_with_capability_channel(
+    let control_local = LocalCapabilityHop::start(
         lab.client.store.clone(),
+        CONTROL,
+        Arc::new(RefusingConnector),
+        ChangeSignal::default(),
+        lab.stop.subscribe(),
+    )
+    .await;
+    let router = crate::router_with_capability_channel(
         ApiConfig {
             origin: format!("http://{address}"),
             secure: false,
@@ -382,10 +456,8 @@ async fn control_api_discovers_remote_guest_and_prepares_only_file_operations() 
             limits: crate::Limits::default(),
             change_signal: ChangeSignal::default(),
         },
-        CONTROL,
-        Arc::new(RefusingConnector),
+        control_local,
         lab.client,
-        lab.stop.subscribe(),
     )
     .await
     .unwrap();
@@ -434,7 +506,7 @@ async fn trust_and_lease_changes_interrupt_remote_dispatch() {
         let mut stream = lab.open().await;
         let _ = lab.guest_hello().await;
         if revoke_trust {
-            // Keep the node record and key. Remove only the published issuer.
+            // Remove the leaf issuer while the second CA remains trusted.
             lab.store.nodes.lock().unwrap()[0].cluster.control_ca = None;
         } else {
             lab.store.revoked.store(true, SeqCst);
@@ -463,7 +535,7 @@ async fn cancel_precedes_dispatch_and_control_remains_live_at_job_limit() {
         ..AdmissionLimits::default()
     })
     .await;
-    lab.store.hold.store(true, SeqCst);
+    lab.store.hold.store(1, SeqCst);
     let mut stream = lab.open().await;
     timeout(CAPABILITY_CONNECT_TIMEOUT, lab.store.checking.notified())
         .await
@@ -524,7 +596,7 @@ fn quota_limits_are_independent_and_released_on_drop() {
     assert!(admission.take(scope(4)).is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn enrolled_tls_pins_host_and_guest_generation() {
     let (nodes, control, host) = credentials();
     let caller = CapabilityCaller {
@@ -542,17 +614,15 @@ async fn enrolled_tls_pins_host_and_guest_generation() {
         ..Guest::default()
     });
     let (stop, shutdown) = watch::channel(());
-    let host = Host::new(
+    let local = LocalCapabilityHop::start(
         store.clone(),
         HOST,
-        host,
         guest.clone(),
-        AdmissionLimits::default(),
         ChangeSignal::default(),
         shutdown,
     )
-    .await
-    .unwrap();
+    .await;
+    let host = Host::new(local, host, AdmissionLimits::default()).unwrap();
     let name = rustls::pki_types::ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into());
     let authority = tls::Cluster::load(&*store).await.unwrap();
     let connector =
@@ -564,6 +634,28 @@ async fn enrolled_tls_pins_host_and_guest_generation() {
     );
     assert!(matches!(outcome, Err(Refusal::ControlAuthorityRevoked)));
     assert!(refused.is_err());
+
+    let authority = tls::Cluster::load(&*store).await.unwrap();
+    let host_as_control = tokio_rustls::TlsConnector::from(Arc::new(
+        host.credentials.client(authority, HOST).unwrap(),
+    ));
+    let (server, client) = tokio::io::duplex(16 * 1024);
+    let request = async {
+        let mut stream = host_as_control.connect(name.clone(), client).await.unwrap();
+        let _ = write_frame(
+            &mut stream,
+            &Open {
+                target: caller.target,
+                verifier: caller.verifier,
+                action: Action::Discover,
+            },
+        )
+        .await;
+        assert!(read_frame::<Response>(&mut stream).await.is_err());
+    };
+    let (result, ()) = tokio::join!(host.connection(server), request);
+    assert_eq!(result, Err(Refusal::ControlAuthorityRevoked));
+    assert_eq!(store.bulk_reads.load(SeqCst), 0);
 
     let authority = tls::Cluster::load(&*store).await.unwrap();
     let connector =
@@ -610,7 +702,29 @@ async fn enrolled_tls_pins_host_and_guest_generation() {
         operation: contract::Operation::FilesDownload,
     };
     assert!(matches!(exchange(prepare).await, Response::Prepared));
-    guest.generation.store(2, SeqCst);
+    store.revoke_after_read.store(true, SeqCst);
+    let Response::Refused(refusal @ Refusal::Lease(BulkLeaseRefusal::Revoked)) =
+        exchange(prepare).await
+    else {
+        panic!("expected revocation after dispatch");
+    };
+    assert_eq!(ErrorCode::from(refusal), ErrorCode::CapabilityLeaseEnded);
+    assert!(matches!(
+        host.hop.advertisement(caller).await,
+        Err(ErrorCode::CapabilityLeaseEnded)
+    ));
+    store.revoked.store(false, SeqCst);
+
+    store.hold.store(2, SeqCst);
+    let replace = async {
+        timeout(CAPABILITY_CONNECT_TIMEOUT, store.checking.notified())
+            .await
+            .unwrap();
+        guest.generation.store(2, SeqCst);
+        store.release.notify_one();
+    };
+    let (result, ()) = tokio::join!(exchange(prepare), replace);
+    assert!(matches!(result, Response::Refused(Refusal::WrongExecution)));
     assert!(matches!(
         exchange(prepare).await,
         Response::Refused(Refusal::WrongExecution)
@@ -706,4 +820,137 @@ async fn local_route_requires_enrolment_and_keeps_the_ssh_fallback() {
         local_route(&local, target, &active).await,
         Some(FileTransferRoute::Ssh)
     );
+}
+
+#[tokio::test]
+async fn transient_accept_failures_keep_the_listener_and_compatibility_route_alive() {
+    let lab = Loopback::start_with_accept_errors(
+        AdmissionLimits::default(),
+        [libc::ECONNABORTED, libc::EMFILE],
+    )
+    .await;
+    lab.guest.generation.store(0, SeqCst);
+    let local = LocalCapabilityHop::start(
+        lab.client.store.clone(),
+        CONTROL,
+        Arc::new(RefusingConnector),
+        ChangeSignal::default(),
+        lab.stop.subscribe(),
+    )
+    .await;
+    let routing = RoutingHop {
+        local,
+        remote: Some(lab.client),
+    };
+    assert!(matches!(
+        routing.advertisement(lab.caller).await,
+        Err(ErrorCode::CapabilityRemote)
+    ));
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn host_checks_the_address_and_latest_fence_incarnation_and_deadline() {
+    let lab = Loopback::start(AdmissionLimits::default()).await;
+    let send = |mut stream, target| async move {
+        write_frame(
+            &mut stream,
+            &Open {
+                target,
+                verifier: lab.caller.verifier,
+                action: Action::Discover,
+            },
+        )
+        .await
+        .unwrap();
+        receive(&mut stream).await
+    };
+    for (node, expected) in [
+        (CONTROL, Refusal::WrongExecution),
+        (
+            NodeActor {
+                incarnation: HOST.incarnation + 1,
+                ..HOST
+            },
+            Refusal::StaleIncarnation,
+        ),
+    ] {
+        let stream = lab.client.connect(HOST).await.unwrap();
+        let reply = send(
+            stream,
+            LeaseTarget {
+                node,
+                ..lab.caller.target
+            },
+        )
+        .await;
+        assert!(matches!(reply, Response::Refused(actual) if actual == expected));
+        assert_eq!(lab.store.bulk_reads.load(SeqCst), 0);
+    }
+    use BulkLeaseRefusal::*;
+    for reason in [Fenced, StaleIncarnation, Expired] {
+        let stream = lab.client.connect(HOST).await.unwrap();
+        {
+            let host = &mut lab.store.nodes.lock().unwrap()[1];
+            match reason {
+                Fenced => host.cluster.placement.fenced = true,
+                StaleIncarnation => host.cluster.incarnation += 1,
+                Expired => lab.store.deadline.store(0, SeqCst),
+                _ => unreachable!(),
+            }
+        }
+        let reply = send(stream, lab.caller.target).await;
+        assert!(matches!(reply, Response::Refused(Refusal::Lease(actual)) if actual == reason));
+        let host = &mut lab.store.nodes.lock().unwrap()[1];
+        host.cluster.placement.fenced = false;
+        host.cluster.incarnation = HOST.incarnation;
+    }
+    assert_eq!(lab.guest.connects.load(SeqCst), 0);
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn remote_discovery_uses_the_local_session_limit() {
+    let (nodes, _, credentials) = credentials();
+    let caller = CapabilityCaller {
+        target: LeaseTarget {
+            scope: scope(4),
+            node: HOST,
+        },
+        verifier: serde_json::from_value(serde_json::json!(vec![1_u8; 32])).unwrap(),
+    };
+    let store = Arc::new(State::new(nodes, caller));
+    let guest = Arc::new(Guest {
+        generation: 1.into(),
+        ..Guest::default()
+    });
+    let (_stop, shutdown) = watch::channel(());
+    let local =
+        LocalCapabilityHop::start(store, HOST, guest, ChangeSignal::default(), shutdown).await;
+    let host = Host::new(local.clone(), credentials, AdmissionLimits::default()).unwrap();
+    // Fill the registry from the local side without yielding to the failed
+    // fixture attachments. Remote admission observes those same live slots.
+    for index in 0..super::super::MAX_CAPABILITY_SESSIONS_PER_ORGANISATION {
+        let target = LeaseTarget {
+            scope: scope(100 + index as u128),
+            ..caller.target
+        };
+        local
+            .session(CapabilityCaller { target, ..caller }, None)
+            .unwrap();
+    }
+    assert!(matches!(
+        host.dispatch(
+            &Open {
+                target: caller.target,
+                verifier: caller.verifier,
+                action: Action::Discover
+            },
+            NonZeroU64::MIN
+        )
+        .await,
+        Err(Refusal::NodeLimit)
+    ));
 }

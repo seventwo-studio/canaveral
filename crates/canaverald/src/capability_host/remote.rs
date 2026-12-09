@@ -1,12 +1,11 @@
 //! Versioned, mutually authenticated control traffic for managed file transfers.
 
 use super::{
-    contract, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop, ClockProgress,
-    DisplayStream, FileTransferRoute, LifecycleOperation, LocalCapabilityHop, NetworkHandle,
-    NetworkOperation, TargetAdvertisement, TargetConnector, CAPABILITY_CONNECT_TIMEOUT,
-    CAPABILITY_REVOCATION_POLL,
+    contract, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop, DisplayStream,
+    FileTransferRoute, LifecycleOperation, NetworkHandle, NetworkOperation, TargetAdvertisement,
+    CAPABILITY_CONNECT_TIMEOUT, CAPABILITY_REVOCATION_POLL,
 };
-use crate::{now, ChangeSignal};
+use crate::now;
 use canaveral_domain::{
     Actor, BulkLeaseRefusal, ErrorCode, LeaseScope, LeaseTarget, NodeActor, ProjectScope, Query,
     QueryKind, Store, View,
@@ -29,6 +28,7 @@ use tokio::{
 use uuid::Uuid;
 
 mod tls;
+pub use super::LocalCapabilityHop;
 pub use tls::NodeCredentials;
 
 const FRAME_BYTES: usize = 4096;
@@ -58,7 +58,8 @@ pub enum Refusal {
 impl From<Refusal> for ErrorCode {
     fn from(refusal: Refusal) -> Self {
         match refusal {
-            Refusal::Lease(_) => Self::NotFound,
+            Refusal::Lease(BulkLeaseRefusal::TargetUnavailable) => Self::CapabilityUnavailable,
+            Refusal::Lease(_) => Self::CapabilityLeaseEnded,
             Refusal::UnsupportedOperation => Self::CapabilityUnsupported,
             Refusal::JobLimit | Refusal::TargetLimit | Refusal::NodeLimit => Self::CapabilityBusy,
             Refusal::Cancelled => Self::CapabilityCancelled,
@@ -241,44 +242,43 @@ async fn read(store: &impl Store, kind: QueryKind) -> Result<View> {
 /// Host-side protocol service. The supervisor supplies its enrolled identity,
 /// a private listener and a store with authoritative lease reads.
 pub struct Host<S> {
-    hop: LocalCapabilityHop<S>,
+    hop: Arc<LocalCapabilityHop<S>>,
     node: NodeActor,
     credentials: NodeCredentials,
     admission: Admission,
 }
 
 impl<S: Store + 'static> Host<S> {
-    pub async fn new(
-        store: Arc<S>,
-        node: NodeActor,
+    pub fn new(
+        hop: Arc<LocalCapabilityHop<S>>,
         credentials: NodeCredentials,
-        connector: Arc<dyn TargetConnector>,
         limits: AdmissionLimits,
-        changes: ChangeSignal,
-        shutdown: watch::Receiver<()>,
     ) -> Result<Self> {
-        let admission = Admission::new(limits)?;
-        let clock = ClockProgress::start(&store, Some(shutdown.clone())).await;
         Ok(Self {
-            hop: LocalCapabilityHop::new(
-                store,
-                Some(node),
-                clock,
-                connector,
-                changes,
-                Some(shutdown),
-            ),
-            node,
+            node: hop.node.ok_or(Refusal::TargetUnavailable)?,
+            hop,
             credentials,
-            admission,
+            admission: Admission::new(limits)?,
         })
     }
 
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
-        mut shutdown: watch::Receiver<()>,
+        shutdown: watch::Receiver<()>,
     ) -> std::io::Result<()> {
+        self.serve_accepting(|| listener.accept(), shutdown).await
+    }
+
+    async fn serve_accepting<F>(
+        self: Arc<Self>,
+        mut accept: impl FnMut() -> F,
+        mut shutdown: watch::Receiver<()>,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+    {
+        let mut retry_at = tokio::time::Instant::now();
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
@@ -288,8 +288,7 @@ impl<S: Store + 'static> Host<S> {
                     return Ok(());
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                socket = listener.accept() => {
-                    let (socket, _) = socket?;
+                (socket, _) = crate::transport::accept_resilient(&mut accept, &mut retry_at) => {
                     if connections.len() < MAX_CONNECTIONS {
                         let host = Arc::clone(&self);
                         connections.spawn(async move { let _ = host.connection(socket).await; });
@@ -342,7 +341,7 @@ impl<S: Store + 'static> Host<S> {
         if open.target.node.node_id != self.node.node_id {
             return Err(Refusal::WrongExecution);
         }
-        if open.target.node != self.node {
+        if open.target.node.incarnation != self.node.incarnation {
             return Err(Refusal::StaleIncarnation);
         }
         self.hop
@@ -582,7 +581,7 @@ impl<S: Store + 'static> Client<S> {
 }
 
 pub(crate) struct RoutingHop<S> {
-    pub local: LocalCapabilityHop<S>,
+    pub local: Arc<LocalCapabilityHop<S>>,
     pub remote: Option<Client<S>>,
 }
 
@@ -595,7 +594,12 @@ impl<S: Store + 'static> CapabilityHop for RoutingHop<S> {
                 .is_some_and(|node| node.node_id != caller.target.node.node_id)
             {
                 if let Some(remote) = &self.remote {
-                    return remote.discover(caller).await.map_err(Into::into);
+                    match remote.discover(caller).await {
+                        Err(Refusal::TargetUnavailable) => {
+                            // Preserve the compatibility response when the managed route is absent.
+                        }
+                        result => return result.map_err(Into::into),
+                    }
                 }
             }
             self.local.advertisement(caller).await

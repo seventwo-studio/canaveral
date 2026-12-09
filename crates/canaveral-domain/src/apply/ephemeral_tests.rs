@@ -2413,6 +2413,68 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
     control.cluster.roles.control = false;
     put_node(&mut revoked, control);
     refused(&revoked, scope, HOST, verifier, ControlAuthorityRevoked);
+    let mut fenced_control = tx.clone();
+    let mut control = fixture_node(&fenced_control, CONTROL);
+    control.cluster.placement.fenced = true;
+    put_node(&mut fenced_control, control);
+    refused(
+        &fenced_control,
+        scope,
+        HOST,
+        verifier,
+        ControlAuthorityRevoked,
+    );
+
+    refused(&tx, scope, CONTROL, verifier, WrongExecution);
+    refused(
+        &tx,
+        scope,
+        NodeActor {
+            incarnation: HOST.incarnation + 1,
+            ..HOST
+        },
+        verifier,
+        StaleIncarnation,
+    );
+
+    let key = RecordKey::Subject(Subject::Object(obj(
+        Collection::Ephemeral {
+            project: scope.project,
+        },
+        scope.request_id,
+    )));
+    let Some(Record::Resource(Resource::Ephemeral(request))) = tx.get(&key).unwrap() else {
+        panic!("expected request fixture");
+    };
+    let lease = request.lease.unwrap();
+    for (state, lease, reason) in [
+        (
+            EphemeralState::Ready,
+            EphemeralLease {
+                fenced: true,
+                ..lease
+            },
+            Fenced,
+        ),
+        (
+            EphemeralState::Ready,
+            EphemeralLease {
+                ended_as: Some(EphemeralState::Released),
+                ..lease
+            },
+            Revoked,
+        ),
+        (EphemeralState::Released, lease, Revoked),
+        (EphemeralState::Admitted, lease, TargetUnavailable),
+    ] {
+        let mut copy = tx.clone();
+        let mut request = request.clone();
+        request.state = state;
+        request.lease = Some(lease);
+        copy.put(key.clone(), Record::Resource(Resource::Ephemeral(request)))
+            .unwrap();
+        refused(&copy, scope, HOST, verifier, reason);
+    }
     let project = project_object(PROJECT);
     let delete = |seq, tx: &MemoryTransaction| {
         command(

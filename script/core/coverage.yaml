@@ -2423,3 +2423,13 @@ coverage:
           - canaverald::capability_host::remote::tests::cancel_precedes_dispatch_and_control_remains_live_at_job_limit
           - canaverald::capability_host::remote::tests::quota_limits_are_independent_and_released_on_drop
           - canaverald::capability_host::remote::tests::trust_and_lease_changes_interrupt_remote_dispatch
+  - capabilities:
+      - feature:bulk-capability-shared-session-admission
+      - feature:bulk-capability-listener-recovery-and-compatibility
+      - feature:bulk-capability-live-host-authority
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::remote_discovery_uses_the_local_session_limit
+          - canaverald::capability_host::remote::tests::transient_accept_failures_keep_the_listener_and_compatibility_route_alive
+          - canaverald::capability_host::remote::tests::host_checks_the_address_and_latest_fence_incarnation_and_deadline

@@ -430,18 +430,37 @@ impl Drop for AdvertisementPermit<'_> {
     }
 }
 
-pub(crate) struct LocalCapabilityHop<S> {
-    pub store: Arc<S>,
-    pub node: Option<NodeActor>,
-    clock: Arc<ClockProgress>,
-    pub connector: Arc<dyn TargetConnector>,
-    pub changes: ChangeSignal,
-    pub shutdown: Option<watch::Receiver<()>>,
+pub struct LocalCapabilityHop<S> {
+    pub(crate) store: Arc<S>,
+    pub(crate) node: Option<NodeActor>,
+    pub(crate) clock: Arc<ClockProgress>,
+    pub(crate) connector: Arc<dyn TargetConnector>,
+    pub(crate) changes: ChangeSignal,
+    pub(crate) shutdown: Option<watch::Receiver<()>>,
     sessions: Sessions,
     advertisements: AdvertisementAdmission,
 }
 
 impl<S: Store + 'static> LocalCapabilityHop<S> {
+    /// Start one session registry to share between the API and node listener.
+    pub async fn start(
+        store: Arc<S>,
+        node: NodeActor,
+        connector: Arc<dyn TargetConnector>,
+        changes: ChangeSignal,
+        shutdown: watch::Receiver<()>,
+    ) -> Arc<Self> {
+        let clock = ClockProgress::start(&store, Some(shutdown.clone())).await;
+        Arc::new(Self::new(
+            store,
+            Some(node),
+            clock,
+            connector,
+            changes,
+            Some(shutdown),
+        ))
+    }
+
     pub(crate) fn new(
         store: Arc<S>,
         node: Option<NodeActor>,

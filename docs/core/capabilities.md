@@ -421,7 +421,8 @@ binding is selected as the compatibility provider. The field is absent
 when neither applies. Existing upload and download requests keep their
 current bindings and limits. A remote discovery returns the route and
 channel with an empty public operation list until the bulk transport is
-available.
+available. A remote target without a managed route keeps the existing
+`capability_remote` compatibility response.
 
 `canaveral-capability/1` is an internal TLS ALPN. Each daemon uses its enrolled
 certificate and private key. The control client connects to the supervisor's
@@ -454,11 +455,19 @@ tenant-scoped target request, and 32 per receiving node. The supervisor
 can override these through `capability_channel::AdmissionLimits`, in
 nondecreasing order with a maximum below the 64-connection control pool.
 Cancellation, revocation and heartbeat use the already admitted control
-connection. They take no additional job slot.
+connection. They take no additional job slot. Keep the listener
+mesh-private. An unauthenticated connection can occupy one of the 64
+slots for the five-second TLS handshake deadline.
 
-The control router and receiving host service can be wired by the daemon
-supervisor. The fixture uses two loopback endpoints and independent
-authority views. The default CLI on this branch requires a host supervisor
+These limits count outstanding requests. Part 2 must separately bound
+retained host-side transfer sessions. TLS verifies the current CA bundle,
+enrolled public key and node incarnation. The certificate fingerprint and
+issuer recorded at activation under D34 are historical and are not pinned.
+
+The daemon supervisor starts one `LocalCapabilityHop` and passes it to
+both the control router and receiving host service. They share the guest
+session registry and its admission limits. The fixture uses two loopback
+endpoints and independent authority views. The default CLI on this branch requires a host supervisor
 with a private mesh listener, enrolled node credentials and an
 authoritative lease reader before it can enable remote discovery. No
 cluster records or state format changes are needed for the protocol.
