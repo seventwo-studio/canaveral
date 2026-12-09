@@ -1079,6 +1079,69 @@ member daemon and mesh worker kept running. Seconds from the stop:
   once. The cause is a fixture timing race; c9396608 renews the second
   fixture's grant before each reconnect.
 
+## Local names at 7fed6382 (single-machine rehearsal)
+
+The same three guests on one Mac ran these checks. They are not
+separate-machine acceptance. 7fed6382 replaced 9e87f027 on all three
+guests in place. Each check compares with the earlier measurement above.
+Times are seconds from the action.
+
+| Check | Expected | Result |
+| --- | --- | --- |
+| Mesh worker frozen 20 s on c3 | Local name answers throughout; remote name withdrawn and back; `placement_poll_withheld` once | Pass |
+| networkd restart on c2 without the drop-ins | Local name answers throughout; rest as before | Pass |
+| c3 cut off from control for 40 s | Local name answers; no `host_executor_local_name_withdrawn` | Fail: withdrawn at 2.6 s |
+| c3 cut off from control for 100 s | Local name ends no later than the attachment deadline, withdrawal logged with a cause | Ended at 3.3 s with cause `read_failed`; tasks stopped at the lease expiry |
+| Executor stopped 30 s on c3 | Images kept, replacement much sooner than 30.6 s | Images kept; replacement served after 26.6 s |
+
+- Mesh worker freeze: c3's client got c3's own replica address in every
+  answer. c2's replica left the answers at 2.2 seconds and returned at
+  20.8 seconds, 0.35 seconds after SIGCONT. The gate was closed from
+  5.3 to 20.3 seconds. The member logged `placement_poll_withheld`
+  (`executing: 2`) once, at 2.7 seconds, and `mesh_unavailable` at
+  10.2 seconds. No local-name withdrawal or restore was logged.
+- networkd restart: c2's client got c2's own replica address throughout.
+  `mesh_underlay_route_missing` was logged at 0.5 seconds; c3's address
+  left c2's answers at 0.7 seconds. c2 logged `placement_poll_withheld`
+  at 13.9 seconds. `prepare` ran at 25.5 seconds and
+  `mesh_underlay_route_restored` followed 0.05 seconds later; HTTP to
+  c3's replica returned 2.1 seconds and both answers 2.8 seconds after
+  `prepare` started.
+- Control cut: an `inet` table in c3's host namespace dropped output to
+  and input from control's LAN address, 192.168.104.1, and was deleted
+  afterwards. Mesh traffic to c1's endpoint was not affected and both
+  peers stayed verified. With 40 seconds the executor logged
+  `host_executor_local_name_withdrawn` with cause `read_failed` for both
+  of c3's permits at 2.6 and 2.7 seconds, and c3's client got SERVFAIL
+  from 3.3 seconds. The member logged `lease renewal contact failed`
+  (`Tls`), the mesh worker `mesh plan fetch failed` (`could not
+  authenticate a control node with the configured trust bundle`), and
+  the gate went `expired` at 18.5 seconds, which cut HTTP to c2's
+  replica at 20.2 seconds. After the rules were removed at 40.2 seconds
+  the gate reopened at 40.8 seconds, the withdrawals were logged again
+  with cause `row_absent`, `placement_poll_withheld` was logged at 42.3
+  seconds, and `host_executor_local_name_restored` followed at 43.9
+  seconds for the client and 55.9 seconds for the replica; the replica's
+  address returned to the answers at 56.0 seconds.
+- With 100 seconds the local name ended at 3.3 seconds as before, the
+  gate expired at 15.5 seconds and queries timed out at 85.7 seconds when
+  the kernel attachment expired. The executor logged
+  `host_executor_lease_expired` for both permits at 86.6 and 87.6
+  seconds and the tasks were gone by 88.5 seconds. After the rules were
+  removed at 100.2 seconds, replacement tasks ran at 115.7 and 127.8
+  seconds.
+- Executor stopped 30 seconds: the restarted executor stopped both tasks
+  within 0.4 seconds and logged no `host_executor_namespace_removed`.
+  The replacements ran 18.6 and 26.7 seconds after the restart, HTTP
+  from c2 to the new replica returned at 26.6 seconds and the replica
+  was Ready at 41.7 seconds. Control dispatched the replacement after it
+  had observed the old task stopped. In the 155 seconds after the
+  restart, names stayed stable and no `placement_poll_withheld` was
+  logged on c3.
+- Control on c1 logged `mesh plan fetch failed` with `Store unavailable
+  (unavailable)` at 20:56:57, 20:58:12, 21:00:32, 21:01:02, 21:01:17 and
+  21:02:17 UTC, none during the executor stop.
+
 To leave and join again from a clean state, stop the host's units, then
 remove its containerd tasks and containers, the images of the
 organisation's namespace and the namespace itself, before the new
