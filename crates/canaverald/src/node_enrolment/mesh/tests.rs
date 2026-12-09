@@ -840,6 +840,8 @@ fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
         last_handshake_age_ms: None,
         direct_path_verified: direct,
         project_prefixes: vec![prefix],
+        endpoint: None,
+        underlay_route_missing: false,
     };
     let write = |gate: GateState, fresh_until: Option<(Uuid, Duration)>| {
         let report = StatusReport {
@@ -851,6 +853,7 @@ fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
                 gate,
                 peers: vec![peer(3, true), peer(4, false)],
                 kernel_deadline: Some((boot, Duration::from_secs(120))),
+                needs_operator: None,
             },
         };
         crate::private_file::write(
@@ -945,4 +948,139 @@ fn refused_plans_name_their_reason() {
     let mut closing = plan(local, 13, machine.running.challenge());
     closing.peers[0].incarnation = 10;
     assert!(reason(machine.receive(closing)).starts_with("close the gate before applying: "));
+}
+
+/// The provisioner's host routes to mesh endpoints can vanish without a
+/// route notification, for example when a network manager restart removes
+/// the uplink address. The daemon looks them up on each status refresh:
+/// a missing route marks the affected paths unverified and names a
+/// condition for the operator, once per episode with a reminder.
+#[test]
+fn a_missing_underlay_route_is_named_and_marks_its_paths_unverified() {
+    use std::{cell::RefCell, collections::BTreeMap, net::Ipv4Addr};
+    let local: SocketAddr = "198.18.124.2:51820".parse().unwrap();
+    let endpoint = |last: u8| SocketAddr::from((Ipv4Addr::new(198, 18, 124, last), 51820));
+    let peer = |node: u128, last: u8| PeerStatus {
+        node_id: Uuid::from_u128(node),
+        node_incarnation: 1,
+        overlay_address: overlay_address(Uuid::from_u128(1), Uuid::from_u128(node)),
+        revision_applied: 3,
+        last_handshake_age_ms: Some(10),
+        direct_path_verified: true,
+        project_prefixes: Vec::new(),
+        endpoint: Some(endpoint(last)),
+        underlay_route_missing: false,
+    };
+    let status = || Status {
+        condition: Condition::MeshEnforced,
+        gate: GateState::Open,
+        peers: vec![peer(3, 1), peer(4, 3)],
+        kernel_deadline: None,
+        needs_operator: None,
+    };
+    let owned = HostRoute {
+        prefix: 32,
+        protocol: OWNED_ROUTE_PROTOCOL,
+        unicast: true,
+    };
+    // The routes this namespace holds, by endpoint; absent means the
+    // lookup falls through to the default route.
+    let routes = RefCell::new(BTreeMap::<Ipv4Addr, Result<HostRoute, ()>>::new());
+    let lookup = |destination: Ipv4Addr| match routes.borrow().get(&destination) {
+        Some(Ok(route)) => Ok(Some(*route)),
+        Some(Err(())) => Err(io::Error::other("lookup failed")),
+        None => Ok(Some(HostRoute {
+            prefix: 0,
+            protocol: 16,
+            unicast: true,
+        })),
+    };
+    let start = std::time::Instant::now();
+    let mut underlay = Underlay::default();
+    let mut check = |at: Duration| {
+        let mut status = status();
+        let (_, events) = conditions(|| underlay.check(local, &mut status, lookup, start + at));
+        (status, events)
+    };
+    let flags = |status: &Status| {
+        status
+            .peers
+            .iter()
+            .map(|peer| (peer.direct_path_verified, peer.underlay_route_missing))
+            .collect::<Vec<_>>()
+    };
+    let missing = ("WARN".to_owned(), UNDERLAY_ROUTE_MISSING.to_owned());
+
+    // A namespace without the provisioned local endpoint route is not the
+    // provisioned host namespace: nothing is checked.
+    let (checked, events) = check(Duration::ZERO);
+    assert_eq!(flags(&checked), [(true, false), (true, false)]);
+    assert!(checked.needs_operator.is_none() && events.is_empty());
+
+    for last in [1, 2, 3] {
+        routes
+            .borrow_mut()
+            .insert(Ipv4Addr::new(198, 18, 124, last), Ok(owned));
+    }
+    let (checked, events) = check(Duration::from_secs(1));
+    assert_eq!(flags(&checked), [(true, false), (true, false)]);
+    assert!(checked.needs_operator.is_none() && events.is_empty());
+
+    // The uplink address flap removes one peer route.
+    routes.borrow_mut().remove(&Ipv4Addr::new(198, 18, 124, 1));
+    let (checked, events) = check(Duration::from_secs(2));
+    assert_eq!(flags(&checked), [(false, true), (true, false)]);
+    assert_eq!(
+        checked.needs_operator.as_deref(),
+        Some(UNDERLAY_ROUTE_MISSING)
+    );
+    assert_eq!(events, std::slice::from_ref(&missing));
+    let report = serde_json::to_value(&checked).unwrap();
+    assert_eq!(report["needsOperator"], UNDERLAY_ROUTE_MISSING);
+    assert_eq!(report["peers"][0]["underlayRouteMissing"], true);
+    assert!(report["peers"][1].get("underlayRouteMissing").is_none());
+    // Unchanged, it is reported again only after the reminder period.
+    let (_, events) = check(Duration::from_secs(2) + REPAIR_REMINDER - Duration::from_millis(1));
+    assert!(events.is_empty());
+    let (_, events) = check(Duration::from_secs(2) + REPAIR_REMINDER);
+    assert_eq!(events, std::slice::from_ref(&missing));
+    // Another /32 of a foreign protocol, or a failed lookup, is no
+    // provisioned route either; a changed set is reported at once.
+    routes.borrow_mut().insert(
+        Ipv4Addr::new(198, 18, 124, 1),
+        Ok(HostRoute {
+            protocol: 4,
+            ..owned
+        }),
+    );
+    routes
+        .borrow_mut()
+        .insert(Ipv4Addr::new(198, 18, 124, 3), Err(()));
+    let (checked, events) = check(Duration::from_secs(100));
+    assert_eq!(flags(&checked), [(false, true), (false, true)]);
+    assert_eq!(events, std::slice::from_ref(&missing));
+    // Losing the local endpoint route cuts every path.
+    for last in [1, 3] {
+        routes
+            .borrow_mut()
+            .insert(Ipv4Addr::new(198, 18, 124, last), Ok(owned));
+    }
+    routes.borrow_mut().remove(&Ipv4Addr::new(198, 18, 124, 2));
+    let (checked, events) = check(Duration::from_secs(101));
+    assert_eq!(flags(&checked), [(false, true), (false, true)]);
+    assert_eq!(events, std::slice::from_ref(&missing));
+
+    // Restoring the routes ends the episode.
+    routes
+        .borrow_mut()
+        .insert(Ipv4Addr::new(198, 18, 124, 2), Ok(owned));
+    let (checked, events) = check(Duration::from_secs(102));
+    assert_eq!(flags(&checked), [(true, false), (true, false)]);
+    assert!(checked.needs_operator.is_none());
+    assert_eq!(
+        events,
+        [("INFO".to_owned(), "mesh_underlay_route_restored".to_owned())]
+    );
+    let (_, events) = check(Duration::from_secs(103));
+    assert!(events.is_empty());
 }

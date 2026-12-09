@@ -160,16 +160,55 @@ owned_link() {
       length == 1 and .[0].ifalias == $owner and .[0].linkinfo.info_kind == $kind
     ' >/dev/null
 }
-verify_owned() {
+verify_links() {
   if ! namespace_exists || ! owned_link "$host_link" veth; then fail 'owned namespace or host link is missing'; fi
   for link in mesh-lan mesh-wan; do owned_link "$link" bridge -n "$namespace" || fail "foreign or missing $link"; done
   for link in g-in g-out uplink; do owned_link "$link" veth -n "$namespace" || fail "foreign or missing $link"; done
+  # A routed host executor adds its project bridges (cb) and their host
+  # ports (cv) here, each named by the hash in its own network label.
   ip -n "$namespace" -j -d link show |
-    jq -e --arg owner "$owner" 'all(.[]; . as $link |
-      $link.ifname == "lo" or ($link.ifalias == $owner and
+    jq -e --arg owner "$owner" '
+      def project_label: (.ifalias // "") | test("^canaveral-network:[0-9a-f-]{36}:[0-9a-f]{64}(:|$)");
+      def project_bridge: .linkinfo.info_kind == "bridge" and project_label and
+        ((.ifalias | split(":"))[2][:12] as $hash | .ifname == ("cb" + $hash));
+      def project_port: .linkinfo.info_kind == "veth" and project_label and
+        (.ifname | test("^cv[0-9a-f]{12}$")) and ((.master // "") | test("^cb[0-9a-f]{12}$"));
+      all(.[]; . as $link |
+      $link.ifname == "lo" or ($link | project_bridge) or ($link | project_port) or ($link.ifalias == $owner and
         (["mesh-lan", "mesh-wan", "g-in", "g-out", "uplink", "cnvwg0"] | index($link.ifname) != null) and
         ($link.ifname != "cnvwg0" or $link.linkinfo.info_kind == "wireguard")))' >/dev/null ||
     fail 'namespace contains an unowned interface'
+}
+absent_route() {
+  local found
+  found=$(ip -N -j -4 route show table main exact "$1/32") || fail 'cannot inspect host routes'
+  jq -e 'length == 0' <<<"${found:-[]}" >/dev/null
+}
+direct_hop() {
+  mesh_run ip -j -4 route get "$1" |
+    jq -er 'select(length == 1) | .[0] |
+      select(.dev != null and .dev != "lo" and .gateway == null and (.type // "unicast") == "unicast") | .dev'
+}
+# The kernel removes host routes through an uplink without a route
+# notification when the uplink loses its last IPv4 address, as when a
+# network manager restarts and renews DHCP. A rerun of prepare restores an
+# owned route from the marker, but only where its exact /32 is absent.
+restored=false
+restore_routes() {
+  local peer address hop
+  if absent_route "$endpoint"; then
+    run ip -4 route add "$endpoint/32" dev "$host_link" proto "$route_protocol" scope link
+    restored=true
+  fi
+  for peer in $peers; do
+    address=${peer%%=*}; hop=${peer#*=}
+    absent_route "$address" || continue
+    direct_hop "$hop" >/dev/null || fail "next hop $hop is not directly reachable on a host link"
+    run ip -4 route add "$address/32" via "$hop" proto "$route_protocol"
+    restored=true
+  done
+}
+verify_routes() {
   mesh_verify_ipv4_route "$endpoint" "$route_protocol" dev "$host_link" || fail 'endpoint route differs from the owned route'
   for peer in $peers; do
     mesh_verify_ipv4_route "${peer%%=*}" "$route_protocol" gateway "${peer#*=}" || fail "peer route differs for ${peer%%=*}"
@@ -179,8 +218,15 @@ verify_owned() {
 if [[ -e $marker || -L $marker ]]; then
   [[ ! -L $marker && -f $marker && $(stat -c '%u:%a' "$marker") == 0:600 ]] || fail 'unexpected ownership marker'
   [[ $(cat "$marker") == "$(manifest)" ]] || fail 'arguments differ from the owned topology'
-  verify_owned
-  if [[ $mode == prepare ]]; then describe; exit 0; fi
+  verify_links
+  if [[ $mode == prepare ]]; then
+    restore_routes
+    # A dry run only prints the routes it would restore.
+    if [[ $restored == false || $dry_run == false ]]; then verify_routes; fi
+    describe
+    exit 0
+  fi
+  verify_routes
   processes=$(ip netns pids "$namespace") || fail 'cannot inspect namespace processes'
   [[ -z $processes ]] || fail 'stop the mesh worker and any other namespace processes before teardown'
   for peer in $peers; do
@@ -231,10 +277,7 @@ check_unused "$gateway"
 for peer in $peers; do
   address=${peer%%=*}; hop=${peer#*=}
   check_unused "$address"
-  hop_device=$(mesh_run ip -j -4 route get "$hop" |
-    jq -er 'select(length == 1) | .[0] |
-      select(.dev != null and .dev != "lo" and .gateway == null and (.type // "unicast") == "unicast") | .dev') ||
-    fail "next hop $hop is not directly reachable on a host link"
+  hop_device=$(direct_hop "$hop") || fail "next hop $hop is not directly reachable on a host link"
   if [[ $dry_run == false ]]; then mesh_wait_link carrier "$hop_device"; fi
 done
 describe

@@ -316,7 +316,10 @@ remote addresses stop being answered. The enrolment daemon refreshes the
 mesh status from the worker every 500 ms, also while it waits for the
 authority, and stamps each report as usable for 1.5 s on the boot clock. A
 report without that bound, past it, from another boot, or past its kernel
-deadline counts as no path. A remote address therefore stops being answered
+deadline counts as no path. So does a peer whose host route to its mesh
+endpoint is missing in the daemon's namespace, which the daemon checks on
+every refresh; see
+[mesh route loss](../../crates/canaverald/README.md#provision-a-routed-namespace-on-each-linux-host). A remote address therefore stops being answered
 within about two seconds of the worker closing its gate, including when a
 repair closes it or a busy worker stops replying. To keep these reads cheap,
 the worker reads WireGuard handshake times for status at most every three

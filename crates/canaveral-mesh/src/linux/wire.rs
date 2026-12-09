@@ -529,6 +529,41 @@ pub fn project_bridge_route(data: &[u8]) -> io::Result<bool> {
             .is_some_and(|source| source == Ipv4Addr::from(u32::from(destination) + 1).octets()))
 }
 
+/// The route protocol Canaveral marks its own routes with: the worker's
+/// tunnel routes and the provisioner's host routes to mesh endpoints.
+pub const OWNED_ROUTE_PROTOCOL: u8 = 99;
+const FIB_MATCH: u32 = 0x2000;
+
+/// A lookup of the route the kernel would use for one IPv4 destination.
+/// With `RTM_F_FIB_MATCH` the reply describes the matched route itself,
+/// so its prefix length and protocol are those of the installed entry.
+pub fn fib_match_request(destination: Ipv4Addr) -> Vec<u8> {
+    let mut body = vec![INET as u8, 32, 0, 0, 0, 0, 0, 0];
+    body.extend_from_slice(&FIB_MATCH.to_ne_bytes());
+    attr(&mut body, 1, &destination.octets());
+    body
+}
+
+/// The matched route of a [`fib_match_request`] reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MatchedRoute {
+    pub prefix: u8,
+    pub protocol: u8,
+    pub unicast: bool,
+}
+
+pub fn matched_route(data: &[u8]) -> io::Result<MatchedRoute> {
+    let header = data.get(..12).ok_or_else(malformed)?;
+    if u16::from(header[0]) != INET || header[1] > 32 {
+        return Err(malformed());
+    }
+    Ok(MatchedRoute {
+        prefix: header[1],
+        protocol: header[5],
+        unicast: header[7] == 1,
+    })
+}
+
 pub fn overlay_route(
     data: &[u8],
     index: u32,
@@ -954,6 +989,32 @@ pub fn peers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fib_match_reads_the_matched_route() {
+        let request = fib_match_request(Ipv4Addr::new(198, 18, 124, 1));
+        assert_eq!(request[..8], [2, 32, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(u32_at(&request, 8).unwrap(), FIB_MATCH);
+        let fields = attrs(&request[12..]).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!((fields[0].0, fields[0].1), (1, &[198, 18, 124, 1][..]));
+        let mut reply = vec![2, 32, 0, 0, 254, OWNED_ROUTE_PROTOCOL, 0, 1, 0, 0, 0, 0];
+        assert_eq!(
+            matched_route(&reply).unwrap(),
+            MatchedRoute {
+                prefix: 32,
+                protocol: OWNED_ROUTE_PROTOCOL,
+                unicast: true
+            }
+        );
+        // A default route reached after the host route is gone.
+        reply[1] = 0;
+        reply[5] = 16;
+        assert_eq!(matched_route(&reply).unwrap().prefix, 0);
+        reply[0] = 10;
+        assert!(matched_route(&reply).is_err());
+        assert!(matched_route(&reply[..8]).is_err());
+    }
 
     #[test]
     fn renews_only_across_continuous_admission() {

@@ -647,6 +647,26 @@ coverage:
         tests:
           - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
   - capabilities:
+      - feature:daemon-mesh-underlay-route-check
+      - feature:mesh-host-route-fib-match
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::mesh::tests::a_missing_underlay_route_is_named_and_marks_its_paths_unverified
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::fib_match_reads_the_matched_route
+      - job: core/linux-mesh-wire
+        tests:
+          - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
+  - capabilities:
+      - feature:linux-mesh-provisioning-restores-owned-routes
+      - feature:linux-mesh-provisioning-accepts-project-links
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
+  - capabilities:
       - feature:linux-mesh-routed-host-provisioning
     checks:
       - job: core/linux-mesh-wire
