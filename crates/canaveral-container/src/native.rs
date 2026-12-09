@@ -1303,71 +1303,53 @@ impl Native {
     }
 
     async fn stop_task(&self, target: &Target<'_>, org: &str, id: &str) -> Result<(), Error> {
-        if let Some(task) = self.task(org, id).await? {
-            if task.state != 3 {
-                if !matches!(task.state, 1 | 2) || !self.task_in_cgroup(target, id, task.pid)? {
-                    return Err(Error::EngineUnavailable);
-                }
-                let graceful = if task.state == 2 {
-                    self.signal(org, id, 15, false).await?;
-                    self.wait_stopped(org, id, Duration::from_secs(2)).await?
-                } else {
-                    false
-                };
-                if !graceful {
-                    self.signal(org, id, 9, true).await?;
-                    if !self.wait_stopped(org, id, Duration::from_secs(5)).await? {
-                        return Err(Error::EngineUnavailable);
-                    }
-                }
-            } else if task.exited_at.is_none() {
-                return Err(Error::EngineUnavailable);
-            }
-            required(
-                self.rpc::<w::Empty>(org, w::TASKS, "Delete", w::Name::from(id))
-                    .await?,
-            )?;
-        }
-        if self.task(org, id).await?.is_none() && self.cgroup_empty(target, id)? {
-            Ok(())
-        } else {
-            Err(Error::EngineUnavailable)
-        }
-    }
+        use crate::stop_task::{self, Task};
 
-    async fn signal(&self, org: &str, id: &str, signal: u32, all: bool) -> Result<(), Error> {
-        let result = self
-            .rpc::<w::Empty>(
-                org,
-                w::TASKS,
-                "Kill",
-                w::Kill {
-                    container_id: id.into(),
-                    signal,
-                    all,
-                },
-            )
-            .await;
-        if result.is_err() && self.task(org, id).await?.is_none_or(|task| task.state != 3) {
-            return Err(Error::EngineUnavailable);
-        }
-        Ok(())
-    }
-
-    async fn wait_stopped(&self, org: &str, id: &str, budget: Duration) -> Result<bool, Error> {
-        let wait = async {
-            let mut poll = tokio::time::interval(Duration::from_millis(25));
-            loop {
-                poll.tick().await;
-                if required(self.task(org, id).await?)?.state == 3 {
-                    return Ok(true);
+        let inspect = async || {
+            match self.task(org, id).await {
+                Ok(None) => Ok(Task::Gone),
+                Ok(Some(task)) if task.state == 3 && task.exited_at.is_some() => Ok(Task::Exited),
+                Ok(Some(task))
+                    if matches!(task.state, 1 | 2)
+                        && self.task_in_cgroup(target, id, task.pid)? =>
+                {
+                    Ok(if task.state == 1 {
+                        Task::Created
+                    } else {
+                        Task::Running
+                    })
                 }
+                // A stale PID or a disconnected shim is transient only
+                // while independent inventory already shows an empty group.
+                _ if self.cgroup_empty(target, id)? => Ok(Task::Going),
+                Err(error) => Err(error),
+                _ => Err(Error::EngineUnavailable),
             }
         };
-        match tokio::time::timeout(budget, wait).await {
-            Ok(result) => result,
-            Err(_) => Ok(false),
-        }
+        stop_task::stop(
+            inspect,
+            async |signal, all| {
+                let _ = self
+                    .rpc::<w::Empty>(
+                        org,
+                        w::TASKS,
+                        "Kill",
+                        w::Kill {
+                            container_id: id.into(),
+                            signal,
+                            all,
+                        },
+                    )
+                    .await;
+            },
+            async || {
+                let _ = self
+                    .rpc::<w::Empty>(org, w::TASKS, "Delete", w::Name::from(id))
+                    .await;
+            },
+            || self.cgroup_empty(target, id),
+        )
+        .await
     }
 }
 

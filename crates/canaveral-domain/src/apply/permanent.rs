@@ -1573,6 +1573,7 @@ pub(super) fn prepare(
         _ => None,
     };
     let mut value = row(reader, object)?;
+    let previous_generation = value.generation;
     if matches!(
         command.mutation,
         EditPermanent { .. } | DeletePermanent { .. } | ManagePermanent { .. }
@@ -1882,6 +1883,11 @@ pub(super) fn prepare(
             return Ok(plan);
         }
         _ => return Err(StoreError::Corrupt.into()),
+    }
+    if value.generation != previous_generation {
+        value.conditions.retain(|condition| {
+            condition.reason != super::remote_service::IMAGE_RESOLUTION_UNCONFIRMED
+        });
     }
     publish(&mut plan, object, value)?;
     redact_write(&mut plan, identity);

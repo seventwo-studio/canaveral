@@ -327,7 +327,7 @@ responses carry the stored record without it.
 
 | `state` | Meaning |
 | --- | --- |
-| `pending` | Not yet decided. A host qualifies and control has not reserved it, or the slot is not control's to place now: it still holds a reservation of an older generation, its restart policy has suppressed a replacement, or it has failover protection. |
+| `pending` | Not yet decided. The current generation awaits its first confirmed image-resolution outcome, a host qualifies and control has not reserved it, or the slot is not control's to place now: it still holds a reservation of an older generation, its restart policy has suppressed a replacement, or it has failover protection. |
 | `placed` | The slot holds a reservation for the current generation on `nodeId`. |
 | `blocked` | Committed state leaves no host for the slot; `reason` says why. |
 
@@ -339,7 +339,7 @@ vocabulary:
 | `reason` | Cause |
 | --- | --- |
 | `image_source_not_allowed` | Project policy does not allow registry images. |
-| `images_unresolved` | The current generation's images are not pinned yet. |
+| `images_unresolved` | The current generation has no image pin and control has committed `registry_resolution_unconfirmed` after a failed or refused resolution. A new generation clears the failure. Project policy that disallows registry images uses `image_source_not_allowed`. |
 | `volume_unavailable` | An attached volume is not ready or is held by another writer. |
 | `no_eligible_host` | No host dedicated to the organisation, and no shared container host, exists. |
 | `tenancy_not_dedicated` | A container host is shared, not dedicated to the organisation. |
@@ -601,6 +601,22 @@ result at most every other report, which holds with at least 5 s of slack up
 to a 5 s cadence, about five executions on one host. More checked containers
 or more executions need a faster report channel. Control admits 32 placement
 requests per node in five seconds; the report loop uses at most 20.
+
+Lease heartbeats have a separate allowance of 36 requests per node in
+five seconds. A normal round against the single voter uses two requests,
+a term probe and a submission. At the four-second execution cadence,
+eight executions can each start two rounds in one window. The allowance
+also leaves two rounds for the ordinary supervisor mailbox. Endpoint reads,
+placement reports and inventory do not spend this allowance.
+
+When a client attachment commits, its first lookup for an already
+published, continuously Ready service is eligible on the next 20 ms DNS
+poll. The native fixture allows 250 ms for that first reply to cover local
+packet delivery and scheduling. A service that has just turned Ready
+still needs a fresh endpoint evidence read. Reads start on a 700 ms
+cadence, with a 2 s bound per read. An older read can still be in flight
+when readiness commits. The resolver can return SERVFAIL until it has
+current evidence.
 
 The worker shares one snapshot read across the project's executions. The
 committed address plan admits at most eight project slices on a node,
@@ -981,10 +997,12 @@ SERVFAIL and each gap in DNS polling. DNS is polled on its own thread from
 the published network view, so a project attachment renewal holding the
 network controller no longer opens such a gap.
 A third resolver runs from the server's namespace for the client's whole life
-and cleanup and logs to a file the fixture reads. Every one of its lookups
-must get a reply, never NXDOMAIN, and at most one address, and the lookups
-must continue until the client's execution is pruned. SERVFAIL is allowed,
-because the server is deliberately unready for a while after its one GET.
+and cleanup and logs to a file the fixture reads. Every lookup must yield
+the same IPv4 address or SERVFAIL. The watcher sleeps 250 ms after each
+reply. After the client's committed exit, the fixture requires observations
+no more than two watcher periods apart, through at least two seconds after
+the execution is pruned. SERVFAIL is expected while the server is
+deliberately unready after its one GET.
 The client's attach, fence and detach are member-level, so they never
 silence the server; before that change, the client's cleanup fence silenced
 the whole project for 0.85 to 2 s.

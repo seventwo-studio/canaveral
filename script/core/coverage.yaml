@@ -175,6 +175,24 @@ coverage:
           - canaveral_network::resolver::rotation::rotates_groups_independently_per_querier_and_name
           - canaveral_network::resolver::tests::large_service_answers_use_tcp_for_all_32_addresses
   - capabilities:
+      - feature:remote-placement-pending-image-resolution
+    checks:
+      - job: core/foundation
+        tests: [canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::image_resolution_pending_and_failure_follow_the_committed_generation]
+  - capabilities:
+      - feature:host-executor-reserved-renewal-request-budget
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::node_enrolment::control::tests::renewal_budget_covers_a_full_host_and_is_separate_from_reads_and_reports]
+  - capabilities:
+      - feature:container-stop-tolerates-shim-exit-race
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::stop_task::tests::fenced_task_can_disappear_while_its_shim_is_exiting
+          - canaveral_container::stop_task::tests::stop_needs_task_absence_and_an_empty_cgroup
+          - canaveral_container::stop_task::tests::stop_signals_only_tasks_that_are_still_owned
+  - capabilities:
       - feature:host-executor-committed-dns-expiry
       - feature:host-executor-durable-probe-order
       - feature:host-executor-definitive-prelaunch-refusal
@@ -364,6 +382,13 @@ coverage:
       - job: core/container-native
         tests: [canaveral_container::native::cgroup::containment_requests_kill_even_when_freeze_fails]
   - capabilities:
+      - feature:host-executor-first-dns-answer-after-attachment-commit
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::node_enrolment::executor::tests::dns_probe_waits_for_the_exact_committed_attachment]
+      - job: core/host-executor-native
+        tests: [canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end]
+  - capabilities:
       - feature:host-executor-concurrent-project-workloads
       - feature:host-executor-probed-http-200-through-project-dns
       - feature:host-executor-probe-withdrawal-without-restart
@@ -371,6 +396,7 @@ coverage:
       - feature:host-executor-watchdog-with-parked-executor
       - feature:host-executor-restart-containment-without-containerd
       - feature:host-executor-committed-client-exit-prunes
+      - feature:host-executor-project-dns-after-client-prune
       - feature:host-executor-sustained-project-dns-resolution
     checks:
       - job: core/host-executor-native

@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
+pub(super) const IMAGE_RESOLUTION_UNCONFIRMED: &str = "registry_resolution_unconfirmed";
+
 const ADMISSION_SECONDS: u64 = 5;
 const ADMISSION_NANOS: u64 = ADMISSION_SECONDS * 1_000_000_000;
 
@@ -272,9 +274,15 @@ pub(super) fn replica_steps(
     {
         return Ok(Vec::new());
     }
+    let images_pinned = pinned(reader, object, value.generation)?.is_some();
     let service_block = if !registry_allowed(reader, value.project)? {
         Some(PlacementBlockReason::ImageSourceNotAllowed)
-    } else if pinned(reader, object, value.generation)?.is_none() {
+    } else if !images_pinned
+        && value
+            .conditions
+            .iter()
+            .any(|condition| condition.reason == IMAGE_RESOLUTION_UNCONFIRMED)
+    {
         Some(PlacementBlockReason::ImagesUnresolved)
     } else {
         None
@@ -297,6 +305,7 @@ pub(super) fn replica_steps(
             }
             None => match service_block {
                 Some(reason) => RemotePlacementStep::Blocked { reason },
+                None if !images_pinned => RemotePlacementStep::Pending,
                 None => host_step(reader, object, replica, value, &nodes, clock)?,
             },
         };
@@ -672,7 +681,7 @@ pub(super) fn prepare(
                 }
                 return Ok(plan);
             }
-            let reason = "registry_resolution_unconfirmed";
+            let reason = IMAGE_RESOLUTION_UNCONFIRMED;
             if let Some(images) = images {
                 let ids: std::collections::BTreeSet<_> = spec
                     .containers

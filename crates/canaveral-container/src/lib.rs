@@ -17,6 +17,8 @@ pub mod registry;
 mod runtime;
 mod spec;
 mod stop_proof;
+#[cfg(any(target_os = "linux", test))]
+mod stop_task;
 mod unpack;
 
 #[cfg(target_os = "linux")]
