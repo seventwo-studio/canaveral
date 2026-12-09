@@ -330,7 +330,7 @@ impl BootstrapReplica {
         &self,
         directory: &Path,
         store: &SqliteStore,
-    ) -> Result<MemberState, Failure> {
+    ) -> Result<MemberState, HostEnrolmentFailure> {
         let subject = SubjectId {
             installation_id: self.authority.installation,
             node_id: self.authority.node.node_id,
@@ -338,18 +338,25 @@ impl BootstrapReplica {
         };
         let checkpoint = control_proof::current(store)
             .await
-            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+            .map_err(|_| HostEnrolmentFailure::Retry(Failure::Api(ErrorCode::Unavailable)))?;
         let key = key_from_base64(&self.provision.node_key)?;
-        if !self.is_bootstrap()
-            || !matches!(checkpoint.voter_sets.as_slice(), [sole] if sole.len() == 1 && sole.contains(&subject.node_id))
-            || checkpoint.authorities.get(&subject.node_id) != Some(&self.authority.certificate)
-            || checkpoint.leaf_pins.get(&subject.node_id) != Some(&key.subject_public_key_info())
-        {
-            return Err(local(
-                "first voter host identity does not match the checkpoint",
-            ));
-        }
+        self.check_host_checkpoint(&checkpoint, &key)?;
         MemberState::bootstrap(directory, subject, &self.provision.node_key, checkpoint).await
+    }
+
+    fn check_host_checkpoint(&self, checkpoint: &Checkpoint, key: &KeyPair) -> Result<(), Failure> {
+        let node = self.authority.node.node_id;
+        if self.is_bootstrap()
+            && matches!(checkpoint.voter_sets.as_slice(), [sole] if sole.len() == 1 && sole.contains(&node))
+            && checkpoint.authorities.get(&node) == Some(&self.authority.certificate)
+            && checkpoint.leaf_pins.get(&node) == Some(&key.subject_public_key_info())
+        {
+            Ok(())
+        } else {
+            Err(local(
+                "first voter host identity does not match the checkpoint",
+            ))
+        }
     }
 
     pub(crate) fn learner_request(
@@ -861,6 +868,44 @@ fn present(path: &Path) -> Result<bool, Failure> {
 mod tests {
     use super::*;
     use canaveral_store::replication::Transport;
+
+    #[test]
+    fn first_voter_host_requires_its_own_stable_single_voter_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let replica = BootstrapReplica::prepare(path, &path.join("store/state.sqlite3"), None)
+            .unwrap()
+            .unwrap();
+        let node = replica.authority.node.node_id;
+        let other = Uuid::new_v4();
+        let key = key_from_base64(&replica.provision.node_key).unwrap();
+        let mut checkpoint = Checkpoint {
+            installation_id: replica.authority.installation,
+            epoch: EPOCH,
+            position: Position {
+                term: 1,
+                index: 1,
+                leader: node,
+            },
+            predecessor: None,
+            voter_sets: vec![[node].into()],
+            authorities: [(node, replica.authority.certificate.clone())].into(),
+            endpoints: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            leaf_pins: [(node, key.subject_public_key_info())].into(),
+            final_disposition: None,
+            alternate_leaf_pins: BTreeMap::new(),
+        };
+        assert!(replica.check_host_checkpoint(&checkpoint, &key).is_ok());
+        for sets in [
+            vec![[other].into()],
+            vec![[node, other].into()],
+            vec![[node].into(), [node].into()],
+        ] {
+            checkpoint.voter_sets = sets;
+            assert!(replica.check_host_checkpoint(&checkpoint, &key).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn ca_cleanup_waits_for_applied_trust_to_release_the_local_issuer() {

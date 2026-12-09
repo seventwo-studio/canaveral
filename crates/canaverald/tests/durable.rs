@@ -908,6 +908,15 @@ async fn first_voter_enrols_as_host_and_reopens_with_ordinary_renewal() {
     assert_eq!(renewed["checkpoint"], first["checkpoint"]);
     assert!(renewed["private_key"].is_string() && renewed["private_key"] == first["private_key"]);
     restarted.stop("-TERM").await;
+
+    std::fs::write(&enrolment, b"{").unwrap();
+    let control_only = Daemon::from_child(start().spawn().unwrap()).await;
+    let node = marker["nodeId"].as_str().unwrap();
+    let shown = control_only.cli(&work, &["node", "show", node]).await;
+    assert_eq!(shown["id"], node);
+    assert_eq!(shown["cluster"]["roles"]["control"], true);
+    assert_eq!(std::fs::read(&enrolment).unwrap(), b"{");
+    control_only.stop("-TERM").await;
 }
 
 #[tokio::test]

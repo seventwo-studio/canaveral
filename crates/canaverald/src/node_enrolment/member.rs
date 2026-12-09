@@ -107,21 +107,36 @@ impl MemberState {
         subject: SubjectId,
         private_key: &str,
         checkpoint: Checkpoint,
-    ) -> Result<Self, Failure> {
+    ) -> Result<Self, HostEnrolmentFailure> {
         let key = key_from_base64(private_key)?;
         if let Some(state) = Self::read(directory)? {
             let (enrolled, saved_key) = state.local_identity()?;
             if enrolled != subject || public_key(&saved_key) != public_key(&key) {
-                return Err(local("member enrolment does not match the first voter"));
+                return Err(local("member enrolment does not match the first voter").into());
             }
             return Ok(state);
         }
 
         let (endpoints, authorities) = checkpoint.enrolment_material();
-        let (certificate, trust) = reanchor(&endpoints, &authorities, &key, subject).await?;
+        if endpoints.is_empty() {
+            return Err(local("first voter has no committed enrolment endpoint").into());
+        }
+        let (certificate, trust) = reanchor(&endpoints, &authorities, &key, subject)
+            .await
+            .map_err(|error| match error {
+                Failure::Network
+                | Failure::Api(
+                    ErrorCode::RateLimited
+                    | ErrorCode::Unavailable
+                    | ErrorCode::EnrolmentUnavailable,
+                ) => HostEnrolmentFailure::Retry(error),
+                _ => HostEnrolmentFailure::Stop(error),
+            })?;
         let certificate = certificate.ok_or_else(crypto_error)?;
         if trust.checkpoint.as_ref() != Some(&checkpoint) {
-            return Err(local("first voter enrolment checkpoint changed"));
+            return Err(HostEnrolmentFailure::Retry(local(
+                "first voter enrolment checkpoint changed",
+            )));
         }
         let mut state = Self {
             installation_id: subject.installation_id,
@@ -1439,6 +1454,71 @@ pub(super) async fn recover_fixture(
 mod tests {
     use super::*;
     use canaverald::control_renewal::SupervisorHeartbeat;
+
+    #[tokio::test]
+    async fn bootstrap_refuses_a_saved_member_from_a_different_incarnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key().unwrap();
+        let private_key = STANDARD.encode(key.serialize_der());
+        let subject = SubjectId {
+            installation_id: Uuid::from_u128(1),
+            node_id: Uuid::from_u128(2),
+            incarnation: 2,
+        };
+        let old = SubjectId {
+            incarnation: 1,
+            ..subject
+        };
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = vec![rcgen::SanType::URI(old.uri().try_into().unwrap())];
+        let leaf = params.self_signed(&key).unwrap();
+        let checkpoint = Checkpoint {
+            installation_id: subject.installation_id,
+            epoch: EPOCH,
+            position: Position {
+                term: 1,
+                index: 1,
+                leader: subject.node_id,
+            },
+            predecessor: None,
+            voter_sets: vec![[subject.node_id].into()],
+            authorities: Default::default(),
+            endpoints: Default::default(),
+            peers: Default::default(),
+            leaf_pins: Default::default(),
+            final_disposition: None,
+            alternate_leaf_pins: Default::default(),
+        };
+        MemberState {
+            installation_id: old.installation_id,
+            node_id: old.node_id,
+            endpoints: vec![],
+            authorities: vec![],
+            bundle_revision: 0,
+            checkpoint: Some(checkpoint.clone()),
+            private_key: private_key.clone(),
+            pending_mesh_key: None,
+            phase: Phase::Active {
+                certificate: Issued {
+                    subject: old,
+                    certificate: STANDARD.encode(leaf.der()),
+                },
+            },
+        }
+        .write(dir.path(), false)
+        .unwrap();
+        assert!(
+            MemberState::bootstrap(dir.path(), old, &private_key, checkpoint.clone())
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            MemberState::bootstrap(dir.path(), subject, &private_key, checkpoint).await,
+            Err(HostEnrolmentFailure::Stop(Failure::Local(
+                "member enrolment does not match the first voter"
+            )))
+        ));
+    }
 
     #[tokio::test]
     async fn heartbeat_worker_retries_at_five_seconds_with_the_original_request() {

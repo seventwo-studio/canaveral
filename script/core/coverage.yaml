@@ -4054,9 +4054,18 @@ coverage:
         tests:
           - durable::first_voter_enrols_as_host_and_reopens_with_ordinary_renewal
           - canaverald-bin::node_enrolment::mesh::self_probe_requires_an_open_gate_on_the_current_boot
+          - canaverald-bin::node_enrolment::mesh::mesh_fetch_answers_both_probes_before_the_plan_arrives
+          - canaverald-bin::config::bootstrap_host_enrolment_backs_off_until_success_or_terminal_failure
+          - canaverald-bin::node_enrolment::member::tests::bootstrap_refuses_a_saved_member_from_a_different_incarnation
+          - canaverald-bin::node_enrolment::control::replica::tests::first_voter_host_requires_its_own_stable_single_voter_checkpoint
           - canaverald-bin::node_enrolment::control::renewal_tests::same_node_poll_requires_the_server_s_local_mesh_gate
           - canaverald-bin::node_enrolment::control::replica::tests::learner_reinstalls_seed_pins_on_restart_before_catch_up
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::controller_can_host_only_with_fresh_admission_and_normal_eligibility
+  - capabilities:
+      - feature:mesh-live-kernel-grant-readback
+    checks:
+      - job: core/mesh-control
+        tests: [canaveral_mesh::live_gate_readback_refuses_closed_expired_or_changed_kernel_state]
       - job: core/linux-mesh-wire
         tests: [mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire]
   - capabilities:
@@ -5521,7 +5530,7 @@ coverage:
 
 unhosted:
   - capability: bootstrap-host-native-dual-role-lifecycle
-    reason: Requires a single Linux voter with the real mesh worker and container executor to rehearse complete daemon and supervisor process restarts and control loss during a running workload.
+    reason: Requires a single Linux voter to prove self-admission with the real Linux clock and mesh worker kernel gate, then rehearse complete daemon and supervisor process restarts and control loss during a running workload.
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
   - capability: vm-native-firmware-tap-cgroup

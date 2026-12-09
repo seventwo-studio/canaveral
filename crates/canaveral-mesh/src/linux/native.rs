@@ -121,11 +121,17 @@ impl<S: RevisionStore> Mesh<LinuxAdapter, LinuxClock, S> {
         let gate = &self.adapter.gate;
         gate.verify().is_ok()
             && gate.state().is_ok_and(|state| {
-                state.stamp == self.enforced()
-                    && state.epoch == grant.epoch
-                    && state.required == grant.required_revision
-                    && u128::from(state.deadline) == grant.deadline.as_nanos()
-                    && crate::admits(self.clock.now(), state.stamp, Some(grant))
+                crate::live_gate_readback(
+                    self.clock.now(),
+                    self.enforced(),
+                    grant,
+                    state.stamp,
+                    Gate {
+                        deadline: Tick::from_nanos(state.deadline),
+                        epoch: state.epoch,
+                        required_revision: state.required,
+                    },
+                )
             })
     }
 }

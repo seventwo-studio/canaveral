@@ -238,9 +238,26 @@ fn controller_can_host_only_with_fresh_admission_and_normal_eligibility() {
         ));
     };
     blocked(&tx);
-    attest(&mut tx, CONTROL);
-
     let original = fixture_node(&tx, CONTROL);
+    let mut without_mesh = original.clone();
+    without_mesh.cluster.identity.endpoints.clear();
+    put_node(&mut tx, without_mesh);
+    let expires_at = maintenance::clock(&tx).unwrap().at + 5;
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::AttestMesh {
+                node: CONTROL,
+                identity_revision: original.cluster.identity.revision,
+                expires_at,
+                observed: SAMPLE,
+            },
+        ),
+        Applied::Rejected(ErrorCode::InvalidRequest)
+    );
+    put_node(&mut tx, original.clone());
+    attest(&mut tx, CONTROL);
     for deny in [
         |node: &mut Node| node.cluster.tenancy = NodeTenancy::Shared,
         |node: &mut Node| {

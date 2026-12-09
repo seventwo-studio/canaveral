@@ -557,7 +557,47 @@ pub(crate) struct MemberMesh {
 }
 
 pub(super) fn probe_channel() -> (Probe, tokio::sync::mpsc::Receiver<ProbeRequest>) {
-    tokio::sync::mpsc::channel(1)
+    // Allow the placement client and listener to queue one probe each.
+    tokio::sync::mpsc::channel(2)
+}
+
+async fn next_probe(
+    probes: &mut Option<tokio::sync::mpsc::Receiver<ProbeRequest>>,
+) -> Option<ProbeRequest> {
+    match probes {
+        Some(probes) => probes.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn fetch_while_probing<T>(
+    probes: &mut Option<tokio::sync::mpsc::Receiver<ProbeRequest>>,
+    fetch: impl std::future::Future<Output = T>,
+    mut answer: impl AsyncFnMut(ProbeRequest) -> Result<(), Failure>,
+) -> Result<T, Failure> {
+    tokio::pin!(fetch);
+    loop {
+        tokio::select! {
+            result = &mut fetch => return Ok(result),
+            request = next_probe(probes) => match request {
+                Some(request) => answer(request).await?,
+                None => *probes = None,
+            },
+        }
+    }
+}
+
+async fn answer_probe(
+    lane: &mut worker::Client,
+    subject: SubjectId,
+    (controller, reply): ProbeRequest,
+) -> Result<(), Failure> {
+    if !reply.is_closed() {
+        // A failed RPC invalidates this stream. Let drive reopen it.
+        let remaining = lane.status().await?.grant_remaining(subject, controller);
+        let _ = reply.send(remaining);
+    }
+    Ok(())
 }
 
 pub(super) async fn probe_grant(probe: &Probe, controller: Uuid) -> Option<u64> {
@@ -647,6 +687,30 @@ fn self_probe_requires_an_open_gate_on_the_current_boot() {
     );
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn mesh_fetch_answers_both_probes_before_the_plan_arrives() {
+    let controller = Uuid::from_u128(2);
+    let (probe, receiver) = probe_channel();
+    let mut probes = Some(receiver);
+    let (release, plan) = tokio::sync::oneshot::channel();
+    let fetch = fetch_while_probing(&mut probes, plan, async |(node, reply)| {
+        assert_eq!(node, controller);
+        reply.send(Some(15_000)).unwrap();
+        Ok(())
+    });
+    let requests = async {
+        let (client, listener) = tokio::join!(
+            probe_grant(&probe, controller),
+            probe_grant(&probe, controller)
+        );
+        assert_eq!((client, listener), (Some(15_000), Some(15_000)));
+        release.send(42).unwrap();
+    };
+    let (result, ()) = tokio::join!(fetch, requests);
+    assert_eq!(result.unwrap().unwrap(), 42);
+}
+
 pub(super) async fn drive<F, Fut>(
     config: Config,
     directory: &Path,
@@ -678,18 +742,15 @@ pub(super) async fn drive<F, Fut>(
     loop {
         tokio::select! {
             _ = interval.tick() => {}
-            request = async {
-                match &mut probes {
-                    Some(probes) => probes.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some((controller, reply)) = request {
-                    let remain = match &mut client {
-                        Some(client) => client.status().await.ok().and_then(|status| status.grant_remaining(subject, controller)),
-                        None => None,
-                    };
-                    let _ = reply.send(remain);
+            request = next_probe(&mut probes) => {
+                if let Some(request) = request {
+                    if let Some(lane) = &mut client {
+                        if answer_probe(lane, subject, request).await.is_err() {
+                            client = None;
+                        }
+                    } else {
+                        let _ = request.1.send(None);
+                    }
                 } else {
                     probes = None;
                 }
@@ -711,7 +772,12 @@ pub(super) async fn drive<F, Fut>(
                 floor: turn.floor,
                 applied: turn.applied,
             };
-            let result = tokio::time::timeout(CONTACT_INTERVAL, fetch(request)).await;
+            let result = fetch_while_probing(
+                &mut probes,
+                tokio::time::timeout(CONTACT_INTERVAL, fetch(request)),
+                async |request| answer_probe(lane, subject, request).await,
+            )
+            .await?;
             let fetch_error = match &result {
                 Ok(Ok(_)) => None,
                 Ok(Err(error)) => Some(error.to_string()),

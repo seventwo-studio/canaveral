@@ -457,6 +457,12 @@ container leases. Restarting `serve` reuses the enrolled identity.
 If control remains down, the independent supervisor and cgroup watchdog
 contain the workloads by their existing deadlines.
 
+The daemon retries transient enrolment failures and logs
+`bootstrap_host_enrolment_retry`. If it logs
+`bootstrap_host_enrolment_stopped` or `bootstrap_host_role_stopped`,
+control continues serving and local placement stops. Correct the reported
+host problem before restarting the daemon.
+
 | Configuration | Requirement | Condition |
 | --- | --- | --- |
 | `organisation` and the node's committed tenancy | Match the dedicated organisation | `host_executor_organisation_mismatch` or `host_executor_shared_container_host` |
