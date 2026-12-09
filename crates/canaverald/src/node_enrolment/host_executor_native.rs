@@ -1241,7 +1241,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         .resource
         .conditions
         .iter()
-        .any(|entry| entry.reason == PermanentHold::Start.reason()));
+        .any(|entry| PermanentHold::is_start_reason(&entry.reason)));
     let queue_path = local.path().join("queue");
     let permit = progress.work.permit.id;
     tokio::time::timeout(DEADLINE, async {

@@ -94,25 +94,7 @@ impl RoutedNamespace {
         if present {
             rules.push_str(&format!("delete table inet {GUARD}\n"));
         }
-        rules.push_str(&format!(
-            "table inet {GUARD} {{
-  comment \"{owner}\"
-  chain host_input {{
-    type filter hook input priority -110; policy accept;
-    iifname \"{mesh}\" ip saddr 10.128.0.0/12 drop
-  }}
-  chain host_output {{
-    type filter hook output priority -110; policy accept;
-    oifname \"{mesh}\" ip daddr 10.128.0.0/12 drop
-  }}
-  chain boundary {{
-    type filter hook forward priority -110; policy accept;
-    iifname \"{mesh}\" ip saddr 10.128.0.0/12 ip daddr != 10.128.0.0/12 drop
-    iifname \"{mesh}\" ip saddr 10.128.0.0/12 oifname != \"cb*\" drop
-    oifname \"{mesh}\" ip daddr 10.128.0.0/12 iifname != \"cb*\" drop
-  }}
-}}\n"
-        ));
+        rules.push_str(&crate::policy::boundary_table(GUARD, &owner, mesh));
         engine.nft(&["-f", "-"], Some(rules.as_bytes()))?;
         let read_back = engine.nft(&["-j", "list", "table", "inet", GUARD], None)?;
         let json: serde_json::Value =

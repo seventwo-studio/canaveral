@@ -301,7 +301,6 @@ mod tests {
     /// The projection reserved with a floor is what repair reinstalls, so it
     /// can never change under the same floor, and a repair intent is only
     /// valid for a confirmed floor.
-    #[cfg(not(windows))]
     #[test]
     fn projection_is_fixed_per_floor_and_repair_needs_a_confirmed_floor() {
         let directory = tempfile::tempdir().unwrap();

@@ -697,6 +697,42 @@ coverage:
         tests:
           - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
   - capabilities:
+      - feature:service-status-drops-refusals-of-retired-permits
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_service_shows_only_the_newest_refusal_and_none_once_a_later_permit_reports
+  - capabilities:
+      - feature:remote-start-hold-names-launch-or-supervision-loss
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_remote_start_hold_names_its_history_and_replaces_the_generic_reason
+  - capabilities:
+      - feature:host-executor-retires-an-emptied-namespace
+      - container-operation:Runtime.retire_empty_namespace
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::a_retained_namespace_is_named_once_and_retried_after_a_pause
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::an_emptied_namespace_is_retired_only_after_the_last_destroy
+  - capabilities:
+      - cli:host-executor-clear-namespace
+      - feature:host-executor-operator-clears-a-foreign-namespace
+      - container-operation:Runtime.clear_foreign_namespace
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::tests::subcommand_inventory
+          - canaverald-bin::node_enrolment::executor::tests::a_namespace_clear_needs_the_stopped_executor_and_names_each_refusal
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::an_operator_clears_only_an_empty_namespace_another_journal_labelled
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
       - feature:host-executor-names-a-foreign-namespace
       - container-operation:Runtime.namespace_claim
     checks:
@@ -5423,6 +5459,13 @@ coverage:
     checks:
       - job: core/project-network
         tests: [canaveral_network::policy::tests::mesh_rules_bind_both_directions_to_the_project_and_local_slice]
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
+  - capabilities:
+      - feature:project-network-peers-keep-no-flow-state
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::mesh_path_rules_keep_no_connection_state_or_address_rewrite]
       - job: core/project-network-native
         tests: [project_network_native::two_host_project_packets]
   - capabilities:

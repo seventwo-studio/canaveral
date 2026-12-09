@@ -130,6 +130,29 @@ impl Engine for Fake {
         })
     }
 
+    fn remove_namespace(
+        &mut self,
+        root: Uuid,
+        _: Id,
+    ) -> Result<Result<usize, ClearRefusal>, Error> {
+        let mut fixture = self.0.lock().unwrap();
+        if fixture.unavailable {
+            return Err(Error::EngineUnavailable);
+        }
+        match fixture.namespace {
+            None => return Ok(Err(ClearRefusal::Absent)),
+            Some(label) if label != root => return Ok(Err(ClearRefusal::OtherLabel(Some(label)))),
+            Some(_) => {}
+        }
+        if !fixture.objects.is_empty() {
+            return Ok(Err(ClearRefusal::Present(
+                fixture.objects.keys().cloned().collect(),
+            )));
+        }
+        fixture.namespace = None;
+        Ok(Ok(0))
+    }
+
     fn prune(&mut self, _: Uuid, _: Execution, _: &ImageDigest) -> Result<(), Error> {
         if self.0.lock().unwrap().prune_unavailable {
             Err(Error::EngineUnavailable)
@@ -1753,4 +1776,107 @@ fn a_namespace_left_by_another_journal_is_named_and_refuses_create() {
         NamespaceClaim::OtherJournal(previous.root)
     );
     assert_eq!(fake.0.lock().unwrap().calls.len(), EFFECTS.len());
+}
+
+#[test]
+fn an_operator_clears_only_an_empty_namespace_another_journal_labelled() {
+    let (_dir, fake, mut previous) = fixture();
+    advance(&mut previous, EFFECTS.len());
+    let rejoined = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(rejoined.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut driver = reopen(&rejoined, &fake);
+    let live = driver.root;
+    assert_eq!(
+        driver.clear_foreign_namespace(live).unwrap(),
+        Err(ClearRefusal::LiveJournal)
+    );
+    assert_eq!(
+        driver.clear_foreign_namespace(Uuid::from_u128(99)).unwrap(),
+        Err(ClearRefusal::OtherLabel(Some(previous.root)))
+    );
+    // Anything left in the namespace refuses the clear and survives it.
+    let stray = Object {
+        root: previous.root,
+        owner: req(1).execution,
+        stamp: Uuid::nil(),
+        state: EngineMember::Stopped,
+    };
+    fake.0.lock().unwrap().objects.insert("stray".into(), stray);
+    assert_eq!(
+        driver.clear_foreign_namespace(previous.root).unwrap(),
+        Err(ClearRefusal::Present(vec!["stray".into()]))
+    );
+    assert_eq!(fake.0.lock().unwrap().namespace, Some(previous.root));
+    fake.0.lock().unwrap().objects.clear();
+    assert_eq!(
+        driver.clear_foreign_namespace(previous.root).unwrap(),
+        Ok(0)
+    );
+    assert_eq!(
+        driver.namespace_claim(req(1).execution).unwrap(),
+        NamespaceClaim::Absent
+    );
+    assert_eq!(
+        driver.clear_foreign_namespace(previous.root).unwrap(),
+        Err(ClearRefusal::Absent)
+    );
+    // The re-joined host now creates in a namespace of its own.
+    assert_eq!(
+        run(&mut driver, Effect::Create, req(1)).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    assert_eq!(
+        driver.namespace_claim(req(1).execution).unwrap(),
+        NamespaceClaim::ThisJournal
+    );
+}
+
+#[test]
+fn an_emptied_namespace_is_retired_only_after_the_last_destroy() {
+    let (dir, fake, mut driver) = fixture();
+    assert_eq!(driver.retire_empty_namespace().unwrap(), None);
+    advance(&mut driver, 1);
+    assert_eq!(
+        driver.retire_empty_namespace().unwrap(),
+        Some(Err(ClearRefusal::ReplicasRemain))
+    );
+    assert_eq!(fake.0.lock().unwrap().namespace, Some(driver.root));
+    for (index, effect) in EFFECTS.into_iter().enumerate().skip(1) {
+        assert_eq!(
+            run(&mut driver, effect, req(1 + index as u64)).unwrap(),
+            Outcome::Applied(effect)
+        );
+    }
+    // A stray object keeps the namespace and its owner for a later retry.
+    let stray = Object {
+        root: driver.root,
+        owner: req(1).execution,
+        stamp: Uuid::nil(),
+        state: EngineMember::Stopped,
+    };
+    fake.0.lock().unwrap().objects.insert("stray".into(), stray);
+    assert_eq!(
+        driver.retire_empty_namespace().unwrap(),
+        Some(Err(ClearRefusal::Present(vec!["stray".into()])))
+    );
+    fake.0.lock().unwrap().objects.clear();
+    fake.0.lock().unwrap().unavailable = true;
+    assert!(driver.retire_empty_namespace().is_err());
+    fake.0.lock().unwrap().unavailable = false;
+    assert_eq!(driver.state.namespace_owner, Some(req(1).execution));
+    assert_eq!(driver.retire_empty_namespace().unwrap(), Some(Ok(0)));
+    assert_eq!(fake.0.lock().unwrap().namespace, None);
+    drop(driver);
+    // The forgotten owner is durable, and the next execution founds a new one.
+    let mut driver = reopen(&dir, &fake);
+    assert_eq!(driver.state.namespace_owner, None);
+    assert_eq!(driver.retire_empty_namespace().unwrap(), None);
+    let mut next = req(EFFECTS.len() as u64 + 1);
+    next.execution.workload = Id::try_from(Uuid::from_u128(77)).unwrap();
+    assert_eq!(
+        run(&mut driver, Effect::Create, next).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    assert_eq!(driver.state.namespace_owner, Some(next.execution));
+    assert_eq!(fake.0.lock().unwrap().namespace, Some(driver.root));
 }

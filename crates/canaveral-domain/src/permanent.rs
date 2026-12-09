@@ -588,6 +588,25 @@ impl PermanentHold {
             Self::Observe => "execution_observation_indeterminate",
         }
     }
+
+    /// A remote start hold whose host accepted the launch but never
+    /// confirmed a start.
+    pub const LAUNCH_UNCONFIRMED: &'static str = "execution_launch_unconfirmed";
+    /// A remote start hold whose host reported a start and then stopped
+    /// confirming that it still supervises the replica.
+    pub const SUPERVISION_LOST: &'static str = "execution_supervision_lost";
+
+    /// Whether a condition reason names a start hold. Remote start holds
+    /// stored before the two remote reasons existed carry the generic start
+    /// reason, which a local start hold still uses.
+    pub fn is_start_reason(reason: &str) -> bool {
+        [
+            Self::Start.reason(),
+            Self::LAUNCH_UNCONFIRMED,
+            Self::SUPERVISION_LOST,
+        ]
+        .contains(&reason)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

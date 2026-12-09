@@ -91,6 +91,17 @@ verified bridges. Before releasing an address or subnet, the adapter checks all
 four IPv4 tuple addresses in the conntrack listing. It deletes matching flows
 with exact address filters in batches of at most 16. A fresh listing must
 show zero matches before reuse.
+A peer does not drain flows when a remote address or slice is withdrawn.
+Every rule on the mesh path, the slice's mesh lines and the namespace's
+`cnv_project_boundary` table, matches addresses and interfaces only: none
+reads conntrack state and none rewrites an address. A leftover peer entry
+therefore neither admits nor redirects a packet, and it expires on its
+normal timeout. The withdrawn address loses its path at the peer's
+WireGuard allowed IPs and routes, and its owning host drains its own flows
+before any reuse. Control never reuses a released slice, and an address
+reused within a slice stays in the same project. A NAT or connection-state
+rule on the mesh path would need a peer drain too. A policy test fails on
+any such rule, so that change cannot land unnoticed.
 
 | Traffic | Decision |
 | --- | --- |

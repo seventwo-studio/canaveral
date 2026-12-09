@@ -255,6 +255,122 @@ impl Engine for Native {
         })
     }
 
+    fn remove_namespace(
+        &mut self,
+        root: uuid::Uuid,
+        organisation: crate::Id,
+    ) -> Result<Result<usize, crate::ClearRefusal>, Error> {
+        use crate::ClearRefusal::*;
+        self.executor.block_on(async {
+            self.check_version().await?;
+            let org = crate::spec::organisation_namespace(organisation);
+            let Some(namespace) = self.namespace(&org).await? else {
+                return Ok(Err(Absent));
+            };
+            let label = namespace
+                .labels
+                .get(ROOT)
+                .and_then(|label| label.parse::<uuid::Uuid>().ok());
+            if label != Some(root)
+                || namespace.labels.get("canaveral.organisation")
+                    != Some(&uuid::Uuid::from(organisation).to_string())
+            {
+                return Ok(Err(OtherLabel(label)));
+            }
+            // Committed layers belong to the images and go with them. Every
+            // other object blocks removal, and nothing is deleted then.
+            let mut present = Vec::new();
+            let containers = required(
+                self.rpc::<w::Containers>(&org, w::CONTAINERS, "List", w::Empty {})
+                    .await?,
+            )?;
+            present.extend(
+                containers
+                    .containers
+                    .into_iter()
+                    .map(|container| format!("container {}", container.id)),
+            );
+            let tasks = required(
+                self.rpc::<w::Tasks>(&org, w::TASKS, "List", w::Empty {})
+                    .await?,
+            )?;
+            present.extend(
+                tasks
+                    .tasks
+                    .into_iter()
+                    .map(|task| format!("task {}", task.id)),
+            );
+            let snapshots = required(
+                self.socket()?
+                    .invoke_stream::<w::SnapshotList>(
+                        &org,
+                        w::SNAPSHOTS,
+                        "List",
+                        w::Name::from(SNAPSHOTTER),
+                    )
+                    .await?,
+            )?;
+            present.extend(
+                snapshots
+                    .into_iter()
+                    .flat_map(|batch| batch.infos)
+                    .filter(|snapshot| snapshot.kind != 3)
+                    .map(|snapshot| format!("snapshot {}", snapshot.name)),
+            );
+            let leases = required(
+                self.rpc::<w::Leases>(&org, w::LEASES, "List", w::Empty {})
+                    .await?,
+            )?;
+            present.extend(
+                leases
+                    .leases
+                    .into_iter()
+                    .map(|lease| format!("lease {}", lease.id)),
+            );
+            let images = required(
+                self.rpc::<w::Images>(&org, w::IMAGES, "List", w::Empty {})
+                    .await?,
+            )?;
+            let (owned, other): (Vec<_>, Vec<_>) = images
+                .images
+                .into_iter()
+                .partition(|image| image.labels.get(ROOT) == Some(&root.to_string()));
+            present.extend(
+                other
+                    .into_iter()
+                    .map(|image| format!("image {}", image.name)),
+            );
+            if !present.is_empty() {
+                present.sort();
+                return Ok(Err(Present(present)));
+            }
+            let removed = owned.len();
+            for image in owned {
+                required(
+                    self.rpc::<w::Empty>(
+                        &org,
+                        w::IMAGES,
+                        "Delete",
+                        w::DeleteImage {
+                            name: image.name,
+                            sync: true,
+                            target: image.target,
+                        },
+                    )
+                    .await?,
+                )?;
+            }
+            required(
+                self.rpc::<w::Empty>(&org, w::NAMESPACES, "Delete", w::Name::from(org.as_str()))
+                    .await?,
+            )?;
+            if self.namespace(&org).await?.is_some() {
+                return Err(Error::EngineUnavailable);
+            }
+            Ok(Ok(removed))
+        })
+    }
+
     fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error> {
         self.executor.block_on(async {
             use std::io::ErrorKind;

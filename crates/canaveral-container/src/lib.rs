@@ -112,6 +112,24 @@ pub enum NamespaceClaim {
     Unlabelled,
 }
 
+/// Why a namespace was not removed. Nothing is deleted when any applies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClearRefusal {
+    /// The named journal is the one this runtime has open; clearing it
+    /// would remove live state.
+    LiveJournal,
+    /// The organisation has no container namespace.
+    Absent,
+    /// The namespace names another journal, or none.
+    OtherLabel(Option<uuid::Uuid>),
+    /// Objects remain that removal must not touch: containers, tasks,
+    /// active snapshots, leases, or images the named journal did not label.
+    Present(Vec<String>),
+    /// This journal still accounts for a replica that is not destroyed, or
+    /// for an operation that is still pending.
+    ReplicasRemain,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Refusal {
     InvalidSpec,
