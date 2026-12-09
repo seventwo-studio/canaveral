@@ -131,15 +131,20 @@ pub(super) async fn reply(
                 return Err(crypto_error());
             };
             let wrapping_key = private_file::hostname_wrapping_key(services.wrapping_key_file)
-                .map_err(Failure::Api)?;
+                .map_err(|code| {
+                    tracing::debug!(
+                        condition = "hostname_wrapping_key_unavailable",
+                        issue = "missing",
+                        "managed certificate delivery refused"
+                    );
+                    Failure::Api(code)
+                })?;
+            let wrapping_key = wrapping_key.check(store.as_ref()).await.map_err(|error| {
+                tracing::debug!(condition = "hostname_wrapping_key_unavailable", %error, "managed certificate delivery refused");
+                Failure::Api(ErrorCode::HostnameWrappingKeyUnavailable)
+            })?;
             let private_key = wrapping_key
-                .open_certificate(
-                    cluster.installation_id,
-                    listener.route,
-                    &hostname,
-                    listener.generation,
-                    &material,
-                )
+                .open_certificate(listener.route, &hostname, listener.generation, &material)
                 .map_err(|_| Failure::Api(ErrorCode::HostnameWrappingKeyUnavailable))?;
             if !store.ephemeral_clock_available().await.unwrap_or(false) {
                 return Err(Failure::Api(ErrorCode::ServiceClockUnavailable));

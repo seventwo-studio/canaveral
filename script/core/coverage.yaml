@@ -16,12 +16,16 @@ coverage:
           - canaverald-bin::cli::ingress_client::tests::hostname_client_uses_only_public_http_resources
   - capabilities:
       - feature:ingress-certificate-key-custody
+      - command:CheckHostnameWrappingKey
       - command:UpdateHostnameAcmeAccount
       - error:hostname_wrapping_key_unavailable
     checks:
       - job: core/foundation
         tests:
           - canaverald::acme::custody::tests::wrapping_binds_the_installation_account_or_exact_certificate_record
+          - canaverald::acme::worker::tests::worker_reports_wrapping_key_issues_and_refuses_mismatched_custody
+          - canaverald::acme::worker::tests::worker_cannot_initialise_a_check_tag_over_an_unopenable_legacy_account
+          - http::hostname_cases::hostname_claim_verifies_replays_hides_and_withdraws_via_http
           - canaveral_domain::apply::hostname::keys::tests::account_registration_preserves_the_committed_key_across_retries
           - canaveral_domain::apply::hostname::order::tests::certificate_delivery_requires_current_identity_grant_and_certificate
           - command_roundtrip::command_roundtrip

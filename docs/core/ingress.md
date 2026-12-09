@@ -306,6 +306,8 @@ gate immediately before asking the authority to validate. If acknowledgements
 are still missing at the 60-second committed deadline, the order records
 `challenge_timed_out` and the normal retry time. Withdrawal, fencing or loss of
 eligibility stops new grants. Finalisation or failure removes the challenge.
+An advertised node that stays offline blocks validation and renewal until the
+hostname is withdrawn and re-claimed with a reachable set of nodes.
 
 Part C connects the responder to the port-80 listener. A node must have
 installed the response on every projected address before acknowledging it
@@ -328,10 +330,14 @@ is `hostname-wrapping-key`. Override the path with
 `--acme-wrapping-key-file`, `CANAVERAL_CORE_ACME_WRAPPING_KEY_FILE`, or
 `acme_wrapping_key_file` in the daemon configuration. Back it up separately
 from Raft snapshots and supply it when restoring or replacing a control node.
-Remove the local copy when decommissioning a control node. A missing,
-unreadable or incorrect key causes `hostname_wrapping_key_unavailable` on
-certificate delivery. Recovery uses the backed-up key. Replacing the wrapping
-key requires re-encryption of existing records.
+Remove the local copy when decommissioning a control node. The first enabled
+leader commits a write-once HMAC check tag before using the key. An installation
+with existing sealed accounts first checks that the key can open those accounts.
+A missing, unreadable or incorrect key causes
+`hostname_wrapping_key_unavailable` for orders and certificate delivery.
+Hostname status reports the leader's issue as `missing` or `mismatch`.
+Recovery uses the backed-up key. Rotating the wrapping key requires an offline
+migration to re-encrypt existing records and establish a new check tag.
 
 The control leader seals the ACME account key before registering it. Account
 records are scoped to the installation and the production or staging
@@ -348,7 +354,8 @@ mutually authenticated ingress channel. Control checks the node identity
 revision, advertised membership, serving grant, fencing and certificate
 lifetime before decrypting. The response carries the public chain and private
 key for that recipient only. Part C uses the fetch with its serving projection
-and keeps the key in memory within the local serving grant.
+and keeps the key in memory within the local serving grant. Certificate
+fetches currently have no per-node rate limit.
 
 ### Enable certificate ordering and check status
 

@@ -443,7 +443,12 @@ impl Fixture {
             directory: Directory::Staging,
             leader,
             dns: &self.dns,
-            wrapping: &self.wrapping,
+            wrapping: Some(
+                self.wrapping
+                    .check_or_register(&self.store, leader)
+                    .await
+                    .unwrap(),
+            ),
         }
     }
 
@@ -634,6 +639,122 @@ async fn worker_backs_off_authority_outages_on_the_committed_clock() {
 }
 
 #[tokio::test]
+async fn worker_reports_wrapping_key_issues_and_refuses_mismatched_custody() {
+    let fixture = Fixture::start().await;
+    let store = &fixture.store;
+    let leader = leader(store).await;
+    let missing = HostnameWrappingKeyIssue::Missing;
+    let mismatch = HostnameWrappingKeyIssue::Mismatch;
+    let reason = Some(Failure::HostnameWrappingKeyUnavailable);
+    custody::report_missing_wrapping_key(store, leader)
+        .await
+        .unwrap();
+    let status = fixture.status().await;
+    assert_eq!(status.failure_reason, reason);
+    assert_eq!(status.wrapping_key_issue, Some(missing));
+    assert!(
+        matches!(fixture.wrapping.check(store).await, Err(AuthorityError::WrappingKeyUnavailable(issue)) if issue == missing)
+    );
+
+    fixture
+        .wrapping
+        .check_or_register(store, leader)
+        .await
+        .unwrap();
+    let (claim, _) = fixture.order().await;
+    let wrong = WrappingKey::from_bytes(&Zeroizing::new([3; 32]));
+    let account = async {
+        let wrapping = wrong.check_or_register(store, leader).await?;
+        // The extra terms gate keeps even a broken check from making a request.
+        wrapping.account(store, Directory::Production, false).await
+    }
+    .await;
+    assert!(
+        matches!(account, Err(AuthorityError::WrappingKeyUnavailable(issue)) if issue == mismatch)
+    );
+    let seal = async {
+        wrong
+            .check(store)
+            .await?
+            .prepare_finalise(&claim, Uuid::from_u128(8))
+    }
+    .await;
+    assert!(
+        matches!(seal, Err(AuthorityError::WrappingKeyUnavailable(issue)) if issue == mismatch)
+    );
+
+    let paused = Scheduler {
+        store,
+        directory: Directory::Production,
+        leader,
+        dns: &fixture.dns,
+        wrapping: None,
+    };
+    assert!(paused.prepare(fixture.route).await.unwrap().is_none());
+    assert_eq!(fixture.dns.1.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        paused
+            .read(QueryKind::Hostname(HostnameQuery::AcmeAccount {
+                environment: canaveral_domain::AcmeEnvironment::Production
+            }))
+            .await
+            .unwrap(),
+        View::HostnameAcmeAccount(None)
+    ));
+    let status = fixture.status().await;
+    assert_eq!(status.failure_reason, reason);
+    assert_eq!(status.wrapping_key_issue, Some(mismatch));
+    assert_eq!(status.last_attempt_at, None);
+
+    let checked = fixture
+        .wrapping
+        .check_or_register(store, leader)
+        .await
+        .unwrap();
+    checked
+        .prepare_finalise(&claim, Uuid::from_u128(8))
+        .unwrap();
+    fixture.tick(&Authority::default()).await.unwrap();
+    let recovered = fixture.status().await;
+    assert_eq!(recovered.state, HostnameCertificateState::Issuing);
+    assert_eq!(recovered.failure_reason, None);
+    assert_eq!(recovered.wrapping_key_issue, None);
+
+    assert!(matches!(
+        wrong.check_or_register(store, leader).await,
+        Err(AuthorityError::WrappingKeyUnavailable(issue)) if issue == mismatch
+    ));
+    let blocked = fixture.status().await;
+    assert_eq!(blocked.state, HostnameCertificateState::Failed);
+    assert_eq!(blocked.last_attempt_at, Some(AT));
+    assert_eq!(blocked.wrapping_key_issue, Some(mismatch));
+    assert_eq!(
+        write(
+            store,
+            fixture.owner,
+            Some(fixture.generation),
+            Mutation::WithdrawHostname {
+                route: fixture.route
+            },
+        )
+        .await,
+        Applied::Empty
+    );
+    assert!(paused.prepare(fixture.route).await.unwrap().is_none());
+    let View::HostnameOrder { claim, .. } = paused
+        .read(QueryKind::Hostname(HostnameQuery::Order {
+            route: fixture.route,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("missing retired hostname order view")
+    };
+    assert_eq!(claim.state, HostnameState::Released);
+    fixture.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn worker_records_a_rejected_csr_once() {
     let fixture = Fixture::start().await;
     let authority = Authority::default();
@@ -659,6 +780,58 @@ async fn worker_records_a_rejected_csr_once() {
     fixture.tick(&authority).await.unwrap();
     assert_eq!(authority.0.lock().unwrap().finalises, 1);
     assert_eq!(*fixture.order().await.1.unwrap(), *failed);
+    fixture.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_cannot_initialise_a_check_tag_over_an_unopenable_legacy_account() {
+    use canaveral_domain::{AcmeEnvironment, HostnameAcmeAccountUpdate, WrappedHostnameKey};
+
+    let fixture = Fixture::start().await;
+    let store = &fixture.store;
+    let leader = leader(store).await;
+    assert_eq!(
+        store
+            .propose_leader_command(
+                leader,
+                command(Mutation::UpdateHostnameAcmeAccount {
+                    environment: AcmeEnvironment::Staging,
+                    expected_revision: 0,
+                    update: HostnameAcmeAccountUpdate::Prepare {
+                        key: WrappedHostnameKey {
+                            version: 1,
+                            nonce: [1; 12],
+                            ciphertext: vec![5; 48]
+                        },
+                    },
+                }),
+            )
+            .await
+            .unwrap()
+            .outcome,
+        Outcome::V1(Applied::Empty)
+    );
+    assert!(matches!(
+        fixture.wrapping.check_or_register(store, leader).await,
+        Err(AuthorityError::WrappingKeyUnavailable(
+            HostnameWrappingKeyIssue::Mismatch
+        ))
+    ));
+    let View::HostnameWrappingKey(status) = store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::Hostname(HostnameQuery::WrappingKey),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing wrapping key status")
+    };
+    assert_eq!(status.tag, None);
+    assert_eq!(status.issue, Some(HostnameWrappingKeyIssue::Mismatch));
     fixture.store.shutdown().await.unwrap();
 }
 

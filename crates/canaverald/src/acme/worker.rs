@@ -6,8 +6,9 @@ use crate::{
 use canaveral_domain::{
     Actor, Applied, Command, CommandV2, ErrorCode, HostnameClaim, HostnameOrder,
     HostnameOrderFailure as Failure, HostnameOrderState as State, HostnameOrderUpdate as Update,
-    HostnameProofResult, HostnameQuery, HostnameState, HostnameVerification, Mutation, NodeActor,
-    Object, Outcome, Query, QueryKind, Store, Timestamp, View, HOSTNAME_PROOF_MAX_AGE,
+    HostnameProofResult, HostnameQuery, HostnameState, HostnameVerification,
+    HostnameWrappingKeyIssue, Mutation, NodeActor, Object, Outcome, Query, QueryKind, Store,
+    Timestamp, View, HOSTNAME_PROOF_MAX_AGE,
 };
 use canaveral_store::{replication::LeaderCommandAuthority, SqliteStore};
 use futures_util::{stream, StreamExt};
@@ -84,7 +85,7 @@ pub async fn run_hostname_orders(
 ) {
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut missing_key = false;
+    let mut last_key_issue = None;
     let mut account = None;
     let mut retries = RouteRetries::default();
     loop {
@@ -95,36 +96,43 @@ pub async fn run_hostname_orders(
         let Ok(leader) = permit.authority(store).await else {
             continue;
         };
-        let wrapping = match load_key() {
+        let local_key = load_key();
+        let checked = match &local_key {
+            Ok(key) => key.check_or_register(store, leader).await,
+            Err(_) => custody::report_missing_wrapping_key(store, leader)
+                .await
+                .and(Err(AuthorityError::WrappingKeyUnavailable(
+                    HostnameWrappingKeyIssue::Missing,
+                ))),
+        };
+        let wrapping = match checked {
             Ok(key) => {
-                missing_key = false;
-                key
+                last_key_issue = None;
+                Some(key)
             }
-            Err(_) => {
+            Err(error) => {
                 account = None;
-                if !missing_key {
-                    tracing::warn!(
-                        condition = "hostname_wrapping_key_unavailable",
-                        "managed certificate orders paused"
-                    );
-                    missing_key = true;
+                if let AuthorityError::WrappingKeyUnavailable(issue) = error {
+                    if last_key_issue != Some(issue) {
+                        tracing::warn!(
+                            condition = "hostname_wrapping_key_unavailable",
+                            ?issue,
+                            "managed certificate orders paused"
+                        );
+                        last_key_issue = Some(issue);
+                    }
+                } else {
+                    tracing::debug!(%error, "could not check the managed certificate wrapping key");
                 }
-                continue;
+                None
             }
         };
-        let key_tag = wrapping.check_tag();
-        if account
-            .as_ref()
-            .is_some_and(|(cached_tag, _)| *cached_tag != key_tag)
-        {
-            account = None;
-        }
         let scheduler = Scheduler {
             store,
             directory,
             leader,
             dns: &SystemResolver,
-            wrapping: &wrapping,
+            wrapping,
         };
         let mut after = None;
         let mut account_error = None;
@@ -142,12 +150,12 @@ pub async fn run_hostname_orders(
                 .filter_map(|result| async { result.ok().flatten() })
                 .collect::<Vec<_>>()
                 .await;
-            if !pending.is_empty() {
+            if let Some(wrapping) = scheduler.wrapping.as_ref().filter(|_| !pending.is_empty()) {
                 let authority = match (&account, account_error) {
-                    (Some((_, authority)), _) => Ok(authority),
+                    (Some(authority), _) => Ok(authority),
                     (_, Some(error)) => Err(error),
                     _ => match wrapping.account(store, directory, true).await {
-                        Ok(authority) => Ok(&account.insert((key_tag, authority)).1),
+                        Ok(authority) => Ok(&*account.insert(authority)),
                         Err(error) => {
                             tracing::debug!(%error, "managed certificate account could not be opened");
                             account_error = Some(error);
@@ -192,7 +200,7 @@ struct Scheduler<'a> {
     directory: Directory,
     leader: LeaderCommandAuthority,
     dns: &'a dyn HostnameTxtResolver,
-    wrapping: &'a WrappingKey,
+    wrapping: Option<CheckedWrappingKey<'a>>,
 }
 
 impl Scheduler<'_> {
@@ -338,10 +346,9 @@ impl Scheduler<'_> {
         at: Timestamp,
     ) -> Result<Option<(Box<HostnameClaim>, Box<HostnameOrder>)>, AuthorityError> {
         // Apply cancellation and deadline cleanup even while authority I/O is paused.
-        Ok(self
-            .prepare(route)
-            .await?
-            .filter(|(_, order)| retries.ready(route, order.attempt_id, at)))
+        Ok(self.prepare(route).await?.filter(|(_, order)| {
+            self.wrapping.is_some() && retries.ready(route, order.attempt_id, at)
+        }))
     }
 
     async fn prepare(
@@ -357,7 +364,8 @@ impl Scheduler<'_> {
         };
         let Some(order) = order.filter(|order| Some(order.attempt_id) == claim.order_attempt)
         else {
-            if matches!(claim.state, HostnameState::Verified | HostnameState::Active)
+            if self.wrapping.is_some()
+                && matches!(claim.state, HostnameState::Verified | HostnameState::Active)
                 && self.refresh_proof(&claim).await?
             {
                 self.commit(Mutation::BeginHostnameOrder {
@@ -408,6 +416,7 @@ impl Scheduler<'_> {
         order: &HostnameOrder,
         authority: &impl OrderAuthority,
     ) -> Result<(), AuthorityError> {
+        let wrapping = self.wrapping.as_ref().ok_or(AuthorityError::Unavailable)?;
         self.check_leader().await?;
         if order.state == State::ProofFresh
             || (order.state == State::Creating && order.authority_order.is_none())
@@ -425,7 +434,9 @@ impl Scheduler<'_> {
                 .ok_or(AuthorityError::InvalidLocator)?,
         )?;
         if order.state == State::Finalised {
-            return self.download(claim, order, &locator, authority).await;
+            return self
+                .download(claim, order, &locator, authority, wrapping)
+                .await;
         }
 
         // Reconcile the exact persisted URL before creating a CSR or deciding
@@ -480,11 +491,7 @@ impl Scheduler<'_> {
                 if !self.proof_for(claim, order).await? {
                     return Ok(());
                 }
-                let update = self.wrapping.prepare_finalise(
-                    self.leader.leader.installation_id,
-                    claim,
-                    order.attempt_id,
-                )?;
+                let update = wrapping.prepare_finalise(claim, order.attempt_id)?;
                 self.update(claim, order, update).await
             }
             (State::ChallengeAnswered, Phase::Invalid | Phase::Valid | Phase::Processing) => {
@@ -498,7 +505,8 @@ impl Scheduler<'_> {
                 .await
             }
             (State::Finalising, Phase::Ready) => {
-                self.finalise(claim, order, &locator, authority).await
+                self.finalise(claim, order, &locator, authority, wrapping)
+                    .await
             }
             (State::Finalising, Phase::Valid) => {
                 self.update(claim, order, Update::ConfirmFinalised).await
@@ -615,13 +623,12 @@ impl Scheduler<'_> {
         order: &HostnameOrder,
         locator: &OrderLocator,
         authority: &impl OrderAuthority,
+        wrapping: &CheckedWrappingKey<'_>,
     ) -> Result<(), AuthorityError> {
         if !self.proof_for(claim, order).await? {
             return Ok(());
         }
-        let request =
-            self.wrapping
-                .certificate_request(self.leader.leader.installation_id, claim, order)?;
+        let request = wrapping.certificate_request(claim, order)?;
         let authorize = async {
             self.check_leader().await?;
             let at = self.clock().await?;
@@ -675,15 +682,11 @@ impl Scheduler<'_> {
         order: &HostnameOrder,
         locator: &OrderLocator,
         authority: &impl OrderAuthority,
+        wrapping: &CheckedWrappingKey<'_>,
     ) -> Result<(), AuthorityError> {
         let update = match authority.download(locator, &claim.hostname).await {
             Ok(None) => return Ok(()),
-            Ok(Some(chain)) => self.wrapping.store_certificate(
-                self.leader.leader.installation_id,
-                claim,
-                order,
-                chain,
-            ),
+            Ok(Some(chain)) => wrapping.store_certificate(claim, order, chain),
             Err(error) => Err(error),
         };
         let update = match update {

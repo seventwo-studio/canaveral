@@ -64,3 +64,41 @@ pub enum HostnameAcmeAccountUpdate {
     Prepare { key: WrappedHostnameKey },
     Registered { account_id: String },
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostnameWrappingKeyIssue {
+    Missing,
+    Mismatch,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostnameWrappingKeyStatus {
+    pub tag: Option<[u8; 32]>,
+    pub issue: Option<HostnameWrappingKeyIssue>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "value", rename_all = "snake_case")]
+pub enum HostnameWrappingKeyCheck {
+    Present([u8; 32]),
+    Unavailable(HostnameWrappingKeyIssue),
+}
+
+impl std::fmt::Debug for HostnameWrappingKeyStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostnameWrappingKeyStatus")
+            .field("issue", &self.issue)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HostnameWrappingKeyCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Present(_) => f.write_str("Present([redacted])"),
+            Self::Unavailable(issue) => f.debug_tuple("Unavailable").field(issue).finish(),
+        }
+    }
+}

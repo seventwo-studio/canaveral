@@ -2,10 +2,11 @@ use super::*;
 use canaveral_domain::{
     AcmeEnvironment, Actor, Applied, Command, CommandV2, ErrorCode, HostnameAcmeAccountUpdate,
     HostnameCertificateLifetime, HostnameCertificateMaterial, HostnameClaim, HostnameOrderUpdate,
-    HostnameQuery, Mutation, Outcome, Query, QueryKind, Store, View, WrappedHostnameKey,
-    MAX_HOSTNAME_CHAIN_BYTES, MAX_HOSTNAME_PRIVATE_KEY_BYTES,
+    HostnameQuery, HostnameWrappingKeyCheck, HostnameWrappingKeyIssue, HostnameWrappingKeyStatus,
+    Mutation, Outcome, Query, QueryKind, Store, View, WrappedHostnameKey, MAX_HOSTNAME_CHAIN_BYTES,
+    MAX_HOSTNAME_PRIVATE_KEY_BYTES,
 };
-use canaveral_store::SqliteStore;
+use canaveral_store::{replication::LeaderCommandAuthority, SqliteStore};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use uuid::Uuid;
 
@@ -13,6 +14,12 @@ use uuid::Uuid;
 pub struct WrappingKey {
     cipher: LessSafeKey,
     check_tag: [u8; 32],
+}
+
+/// A local key whose check tag matches the installation's write-once record.
+pub struct CheckedWrappingKey<'a> {
+    key: &'a WrappingKey,
+    installation: Uuid,
 }
 
 impl WrappingKey {
@@ -28,8 +35,77 @@ impl WrappingKey {
         }
     }
 
-    pub(super) fn check_tag(&self) -> [u8; 32] {
-        self.check_tag
+    pub async fn check(
+        &self,
+        store: &SqliteStore,
+    ) -> Result<CheckedWrappingKey<'_>, AuthorityError> {
+        self.checked(
+            store.identity().installation_id,
+            wrapping_key_status(store).await?,
+        )
+    }
+
+    fn checked(
+        &self,
+        installation: Uuid,
+        status: HostnameWrappingKeyStatus,
+    ) -> Result<CheckedWrappingKey<'_>, AuthorityError> {
+        match status.tag {
+            Some(tag) if tag == self.check_tag => Ok(CheckedWrappingKey {
+                key: self,
+                installation,
+            }),
+            Some(_) => Err(AuthorityError::WrappingKeyUnavailable(
+                HostnameWrappingKeyIssue::Mismatch,
+            )),
+            None => Err(AuthorityError::WrappingKeyUnavailable(
+                status.issue.unwrap_or(HostnameWrappingKeyIssue::Missing),
+            )),
+        }
+    }
+
+    pub async fn check_or_register(
+        &self,
+        store: &SqliteStore,
+        leader: LeaderCommandAuthority,
+    ) -> Result<CheckedWrappingKey<'_>, AuthorityError> {
+        let current = wrapping_key_status(store).await?;
+        if current.tag.is_none() {
+            // An installation from before the tag was stored may already
+            // have sealed accounts. Prove the key can open both environments
+            // before allowing it to initialise the tag.
+            for environment in [AcmeEnvironment::Production, AcmeEnvironment::Staging] {
+                if let Some(account) = read_account(store, environment).await? {
+                    let aad = account_aad(store.identity().installation_id, environment);
+                    if self.open(&aad, &account.key).is_err() {
+                        let issue = HostnameWrappingKeyIssue::Mismatch;
+                        if current.issue != Some(issue) {
+                            commit_key_check(
+                                store,
+                                leader,
+                                HostnameWrappingKeyCheck::Unavailable(issue),
+                            )
+                            .await?;
+                        }
+                        return Err(AuthorityError::WrappingKeyUnavailable(issue));
+                    }
+                }
+            }
+        }
+        let expected_issue = current
+            .tag
+            .filter(|tag| *tag != self.check_tag)
+            .map(|_| HostnameWrappingKeyIssue::Mismatch);
+        if current.tag.is_none() || current.issue != expected_issue {
+            commit_key_check(
+                store,
+                leader,
+                HostnameWrappingKeyCheck::Present(self.check_tag),
+            )
+            .await?;
+            return self.check(store).await;
+        }
+        self.checked(store.identity().installation_id, current)
     }
 
     fn seal(
@@ -79,27 +155,28 @@ impl WrappingKey {
         bytes.truncate(length);
         Ok(bytes)
     }
+}
 
+impl CheckedWrappingKey<'_> {
     /// The caller commits this update before using the key to sign the CSR.
     /// Each attempt generates a distinct leaf key.
     pub fn prepare_finalise(
         &self,
-        installation: Uuid,
         claim: &HostnameClaim,
         attempt_id: Uuid,
     ) -> Result<HostnameOrderUpdate, AuthorityError> {
-        let key = rcgen::KeyPair::generate().map_err(|_| AuthorityError::InvalidPrivateKey)?;
-        let pkcs8 = Zeroizing::new(key.serialize_der());
+        let (_, der) = Key::generate_pkcs8().map_err(|_| AuthorityError::InvalidPrivateKey)?;
+        let key = Zeroizing::new(der);
         Ok(HostnameOrderUpdate::DispatchFinalise {
-            key: self.seal(
+            key: self.key.seal(
                 &certificate_aad(
-                    installation,
+                    self.installation,
                     claim.route,
                     &claim.hostname,
                     claim.generation,
                     attempt_id,
                 ),
-                &pkcs8,
+                key.secret_pkcs8_der(),
             )?,
         })
     }
@@ -107,13 +184,12 @@ impl WrappingKey {
     /// Recover the same leaf key after a restart or uncertain finalisation.
     pub fn certificate_request(
         &self,
-        installation: Uuid,
         claim: &HostnameClaim,
         order: &canaveral_domain::HostnameOrder,
     ) -> Result<CertificateRequest, AuthorityError> {
-        let pkcs8 = self.open(
+        let pkcs8 = self.key.open(
             &certificate_aad(
-                installation,
+                self.installation,
                 claim.route,
                 &claim.hostname,
                 claim.generation,
@@ -132,14 +208,13 @@ impl WrappingKey {
     /// Check the exact hostname, key and certificate lifetime before committing.
     pub fn store_certificate(
         &self,
-        installation: Uuid,
         claim: &HostnameClaim,
         order: &canaveral_domain::HostnameOrder,
         chain_pem: String,
     ) -> Result<HostnameOrderUpdate, AuthorityError> {
-        let pkcs8 = self.open(
+        let pkcs8 = self.key.open(
             &certificate_aad(
-                installation,
+                self.installation,
                 claim.route,
                 &claim.hostname,
                 claim.generation,
@@ -160,15 +235,14 @@ impl WrappingKey {
     /// Decryption is called only after the control store authorizes delivery.
     pub fn open_certificate(
         &self,
-        installation: Uuid,
         route: canaveral_domain::Object,
         hostname: &str,
         generation: u64,
         material: &HostnameCertificateMaterial,
     ) -> Result<Zeroizing<Vec<u8>>, AuthorityError> {
-        let pkcs8 = self.open(
+        let pkcs8 = self.key.open(
             &certificate_aad(
-                installation,
+                self.installation,
                 route,
                 hostname,
                 generation,
@@ -193,6 +267,9 @@ impl WrappingKey {
         terms_accepted: bool,
     ) -> Result<AcmeAuthority, AuthorityError> {
         let unavailable = AuthorityError::Unavailable;
+        if self.installation != store.identity().installation_id {
+            return Err(unavailable);
+        }
         let environment = match directory {
             Directory::Production => AcmeEnvironment::Production,
             Directory::Staging => AcmeEnvironment::Staging,
@@ -201,7 +278,7 @@ impl WrappingKey {
             .leader_command_authority()
             .await
             .map_err(|_| unavailable)?;
-        let aad = account_aad(store.identity().installation_id, environment);
+        let aad = account_aad(self.installation, environment);
         let write = async |expected_revision, update| {
             let committed = store
                 .propose_leader_command(
@@ -228,22 +305,9 @@ impl WrappingKey {
                 _ => Err(unavailable),
             }
         };
-        let view = store
-            .read(Query {
-                actor: Actor::Internal,
-                at: 0,
-                kind: QueryKind::Hostname(HostnameQuery::AcmeAccount { environment }),
-            })
-            .await
-            .map_err(|_| unavailable)?
-            .map_err(|_| unavailable)?
-            .value;
-        let View::HostnameAcmeAccount(account) = view else {
-            return Err(unavailable);
-        };
-        let (key, revision) = match account {
+        let (key, revision) = match read_account(store, environment).await? {
             Some(account) => {
-                let key = AccountKey::from_pkcs8(self.open(&aad, &account.key)?)?;
+                let key = AccountKey::from_pkcs8(self.key.open(&aad, &account.key)?)?;
                 if let Some(account_id) = account.account_id {
                     return AcmeAuthority::restore(directory, &account_id, &key).await;
                 }
@@ -254,7 +318,7 @@ impl WrappingKey {
                 write(
                     0,
                     HostnameAcmeAccountUpdate::Prepare {
-                        key: self.seal(&aad, key.pkcs8())?,
+                        key: self.key.seal(&aad, key.pkcs8())?,
                     },
                 )
                 .await?;
@@ -265,7 +329,7 @@ impl WrappingKey {
         if store.leader_command_authority().await.ok() != Some(leader) {
             return Err(unavailable);
         }
-        let authority = AcmeAuthority::register(directory, &key, terms_accepted).await?;
+        let authority = AcmeAuthority::register(directory, key, terms_accepted).await?;
         write(
             revision,
             HostnameAcmeAccountUpdate::Registered {
@@ -274,6 +338,73 @@ impl WrappingKey {
         )
         .await?;
         Ok(authority)
+    }
+}
+
+async fn read_hostname(store: &SqliteStore, query: HostnameQuery) -> Result<View, AuthorityError> {
+    Ok(store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::Hostname(query),
+        })
+        .await
+        .map_err(|_| AuthorityError::Unavailable)?
+        .map_err(|_| AuthorityError::Unavailable)?
+        .value)
+}
+
+async fn read_account(
+    store: &SqliteStore,
+    environment: AcmeEnvironment,
+) -> Result<Option<Box<canaveral_domain::HostnameAcmeAccount>>, AuthorityError> {
+    match read_hostname(store, HostnameQuery::AcmeAccount { environment }).await? {
+        View::HostnameAcmeAccount(account) => Ok(account),
+        _ => Err(AuthorityError::Unavailable),
+    }
+}
+
+async fn wrapping_key_status(
+    store: &SqliteStore,
+) -> Result<HostnameWrappingKeyStatus, AuthorityError> {
+    match read_hostname(store, HostnameQuery::WrappingKey).await? {
+        View::HostnameWrappingKey(status) => Ok(status),
+        _ => Err(AuthorityError::Unavailable),
+    }
+}
+
+pub(super) async fn report_missing_wrapping_key(
+    store: &SqliteStore,
+    leader: LeaderCommandAuthority,
+) -> Result<(), AuthorityError> {
+    let issue = HostnameWrappingKeyIssue::Missing;
+    if wrapping_key_status(store).await?.issue != Some(issue) {
+        commit_key_check(store, leader, HostnameWrappingKeyCheck::Unavailable(issue)).await?;
+    }
+    Ok(())
+}
+
+async fn commit_key_check(
+    store: &SqliteStore,
+    leader: LeaderCommandAuthority,
+    check: HostnameWrappingKeyCheck,
+) -> Result<(), AuthorityError> {
+    let receipt = store
+        .propose_leader_command(
+            leader,
+            Command::V2(CommandV2 {
+                actor: Actor::Internal,
+                at: 0,
+                operation: None,
+                if_match: None,
+                mutation: Mutation::CheckHostnameWrappingKey { check },
+            }),
+        )
+        .await
+        .map_err(|_| AuthorityError::Unavailable)?;
+    match receipt.outcome {
+        Outcome::V1(Applied::Empty) => Ok(()),
+        _ => Err(AuthorityError::Unavailable),
     }
 }
 
@@ -391,9 +522,11 @@ mod tests {
             key,
             chain_pem: chain,
         };
-        let opened = wrapping
-            .open_certificate(installation, route, host, 1, &material)
-            .unwrap();
+        let checked = CheckedWrappingKey {
+            key: &wrapping,
+            installation,
+        };
+        let opened = checked.open_certificate(route, host, 1, &material).unwrap();
         assert!(opened.as_slice() == private.as_slice());
         for (wrapping, installation, route, host, generation) in [
             (&wrapping, installation, other_route, host, 1),
@@ -403,20 +536,24 @@ mod tests {
             (&wrong, installation, route, host, 1),
         ] {
             assert!(matches!(
-                wrapping.open_certificate(installation, route, host, generation, &material),
+                (CheckedWrappingKey {
+                    key: wrapping,
+                    installation
+                })
+                .open_certificate(route, host, generation, &material),
                 Err(AuthorityError::InvalidPrivateKey)
             ));
         }
         let mut moved = material.clone();
         moved.certificate.attempt_id = Uuid::from_u128(7);
         assert!(matches!(
-            wrapping.open_certificate(installation, route, host, 1, &moved),
+            checked.open_certificate(route, host, 1, &moved),
             Err(AuthorityError::InvalidPrivateKey)
         ));
         let mut tampered = material.clone();
         tampered.key.ciphertext[0] ^= 1;
         assert!(matches!(
-            wrapping.open_certificate(installation, route, host, 1, &tampered),
+            checked.open_certificate(route, host, 1, &tampered),
             Err(AuthorityError::InvalidPrivateKey)
         ));
 

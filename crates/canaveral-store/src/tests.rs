@@ -3660,7 +3660,8 @@ async fn hostname_records_survive_snapshot_install() {
 async fn sealed_hostname_keys_survive_snapshot_without_plaintext() {
     use canaveral_domain::{
         AcmeEnvironment, HostnameAcmeAccountUpdate, HostnameCertificate,
-        HostnameCertificateLifetime, HostnameCertificateMaterial, Transaction, WrappedHostnameKey,
+        HostnameCertificateLifetime, HostnameCertificateMaterial, HostnameWrappingKeyCheck,
+        HostnameWrappingKeyIssue, HostnameWrappingKeyStatus, Transaction, WrappedHostnameKey,
     };
     use std::io::{Read, Seek};
 
@@ -3682,6 +3683,34 @@ async fn sealed_hostname_keys_survive_snapshot_without_plaintext() {
         source.propose(initialise(source.identity())).await.unwrap(),
         Outcome::V1(Applied::Resource(_))
     ));
+    for tag in [[6; 32], [7; 32]] {
+        assert_eq!(
+            source
+                .propose(command(
+                    Actor::Internal,
+                    1,
+                    None,
+                    Mutation::CheckHostnameWrappingKey {
+                        check: HostnameWrappingKeyCheck::Present(tag)
+                    },
+                ))
+                .await
+                .unwrap(),
+            Outcome::V1(Applied::Empty)
+        );
+    }
+    let check = RecordKey::HostnameWrappingKey;
+    assert_eq!(
+        source
+            .database
+            .snapshot(|rows| rows.get(&RecordKey::HostnameWrappingKey))
+            .await
+            .unwrap(),
+        Some(Record::HostnameWrappingKey(HostnameWrappingKeyStatus {
+            tag: Some([6; 32]),
+            issue: Some(HostnameWrappingKeyIssue::Mismatch),
+        }))
+    );
     let account = RecordKey::HostnameAcmeAccount(AcmeEnvironment::Production);
     assert_eq!(
         source
@@ -3745,6 +3774,6 @@ async fn sealed_hostname_keys_survive_snapshot_without_plaintext() {
         .windows(PLAINTEXT.len())
         .any(|window| window == PLAINTEXT));
     assert!(!bytes.windows(json.len()).any(|window| window == json));
-    assert_snapshot_restores(&source, [account, material]).await;
+    assert_snapshot_restores(&source, [check, account, material]).await;
     source.shutdown().await.unwrap();
 }

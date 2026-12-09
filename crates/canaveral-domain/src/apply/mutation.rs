@@ -99,7 +99,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         ObserveHostnameNode { route, .. } => {
             return permanent::internal_path(route, "hostname-observe")
         }
-        UpdateHostnameAcmeAccount { .. } => {
+        CheckHostnameWrappingKey { .. } | UpdateHostnameAcmeAccount { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -470,6 +470,7 @@ pub(super) fn prepare(
         | Mutation::WithdrawHostname { .. }
         | Mutation::AuthorizeHostnameServing { .. }
         | Mutation::ObserveHostnameNode { .. }
+        | Mutation::CheckHostnameWrappingKey { .. }
         | Mutation::UpdateHostnameAcmeAccount { .. }
         | Mutation::BeginHostnameOrder { .. }
         | Mutation::UpdateHostnameOrder { .. }

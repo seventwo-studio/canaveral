@@ -384,7 +384,7 @@ async fn account_registration_reuses_the_provisioned_key() {
     let register = |accepted| {
         AcmeAuthority::register_with_http(
             Directory::Staging,
-            &key,
+            AccountKey::from_pkcs8(Zeroizing::new(key.pkcs8().to_vec())).unwrap(),
             accepted,
             Box::new(FakeHttp(fake.clone())),
         )

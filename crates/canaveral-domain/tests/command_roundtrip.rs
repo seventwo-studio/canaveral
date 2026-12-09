@@ -142,6 +142,12 @@ fn samples() -> Golden {
     let mutations = [
         (
             Actor::Internal,
+            Mutation::CheckHostnameWrappingKey {
+                check: HostnameWrappingKeyCheck::Present([9; 32]),
+            },
+        ),
+        (
+            Actor::Internal,
             Mutation::UpdateHostnameAcmeAccount {
                 environment: AcmeEnvironment::Staging,
                 expected_revision: 0,

@@ -15,7 +15,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod challenge_control;
 mod custody;
 mod worker;
-pub use custody::WrappingKey;
+pub use custody::{CheckedWrappingKey, WrappingKey};
 pub use worker::run_hostname_orders;
 mod transport;
 pub use challenge_control::validate_published_challenge;
@@ -81,6 +81,7 @@ pub enum AuthorityError {
     InvalidCsr,
     InvalidCertificate,
     Rejected,
+    WrappingKeyUnavailable(canaveral_domain::HostnameWrappingKeyIssue),
     Unavailable,
     /// An effect may have reached the authority. Reconcile before retrying.
     Uncertain,
@@ -104,6 +105,12 @@ impl fmt::Display for AuthorityError {
             Self::InvalidCsr => "ACME certificate request is invalid",
             Self::InvalidCertificate => "ACME certificate chain is invalid",
             Self::Rejected => "ACME operation was rejected",
+            Self::WrappingKeyUnavailable(canaveral_domain::HostnameWrappingKeyIssue::Missing) => {
+                "hostname wrapping key is missing"
+            }
+            Self::WrappingKeyUnavailable(canaveral_domain::HostnameWrappingKeyIssue::Mismatch) => {
+                "hostname wrapping key does not match the installation"
+            }
             Self::Unavailable => "ACME authority is unavailable",
             Self::Uncertain => "ACME operation outcome is uncertain",
         })
@@ -247,7 +254,7 @@ impl AcmeAuthority {
     /// with the same key recovers the account for that key.
     pub async fn register(
         directory: Directory,
-        key: &AccountKey,
+        key: AccountKey,
         agree_to_terms: bool,
     ) -> Result<Self, AuthorityError> {
         Self::register_with_http(
@@ -261,7 +268,7 @@ impl AcmeAuthority {
 
     async fn register_with_http(
         directory: Directory,
-        key: &AccountKey,
+        mut key: AccountKey,
         agree_to_terms: bool,
         http: Box<dyn instant_acme::HttpClient>,
     ) -> Result<Self, AuthorityError> {
@@ -270,7 +277,9 @@ impl AcmeAuthority {
         }
         let signing_key = Key::from_pkcs8_der(PrivatePkcs8KeyDer::from(key.pkcs8()))
             .map_err(|_| AuthorityError::InvalidAccountKey)?;
-        let pkcs8 = PrivatePkcs8KeyDer::from(key.pkcs8().to_vec());
+        // Transfer the existing buffer into instant-acme instead of copying
+        // it. Its owned credentials do not expose mutable DER to wipe.
+        let pkcs8 = PrivatePkcs8KeyDer::from(std::mem::take(&mut *key.0));
         let registration = Account::builder_with_http(http).create_from_key(
             (signing_key, PrivateKeyDer::Pkcs8(pkcs8)),
             directory.url().into(),

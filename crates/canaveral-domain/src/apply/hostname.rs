@@ -212,6 +212,10 @@ pub(super) fn read(
                 keys::account(reader, environment)?.map(Box::new),
             ))
         }
+        HostnameQuery::WrappingKey => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            Ok(View::HostnameWrappingKey(keys::wrapping_key(reader)?))
+        }
         HostnameQuery::IngressCertificate {
             route,
             generation,
@@ -284,6 +288,7 @@ pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutatio
         }
         Mutation::RefreshHostnameProof { .. }
         | Mutation::AuthorizeHostnameServing { .. }
+        | Mutation::CheckHostnameWrappingKey { .. }
         | Mutation::UpdateHostnameAcmeAccount { .. }
         | Mutation::BeginHostnameOrder { .. }
         | Mutation::UpdateHostnameOrder { .. }
@@ -827,6 +832,9 @@ pub(super) fn prepare(
 ) -> Decision<Plan> {
     let mut plan = Plan::new(Applied::Empty);
     let (route, generation) = match &command.mutation {
+        Mutation::CheckHostnameWrappingKey { check } => {
+            return keys::check_wrapping_key(reader, *check)
+        }
         Mutation::UpdateHostnameAcmeAccount {
             environment,
             expected_revision,

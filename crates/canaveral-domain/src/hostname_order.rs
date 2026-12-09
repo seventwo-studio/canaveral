@@ -30,6 +30,7 @@ pub enum HostnameOrderFailure {
     ValidationRejected,
     FinalisationRejected,
     CertificateRejected,
+    HostnameWrappingKeyUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -129,6 +130,8 @@ pub struct HostnameCertificateStatus {
     pub expires_at: Option<Timestamp>,
     pub last_attempt_at: Option<Timestamp>,
     pub failure_reason: Option<HostnameOrderFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapping_key_issue: Option<crate::HostnameWrappingKeyIssue>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

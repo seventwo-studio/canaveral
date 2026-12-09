@@ -1,5 +1,35 @@
 use super::*;
 
+pub(super) fn wrapping_key(reader: &impl Reader) -> StorageResult<HostnameWrappingKeyStatus> {
+    match reader.get(&RecordKey::HostnameWrappingKey)? {
+        None => Ok(HostnameWrappingKeyStatus::default()),
+        Some(Record::HostnameWrappingKey(status)) => Ok(status),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+pub(super) fn check_wrapping_key(
+    reader: &impl Reader,
+    check: HostnameWrappingKeyCheck,
+) -> Decision<Plan> {
+    let mut status = wrapping_key(reader)?;
+    status.issue = match check {
+        HostnameWrappingKeyCheck::Present(tag) if status.tag.is_none() => {
+            status.tag = Some(tag);
+            None
+        }
+        HostnameWrappingKeyCheck::Present(tag) if status.tag == Some(tag) => None,
+        HostnameWrappingKeyCheck::Present(_) => Some(HostnameWrappingKeyIssue::Mismatch),
+        HostnameWrappingKeyCheck::Unavailable(issue) => Some(issue),
+    };
+    let mut plan = Plan::new(Applied::Empty);
+    plan.put(
+        RecordKey::HostnameWrappingKey,
+        Record::HostnameWrappingKey(status),
+    );
+    Ok(plan)
+}
+
 pub(super) fn account(
     reader: &impl Reader,
     environment: AcmeEnvironment,

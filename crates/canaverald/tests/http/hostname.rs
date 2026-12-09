@@ -182,6 +182,37 @@ async fn hostname_claim_verifies_replays_hides_and_withdraws_via_http() {
     verified.assert_status(200);
     assert_eq!(verified.json()["state"], "verified");
     assert_eq!(verified.json()["verification"]["result"], "matched");
+    for (check, issue) in [
+        (
+            HostnameWrappingKeyCheck::Unavailable(HostnameWrappingKeyIssue::Missing),
+            "missing",
+        ),
+        (HostnameWrappingKeyCheck::Present([9; 32]), ""),
+        (HostnameWrappingKeyCheck::Present([8; 32]), "mismatch"),
+    ] {
+        assert_eq!(
+            proposal(
+                &f.s,
+                Actor::Internal,
+                Mutation::CheckHostnameWrappingKey { check },
+                None,
+                at
+            )
+            .await,
+            Applied::Empty
+        );
+        let reply = server.send(Method::GET, &path, owner, None, None).await;
+        reply.assert_status(200);
+        let expected = if issue.is_empty() {
+            certificate.clone()
+        } else {
+            json!({
+                "state": "failed", "expiresAt": null, "lastAttemptAt": null,
+                "failureReason": "hostname_wrapping_key_unavailable", "wrappingKeyIssue": issue
+            })
+        };
+        assert_eq!(reply.json()["certificate"], expected);
+    }
     server
         .send(Method::DELETE, &path, owner, None, Some(generation))
         .await

@@ -5160,7 +5160,10 @@ components:
           minimum: 0
           description: Committed start time of the last certificate attempt in Unix seconds.
         failureReason:
-          enum: [null, cancelled, proof_recheck_failed, creation_uncertain, order_rejected, challenge_timed_out, validation_rejected, finalisation_rejected, certificate_rejected]
+          enum: [null, cancelled, proof_recheck_failed, creation_uncertain, order_rejected, challenge_timed_out, validation_rejected, finalisation_rejected, certificate_rejected, hostname_wrapping_key_unavailable]
+        wrappingKeyIssue:
+          enum: [missing, mismatch]
+          description: The control leader's wrapping-key issue while certificate work is paused.
     IngressLimits:
       type: object
       additionalProperties: false

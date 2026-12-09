@@ -531,6 +531,9 @@ pub enum Mutation {
         identity_revision: Option<Version>,
         withdrawn: bool,
     },
+    CheckHostnameWrappingKey {
+        check: crate::HostnameWrappingKeyCheck,
+    },
     UpdateHostnameAcmeAccount {
         environment: crate::AcmeEnvironment,
         expected_revision: Version,

@@ -255,6 +255,7 @@ pub enum View {
         next_after: Option<Uuid>,
     },
     HostnameAcmeAccount(Option<Box<crate::HostnameAcmeAccount>>),
+    HostnameWrappingKey(crate::HostnameWrappingKeyStatus),
     HostnameIngressCertificate {
         hostname: String,
         material: Box<crate::HostnameCertificateMaterial>,

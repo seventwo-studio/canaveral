@@ -218,6 +218,7 @@ pub enum HostnameQuery {
     AcmeAccount {
         environment: crate::AcmeEnvironment,
     },
+    WrappingKey,
     IngressCertificate {
         route: Object,
         generation: Version,

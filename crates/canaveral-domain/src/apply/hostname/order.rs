@@ -63,11 +63,22 @@ pub(super) fn status(
     {
         failure_reason = Some(HostnameOrderFailure::ProofRecheckFailed);
     }
+    let wrapping_key_issue =
+        if matches!(claim.state, HostnameState::Verified | HostnameState::Active) {
+            keys::wrapping_key(reader)?.issue
+        } else {
+            None
+        };
+    if wrapping_key_issue.is_some() {
+        failure_reason = Some(HostnameOrderFailure::HostnameWrappingKeyUnavailable);
+    }
     let state = match (claim.state, expires_at, valid, claim.order_attempt) {
         (HostnameState::Withdrawing, _, _, _) => Withdrawing,
+        (_, _, true, _) if wrapping_key_issue.is_some() => Ready,
         (_, _, true, Some(_)) => Renewing,
         (_, _, true, None) => Ready,
         (_, Some(_), false, _) => Expired,
+        (_, None, false, _) if wrapping_key_issue.is_some() => Failed,
         (_, None, false, Some(_)) => Issuing,
         (_, None, false, None) if failure_reason.is_some() => Failed,
         _ => NotRequested,
@@ -77,6 +88,7 @@ pub(super) fn status(
         expires_at,
         last_attempt_at: order.map(|order| order.started_at),
         failure_reason,
+        wrapping_key_issue,
     })
 }
 

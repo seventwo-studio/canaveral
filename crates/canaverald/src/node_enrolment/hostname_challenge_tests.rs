@@ -370,21 +370,23 @@ async fn hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls()
             Applied::Empty
         );
     };
-    let installation = authority.installation;
     let wrapping_bytes = zeroize::Zeroizing::new([7; 32]);
     let wrapping = acme::WrappingKey::from_bytes(&wrapping_bytes);
+    let wrapping = wrapping
+        .check_or_register(
+            store.as_ref(),
+            store.leader_command_authority().await.unwrap(),
+        )
+        .await
+        .unwrap();
     let (claim, order) = read_order().await;
     update_order(
         order.revision,
-        wrapping
-            .prepare_finalise(installation, &claim, attempt_id)
-            .unwrap(),
+        wrapping.prepare_finalise(&claim, attempt_id).unwrap(),
     )
     .await;
     let (claim, order) = read_order().await;
-    let csr = wrapping
-        .certificate_request(installation, &claim, &order)
-        .unwrap();
+    let csr = wrapping.certificate_request(&claim, &order).unwrap();
     let signer = rcgen::Issuer::new(
         rcgen::CertificateParams::default(),
         KeyPair::generate().unwrap(),
@@ -398,7 +400,7 @@ async fn hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls()
     update_order(
         order.revision,
         wrapping
-            .store_certificate(installation, &claim, &order, leaf.pem())
+            .store_certificate(&claim, &order, leaf.pem())
             .unwrap(),
     )
     .await;
@@ -433,7 +435,12 @@ async fn hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls()
         fetch_key(0).await,
         Err(ErrorCode::HostnameWrappingKeyUnavailable)
     ));
-    private_file::write_durable(&wrapping_file, &wrapping_bytes[..], false).unwrap();
+    private_file::write_durable(&wrapping_file, &[8; 32], false).unwrap();
+    assert!(matches!(
+        fetch_key(0).await,
+        Err(ErrorCode::HostnameWrappingKeyUnavailable)
+    ));
+    private_file::write_durable(&wrapping_file, &wrapping_bytes[..], true).unwrap();
     let first_key = fetch_key(0).await.unwrap();
     let second_key = fetch_key(1).await.unwrap();
     assert_eq!(first_key.certificate.attempt_id, attempt_id);
