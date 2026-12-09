@@ -544,6 +544,14 @@ coverage:
           - canaverald-bin::node_enrolment::executor::threads::tests::endpoint_reads_complete_on_a_plain_thread_under_their_bound
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:host-names-the-attachment-deadline-ending-a-cut-off-name
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_attachment_deadline_ends_a_cut_off_name
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_dead_supervision_loop_ends_a_cut_off_name_within_three_seconds
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
       - cli:host-executor
       - feature:host-executor-exact-durable-handoff
       - feature:host-executor-observation-freshness

@@ -263,6 +263,8 @@ struct Publication {
     /// Whether the resolver has answered for this replica yet, and why it
     /// stopped if it has, so each change is logged once.
     local_name: Option<Result<(), project_endpoints::Lapse>>,
+    /// The attachment's kernel deadline the loop last installed.
+    deadline: Option<Instant>,
 }
 
 const LOCAL_NAME_WITHDRAWN: &str = "host_executor_local_name_withdrawn";
@@ -298,6 +300,14 @@ impl Publication {
         }
         if self.local_name.is_some() || now.is_ok() {
             self.local_name = Some(now);
+        }
+    }
+
+    /// Names the end of the hold once the attachment's kernel deadline has
+    /// passed. Nothing else in the loop runs after it.
+    fn record_deadline(&mut self, now: Instant) {
+        if let Some(lapse) = project_endpoints::past_deadline(self.deadline, now) {
+            self.record_local_name(Err(lapse));
         }
     }
 }
@@ -1575,6 +1585,7 @@ impl Host {
                 local_until: None,
                 consumer_refused: false,
                 local_name: None,
+                deadline: None,
             },
         );
         let reads = self.spawn_endpoint_reads(intent.generation, work)?;
@@ -1613,6 +1624,9 @@ impl Host {
             }
             // A failed sample anchors no extension.
             let before = self.queue.sample().map_or(Instant(0), |(_, now)| now);
+            if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
+                publication.record_deadline(before);
+            }
             let tick = binding.dispatch(ss::Event::Tick);
             let report = tick.report;
             let detail = (
@@ -1734,6 +1748,7 @@ impl Host {
             };
             if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
                 publication.local_until = local_until;
+                publication.deadline = Some(cutoff);
                 let project = publication.work.object.collection.project();
                 let projects = self.project_reads.lock().map_err(engine_unavailable)?;
                 let evidence = project.and_then(|project| projects.by_project.get(&project));
@@ -2192,7 +2207,11 @@ impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
     }
 
     fn withdraw_endpoints(&mut self) -> Result<(), Failure> {
-        self.host.publications()?.remove(&self.intent.generation);
+        let removed = self.host.publications()?.remove(&self.intent.generation);
+        if let (Some(mut publication), Some((_, now))) = (removed, self.host.queue.sample()) {
+            // An exit in the same tick as the deadline still names it.
+            publication.record_deadline(now);
+        }
         Ok(())
     }
 

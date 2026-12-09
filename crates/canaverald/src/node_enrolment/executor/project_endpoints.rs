@@ -90,9 +90,11 @@ pub(super) enum Lapse {
     ClockStalled,
     /// A read came back too slowly or older than one already seen.
     SlowRead,
-    /// The supervision loop no longer confirms the task, or the attachment
-    /// deadline passed.
+    /// The supervision loop no longer confirms the task.
     SupervisionLapsed,
+    /// The attachment's kernel deadline passed: the hold through a cut ends
+    /// here, with the host's network authority.
+    AttachmentDeadline,
 }
 
 impl Lapse {
@@ -103,6 +105,7 @@ impl Lapse {
             Self::ClockStalled => "clock_stalled",
             Self::SlowRead => "slow_read",
             Self::SupervisionLapsed => "supervision_lapsed",
+            Self::AttachmentDeadline => "attachment_deadline",
         }
     }
 }
@@ -301,6 +304,15 @@ pub(super) fn resolve<H>(
         }
     }
     Some((local, remote))
+}
+
+/// The lapse to log once the attachment's kernel deadline has passed. The
+/// resolver already stops there, because the local bound never runs past
+/// it; this only names the end.
+pub(super) fn past_deadline(deadline: Option<Instant>, now: Instant) -> Option<Lapse> {
+    deadline
+        .is_some_and(|deadline| now >= deadline)
+        .then_some(Lapse::AttachmentDeadline)
 }
 
 /// Whether the resolver answers this host's own replica `work`, or why not.
@@ -851,14 +863,27 @@ mod tests {
                     local_name(Some(&evidence), now, work(), local_until),
                     Ok(())
                 );
+                assert_eq!(past_deadline(Some(attachment), now), None);
             } else {
                 assert!(answered.is_empty(), "{second}");
                 assert_eq!(
                     local_name(Some(&evidence), now, work(), local_until),
                     Err(Lapse::SupervisionLapsed)
                 );
+                // The end of the hold is named by its deadline cause.
+                assert_eq!(
+                    past_deadline(Some(attachment), now),
+                    Some(Lapse::AttachmentDeadline)
+                );
+                assert_eq!(Lapse::AttachmentDeadline.cause(), "attachment_deadline");
             }
         }
+        assert_eq!(past_deadline(Some(attachment), time(39_999)), None);
+        assert_eq!(
+            past_deadline(Some(attachment), attachment),
+            Some(Lapse::AttachmentDeadline)
+        );
+        assert_eq!(past_deadline(None, time(90_000)), None);
     }
 
     #[test]
@@ -871,6 +896,7 @@ mod tests {
                 Lapse::ClockStalled,
                 Lapse::SlowRead,
                 Lapse::SupervisionLapsed,
+                Lapse::AttachmentDeadline,
             ]
             .map(Lapse::cause),
             [
@@ -879,6 +905,7 @@ mod tests {
                 "clock_stalled",
                 "slow_read",
                 "supervision_lapsed",
+                "attachment_deadline",
             ]
         );
         let evidence = cut_off_at_one_second();

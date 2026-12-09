@@ -777,9 +777,16 @@ When the resolver stops answering a replica whose task still runs, the
 host logs `host_executor_local_name_withdrawn` at warn, once per change of
 cause: `row_absent` (control's page no longer lists it, its readiness
 lapsed or control withdrew it), `read_failed`, `clock_stalled`, `slow_read`
-(a slow or older read), or `supervision_lapsed` (the loop's bound or the
-attachment deadline ended). It logs `host_executor_local_name_restored` at
-info when answers resume.
+(a slow or older read), `supervision_lapsed` (the loop's bound ended), or
+`attachment_deadline`. The last marks the end of the hold through a cut:
+the attachment's kernel deadline passed, so the name ends with the host's
+network authority, before `host_executor_lease_expired` or
+`host_executor_attachment_cutoff_reached` ends the execution. It is
+logged from the first supervision tick at or after the deadline, or when
+the execution's endpoints are withdrawn if that comes first. The resolver
+already stops answering at the deadline itself; the line only names it.
+The host logs `host_executor_local_name_restored` at info when answers
+resume.
 
 The kernel continues to enforce the installed network deadline while the
 supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the
