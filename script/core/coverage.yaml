@@ -1,6 +1,30 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - cli:ingress
+      - cli:ingress operator
+      - cli:ingress operator limits
+      - cli:ingress operator set-limits
+      - cli:ingress operator addresses
+      - cli:ingress operator set-addresses
+      - cli:ingress operator delegation
+      - cli:ingress operator set-delegation
+      - cli:ingress project
+      - cli:ingress project permission
+      - cli:ingress project grant
+      - cli:ingress project revoke
+      - cli:ingress project show
+      - cli:ingress project publish
+      - cli:ingress project withdraw
+      - cli:service
+      - cli:service show
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::tests::subcommand_inventory
+          - canaverald-bin::cli::ingress_client::tests::ingress_client_uses_the_public_operator_and_project_resources
+          - http::ingress_cases::publication_rechecks_permission_before_replay
+  - capabilities:
       - feature:ingress-native-packet-isolation-and-withdrawal
     checks:
       - job: core/host-executor-native

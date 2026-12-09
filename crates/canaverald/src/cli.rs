@@ -15,6 +15,7 @@ use std::{
 use uuid::Uuid;
 
 mod cluster;
+mod ingress_client;
 mod permanent;
 mod resources;
 mod volume;
@@ -176,6 +177,16 @@ enum Operation {
         project: Uuid,
         #[command(subcommand)]
         command: volume::Command,
+    },
+    Ingress {
+        #[command(subcommand)]
+        command: ingress_client::Command,
+    },
+    Service {
+        #[command(flatten)]
+        scope: ingress_client::Scope,
+        #[command(subcommand)]
+        command: ingress_client::Service,
     },
     Permanent {
         #[arg(long)]
@@ -619,6 +630,8 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             project,
             command,
         } => command.run(&api, organisation, project).await?,
+        Operation::Ingress { command } => command.run(&api).await?,
+        Operation::Service { scope, command } => command.run(&api, scope).await?,
         Operation::Permanent {
             organisation,
             project,
