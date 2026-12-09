@@ -617,9 +617,15 @@ fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instan
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {
     let explicit = path.is_some();
     match fs::read(path.as_deref().unwrap_or(default)) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|_| local("invalid daemon configuration"))
-        }
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+            let removed_dashboard = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|value| value.get("dashboard").is_some());
+            if removed_dashboard {
+                Failure::DashboardConfigRemoved
+            } else {
+                local("invalid daemon configuration")
+            }
+        }),
         Err(error) if !explicit && error.kind() == std::io::ErrorKind::NotFound => {
             Ok(Settings::default())
         }
@@ -746,6 +752,24 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_dashboard_configuration_has_a_named_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.json");
+        fs::write(&config, br#"{"dashboard":null}"#).unwrap();
+        let error = read_settings(Some(config.clone()), &config).err().unwrap();
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.json()["code"], "dashboard_config_removed");
+        assert_eq!(
+            error.to_string(),
+            "Remove the dashboard key from the daemon configuration file.",
+        );
+
+        fs::write(&config, br#"{"unknown":null}"#).unwrap();
+        let error = read_settings(Some(config.clone()), &config).err().unwrap();
+        assert_eq!(error.to_string(), "invalid daemon configuration");
+    }
 
     #[test]
     fn clock_step_consumes_elapsed_time_even_when_a_tick_fails() {

@@ -30,7 +30,7 @@ const rustRuns = [
   {
     job: foundation,
     command: 'cargo test -p canaverald -p canaveral-cli --locked',
-    targets: ['canaverald', 'canaverald-bin', 'canaveral-bin', 'http', 'durable'],
+    targets: ['canaverald', 'canaverald-bin', 'canaveral-bin', 'client_binary', 'http', 'durable'],
   },
   ...packages.flatMap(pkg => pkg.rustRuns ?? []),
 ];
@@ -139,7 +139,7 @@ const workloadEvidence = Object.fromEntries(Object.entries({
   'local-reconcile-crash-recovery': 'durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report',
 }).map(([feature, test]) => [`feature:${feature}`, { job: foundation, test: `http::reconcile_cases::${test}` }]));
 
-function deriveCapabilities(contract, cli) {
+function deriveCapabilities(contract, commandIds) {
   const sources = {};
   const add = (kind, names) => {
     if (!Array.isArray(names) || !names.length || names.some(name => typeof name !== 'string' || !name)) {
@@ -168,7 +168,10 @@ function deriveCapabilities(contract, cli) {
   add('command', rustMembers(`${domain}/model.rs`, 'pub enum Mutation', variant));
   add('query', rustMembers(`${domain}/store.rs`, 'pub enum QueryKind', variant));
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
-  add('cli', cli);
+  for (const kind of ['cli', 'daemon']) {
+    const prefix = `${kind}:`;
+    add(kind, [...commandIds].filter(id => id.startsWith(prefix)).map(id => id.slice(prefix.length)));
+  }
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
   add('config-limit', configLimits());
   const traits = [
@@ -345,7 +348,7 @@ export function selectRustTests(all, ignored, explicitIgnored) {
 }
 
 export function rustInventory({ targets, command, inventoryCommand = command, suffix = '', env, cwd, customTargets = [], requiredSetup = {}, explicitIgnored },
-  cli, { invokeTest = invoke, execute = spawnSync } = {}) {
+  commandIds, { invokeTest = invoke, execute = spawnSync } = {}) {
   const output = invokeTest('cargo', [
     ...inventoryCommand.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env, cwd);
@@ -368,7 +371,8 @@ export function rustInventory({ targets, command, inventoryCommand = command, su
       const inventory = invokeTest(artifact.executable, ['--exact', `${module}::tests::subcommand_inventory`, '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
       if (!line) throw new Error(`${target} did not report its CLI command tree`);
-      for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.add(name);
+      const prefix = target === 'canaverald-bin' ? 'daemon' : 'cli';
+      for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) commandIds.add(`${prefix}:${name}`);
     }
   }
   for (const target of targets) {
@@ -445,7 +449,7 @@ async function main() {
   if (jobMode && !selectedJob) throw new Error('--job requires a hosted job ID');
   const inventories = {};
   const skipped = new Set();
-  const cli = new Set();
+  const commandIds = new Set();
   if (!selectedJob || selectedJob === leaseModel) {
     inventories[leaseModel] = {
       commands: leaseCommands,
@@ -461,7 +465,7 @@ async function main() {
         suite.deferred = true;
         continue;
       }
-      const result = await inventoryFor(spec, cli);
+      const result = await inventoryFor(spec, commandIds);
       for (const name of result.names) suite.tests.add(name);
       for (const name of result.skipped) skipped.add(name);
     }
@@ -474,7 +478,7 @@ async function main() {
     quarantine: quarantine.quarantine.filter(relevant),
     extended: quarantine.extended.filter(relevant),
   }, skipped, new Date().toISOString().slice(0, 10));
-  const sources = selectedJob ? {} : deriveCapabilities(readYaml('api/openapi.yaml'), [...cli]);
+  const sources = selectedJob ? {} : deriveCapabilities(readYaml('api/openapi.yaml'), commandIds);
   const map = readYaml((selectedJob ? process.argv[4] : process.argv[2]) ?? 'script/core/coverage.yaml');
   if (selectedJob) {
     map.coverage = map.coverage.flatMap(group => {

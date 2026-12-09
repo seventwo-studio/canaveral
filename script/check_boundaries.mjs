@@ -100,11 +100,14 @@ export function check(found, allowed) {
 
 const daemon = 'canaverald';
 const client = 'canaveral-cli';
-const clientForbidden = new Set([
-  daemon, 'canaveral-container', 'canaveral-install', 'canaveral-mesh',
-  'canaveral-network', 'canaveral-store', 'canaveral-supervisor', 'canaveral-vm',
+const clientWorkspaceDependencies = new Set(['canaveral-domain']);
+const isClient = pkg => pkg.metadata?.canaveral?.component === 'client'
+  || /(?:^|[-_])(?:cli|client|mcp|dashboard)(?:$|[-_])/.test(pkg.name);
+const httpClients = new Set(['reqwest', 'ureq', 'isahc', 'curl', 'awc', 'tokio-tungstenite']);
+const staticAssetCrates = new Set([
+  'include_dir', 'rust-embed', 'axum-embed', 'memory-serve',
+  'static-files', 'static_files', 'actix-web-static-files',
 ]);
-const httpClients = new Set(['reqwest', 'ureq', 'isahc', 'curl', 'awc']);
 const localCommands = new Set([
   'Serve', 'Join', 'ControlRequest', 'Install', 'Uninstall', 'SetupCredential',
   'MeshWorker', 'HostExecutor', 'MeshRotateLocal', 'Status',
@@ -112,25 +115,30 @@ const localCommands = new Set([
 
 export function coreDependencyViolations(metadata) {
   const members = new Set(metadata.workspace_members);
-  const names = new Map(metadata.packages.map(pkg => [pkg.id, pkg.name]));
+  const packages = new Map(metadata.packages.map(pkg => [pkg.id, pkg]));
   const graph = new Map(metadata.resolve.nodes.map(node => [node.id, node.deps]));
   const violations = new Set();
-  for (const [name, forbidden] of [[daemon, new Set([client])], [client, clientForbidden]]) {
+  for (const name of [daemon, client]) {
     const pkg = metadata.packages.find(pkg => pkg.name === name && members.has(pkg.id));
     if (!pkg) throw new Error(`Missing core package ${name}`);
     const seen = new Set();
     function visit(id) {
       if (seen.has(id)) return;
       seen.add(id);
-      if (forbidden.has(names.get(id))) violations.add(`${name} depends on ${names.get(id)}`);
+      if (id !== pkg.id && members.has(id)) {
+        const dependency = packages.get(id);
+        const allowed = name === client ? clientWorkspaceDependencies.has(dependency.name) : !isClient(dependency);
+        if (!allowed) violations.add(`${name} depends on ${dependency.name}`);
+      }
       for (const dependency of graph.get(id)) {
         // Cargo does not include transitive development dependencies in a build.
         if (id === pkg.id || dependency.dep_kinds.some(({ kind }) => kind !== 'dev')) visit(dependency.pkg);
       }
     }
     visit(pkg.id);
-    // OCI registry I/O in canaveral-container and HTTP integration tests are
-    // separate from the daemon production crate making API-client requests.
+    // Inspect direct non-dev declarations. Workspace metadata unifies resolved
+    // features across roots and dev targets. It cannot attribute transitive
+    // HTTP clients or additive features to API calls versus OCI registry I/O.
     if (name === daemon) {
       for (const dependency of pkg.dependencies) {
         if (dependency.kind === 'dev') continue;
@@ -159,14 +167,17 @@ export function daemonAssetViolations(pkg, sourceFiles) {
     violations.push(`${daemon} declares a dashboard feature`);
   }
   for (const dep of pkg.dependencies) {
-    if (dep.kind !== 'dev' && (['include_dir', 'rust-embed'].includes(dep.name)
+    if (dep.kind !== 'dev' && (staticAssetCrates.has(dep.name)
       || (dep.name === 'tower-http' && dep.features.some(feature => ['fs', 'full'].includes(feature))))) {
       violations.push(`${daemon} depends on ${dep.name} for static assets`);
     }
   }
+  const assetPath = /\.(?:html?|js|css)$|(?:^|\/)dashboard(?:\.rs|\/)/i;
+  const staticServing = /\b(?:ServeDir|ServeFile|Html|include_dir|CANAVERAL_DASHBOARD_DIST|embedded_digest)\b|text\/html|dashboard\/(?:foundation\/)?dist/;
+  const embedsBytes = /\binclude_bytes\s*!/;
+  const embedsText = /\binclude_str\s*!\s*\([^;]*?(?:\bOUT_DIR\b|\.(?:html?|js|css|zip|tar|gz|tgz|bz2|xz|zst|br|7z|pak|bundle)")/;
   for (const [file, source] of sourceFiles) {
-    if (/\.(?:html?|js|css)$|(?:^|\/)dashboard(?:\.rs|\/)/i.test(file)
-      || /\b(?:ServeDir|ServeFile|Html|include_dir|CANAVERAL_DASHBOARD_DIST|embedded_digest)\b|text\/html|dashboard\/(?:foundation\/)?dist|include_(?:bytes|str)!\s*\([^;]*?\.(?:html?|js|css)"/.test(source)) {
+    if (assetPath.test(file) || staticServing.test(source) || embedsBytes.test(source) || embedsText.test(source)) {
       violations.push(`${file} embeds or serves static assets`);
     }
   }
@@ -200,9 +211,17 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     console.error('Move shared code into coordination/src/protocol. See docs/component-boundaries.md.');
     process.exit(1);
   }
-  const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--format-version', '1'], {
-    cwd: ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
-  }));
+  let metadata;
+  try {
+    metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--format-version', '1'], {
+      cwd: ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
+    }));
+  } catch (error) {
+    console.error(error.code === 'ENOENT'
+      ? 'Cargo is required to check the core boundary. Add cargo to PATH and rerun.'
+      : `Could not read Cargo metadata for the core boundary: ${error.message}`);
+    process.exit(1);
+  }
   const daemonPackage = metadata.packages.find(pkg => pkg.name === daemon
     && metadata.workspace_members.includes(pkg.id));
   if (!daemonPackage) throw new Error(`Missing core package ${daemon}`);

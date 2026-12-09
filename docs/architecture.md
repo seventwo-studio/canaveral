@@ -870,6 +870,10 @@ from which the SDK and reference documentation are generated.
 - **Guest agent**: Rust, one codebase, built for Linux, macOS and Windows.
 - **Everything visual**: TypeScript. Deploy the dashboard separately from the
   daemon (D50). Daemon-side embedding and static asset serving are removed.
+  An HTTPS browser UI on a single node needs a gateway that serves dashboard
+  files and forwards the API over TLS to the daemon. The daemon requires its
+  configured origin scheme to match the listener scheme and sets Secure on
+  session cookies only when the listener uses TLS.
 - **Third-party engines** are separate processes that Canaveral downloads at
   pinned, verified versions and supervises. They are not linked into the
   binary.
@@ -1006,6 +1010,14 @@ so each stays a first candidate until its phase's trial passes.
 New questions are added here with a recommendation. Work does not build on
 an open question until it is settled.
 
+**Dashboard deployment (D50).** The recommended option is a same-origin
+HTTPS gateway that re-encrypts API traffic to the daemon and forwards Host,
+Origin and WebSocket upgrades. Terminating TLS at the gateway and forwarding
+plaintext cannot support browser cookie sessions with the current origin and
+cookie rules. Serving the dashboard on a distinct origin would require
+credentialed CORS and explicit browser-origin policy, plus cookie changes for
+cross-site deployments. That API design remains open.
+
 The earlier numbers are retired and not reused: O1 became D33, O4, O5, O7 and
 O15 became D24 to D32, and the rest became A1 to A11 as listed above.
 
@@ -1062,4 +1074,4 @@ it differed from the offered options.
 | D40 | Full replica answers (9 December 2026) | Provide bounded DNS over TCP fallback for answers with up to 32 ready replicas. Bound connections per network and per querier, request time and message size. |
 | D41 | Cross-host networking formats (9 December 2026) | Advance SQLite schema and state to 32, Raft format to 29, snapshot magic to `CNVSNP24`, frame magic to `CNVM`, TLS ALPN to `canaveral-store/22` and the network checkpoint to `CNVNET04`. Refuse incompatible formats in both directions. Add an authenticated versioned mesh prefix projection and extend the placement protocol with a separate request and reply. |
 | D42 | Project endpoint read authority and budget (9 December 2026) | Read from a dedicated single-voter committed snapshot with no leader barrier. Keep the generic read contract. Admit eight active projects per node and one read per project per 700 ms, for at most 64 admitted reads per node per five seconds. Report a placement refusal at the project limit and log endpoint rate limiting at warn level. |
-| D50 | Client deployment boundary (9 December 2026) | "Things like the CLI, MCP or a dashboard app all use the same API, and there is a strict boundary where no CLI, MCP or dashboard code is attached to the Canaveral you deploy." |
+| D50 | Client deployment boundary (9 December 2026) | "Things like the CLI, MCP or a dashboard app all use the same API, and there is a strict boundary where no CLI, MCP or dashboard code is attached to the Canaveral you deploy." See the [HTTPS dashboard deployment consequence](#implementation) and [open deployment choice](#open-decisions). |

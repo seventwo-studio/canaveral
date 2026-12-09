@@ -423,3 +423,23 @@ test('Linux mesh inventory builds the feature and counts only the wire script ca
   assert.deepEqual([...inventory.names], spec.explicitIgnored.map(name => 'canaveral_mesh::' + name));
   assert.equal(inventory.skipped.size, 0);
 });
+
+test('client and daemon status commands have separate coverage IDs', () => {
+  const ids = new Set();
+  const targets = ['canaveral-bin', 'canaverald-bin'];
+  rustInventory({ targets, command: 'cargo test --locked' }, ids, {
+    invokeTest(file, args) {
+      if (file === 'cargo') {
+        return ['canaveral', 'canaverald'].map(name => JSON.stringify({
+          reason: 'compiler-artifact', executable: name, profile: { test: true },
+          target: { name, kind: ['bin'] },
+        })).join('\n');
+      }
+      if (args.includes('--list')) return '';
+      const module = file === 'canaverald' ? 'local_cli' : 'cli';
+      assert.equal(args[1], `${module}::tests::subcommand_inventory`);
+      return 'CORE_CLI_SUBCOMMANDS=["status"]';
+    },
+  });
+  assert.deepEqual([...ids], ['cli:status', 'daemon:status']);
+});

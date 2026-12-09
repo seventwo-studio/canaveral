@@ -87,13 +87,14 @@ pub enum Failure {
     Api(ErrorCode),
     Local(&'static str),
     Startup(String),
+    DashboardConfigRemoved,
     Network,
 }
 
 impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Local(_) | Self::Startup(_) => 2,
+            Self::Local(_) | Self::Startup(_) | Self::DashboardConfigRemoved => 2,
             Self::Network => 7,
             Self::Api(code) => match code.status() {
                 401 | 403 => 3,
@@ -109,6 +110,9 @@ impl Failure {
     pub fn json(&self) -> Value {
         match self {
             Self::Api(code) => json!(canaveral_domain::Problem::from(*code)),
+            Self::DashboardConfigRemoved => {
+                json!({"code": "dashboard_config_removed", "title": self.to_string()})
+            }
             Self::Network => json!({"code": "network_error", "title": self.to_string()}),
             _ => json!({"code": "local_error", "title": self.to_string()}),
         }
@@ -121,6 +125,9 @@ impl fmt::Display for Failure {
             Self::Api(code) => write!(out, "{} ({})", code.title(), code.code()),
             Self::Local(message) => out.write_str(message),
             Self::Startup(message) => out.write_str(message),
+            Self::DashboardConfigRemoved => {
+                out.write_str("Remove the dashboard key from the daemon configuration file.")
+            }
             Self::Network => out.write_str("could not complete request to Canaveral"),
         }
     }
@@ -185,13 +192,56 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
 mod tests {
     use clap::{CommandFactory, Parser};
 
+    fn command_paths(command: &clap::Command) -> Vec<String> {
+        fn collect(command: &clap::Command, prefix: &str, paths: &mut Vec<String>) {
+            for subcommand in command.get_subcommands() {
+                let name = subcommand.get_name();
+                let path = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix} {name}")
+                };
+                collect(subcommand, &path, paths);
+                paths.push(path);
+            }
+        }
+
+        let mut paths = Vec::new();
+        collect(command, "", &mut paths);
+        paths
+    }
+
+    #[test]
+    fn command_paths_include_nested_and_flattened_commands() {
+        #[derive(Parser)]
+        struct Root {
+            #[command(subcommand)]
+            operation: Outer,
+        }
+        #[derive(clap::Subcommand)]
+        enum Outer {
+            #[command(flatten)]
+            Local(Group),
+        }
+        #[derive(clap::Subcommand)]
+        enum Group {
+            Status {
+                #[command(subcommand)]
+                operation: Nested,
+            },
+        }
+        #[derive(clap::Subcommand)]
+        enum Nested {
+            Remote,
+        }
+
+        assert_eq!(command_paths(&Root::command()), ["status remote", "status"]);
+    }
+
     #[test]
     fn daemon_command_surface_is_local() {
         let grammar = super::Args::command();
-        let commands = grammar
-            .get_subcommands()
-            .map(clap::Command::get_name)
-            .collect::<Vec<_>>();
+        let commands = command_paths(&grammar);
         let mut expected = vec![
             "serve",
             "join",
@@ -207,7 +257,12 @@ mod tests {
                 .into_iter()
                 .filter(|_| cfg!(feature = "installer")),
         );
-        assert_eq!(commands, expected);
+        assert_eq!(
+            commands
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected.into_iter().map(str::to_owned).collect()
+        );
         assert!(super::Args::try_parse_from(["canaverald", "status"]).is_err());
         assert!(super::Args::try_parse_from(["canaverald", "status", "--local"]).is_ok());
         for name in ["api", "session_file", "ca_cert", "operation_id"] {
@@ -217,22 +272,7 @@ mod tests {
 
     #[test]
     fn subcommand_inventory() {
-        fn collect(command: &clap::Command, prefix: &str, paths: &mut Vec<String>) {
-            for subcommand in command.get_subcommands() {
-                let name = subcommand.get_name();
-                let path = if prefix.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{prefix} {name}")
-                };
-                collect(subcommand, &path, paths);
-                paths.push(path);
-            }
-        }
-
-        let command = super::Args::command();
-        let mut paths = Vec::new();
-        collect(&command, "", &mut paths);
+        let paths = command_paths(&super::Args::command());
         println!("CORE_CLI_SUBCOMMANDS={}", serde_json::json!(paths));
     }
 }

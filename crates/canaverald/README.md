@@ -1,4 +1,4 @@
-# Canaveral daemon and CLI
+# Canaveral daemon
 
 `canaverald` serves the [foundation API](../../api/openapi.yaml) and supervises the
 local node's inventory reports. The library accepts an injected `Store`. The daemon uses durable SQLite with
@@ -8,48 +8,15 @@ startup requires the matching database.
 
 ## Run locally
 
-Build the daemon and the separate API client with
-`cargo build -p canaverald -p canaveral-cli --locked`.
+Build and start the node service.
 
 ```sh
+cargo build -p canaverald --locked
 canaverald serve
-canaveral setup --credential-file /path/printed/by/serve --display-name "Local operator"
-canaveral login <account-id-from-setup>
-canaveral --output json status
 ```
 
-Setup and login prompt for passwords without echo. For automation, pass
-`--password-file` pointing to a user-only file. Keep the newly issued setup
-credentials and project keys printed by provisioning commands private. Those
-commands return the credential once. `login` saves the bearer token in a
-user-only file and prints the session metadata. Use `--session-file` for
-separate sign-ins, such as an operator and a tenant owner. To join under an
-existing account, sign in and use `setup --accept` with the invitation token.
-Use `org create --self-owner` to take the initial ownership grant directly.
-As an operator, use `org replace-setup <organisation-id>` while `ownerSetup`
-is `pending`. The command invalidates the previous credential and prints
-the new one once in `setupCredential`. As an organisation owner, pass the
-pending member ID as the second argument to replace that member's setup.
-A session file belongs to the exact API origin that issued it.
-
-`org` manages organisations and pending first-owner setup. `member
---organisation UUID` manages organisation members and lists setup audit
-records. Add `--project UUID` for project membership operations. `project`
-and `key` manage resources in their respective parent scopes. A project
-key starts with an empty allowlist unless `key create --project-read` is used.
-`show` returns the version for edits and deletions. Pass it to
-`update --version` or `delete --version`. Use `--limit` and `--cursor` on
-list commands to page through results.
-
-| Exit code | Meaning |
-| --- | --- |
-| 0 | Success |
-| 2 | Invalid input, configuration or local file error |
-| 3 | Authentication or access denied |
-| 4 | Resource absent or cursor expired |
-| 5 | Conflict or failed version precondition |
-| 6 | Rate limited |
-| 7 | Network or server failure |
+Use the [Canaveral CLI](../canaveral-cli/README.md) to redeem the setup
+credential and manage resources through the API.
 
 ## Configure the daemon
 
@@ -83,11 +50,7 @@ phase provides local role supervision on a single node.
 
 The default listener is `http://127.0.0.1:8080`. Set both PEM paths for TLS.
 A non-loopback listener requires TLS. Set `--origin` to the exact address
-browsers use, including scheme and any non-default port. For HTTPS the CLI
-uses an explicit PEM trust anchor from `--ca-cert` or
-`CANAVERAL_CORE_CA_CERT`. The CLI's `--api` or `CANAVERAL_CORE_API` takes the
-origin without the `/api/v1` path. To reach a loopback listener remotely, use
-an SSH port forward.
+browsers use, including scheme and any non-default port.
 
 The defaults allow up to 512 concurrent connections, 64 per IPv4 /24 or
 IPv6 /64 (loopback is exempt from the prefix limit), 128 authenticated
@@ -113,10 +76,13 @@ Setup checks the credential before using its separate password hashing pool.
 Deploy the dashboard as a separate web application. To use the API's
 existing browser session cookies, serve the dashboard and proxy `/api/v1`
 through a single HTTPS origin. Forward the original Host and Origin headers
-and support WebSocket upgrades. Configure the daemon's `--origin` to match
-that public HTTPS origin exactly and enable TLS on its API listener.
+and support WebSocket upgrades. Use TLS from the gateway to the daemon as
+well as from the browser to the gateway. Set the daemon's `--origin` to the
+exact public HTTPS origin. A TLS-terminating gateway with a plaintext daemon
+upstream cannot carry browser cookie sessions.
 
 Remove the `dashboard` key from any existing daemon JSON configuration.
+The daemon reports `dashboard_config_removed` in JSON error output.
 
 ## Installer builds
 
@@ -176,7 +142,6 @@ the daemon is running and that read is available.
 
 ## Tests
 
-`cargo build -p canaveral-cli --locked` builds the client used by the integration tests.
 `cargo test -p canaverald -p canaveral-cli --locked` exercises the HTTP API, WebSocket and CLI
 against ephemeral loopback listeners. HTTP contract tests use the memory store.
 The binary test covers acknowledged CLI writes across SIGKILL and restart

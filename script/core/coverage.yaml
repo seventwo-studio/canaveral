@@ -1,16 +1,38 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - daemon:status
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::system_install_contract
+  - capabilities:
+      - feature:removed-dashboard-configuration
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::config::tests::removed_dashboard_configuration_has_a_named_error
+  - capabilities:
+      - feature:standalone-version-probes
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::version_is_a_standalone_probe
+          - client_binary::version_uses_the_installed_command_name
+  - capabilities:
       - feature:api-client-boundary
     checks:
       - job: core/foundation
         tests:
           - canaverald-bin::local_cli::tests::daemon_command_surface_is_local
+          - canaverald-bin::local_cli::tests::command_paths_include_nested_and_flattened_commands
           - http::cli_end_to_end
       - job: validate
         tests:
           - boundaries::core boundaries reject indirect internal crates and daemon HTTP clients
           - boundaries::daemon boundary rejects API subcommands
+          - boundaries::boundary runner reports when cargo is missing
+          - coverage-checker::client and daemon status commands have separate coverage IDs
   - capabilities:
       - feature:service-container-command-arguments
       - feature:service-process-shared-argument-rule
@@ -464,7 +486,7 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::placement::tests::every_running_execution_reports_within_seven_seconds_inside_its_budget
   - capabilities:
-      - cli:host-executor
+      - daemon:host-executor
       - feature:host-executor-exact-durable-handoff
       - feature:host-executor-observation-freshness
       - feature:host-executor-verified-first-authority
@@ -560,7 +582,7 @@ coverage:
           - canaverald-bin::node_enrolment::placement::tests::uncertain_execution_reopens_for_observation_only
           - canaverald-bin::remote_placement::tests::imports_are_private_scoped_and_digest_pinned
   - capabilities:
-      - cli:mesh-rotate-local
+      - daemon:mesh-rotate-local
       - feature:daemon-mesh-durable-key
     checks:
       - job: core/foundation
@@ -616,7 +638,7 @@ coverage:
         tests:
           - mesh::direct_probes_need_a_current_gate_and_do_not_select_a_path
   - capabilities:
-      - cli:mesh-worker
+      - daemon:mesh-worker
       - feature:daemon-mesh-linux-wire
       - feature:daemon-mesh-separate-authority-lane
     checks:
@@ -915,13 +937,13 @@ coverage:
         tests:
           - http::cursor_isolation
   - capabilities:
-      - cli:serve
+      - daemon:serve
     checks:
       - job: core/foundation
         tests:
           - durable::acknowledged_cli_writes_survive_sigkill
   - capabilities:
-      - cli:setup-credential
+      - daemon:setup-credential
     checks:
       - job: core/foundation
         tests:
@@ -2038,7 +2060,7 @@ coverage:
           - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
           - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
   - capabilities:
-      - cli:join
+      - daemon:join
       - cli:node
       - cli:node list
       - cli:node show
@@ -2189,7 +2211,7 @@ coverage:
   - capabilities:
       - api:manageControlMembership
       - cli:node membership
-      - cli:control-request
+      - daemon:control-request
       - feature:daemon-learner-admission
       - feature:daemon-control-membership
       - feature:daemon-archived-control-proofs

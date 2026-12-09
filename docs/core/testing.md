@@ -62,7 +62,7 @@ permissions and no secrets. Register its test command and targets in the
 A group assigns one or more capability IDs to one or more hosted proofs.
 Qualified test names have the form `target::test_name`. A Rust library
 target uses its crate name, and a binary target uses a `-bin` suffix.
-The `-embedded` suffix selects the dashboard feature build. The job
+Daemon command IDs use `daemon:`, and API client command IDs use `cli:`. The job
 `core/foundation` is the foundation job inside the required `core` caller.
 
 | Capability ID | Hosted job | Example evidence |

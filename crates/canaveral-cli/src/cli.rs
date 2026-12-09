@@ -23,7 +23,7 @@ pub enum Output {
 }
 
 #[derive(Parser)]
-#[command(version, about, arg_required_else_help = true)]
+#[command(name = "canaveral", version, about, arg_required_else_help = true)]
 pub struct Args {
     #[arg(long, global = true, value_enum, default_value = "text")]
     pub output: Output,
