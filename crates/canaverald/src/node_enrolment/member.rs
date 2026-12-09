@@ -1337,7 +1337,7 @@ pub(super) async fn contact_placement(
             let remaining_ms = mesh::probe_grant(&probe, controller.node_id)
                 .await
                 .filter(|remaining| *remaining >= 10_000)
-                .ok_or(Failure::Api(ErrorCode::Unavailable))?;
+                .ok_or(Failure::Local(placement::POLL_WITHHELD))?;
             write_frame(
                 &mut stream,
                 &placement::Proof {

@@ -517,6 +517,24 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::placement::tests::every_running_execution_reports_within_seven_seconds_inside_its_budget
   - capabilities:
+      - feature:host-member-reports-executing-work-while-polls-are-withheld
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::a_withheld_poll_starts_nothing_but_executing_work_keeps_reporting
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::reports_of_executing_work_need_standing_not_a_mesh_grant
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:host-keeps-own-local-names-while-control-is-unreachable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_cut_off_host_keeps_its_own_running_replica_and_no_remote_one
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_withdrawal_committed_during_the_cut_governs_on_the_first_read
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_attachment_deadline_ends_a_cut_off_name
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_dead_supervision_loop_ends_a_cut_off_name_within_three_seconds
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
       - cli:host-executor
       - feature:host-executor-exact-durable-handoff
       - feature:host-executor-observation-freshness

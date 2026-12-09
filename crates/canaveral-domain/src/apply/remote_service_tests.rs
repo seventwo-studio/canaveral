@@ -4054,3 +4054,78 @@ fn a_remote_start_hold_names_its_history_and_replaces_the_generic_reason() {
         assert!(runbook.contains(&format!("`{reason}`")), "{reason}");
     }
 }
+
+/// A host reports executing work without a mesh grant, so control's own
+/// checks must refuse a fenced or stale-incarnation host for every
+/// executing result, before looking at the result itself.
+#[test]
+fn reports_of_executing_work_need_standing_not_a_mesh_grant() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    let work = dispatch(&tx, HOST, None).0.unwrap().work;
+    let report = |sequence, result| RemotePlacement::Report {
+        progress: RemoteProgress {
+            work,
+            sequence,
+            result,
+        },
+        enrolment_key: HOST_KEY.into(),
+    };
+    assert_eq!(
+        remote(&mut tx, CONTROL, report(1, RemoteResult::Accepted)),
+        Applied::Empty
+    );
+    assert!(!matches!(
+        remote(&mut tx, CONTROL, report(2, RemoteResult::Started)),
+        Applied::Rejected(_)
+    ));
+    let executing = [
+        RemoteResult::Started,
+        RemoteResult::Probe {
+            sample: ServiceProbeReport {
+                version: 1,
+                container: 0,
+                sequence: 1,
+                passed: true,
+            },
+        },
+        RemoteResult::Exited {
+            container: 0,
+            exit_status: 0,
+        },
+    ];
+    let healthy = fixture_node(&tx, HOST);
+    let mut fenced = healthy.clone();
+    fenced.cluster.placement.fenced = true;
+    let mut stale = healthy.clone();
+    stale.cluster.incarnation += 1;
+    for node in [fenced, stale] {
+        put_node(&mut tx, node);
+        for result in executing {
+            assert!(
+                matches!(
+                    remote(&mut tx, CONTROL, report(3, result)),
+                    Applied::Rejected(
+                        ErrorCode::PermanentReportAuthority | ErrorCode::StaleIncarnation
+                    )
+                ),
+                "{result:?}"
+            );
+        }
+    }
+    put_node(&mut tx, healthy);
+    assert!(!matches!(
+        remote(&mut tx, CONTROL, report(3, RemoteResult::Started)),
+        Applied::Rejected(_)
+    ));
+}

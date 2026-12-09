@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 pub(super) const REPLY_BYTES: usize = 512 * 1024;
@@ -16,6 +17,11 @@ const SCAN_PAUSE: Duration = Duration::from_secs(2);
 /// consumer 14 s, so that keeps 7 s of slack. One request per step keeps
 /// the loop within 20 of a node's 32 placement requests per five seconds.
 const SCAN_STEP: Duration = Duration::from_millis(250);
+/// A poll needs a mesh grant: an open gate, a verified direct path to the
+/// controller and at least 10 s left. Without one the member withholds the
+/// poll, so no new work is dispatched, but it keeps observing and reporting
+/// the work already executing on this host.
+pub(super) const POLL_WITHHELD: &str = "placement_poll_withheld";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -172,6 +178,19 @@ pub(super) struct Member {
     after: Option<Uuid>,
     observations: std::path::PathBuf,
     observation_after: u64,
+    /// Dispatches this member has seen executing, with the progress control
+    /// last acknowledged, so their reports continue while polls are
+    /// withheld. Memory only: after a restart a poll must deliver them first.
+    executing: BTreeMap<u64, RemoteDispatch>,
+    /// Permits delivered by the scan under way. A complete scan drops the
+    /// executing work it no longer delivers.
+    scanned: BTreeSet<u64>,
+    scan_complete: bool,
+    /// Whether the last poll was withheld for want of a mesh grant.
+    withheld: bool,
+    /// The last permit observed in the current withheld sweep, if one is
+    /// under way.
+    sweep: Option<u64>,
 }
 
 impl Member {
@@ -197,15 +216,22 @@ impl Member {
             after: None,
             observations: directory.to_path_buf(),
             observation_after: 0,
+            executing: BTreeMap::new(),
+            scanned: BTreeSet::new(),
+            scan_complete: false,
+            withheld: false,
+            sweep: None,
         })
     }
 
     /// How long to wait before the next pass: a short step while a scan is
-    /// under way (a report to send or more dispatches to poll), otherwise
-    /// and after any failure a full pause.
+    /// under way (a report to send, more dispatches to poll or more executing
+    /// work to observe while polls are withheld), otherwise and after any
+    /// failure a full pause.
     pub(super) fn next_pause(&self, passed: bool) -> Duration {
-        let mid_scan =
-            self.after.is_some() || matches!(self.journal.active, Some(Stage::Report { .. }));
+        let mid_scan = self.after.is_some()
+            || (self.withheld && self.sweep.is_some())
+            || matches!(self.journal.active, Some(Stage::Report { .. }));
         if passed && mid_scan {
             SCAN_STEP
         } else {
@@ -289,10 +315,12 @@ impl Member {
                         acknowledge_terminal(executor, progress)?;
                     }
                     self.forget_observation(progress.work)?;
+                    self.acknowledged(progress);
                 }
                 Err(Failure::Api(code)) if definitive_report_refusal(code) => {
                     log_report_refusal(progress, code);
                     self.after = None;
+                    self.executing.remove(&progress.work.permit.id);
                 }
                 Err(error) => return Err(error),
             }
@@ -302,8 +330,19 @@ impl Member {
             })?;
             return Ok(());
         }
+        if self.withheld && self.sweep.is_some() {
+            return self.report_executing(executor).await;
+        }
+        if self.after.is_none() {
+            // A new scan. A complete previous one shows which executing work
+            // control still delivers.
+            let scanned = std::mem::take(&mut self.scanned);
+            if std::mem::take(&mut self.scan_complete) {
+                self.executing.retain(|permit, _| scanned.contains(permit));
+            }
+        }
         let nonce = Uuid::new_v4();
-        let reply = exchange(
+        let reply = match exchange(
             Request::Poll {
                 nonce,
                 after: self.after,
@@ -311,9 +350,25 @@ impl Member {
             probe.clone(),
         )
         .await
-        .inspect_err(|error| {
-            tracing::debug!(request = "poll", path = "placement_v1/poll", %error, "dispatch poll failed");
-        })?;
+        {
+            Ok(reply) => reply,
+            Err(Failure::Local(reason)) if reason == POLL_WITHHELD => {
+                if !self.withheld {
+                    tracing::warn!(
+                        condition = POLL_WITHHELD,
+                        executing = self.executing.len(),
+                        "placement poll withheld: mesh grant unavailable; reporting executing work only"
+                    );
+                }
+                self.withheld = true;
+                self.after = None;
+                return self.report_executing(executor).await;
+            }
+            Err(error) => {
+                tracing::debug!(request = "poll", path = "placement_v1/poll", %error, "dispatch poll failed");
+                return Err(error);
+            }
+        };
         let Reply::Dispatch {
             nonce: echoed,
             controller,
@@ -333,7 +388,10 @@ impl Member {
         {
             return Err(local("stale or foreign placement reply"));
         }
+        self.withheld = false;
+        self.sweep = None;
         self.after = next_after;
+        self.scan_complete = next_after.is_none();
         let Some(dispatch) = dispatch else {
             if next_after.is_none() {
                 // A full scan did not deliver this work. Prepared work has no
@@ -364,11 +422,13 @@ impl Member {
         {
             return Err(local("dispatch belongs to a different execution"));
         }
+        self.scanned.insert(work.permit.id);
         let progress = dispatch.progress;
         if matches!(
             progress.map(|progress| progress.result),
             Some(RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent)
         ) {
+            self.executing.remove(&work.permit.id);
             if let (Some(executor), Some(progress)) = (executor, progress) {
                 acknowledge_terminal(executor, progress)?;
             }
@@ -446,6 +506,9 @@ impl Member {
         if result == RemoteResult::Accepted {
             return Err(local("executor returned an invalid result"));
         }
+        if executor.is_some() {
+            self.executing.insert(work.permit.id, (*dispatch).clone());
+        }
         if result != RemoteResult::Started
             && progress.is_some_and(|previous| result == previous.result)
         {
@@ -467,6 +530,73 @@ impl Member {
         };
         self.set(Journal {
             revision,
+            active: Some(Stage::Report { progress: next }),
+            ..self.journal
+        })?;
+        Ok(())
+    }
+
+    /// Control committed this progress: later reports of the same work
+    /// follow it, and terminal work is no longer executing.
+    fn acknowledged(&mut self, progress: RemoteProgress) {
+        let permit = progress.work.permit.id;
+        if matches!(
+            progress.result,
+            RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent
+        ) {
+            self.executing.remove(&permit);
+        } else if let Some(dispatch) = self
+            .executing
+            .get_mut(&permit)
+            .filter(|dispatch| dispatch.work == progress.work)
+        {
+            dispatch.progress = Some(progress);
+        }
+    }
+
+    /// While polls are withheld, observe the next executing dispatch and
+    /// queue its report. Observation cannot create, start or destroy
+    /// anything, and a report needs no mesh grant: control still checks the
+    /// host's standing, enrolment key, incarnation and execution fence. One
+    /// sweep visits each executing dispatch once at the scan step, and the
+    /// next one starts with another poll attempt.
+    async fn report_executing(&mut self, executor: Option<&dyn Executor>) -> Result<(), Failure> {
+        let withheld = Failure::Local(POLL_WITHHELD);
+        let Some(executor) = executor else {
+            return Err(withheld);
+        };
+        if self.journal.active.is_some() {
+            return Err(withheld);
+        }
+        let from = self.sweep.map_or(0, |last| last.saturating_add(1));
+        let Some(dispatch) = self.executing.range(from..).next().map(|(_, d)| d.clone()) else {
+            self.sweep = None;
+            return Err(withheld);
+        };
+        let permit = dispatch.work.permit.id;
+        self.sweep = self
+            .executing
+            .range(permit.saturating_add(1)..)
+            .next()
+            .map(|_| permit);
+        let result = tokio::time::timeout(DEADLINE, executor.observe(&dispatch))
+            .await
+            .unwrap_or(RemoteResult::Unknown);
+        if result == RemoteResult::Accepted {
+            return Err(local("executor returned an invalid result"));
+        }
+        let progress = dispatch.progress;
+        if result != RemoteResult::Started
+            && progress.is_some_and(|previous| result == previous.result)
+        {
+            return Ok(());
+        }
+        let next = RemoteProgress {
+            work: dispatch.work,
+            sequence: progress.map_or(2, |previous| previous.sequence.saturating_add(1)),
+            result,
+        };
+        self.set(Journal {
             active: Some(Stage::Report { progress: next }),
             ..self.journal
         })?;
@@ -1395,5 +1525,126 @@ mod tests {
             );
             assert!(member.journal.active.is_none());
         }
+    }
+
+    /// A withheld poll (no mesh grant) dispatches nothing new, while the work
+    /// already executing keeps reporting at the scan cadence, and an exit
+    /// seen during the outage is reported once and acknowledged.
+    #[tokio::test]
+    async fn a_withheld_poll_starts_nothing_but_executing_work_keeps_reporting() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let mut running = dispatch();
+        running.progress = Some(RemoteProgress {
+            work: running.work,
+            sequence: 2,
+            result: RemoteResult::Started,
+        });
+        let mut waiting = dispatch();
+        waiting.work.replica = 1;
+        waiting.work.permit.id = 99;
+        waiting.assignment_id = permanent_assignment(waiting.work.object, 1);
+        let executor = FakeExecutor::new(RemoteResult::Started);
+        let exited = FakeExecutor::new(RemoteResult::Exited {
+            container: 0,
+            exit_status: 1,
+        });
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let (probe, _probes) = mesh::probe_channel();
+        let clock = Cell::new(Duration::ZERO);
+        let granted = Cell::new(true);
+        let delivered = Cell::new(0);
+        let reports = RefCell::new(Vec::<(Duration, RemoteProgress)>::new());
+        let mut exchange = |request, _: mesh::Probe| {
+            ready(match request {
+                // What contact_placement returns without a mesh grant.
+                Request::Poll { .. } if !granted.get() => Err(Failure::Local(POLL_WITHHELD)),
+                Request::Poll { nonce, after } => {
+                    // The first page holds the running work. The waiting
+                    // work would follow on the next page, but every later
+                    // poll is withheld.
+                    let dispatch = if after.is_none() { &running } else { &waiting };
+                    delivered.set(delivered.get() + 1);
+                    Ok(Reply::Dispatch {
+                        nonce,
+                        controller: control(),
+                        recipient: subject,
+                        epoch: EPOCH,
+                        revision: 10,
+                        dispatch: Some(Box::new(dispatch.clone())),
+                        next_after: after.is_none().then(|| Uuid::from_u128(1)),
+                    })
+                }
+                Request::Report { nonce, progress } => {
+                    reports.borrow_mut().push((clock.get(), progress));
+                    Ok(Reply::Reported {
+                        nonce,
+                        recipient: subject,
+                        progress,
+                    })
+                }
+                _ => panic!("member loop sent an executor request"),
+            })
+        };
+        // With a grant the running work is delivered, observed and reported.
+        for _ in 0..2 {
+            let passed = member
+                .pass(&probe, Some(&executor), &mut exchange)
+                .await
+                .is_ok();
+            assert!(passed);
+            clock.set(clock.get() + member.next_pause(passed));
+        }
+        assert_eq!(reports.borrow().len(), 1);
+        assert_eq!(delivered.get(), 1);
+
+        // The grant lapses: no later poll delivers anything and nothing
+        // starts, but the running work reports at least every seven seconds.
+        granted.set(false);
+        let cut = clock.get();
+        while clock.get() < cut + Duration::from_secs(60) {
+            let passed = member
+                .pass(&probe, Some(&executor), &mut exchange)
+                .await
+                .is_ok();
+            clock.set(clock.get() + member.next_pause(passed));
+        }
+        assert_eq!(delivered.get(), 1);
+        assert_eq!(executor.starts.load(Ordering::SeqCst), 0);
+        let during = reports.borrow()[1..].to_vec();
+        assert!(during.len() >= 8, "{}", during.len());
+        let mut last = cut;
+        let mut sequence = 3;
+        for (at, progress) in &during {
+            assert!(*at - last <= Duration::from_secs(7), "{:?}", *at - last);
+            assert_eq!(progress.work, running.work);
+            assert_eq!(progress.result, RemoteResult::Started);
+            sequence += 1;
+            assert_eq!(progress.sequence, sequence);
+            last = *at;
+        }
+
+        // An exit observed while withheld is reported once and acknowledged.
+        let before = reports.borrow().len();
+        for _ in 0..20 {
+            let passed = member
+                .pass(&probe, Some(&exited), &mut exchange)
+                .await
+                .is_ok();
+            clock.set(clock.get() + member.next_pause(passed));
+        }
+        let after = reports.borrow()[before..].to_vec();
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].1.result,
+            RemoteResult::Exited {
+                container: 0,
+                exit_status: 1
+            }
+        );
+        assert_eq!(after[0].1.sequence, sequence + 1);
+        assert_eq!(exited.acknowledgements.load(Ordering::SeqCst), 1);
+        assert_eq!(exited.starts.load(Ordering::SeqCst), 0);
+        assert!(member.executing.is_empty());
     }
 }
