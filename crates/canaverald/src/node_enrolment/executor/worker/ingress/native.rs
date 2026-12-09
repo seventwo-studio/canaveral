@@ -286,6 +286,10 @@ async fn exchange(
 #[ignore = "requires isolated Linux network namespaces, nftables and conntrack"]
 async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() {
     assert_eq!(std::env::var("CNV_INGRESS_FIXTURE").as_deref(), Ok("1"));
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
     let first = network::NetNamespace::ingress().unwrap();
     let second = network::NetNamespace::ingress().unwrap();
     connect_mesh(&first, &second);
@@ -667,14 +671,62 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
 
     // Keep a second attachment in the journal and fence it before replaying
     // cleanup. This uses the controller's actual network fence path.
-    let mut fenced = empty;
+    let mut fenced = projection;
     fenced.revision += 1;
-    fenced.publications[0].generation += 1;
-    fenced.publications[0].assignment_id = Uuid::from_u128(17);
-    fenced.publications[0].project_connections = 2;
-    let fenced_row = Row::from(&fenced.publications[0]).unwrap();
-    let prepared = restarted.prepare(&fenced, horizon(), &[]).await.unwrap();
+    fenced.withdrawals.clear();
+    let mut publication = empty.publications.pop().unwrap();
+    publication.generation += 1;
+    publication.assignment_id = Uuid::from_u128(17);
+    publication.project_connections = 2;
+    for backend in &mut publication.backends {
+        backend.valid_until += 10;
+    }
+    let fenced_row = Row::from(&publication).unwrap();
+
+    // A cold attachment can take longer than the packet gate's three-second
+    // snapshot window. Prepare it under the lease, then use a fresh snapshot
+    // for admission without extending that lease.
+    fenced.preparations.push(IngressPreparation {
+        listener: fenced_row.retirement,
+        assignment_id: publication.assignment_id,
+        source: publication.source,
+        source_slice_generation: publication.source_slice_generation,
+    });
+    let preparation = horizon();
+    let prepared = restarted.prepare(&fenced, preparation, &[]).await.unwrap();
+    assert!(prepared.ports.is_empty());
+    assert!(
+        restarted
+            .state
+            .lock()
+            .unwrap()
+            .live
+            .get(&key(fenced_row.retirement))
+            .is_some_and(|live| live.activated),
+        "restarted worker could not prepare the new attachment"
+    );
+
+    fenced.revision += 1;
+    fenced.preparations.clear();
+    fenced.publications.push(publication);
+    let admission = Horizon {
+        lease_deadline_nanos: preparation.lease_deadline_nanos,
+        ..horizon()
+    };
+    let prepared = restarted.prepare(&fenced, admission, &[]).await.unwrap();
+    assert!(
+        prepared.address_in_use.is_empty(),
+        "withdrawn listener still occupies its public address"
+    );
+    assert!(
+        prepared.gates.contains_key(&(route, local_backend.permit)),
+        "restarted worker did not install the local backend gate"
+    );
     assert_eq!(prepared.ports.len(), 1);
+    assert_eq!(
+        prepared.ports[0].listener.local_addr().unwrap(),
+        public_address
+    );
     drop(prepared);
     {
         let mut networks = host.networks().unwrap();
