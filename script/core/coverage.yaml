@@ -323,6 +323,12 @@ coverage:
           - canaveral_store::database::writer_hold_tests::a_long_writer_hold_is_named_busy_while_held_and_for_five_seconds_after
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:daemon-logs-raft-from-warn
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::tests::raft_logs_from_warn_and_the_daemon_from_info
+  - capabilities:
       - feature:raft-store-names-startup-timeout-and-tasks-outliving-shutdown
     checks:
       - job: core/foundation
@@ -551,6 +557,9 @@ coverage:
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_withdrawal_committed_during_the_cut_governs_on_the_first_read
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_attachment_deadline_ends_a_cut_off_name
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_dead_supervision_loop_ends_a_cut_off_name_within_three_seconds
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_read_control_never_answers_keeps_the_own_name_past_the_page_window
+          - canaverald-bin::node_enrolment::control::tests::an_unreachable_control_is_a_network_failure_not_an_untrusted_one
+          - canaverald-bin::node_enrolment::executor::threads::tests::endpoint_reads_complete_on_a_plain_thread_under_their_bound
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
       - cli:host-executor

@@ -351,6 +351,10 @@ cannot authorize a retry.
 
 These log lines only name what happened; none changes an outcome.
 
+The daemon logs at INFO, but Raft (the `openraft` crate) logs only from WARN
+up: its INFO lines narrate every heartbeat and command, several a second on
+a control node.
+
 | Condition | When | Fields |
 |---|---|---|
 | `raft_store_startup_timed_out` | The store did not become ready within its 10 s startup bound. Opening fails as before. | `limit_ms` |

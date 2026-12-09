@@ -747,6 +747,12 @@ answers only from current evidence, as above. The first page control
 returns governs, so a withdrawal committed during the cut applies on the
 first successful read.
 
+A read with no answer within its 2 s bound failed in transit, as on a path
+that drops packets: the host records it like any other network failure
+instead of letting the page lapse. A control endpoint that refuses or never
+completes a connection is unreachable, not untrusted; only a connection
+whose TLS handshake fails is reported against the trust bundle.
+
 When the resolver stops answering a replica whose task still runs, the
 host logs `host_executor_local_name_withdrawn` at warn, once per change of
 cause: `row_absent` (control's page no longer lists it, its readiness

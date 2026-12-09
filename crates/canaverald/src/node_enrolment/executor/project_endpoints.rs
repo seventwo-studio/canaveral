@@ -572,6 +572,67 @@ mod tests {
         }
     }
 
+    /// The live cut: control's address dropped both ways. Reads go to a
+    /// loopback listener that is bound but never accepts, so the kernel
+    /// completes TCP and nothing ever answers. Each read runs on the real
+    /// read thread under its real bound and is recorded as the worker
+    /// records it; the host's own name outlives the page's 3 s window.
+    #[test]
+    fn a_read_control_never_answers_keeps_the_own_name_past_the_page_window() {
+        let silent = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = silent.local_addr().unwrap();
+        let mut evidence = Evidence::default();
+        evidence.set(shared(10, 1, true), time(0), time(1));
+        evidence.set(shared(11, 2, true), time(700), time(701));
+        let evidence = Arc::new(std::sync::Mutex::new(evidence));
+        let recorder = evidence.clone();
+        let started = std::time::Instant::now();
+        let (failures, failed) = std::sync::mpsc::channel();
+        let mut reads = 0;
+        let thread = threads::spawn_reads(
+            Arc::new(threads::io_runtime().unwrap()),
+            READ_BOUND,
+            READ_PERIOD,
+            move || {
+                let sent = time(1_400 + started.elapsed().as_millis() as u64);
+                Ok((sent, async move {
+                    let mut stream = tokio::net::TcpStream::connect(address)
+                        .await
+                        .map_err(|_| Failure::Api(ErrorCode::NotFound))?;
+                    let mut byte = [0];
+                    tokio::io::AsyncReadExt::read(&mut stream, &mut byte)
+                        .await
+                        .map_err(|_| Failure::Api(ErrorCode::NotFound))?;
+                    Ok::<ProjectEndpointSnapshot, Failure>(shared(12, 3, false))
+                }))
+            },
+            move |result| {
+                let (sent, outcome) = result.expect("read built");
+                let error = outcome.expect_err("control never answers");
+                recorder.lock().unwrap().failed(sent, &error);
+                failures.send(error).unwrap();
+                reads += 1;
+                reads < 3
+            },
+        )
+        .unwrap();
+        for _ in 0..3 {
+            let error = failed.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(matches!(error, Failure::Network), "{error:?}");
+        }
+        assert_eq!(thread.join().unwrap(), Some(()));
+        drop(silent);
+        // Three bounded reads took at least 6 s: the last page, sent at
+        // 0.7 s, lapsed at 3.7 s, and the own name is still answered.
+        let evidence = evidence.lock().unwrap();
+        let now = time(1_400 + started.elapsed().as_millis() as u64);
+        assert!(now > time(3_700));
+        assert!(evidence.snapshot(now).is_none());
+        let running = Some(Instant(now.0 + SUPERVISION_MS * 1_000_000));
+        assert_eq!(local_name(Some(&evidence), now, work(), running), Ok(()));
+        assert_eq!(answer(&evidence, now, running), Some((vec![3], vec![])));
+    }
+
     #[test]
     fn a_withdrawal_committed_during_the_cut_governs_on_the_first_read() {
         let mut evidence = cut_off_at_one_second();
