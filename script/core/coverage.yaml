@@ -4062,6 +4062,13 @@ coverage:
           - canaverald-bin::node_enrolment::control::replica::tests::learner_reinstalls_seed_pins_on_restart_before_catch_up
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::controller_can_host_only_with_fresh_admission_and_normal_eligibility
   - capabilities:
+      - feature:host-control-contact-diagnostics
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::member::tests::control_contact_distinguishes_unreachable_transport_and_authentication
+          - canaverald-bin::node_enrolment::placement::tests::poll_status_recovers_only_after_a_current_dispatch_reply
+  - capabilities:
       - feature:mesh-live-kernel-grant-readback
     checks:
       - job: core/mesh-control

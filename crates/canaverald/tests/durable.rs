@@ -236,9 +236,10 @@ impl Daemon {
         .unwrap();
         assert!(
             output.status.success(),
-            "CLI command {} failed with {}",
+            "CLI command {} failed with {}\nstderr: {}",
             args[0],
-            output.status
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
         );
         serde_json::from_slice(&output.stdout).unwrap()
     }
@@ -817,8 +818,8 @@ async fn first_voter_enrols_as_host_and_reopens_with_ordinary_renewal() {
     let work = WorkingDirectory::new();
     let state = work.path().join("state");
     let enrolment = state.join("node-enrolment.json");
-    let start = || {
-        let mut command = Daemon::base_command_with_host(&work, 0, "true");
+    let start = |port| {
+        let mut command = Daemon::base_command_with_host(&work, port, "true");
         command
             .arg("--runtime-dir")
             .arg(work.path().join("run"))
@@ -831,7 +832,9 @@ async fn first_voter_enrols_as_host_and_reopens_with_ordinary_renewal() {
             ]);
         command
     };
-    let mut daemon = Daemon::from_child(start().spawn().unwrap()).await;
+    let mut daemon = Daemon::from_child(start(0).spawn().unwrap()).await;
+    // Both restarts reopen the same API origin used by the operator session.
+    let api_port = daemon.address.port();
     let first = timeout(TIMEOUT, async {
         loop {
             match std::fs::read(&enrolment) {
@@ -881,7 +884,7 @@ async fn first_voter_enrols_as_host_and_reopens_with_ordinary_renewal() {
     daemon.kill().await;
 
     let restarted = Daemon::from_child(
-        start()
+        start(api_port)
             .args(["--node-renew-before-seconds", "86400"])
             .spawn()
             .unwrap(),
@@ -910,7 +913,7 @@ async fn first_voter_enrols_as_host_and_reopens_with_ordinary_renewal() {
     restarted.stop("-TERM").await;
 
     std::fs::write(&enrolment, b"{").unwrap();
-    let control_only = Daemon::from_child(start().spawn().unwrap()).await;
+    let control_only = Daemon::from_child(start(api_port).spawn().unwrap()).await;
     let node = marker["nodeId"].as_str().unwrap();
     let shown = control_only.cli(&work, &["node", "show", node]).await;
     assert_eq!(shown["id"], node);

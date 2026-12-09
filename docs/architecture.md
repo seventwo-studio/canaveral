@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D37 and cited where it is used.
+  with a D-number and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Default**: a recommendation of this document, adopted as the working
@@ -133,6 +133,12 @@ A single machine runs both roles and is a full installation. A larger
 installation may add host-only nodes and control-only nodes. A control-only
 node is cheap, which makes it the natural tiebreaker for a two-machine
 installation (see [clustering](#clustering-and-failover)).
+
+A control node dedicated to one organisation may run tenant containers
+(D43). The containers share the host kernel with the cluster CA key and the
+control database. A kernel or container runtime escape can expose the key
+and every organisation's state in that database. Operators who host more
+than one organisation should keep control nodes free of tenant containers.
 
 ### Control role
 
@@ -1039,3 +1045,4 @@ it differed from the offered options.
 | D35 | Control trust growth (6 December 2026) | Asked whether a member with a single pinned control authority should advance automatically when the control set grows or require operator confirmation. Answered "Automatic". |
 | D36 | Service replica (6 December 2026) | Asked what one replica means for a service with several containers: "The whole service". Each replica places a complete copy of the containers together on one node. |
 | D37 | Failing health checks (6 December 2026) | Asked what happens when checks fail but the container has not exited: "Stop sending traffic only". Mark the replica unready. Restart only after a container exits, according to its restart policy with bounded backoff. |
+| D43 | Tenant containers on a dedicated control node (2026-12-09) | A control node dedicated to one organisation may run tenant containers regardless of how many organisations the installation hosts. Document the shared-kernel risk. A kernel or runtime escape there can expose the cluster CA key and every organisation's state in the control database. Operators who host more than one organisation should keep control nodes free of tenant containers. |

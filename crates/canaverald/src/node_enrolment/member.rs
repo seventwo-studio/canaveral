@@ -9,6 +9,26 @@ use rustls::pki_types::ServerName;
 use std::{collections::BTreeMap, os::unix::fs::MetadataExt, path::PathBuf};
 use tokio::net::TcpStream;
 
+const CONTROL_ENDPOINT_UNREACHABLE: &str =
+    "control_endpoint_unreachable: no control endpoint reachable";
+const CONTROL_TLS_INCOMPLETE: &str =
+    "control_tls_incomplete: could not complete TLS with a control endpoint";
+const CONTROL_AUTHENTICATION_FAILED: &str =
+    "control_authentication_failed: could not authenticate a control node with the configured trust bundle";
+const CONTROL_CERTIFICATE_TIME: &str =
+    "control_authentication_failed: node TLS certificate is outside its validity interval; check clock synchronisation";
+
+pub(super) fn control_contact_condition(error: &Failure) -> Option<&'static str> {
+    match error {
+        Failure::Local(CONTROL_ENDPOINT_UNREACHABLE) => Some("control_endpoint_unreachable"),
+        Failure::Local(CONTROL_TLS_INCOMPLETE) => Some("control_tls_incomplete"),
+        Failure::Local(CONTROL_AUTHENTICATION_FAILED | CONTROL_CERTIFICATE_TIME) => {
+            Some("control_authentication_failed")
+        }
+        _ => None,
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct Join {
     #[arg(
@@ -125,6 +145,7 @@ impl MemberState {
             .await
             .map_err(|error| match error {
                 Failure::Network
+                | Failure::Local(CONTROL_ENDPOINT_UNREACHABLE | CONTROL_TLS_INCOMPLETE)
                 | Failure::Api(
                     ErrorCode::RateLimited
                     | ErrorCode::Unavailable
@@ -694,7 +715,9 @@ async fn report_inventory(
         let success = result.is_ok();
         if let Err(error) = result {
             if !failed {
-                tracing::warn!(%error, "node inventory contact failed");
+                let condition =
+                    control_contact_condition(&error).unwrap_or("node_inventory_contact_failed");
+                tracing::warn!(condition, %error, "node inventory contact failed");
             }
         }
         if success && !connected {
@@ -1077,18 +1100,32 @@ pub(super) fn certificate_diagnostic(error: &rustls::Error) -> Option<Failure> {
     match error {
         rustls::Error::InvalidCertificate(
             NotValidYet | NotValidYetContext { .. } | Expired | ExpiredContext { .. },
-        ) => Some(local(
-            "node TLS certificate is outside its validity interval; check clock synchronisation",
-        )),
+        ) => Some(local(CONTROL_CERTIFICATE_TIME)),
         _ => None,
     }
 }
 
 fn handshake_error(error: &std::io::Error) -> Option<Failure> {
-    error
-        .get_ref()?
-        .downcast_ref::<rustls::Error>()
-        .and_then(certificate_diagnostic)
+    use rustls::{AlertDescription as Alert, Error};
+    let error = error.get_ref()?.downcast_ref::<Error>()?;
+    let authentication_failed = match error {
+        Error::InvalidCertificate(..) | Error::NoCertificatesPresented => true,
+        Error::AlertReceived(alert) => matches!(
+            alert,
+            Alert::BadCertificate
+                | Alert::UnsupportedCertificate
+                | Alert::CertificateRevoked
+                | Alert::CertificateExpired
+                | Alert::CertificateUnknown
+                | Alert::UnknownCA
+                | Alert::AccessDenied
+                | Alert::CertificateRequired
+        ),
+        _ => false,
+    };
+    authentication_failed.then(|| {
+        certificate_diagnostic(error).unwrap_or_else(|| local(CONTROL_AUTHENTICATION_FAILED))
+    })
 }
 
 type Connection = tokio_rustls::client::TlsStream<TcpStream>;
@@ -1110,34 +1147,36 @@ pub(super) async fn connect(
     };
     config.resumption = rustls::client::Resumption::disabled();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    tokio::time::timeout(DEADLINE, async {
-        let mut diagnostic = None;
+    let server = ServerName::try_from(SERVER_NAME).map_err(|_| crypto_error())?;
+    let mut transport = CONTROL_ENDPOINT_UNREACHABLE;
+    let mut diagnostic = None;
+    let connected = tokio::time::timeout(DEADLINE, async {
         for endpoint in endpoints {
             let result = tokio::time::timeout(Duration::from_secs(4), async {
-                let stream = TcpStream::connect(endpoint)
-                    .await
-                    .map_err(|_| Failure::Network)?;
-                connector
-                    .connect(
-                        ServerName::try_from(SERVER_NAME).map_err(|_| crypto_error())?,
-                        stream,
-                    )
-                    .await
-                    .map_err(|error| handshake_error(&error).unwrap_or(Failure::Network))
+                let stream = TcpStream::connect(endpoint).await.ok()?;
+                transport = CONTROL_TLS_INCOMPLETE;
+                match connector.connect(server.clone(), stream).await {
+                    Ok(stream) => Some(stream),
+                    Err(error) => {
+                        if let Some(error) = handshake_error(&error) {
+                            diagnostic = Some(error);
+                        }
+                        None
+                    }
+                }
             })
             .await;
-            match result {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(Failure::Local(message))) => diagnostic = Some(Failure::Local(message)),
-                _ => {}
+            if let Ok(Some(stream)) = result {
+                return Some(stream);
             }
         }
-        Err(diagnostic.unwrap_or_else(|| {
-            local("could not authenticate a control node with the configured trust bundle")
-        }))
+        None
     })
-    .await
-    .map_err(|_| Failure::Network)?
+    .await;
+    connected
+        .ok()
+        .flatten()
+        .ok_or_else(|| diagnostic.unwrap_or_else(|| local(transport)))
 }
 
 pub(super) async fn exchange(
@@ -1454,6 +1493,34 @@ pub(super) async fn recover_fixture(
 mod tests {
     use super::*;
     use canaverald::control_renewal::SupervisorHeartbeat;
+
+    #[tokio::test]
+    async fn control_contact_distinguishes_unreachable_transport_and_authentication() {
+        let mut params = CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let certificate = params.self_signed(&key().unwrap()).unwrap();
+        let root = PublicControlCa::from_base64(&STANDARD.encode(certificate.der())).unwrap();
+        let Err(unreachable) = connect(&[], &[root], None).await else {
+            panic!("there were no endpoints to connect to");
+        };
+        assert_eq!(
+            control_contact_condition(&unreachable),
+            Some("control_endpoint_unreachable")
+        );
+        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(handshake_error(&eof).is_none());
+        assert_eq!(
+            control_contact_condition(&local(CONTROL_TLS_INCOMPLETE)),
+            Some("control_tls_incomplete")
+        );
+        let rejected = std::io::Error::other(rustls::Error::AlertReceived(
+            rustls::AlertDescription::UnknownCA,
+        ));
+        assert_eq!(
+            control_contact_condition(&handshake_error(&rejected).unwrap()),
+            Some("control_authentication_failed")
+        );
+    }
 
     #[tokio::test]
     async fn bootstrap_refuses_a_saved_member_from_a_different_incarnation() {

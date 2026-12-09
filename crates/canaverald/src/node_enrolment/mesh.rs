@@ -780,12 +780,19 @@ pub(super) async fn drive<F, Fut>(
             .await?;
             let fetch_error = match &result {
                 Ok(Ok(_)) => None,
-                Ok(Err(error)) => Some(error.to_string()),
-                Err(_) => Some("mesh plan request timed out".into()),
+                Ok(Err(error)) => Some((
+                    super::member::control_contact_condition(error)
+                        .unwrap_or("mesh_plan_fetch_failed"),
+                    error.to_string(),
+                )),
+                Err(_) => Some((
+                    "mesh_plan_fetch_timeout",
+                    "mesh plan request timed out".into(),
+                )),
             };
             if fetch_error != previous_fetch_error {
-                if let Some(error) = &fetch_error {
-                    tracing::warn!(%error, "mesh plan fetch failed");
+                if let Some((condition, error)) = &fetch_error {
+                    tracing::warn!(condition, %error, "mesh plan fetch failed");
                 }
                 previous_fetch_error = fetch_error;
             }
