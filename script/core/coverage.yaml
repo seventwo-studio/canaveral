@@ -1,6 +1,17 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:ingress-acme-authority
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::acme::tests::lost_finalise_reply_recovers_the_existing_order_before_sending_a_csr
+          - canaverald::acme::tests::uncertain_creation_returns_without_a_second_order_request
+          - canaverald::acme::tests::directory_locators_and_certificate_chain_have_strict_boundaries
+          - canaverald::acme::tests::account_registration_reuses_the_provisioned_key
+          - canaverald::acme::tests::production_transport_refuses_cross_authority_requests_before_io
+          - canaverald-bin::config::tests::acme_directory_accepts_staging_and_prioritises_the_flag
+  - capabilities:
       - feature:hostname-canonicalization
     checks:
       - job: core/foundation

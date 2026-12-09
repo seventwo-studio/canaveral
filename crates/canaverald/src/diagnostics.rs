@@ -31,6 +31,7 @@ type Membership<S> = Arc<
 /// Local context supplied by the control process, separate from replicated state.
 pub struct Diagnostics<S> {
     pub node_id: Uuid,
+    pub acme_directory: crate::acme::Directory,
     pub hostname_resolver: Arc<dyn crate::HostnameTxtResolver>,
     pub started: Instant,
     pub host_enabled: bool,
@@ -44,6 +45,7 @@ impl Diagnostics<SqliteStore> {
     pub fn sqlite(store: &SqliteStore, host_enabled: bool, started: Instant) -> Self {
         Self {
             node_id: store.identity().node_id,
+            acme_directory: crate::acme::Directory::default(),
             hostname_resolver: Arc::new(crate::api::hostname::SystemResolver),
             started,
             host_enabled,

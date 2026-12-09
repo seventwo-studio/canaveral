@@ -258,3 +258,22 @@ acknowledged within 60 committed seconds. Confirmed failures record a reason
 and retry after five committed minutes. Renewal becomes due at two-thirds
 of the certificate lifetime. A failed renewal retains the prior certificate
 until its expiry.
+
+### Certificate authority configuration
+
+The control daemon accepts the Let's Encrypt production or staging directory
+URL in `acme_directory`, the `--acme-directory` flag, or
+`CANAVERAL_CORE_ACME_DIRECTORY`. The flag or environment value takes
+precedence over the configuration file. Production is the default.
+Set `acme_directory` to
+`https://acme-staging-v02.api.letsencrypt.org/directory`
+for staging. Every control node handling the installation's orders needs
+the same selection. Keep the directory fixed while an order is outstanding.
+
+The adapter uses the supplied P-256 account key and requires explicit
+acceptance of the authority's terms before account registration. It
+restricts network requests to the configured authority and accepts only
+an exact-name HTTP-01 authorization. If a finalisation response is lost,
+recover the known order and read its status before deciding whether to
+send the CSR again. An unknown new-order outcome stays held for
+reconciliation. The configuration and adapter alone initiate no orders.

@@ -305,6 +305,7 @@ impl Server {
         };
         Diagnostics {
             node_id: node.id,
+            acme_directory: canaverald::acme::Directory::default(),
             hostname_resolver,
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),

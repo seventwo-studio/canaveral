@@ -2,6 +2,7 @@
 
 //! HTTP control plane and local host supervision for Canaveral.
 
+pub mod acme;
 mod api;
 mod asset_types;
 mod auth;
