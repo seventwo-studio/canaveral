@@ -1187,6 +1187,26 @@ Linking the fixture's test binary needs about 2.5 GB of memory. With
 six build jobs on a 2-CPU, 4 GB guest without swap the kernel killed
 `ld`; two jobs linked it.
 
+## Ingress native case at f4c48ed0 (single-machine rehearsal)
+
+The ingress case ran three times in a row in c1 from one test binary,
+built with two jobs.
+
+| Run | Result |
+| --- | --- |
+| 1 (26.9 s) | Pass |
+| 2 | Fail at `native.rs:656`, `Elapsed` |
+| 3 (28.6 s) | Pass |
+
+The worker's timings were the same in all three runs: attachment
+preparation 729 to 1485 ms when cold and 141 to 224 ms afterwards, gate
+installation 110 to 121 ms with `installed=true` every time. Run 2
+failed at the same step as the earlier 4d90c57c failure: after the flow
+cutoff the fixture waited for the listener and its gate, the gate was
+installed in 118 ms, and the direct probe to the exact local backend was
+still not accepted within the wait. Three passes in a row were not
+reached.
+
 ## Guest journal size
 
 Control logs every Raft heartbeat at INFO, about ten lines a second, for
@@ -1200,6 +1220,50 @@ The target is the `openraft::core::raft_core` module. Within one session
 this filled c1's journal to 1 GB and, with the build output, left too
 little space to link the fixtures. Vacuum the journal on the control
 guest before a build, for example `journalctl --vacuum-size=300M`.
+
+## Control cut and journal volume at ce1c50a2 (single-machine rehearsal)
+
+The same three guests on one Mac ran these checks. They are not
+separate-machine acceptance. ce1c50a2 replaced 7fed6382 on all three
+guests in place; 7fed6382 stays the rollback. The control path was cut
+on c3 as before, with an `inet` table dropping host-namespace packets to
+and from control's LAN address. Permit 82 is c3's nginx replica and
+permit 83 c3's busybox client. Times are seconds from the cut.
+
+| Check | Result |
+| --- | --- |
+| 40 s cut: c3's own names during the cut | Held throughout; no withdrawal |
+| 40 s cut: after the path returns | Both withdrawn with `row_absent` at 41.4 s; client restored 3.3 s after the path returned, nginx 18.7 s after, following `permanent_report_stale` for its report |
+| 100 s cut: c3's own names | Held until the kernel attachment deadline: queries timed out at 87.7 s; `host_executor_lease_expired` at 88.3 and 89.7 s stopped both tasks |
+| Control journal | About 580 lines a minute before, none in five minutes after |
+| `control_store_unavailable` | None on any guest after the deploy |
+| Mesh worker freeze and networkd restart | Local names held, as at 7fed6382 |
+
+- 40 s cut: c2's replica left c3's answers at 3.0 seconds and c3's left
+  c2's answers at 13.5 seconds. The gate expired at 19.1 seconds and cut
+  HTTP to c2's replica at 21.0 seconds. The path returned at 40.2
+  seconds; the gate reopened at 41.6 seconds. Both of c3's names were
+  then withdrawn with cause `row_absent`, and c3's client got SERVFAIL
+  until 49.5 seconds for the remote name and 58.7 seconds for its own
+  replica. The client's name was restored at 43.6 seconds. The nginx
+  report was refused with `permanent_report_stale` at 42.0 seconds and
+  its name was restored at 58.9 seconds.
+- 100 s cut: both names were withdrawn with cause `read_failed` at 2.0
+  and 2.1 seconds and restored 0.4 seconds later; c3's client saw one
+  SERVFAIL. c3's own replica then answered until 87.7 seconds, when the
+  kernel attachment expired. No local-name withdrawal was logged at the
+  deadline; the lease expiry stopped the tasks instead. After the path
+  returned at 100.2 seconds, replacements ran at 117.6 and 129.7 seconds
+  and c3's address returned to c2's answers at 142.5 seconds.
+- Mesh worker freeze: c3's own replica answered every second; the remote
+  name left at 1.2 seconds and returned at 20.8 seconds;
+  `placement_poll_withheld` was logged once.
+- networkd restart on c2 without the drop-ins: c2's own replica answered
+  throughout; `prepare` restored the routes and both names returned 1.1
+  seconds after it started.
+- Control logged 2897 lines in five minutes before the deploy, all but
+  one from `openraft`, and none in five minutes after it.
+- Afterwards nginx had two Ready replicas and both clients were Ready.
 
 To leave and join again from a clean state, stop the host's units, then
 remove its containerd tasks and containers, the images of the
