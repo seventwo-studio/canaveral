@@ -112,7 +112,12 @@ The next create makes a namespace of the live journal's own.
 A journal removes its own namespace once it is empty, so a host removed after
 a clean drain leaves nothing behind. The executor tries this only when its
 queue holds no execution and no execution or recovery thread runs, so no
-image preparer can be writing to the namespace. The journal must also
+image preparer can be writing to the namespace, and only once the host has
+stayed that way for 60 s. Any queued execution restarts the period. A
+replacement dispatched after a restart or redeploy, which the lab saw arrive
+5 to 12 s after the old replicas went, therefore finds its images in place
+instead of pulling them again. An executor that stops with an empty queue,
+such as one drained before its host is removed, tries the removal at once. The journal must also
 account for no replica that is not destroyed and no pending operation. The
 same checks as the operator's clear apply: only the journal's own label, and
 no container, task, active snapshot, lease or other journal's image. The

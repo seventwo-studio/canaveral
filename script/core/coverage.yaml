@@ -700,6 +700,13 @@ coverage:
         tests:
           - canaveral_container::runtime::tests::an_emptied_namespace_is_retired_only_after_the_last_destroy
   - capabilities:
+      - feature:host-executor-keeps-an-emptied-namespace-for-a-replacement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::a_restart_keeps_the_images_for_a_replacement_dispatched_after_the_old_replicas_go
+          - canaverald-bin::node_enrolment::executor::tests::a_retained_namespace_is_named_once_and_retried_after_a_pause
+  - capabilities:
       - cli:host-executor-clear-namespace
       - feature:host-executor-operator-clears-a-foreign-namespace
       - container-operation:Runtime.clear_foreign_namespace
