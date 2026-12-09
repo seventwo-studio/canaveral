@@ -39,12 +39,6 @@ jobs:
       - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
       - run: cargo build -p canaveral-cli --locked
       - run: cargo test -p canaverald -p canaveral-cli --locked
-      - name: Check the daemon with an embedded dashboard fixture
-        env:
-          CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard
-        run: |
-          cargo clippy -p canaverald --all-targets --features embedded-dashboard --locked -- -D warnings
-          cargo test -p canaverald --features embedded-dashboard --locked
       - name: Install checksum-pinned cargo-deny
         env:
           DENY_TARGET: ${{ matrix.deny-target }}

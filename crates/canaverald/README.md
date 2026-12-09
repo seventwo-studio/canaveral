@@ -1,8 +1,7 @@
 # Canaveral daemon and CLI
 
-`canaverald` serves the [foundation API](../../api/openapi.yaml), optionally
-hosts the built dashboard and supervises the local node's inventory reports.
-The library accepts an injected `Store`. The daemon uses durable SQLite with
+`canaverald` serves the [foundation API](../../api/openapi.yaml) and supervises the
+local node's inventory reports. The library accepts an injected `Store`. The daemon uses durable SQLite with
 single-voter Raft. It records the installation and node IDs in `identity.json`
 in the state directory before serving traffic. Once that marker exists,
 startup requires the matching database.
@@ -64,7 +63,6 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 | `origin` | `--origin` | `ORIGIN` |
 | `tls_cert` | `--tls-cert` | `TLS_CERT` |
 | `tls_key` | `--tls-key` | `TLS_KEY` |
-| `dashboard` | `--dashboard` | `DASHBOARD` |
 | `state_dir` | `--state-dir` | `STATE_DIR` |
 | `runtime_dir` | `--runtime-dir` | `RUNTIME_DIR` |
 | `control` | `--control true\|false` | `CONTROL` |
@@ -110,29 +108,17 @@ per minute. After 50 failed verifications across prefixes, the daemon
 paces subsequent verifications for that account at one every 1.2 seconds.
 Setup checks the credential before using its separate password hashing pool.
 
-## Dashboard and installer builds
+## Dashboard deployment
 
-Build the dashboard first, then embed its files in the release binary.
+Deploy the dashboard as a separate web application. To use the API's
+existing browser session cookies, serve the dashboard and proxy `/api/v1`
+through a single HTTPS origin. Forward the original Host and Origin headers
+and support WebSocket upgrades. Configure the daemon's `--origin` to match
+that public HTTPS origin exactly and enable TLS on its API listener.
 
-```sh
-cargo build -p canaverald --release --locked --features embedded-dashboard
-```
+Remove the `dashboard` key from any existing daemon JSON configuration.
 
-The feature is off by default. When enabled it reads `dashboard/foundation/dist`
-from the repository root, or the directory named by `CANAVERAL_DASHBOARD_DIST`.
-Relative values are resolved from this crate. The build requires `index.html`
-and precompresses text with gzip when that saves space. The daemon needs
-only the resulting binary. `canaverald --version --verbose` reports the
-embedded dashboard's SHA-256 digest when available.
-
-Point `serve --dashboard DIR` at a trusted build directory to override the
-embedded files. With neither source the daemon serves a small page linking
-to the API. Extensionless navigation with `Accept: text/html` can fall back
-to `index.html`. HTML is revalidated and fingerprinted assets are cached
-as immutable. The API namespace uses `no-store`. The dashboard CSP permits
-scripts, fonts, images and connections from its configured origin,
-including the WebSocket. It permits inline style elements for the dashboard's
-dialog scroll locking and disallows inline style attributes.
+## Installer builds
 
 The integration build with the `installer` feature exposes
 `install [--allow-state-format-change]` and

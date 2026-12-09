@@ -153,6 +153,34 @@ export function daemonCommandViolations(source) {
     .map(variant => `${daemon} declares non-local command ${variant}`);
 }
 
+export function daemonAssetViolations(pkg, sourceFiles) {
+  const violations = [];
+  if (Object.keys(pkg.features).some(feature => /dashboard/i.test(feature))) {
+    violations.push(`${daemon} declares a dashboard feature`);
+  }
+  for (const dep of pkg.dependencies) {
+    if (dep.kind !== 'dev' && (['include_dir', 'rust-embed'].includes(dep.name)
+      || (dep.name === 'tower-http' && dep.features.some(feature => ['fs', 'full'].includes(feature))))) {
+      violations.push(`${daemon} depends on ${dep.name} for static assets`);
+    }
+  }
+  for (const [file, source] of sourceFiles) {
+    if (/\.(?:html?|js|css)$|(?:^|\/)dashboard(?:\.rs|\/)/i.test(file)
+      || /\b(?:ServeDir|ServeFile|Html|include_dir|CANAVERAL_DASHBOARD_DIST|embedded_digest)\b|text\/html|dashboard\/(?:foundation\/)?dist|include_(?:bytes|str)!\s*\([^;]*?\.(?:html?|js|css)"/.test(source)) {
+      violations.push(`${file} embeds or serves static assets`);
+    }
+  }
+  return violations;
+}
+
+function assetSources(directory) {
+  return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) return assetSources(path);
+    return /\.(?:rs|html?|js|css)$/.test(entry.name) ? [path] : [];
+  });
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const chains = new Map();
   const found = crossings(SOURCE, chains);
@@ -175,7 +203,16 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--format-version', '1'], {
     cwd: ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
   }));
+  const daemonPackage = metadata.packages.find(pkg => pkg.name === daemon
+    && metadata.workspace_members.includes(pkg.id));
+  if (!daemonPackage) throw new Error(`Missing core package ${daemon}`);
+  const daemonSources = [
+    ...assetSources(join(dirname(daemonPackage.manifest_path), 'src')),
+    ...daemonPackage.targets.filter(target => target.kind.includes('custom-build'))
+      .map(target => target.src_path),
+  ].map(path => [posix(relative(ROOT, path)), readFileSync(path, 'utf8')]);
   const core = [
+    ...daemonAssetViolations(daemonPackage, daemonSources),
     ...coreDependencyViolations(metadata),
     ...daemonCommandViolations(readFileSync(join(ROOT, 'crates/canaverald/src/local_cli.rs'), 'utf8')),
   ];

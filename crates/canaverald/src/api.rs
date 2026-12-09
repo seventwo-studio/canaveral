@@ -1,7 +1,6 @@
 use crate::{
     auth::{self, RateLimit},
     cursor::{Owner, Position, Sealer},
-    dashboard::{api_not_found, Dashboard},
     diagnostics::{self, Diagnostics},
     now, watch, ApiResult, ChangeSignal, Limits,
 };
@@ -19,7 +18,6 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{RwLock, Semaphore};
@@ -31,7 +29,6 @@ pub(crate) mod input;
 pub struct ApiConfig {
     pub origin: String,
     pub secure: bool,
-    pub dashboard: Option<PathBuf>,
     pub limits: Limits,
     pub change_signal: ChangeSignal,
 }
@@ -275,7 +272,7 @@ routes! {
     GET "/watch" => Watch,
 }
 
-/// Build the API and optional dashboard against a caller-owned store.
+/// Build the API against a caller-owned store.
 pub async fn router<S: Store + 'static>(
     store: Arc<S>,
     config: ApiConfig,
@@ -290,7 +287,6 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Router, ErrorCode> {
     let limits = config.limits;
-    let dashboard = Dashboard::new(config.dashboard.clone(), &config.origin, config.secure);
     let state = build_state(store, config, shutdown, diagnostics).await?;
     let missing = || async { crate::ApiError(ErrorCode::NotFound) };
     let api = register()
@@ -300,12 +296,17 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
             request_log(request, next, limits)
         }))
         .with_state(state);
-    let missing_api = || async { api_not_found() };
+    let missing_api = || async {
+        let mut response = crate::ApiError(ErrorCode::NotFound).into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    };
     Ok(Router::new()
         .nest("/api/v1", api)
         .route("/api", axum::routing::any(missing_api))
-        .route("/api/{*rest}", axum::routing::any(missing_api))
-        .fallback(move |request| async move { dashboard.serve(request).await }))
+        .route("/api/{*rest}", axum::routing::any(missing_api)))
 }
 
 pub(crate) async fn build_state<S: Store>(
@@ -1078,7 +1079,6 @@ mod tests {
             ApiConfig {
                 origin: "http://127.0.0.1".into(),
                 secure: false,
-                dashboard: None,
                 limits: Limits::default(),
                 change_signal: ChangeSignal::default(),
             },

@@ -462,7 +462,6 @@ mod tests {
             crate::ApiConfig {
                 origin: "http://127.0.0.1:8080".into(),
                 secure: false,
-                dashboard: None,
                 limits: crate::Limits::default(),
                 change_signal: crate::ChangeSignal::default(),
             },

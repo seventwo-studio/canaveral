@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { check, coreDependencyViolations, crossings, daemonCommandViolations, importsOf, zoneOf } from './check_boundaries.mjs';
+import { check, coreDependencyViolations, crossings, daemonAssetViolations, daemonCommandViolations, importsOf, zoneOf } from './check_boundaries.mjs';
 
 test('classifies source paths into boundaries', () => {
   assert.equal(zoneOf('protocol/transfers.ts'), 'protocol');
@@ -121,5 +121,26 @@ test('daemon boundary rejects API subcommands', () => {
   assert.deepEqual(daemonCommandViolations('enum Operation {\n    Node {\n        command: Node,\n    },\n    Volume(Volume),\n}'), [
     'canaverald declares non-local command Node',
     'canaverald declares non-local command Volume',
+  ]);
+});
+
+test('daemon boundary rejects static asset serving and embedding', () => {
+  const pkg = { features: { installer: [] }, dependencies: [] };
+  assert.deepEqual(daemonAssetViolations(pkg, [['src/api.rs', 'router.nest("/api/v1", api)']]), []);
+  pkg.features['embedded-dashboard'] = [];
+  pkg.dependencies.push({ name: 'tower-http', kind: null, features: ['fs'] });
+  const sources = [
+    ['src/api.rs', 'router.fallback_service(ServeDir::new(dir))'],
+    ['src/dashboard.rs', 'fn load() {}'],
+    ['src/ui.rs', 'const PAGE: &str = include_str!("index.html");'],
+    ['build.rs', 'let dir = env::var("CANAVERAL_DASHBOARD_DIST");'],
+  ];
+  assert.deepEqual(daemonAssetViolations(pkg, sources), [
+    'canaverald declares a dashboard feature',
+    'canaverald depends on tower-http for static assets',
+    'src/api.rs embeds or serves static assets',
+    'src/dashboard.rs embeds or serves static assets',
+    'src/ui.rs embeds or serves static assets',
+    'build.rs embeds or serves static assets',
   ]);
 });

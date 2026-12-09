@@ -22,15 +22,6 @@ fn main() -> ExitCode {
         println!("{}", canaveral_store::STATE_FORMAT_VERSION);
         return ExitCode::SUCCESS;
     }
-    let options = || std::env::args_os().skip(1);
-    if options().eq(["--version", "--verbose"]) || options().eq(["--verbose", "--version"]) {
-        println!("canaverald {}", env!("CARGO_PKG_VERSION"));
-        match canaverald::embedded_digest() {
-            Some(digest) => println!("embedded dashboard: yes (sha256:{digest})"),
-            None => println!("embedded dashboard: no"),
-        }
-        return ExitCode::SUCCESS;
-    }
     let args = Args::parse();
     if !args.has_command() {
         Args::command()

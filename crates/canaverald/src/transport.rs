@@ -31,7 +31,6 @@ pub struct ListenConfig {
     pub certificate: Option<PathBuf>,
     pub private_key: Option<PathBuf>,
     pub origin: Option<String>,
-    pub dashboard: Option<PathBuf>,
     pub limits: Limits,
 }
 
@@ -42,7 +41,6 @@ impl Default for ListenConfig {
             certificate: None,
             private_key: None,
             origin: None,
-            dashboard: None,
             limits: Limits::default(),
         }
     }
@@ -87,7 +85,6 @@ impl BoundListener {
         let api = ApiConfig {
             origin,
             secure: tls.is_some(),
-            dashboard: config.dashboard,
             limits: config.limits,
             change_signal: ChangeSignal::default(),
         };

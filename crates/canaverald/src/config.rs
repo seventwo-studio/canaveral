@@ -68,8 +68,6 @@ pub struct Settings {
     pub tls_cert: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_TLS_KEY")]
     pub tls_key: Option<PathBuf>,
-    #[arg(long, env = "CANAVERAL_CORE_DASHBOARD")]
-    pub dashboard: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_RUNTIME_DIR")]
@@ -294,7 +292,6 @@ impl Serve {
             certificate: flags.tls_cert.or(file.tls_cert),
             private_key: flags.tls_key.or(file.tls_key),
             origin: flags.origin.or(file.origin),
-            dashboard: flags.dashboard.or(file.dashboard),
             limits: Limits {
                 connections: flags
                     .max_connections

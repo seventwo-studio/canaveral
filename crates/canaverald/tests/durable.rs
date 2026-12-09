@@ -953,30 +953,18 @@ fn state_format_version_is_a_standalone_probe() {
 }
 
 #[test]
-fn verbose_version_reports_dashboard_embedding() {
-    for args in [["--version", "--verbose"], ["--verbose", "--version"]] {
-        let output = std::process::Command::new(BIN)
-            .args(args)
-            .env_clear()
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert!(output.stderr.is_empty());
-        let dashboard = if let Some(digest) = canaverald::embedded_digest() {
-            assert_eq!(digest.len(), 64);
-            assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
-            format!("yes (sha256:{digest})")
-        } else {
-            "no".to_owned()
-        };
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            format!(
-                "canaverald {}\nembedded dashboard: {dashboard}\n",
-                env!("CARGO_PKG_VERSION")
-            ),
-        );
-    }
+fn version_is_a_standalone_probe() {
+    let output = std::process::Command::new(BIN)
+        .arg("--version")
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!("canaverald {}\n", env!("CARGO_PKG_VERSION")).as_bytes(),
+    );
 }
 
 #[tokio::test]

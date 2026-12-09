@@ -762,7 +762,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::static_hosting_and_cursor_isolation
+          - http::cursor_isolation
   - capabilities:
       - error:receipt_quota_exceeded
     checks:
@@ -871,7 +871,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::static_hosting_and_cursor_isolation
+          - http::cursor_isolation
           - http::tenant_matrix
           - canaveral_store::tests::domain_conformance
   - capabilities:
@@ -913,7 +913,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::static_hosting_and_cursor_isolation
+          - http::cursor_isolation
   - capabilities:
       - cli:serve
     checks:
@@ -1076,20 +1076,17 @@ coverage:
           - http::no_secret_in_output
           - canaveral_store::tests::no_plaintext_credentials
   - capabilities:
-      - feature:static-hosting
+      - feature:api-only-serving
     checks:
       - job: core/foundation
         tests:
-          - canaverald::dashboard::tests::dashboard_directory_obeys_hosting_rules_and_overrides_default
-          - canaverald::dashboard::tests::dashboard_without_assets_serves_the_builtin_page
-  - capabilities:
-      - feature:embedded-dashboard
-    checks:
-      - job: core/foundation
+          - http::api_does_not_serve_dashboard_assets
+      - job: validate
         tests:
-          - canaverald-embedded::dashboard::tests::embedded_dashboard_obeys_hosting_rules_and_negotiates_gzip
+          - boundaries::daemon boundary rejects static asset serving and embedding
   - capabilities:
       - feature:watch-delivery
+
       - feature:watch-revocation
     checks:
       - job: core/foundation
@@ -1103,7 +1100,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::static_hosting_and_cursor_isolation
+          - http::cursor_isolation
           - http::hidden_nested_objects_are_indistinguishable_from_missing
   - capabilities:
       - feature:watch-pending-auth-limit

@@ -14,6 +14,12 @@ available. The [OpenAPI description](../../api/openapi.yaml)
 defines the wire format used by the dashboard, CLI, generated SDK and reference
 docs.
 
+Deploy the dashboard separately. A same-origin gateway can serve its files
+and forward `/api/v1` to the daemon, including WebSocket upgrades. The API
+accepts one exact configured browser origin, issues a host-only,
+`HttpOnly; SameSite=Strict; Path=/api/v1` cookie with `Secure` on TLS, and
+has no CORS support.
+
 ## HTTP and watch
 
 | Concern | Contract |

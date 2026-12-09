@@ -32,13 +32,6 @@ const rustRuns = [
     command: 'cargo test -p canaverald -p canaveral-cli --locked',
     targets: ['canaverald', 'canaverald-bin', 'canaveral-bin', 'http', 'durable'],
   },
-  {
-    job: foundation,
-    command: 'cargo test -p canaverald --features embedded-dashboard --locked',
-    targets: ['canaverald'],
-    suffix: '-embedded',
-    env: { CANAVERAL_DASHBOARD_DIST: resolve(root, 'crates/canaverald/tests/fixtures/dashboard') },
-  },
   ...packages.flatMap(pkg => pkg.rustRuns ?? []),
 ];
 const nodeRuns = [
