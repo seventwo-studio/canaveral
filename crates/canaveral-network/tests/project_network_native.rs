@@ -153,12 +153,29 @@ mod linux {
         }
 
         fn dns(&mut self, guest: &Guest, gateway: Ipv4Addr, name: &str) -> String {
+            self.query(guest, gateway, name, false)
+        }
+
+        /// Like `dns`, but the resolver is not polled until the query has
+        /// been sent, so it queues behind whatever reached the socket first.
+        fn dns_queued(&mut self, guest: &Guest, gateway: Ipv4Addr, name: &str) -> String {
+            self.query(guest, gateway, name, true)
+        }
+
+        fn query(&mut self, guest: &Guest, gateway: Ipv4Addr, name: &str, queued: bool) -> String {
+            let mode = if queued { "--dns-queued" } else { "--dns" };
             let mut client = guest
                 .command(&std::env::current_exe().unwrap())
-                .args(["--dns", &gateway.to_string(), name])
+                .args([mode, &gateway.to_string(), name])
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
+            let mut stdout = BufReader::new(client.stdout.take().unwrap());
+            if queued {
+                let mut line = String::new();
+                stdout.read_line(&mut line).unwrap();
+                assert_eq!(line, "sent\n", "DNS client did not send");
+            }
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 self.driver.poll_dns(&self.floors).unwrap();
@@ -172,9 +189,10 @@ mod linux {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let result = client.wait_with_output().unwrap();
-            assert!(result.status.success());
-            String::from_utf8(result.stdout).unwrap().trim().into()
+            assert!(client.wait().unwrap().success());
+            let mut output = String::new();
+            std::io::Read::read_to_string(&mut stdout, &mut output).unwrap();
+            output.trim().into()
         }
     }
 
@@ -196,12 +214,15 @@ mod linux {
         question
     }
 
-    fn dns_client(gateway: &str, name: &str, source: Option<&str>) {
+    fn dns_client(gateway: &str, name: &str, source: Option<&str>, queued: bool) {
         let question = edns_query(name);
         let question_length = dns_query(name).len();
         let socket = UdpSocket::bind((source.unwrap_or("0.0.0.0"), 0)).unwrap();
         socket.connect((gateway, DNS)).unwrap();
         socket.send(&question).unwrap();
+        if queued {
+            println!("sent");
+        }
         if source.is_some() {
             return;
         }
@@ -238,9 +259,10 @@ mod linux {
         }
     }
 
-    /// Packets the per-source DNS query meters have dropped, over every
-    /// bridge table.
-    fn dns_meter_drops() -> u64 {
+    /// The per-source DNS query meter rules over every bridge table, and the
+    /// packets they have dropped. nftables names a meter rule by its set
+    /// statement on `@dns_queries`.
+    fn dns_meter_drops() -> (usize, u64) {
         let output = Process::new("/usr/sbin/nft")
             .args(["-j", "list", "ruleset"])
             .output()
@@ -253,11 +275,24 @@ mod linux {
             .iter()
             .filter_map(|item| item.get("rule"))
             .filter(|rule| {
-                rule["chain"] == "input_guard" && rule["expr"].to_string().contains("\"\"")
+                rule["chain"] == "input_guard"
+                    && rule["expr"].as_array().is_some_and(|exprs| {
+                        exprs.iter().any(|expr| {
+                            expr["set"]["set"]
+                                .as_str()
+                                .is_some_and(|set| set.trim_start_matches('@') == "dns_queries")
+                        })
+                    })
             })
-            .flat_map(|rule| rule["expr"].as_array().unwrap().iter())
-            .filter_map(|expr| expr["counter"]["packets"].as_u64())
-            .sum()
+            .fold((0, 0), |(rules, packets), rule| {
+                let dropped = rule["expr"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|expr| expr["counter"]["packets"].as_u64())
+                    .sum::<u64>();
+                (rules + 1, packets + dropped)
+            })
     }
 
     fn listener(guest: Option<&Guest>, mode: &str, address: IpAddr) -> Child {
@@ -575,33 +610,50 @@ mod linux {
             lab.dns(&b_web, b_net.gateway(), "external.invalid"),
             "rcode 5"
         );
-        let before = dns_meter_drops();
-        let flood = b_web
+        // A second member of b floods its resolver. Its address has never
+        // queried, so its meter starts from a full bucket. Unmetered, the
+        // flood fills the shared receive queue and the other member's
+        // query, sent behind it before anything polls, is lost.
+        let b_peer = Guest::new("fixture-b-peer");
+        let (peer_handle, _) = lab.attach(attachment(b, 18, "peer", Egress::None), &b_peer);
+        assert_eq!(lab.run(Command::Ready(peer_handle, true)), Outcome::Updated);
+        let (rules, before) = dns_meter_drops();
+        assert_eq!(rules, 2, "one query meter rule per bridge");
+        const FLOOD: u64 = 2000;
+        let flood = b_peer
             .command(&std::env::current_exe().unwrap())
-            .args(["--dns-flood", &b_net.gateway().to_string(), "web.cnv", "96"])
+            .args([
+                "--dns-flood",
+                &b_net.gateway().to_string(),
+                "web.cnv",
+                &FLOOD.to_string(),
+            ])
             .status()
             .unwrap();
         assert!(flood.success());
-        // The meter refills at 32 a second and the burst lets at least 32
-        // through, so a flood sent in a few milliseconds loses some but
-        // never more than 64. Softirq delivery can trail the sender, so the
-        // counter is polled for a bounded time.
+        // The bucket passes its burst and refills at 32 a second; the
+        // flood takes milliseconds. Softirq delivery can trail the sender,
+        // so the counter is polled for a bounded time.
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut dropped = dns_meter_drops() - before;
-        while dropped < 16 && Instant::now() < deadline {
+        let mut dropped = dns_meter_drops().1 - before;
+        while dropped < FLOOD - 96 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
-            dropped = dns_meter_drops() - before;
+            dropped = dns_meter_drops().1 - before;
         }
         assert!(
-            (16..=64).contains(&dropped),
-            "per-source DNS meter dropped {dropped} of 96"
+            (FLOOD - 96..=FLOOD - 32).contains(&dropped),
+            "per-source DNS meter dropped {dropped} of {FLOOD}"
         );
         assert_eq!(
-            lab.dns(&client, a_net.gateway(), "web.cnv"),
-            a_addr.to_string(),
-            "the resolver stopped answering after a flood"
+            lab.dns_queued(&b_web, b_net.gateway(), "web.cnv"),
+            b_addr.to_string(),
+            "a flood from one member starved another on the same bridge"
         );
-        println!("native packet proof: per-source DNS meter drops a flood before the resolver");
+        lab.detach(peer_handle);
+        drop(b_peer);
+        println!(
+            "native packet proof: per-source DNS meter keeps a flood from starving its bridge"
+        );
         let mut upstream = listener(Some(&gateway), "--upstream", PUBLIC.parse().unwrap());
         assert_eq!(
             lab.dns(&client, a_net.gateway(), "external.invalid"),
@@ -960,12 +1012,15 @@ mod linux {
             std::process::exit(2);
         }
         match args.as_slice() {
-            [mode, gateway, name] if mode == "--dns" => dns_client(gateway, name, None),
+            [mode, gateway, name] if mode == "--dns" => dns_client(gateway, name, None, false),
+            [mode, gateway, name] if mode == "--dns-queued" => {
+                dns_client(gateway, name, None, true)
+            }
             [mode, gateway, name, count] if mode == "--dns-flood" => {
                 dns_flood(gateway, name, count)
             }
             [mode, gateway, name, source] if mode == "--dns-from" => {
-                dns_client(gateway, name, Some(source))
+                dns_client(gateway, name, Some(source), false)
             }
             [mode, address] if mode == "--listen" => listen_client(address),
             [mode, address] if mode == "--listen-routed-tcp" => routed::listen_tcp(address),
