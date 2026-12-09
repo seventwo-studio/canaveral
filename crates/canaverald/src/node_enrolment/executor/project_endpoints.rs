@@ -269,12 +269,29 @@ mod tests {
         assert_eq!(evidence.live(time(7800), name, None).count(), 0);
     }
 
+    /// With `validUntil` far away, the snapshot's own bound is what limits
+    /// it: a replay of the same revision and clock keeps the earlier bound
+    /// instead of starting a new three seconds from its own send time.
+    #[test]
+    fn a_replayed_snapshot_keeps_its_first_bound() {
+        let mut evidence = Evidence::default();
+        evidence.set(page(10, 1, 1000), time(0), time(0));
+        evidence.set(page(11, 2, 1000), time(700), time(701));
+        evidence.set(page(11, 2, 1000), time(1400), time(1401));
+        assert!(evidence.snapshot(time(3699)).is_some());
+        assert!(evidence.snapshot(time(3700)).is_none());
+    }
+
     #[test]
     fn duplicate_replicas_and_ambiguous_slices_fail_closed() {
         let mut page = page(10, 1, 35);
         assert!(valid(&page));
         let row = page.endpoints[0];
         page.endpoints.push(row);
+        assert!(!valid(&page));
+        page.endpoints.pop();
+        // Two replicas answered with one address.
+        page.endpoints.push(ProjectEndpoint { replica: 1, ..row });
         assert!(!valid(&page));
         page.endpoints.pop();
         let slice = page.slices[0];

@@ -227,6 +227,39 @@ mod linux {
         }
     }
 
+    /// Sends `count` queries back to back from one source and exits without
+    /// reading a reply.
+    fn dns_flood(gateway: &str, name: &str, count: &str) {
+        let question = dns_query(name);
+        let socket = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+        socket.connect((gateway, DNS)).unwrap();
+        for _ in 0..count.parse::<usize>().unwrap() {
+            socket.send(&question).unwrap();
+        }
+    }
+
+    /// Packets the per-source DNS query meters have dropped, over every
+    /// bridge table.
+    fn dns_meter_drops() -> u64 {
+        let output = Process::new("/usr/sbin/nft")
+            .args(["-j", "list", "ruleset"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.get("rule"))
+            .filter(|rule| {
+                rule["chain"] == "input_guard" && rule["expr"].to_string().contains("\"\"")
+            })
+            .flat_map(|rule| rule["expr"].as_array().unwrap().iter())
+            .filter_map(|expr| expr["counter"]["packets"].as_u64())
+            .sum()
+    }
+
     fn listener(guest: Option<&Guest>, mode: &str, address: IpAddr) -> Child {
         let here = std::env::current_exe().unwrap();
         let mut command = guest.map_or_else(|| Process::new(&here), |guest| guest.command(&here));
@@ -542,6 +575,33 @@ mod linux {
             lab.dns(&b_web, b_net.gateway(), "external.invalid"),
             "rcode 5"
         );
+        let before = dns_meter_drops();
+        let flood = b_web
+            .command(&std::env::current_exe().unwrap())
+            .args(["--dns-flood", &b_net.gateway().to_string(), "web.cnv", "96"])
+            .status()
+            .unwrap();
+        assert!(flood.success());
+        // The meter refills at 32 a second and the burst lets at least 32
+        // through, so a flood sent in a few milliseconds loses some but
+        // never more than 64. Softirq delivery can trail the sender, so the
+        // counter is polled for a bounded time.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut dropped = dns_meter_drops() - before;
+        while dropped < 16 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            dropped = dns_meter_drops() - before;
+        }
+        assert!(
+            (16..=64).contains(&dropped),
+            "per-source DNS meter dropped {dropped} of 96"
+        );
+        assert_eq!(
+            lab.dns(&client, a_net.gateway(), "web.cnv"),
+            a_addr.to_string(),
+            "the resolver stopped answering after a flood"
+        );
+        println!("native packet proof: per-source DNS meter drops a flood before the resolver");
         let mut upstream = listener(Some(&gateway), "--upstream", PUBLIC.parse().unwrap());
         assert_eq!(
             lab.dns(&client, a_net.gateway(), "external.invalid"),
@@ -901,6 +961,9 @@ mod linux {
         }
         match args.as_slice() {
             [mode, gateway, name] if mode == "--dns" => dns_client(gateway, name, None),
+            [mode, gateway, name, count] if mode == "--dns-flood" => {
+                dns_flood(gateway, name, count)
+            }
             [mode, gateway, name, source] if mode == "--dns-from" => {
                 dns_client(gateway, name, Some(source))
             }

@@ -8,6 +8,11 @@ pub(super) fn read(
     let Identity::Node(actor) = identity else {
         return Err(ErrorCode::Unauthenticated.into());
     };
+    // Binds a discovery read to its caller: control passes the authenticated
+    // host, which reads only through one of its own executions.
+    if actor != consumer.node() {
+        return Err(ErrorCode::PermanentReportAuthority.into());
+    }
     let Collection::Permanent {
         resource_kind: PermanentKind::Service,
         project,
@@ -15,9 +20,7 @@ pub(super) fn read(
     else {
         return Err(ErrorCode::NotFound.into());
     };
-    if actor != consumer.node()
-        || !remote_service::eligible(&mutation::current_node(reader, actor)?, project)
-    {
+    if !remote_service::eligible(&mutation::current_node(reader, actor)?, project) {
         return Err(ErrorCode::NotFound.into());
     }
     let execution = permanent::execution(reader, identity, consumer.object, consumer.replica)?;

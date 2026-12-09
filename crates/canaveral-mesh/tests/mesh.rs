@@ -877,6 +877,16 @@ fn routed_prefixes_follow_their_peer_key_and_mesh_gate() {
         mesh.apply(conflicting),
         Err(MeshError::InvalidPlan)
     ));
+    // An overlay address inside a routed project slice would make a mesh
+    // packet ambiguous between host and project traffic.
+    let mut overlapping = scoped.clone();
+    let mut inside = second.clone();
+    inside.overlay_addresses = BTreeSet::from(["10.128.0.70".parse().unwrap()]);
+    overlapping.peers.insert(inside.identity.node, inside);
+    assert!(matches!(
+        mesh.apply(overlapping),
+        Err(MeshError::InvalidPlan)
+    ));
 
     mesh.apply(scoped).unwrap();
     mesh.set_gate(Some(gate(1, 100))).unwrap();

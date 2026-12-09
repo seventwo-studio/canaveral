@@ -170,11 +170,16 @@ pub fn host_project_networks(
         .collect()
 }
 
-/// Resolve only the exact current consumer reservation.
+/// Resolve only the exact current consumer reservation, and only for the
+/// host that runs it.
 pub fn project_member_address(
     reader: &impl Reader,
+    caller: NodeActor,
     work: PermanentWork,
 ) -> StorageResult<Option<Ipv4Addr>> {
+    if work.node() != caller {
+        return Ok(None);
+    }
     let Some(project) = work.object.collection.project() else {
         return Ok(None);
     };

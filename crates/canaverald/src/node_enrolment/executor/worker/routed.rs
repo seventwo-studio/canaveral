@@ -2,6 +2,25 @@ use super::*;
 
 pub(super) type Installed = Arc<Mutex<BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)>>>;
 
+/// How often the DNS thread re-reads the prefixes the mesh reports
+/// installed, on its own timer and never behind a cleanup sweep.
+pub(super) const PREFIX_REFRESH: Duration = Duration::from_millis(250);
+
+/// The refresh the DNS thread runs every [`PREFIX_REFRESH`] on a routed
+/// host. The status read re-checks the gate and kernel deadline against the
+/// live clock, so remote addresses stop being answered within that period
+/// of the mesh's gate or deadline lapsing.
+pub(super) fn prefix_refresh(host: &Host) -> Option<impl Fn() + Send + Sync + 'static> {
+    let runtime = host.settings.routed_network.as_ref()?.mesh_runtime.clone();
+    let (state, installed) = (host.state_dir.clone(), host.mesh_prefixes.clone());
+    Some(move || {
+        let current = mesh::installed_project_prefixes(&runtime, &state);
+        if let Ok(mut held) = installed.lock() {
+            *held = current;
+        }
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Settings {
@@ -70,14 +89,6 @@ impl Sweep {
         let mut pending = std::mem::take(&mut self.pending);
         self.job = Some(
             threads::spawn("host-project-cleanup", move || {
-                if let Some(settings) = &host.settings.routed_network {
-                    if let Ok(mut installed) = host.mesh_prefixes.lock() {
-                        *installed = mesh::installed_project_prefixes(
-                            &settings.mesh_runtime,
-                            &host.state_dir,
-                        );
-                    }
-                }
                 if let Err(error) = host.sweep_networks(&mut pending) {
                     tracing::debug!(%error, "project network cleanup deferred");
                 }

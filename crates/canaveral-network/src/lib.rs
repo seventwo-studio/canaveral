@@ -313,6 +313,11 @@ pub enum Error {
     Journal,
     Io(std::io::Error),
     Engine,
+    /// The journal holds networks of the other mode, local bridges for a
+    /// routed engine or routed slices for a local one. Their kernel state
+    /// lives where this engine does not look, so the host must be drained
+    /// before its mode changes.
+    ModeChanged(Vec<Network>),
 }
 
 impl From<std::io::Error> for Error {
@@ -397,6 +402,10 @@ pub trait Engine {
         _inventories: &[Inventory],
     ) -> Result<(), Error> {
         Err(Error::InvalidRange)
+    }
+    /// Whether project slices are routed over the mesh namespace.
+    fn routed(&self) -> bool {
+        false
     }
 }
 
@@ -581,6 +590,20 @@ impl<E: Engine> ProjectNetworks<E> {
         )?;
         if state.range != range {
             return Err(Error::InvalidRange);
+        }
+        // Before recovery: an engine of the other mode would find these
+        // networks gone and retire them while their kernel state remains.
+        let routed = engine.routed();
+        let other_mode: BTreeSet<Network> = state
+            .projects
+            .values()
+            .filter(|project| !project.removed)
+            .chain(state.pending.values().map(|pending| &pending.committed))
+            .filter(|project| project.subnet.routed() != routed)
+            .map(|project| project.network)
+            .collect();
+        if !other_mode.is_empty() {
+            return Err(Error::ModeChanged(other_mode.into_iter().collect()));
         }
         let mut controller = Self {
             engine,

@@ -48,6 +48,8 @@ struct Fixture {
     /// Hold the next renewal inside the engine for this long, after
     /// saying so on the channel.
     stall: Option<(std::time::Duration, std::sync::mpsc::Sender<()>)>,
+    /// A routed engine: slices are routed over the mesh namespace.
+    routed: bool,
 }
 
 #[derive(Default, Clone)]
@@ -196,6 +198,16 @@ impl Engine for Fake {
     }
     fn check_range(&self, _: Uuid, _: Range, _: &[Inventory]) -> Result<(), Error> {
         Ok(())
+    }
+    fn routed(&self) -> bool {
+        self.0.lock().unwrap().routed
+    }
+    fn check_routed_range(&self, _: Uuid, _: Subnet, _: &[Inventory]) -> Result<(), Error> {
+        if self.routed() {
+            Ok(())
+        } else {
+            Err(Error::InvalidRange)
+        }
     }
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
         if inventory.endpoints.iter().any(|endpoint| {
@@ -2058,4 +2070,75 @@ fn the_filtered_view_is_cached_until_a_publish_or_fence_change() {
     ]));
     assert_eq!(snapshot.view().ready(b, &name, now(1)), [address]);
     assert!(snapshot.fenced().is_empty());
+}
+
+/// Switching a host between local and routed project networks is safe only
+/// once it is drained: a journal holding networks of the other mode is
+/// refused before recovery, naming them, in both directions.
+#[test]
+fn a_mode_change_is_refused_until_the_host_is_drained() {
+    let reopen = |dir: &tempfile::TempDir, engine: &Fake| {
+        ProjectNetworks::open(
+            &dir.path().canonicalize().unwrap(),
+            RANGE,
+            &AuthorityFloors::empty(),
+            engine.clone(),
+        )
+        .map(drop)
+    };
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let local = network(1);
+    run(&mut driver, 1, Command::Ensure(local));
+    drop(driver);
+    engine.0.lock().unwrap().routed = true;
+    assert!(matches!(
+        reopen(&dir, &engine),
+        Err(Error::ModeChanged(networks)) if networks == [local]
+    ));
+    engine.0.lock().unwrap().routed = false;
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    assert_eq!(
+        run(&mut driver, 2, Command::Remove(local)),
+        Outcome::Removed
+    );
+    drop(driver);
+
+    engine.0.lock().unwrap().routed = true;
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let routed = network(2);
+    let slice = Subnet {
+        base: Ipv4Addr::new(10, 128, 0, 64),
+        prefix: 26,
+    };
+    assert_eq!(
+        run(&mut driver, 3, Command::EnsureRouted(routed, slice)),
+        Outcome::Ensured(slice)
+    );
+    drop(driver);
+    engine.0.lock().unwrap().routed = false;
+    assert!(matches!(
+        reopen(&dir, &engine),
+        Err(Error::ModeChanged(networks)) if networks == [routed]
+    ));
+
+    // An interrupted Ensure is only a pending operation, and its bridge may
+    // already exist.
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let interrupted = network(3);
+    engine.0.lock().unwrap().fail_project = Some(interrupted);
+    assert_eq!(
+        run(&mut driver, 1, Command::Ensure(interrupted)),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(!driver.state.projects.contains_key(&interrupted.project));
+    drop(driver);
+    engine.0.lock().unwrap().routed = true;
+    assert!(matches!(
+        reopen(&dir, &engine),
+        Err(Error::ModeChanged(networks)) if networks == [interrupted]
+    ));
 }

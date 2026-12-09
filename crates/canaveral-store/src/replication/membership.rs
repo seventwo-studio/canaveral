@@ -442,8 +442,8 @@ impl SqliteStore {
         self.database
             .snapshot(move |rows| {
                 let networks = canaveral_domain::host_project_networks(rows, node)?;
-                let address = match member.filter(|member| member.node() == node) {
-                    Some(work) => canaveral_domain::project_member_address(rows, work)?,
+                let address = match member {
+                    Some(work) => canaveral_domain::project_member_address(rows, node, work)?,
                     None => None,
                 };
                 Ok((networks, address))
@@ -456,6 +456,7 @@ impl SqliteStore {
     pub async fn read_project_endpoints(
         &self,
         expected: Revision,
+        caller: canaveral_domain::NodeActor,
         consumer: canaveral_domain::PermanentWork,
     ) -> canaveral_domain::ReadResult<canaveral_domain::ProjectEndpointSnapshot> {
         use canaveral_domain::ErrorCode;
@@ -495,7 +496,7 @@ impl SqliteStore {
                 match read_view(
                     rows,
                     Query {
-                        actor: Actor::Node(consumer.node()),
+                        actor: Actor::Node(caller),
                         at: 0,
                         kind: QueryKind::ProjectEndpoints { consumer },
                     },

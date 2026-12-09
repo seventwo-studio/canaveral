@@ -175,14 +175,22 @@ coverage:
   - capabilities:
       - feature:committed-project-endpoint-snapshot
       - feature:project-endpoint-read-budget
+      - feature:project-endpoint-caller-binding
+      - feature:project-member-address-caller-binding
+      - query:ProjectEndpoints
+      - membership-op:read_project_endpoints
+      - membership-op:host_project_networks
+      - membership-op:mesh_project_slices
     checks:
       - job: core/foundation
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_fenced_member
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::project_evidence_never_extends_a_stalled_or_replayed_snapshot
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_replayed_snapshot_keeps_its_first_bound
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::budget_is_shared_across_execution_handover_and_project_churn
           - canaveral_store::replication::tests::project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::duplicate_replicas_and_ambiguous_slices_fail_closed
+          - canaverald-bin::node_enrolment::control::renewal_tests::project_endpoint_reads_run_as_the_authenticated_host
   - capabilities:
       - feature:project-dns-local-first-rotation
       - feature:project-dns-bounded-tcp-fallback
@@ -5290,6 +5298,38 @@ coverage:
     checks:
       - job: core/project-network-native
         tests: [project_network_native::two_host_project_packets]
+  - capabilities:
+      - feature:project-mesh-receive-policy
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::mesh_rules_bind_both_directions_to_the_project_and_local_slice]
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
+  - capabilities:
+      - network-error:ModeChanged
+      - feature:project-network-mode-change-requires-drain
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::tests::a_mode_change_is_refused_until_the_host_is_drained]
+  - capabilities:
+      - feature:host-executor-mesh-prefix-refresh-timer
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::node_enrolment::executor::threads::tests::every_is_due_once_per_period_and_first_at_once]
+  - capabilities:
+      - feature:project-network-routed-workload-project-route
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::routed_workloads_route_the_project_prefix_through_their_gateway]
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
+  - capabilities:
+      - feature:project-dns-per-source-limit
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::dns_limits_meter_each_source_before_the_resolver_accepts]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
   - capabilities:
       - feature:project-route-authorization
     checks:

@@ -4,6 +4,18 @@ use std::net::Ipv4Addr;
 
 const INTERNAL: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3";
 
+/// DNS queries one source may send each second, with the same burst. The
+/// resolver applies the same budget per attachment.
+pub(crate) const DNS_QUERY_RATE: u8 = 32;
+/// New TCP DNS connections one source may open each second, and the burst.
+const DNS_CONNECT_RATE: usize = 4;
+const DNS_CONNECT_BURST: usize = 8;
+/// Open TCP DNS connections one source may hold. The resolver serves one
+/// at a time per attachment; the second covers a retry while one closes.
+const DNS_CONNECTIONS: usize = 2;
+/// Every source a bridge admits fits, with room for addresses that left.
+const DNS_SOURCES: usize = 4 * crate::MAX_ENDPOINTS;
+
 // Matching the endpoint address and its Ethernet address covers IPv4 and
 // both representations of an ARP sender. IPv6 and all other L2 types drop.
 pub(crate) fn source(mac: &str, address: Ipv4Addr) -> [String; 2] {
@@ -11,6 +23,31 @@ pub(crate) fn source(mac: &str, address: Ipv4Addr) -> [String; 2] {
         format!("ether type ip ether saddr {mac} ip saddr {address}"),
         format!("ether type arp ether saddr {mac} arp saddr ether {mac} arp saddr ip {address}"),
     ]
+}
+
+/// The project's /20 in the routing pool. It holds the project's slice on
+/// every host.
+pub(crate) fn project_prefix(slice: Subnet) -> Subnet {
+    Subnet {
+        base: Ipv4Addr::from(u32::from(slice.base) & !4095),
+        prefix: 20,
+    }
+}
+
+/// Destinations a workload namespace routes through its gateway, beyond its
+/// connected subnet. A routed slice reaches the project's slices on other
+/// hosts through the gateway, whatever its egress; only explicit outbound
+/// egress adds a default route.
+pub(crate) fn guest_routes(subnet: Subnet, egress: Egress) -> Vec<String> {
+    let mut routes = Vec::new();
+    if subnet.routed() {
+        let project = project_prefix(subnet);
+        routes.push(format!("{}/{}", project.base, project.prefix));
+    }
+    if egress == Egress::Outbound {
+        routes.push("default".to_owned());
+    }
+    routes
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -148,13 +185,20 @@ impl Filter<'_> {
         let mut mesh_ingress = String::new();
         let mut mesh_forwarding = String::new();
         if let Some(mesh) = self.mesh {
-            let project = Ipv4Addr::from(u32::from(self.subnet.base) & !4095);
-            mesh_ingress = format!("  iifname \"{mesh}\" ip saddr {project}/20 ip saddr != {subnet} ip daddr {subnet} accept\n");
-            mesh_forwarding = format!("  iifname \"{b}\" oifname \"{mesh}\" ip saddr {subnet} ip daddr {project}/20 ip daddr != {subnet} accept\n  iifname \"{mesh}\" oifname \"{b}\" ip saddr {project}/20 ip saddr != {subnet} ip daddr {subnet} accept\n");
+            let project = project_prefix(self.subnet);
+            let project = format!("{}/{}", project.base, project.prefix);
+            mesh_ingress = format!("  iifname \"{mesh}\" ip saddr {project} ip saddr != {subnet} ip daddr {subnet} accept\n");
+            mesh_forwarding = format!("  iifname \"{b}\" oifname \"{mesh}\" ip saddr {subnet} ip daddr {project} ip daddr != {subnet} accept\n  iifname \"{mesh}\" oifname \"{b}\" ip saddr {project} ip saddr != {subnet} ip daddr {subnet} accept\n");
         }
         writeln!(rules, " chain address_guard {{ type filter hook prerouting priority raw; policy accept;\n{mesh_ingress}  iifname != \"{b}\" ip saddr {subnet} drop\n  iifname != \"{b}\" ip daddr {subnet} drop\n }}").expect("String writes");
         let dns = self.dns_port;
-        writeln!(rules, " chain input_guard {{ type filter hook input priority -100; policy accept;\n  iifname != \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} drop\n  iifname \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} accept\n  iifname \"{b}\" drop\n }}").expect("String writes");
+        // Per-source DNS limits run in the kernel, before a datagram or
+        // connection reaches the resolver's socket, so one querier cannot
+        // fill the receive queue or the accept backlog the other queriers
+        // share. The query rate matches the resolver's own per-attachment
+        // budget; TCP is a fallback with one query per connection.
+        writeln!(rules, " set dns_queries {{ type ipv4_addr; size {DNS_SOURCES}; flags dynamic,timeout; timeout 10s; }}\n set dns_connects {{ type ipv4_addr; size {DNS_SOURCES}; flags dynamic,timeout; timeout 10s; }}\n set dns_connections {{ type ipv4_addr; size {DNS_SOURCES}; flags dynamic; }}").expect("String writes");
+        writeln!(rules, " chain input_guard {{ type filter hook input priority -100; policy accept;\n  iifname != \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} drop\n  iifname \"{b}\" ip daddr {gateway} udp dport {dns} update @dns_queries {{ ip saddr limit rate over {DNS_QUERY_RATE}/second burst {DNS_QUERY_RATE} packets }} counter drop\n  iifname \"{b}\" ip daddr {gateway} tcp dport {dns} ct state new update @dns_connects {{ ip saddr limit rate over {DNS_CONNECT_RATE}/second burst {DNS_CONNECT_BURST} packets }} counter drop\n  iifname \"{b}\" ip daddr {gateway} tcp dport {dns} ct state new add @dns_connections {{ ip saddr ct count over {DNS_CONNECTIONS} }} counter drop\n  iifname \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} accept\n  iifname \"{b}\" drop\n }}").expect("String writes");
         writeln!(rules, " chain forward_guard {{ type filter hook forward priority -100; policy accept;\n{mesh_forwarding}  iifname \"{b}\" ip daddr @denied drop\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ct state new,established,related accept\n  oifname \"{b}\" iifname \"{uplink}\" ip daddr @outbound ip saddr != @denied ct state established,related accept\n  iifname \"{b}\" drop\n  oifname \"{b}\" drop\n }}").expect("String writes");
         writeln!(rules, " chain snat_egress {{ type nat hook postrouting priority srcnat; policy accept;\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ip daddr != @denied masquerade\n }}\n}}").expect("String writes");
         rules
@@ -236,6 +280,42 @@ mod tests {
         .render(true)
     }
 
+    /// The exact mesh rules of a routed slice: mesh ingress and forwarding
+    /// admit only the project's own /20 from outside the local slice, towards
+    /// the slice, and the local slice only towards the rest of the /20.
+    #[test]
+    fn mesh_rules_bind_both_directions_to_the_project_and_local_slice() {
+        let text = Filter {
+            name: "cbtest",
+            owner: "fixture",
+            subnet: Subnet {
+                base: Ipv4Addr::new(10, 128, 16, 64),
+                prefix: 26,
+            },
+            uplink: "",
+            denied: &[],
+            dns_port: 53,
+            mesh: Some("cnvwg0"),
+            ports: &[],
+            now: clock(1000),
+            wall: 1_800_000_000,
+        }
+        .render(false);
+        assert!(text.contains(concat!(
+            "chain address_guard { type filter hook prerouting priority raw; policy accept;\n",
+            "  iifname \"cnvwg0\" ip saddr 10.128.16.0/20 ip saddr != 10.128.16.64/26 ip daddr 10.128.16.64/26 accept\n",
+            "  iifname != \"cbtest\" ip saddr 10.128.16.64/26 drop\n",
+            "  iifname != \"cbtest\" ip daddr 10.128.16.64/26 drop\n",
+        )));
+        assert!(text.contains(concat!(
+            "chain forward_guard { type filter hook forward priority -100; policy accept;\n",
+            "  iifname \"cbtest\" oifname \"cnvwg0\" ip saddr 10.128.16.64/26 ip daddr 10.128.16.0/20 ip daddr != 10.128.16.64/26 accept\n",
+            "  iifname \"cnvwg0\" oifname \"cbtest\" ip saddr 10.128.16.0/20 ip saddr != 10.128.16.64/26 ip daddr 10.128.16.64/26 accept\n",
+        )));
+        // Nothing else admits the mesh link: no input, egress or NAT rule.
+        assert_eq!(text.matches("\"cnvwg0\"").count(), 3);
+    }
+
     #[test]
     fn bridge_guards_bind_ingress_source_and_forward_destination() {
         let text = render(&[port(2, Egress::None, None), port(3, Egress::None, None)]);
@@ -249,6 +329,50 @@ mod tests {
         assert!(text.contains("oifname \"cv3\" oifname @live ether type ip ether daddr 02:00:00:00:00:03 ip daddr 10.161.0.3 accept"));
         assert!(!text.contains("ether type ip6"));
         assert_eq!(text.matches("\n  drop\n").count(), 4);
+    }
+
+    /// Without the project route a workload on a routed slice has only its
+    /// connected /26, so a connection to another host's replica fails in
+    /// its own namespace before a packet leaves it.
+    #[test]
+    fn routed_workloads_route_the_project_prefix_through_their_gateway() {
+        let routed = Subnet {
+            base: Ipv4Addr::new(10, 128, 16, 64),
+            prefix: 26,
+        };
+        assert_eq!(guest_routes(routed, Egress::None), ["10.128.16.0/20"]);
+        assert_eq!(
+            guest_routes(routed, Egress::Outbound),
+            ["10.128.16.0/20", "default"]
+        );
+        let local = Subnet {
+            base: Ipv4Addr::new(10, 161, 0, 0),
+            prefix: 24,
+        };
+        assert!(guest_routes(local, Egress::None).is_empty());
+        assert_eq!(guest_routes(local, Egress::Outbound), ["default"]);
+        // A /26 outside the routing pool is a local subnet.
+        let pool_shaped = Subnet {
+            base: Ipv4Addr::new(10, 161, 0, 64),
+            prefix: 26,
+        };
+        assert!(guest_routes(pool_shaped, Egress::None).is_empty());
+    }
+
+    #[test]
+    fn dns_limits_meter_each_source_before_the_resolver_accepts() {
+        let text = render(&[port(2, Egress::None, None)]);
+        assert!(text.contains(" set dns_queries { type ipv4_addr; size 256; flags dynamic,timeout; timeout 10s; }\n set dns_connects { type ipv4_addr; size 256; flags dynamic,timeout; timeout 10s; }\n set dns_connections { type ipv4_addr; size 256; flags dynamic; }\n"));
+        let guard = text
+            .split("table inet cbtest {")
+            .nth(1)
+            .and_then(|inet| inet.split(" chain input_guard ").nth(1))
+            .and_then(|rest| rest.split("\n }").next())
+            .unwrap();
+        assert_eq!(
+            guard,
+            "{ type filter hook input priority -100; policy accept;\n  iifname != \"cbtest\" ip daddr 10.161.0.1 meta l4proto { udp, tcp } th dport 5353 drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 udp dport 5353 update @dns_queries { ip saddr limit rate over 32/second burst 32 packets } counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 tcp dport 5353 ct state new update @dns_connects { ip saddr limit rate over 4/second burst 8 packets } counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 tcp dport 5353 ct state new add @dns_connections { ip saddr ct count over 2 } counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 meta l4proto { udp, tcp } th dport 5353 accept\n  iifname \"cbtest\" drop"
+        );
     }
 
     #[test]
