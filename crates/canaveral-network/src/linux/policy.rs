@@ -34,6 +34,17 @@ pub(crate) fn project_prefix(slice: Subnet) -> Subnet {
     }
 }
 
+/// The `ip` arguments that keep a project link IPv4-only, applied before the
+/// link comes up. Project networks carry IPv4 only and the bridge filter
+/// drops every other L2 type, but kernel IPv6 address generation would still
+/// give each link an fe80:: address and route. In routed mode the mesh
+/// worker rightly reads such a route through a project port as a path
+/// around its gate. Every project link therefore has it off, in both modes:
+/// the bridge, the host port and the workload's side.
+pub(crate) fn ipv4_only(link: &str) -> [&str; 6] {
+    ["link", "set", "dev", link, "addrgenmode", "none"]
+}
+
 /// Destinations a workload namespace routes through its gateway, beyond its
 /// connected subnet. A routed slice reaches the project's slices on other
 /// hosts through the gateway, whatever its egress; only explicit outbound
@@ -357,6 +368,21 @@ mod tests {
             prefix: 26,
         };
         assert!(guest_routes(pool_shaped, Egress::None).is_empty());
+    }
+
+    #[test]
+    fn project_links_never_generate_ipv6_addresses() {
+        assert_eq!(
+            ipv4_only("cv0123456789ab"),
+            [
+                "link",
+                "set",
+                "dev",
+                "cv0123456789ab",
+                "addrgenmode",
+                "none"
+            ]
+        );
     }
 
     #[test]

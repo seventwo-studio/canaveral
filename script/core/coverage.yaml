@@ -5329,6 +5329,14 @@ coverage:
       - job: core/project-network-native
         tests: [project_network_native::two_host_project_packets]
   - capabilities:
+      - feature:project-network-links-ipv4-only
+      - feature:project-network-routed-attach-keeps-mesh-route-check
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::project_links_never_generate_ipv6_addresses]
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
+  - capabilities:
       - feature:project-dns-per-source-limit
     checks:
       - job: core/project-network

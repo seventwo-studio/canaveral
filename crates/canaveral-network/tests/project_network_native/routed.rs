@@ -46,6 +46,49 @@ pub(super) fn tcp_dns(gateway: &str, name: &str) {
     assert_eq!(&response[6..8], &[0, 32]);
 }
 
+/// Runs the mesh worker's own route check in this process's namespace.
+pub(super) fn mesh_route_check(underlay: &str) {
+    if let Err(error) = canaveral_mesh::linux::check_namespace_routes(underlay, None) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+/// Every project link in `namespace`, or in the fixture's own namespace
+/// (bridges and host ports `cb`/`cv`, workload sides `vp`), has IPv6
+/// address generation off and no IPv6 address.
+pub(super) fn assert_ipv4_only(namespace: Option<&str>) {
+    let within = |args: &[&str]| {
+        let mut all = namespace.map_or_else(Vec::new, |namespace| vec!["-n", namespace]);
+        all.extend_from_slice(args);
+        ip(&all)
+    };
+    let namespace = namespace.unwrap_or("fixture");
+    let links = within(&["-d", "-j", "link", "show"]);
+    let links: Vec<serde_json::Value> = serde_json::from_slice(&links.stdout).unwrap();
+    let project: Vec<_> = links
+        .iter()
+        .filter_map(|link| link["ifname"].as_str().map(|name| (name, link)))
+        .filter(|(name, _)| ["cb", "cv", "vp"].iter().any(|prefix| name.starts_with(prefix)))
+        .collect();
+    assert!(!project.is_empty(), "{namespace} has no project links");
+    for (name, link) in project {
+        assert_eq!(
+            link["inet6_addr_gen_mode"], "none",
+            "{namespace}/{name} generates IPv6 addresses"
+        );
+        let addresses = within(&["-6", "-j", "addr", "show", "dev", name]);
+        let addresses: Vec<serde_json::Value> =
+            serde_json::from_slice(&addresses.stdout).unwrap();
+        assert!(
+            addresses.iter().all(|entry| entry["addr_info"]
+                .as_array()
+                .is_none_or(|info| info.is_empty())),
+            "{namespace}/{name} has an IPv6 address: {addresses:?}"
+        );
+    }
+}
+
 fn host(name: &'static str) -> Guest {
     let host = Guest::new(name);
     let output = host.command(Path::new("/usr/sbin/sysctl"))
@@ -301,6 +344,22 @@ pub(super) fn run() {
     println!("native packet proof: routed workloads route their project prefix through the gateway");
 
     let executable = std::env::current_exe().unwrap();
+    // Placing a routed workload must not close the mesh gate: the worker's
+    // check refuses any unicast route around it, and kernel IPv6 on a
+    // project port would add an fe80::/64 route through that port.
+    for guest in [FIRST, SECOND, client.0, server.0, foreign.0] {
+        assert_ipv4_only(Some(guest));
+    }
+    for host in [&first, &second] {
+        let check = host.command(&executable).args(["--mesh-route-check", LINK]).output().unwrap();
+        assert!(
+            check.status.success(),
+            "{} fails the mesh route check: {}",
+            host.0,
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+    println!("native packet proof: routed attachments keep the mesh route check passing");
     let connect = |address: Ipv4Addr| client.command(&executable)
         .args(["--try-routed-tcp", &address.to_string()]).status().unwrap().success();
     let mut endpoint = listener(Some(&server), "--listen-routed-tcp", b_address.into());

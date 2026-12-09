@@ -1170,6 +1170,19 @@ fn check_bridge(
     Ok((outer.index, uplink))
 }
 
+/// The route check the worker runs on every install and gate change, for
+/// fixtures that build a namespace like the mesh's: every unicast route in
+/// the calling thread's network namespace must leave through `underlay`,
+/// loopback, `overlay` or a project bridge's own /26.
+pub fn check_namespace_routes(underlay: &str, overlay: Option<&str>) -> io::Result<()> {
+    let index = |name: &str| {
+        netlink::link(name)?
+            .map(|link| link.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no link {name}")))
+    };
+    check_routes(index(underlay)?, overlay.map(index).transpose()?)
+}
+
 fn check_routes(underlay: u32, overlay: Option<u32>) -> io::Result<()> {
     let loopback = netlink::link("lo")?.ok_or_else(wire::malformed)?.index;
     let links =

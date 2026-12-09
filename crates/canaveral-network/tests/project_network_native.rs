@@ -712,6 +712,10 @@ mod linux {
         );
         assert!(!client.ping(b_addr));
         println!("native packet proof: cross-project forwarding dropped");
+        for namespace in [None, Some(client.0), Some(a_web.0), Some(b_web.0)] {
+            routed::assert_ipv4_only(namespace);
+        }
+        println!("native packet proof: local project links carry no IPv6 addresses");
         assert!(!client.ping(a_net.gateway()));
         let mut listener = listen(None, a_net.gateway().into());
         send(&client, client_addr.into(), a_net.gateway().into());
@@ -1025,6 +1029,7 @@ mod linux {
             [mode, address] if mode == "--listen" => listen_client(address),
             [mode, address] if mode == "--listen-routed-tcp" => routed::listen_tcp(address),
             [mode, address] if mode == "--try-routed-tcp" => routed::try_tcp(address),
+            [mode, underlay] if mode == "--mesh-route-check" => routed::mesh_route_check(underlay),
             [mode, gateway, name] if mode == "--routed-tcp-dns" => routed::tcp_dns(gateway, name),
             [mode, address] if mode == "--upstream" => upstream_client(address),
             [mode, source, destination] if mode == "--send" => send_client(source, destination),

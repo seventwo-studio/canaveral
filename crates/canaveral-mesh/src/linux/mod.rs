@@ -13,7 +13,7 @@ mod native;
 mod netlink;
 
 #[cfg(target_os = "linux")]
-pub use native::{LinuxAdapter, LinuxClock, LinuxConfig};
+pub use native::{check_namespace_routes, LinuxAdapter, LinuxClock, LinuxConfig};
 #[cfg(target_os = "linux")]
 pub use netlink::RouteChanges;
 
