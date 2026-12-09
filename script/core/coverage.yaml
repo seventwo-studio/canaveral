@@ -276,6 +276,24 @@ coverage:
           - canaverald-bin::node_enrolment::executor::liveness::tests::condition_names_are_pinned
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:control-names-why-its-store-answered-unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::a_store_cause_is_named_once_per_change_for_each_request_kind
+          - canaverald-bin::node_enrolment::control::tests::a_refused_service_clock_is_named_when_the_store_sees_nothing_else
+          - canaveral_store::replication::tests::unavailable_causes_are_named_and_shutdown_releases_its_own_lane_holds
+          - canaveral_store::database::writer_hold_tests::a_long_writer_hold_is_named_busy_while_held_and_for_five_seconds_after
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:raft-store-names-startup-timeout-and-tasks-outliving-shutdown
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::a_startup_timeout_is_named_apart_from_a_refusal
+          - canaveral_store::replication::tests::unavailable_causes_are_named_and_shutdown_releases_its_own_lane_holds
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
       - feature:host-executor-named-authority-loss
     checks:
       - job: core/foundation

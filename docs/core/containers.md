@@ -692,7 +692,9 @@ A poll needs a mesh grant: an open gate, a verified direct path to the
 controller and at least 10 s left. Without one the member withholds the
 poll and logs `placement_poll_withheld` once, so nothing new is dispatched
 and the final gate check before a start still applies. Reports need no
-grant. The member keeps observing the work it has seen executing and sends
+grant. When control answers a report or a mesh plan fetch `unavailable`, it
+logs `control_store_unavailable` with the cause it reads from its store, as
+the cluster contract describes. The member keeps observing the work it has seen executing and sends
 its reports at the same cadence, one sweep per scan, and tries a poll again
 before each sweep. Control still refuses a report from a fenced, removed or
 stale-incarnation host, with a wrong enrolment key, or for a fenced
