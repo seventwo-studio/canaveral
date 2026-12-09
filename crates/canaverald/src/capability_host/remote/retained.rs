@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use tokio::{sync::oneshot, time::Instant};
 
 const TRANSFER_BYTES: u64 = contract::DEFAULT_MANAGED_TRANSFER_BYTES;
+const MAX_TARGET_STAGING_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_NODE_STAGING_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_RECEIPTS: usize = 128;
 
 /// Logical reservations for guest staging. A download reserves the guest's
@@ -166,6 +168,8 @@ impl Retained {
     pub(super) fn new(count: AdmissionLimits, bytes: StagingLimits) -> Result<Self> {
         if bytes.per_transfer == 0
             || bytes.per_transfer > contract::MAX_MANAGED_TRANSFER_BYTES
+            || bytes.per_target > MAX_TARGET_STAGING_BYTES
+            || bytes.per_node > MAX_NODE_STAGING_BYTES
             || bytes.per_transfer > bytes.per_target
             || bytes.per_target > bytes.per_node
         {
@@ -680,6 +684,49 @@ mod tests {
         {
             AdmissionResult::Forward(call) => call,
             AdmissionResult::Reply(reply) => panic!("expected dispatch, got {reply:?}"),
+        }
+    }
+
+    #[test]
+    fn staging_budgets_accept_defaults_and_enforce_operator_caps() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let count = AdmissionLimits::default();
+        let defaults = StagingLimits::default();
+        assert_eq!(
+            (
+                defaults.per_transfer,
+                defaults.per_target,
+                defaults.per_node
+            ),
+            (64 * MIB, 128 * MIB, 256 * MIB)
+        );
+        assert!(Retained::new(count, defaults).is_ok());
+
+        let caps = StagingLimits {
+            per_transfer: 2 * GIB,
+            per_target: 4 * GIB,
+            per_node: 8 * GIB,
+        };
+        assert!(Retained::new(count, caps).is_ok());
+        for excessive in [
+            StagingLimits {
+                per_transfer: caps.per_transfer + 1,
+                ..caps
+            },
+            StagingLimits {
+                per_target: caps.per_target + 1,
+                ..caps
+            },
+            StagingLimits {
+                per_node: caps.per_node + 1,
+                ..caps
+            },
+        ] {
+            assert!(matches!(
+                Retained::new(count, excessive),
+                Err(Refusal::TransferBytes)
+            ));
         }
     }
 

@@ -446,6 +446,7 @@ mod tests {
         assert_eq!(managed.transfer_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(managed.file_bytes, managed.transfer_bytes);
         assert_eq!(managed.chunk_bytes, baseline.chunk_bytes);
+        assert!(!valid_limits(&managed));
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();

@@ -507,8 +507,9 @@ allows five seconds for a check already in flight, one polling interval
 and five seconds for the next check. Bytes already sent can still
 arrive. A transient authority read failure closes the data lane and
 preserves the guest session. Confirmed authority loss revokes the guest
-session and retires its staging. Clients use the existing `canaveral.capability.v1` WebSocket
-and the advertised channel for every managed transfer step.
+session and retires its staging. Clients use the existing
+`canaveral.capability.v1` WebSocket and the advertised channel for every
+managed transfer step.
 
 A Linux or macOS guest supervisor opts in by supplying
 `managed-stage-parent:PATH` at agent launch. The parent must be outside
@@ -555,8 +556,10 @@ slots for the five-second TLS handshake deadline.
 The host also counts retained transfer sessions against the same numeric
 per-lease, per-target and per-node limits, with separate staging byte
 budgets. The default `StagingLimits` reserve up to 64 MiB per transfer,
-128 MiB per target request and 256 MiB per receiving node. Upload admission
-charges the manifest length. Download admission reserves the entire
+128 MiB per target request and 256 MiB per receiving node. Operators
+can configure budgets up to 2 GiB per transfer, 4 GiB per target request
+and 8 GiB per receiving node. Upload admission charges the manifest
+length. Download admission reserves the entire
 guest-advertised transfer ceiling until the guest reports the size of
 its pinned snapshot. Configure the guest ceiling within the host's
 staging limits. The guest owns the stage and the host keeps an in-memory

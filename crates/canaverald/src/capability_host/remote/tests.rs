@@ -290,6 +290,16 @@ impl Loopback {
         failures: impl IntoIterator<Item = i32, IntoIter: Send + 'static>,
         data_limits: data::DataLimits,
     ) -> Self {
+        Self::start_with_lane_limits(limits, failures, data_limits, data::DataLimits::default())
+            .await
+    }
+
+    async fn start_with_lane_limits(
+        limits: AdmissionLimits,
+        failures: impl IntoIterator<Item = i32, IntoIter: Send + 'static>,
+        host_data_limits: data::DataLimits,
+        client_data_limits: data::DataLimits,
+    ) -> Self {
         let (nodes, control_leaf, host_leaf) = credentials();
         let kind = CredentialKind::LeaseKey;
         let token = kind.generate().unwrap();
@@ -320,7 +330,7 @@ impl Loopback {
         .await;
         let host = Host::new(local.clone(), host_leaf, limits)
             .unwrap()
-            .with_data_limits(data_limits)
+            .with_data_limits(host_data_limits)
             .unwrap();
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -361,7 +371,7 @@ impl Loopback {
         let client = Client::new(control_store, control_leaf, move |node| {
             (node == HOST).then_some(endpoint)
         })
-        .with_data_endpoint(data::DataLimits::default(), move |node| {
+        .with_data_endpoint(client_data_limits, move |node| {
             (node == HOST).then_some(data_endpoint)
         })
         .unwrap();
@@ -1688,6 +1698,36 @@ async fn retained_watch_releases_staging_on_lease_end_and_generation_change() {
 }
 
 #[tokio::test]
+async fn host_enrolment_loss_revokes_session_and_releases_staging() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let channel = lab.open_files().await;
+    let mut session = lab.local.session(lab.caller, Some(channel)).unwrap();
+    let (begin, position) = begin_upload(channel, 1);
+    answer_transfer(&mut lab, begin, position).await;
+    let scope = lab.caller.target.scope;
+    assert!(lab.service.retained.has_reservation(scope));
+
+    // The local LeaseTarget fixture stays valid. Revocation must come from
+    // the receiving host checking its own enrolled identity.
+    lab.store
+        .nodes
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|node| node.id == HOST.node_id)
+        .unwrap()
+        .cluster
+        .state = canaveral_domain::NodeState::Removed;
+    lab.changes.notify();
+    timeout(CAPABILITY_CONNECT_TIMEOUT, session.failure())
+        .await
+        .unwrap();
+    wait_for_staging_release(&lab.service.retained, scope).await;
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn guest_without_managed_staging_cannot_advertise_the_route() {
     let mut lab = Loopback::start(AdmissionLimits::default()).await;
     let mut socket = lab.open().await;
@@ -1934,6 +1974,37 @@ async fn full_host_pool_can_reclaim_an_idle_reusable_lane() {
 }
 
 #[tokio::test]
+async fn client_pool_reclaims_idle_lane_with_spare_host_slots() {
+    let mut lab = Loopback::start_with_lane_limits(
+        AdmissionLimits::default(),
+        [],
+        data::DataLimits {
+            streams: 2,
+            ..data::DataLimits::default()
+        },
+        data::DataLimits {
+            streams: 1,
+            ..data::DataLimits::default()
+        },
+    )
+    .await;
+    let channel = lab.open_files().await;
+    let (first, position) = begin_upload(channel, 1);
+    answer_transfer(&mut lab, first.clone(), position).await;
+    assert!(lab.client.cached_address(lab.caller, &first).is_some());
+    assert!(!lab.client.data.available());
+    assert!(lab.service.data.available());
+
+    let (second, position) = begin_upload(channel, 2);
+    answer_transfer(&mut lab, second.clone(), position).await;
+    assert!(lab.client.cached_address(lab.caller, &first).is_none());
+    assert!(lab.client.cached_address(lab.caller, &second).is_some());
+    assert!(lab.service.retained.has_upload(lab.caller.target.scope, 1));
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn reusable_data_lane_stops_on_change_and_poll_during_credit_wait() {
     for (notify, unavailable) in [(true, false), (false, false), (true, true)] {
         let (nodes, client_leaf, host_leaf) = credentials();
@@ -2016,6 +2087,17 @@ async fn reusable_data_lane_stops_on_change_and_poll_during_credit_wait() {
 #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
 #[tokio::test]
 async fn reusable_relay_completes_slow_snapshot_from_real_agent() {
+    real_agent_relay(false).await;
+}
+
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn reusable_relay_admits_large_upload_begin_on_real_agent() {
+    real_agent_relay(true).await;
+}
+
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+async fn real_agent_relay(upload: bool) {
     struct ChildGuest(Mutex<Option<AgentConnection>>, NonZeroU64);
 
     impl TargetConnector for ChildGuest {
@@ -2050,10 +2132,12 @@ async fn reusable_relay_completes_slow_snapshot_from_real_agent() {
     let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let private = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let gate = private.path().join("release-file-work");
-    std::fs::File::create(root.path().join("source"))
-        .unwrap()
-        .set_len(SIZE)
-        .unwrap();
+    if !upload {
+        std::fs::File::create(root.path().join("source"))
+            .unwrap()
+            .set_len(SIZE)
+            .unwrap();
+    }
     let mut stage = OsString::from("managed-stage-parent:");
     stage.push(private.path().as_os_str());
     let binary = std::env::current_exe()
@@ -2103,11 +2187,12 @@ async fn reusable_relay_completes_slow_snapshot_from_real_agent() {
     )
     .await;
     let mut session = local.session(caller, None).unwrap();
-    assert!(session
-        .ready()
-        .await
-        .unwrap()
-        .guest_transfer(contract::Operation::FilesDownload));
+    let operation = if upload {
+        contract::Operation::FilesUpload
+    } else {
+        contract::Operation::FilesDownload
+    };
+    assert!(session.ready().await.unwrap().guest_transfer(operation));
     let host = Arc::new(
         Host::new(local, host_leaf, AdmissionLimits::default())
             .unwrap()
@@ -2139,16 +2224,33 @@ async fn reusable_relay_completes_slow_snapshot_from_real_agent() {
         .await
         .unwrap();
     let mut lane = data::DataAdmission::default().open(socket).unwrap();
-    let request = serde_json::to_vec(&CapabilityCall {
-        channel: session.channel,
-        request: contract::Request::new(
-            contract::Operation::FilesDownload,
+    let request = if upload {
+        contract::Request::new(
+            operation,
+            Some(1),
+            contract::Upload::Begin(contract::UploadBegin {
+                path: "destination".into(),
+                manifest: contract::Manifest {
+                    bytes: SIZE,
+                    sha256: "0".repeat(64),
+                },
+                replace: false,
+                mode: 0o600,
+            }),
+        )
+    } else {
+        contract::Request::new(
+            operation,
             Some(1),
             contract::Download::Open(contract::DownloadOpen {
                 path: "source".into(),
             }),
         )
-        .unwrap(),
+    }
+    .unwrap();
+    let request = serde_json::to_vec(&CapabilityCall {
+        channel: session.channel,
+        request,
     })
     .unwrap();
     let chunk_bytes = lane.chunk_bytes();
@@ -2158,7 +2260,7 @@ async fn reusable_relay_completes_slow_snapshot_from_real_agent() {
             "target": caller.target,
             "verifier": caller.verifier,
             "channel": session.channel,
-            "operation": contract::Operation::FilesDownload,
+            "operation": operation,
             "bytes": request.len(),
             "chunk_bytes": chunk_bytes,
         }),
@@ -2171,8 +2273,8 @@ async fn reusable_relay_completes_slow_snapshot_from_real_agent() {
         .await
         .unwrap();
 
-    {
-        let download = async {
+    if upload {
+        let position = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
             let header: serde_json::Value = read_frame(lane.transport().unwrap()).await.unwrap();
             assert_eq!(header["kind"], "reply");
             let length = header["bytes"].as_u64().unwrap() as u32;
@@ -2182,80 +2284,104 @@ async fn reusable_relay_completes_slow_snapshot_from_real_agent() {
                 .unwrap();
             let reply: super::super::CapabilityResult<contract::Reply> =
                 serde_json::from_slice(&body).unwrap();
-            reply.unwrap().decode::<contract::DownloadReady>().unwrap()
-        };
-        tokio::pin!(download);
-        tokio::select! {
-            result = &mut download => panic!("parked snapshot completed: {result:?}"),
-            () = tokio::time::sleep(CONTROL_TIMEOUT + Duration::from_secs(1)) => {}
-        }
-        let open = Open {
-            target: caller.target,
-            verifier: caller.verifier,
-            action: Action::Discover,
-        };
-        assert!(matches!(
-            timeout(CAPABILITY_CONNECT_TIMEOUT, host.dispatch(&open, generation))
-                .await
-                .unwrap(),
-            Ok(Response::Route(_))
-        ));
-        std::fs::write(&gate, []).unwrap();
-        assert_eq!(
-            timeout(wire::MANAGED_FILE_WORK_TIMEOUT, &mut download)
-                .await
+            reply
                 .unwrap()
-                .manifest
-                .bytes,
-            SIZE
-        );
-    }
-    for offset in [0, SIZE - 1] {
-        let request = serde_json::to_vec(&CapabilityCall {
-            channel: session.channel,
-            request: contract::Request::new(
-                contract::Operation::FilesDownload,
-                None,
-                contract::Download::Read(contract::DownloadRead {
-                    transfer: 1,
-                    offset,
-                    limit: 1,
-                }),
-            )
-            .unwrap(),
+                .decode::<contract::TransferPosition>()
+                .unwrap()
         })
-        .unwrap();
-        write_frame(
-            lane.transport().unwrap(),
-            &serde_json::json!({
-                "target": caller.target,
-                "verifier": caller.verifier,
-                "channel": session.channel,
-                "operation": contract::Operation::FilesDownload,
-                "bytes": request.len(),
-                "chunk_bytes": chunk_bytes,
-            }),
-        )
         .await
         .unwrap();
-        let ready: serde_json::Value = read_frame(lane.transport().unwrap()).await.unwrap();
-        assert_eq!(ready["kind"], "ready");
-        lane.send(0, &request, tokio::time::Instant::now() + CONTROL_TIMEOUT)
+        assert_eq!((position.transfer, position.offset), (1, 0));
+        assert!(host.retained.has_upload(caller.target.scope, 1));
+        assert!(!root.path().join("destination").exists());
+    } else {
+        {
+            let download = async {
+                let header: serde_json::Value =
+                    read_frame(lane.transport().unwrap()).await.unwrap();
+                assert_eq!(header["kind"], "reply");
+                let length = header["bytes"].as_u64().unwrap() as u32;
+                let body = lane
+                    .receive(0, length, tokio::time::Instant::now() + CONTROL_TIMEOUT)
+                    .await
+                    .unwrap();
+                let reply: super::super::CapabilityResult<contract::Reply> =
+                    serde_json::from_slice(&body).unwrap();
+                reply.unwrap().decode::<contract::DownloadReady>().unwrap()
+            };
+            tokio::pin!(download);
+            tokio::select! {
+                result = &mut download => panic!("parked snapshot completed: {result:?}"),
+                () = tokio::time::sleep(CONTROL_TIMEOUT + Duration::from_secs(1)) => {}
+            }
+            let open = Open {
+                target: caller.target,
+                verifier: caller.verifier,
+                action: Action::Discover,
+            };
+            assert!(matches!(
+                timeout(CAPABILITY_CONNECT_TIMEOUT, host.dispatch(&open, generation))
+                    .await
+                    .unwrap(),
+                Ok(Response::Route(_))
+            ));
+            std::fs::write(&gate, []).unwrap();
+            assert_eq!(
+                timeout(wire::MANAGED_FILE_WORK_TIMEOUT, &mut download)
+                    .await
+                    .unwrap()
+                    .manifest
+                    .bytes,
+                SIZE
+            );
+        }
+        for offset in [0, SIZE - 1] {
+            let request = serde_json::to_vec(&CapabilityCall {
+                channel: session.channel,
+                request: contract::Request::new(
+                    contract::Operation::FilesDownload,
+                    None,
+                    contract::Download::Read(contract::DownloadRead {
+                        transfer: 1,
+                        offset,
+                        limit: 1,
+                    }),
+                )
+                .unwrap(),
+            })
+            .unwrap();
+            write_frame(
+                lane.transport().unwrap(),
+                &serde_json::json!({
+                    "target": caller.target,
+                    "verifier": caller.verifier,
+                    "channel": session.channel,
+                    "operation": contract::Operation::FilesDownload,
+                    "bytes": request.len(),
+                    "chunk_bytes": chunk_bytes,
+                }),
+            )
             .await
             .unwrap();
-        let header: serde_json::Value = read_frame(lane.transport().unwrap()).await.unwrap();
-        assert_eq!(header["kind"], "reply");
-        let length = header["bytes"].as_u64().unwrap() as u32;
-        let body = lane
-            .receive(0, length, tokio::time::Instant::now() + CONTROL_TIMEOUT)
-            .await
-            .unwrap();
-        let reply: super::super::CapabilityResult<contract::Reply> =
-            serde_json::from_slice(&body).unwrap();
-        let range = reply.unwrap().decode::<contract::ByteRange>().unwrap();
-        assert_eq!(range.data.as_slice(), &[0]);
-        assert_eq!(range.offset, offset);
-        assert_eq!(range.eof, offset + 1 == SIZE);
+            let ready: serde_json::Value = read_frame(lane.transport().unwrap()).await.unwrap();
+            assert_eq!(ready["kind"], "ready");
+            lane.send(0, &request, tokio::time::Instant::now() + CONTROL_TIMEOUT)
+                .await
+                .unwrap();
+            let header: serde_json::Value = read_frame(lane.transport().unwrap()).await.unwrap();
+            assert_eq!(header["kind"], "reply");
+            let length = header["bytes"].as_u64().unwrap() as u32;
+            let body = lane
+                .receive(0, length, tokio::time::Instant::now() + CONTROL_TIMEOUT)
+                .await
+                .unwrap();
+            let reply: super::super::CapabilityResult<contract::Reply> =
+                serde_json::from_slice(&body).unwrap();
+            let range = reply.unwrap().decode::<contract::ByteRange>().unwrap();
+            assert_eq!(range.data.as_slice(), &[0]);
+            assert_eq!(range.offset, offset);
+            assert_eq!(range.eof, offset + 1 == SIZE);
+        }
     }
     drop(lane);
     stop.send_replace(());

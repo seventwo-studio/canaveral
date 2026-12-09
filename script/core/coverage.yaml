@@ -2452,7 +2452,9 @@ coverage:
           - canaverald::capability_host::remote::tests::reusable_data_lane_stops_on_change_and_poll_during_credit_wait
           - canaverald::capability_host::remote::tests::cached_lane_refuses_host_removed_from_client_trust
           - canaverald::capability_host::remote::tests::full_host_pool_can_reclaim_an_idle_reusable_lane
+          - canaverald::capability_host::remote::tests::client_pool_reclaims_idle_lane_with_spare_host_slots
           - canaverald::capability_host::remote::tests::reusable_relay_completes_slow_snapshot_from_real_agent
+          - canaverald::capability_host::remote::tests::reusable_relay_admits_large_upload_begin_on_real_agent
   - capabilities:
       - feature:bulk-guest-configured-byte-bound
     checks:
@@ -2469,6 +2471,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald::capability_host::remote::retained::tests::retained_transfers_count_against_staging_after_the_request_finishes
+          - canaverald::capability_host::remote::retained::tests::staging_budgets_accept_defaults_and_enforce_operator_caps
           - canaverald::capability_host::remote::retained::tests::publish_retries_return_only_evidence_or_uncertainty
           - canaverald::capability_host::remote::retained::tests::publish_without_a_reservation_or_receipt_is_uncertain
           - canaverald::capability_host::remote::tests::transient_bulk_failure_preserves_guest_until_authority_is_revoked
@@ -2479,6 +2482,7 @@ coverage:
           - canaverald::capability_host::remote::tests::publish_refused_at_the_ordered_queue_can_be_retried
           - canaverald::capability_host::remote::tests::lease_ending_after_guest_publish_is_reported_as_uncertain
           - canaverald::capability_host::remote::tests::retained_watch_releases_staging_on_lease_end_and_generation_change
+          - canaverald::capability_host::remote::tests::host_enrolment_loss_revokes_session_and_releases_staging
           - canaverald::capability_host::remote::tests::separate_data_listener_forwards_both_file_directions_on_one_guest_session
   - capabilities:
       - feature:bulk-data-public-route
