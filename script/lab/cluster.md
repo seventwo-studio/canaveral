@@ -1016,6 +1016,69 @@ KeepConfiguration=dhcp
 Without them, rerun `provision_mesh_linux.sh prepare` with the host's
 original arguments after networkd restarts.
 
+## Phase 6 follow-up at 4cd7de88 and 9e87f027 (single-machine rehearsal)
+
+The same three guests on one Mac ran these checks. They are not
+separate-machine acceptance. 9e87f027 replaced 28c086b9 on all three
+guests in place; the executor restarts replaced every task and the two
+replicas were Ready again about 38 seconds after the host restarts.
+
+| Check | Head | Result |
+| --- | --- | --- |
+| `core/container-native` job: `containerd_native`, including the fresh journal reading a foreign namespace and the operator clear; fixture cleanup; both library tests; coverage check | 4cd7de88 | Pass |
+| Host executor fixture | e477a073 | Pass |
+| Host executor fixture with the container output case: `exit_status 42` committed, known stderr read | 1ccc93e5 | Pass |
+| Mesh worker frozen 20 s on c3: kernel attachment deadline keeps advancing | 28c086b9 | Pass |
+| Host executor stopped 120 s on c3: kernel cuts traffic at the attachment deadline, tasks keep running until the executor returns | 9e87f027 | Pass |
+
+### Mesh worker frozen on c3 (28c086b9)
+
+SIGSTOP to `canaveral-lab6-mesh-worker` on c3 for 20.3 seconds. The
+executor reaches control over the LAN, not the mesh, and kept doing so.
+Both attachments' kernel deadlines were renewed every 2.5 seconds and
+stayed 82 to 87 seconds ahead throughout. c2's replica left c3's answers
+after 2.2 seconds and status showed `mesh_unavailable` with the gate
+closed at 5.6 seconds. c3's own replica name returned SERVFAIL from 12.2
+seconds until after SIGCONT, and came back 6.7 seconds after it (16
+seconds in an earlier repeat). With the gate closed the host stops
+reporting running work to control, and control's endpoint row for the
+local replica lapses.
+
+### Host executor stopped on c3 (9e87f027)
+
+`systemctl stop canaveral-lab6-executor` on c3 for 120 seconds; the
+member daemon and mesh worker kept running. Seconds from the stop:
+
+| t (s) | c3 tasks | Kernel attachment | Workload traffic | Names |
+| --- | --- | --- | --- | --- |
+| 0 | Running | Deadlines stop advancing, 82 and 84 s left | Normal | c3 queries refused (ICMP); the resolver runs in the executor |
+| 5 | Running | Counting down | Normal | Control shows `execution_supervision_lost`; c2 drops c3's address at 6.5 s |
+| 83 to 85 | Running | Set elements expire | Cut: c2 to c3's replica at 83.2 s, c3 to c2's replica at 85.3 s | c3 queries time out |
+| 120.1 | Running | None | Cut | Executor started |
+| 121.6 | Both stopped by the executor, deleted by 128.6 s | | | |
+| 133.4 | | | | Executor logs `host_executor_namespace_removed` with two images |
+| 150 to 153 | Replacements running | New attachments | c2 to the new replica: HTTP 200 at 150.7 s | |
+| 164.1 | Replacement Ready | | | c3's address back in c2's answers |
+
+- The replacement served 30.6 seconds after the executor returned and
+  was Ready after 44 seconds. About 16 seconds of that followed the
+  namespace removal, which deleted the two images the replacement then
+  needed again.
+- From 191.8 to 198.0 seconds c2's answers dropped c3's address once
+  more, with one SERVFAIL, and control briefly showed
+  `execution_supervision_lost`. No log line names a cause; HTTP stayed
+  up.
+
+### Intermittent fixture failures
+
+- Host executor fixture at 887f43ba: the control store failed to reopen
+  in the main case's setup (`renewal_tests.rs:213`, `RaftStartup`,
+  after openraft logged `to-Raft tx send error`). The same case passed
+  at 7ab446c2, e477a073 and 1ccc93e5.
+- `test_mesh_linux.sh` at 17e5ebc1: the restarted-adapter stage failed
+  once. The cause is a fixture timing race; c9396608 renews the second
+  fixture's grant before each reconnect.
+
 To leave and join again from a clean state, stop the host's units, then
 remove its containerd tasks and containers, the images of the
 organisation's namespace and the namespace itself, before the new
