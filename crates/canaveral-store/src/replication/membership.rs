@@ -413,6 +413,44 @@ impl SqliteStore {
             .await
     }
 
+    pub async fn mesh_project_slices(
+        &self,
+        expected_applied: u64,
+        node: canaveral_domain::NodeActor,
+    ) -> StorageResult<Vec<canaveral_domain::ProjectNetworkSlice>> {
+        self.database
+            .snapshot(move |rows| {
+                if rows
+                    .applied_membership()?
+                    .is_none_or(|(applied, _)| applied.index != expected_applied)
+                {
+                    return Err(StoreError::Unavailable);
+                }
+                canaveral_domain::routed_project_slices(rows, node)
+            })
+            .await
+    }
+
+    pub async fn host_project_networks(
+        &self,
+        node: canaveral_domain::NodeActor,
+        member: Option<canaveral_domain::PermanentWork>,
+    ) -> StorageResult<(
+        Vec<canaveral_domain::HostProjectNetwork>,
+        Option<std::net::Ipv4Addr>,
+    )> {
+        self.database
+            .snapshot(move |rows| {
+                let networks = canaveral_domain::host_project_networks(rows, node)?;
+                let address = match member.filter(|member| member.node() == node) {
+                    Some(work) => canaveral_domain::project_member_address(rows, work)?,
+                    None => None,
+                };
+                Ok((networks, address))
+            })
+            .await
+    }
+
     /// One scoped local read for the stable, enrolled single-voter executor.
     /// Regular Store::read follows ReadIndex on every membership.
     pub async fn read_project_endpoints(

@@ -69,6 +69,7 @@ fn peer(value: u8, endpoint: SocketAddr) -> Peer {
 
 fn plan(revision: u64, peers: impl IntoIterator<Item = Peer>) -> PeerPlan {
     PeerPlan {
+        project_prefixes: BTreeMap::new(),
         installation: scope().installation,
         epoch: scope().epoch,
         revision,
@@ -595,6 +596,7 @@ fn random_plans_and_fault_schedules_never_admit_a_partial_plan_or_absent_peer() 
                                         peer.identity.public_key,
                                         EnforcedPeer {
                                             allowed_addresses: peer.overlay_addresses,
+                                            project_prefixes: BTreeSet::new(),
                                             grace: None,
                                         },
                                     )
@@ -851,4 +853,57 @@ fn native_address_projection_rejects_wider_and_invalid_prefixes() {
         assert!(require_host_prefix(address, wide).is_err());
         assert!(require_host_prefix(address, exact + 1).is_err());
     }
+}
+
+#[test]
+fn routed_prefixes_follow_their_peer_key_and_mesh_gate() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 1);
+    let first = peer(2, address(2));
+    let second = peer(3, address(3));
+    let prefix =
+        ProjectPrefix::try_from("10.128.0.64".parse::<std::net::Ipv4Addr>().unwrap()).unwrap();
+    let mut scoped = plan(1, [first.clone(), second.clone()]);
+    scoped
+        .project_prefixes
+        .insert(first.identity.node, BTreeSet::from([prefix]));
+    assert!(ProjectPrefix::try_from("10.128.0.65".parse::<std::net::Ipv4Addr>().unwrap()).is_err());
+    assert!(ProjectPrefix::try_from("10.127.0.0".parse::<std::net::Ipv4Addr>().unwrap()).is_err());
+    let mut conflicting = scoped.clone();
+    conflicting
+        .project_prefixes
+        .insert(second.identity.node, BTreeSet::from([prefix]));
+    assert!(matches!(
+        mesh.apply(conflicting),
+        Err(MeshError::InvalidPlan)
+    ));
+
+    mesh.apply(scoped).unwrap();
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    let on_route = "10.128.0.66".parse().unwrap();
+    assert!(wire.release_overlay(OverlayPacket {
+        address: on_route,
+        ..packet(first.identity, 1)
+    }));
+    assert!(!wire.release_overlay(OverlayPacket {
+        address: on_route,
+        ..packet(second.identity, 1)
+    }));
+    assert!(!wire.release_overlay(OverlayPacket {
+        address: "10.128.0.129".parse().unwrap(),
+        ..packet(first.identity, 1)
+    }));
+    mesh.set_gate(None).unwrap();
+    assert!(!wire.release_overlay(OverlayPacket {
+        address: on_route,
+        ..packet(first.identity, 1)
+    }));
+
+    mesh.apply(plan(2, [first.clone(), second])).unwrap();
+    mesh.set_gate(Some(gate(2, 100))).unwrap();
+    assert!(!wire.release_overlay(OverlayPacket {
+        address: on_route,
+        ..packet(first.identity, 2)
+    }));
+    assert!(wire.release_overlay(packet(first.identity, 2)));
 }

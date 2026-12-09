@@ -15,8 +15,9 @@ pub use maintenance::{
 };
 use mutation::{mutation_access, prepare, Plan};
 pub use project_network::{
-    committed_host_networks, committed_project_network, ProjectNetwork, ProjectNetworkSlice,
-    RetiredProjectAddress, MAX_HOST_PROJECT_NETWORKS,
+    committed_host_networks, committed_project_network, disjoint_workload_range,
+    host_project_networks, project_member_address, routed_project_slices, HostProjectNetwork,
+    ProjectNetwork, ProjectNetworkSlice, RetiredProjectAddress, MAX_HOST_PROJECT_NETWORKS,
 };
 pub(crate) use remote_service::committed_container_work;
 

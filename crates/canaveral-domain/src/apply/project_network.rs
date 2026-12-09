@@ -24,6 +24,8 @@ struct Slice {
     node: NodeActor,
     generation: Version,
     members: BTreeMap<Uuid, u8>,
+    #[serde(default)]
+    routed: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retired: BTreeMap<u8, Version>,
 }
@@ -37,6 +39,7 @@ pub struct ProjectNetworkSlice {
     pub base: Ipv4Addr,
     pub prefix: u8,
     pub empty: bool,
+    pub routed: bool,
 }
 
 /// Cleanup evidence binds a previous address use to a reservation revision
@@ -70,6 +73,7 @@ impl ProjectNetwork {
                 base: self.base(slot).into(),
                 prefix: HOST_PREFIX,
                 empty: slice.members.is_empty(),
+                routed: slice.routed,
             })
     }
 
@@ -135,6 +139,93 @@ pub fn committed_host_networks(
         None => Ok(Vec::new()),
         _ => Err(StoreError::Corrupt),
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostProjectNetwork {
+    pub project: ProjectScope,
+    pub slice: ProjectNetworkSlice,
+    pub retired: Vec<RetiredProjectAddress>,
+}
+
+pub fn host_project_networks(
+    reader: &impl Reader,
+    node: NodeActor,
+) -> StorageResult<Vec<HostProjectNetwork>> {
+    committed_host_networks(reader, node.node_id)?
+        .into_iter()
+        .map(|project| {
+            let network = committed_project_network(reader, project)?.ok_or(StoreError::Corrupt)?;
+            let slice = network
+                .slices()
+                .find(|slice| slice.node == node)
+                .ok_or(StoreError::Corrupt)?;
+            Ok(HostProjectNetwork {
+                project,
+                slice,
+                retired: network.retired_addresses(node).collect(),
+            })
+        })
+        .collect()
+}
+
+/// Resolve only the exact current consumer reservation.
+pub fn project_member_address(
+    reader: &impl Reader,
+    work: PermanentWork,
+) -> StorageResult<Option<Ipv4Addr>> {
+    let Some(project) = work.object.collection.project() else {
+        return Ok(None);
+    };
+    let view = match permanent::execution(
+        reader,
+        Identity::Node(work.node()),
+        work.object,
+        work.replica,
+    ) {
+        Ok(view) => view,
+        Err(Failure::Store(error)) => return Err(error),
+        Err(Failure::Rejected(_)) => return Ok(None),
+    };
+    if !view.runnable || view.permit != Some(work.permit) {
+        return Ok(None);
+    }
+    Ok(
+        committed_project_network(reader, project)?.and_then(|network| {
+            network.address(work.node(), permanent_assignment(work.object, work.replica))
+        }),
+    )
+}
+
+/// Reject workload ranges that intersect the committed routing pool.
+pub fn disjoint_workload_range(base: Ipv4Addr, prefix: u8) -> bool {
+    (16..=28).contains(&prefix)
+        && u32::from(base) & (u32::MAX >> prefix) == 0
+        && u32::from(base) >> 20 != POOL >> 20
+}
+
+/// Prefixes visible to one host. A host sees only routed, nonempty
+/// slices of projects in which that exact incarnation has an active slice.
+pub fn routed_project_slices(
+    reader: &impl Reader,
+    node: NodeActor,
+) -> StorageResult<Vec<ProjectNetworkSlice>> {
+    let mut slices = Vec::new();
+    for project in committed_host_networks(reader, node.node_id)? {
+        let network = committed_project_network(reader, project)?.ok_or(StoreError::Corrupt)?;
+        if network
+            .slices()
+            .any(|slice| slice.node == node && slice.routed && !slice.empty)
+        {
+            slices.extend(
+                network
+                    .slices()
+                    .filter(|slice| slice.node != node && slice.routed && !slice.empty),
+            );
+        }
+    }
+    Ok(slices)
 }
 
 fn slots(reader: &impl Reader) -> StorageResult<Vec<u8>> {
@@ -262,6 +353,7 @@ pub(super) fn reserve(
                         node,
                         generation,
                         members: BTreeMap::new(),
+                        routed: false,
                         retired: BTreeMap::new(),
                     },
                 );
@@ -320,6 +412,36 @@ pub(super) fn retire_member(
         if slice.retired.insert(offset, retirement).is_some() {
             return Err(StoreError::Corrupt);
         }
+        plan.put(
+            RecordKey::ProjectNetwork(project),
+            Record::ProjectNetwork(network),
+        );
+    }
+    Ok(())
+}
+
+/// Local packet containment is installed and read back before this command.
+pub(super) fn activate(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    project: ProjectScope,
+    node: NodeActor,
+    generation: Version,
+) -> Decision<()> {
+    let mut network =
+        committed_project_network(reader, project)?.ok_or(ErrorCode::PermanentReportStale)?;
+    let (slot, slice) = network
+        .slice(node.node_id)
+        .ok_or(ErrorCode::PermanentReportStale)?;
+    if slice.node != node || slice.generation != generation || slice.members.is_empty() {
+        return Err(ErrorCode::PermanentReportStale.into());
+    }
+    if !slice.routed {
+        network
+            .slices
+            .get_mut(&slot)
+            .ok_or(StoreError::Corrupt)?
+            .routed = true;
         plan.put(
             RecordKey::ProjectNetwork(project),
             Record::ProjectNetwork(network),

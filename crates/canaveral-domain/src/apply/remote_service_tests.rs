@@ -3351,6 +3351,24 @@ fn returning_host_must_fence_or_clean_its_old_networks_before_reenrolment() {
             &mut tx,
             command(
                 operator,
+                10,
+                Some(host.version),
+                Mutation::ConfigureNode {
+                    node: HOST,
+                    name: None,
+                    roles: None,
+                    budgets: None,
+                    tenancy: Some(NodeTenancy::Shared),
+                }
+            )
+        ),
+        Applied::Rejected(ErrorCode::NodeHasReservations)
+    );
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                operator,
                 4,
                 Some(host.version),
                 Mutation::RemoveNode {
@@ -3524,4 +3542,145 @@ fn project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_
     );
     let after = snapshot(&tx);
     assert_eq!(after.endpoints, before.endpoints[..1]);
+}
+
+#[test]
+fn routed_prefix_projection_requires_usable_same_project_slices() {
+    let (mut tx, object, _) = status_fixture(&[HOST, SECOND], 2);
+    let project = object.collection.project().unwrap();
+    let first = reserve_replica(&mut tx, object, 0);
+    let second = reserve_replica(&mut tx, object, 1);
+    let network = committed_project_network(&tx, project).unwrap().unwrap();
+    let local = network.slices().find(|slice| slice.node == first).unwrap();
+    let remote_slice = network.slices().find(|slice| slice.node == second).unwrap();
+
+    let activation =
+        |slice: ProjectNetworkSlice, range_base: &str| RemotePlacement::ActivateNetwork {
+            project,
+            node: slice.node,
+            generation: slice.generation,
+            range_base: range_base.parse().unwrap(),
+            range_prefix: 24,
+        };
+    assert_eq!(
+        remote(&mut tx, CONTROL, activation(local, "10.128.1.0")),
+        Applied::Rejected(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            activation(
+                ProjectNetworkSlice {
+                    generation: local.generation + 1,
+                    ..local
+                },
+                "10.161.0.0"
+            )
+        ),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    assert_eq!(
+        remote(&mut tx, CONTROL, activation(local, "10.161.0.0")),
+        Applied::Empty
+    );
+    assert!(routed_project_slices(&tx, first).unwrap().is_empty());
+    assert!(routed_project_slices(&tx, second).unwrap().is_empty());
+    assert_eq!(
+        remote(&mut tx, CONTROL, activation(remote_slice, "10.161.0.0")),
+        Applied::Empty
+    );
+    assert_eq!(
+        routed_project_slices(&tx, first).unwrap(),
+        [ProjectNetworkSlice {
+            routed: true,
+            ..remote_slice
+        }]
+    );
+    assert_eq!(
+        routed_project_slices(&tx, second).unwrap(),
+        [ProjectNetworkSlice {
+            routed: true,
+            ..local
+        }]
+    );
+    fence(&mut tx, 3, second);
+    assert!(routed_project_slices(&tx, first).unwrap().is_empty());
+}
+
+#[test]
+fn project_discovery_reads_a_different_service_on_another_host() {
+    let (mut tx, client, owner) = status_fixture(&[HOST, SECOND], 1);
+    assert_eq!(place_replica(&mut tx, client, 0), HOST);
+    let consumer = dispatch(&tx, HOST, None).0.unwrap().work;
+    let allocated = mutation::node_ledger(&tx, HOST.node_id)
+        .unwrap()
+        .reservations[&permanent_assignment(client, 0)]
+        .resources;
+    let mut node = fixture_node(&tx, HOST);
+    node.cluster.budgets.permanent = allocated;
+    put_node(&mut tx, node);
+
+    let server = Object {
+        id: id(4033),
+        ..client
+    };
+    let spec = permanent::row(&tx, client).ok().unwrap().spec;
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            3,
+            None,
+            create(server, spec, PermanentManager::Direct),
+        ),
+    ));
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object: server,
+            generation: 1,
+            images: Some(images()),
+        },
+    ));
+    assert_eq!(place_replica(&mut tx, server, 0), SECOND);
+    let work = dispatch(&tx, SECOND, None).0.unwrap().work;
+    let key = fixture_node(&tx, SECOND)
+        .cluster
+        .identity
+        .enrolment_public_key
+        .unwrap();
+    for (sequence, result) in [(1, RemoteResult::Accepted), (2, RemoteResult::Started)] {
+        let result = remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::Report {
+                progress: RemoteProgress {
+                    work,
+                    sequence,
+                    result,
+                },
+                enrolment_key: key.clone(),
+            },
+        );
+        assert!(!matches!(result, Applied::Rejected(_)), "{result:?}");
+    }
+    let View::ProjectEndpoints(snapshot) = read_as(
+        &tx,
+        Actor::Node(HOST),
+        QueryKind::ProjectEndpoints { consumer },
+    )
+    .unwrap() else {
+        panic!("no project view");
+    };
+    let [endpoint] = snapshot.endpoints.as_slice() else {
+        panic!("missing server endpoint");
+    };
+    assert_eq!(endpoint.service_id, server.id);
+    assert_eq!(endpoint.permit, work.permit.id);
+    assert_eq!(
+        endpoint.address,
+        "10.128.0.66".parse::<std::net::Ipv4Addr>().unwrap()
+    );
 }

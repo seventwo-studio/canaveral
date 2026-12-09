@@ -192,6 +192,39 @@ pub(super) struct Plan {
     revision: u64,
     nonce: Uuid,
     peers: Vec<PlannedPeer>,
+    project_networks: ProjectNetworkProjection,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProjectNetworkProjection {
+    version: u8,
+    routes: Vec<ProjectNetworkRoute>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectNetworkRoute {
+    node: NodeActor,
+    prefix: canaveral_mesh::ProjectPrefix,
+}
+
+impl Default for ProjectNetworkProjection {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            routes: Vec::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProjectGuard {
+    pub(super) boot: Uuid,
+    pub(super) device: u64,
+    pub(super) inode: u64,
 }
 
 fn unavailable() -> Failure {
@@ -304,7 +337,27 @@ impl Plan {
             revision,
             nonce: request.nonce,
             peers,
+            project_networks: ProjectNetworkProjection::default(),
         })
+    }
+
+    pub(super) fn add_project_networks(
+        &mut self,
+        slices: Vec<ProjectNetworkSlice>,
+    ) -> Result<(), Failure> {
+        for slice in slices {
+            if self.peers.iter().any(|peer| {
+                peer.node == slice.node.node_id && peer.incarnation == slice.node.incarnation
+            }) {
+                let prefix =
+                    canaveral_mesh::ProjectPrefix::try_from(slice.base).map_err(|_| invalid())?;
+                self.project_networks.routes.push(ProjectNetworkRoute {
+                    node: slice.node,
+                    prefix,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn check_binding(&self, subject: SubjectId, nonce: Uuid) -> Result<(), Failure> {
@@ -314,6 +367,8 @@ impl Plan {
             || self.revision == 0
             || self.nonce != nonce
             || self.peers.len() > MAX_PEERS
+            || self.project_networks.version != 1
+            || self.project_networks.routes.len() > MAX_PEERS * MAX_HOST_PROJECT_NETWORKS
         {
             return Err(invalid());
         }
@@ -346,7 +401,24 @@ impl Plan {
                 return Err(invalid());
             }
         }
+        let mut project_prefixes = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut assigned = BTreeSet::new();
+        for route in self.project_networks.routes {
+            if peers
+                .get(&route.node.node_id)
+                .is_none_or(|peer| peer.identity.incarnation != route.node.incarnation)
+                || !assigned.insert(route.prefix)
+            {
+                return Err(invalid());
+            }
+            let slices = project_prefixes.entry(route.node.node_id).or_default();
+            if slices.len() == MAX_HOST_PROJECT_NETWORKS {
+                return Err(invalid());
+            }
+            slices.insert(route.prefix);
+        }
         Ok(PeerPlan {
+            project_prefixes,
             installation: self.scope.installation,
             epoch: self.scope.epoch,
             revision: self.revision,
@@ -401,7 +473,9 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
             return Err(unavailable());
         }
         let can_renew = self.verified.as_ref().is_some_and(|previous| {
-            self.mesh.enforced() == Some(previous.stamp()) && plan.peers == previous.peers
+            self.mesh.enforced() == Some(previous.stamp())
+                && plan.peers == previous.peers
+                && plan.project_prefixes == previous.project_prefixes
         });
         if !can_renew {
             if self.observed_revision == Some(plan.revision) {
@@ -450,10 +524,14 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
 #[serde(rename_all = "camelCase")]
 pub(super) struct PeerStatus {
     node_id: Uuid,
+    #[serde(default)]
+    node_incarnation: u64,
     overlay_address: IpAddr,
     revision_applied: u64,
     last_handshake_age_ms: Option<u64>,
     direct_path_verified: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    project_prefixes: Vec<canaveral_mesh::ProjectPrefix>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -531,6 +609,47 @@ pub(crate) fn status(runtime: &Path, state: &Path, live: bool) -> serde_json::Va
     #[cfg(not(target_os = "linux"))]
     let _ = deadline;
     serde_json::to_value(status).expect("mesh status serializes")
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn installed_project_prefixes(
+    runtime: &Path,
+    state: &Path,
+) -> BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)> {
+    let report = load::<StatusReport>(&runtime.join(STATUS_FILE))
+        .ok()
+        .flatten();
+    let Some(report) = report.filter(|report| {
+        now().saturating_sub(report.observed_at) < CONTACT_INTERVAL.as_secs() + 2
+            && state
+                .canonicalize()
+                .is_ok_and(|state| report.state_directory == state)
+            && matches!(report.status.gate, GateState::Open)
+    }) else {
+        return BTreeSet::new();
+    };
+    let clock = canaveral_mesh::linux::LinuxClock::open().ok();
+    if !clock
+        .zip(report.status.kernel_deadline)
+        .is_some_and(|(clock, (boot, until))| clock.boot_id() == boot && clock.now() < until)
+    {
+        return BTreeSet::new();
+    }
+    report
+        .status
+        .peers
+        .into_iter()
+        .filter(|peer| peer.direct_path_verified)
+        .flat_map(|peer| {
+            let node = NodeActor {
+                node_id: peer.node_id,
+                incarnation: peer.node_incarnation,
+            };
+            peer.project_prefixes
+                .into_iter()
+                .map(move |prefix| (node, prefix))
+        })
+        .collect()
 }
 
 pub(crate) fn clear_status(runtime: &Path) -> Result<(), Failure> {

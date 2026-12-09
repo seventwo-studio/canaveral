@@ -1227,6 +1227,10 @@ pub(super) async fn contact_placement(
             )),
             _ => None,
         };
+        let network_sync = match &request {
+            placement::Request::NetworkSync { nonce, .. } => Some(*nonce),
+            _ => None,
+        };
         let poll = match request {
             placement::Request::Poll { nonce, .. } => Some(nonce),
             _ => None,
@@ -1353,6 +1357,31 @@ pub(super) async fn contact_placement(
             }
             Reply::PlacementV1 {
                 reply:
+                    placement::Reply::NetworkSync {
+                        nonce,
+                        controller,
+                        recipient,
+                        networks,
+                        member_address,
+                    },
+            } if network_sync == Some(nonce)
+                && controller == serving
+                && recipient == certificate.subject
+                && networks.len() <= MAX_HOST_PROJECT_NETWORKS
+                && networks.iter().all(|network| {
+                    network.retired.len() <= 61 && network.slice.node == certificate.subject.actor()
+                }) =>
+            {
+                Ok(placement::Reply::NetworkSync {
+                    nonce,
+                    controller,
+                    recipient,
+                    networks,
+                    member_address,
+                })
+            }
+            Reply::PlacementV1 {
+                reply:
                     placement::Reply::ProjectEndpoints {
                         nonce,
                         controller,
@@ -1377,7 +1406,8 @@ pub(super) async fn contact_placement(
                 if claim.is_none()
                     && floor.is_none()
                     && endpoints.is_none()
-                    && project_endpoints.is_none() =>
+                    && project_endpoints.is_none()
+                    && network_sync.is_none() =>
             {
                 Ok(reply)
             }

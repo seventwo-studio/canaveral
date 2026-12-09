@@ -1,5 +1,5 @@
 //! Native-endian Linux Netlink UAPI. Socket addresses preserve network order.
-use crate::{AppliedRevision, EnforcedPeer, Gate, PeerStats, PublicKey, Tick};
+use crate::{AppliedRevision, EnforcedPeer, Gate, PeerStats, ProjectPrefix, PublicKey, Tick};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -370,8 +370,50 @@ pub fn address(data: &[u8], index: u32) -> io::Result<Option<(IpAddr, u8)>> {
         .transpose()
 }
 
-pub fn route_request(index: u32, address: IpAddr) -> Vec<u8> {
-    let (family, length, value) = prefix(address);
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TunnelRoute {
+    Host(IpAddr),
+    Project(ProjectPrefix),
+}
+
+impl TunnelRoute {
+    fn fields(self) -> (u16, u8, Vec<u8>) {
+        match self {
+            Self::Host(address) => prefix(address),
+            Self::Project(project) => (
+                INET,
+                ProjectPrefix::LENGTH,
+                Ipv4Addr::from(project).octets().to_vec(),
+            ),
+        }
+    }
+
+    fn from_wire(address: IpAddr, length: u8) -> io::Result<Self> {
+        if let IpAddr::V4(address) = address {
+            if length == ProjectPrefix::LENGTH {
+                return ProjectPrefix::try_from(address)
+                    .map(Self::Project)
+                    .map_err(|_| malformed());
+            }
+        }
+        crate::require_host_prefix(address, length)?;
+        Ok(Self::Host(address))
+    }
+
+    pub fn all<'a>(
+        addresses: &'a BTreeSet<IpAddr>,
+        projects: &'a BTreeSet<ProjectPrefix>,
+    ) -> impl Iterator<Item = Self> + 'a {
+        addresses
+            .iter()
+            .copied()
+            .map(Self::Host)
+            .chain(projects.iter().copied().map(Self::Project))
+    }
+}
+
+pub fn route_request(index: u32, route: TunnelRoute) -> Vec<u8> {
+    let (family, length, value) = route.fields();
     // IPv4 uses link scope. Linux reports IPv6 routes with universe scope.
     let scope = if family == INET6 { 0 } else { 253 };
     let mut bytes = vec![family as u8, length, 0, 0, 254, 99, scope, 1, 0, 0, 0, 0];
@@ -380,7 +422,7 @@ pub fn route_request(index: u32, address: IpAddr) -> Vec<u8> {
     bytes
 }
 
-pub fn route(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
+pub fn route(data: &[u8], index: u32) -> io::Result<Option<TunnelRoute>> {
     let header = data.get(..12).ok_or_else(malformed)?;
     let scope = match u16::from(header[0]) {
         INET => 253,
@@ -410,17 +452,61 @@ pub fn route(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
         .find(|field| field.0 == 1)
         .map(|field| {
             let address = ip(header[0].into(), field.1)?;
-            crate::require_host_prefix(address, header[1])?;
-            Ok(address)
+            TunnelRoute::from_wire(address, header[1])
         })
         .transpose()
+}
+
+/// Admit only the bridge address route that the project network engine
+/// creates. An operator route, next hop or foreign interface still fails
+/// the mesh transport check.
+pub fn project_bridge(link: &Link) -> bool {
+    let Some((root, hash)) = link
+        .owner
+        .strip_prefix("canaveral-network:")
+        .and_then(|owner| owner.split_once(':'))
+    else {
+        return false;
+    };
+    link.kind == "bridge"
+        && root.parse::<uuid::Uuid>().is_ok()
+        && hash.len() == 64
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && link.name.strip_prefix("cb") == hash.get(..12)
+}
+
+pub fn project_bridge_route(data: &[u8]) -> io::Result<bool> {
+    let header = data.get(..12).ok_or_else(malformed)?;
+    if header[..8] != [INET as u8, ProjectPrefix::LENGTH, 0, 0, 254, 2, 253, 1] {
+        return Ok(false);
+    }
+    let fields = attrs(&data[12..])?;
+    if fields.iter().any(|field| {
+        matches!(field.0, 5 | 9 | 18 | 30)
+            || (field.0 == 15 && u32_at(field.1, 0).ok() != Some(254))
+    }) {
+        return Ok(false);
+    }
+    let field = |key| {
+        fields
+            .iter()
+            .find(|field| field.0 == key)
+            .map(|field| field.1)
+    };
+    let Some(destination) = field(1) else {
+        return Ok(false);
+    };
+    let destination = Ipv4Addr::from(<[u8; 4]>::try_from(destination).map_err(|_| malformed())?);
+    Ok(ProjectPrefix::try_from(destination).is_ok()
+        && field(7)
+            .is_some_and(|source| source == Ipv4Addr::from(u32::from(destination) + 1).octets()))
 }
 
 pub fn overlay_route(
     data: &[u8],
     index: u32,
     local_addresses: &std::collections::BTreeSet<IpAddr>,
-) -> io::Result<Option<IpAddr>> {
+) -> io::Result<Option<TunnelRoute>> {
     let header = data.get(..12).ok_or_else(malformed)?;
     let fields = attrs(&data[12..])?;
     if !fields
@@ -523,13 +609,25 @@ pub fn clear_peers(index: u32) -> Vec<u8> {
 
 pub fn replace_peers<'a>(
     index: u32,
-    peers: impl IntoIterator<Item = (&'a PublicKey, &'a BTreeSet<IpAddr>, Option<SocketAddr>)>,
+    peers: impl IntoIterator<
+        Item = (
+            &'a PublicKey,
+            &'a BTreeSet<IpAddr>,
+            &'a BTreeSet<ProjectPrefix>,
+            Option<SocketAddr>,
+        ),
+    >,
 ) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     let mut header = clear_peers(index);
     let mut group = Vec::new();
-    for (key, addresses, endpoint) in peers {
-        let fields = peer_fields(key, WG_REPLACE_ALLOWED, Some(addresses), endpoint);
+    for (key, addresses, projects, endpoint) in peers {
+        let fields = peer_fields(
+            key,
+            WG_REPLACE_ALLOWED,
+            Some((addresses, projects)),
+            endpoint,
+        );
         if group.len() + fields.len() + 4 > 16 * 1024 {
             nested(&mut header, 8, &group);
             frames.push(header);
@@ -549,9 +647,16 @@ pub fn set_peer(
     index: u32,
     key: &PublicKey,
     addresses: &BTreeSet<IpAddr>,
+    projects: &BTreeSet<ProjectPrefix>,
     endpoint: Option<SocketAddr>,
 ) -> Vec<u8> {
-    peer_request(index, key, WG_REPLACE_ALLOWED, Some(addresses), endpoint)
+    peer_request(
+        index,
+        key,
+        WG_REPLACE_ALLOWED,
+        Some((addresses, projects)),
+        endpoint,
+    )
 }
 
 pub fn remove_peer(index: u32, key: &PublicKey) -> Vec<u8> {
@@ -566,7 +671,7 @@ fn peer_request(
     index: u32,
     key: &PublicKey,
     flags: u32,
-    addresses: Option<&BTreeSet<IpAddr>>,
+    addresses: Option<(&BTreeSet<IpAddr>, &BTreeSet<ProjectPrefix>)>,
     endpoint: Option<SocketAddr>,
 ) -> Vec<u8> {
     let mut bytes = wg_request(1, index);
@@ -580,7 +685,7 @@ fn peer_request(
 fn peer_fields(
     key: &PublicKey,
     flags: u32,
-    addresses: Option<&BTreeSet<IpAddr>>,
+    addresses: Option<(&BTreeSet<IpAddr>, &BTreeSet<ProjectPrefix>)>,
     endpoint: Option<SocketAddr>,
 ) -> Vec<u8> {
     let mut fields = Vec::new();
@@ -589,10 +694,10 @@ fn peer_fields(
     if let Some(endpoint) = endpoint {
         attr(&mut fields, 4, &socket_address(endpoint));
     }
-    if let Some(addresses) = addresses {
+    if let Some((addresses, projects)) = addresses {
         let mut allowed = Vec::new();
-        for address in addresses {
-            let (family, length, bytes) = prefix(*address);
+        for route in TunnelRoute::all(addresses, projects) {
+            let (family, length, bytes) = route.fields();
             let mut field = Vec::new();
             attr(&mut field, 1, &family.to_ne_bytes());
             attr(&mut field, 2, &bytes);
@@ -642,6 +747,7 @@ fn endpoint(bytes: &[u8]) -> io::Result<SocketAddr> {
 #[derive(Default)]
 pub struct KernelPeer {
     pub addresses: BTreeSet<IpAddr>,
+    pub projects: BTreeSet<ProjectPrefix>,
     pub endpoint: Option<SocketAddr>,
     pub stats: PeerStats,
     pub handshake_wall: Option<Duration>,
@@ -691,6 +797,7 @@ impl KernelPeer {
     pub fn projection(self) -> EnforcedPeer {
         EnforcedPeer {
             allowed_addresses: self.addresses,
+            project_prefixes: self.projects,
             grace: None,
         }
     }
@@ -758,8 +865,18 @@ pub fn peers(
                                         let address = ip(u16_at(field(1)?, 0)?, field(2)?)?;
                                         let length = <[u8; 1]>::try_from(field(3)?)
                                             .map_err(|_| malformed())?[0];
-                                        crate::require_host_prefix(address, length)?;
-                                        peer.addresses.insert(address);
+                                        let inserted =
+                                            match TunnelRoute::from_wire(address, length)? {
+                                                TunnelRoute::Host(address) => {
+                                                    peer.addresses.insert(address)
+                                                }
+                                                TunnelRoute::Project(prefix) => {
+                                                    peer.projects.insert(prefix)
+                                                }
+                                            };
+                                        if !inserted {
+                                            return Err(malformed());
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -919,7 +1036,8 @@ mod tests {
                 key
             })
             .collect();
-        let frames = replace_peers(7, keys.iter().map(|key| (key, &addresses, None)));
+        let projects = BTreeSet::new();
+        let frames = replace_peers(7, keys.iter().map(|key| (key, &addresses, &projects, None)));
         assert!(frames.len() > 1);
         let mut peers = 0;
         for (index, frame) in frames.iter().enumerate() {
@@ -1048,7 +1166,10 @@ mod tests {
         attr(&mut frame, 1, &address.octets());
         attr(&mut frame, 4, &7u32.to_ne_bytes());
         attr(&mut frame, 15, &254u32.to_ne_bytes());
-        assert_eq!(route(&frame, 7).unwrap(), Some(address.into()));
+        assert_eq!(
+            route(&frame, 7).unwrap(),
+            Some(TunnelRoute::Host(address.into()))
+        );
         assert_eq!(route(&frame, 8).unwrap(), None);
 
         let mut gateway = frame.clone();
@@ -1079,18 +1200,19 @@ mod tests {
         assert_eq!(u32_at(flags.1, 0).unwrap(), 0x202);
 
         let owned = [local].into();
-        let mut kernel_local = route_request(index, local);
+        let mut kernel_local = route_request(index, TunnelRoute::Host(local));
         kernel_local[4..8].copy_from_slice(&[255, 2, 0, 2]);
         assert_eq!(overlay_route(&kernel_local, index, &owned).unwrap(), None);
         assert!(overlay_route(&kernel_local, index, &Default::default()).is_err());
-        let mut multicast = route_request(index, "ff00::".parse().unwrap());
+        let mut multicast = route_request(index, TunnelRoute::Host("ff00::".parse().unwrap()));
         multicast[1] = 8;
         multicast[4..8].copy_from_slice(&[255, 2, 0, 5]);
         assert_eq!(overlay_route(&multicast, index, &owned).unwrap(), None);
         multicast[7] = 1;
         assert!(overlay_route(&multicast, index, &owned).is_err());
 
-        let mut automatic_prefix = route_request(index, "fe80::".parse().unwrap());
+        let mut automatic_prefix =
+            route_request(index, TunnelRoute::Host("fe80::".parse().unwrap()));
         automatic_prefix[1] = 64;
         automatic_prefix[5] = 2;
         let error = overlay_route(&automatic_prefix, index, &owned).unwrap_err();
@@ -1100,13 +1222,50 @@ mod tests {
     }
 
     #[test]
+    fn project_route_accepts_only_the_owned_bridge_gateway_and_wire_prefix() {
+        let address: Ipv4Addr = "10.128.0.64".parse().unwrap();
+        let prefix = ProjectPrefix::try_from(address).unwrap();
+        let route = TunnelRoute::Project(prefix);
+        let mut frame = route_request(7, route);
+        assert_eq!(
+            overlay_route(&frame, 7, &BTreeSet::new()).unwrap(),
+            Some(route)
+        );
+        frame[5] = 2; // The bridge's connected route is installed by the kernel.
+        assert!(!project_bridge_route(&frame).unwrap());
+        attr(&mut frame, 7, &[10, 128, 0, 65]);
+        assert!(project_bridge_route(&frame).unwrap());
+        let mut foreign = frame.clone();
+        attr(&mut foreign, 5, &[10, 128, 0, 2]);
+        assert!(!project_bridge_route(&foreign).unwrap());
+        foreign = frame.clone();
+        foreign[1] = 25;
+        assert!(!project_bridge_route(&foreign).unwrap());
+
+        let mut link = Link {
+            kind: "bridge".into(),
+            name: "cb0123456789ab".into(),
+            owner: format!(
+                "canaveral-network:{}:{}{}",
+                uuid::Uuid::from_u128(1),
+                "0123456789ab",
+                "0".repeat(52)
+            ),
+            ..Link::default()
+        };
+        assert!(project_bridge(&link));
+        link.owner.clear();
+        assert!(!project_bridge(&link));
+    }
+
+    #[test]
     fn portable_endpoint_and_route_round_trips() {
         for endpoint_address in ["192.0.2.1:51820", "[fe80::2%9]:51820"] {
             let addr = endpoint_address.parse().unwrap();
             assert_eq!(endpoint(&socket_address(addr)).unwrap(), addr);
             assert_eq!(
-                route(&route_request(2, addr.ip()), 2).unwrap(),
-                Some(addr.ip())
+                route(&route_request(2, TunnelRoute::Host(addr.ip())), 2).unwrap(),
+                Some(TunnelRoute::Host(addr.ip()))
             );
         }
     }

@@ -164,6 +164,13 @@ fn samples() -> Golden {
             object: remote_service,
             replica: 0,
         }),
+        remote(RemotePlacement::ActivateNetwork {
+            project: remote_service.collection.project().unwrap(),
+            node: remote_node,
+            generation: 1,
+            range_base: "10.161.0.0".parse().unwrap(),
+            range_prefix: 24,
+        }),
         remote(RemotePlacement::ReleaseNetworkAddress {
             project: remote_service.collection.project().unwrap(),
             node: remote_node,
@@ -1440,7 +1447,12 @@ fn command_roundtrip() {
                 serde_json::from_value::<PredecessorStep>(action.clone()).is_err(),
                 matches!(
                     action["step"].as_str(),
-                    Some("release" | "release_network" | "release_network_address")
+                    Some(
+                        "release"
+                            | "release_network"
+                            | "release_network_address"
+                            | "activate_network"
+                    )
                 )
             );
         }

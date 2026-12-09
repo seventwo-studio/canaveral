@@ -1,6 +1,10 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use canaveral_network::*;
+
+    mod routed {
+        include!("project_network_native/routed.rs");
+    }
     use sha2::{Digest, Sha256};
     use std::fs::File;
     use std::io::{BufRead, BufReader};
@@ -12,6 +16,7 @@ mod linux {
     use uuid::Uuid;
 
     const CASE: &str = "single_node_project_packets";
+    const ROUTED_CASE: &str = "two_host_project_packets";
     const FIXTURE: &str = "CNV_NETWORK_FIXTURE";
     const DNS: u16 = 53;
     const UPSTREAM: u16 = 5354;
@@ -887,6 +892,7 @@ mod linux {
         let args: Vec<_> = std::env::args().skip(1).collect();
         if args.iter().any(|arg| arg == "--list") {
             println!("{CASE}: test");
+            println!("{ROUTED_CASE}: test");
             return;
         }
         if std::env::var_os(FIXTURE).is_none() {
@@ -899,9 +905,15 @@ mod linux {
                 dns_client(gateway, name, Some(source))
             }
             [mode, address] if mode == "--listen" => listen_client(address),
+            [mode, address] if mode == "--listen-routed-tcp" => routed::listen_tcp(address),
+            [mode, address] if mode == "--try-routed-tcp" => routed::try_tcp(address),
+            [mode, gateway, name] if mode == "--routed-tcp-dns" => routed::tcp_dns(gateway, name),
             [mode, address] if mode == "--upstream" => upstream_client(address),
             [mode, source, destination] if mode == "--send" => send_client(source, destination),
-            [mode] if mode == "--privileged" => run(),
+            [mode] if mode == "--privileged" => {
+                run();
+                routed::run();
+            }
             [] => {
                 let status = Process::new("sudo").args([
                     "-n", "unshare", "--mount", "--net", "--fork", "--kill-child",

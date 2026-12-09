@@ -35,6 +35,11 @@ pub(super) enum Request {
         nonce: Uuid,
         executions: Vec<Uuid>,
     },
+    NetworkSync {
+        nonce: Uuid,
+        change: Option<NetworkChange>,
+        member: Option<PermanentWork>,
+    },
     ProjectEndpoints {
         nonce: Uuid,
         consumer: PermanentWork,
@@ -44,6 +49,22 @@ pub(super) enum Request {
         consumer: PermanentWork,
         object: Object,
         after: Option<ServiceEndpointCursor>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum NetworkChange {
+    Activate {
+        project: ProjectScope,
+        generation: Version,
+        range_base: std::net::Ipv4Addr,
+        range_prefix: u8,
+    },
+    Cleanup {
+        project: ProjectScope,
+        generation: Version,
+        retirement: Option<Version>,
     },
 }
 
@@ -81,6 +102,13 @@ pub(super) enum Reply {
         controller: NodeActor,
         recipient: SubjectId,
         fenced: Vec<Uuid>,
+    },
+    NetworkSync {
+        nonce: Uuid,
+        controller: NodeActor,
+        recipient: SubjectId,
+        networks: Vec<HostProjectNetwork>,
+        member_address: Option<std::net::Ipv4Addr>,
     },
     ProjectEndpoints {
         nonce: Uuid,
@@ -808,7 +836,8 @@ mod tests {
                 Request::Authorize { .. }
                 | Request::FenceFloor { .. }
                 | Request::ServiceEndpoints { .. }
-                | Request::ProjectEndpoints { .. } => {
+                | Request::ProjectEndpoints { .. }
+                | Request::NetworkSync { .. } => {
                     panic!("unexpected lease request")
                 }
             })
@@ -879,7 +908,8 @@ mod tests {
                     Request::Authorize { .. }
                     | Request::FenceFloor { .. }
                     | Request::ServiceEndpoints { .. }
-                    | Request::ProjectEndpoints { .. } => {
+                    | Request::ProjectEndpoints { .. }
+                    | Request::NetworkSync { .. } => {
                         panic!("placement journal fixture received an executor request")
                     }
                     Request::Poll { nonce, after } => Ok(Reply::Dispatch {
@@ -1033,7 +1063,8 @@ mod tests {
                 Request::Authorize { .. }
                 | Request::FenceFloor { .. }
                 | Request::ServiceEndpoints { .. }
-                | Request::ProjectEndpoints { .. } => {
+                | Request::ProjectEndpoints { .. }
+                | Request::NetworkSync { .. } => {
                     panic!("placement journal fixture received an executor request")
                 }
                 Request::Poll { nonce, .. } => Reply::Dispatch {
@@ -1169,7 +1200,8 @@ mod tests {
                 Request::Authorize { .. }
                 | Request::FenceFloor { .. }
                 | Request::ServiceEndpoints { .. }
-                | Request::ProjectEndpoints { .. } => {
+                | Request::ProjectEndpoints { .. }
+                | Request::NetworkSync { .. } => {
                     panic!("placement journal fixture received an executor request")
                 }
                 Request::Poll { nonce, .. } => Ok(Reply::Dispatch {

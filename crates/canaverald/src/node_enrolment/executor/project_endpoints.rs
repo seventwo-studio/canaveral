@@ -40,6 +40,17 @@ impl Projects {
     }
 }
 
+/// A refusal of the current consumer must never mute other members of
+/// the project. Clock and snapshot integrity refusals remain project-wide.
+pub(super) fn consumer_refused(error: &Failure) -> bool {
+    matches!(
+        error,
+        Failure::Api(
+            ErrorCode::NotFound | ErrorCode::PermanentReportAuthority | ErrorCode::StaleIncarnation
+        )
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
     // A reply from an older in-flight request never invalidates fresh evidence.
@@ -107,12 +118,14 @@ impl Evidence {
         if self.sent.is_some_and(|previous| sent <= previous) {
             return;
         }
-        if !matches!(
-            error,
-            Failure::Network
-                | Failure::ControlLeader(_)
-                | Failure::Api(ErrorCode::Unavailable | ErrorCode::RateLimited)
-        ) {
+        if !consumer_refused(error)
+            && !matches!(
+                error,
+                Failure::Network
+                    | Failure::ControlLeader(_)
+                    | Failure::Api(ErrorCode::Unavailable | ErrorCode::RateLimited)
+            )
+        {
             self.sent = Some(sent);
             self.until = None;
             self.page = None;
@@ -210,6 +223,7 @@ mod tests {
                 base: Ipv4Addr::new(10, 128, 0, 0),
                 prefix: 26,
                 empty: false,
+                routed: true,
             }],
             endpoints: vec![ProjectEndpoint {
                 service_id: Uuid::from_u128(3),
@@ -238,7 +252,8 @@ mod tests {
         assert_eq!(evidence.live(time(1700), name, None).count(), 0);
         evidence.set(page(12, 3, 37), time(2100), time(2101));
         evidence.failed(time(1400), &Failure::Api(ErrorCode::NotFound));
-        evidence.failed(time(2800), &Failure::Network);
+        evidence.failed(time(2800), &Failure::Api(ErrorCode::NotFound));
+        evidence.failed(time(3500), &Failure::Network);
         assert_eq!(evidence.live(time(5099), name, None).count(), 1);
         assert_eq!(evidence.live(time(5100), name, None).count(), 0);
         for (tick, send) in [(4, 4200), (5, 4900), (6, 5600), (7, 6300)] {

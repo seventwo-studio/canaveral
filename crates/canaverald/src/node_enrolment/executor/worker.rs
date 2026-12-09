@@ -13,6 +13,7 @@ use std::{
 };
 
 mod driver;
+mod routed;
 use driver::{ContainerDriver, Phase};
 use recovery::{ArmedDeadline, NaturalExit};
 
@@ -33,6 +34,7 @@ struct Settings {
     image_cache_bytes: u64,
     image_bytes: u64,
     range: network::Range,
+    routed_network: Option<routed::Settings>,
     ctr: Tool,
     shim: Tool,
     runc: Tool,
@@ -118,6 +120,7 @@ struct Host {
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
     project_reads: Arc<Mutex<project_endpoints::Projects>>,
+    mesh_prefixes: routed::Installed,
     settings: Arc<Settings>,
     io: Arc<tokio::runtime::Runtime>,
     #[cfg(all(test, feature = "native-host-fixture"))]
@@ -136,6 +139,7 @@ struct Publication {
     work: PermanentWork,
     handle: network::AttachmentHandle,
     local_until: Option<Instant>,
+    consumer_refused: bool,
 }
 
 /// The local fence floor, persisted beside the queue and held in the
@@ -176,7 +180,12 @@ impl Networks {
     ) -> Result<network::Outcome, Failure> {
         self.controller
             .execute(id, command, target, &self.floors)
-            .map_err(engine_unavailable)
+            .map_err(|error| match error {
+                network::Error::InvalidRange => {
+                    local("host_executor_project_network_range_conflict")
+                }
+                other => engine_unavailable(other),
+            })
     }
 
     /// Hand the controller a changed floor, so the view DNS answers from is
@@ -193,6 +202,7 @@ impl Networks {
 fn published_dns(
     publications: &BTreeMap<Uuid, Publication>,
     projects: &project_endpoints::Projects,
+    installed: &BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)>,
     node: NodeActor,
     network: network::Network,
     name: &network::EndpointName,
@@ -237,7 +247,10 @@ fn published_dns(
             }) {
                 local.push(entry.handle);
             }
-        } else {
+        } else if slice.routed
+            && canaveral_mesh::ProjectPrefix::try_from(slice.base)
+                .is_ok_and(|prefix| installed.contains(&(slice.node, prefix)))
+        {
             remote.push(row.address);
         }
     }
@@ -251,6 +264,7 @@ fn start_dns(
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
     project_reads: Arc<Mutex<project_endpoints::Projects>>,
+    mesh_prefixes: routed::Installed,
     node: NodeActor,
 ) -> Result<threads::DnsPolling, Failure> {
     let failing = std::sync::atomic::AtomicBool::new(false);
@@ -259,7 +273,16 @@ fn start_dns(
         let served = dns.poll_project(|network, name, clock| {
             let publications = publications.lock().ok()?;
             let project_reads = project_reads.lock().ok()?;
-            published_dns(&publications, &project_reads, node, network, name, clock)
+            let mesh_prefixes = mesh_prefixes.lock().ok()?;
+            published_dns(
+                &publications,
+                &project_reads,
+                &mesh_prefixes,
+                node,
+                network,
+                name,
+                clock,
+            )
         });
         match served {
             // Warn once when polling starts failing, and once when it recovers.
@@ -409,7 +432,10 @@ impl Worker {
             &container_floors(),
         )
         .map_err(|_| local("host_executor_containerd_unavailable"))?;
-        let engine = network::Linux::new(network::LinuxConfig {
+        if !disjoint_workload_range(settings.range.base, settings.range.prefix) {
+            return Err(local("host_executor_project_network_range_conflict"));
+        }
+        let network_config = network::LinuxConfig {
             ip: settings.ip.network()?,
             nsenter: settings.nsenter.network()?,
             nft: settings.nft.network()?,
@@ -418,7 +444,15 @@ impl Worker {
             denied: Vec::new(),
             upstream: None,
             dns_port: 53,
-        })
+        };
+        let engine = match &settings.routed_network {
+            Some(routed) => network::Linux::new_routed(
+                network_config,
+                routed.namespace()?,
+                routed.interface.clone(),
+            ),
+            None => network::Linux::new(network_config),
+        }
         .map_err(|_| local("host_executor_network_engine_unavailable"))?;
         let network = network::ProjectNetworks::open(
             &settings.network_root,
@@ -438,6 +472,7 @@ impl Worker {
             dns: network.dns_server(),
             publications: Arc::default(),
             project_reads: Arc::default(),
+            mesh_prefixes: Arc::default(),
             network: Arc::new(Mutex::new(Networks {
                 controller: network,
                 floors: network_floors,
@@ -458,6 +493,7 @@ struct Reaper {
     query: Option<FloorRead>,
     recovery_after: u64,
     recovery: Option<std::thread::JoinHandle<()>>,
+    network_sweep: routed::Sweep,
 }
 
 impl Host {
@@ -467,6 +503,7 @@ impl Host {
             self.dns.clone(),
             self.publications.clone(),
             self.project_reads.clone(),
+            self.mesh_prefixes.clone(),
             self.queue.subject.actor(),
         )?;
         let mut jobs = BTreeMap::new();
@@ -480,7 +517,13 @@ impl Host {
                 }
                 next_scan = std::time::Instant::now() + Duration::from_millis(250);
             }
-            if stopping && jobs.is_empty() && reaper.query.is_none() && reaper.recovery.is_none() {
+            reaper.network_sweep.poll(self, stopping)?;
+            if stopping
+                && jobs.is_empty()
+                && reaper.query.is_none()
+                && reaper.recovery.is_none()
+                && reaper.network_sweep.idle()
+            {
                 return Ok(());
             }
             dns.check();
@@ -691,11 +734,16 @@ impl Host {
             move || {
                 let reader = reader.clone();
                 let (boot, sent) = reader.queue.sample().ok_or_else(crypto_error)?;
-                let begin = reader
-                    .project_reads
-                    .lock()
-                    .map_err(engine_unavailable)?
-                    .begin(project, boot, sent);
+                let eligible = reader
+                    .publications()?
+                    .get(&generation)
+                    .is_some_and(|publication| !publication.consumer_refused);
+                let begin = eligible
+                    && reader
+                        .project_reads
+                        .lock()
+                        .map_err(engine_unavailable)?
+                        .begin(project, boot, sent);
                 Ok(async move {
                     if !begin {
                         return Ok(None);
@@ -704,7 +752,7 @@ impl Host {
                 })
             },
             move |result| {
-                let Ok(publications) = host.publications.lock() else {
+                let Ok(mut publications) = host.publications.lock() else {
                     return false;
                 };
                 if !publications.contains_key(&generation) {
@@ -718,6 +766,21 @@ impl Host {
                 else {
                     return true;
                 };
+                if result
+                    .as_ref()
+                    .is_err_and(project_endpoints::consumer_refused)
+                {
+                    if let Some(publication) = publications.get_mut(&generation) {
+                        publication.consumer_refused = true;
+                        publication.local_until = None;
+                    }
+                    if let Ok(assignment) = network::AssignmentId::try_from(generation) {
+                        host.dns
+                            .snapshot()
+                            .fence_more(&BTreeSet::from([assignment]));
+                    }
+                    return true;
+                }
                 let degraded = match &result {
                     Err(Failure::Api(ErrorCode::RateLimited)) => {
                         Some("host_executor_endpoint_reads_rate_limited")
@@ -906,10 +969,25 @@ impl Host {
         }
         let recovering = old.is_some();
         let mut cut = old.unwrap_or_else(|| Cut::new(intent.generation));
-        let network_id = network::Network {
-            project: project.project_id.try_into().map_err(engine_unavailable)?,
-            generation: NonZeroU64::MIN,
+        let project_id = project.project_id.try_into().map_err(engine_unavailable)?;
+        let network_binding = if !recovering && self.settings.routed_network.is_some() {
+            let binding = self.routed_binding(work, project_id)?;
+            cut.network_generation = Some(binding.network.generation);
+            Some(binding)
+        } else {
+            None
         };
+        let network_id = network::Network {
+            project: project_id,
+            generation: cut.network_generation.unwrap_or(NonZeroU64::MIN),
+        };
+        if recovering
+            && cut.attach_issued
+            && self.settings.routed_network.is_some()
+            && cut.network_generation.is_none()
+        {
+            return Err(local("host_executor_network_binding_unconfirmed"));
+        }
         let assignment = intent.generation.try_into().map_err(engine_unavailable)?;
         let private = self.queue.root.join(intent.generation.to_string());
         let exit_path = private.join("natural-exit.json");
@@ -1084,6 +1162,7 @@ impl Host {
                 &intent,
                 scope,
                 network_id,
+                network_binding.as_ref(),
                 assignment,
                 &private,
                 &cut_file,
@@ -1122,6 +1201,7 @@ impl Host {
         intent: &Intent,
         scope: registry::RegistryProject,
         network_id: network::Network,
+        network_binding: Option<&routed::Binding>,
         assignment: network::AssignmentId,
         private: &Path,
         cut_file: &Path,
@@ -1159,8 +1239,11 @@ impl Host {
             {
                 subnet
             } else {
-                let network::Outcome::Ensured(subnet) =
-                    managed.execute(op(6), network::Command::Ensure(network_id), None)?
+                let command = network_binding
+                    .map_or(network::Command::Ensure(network_id), |binding| {
+                        network::Command::EnsureRouted(network_id, binding.subnet)
+                    });
+                let network::Outcome::Ensured(subnet) = managed.execute(op(6), command, None)?
                 else {
                     return Err(local("host_executor_network_unavailable"));
                 };
@@ -1203,7 +1286,10 @@ impl Host {
             .authority
             .ok_or_else(|| local("host_executor_lease_unavailable"))?;
         let mut installed = attachment_deadline(binding.report().origin.boot, deadline.due)?;
-        let attachment = network::Command::Attach(network::AttachmentSpec {
+        if network_binding.is_some_and(|binding| binding.subnet != subnet) {
+            return Err(local("host_executor_network_binding_unconfirmed"));
+        }
+        let attachment_spec = network::AttachmentSpec {
             network: network_id,
             assignment,
             attachment: intent.generation.try_into().map_err(engine_unavailable)?,
@@ -1215,7 +1301,12 @@ impl Host {
                 .map_err(engine_unavailable)?,
             egress: network::Egress::None,
             deadline: Some(installed),
-        });
+        };
+        let attachment = if let Some(binding) = network_binding {
+            network::Command::AttachRouted(attachment_spec, binding.address)
+        } else {
+            network::Command::Attach(attachment_spec)
+        };
         let network::Outcome::Attached(handle, address) = cut.issue(
             recovery::Effect::Attach,
             |cut| save(cut_file, cut, true),
@@ -1245,6 +1336,9 @@ impl Host {
         );
         cut.attachment = Some(handle);
         save(cut_file, cut, true)?;
+        if let Some(binding) = network_binding {
+            self.activate_routed(work, binding)?;
+        }
         self.refresh_floor(vec![intent.generation])?;
         if self
             .networks()?
@@ -1280,6 +1374,7 @@ impl Host {
                 work,
                 handle,
                 local_until: None,
+                consumer_refused: false,
             },
         );
         let reads = self.spawn_endpoint_reads(intent.generation, work)?;

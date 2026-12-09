@@ -14,7 +14,7 @@ uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tempfile = "3"
-rustix = { version = "1.1", features = ["fs", "process", "time"] }
+rustix = { version = "1.1", features = ["fs", "process", "thread", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

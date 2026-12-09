@@ -450,7 +450,14 @@ impl LinuxAdapter {
     fn wg_replace<'a>(
         &self,
         index: u32,
-        peers: impl IntoIterator<Item = (&'a PublicKey, &'a BTreeSet<IpAddr>, Option<SocketAddr>)>,
+        peers: impl IntoIterator<
+            Item = (
+                &'a PublicKey,
+                &'a BTreeSet<IpAddr>,
+                &'a BTreeSet<crate::ProjectPrefix>,
+                Option<SocketAddr>,
+            ),
+        >,
     ) -> io::Result<()> {
         let frames = wire::replace_peers(index, peers);
         netlink::generic()?.batch(
@@ -481,7 +488,7 @@ impl LinuxAdapter {
                 index,
                 peers
                     .iter()
-                    .map(|(key, peer)| (key, &peer.addresses, peer.endpoint)),
+                    .map(|(key, peer)| (key, &peer.addresses, &peer.projects, peer.endpoint)),
             )?;
         }
         let listeners: Vec<_> = self.relay_sockets.keys().copied().collect();
@@ -564,7 +571,11 @@ impl LinuxAdapter {
         Ok(())
     }
 
-    fn reconcile_routes(&self, index: u32, desired: &BTreeSet<IpAddr>) -> io::Result<()> {
+    fn reconcile_routes(
+        &self,
+        index: u32,
+        desired: &BTreeSet<wire::TunnelRoute>,
+    ) -> io::Result<()> {
         let current = overlay_routes(index, &self.overlay_addresses)?;
         let frames: Vec<_> = current
             .difference(desired)
@@ -659,6 +670,14 @@ impl Adapter for LinuxAdapter {
                 netlink::generic()?.request(self.family, wire::DUMP, &wire::get_peers(index))?;
             let device = wire::device(index, &frames)?;
             self.overlay_addresses = config.overlay_addresses.clone();
+            // The previous process may have crashed after programming
+            // routes. The gate is closed and the old project projection
+            // cannot be reused until a new committed plan is verified.
+            let overlay_only = overlay_routes(index, &self.overlay_addresses)?
+                .into_iter()
+                .filter(|route| matches!(route, wire::TunnelRoute::Host(_)))
+                .collect();
+            self.reconcile_routes(index, &overlay_only)?;
             self.device = Some((
                 config.listen.port(),
                 device.public_key.ok_or_else(wire::malformed)?,
@@ -721,12 +740,14 @@ impl Adapter for LinuxAdapter {
             enforcement
                 .peers
                 .iter()
-                .map(|(key, peer)| (key, &peer.allowed_addresses, None)),
+                .map(|(key, peer)| (key, &peer.allowed_addresses, &peer.project_prefixes, None)),
         )?;
         let addresses = enforcement
             .peers
             .values()
-            .flat_map(|peer| peer.allowed_addresses.iter().copied())
+            .flat_map(|peer| {
+                wire::TunnelRoute::all(&peer.allowed_addresses, &peer.project_prefixes)
+            })
             .collect();
         self.reconcile_routes(index, &addresses)?;
         self.gate.stamp(Some(enforcement.stamp))?;
@@ -757,7 +778,9 @@ impl Adapter for LinuxAdapter {
             .collect();
         let desired = peers
             .values()
-            .flat_map(|peer| peer.allowed_addresses.iter().copied())
+            .flat_map(|peer| {
+                wire::TunnelRoute::all(&peer.allowed_addresses, &peer.project_prefixes)
+            })
             .collect();
         if overlay_routes(index, &self.overlay_addresses)? != desired {
             return Err(io::Error::other(
@@ -805,6 +828,7 @@ impl Adapter for LinuxAdapter {
                     index,
                     &peer.public_key,
                     &current.addresses,
+                    &current.projects,
                     None,
                 ))?;
                 self.flush_local()?;
@@ -1133,6 +1157,16 @@ fn check_bridge(
 
 fn check_routes(underlay: u32, overlay: Option<u32>) -> io::Result<()> {
     let loopback = netlink::link("lo")?.ok_or_else(wire::malformed)?.index;
+    let links =
+        netlink::route()?.request(wire::GET_LINK, wire::DUMP, &wire::link_request(0, None))?;
+    let bridges: BTreeSet<_> = links
+        .iter()
+        .map(|data| wire::link(data))
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(wire::project_bridge)
+        .map(|link| link.index)
+        .collect();
     for data in netlink::route()?.request(wire::GET_ROUTE, wire::DUMP, &[0; 12])? {
         if data.get(7) != Some(&1) {
             continue;
@@ -1141,7 +1175,10 @@ fn check_routes(underlay: u32, overlay: Option<u32>) -> io::Result<()> {
             match kind {
                 4 => {
                     let index = wire::u32_at(value, 0)?;
-                    if ![underlay, loopback].contains(&index) && Some(index) != overlay {
+                    if ![underlay, loopback].contains(&index)
+                        && Some(index) != overlay
+                        && !(bridges.contains(&index) && wire::project_bridge_route(&data)?)
+                    {
                         return Err(invalid("mesh namespace has a route around the gate"));
                     }
                 }
@@ -1169,7 +1206,10 @@ fn interface_addresses(index: u32) -> io::Result<BTreeMap<IpAddr, u8>> {
     Ok(addresses)
 }
 
-fn overlay_routes(index: u32, addresses: &BTreeSet<IpAddr>) -> io::Result<BTreeSet<IpAddr>> {
+fn overlay_routes(
+    index: u32,
+    addresses: &BTreeSet<IpAddr>,
+) -> io::Result<BTreeSet<wire::TunnelRoute>> {
     let mut routes = BTreeSet::new();
     for data in netlink::route()?.request(wire::GET_ROUTE, wire::DUMP, &[0; 12])? {
         if let Some(address) = wire::overlay_route(&data, index, addresses)? {

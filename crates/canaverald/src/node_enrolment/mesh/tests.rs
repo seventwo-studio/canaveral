@@ -184,6 +184,7 @@ fn plan(subject: SubjectId, revision: u64, nonce: Uuid) -> Plan {
         },
         revision,
         nonce,
+        project_networks: ProjectNetworkProjection::default(),
         peers: vec![PlannedPeer {
             node: Uuid::from_u128(3),
             incarnation: 9,
@@ -482,4 +483,32 @@ fn mesh_key_replacement_requires_exact_predecessor() {
             .mesh_public_key,
         STANDARD.encode([17; 32])
     );
+}
+
+#[test]
+fn project_prefix_projection_is_versioned_and_binds_the_exact_incarnation() {
+    let subject = subject();
+    let nonce = Uuid::from_u128(100);
+    let mut candidate = plan(subject, 10, nonce);
+    let node = NodeActor {
+        node_id: candidate.peers[0].node,
+        incarnation: candidate.peers[0].incarnation,
+    };
+    let prefix = canaveral_mesh::ProjectPrefix::try_from(
+        "10.128.0.64".parse::<std::net::Ipv4Addr>().unwrap(),
+    )
+    .unwrap();
+    let route = ProjectNetworkRoute { node, prefix };
+    candidate.project_networks.routes.push(route);
+    let projection = candidate.clone().for_request(subject, nonce).unwrap();
+    assert_eq!(projection.project_prefixes[&node.node_id], [prefix].into());
+
+    let mut wrong = candidate.clone();
+    wrong.project_networks.version += 1;
+    assert!(wrong.for_request(subject, nonce).is_err());
+    let mut duplicate = candidate.clone();
+    duplicate.project_networks.routes.push(route);
+    assert!(duplicate.for_request(subject, nonce).is_err());
+    candidate.project_networks.routes[0].node.incarnation += 1;
+    assert!(candidate.for_request(subject, nonce).is_err());
 }

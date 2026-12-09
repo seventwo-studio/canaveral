@@ -27,6 +27,7 @@ pub(crate) struct Filter<'a> {
     pub uplink: &'a str,
     pub denied: &'a [Ipv4Addr],
     pub dns_port: u16,
+    pub mesh: Option<&'a str>,
     pub ports: &'a [Port],
     pub now: Deadline,
     pub wall: u64,
@@ -144,10 +145,17 @@ impl Filter<'_> {
         )
         .expect("String writes");
         let subnet = format!("{}/{}", self.subnet.base, self.subnet.prefix);
-        writeln!(rules, " chain address_guard {{ type filter hook prerouting priority raw; policy accept;\n  iifname != \"{b}\" ip saddr {subnet} drop\n  iifname != \"{b}\" ip daddr {subnet} drop\n }}").expect("String writes");
+        let mut mesh_ingress = String::new();
+        let mut mesh_forwarding = String::new();
+        if let Some(mesh) = self.mesh {
+            let project = Ipv4Addr::from(u32::from(self.subnet.base) & !4095);
+            mesh_ingress = format!("  iifname \"{mesh}\" ip saddr {project}/20 ip saddr != {subnet} ip daddr {subnet} accept\n");
+            mesh_forwarding = format!("  iifname \"{b}\" oifname \"{mesh}\" ip saddr {subnet} ip daddr {project}/20 ip daddr != {subnet} accept\n  iifname \"{mesh}\" oifname \"{b}\" ip saddr {project}/20 ip saddr != {subnet} ip daddr {subnet} accept\n");
+        }
+        writeln!(rules, " chain address_guard {{ type filter hook prerouting priority raw; policy accept;\n{mesh_ingress}  iifname != \"{b}\" ip saddr {subnet} drop\n  iifname != \"{b}\" ip daddr {subnet} drop\n }}").expect("String writes");
         let dns = self.dns_port;
         writeln!(rules, " chain input_guard {{ type filter hook input priority -100; policy accept;\n  iifname != \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} drop\n  iifname \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} accept\n  iifname \"{b}\" drop\n }}").expect("String writes");
-        writeln!(rules, " chain forward_guard {{ type filter hook forward priority -100; policy accept;\n  iifname \"{b}\" ip daddr @denied drop\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ct state new,established,related accept\n  oifname \"{b}\" iifname \"{uplink}\" ip daddr @outbound ip saddr != @denied ct state established,related accept\n  iifname \"{b}\" drop\n  oifname \"{b}\" drop\n }}").expect("String writes");
+        writeln!(rules, " chain forward_guard {{ type filter hook forward priority -100; policy accept;\n{mesh_forwarding}  iifname \"{b}\" ip daddr @denied drop\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ct state new,established,related accept\n  oifname \"{b}\" iifname \"{uplink}\" ip daddr @outbound ip saddr != @denied ct state established,related accept\n  iifname \"{b}\" drop\n  oifname \"{b}\" drop\n }}").expect("String writes");
         writeln!(rules, " chain snat_egress {{ type nat hook postrouting priority srcnat; policy accept;\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ip daddr != @denied masquerade\n }}\n}}").expect("String writes");
         rules
     }
@@ -220,6 +228,7 @@ mod tests {
             uplink: "fixturewan",
             denied: &[Ipv4Addr::new(93, 184, 216, 36)],
             dns_port: 5353,
+            mesh: None,
             ports,
             now: clock(1000),
             wall: 1_800_000_000,

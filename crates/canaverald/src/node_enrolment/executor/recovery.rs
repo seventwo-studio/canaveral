@@ -24,6 +24,8 @@ pub(super) fn dispatch_refusal(
 pub(super) struct Cut<A> {
     pub(super) generation: Uuid,
     pub(super) attachment: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) network_generation: Option<std::num::NonZeroU64>,
     pub(super) attach_issued: bool,
     pub(super) may_have_started: bool,
     pub(super) start_confirmed: bool,
@@ -96,6 +98,7 @@ impl<A: Copy> Cut<A> {
         Self {
             generation,
             attachment: None,
+            network_generation: None,
             attach_issued: false,
             may_have_started: false,
             start_confirmed: false,

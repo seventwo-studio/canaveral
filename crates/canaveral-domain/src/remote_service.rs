@@ -203,6 +203,14 @@ pub enum RemotePlacement {
     /// retiring slot, finish scale-down once it is unbound. For a deleting
     /// service, the last desired slot then confirms removal.
     Release { object: Object, replica: u16 },
+    /// Acknowledge installation of the local routing and containment policy.
+    ActivateNetwork {
+        project: crate::ProjectScope,
+        node: NodeActor,
+        generation: Version,
+        range_base: std::net::Ipv4Addr,
+        range_prefix: u8,
+    },
     /// Acknowledge cleanup of a retired address in a still-owned slice.
     ReleaseNetworkAddress {
         project: crate::ProjectScope,

@@ -464,7 +464,9 @@ pub(super) fn prepare(
                 if let NodeTenancy::Dedicated { organisation_id } = *tenancy {
                     organisation(reader, organisation_id)?.ok_or(ErrorCode::NotFound)?;
                 }
-                if (!ledger.volume_copies.is_empty() && *tenancy != value.cluster.tenancy)
+                if (*tenancy != value.cluster.tenancy
+                    && (!ledger.volume_copies.is_empty()
+                        || !committed_host_networks(reader, node.node_id)?.is_empty()))
                     || ledger.reservations.values().any(|request| {
                         !tenancy.permits(request.organisation_id, request.workload_kind)
                     })

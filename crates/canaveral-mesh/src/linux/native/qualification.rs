@@ -249,6 +249,7 @@ fn linux_wire_fixture() {
             ["apply", revision, peers @ ..] => {
                 let revision = revision.parse().unwrap();
                 let mut plan = PeerPlan {
+                    project_prefixes: Default::default(),
                     installation: scope.installation,
                     epoch: scope.epoch,
                     revision,

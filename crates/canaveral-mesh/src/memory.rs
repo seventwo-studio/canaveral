@@ -117,7 +117,11 @@ impl<C: ContinuousClock + Clone> MemoryHandle<C> {
         }
         let key = packet.peer.public_key;
         let Some((&primary, _)) = native.peers.iter().find(|(primary, peer)| {
-            peer.allowed_addresses.contains(&packet.address)
+            (peer.allowed_addresses.contains(&packet.address)
+                || peer
+                    .project_prefixes
+                    .iter()
+                    .any(|prefix| prefix.contains(packet.address)))
                 && (**primary == key
                     || (packet.ingress
                         && peer.grace.is_some_and(|grace| {

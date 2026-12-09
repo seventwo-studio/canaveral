@@ -872,6 +872,21 @@ pub(super) fn prepare(
                 );
             }
         }
+        ActivateNetwork {
+            project,
+            node,
+            generation,
+            range_base,
+            range_prefix,
+        } => {
+            if !disjoint_workload_range(range_base, range_prefix) {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            if !eligible(&standing(reader, node)?, project) {
+                return Err(ErrorCode::PermanentReportAuthority.into());
+            }
+            project_network::activate(&mut plan, reader, project, node, generation)?;
+        }
         ReleaseNetworkAddress {
             project,
             node,

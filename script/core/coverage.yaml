@@ -5258,6 +5258,31 @@ coverage:
           - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
 
   - capabilities:
+      - feature:cross-host-project-packets
+      - feature:cross-host-project-cleanup
+      - network-command:EnsureRouted
+      - network-command:AttachRouted
+    checks:
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
+  - capabilities:
+      - feature:project-route-authorization
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::routed_prefix_projection_requires_usable_same_project_slices
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::project_discovery_reads_a_different_service_on_another_host
+          - canaverald-bin::node_enrolment::mesh::tests::project_prefix_projection_is_versioned_and_binds_the_exact_incarnation
+          - command_roundtrip::command_roundtrip
+      - job: core/mesh-control
+        tests:
+          - mesh::routed_prefixes_follow_their_peer_key_and_mesh_gate
+          - canaveral_mesh::linux::wire::tests::project_route_accepts_only_the_owned_bridge_gateway_and_wire_prefix
+      - job: core/project-network
+        tests:
+          - canaveral_network::range::routed_pool_accepts_owned_prefixes_and_rejects_foreign_routes_and_addresses
+
+  - capabilities:
       - network-command:Ensure
       - network-command:Attach
       - network-command:Ready

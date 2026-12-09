@@ -1,4 +1,5 @@
 mod dns_tcp;
+mod routed;
 
 use crate::link::Link;
 use crate::policy::{self, Filter, Port};
@@ -183,6 +184,7 @@ pub struct Linux {
     config: LinuxConfig,
     boot: Uuid,
     sockets: Arc<Mutex<Sockets>>,
+    routed: Option<routed::RoutedNamespace>,
 }
 
 /// Resolver listeners and forwarded queries. The engine binds and drops
@@ -320,6 +322,7 @@ impl Linux {
             config,
             boot,
             sockets: Arc::default(),
+            routed: None,
         })
     }
 
@@ -327,8 +330,57 @@ impl Linux {
         self.now()
     }
 
+    pub fn new_routed(
+        config: LinuxConfig,
+        namespace: NetNamespace,
+        interface: String,
+    ) -> Result<Self, Error> {
+        Self::open_routed(config, namespace, interface, false)
+    }
+
+    #[cfg(feature = "native-fixture")]
+    pub fn new_routed_fixture(
+        config: LinuxConfig,
+        namespace: NetNamespace,
+        interface: String,
+    ) -> Result<Self, Error> {
+        Self::open_routed(config, namespace, interface, true)
+    }
+
+    fn open_routed(
+        config: LinuxConfig,
+        namespace: NetNamespace,
+        interface: String,
+        fixture: bool,
+    ) -> Result<Self, Error> {
+        if config.uplink.is_some() || config.upstream.is_some() {
+            return Err(Error::Engine);
+        }
+        let mut engine = Self::new(config)?;
+        let routed = routed::RoutedNamespace::new(namespace, interface, fixture)?;
+        routed.enter(|| {
+            if std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")?.trim() != "1" {
+                return Err(Error::Engine);
+            }
+            Ok(())
+        })?;
+        engine.routed = Some(routed);
+        Ok(engine)
+    }
+
+    fn run_tool(&self, tool: &Tool, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+        match &self.routed {
+            Some(routed) => routed.run_tool(&self.config.nsenter, tool, args, input),
+            None => tool.run(args, input),
+        }
+    }
+
     fn ip(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
-        self.config.ip.run(args, None)
+        self.run_tool(&self.config.ip, args, None)
+    }
+
+    fn nft(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+        self.run_tool(&self.config.nft, args, input)
     }
 
     fn guest(&self, target: &NetNamespace, args: &[&str]) -> Result<Vec<u8>, Error> {
@@ -390,7 +442,7 @@ impl Linux {
     }
 
     fn tables(&self, names: &Names) -> Result<BTreeMap<String, String>, Error> {
-        let data = self.config.nft.run(&["-j", "list", "ruleset"], None)?;
+        let data = self.nft(&["-j", "list", "ruleset"], None)?;
         let json: serde_json::Value = serde_json::from_slice(&data).map_err(|error| {
             fixture_note(format_args!(
                 "nft ruleset read-back invalid JSON ({} bytes): {error}",
@@ -456,6 +508,7 @@ impl Linux {
             &self.config.uplink,
             &self.config.denied,
             self.config.dns_port,
+            self.mesh_interface(inventory.subnet)?,
         ))
         .map_err(|_| Error::Engine)?;
         Ok(format!(
@@ -463,6 +516,16 @@ impl Linux {
             names.table_owner,
             Sha256::digest(contents)
         ))
+    }
+
+    fn mesh_interface(&self, subnet: Subnet) -> Result<Option<&str>, Error> {
+        if subnet.routed() {
+            Ok(Some(
+                &self.routed.as_ref().ok_or(Error::InvalidRange)?.interface,
+            ))
+        } else {
+            Ok(None)
+        }
     }
 
     fn rules(&self, names: &Names, inventory: &Inventory) -> Result<(), Error> {
@@ -486,6 +549,7 @@ impl Linux {
                 uplink: self.config.uplink.as_deref().unwrap_or("cnv-no-uplink"),
                 denied: &self.config.denied,
                 dns_port: self.config.dns_port,
+                mesh: self.mesh_interface(inventory.subnet)?,
                 ports: &ports,
                 now: self.now()?,
                 wall: std::time::SystemTime::now()
@@ -495,7 +559,7 @@ impl Linux {
             }
             .render(false),
         );
-        let install = self.config.nft.run(&["-f", "-"], Some(content.as_bytes()));
+        let install = self.nft(&["-f", "-"], Some(content.as_bytes()));
         let verified = install.and_then(|_| self.rules_match(names, inventory));
         if !matches!(verified, Ok(true)) && fixture_diagnostics() {
             // Generated syntax only. Never dump a foreign ruleset or the tool environment.
@@ -545,16 +609,23 @@ impl Linux {
             sockets.resolvers.entry(inventory.network)
         {
             let address = SocketAddrV4::new(inventory.subnet.gateway(), self.config.dns_port);
-            let socket = UdpSocket::bind(address).inspect_err(|error| {
-                fixture_note(format_args!("resolver bind failed: {:?}", error.kind()))
-            })?;
-            socket.set_nonblocking(true)?;
-            slot.insert(Listener {
-                socket,
-                tcp: dns_tcp::Listener::bind(address)?,
-                rotation: Rotation::default(),
-                queries: BTreeMap::new(),
-            });
+            let bind = move || {
+                let socket = UdpSocket::bind(address).inspect_err(|error| {
+                    fixture_note(format_args!("resolver bind failed: {:?}", error.kind()))
+                })?;
+                socket.set_nonblocking(true)?;
+                Ok(Listener {
+                    socket,
+                    tcp: dns_tcp::Listener::bind(address)?,
+                    rotation: Rotation::default(),
+                    queries: BTreeMap::new(),
+                })
+            };
+            let listener = match &self.routed {
+                Some(routed) => routed.enter(bind)?,
+                None => bind()?,
+            };
+            slot.insert(listener);
         }
         Ok(())
     }
@@ -583,6 +654,9 @@ impl Linux {
         ])?;
         // RTM_NEWLINK creation accepts the address but does not apply IFLA_IFALIAS.
         self.ip(&["link", "set", "dev", bridge, "alias", &names.label])?;
+        if after.subnet.routed() {
+            self.ip(&["link", "set", "dev", bridge, "addrgenmode", "none"])?;
+        }
         if !self.bridge(names, &self.links()?)? {
             fixture_note(format_args!(
                 "Ensure created {} but bridge read-back is absent",
@@ -698,10 +772,14 @@ impl Linux {
         let tool = &self.config.conntrack;
         crate::flows::drain(
             subnet,
-            || tool.run(&["-L", "-f", "ipv4"], None),
+            || self.run_tool(tool, &["-L", "-f", "ipv4"], None),
             |field, address| {
-                if tool
-                    .run(&["-D", "-f", "ipv4", field, &address.to_string()], None)
+                if self
+                    .run_tool(
+                        tool,
+                        &["-D", "-f", "ipv4", field, &address.to_string()],
+                        None,
+                    )
                     .is_err()
                 {
                     fixture_note(format_args!(
@@ -749,9 +827,7 @@ impl Linux {
             commands.push_str(&format!("delete table {family} {}\n", names.bridge));
         }
         if !commands.is_empty() {
-            self.config
-                .nft
-                .run(&["-f", "-"], Some(commands.as_bytes()))?;
+            self.nft(&["-f", "-"], Some(commands.as_bytes()))?;
         }
         Ok(())
     }
@@ -1172,6 +1248,48 @@ impl Engine for Linux {
         crate::range::check(range, &self.config.denied, &known, &routes, &addresses)
     }
 
+    fn check_routed_range(
+        &self,
+        root: Uuid,
+        subnet: Subnet,
+        inventories: &[Inventory],
+    ) -> Result<(), Error> {
+        let routed = self.routed.as_ref().ok_or(Error::InvalidRange)?;
+        if !subnet.routed() {
+            return Err(Error::InvalidRange);
+        }
+        let links = self.links()?;
+        let mut known = BTreeMap::new();
+        for inventory in inventories {
+            let names = Names::new(root, inventory.network);
+            if self.bridge(&names, &links)? {
+                known.insert(names.bridge, inventory.subnet);
+            }
+        }
+        // The data-plane namespace must not shadow the host's own routes
+        // or addresses, even though no project packets are routed there.
+        crate::range::check_project_pool(
+            subnet,
+            "",
+            &[],
+            &BTreeMap::new(),
+            &self
+                .config
+                .ip
+                .run(&["-j", "-4", "route", "show", "table", "all"], None)?,
+            &self.config.ip.run(&["-j", "-4", "addr", "show"], None)?,
+        )?;
+        crate::range::check_project_pool(
+            subnet,
+            &routed.interface,
+            &self.config.denied,
+            &known,
+            &self.ip(&["-j", "-4", "route", "show", "table", "all"])?,
+            &self.ip(&["-j", "-4", "addr", "show"])?,
+        )?;
+        routed.install_guard(self)
+    }
+
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
         if !self.verified(
             &Names::new(root, inventory.network),
@@ -1199,6 +1317,121 @@ fn boottime(boot: Uuid) -> Result<Deadline, Error> {
 impl ProjectNetworks<Linux> {
     pub fn clock(&self) -> Result<Deadline, Error> {
         self.engine.now()
+    }
+
+    pub fn cleanup_local_project(
+        &mut self,
+        network: Network,
+        floors: &AuthorityFloors,
+    ) -> Result<bool, Error> {
+        self.refresh(floors)?;
+        if self.authority_held || self.state.pending.contains_key(&network.project) {
+            return Ok(false);
+        }
+        let Some(subnet) = self
+            .state
+            .projects
+            .get(&network.project)
+            .filter(|project| project.network == network)
+            .map(|project| project.subnet)
+        else {
+            return Ok(true);
+        };
+        self.cleanup_routed(network, subnet, None, floors)
+    }
+
+    /// Clean a quarantined address or retire the exact empty routed slice.
+    /// This operation has a journaled terminal state and needs no caller
+    /// receipt, so subsequent confirmed sweep passes cost no receipt slots.
+    pub fn cleanup_routed(
+        &mut self,
+        network: Network,
+        subnet: Subnet,
+        address: Option<Ipv4Addr>,
+        floors: &AuthorityFloors,
+    ) -> Result<bool, Error> {
+        self.refresh(floors)?;
+        if self.authority_held || self.state.pending.contains_key(&network.project) {
+            return Ok(false);
+        }
+        let known = self.state.projects.get(&network.project);
+        if known
+            .is_some_and(|known| known.network != network || known.subnet != subnet || known.held)
+        {
+            return Ok(false);
+        }
+        if let Some(address) = address {
+            if !subnet.usable(address)
+                || known.is_some_and(|known| {
+                    known
+                        .endpoints
+                        .values()
+                        .any(|endpoint| endpoint.address == address)
+                })
+            {
+                return Ok(false);
+            }
+            self.engine.drain_flows(Subnet {
+                base: address,
+                prefix: 32,
+            })?;
+            return Ok(true);
+        }
+        if let Some(project) = known.filter(|project| !project.removed) {
+            if !project.endpoints.is_empty() {
+                return Ok(false);
+            }
+            let (effect, committed, success) = self
+                .plan(&Command::Remove(network), None, None, self.engine.now()?)
+                .map_err(|_| Error::Engine)?;
+            let before = self.before(network.project);
+            let after = committed.installed();
+            self.state.pending.insert(
+                network.project,
+                Pending {
+                    id: None,
+                    effect: effect.clone(),
+                    committed,
+                    success,
+                },
+            );
+            self.save()?;
+            self.dispatch()?;
+            if self
+                .engine
+                .apply(self.state.root, &effect, before.as_ref(), &after, None)?
+                != Confirmation::Confirmed
+            {
+                return Ok(false);
+            }
+            self.complete(network.project)?;
+            return Ok(true);
+        }
+        self.engine.gone(
+            self.state.root,
+            &[Inventory {
+                network,
+                subnet,
+                held: false,
+                endpoints: Vec::new(),
+            }],
+        )
+    }
+
+    /// Verify and refresh the containment guard even when reusing an existing
+    /// bridge. Return authority bound to the exact kernel network namespace.
+    pub fn routed_boundary(&self, subnet: Subnet) -> Result<(Uuid, TargetIdentity), Error> {
+        let inventories = self
+            .state
+            .projects
+            .values()
+            .filter(|project| !project.removed)
+            .map(Project::installed)
+            .collect::<Vec<_>>();
+        self.engine
+            .check_routed_range(self.state.root, subnet, &inventories)?;
+        let routed = self.engine.routed.as_ref().ok_or(Error::Engine)?;
+        Ok((self.engine.boot, routed.namespace.identity()?))
     }
 
     /// A resolver for this controller's projects. It answers from the view

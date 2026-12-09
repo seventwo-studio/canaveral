@@ -12,6 +12,8 @@ pub(crate) struct Worker {
     bpffs: PathBuf,
     #[arg(long)]
     adapter_runtime: PathBuf,
+    #[arg(long)]
+    project_guard: Option<PathBuf>,
     #[arg(long, default_value = "cnvgin")]
     inside: String,
     #[arg(long, default_value = "cnvgout")]
@@ -207,7 +209,13 @@ mod native {
             REPLY_BYTES,
         )
         .await?;
-        let result = exchange(stream, &mut running, &mut paths).await;
+        let result = exchange(
+            stream,
+            &mut running,
+            &mut paths,
+            worker.project_guard.as_deref(),
+        )
+        .await;
         let _ = running.close();
         result
     }
@@ -298,6 +306,7 @@ mod native {
         stream: &mut UnixStream,
         running: &mut NativeMesh,
         paths: &mut Probes,
+        project_guard: Option<&Path>,
     ) -> Result<(), Failure> {
         let mut poll = tokio::time::interval(PROBE_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -329,7 +338,10 @@ mod native {
                         applied: running.applied,
                     },
                 },
-                Call::Apply { plan } => {
+                Call::Apply { mut plan } => {
+                    if !guard_ready(project_guard, running.clock.boot_id()) {
+                        plan.project_networks.routes.clear();
+                    }
                     if let Err(error) = running.receive(plan) {
                         tracing::warn!(%error, "mesh plan did not open the gate");
                         // A replay, mismatch or incomplete apply never opens
@@ -348,6 +360,17 @@ mod native {
             };
             write_frame(stream, &response, REPLY_BYTES).await?;
         }
+    }
+
+    fn guard_ready(path: Option<&Path>, boot: Uuid) -> bool {
+        let Some(path) = path.filter(|path| path.is_absolute()) else {
+            return false;
+        };
+        let approved = load::<ProjectGuard>(path).ok().flatten();
+        let identity = fs::metadata("/proc/self/ns/net").ok();
+        approved.zip(identity).is_some_and(|(guard, identity)| {
+            guard.boot == boot && guard.device == identity.dev() && guard.inode == identity.ino()
+        })
     }
 
     impl From<Status> for Response {
@@ -401,11 +424,24 @@ mod native {
                             .and_then(|stats| now.checked_sub(stats.last_handshake?));
                         PeerStatus {
                             node_id: node,
+                            node_incarnation: running
+                                .verified
+                                .as_ref()
+                                .and_then(|plan| plan.peers.get(&node))
+                                .map_or(0, |peer| peer.identity.incarnation),
                             overlay_address: overlay_address(running.subject.installation_id, node),
                             revision_applied: stamp.revision,
                             last_handshake_age_ms: age
                                 .and_then(|age| age.as_millis().try_into().ok()),
                             direct_path_verified: running.mesh.selected_path(node).is_some(),
+                            project_prefixes: running
+                                .verified
+                                .as_ref()
+                                .and_then(|plan| plan.project_prefixes.get(&node))
+                                .into_iter()
+                                .flatten()
+                                .copied()
+                                .collect(),
                         }
                     })
                     .collect()

@@ -837,6 +837,7 @@ struct Admission {
     mesh: std::sync::Mutex<MemberWindow>,
     placement: std::sync::Mutex<MemberWindow>,
     endpoints: std::sync::Mutex<MemberWindow>,
+    network_sync: std::sync::Mutex<MemberWindow>,
     placement_attestations: std::sync::Mutex<BTreeMap<Uuid, MeshPlacementAdmission>>,
     mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
 }
@@ -851,6 +852,7 @@ impl Default for Admission {
             mesh: std::sync::Mutex::default(),
             placement: MemberWindow::new(32).into(),
             endpoints: MemberWindow::new(64).into(),
+            network_sync: MemberWindow::new(32).into(),
             placement_attestations: std::sync::Mutex::default(),
             mesh_read_back: std::sync::Mutex::default(),
         }
@@ -1256,6 +1258,8 @@ async fn placement_reply(
     let (subject, enrolment_key) = current.authenticate(leaf)?;
     let window = if project_read || matches!(request, placement::Request::ServiceEndpoints { .. }) {
         &services.limits.endpoints
+    } else if matches!(request, placement::Request::NetworkSync { .. }) {
+        &services.limits.network_sync
     } else {
         &services.limits.placement
     };
@@ -1425,6 +1429,67 @@ async fn placement_reply(
                 Err(error) => return Err(error),
             }
         }
+        placement::Request::NetworkSync {
+            nonce,
+            change,
+            member,
+        } => {
+            if !services.replicated
+                || nonce.is_nil()
+                || member.is_some_and(|work| work.node() != subject.actor())
+            {
+                return Err(Failure::Api(ErrorCode::InvalidRequest));
+            }
+            if let Some(change) = change {
+                let node = subject.actor();
+                let action = match change {
+                    placement::NetworkChange::Activate {
+                        project,
+                        generation,
+                        range_base,
+                        range_prefix,
+                    } => RemotePlacement::ActivateNetwork {
+                        project,
+                        node,
+                        generation,
+                        range_base,
+                        range_prefix,
+                    },
+                    placement::NetworkChange::Cleanup {
+                        project,
+                        generation,
+                        retirement: Some(retirement),
+                    } => RemotePlacement::ReleaseNetworkAddress {
+                        project,
+                        node,
+                        generation,
+                        retirement,
+                    },
+                    placement::NetworkChange::Cleanup {
+                        project,
+                        generation,
+                        retirement: None,
+                    } => RemotePlacement::ReleaseNetwork {
+                        project,
+                        node,
+                        generation,
+                    },
+                };
+                crate::remote_placement::submit(store, true, controller, action, services.signal)
+                    .await?;
+            }
+            let (networks, member_address) = store
+                .host_project_networks(subject.actor(), member)
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+            placement::Reply::NetworkSync {
+                nonce,
+                controller,
+                recipient: subject,
+                networks,
+                member_address,
+            }
+        }
         placement::Request::ProjectEndpoints { nonce, consumer } => {
             if nonce.is_nil() || consumer.node() != subject.actor() {
                 return Err(Failure::Api(ErrorCode::PermanentReportAuthority));
@@ -1546,8 +1611,16 @@ async fn mesh_reply(
         request,
     )
     .await?;
-    let plan =
+    let mut plan =
         issue_authenticated_mesh(&current, subject, &key, &services.ca.certificate, request)?;
+    add_mesh_prefixes(
+        services.store,
+        services.replicated,
+        &current,
+        subject,
+        &mut plan,
+    )
+    .await?;
     if let Some(applied) = request.applied {
         let mut acknowledgements = services
             .limits
@@ -1657,6 +1730,23 @@ fn issue_mesh(
     )
 }
 
+async fn add_mesh_prefixes(
+    store: &SqliteStore,
+    replicated: bool,
+    cluster: &Cluster,
+    subject: SubjectId,
+    plan: &mut mesh::Plan,
+) -> Result<(), Failure> {
+    if replicated {
+        let slices = store
+            .mesh_project_slices(cluster.mesh_revision, subject.actor())
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+        plan.add_project_networks(slices)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_local_mesh(
     store: &SqliteStore,
     directory: &Path,
@@ -1696,7 +1786,9 @@ pub(crate) async fn run_local_mesh(
             let current = cluster_for(store, replicated).await?;
             let current =
                 publish_mesh(store, replicated, signal, current, subject, &request).await?;
-            issue_mesh(&current, subject, &request)
+            let mut plan = issue_mesh(&current, subject, &request)?;
+            add_mesh_prefixes(store, replicated, &current, subject, &mut plan).await?;
+            Ok(plan)
         },
     )
     .await;

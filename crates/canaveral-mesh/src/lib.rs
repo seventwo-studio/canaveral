@@ -116,6 +116,7 @@ pub struct Grace {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnforcedPeer {
     pub allowed_addresses: BTreeSet<IpAddr>,
+    pub project_prefixes: BTreeSet<ProjectPrefix>,
     pub grace: Option<Grace>,
 }
 
@@ -125,6 +126,38 @@ pub struct EnforcedPeer {
 pub struct Enforcement {
     pub stamp: AppliedRevision,
     pub peers: BTreeMap<PublicKey, EnforcedPeer>,
+}
+
+/// A /26 committed project slice. This type carries only routable bases
+/// in the installation's dedicated project pool.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "std::net::Ipv4Addr", into = "std::net::Ipv4Addr")]
+pub struct ProjectPrefix(std::net::Ipv4Addr);
+
+impl ProjectPrefix {
+    pub const LENGTH: u8 = 26;
+
+    pub fn contains(self, address: IpAddr) -> bool {
+        matches!(address, IpAddr::V4(address) if u32::from(address) & !63 == u32::from(self.0))
+    }
+}
+
+impl TryFrom<std::net::Ipv4Addr> for ProjectPrefix {
+    type Error = &'static str;
+
+    fn try_from(address: std::net::Ipv4Addr) -> Result<Self, Self::Error> {
+        let base = u32::from(address);
+        if base & 63 != 0 || !(0x0a80_0000..0x0a90_0000).contains(&base) {
+            return Err("not an aligned project prefix");
+        }
+        Ok(Self(address))
+    }
+}
+
+impl From<ProjectPrefix> for std::net::Ipv4Addr {
+    fn from(prefix: ProjectPrefix) -> Self {
+        prefix.0
+    }
 }
 
 /// Validate before projecting a native prefix to an exact overlay address.
@@ -154,6 +187,7 @@ pub struct PeerPlan {
     pub epoch: u64,
     pub revision: u64,
     pub peers: BTreeMap<NodeId, Peer>,
+    pub project_prefixes: BTreeMap<NodeId, BTreeSet<ProjectPrefix>>,
 }
 
 impl PeerPlan {
@@ -529,6 +563,15 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         let now = self.clock.now();
         let mut addresses = self.local_addresses.clone();
         let mut keys = BTreeSet::new();
+        let mut prefixes = BTreeSet::new();
+        for (node, slices) in &plan.project_prefixes {
+            if !plan.peers.contains_key(node)
+                || slices.len() > 8
+                || slices.iter().any(|slice| !prefixes.insert(*slice))
+            {
+                return Err(MeshError::InvalidPlan);
+            }
+        }
         let mut enforcement = Enforcement {
             stamp: plan.stamp(),
             peers: BTreeMap::new(),
@@ -637,9 +680,20 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
                 identity.public_key,
                 EnforcedPeer {
                     allowed_addresses: peer.overlay_addresses.clone(),
+                    project_prefixes: plan
+                        .project_prefixes
+                        .get(&node)
+                        .cloned()
+                        .unwrap_or_default(),
                     grace,
                 },
             );
+        }
+        if addresses
+            .iter()
+            .any(|&address| prefixes.iter().any(|prefix| prefix.contains(address)))
+        {
+            return Err(MeshError::InvalidPlan);
         }
         Ok((enforcement, rotations))
     }

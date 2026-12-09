@@ -79,10 +79,49 @@ pub(crate) fn check(
     routes: &[u8],
     addresses: &[u8],
 ) -> Result<(), Error> {
-    let candidate = Prefix {
-        address: range.base,
-        length: range.prefix,
-    };
+    check_prefix(
+        Prefix {
+            address: range.base,
+            length: range.prefix,
+        },
+        None,
+        denied,
+        known,
+        routes,
+        addresses,
+    )
+}
+
+pub(crate) fn check_project_pool(
+    slice: Subnet,
+    mesh: &str,
+    denied: &[Ipv4Addr],
+    known: &BTreeMap<String, Subnet>,
+    routes: &[u8],
+    addresses: &[u8],
+) -> Result<(), Error> {
+    let pool = crate::PROJECT_ROUTING_POOL;
+    check_prefix(
+        Prefix {
+            address: pool.base,
+            length: pool.prefix,
+        },
+        Some((slice, mesh)),
+        denied,
+        known,
+        routes,
+        addresses,
+    )
+}
+
+fn check_prefix(
+    candidate: Prefix,
+    routed: Option<(Subnet, &str)>,
+    denied: &[Ipv4Addr],
+    known: &BTreeMap<String, Subnet>,
+    routes: &[u8],
+    addresses: &[u8],
+) -> Result<(), Error> {
     for address in denied {
         if candidate.overlaps(Prefix {
             address: *address,
@@ -97,7 +136,18 @@ pub(crate) fn check(
             continue;
         }
         let prefix = Prefix::parse(&route.dst)?;
-        if candidate.overlaps(prefix)? && !route.owned(prefix, known) {
+        let mesh_owned = routed.is_some_and(|(local, mesh)| {
+            route.dev.as_deref() == Some(mesh)
+                && route.protocol.as_deref() == Some("99")
+                && matches!(route.kind.as_deref(), None | Some("unicast"))
+                && Subnet {
+                    base: prefix.address,
+                    prefix: prefix.length,
+                }
+                .routed()
+                && prefix.address != local.base
+        });
+        if candidate.overlaps(prefix)? && !route.owned(prefix, known) && !mesh_owned {
             return Err(Error::InvalidRange);
         }
     }
@@ -168,6 +218,31 @@ fn rejects_denied_addresses_routes_and_uplink_subnets() {
     let address = br#"[{"ifname":"uplink","addr_info":[{"local":"10.161.1.1","prefixlen":23}]}]"#;
     assert!(matches!(
         check(range, &[], &known, routes, address),
+        Err(Error::InvalidRange)
+    ));
+}
+
+#[test]
+fn routed_pool_accepts_owned_prefixes_and_rejects_foreign_routes_and_addresses() {
+    let slice = Subnet {
+        base: Ipv4Addr::new(10, 128, 0, 0),
+        prefix: 26,
+    };
+    let known = BTreeMap::new();
+    let route = |routes| check_project_pool(slice, "cnvmesh", &[], &known, routes, b"[]");
+    assert!(route(br#"[{"dst":"10.128.0.64/26","dev":"cnvmesh","protocol":"99"}]"#).is_ok());
+    for unwanted in [
+        br#"[{"dst":"10.128.0.0/26","dev":"cnvmesh","protocol":"99"}]"#.as_slice(),
+        br#"[{"dst":"10.128.0.64/26","dev":"eth0","protocol":"99"}]"#,
+        br#"[{"dst":"10.128.0.64/26","dev":"cnvmesh","protocol":"kernel"}]"#,
+        br#"[{"dst":"10.128.0.0/16","dev":"cnvmesh","protocol":"99"}]"#,
+    ] {
+        assert!(matches!(route(unwanted), Err(Error::InvalidRange)));
+    }
+    let ambiguous_overlay =
+        br#"[{"ifname":"cnvmesh","addr_info":[{"local":"10.128.1.1","prefixlen":32}]}]"#;
+    assert!(matches!(
+        check_project_pool(slice, "cnvmesh", &[], &known, b"[]", ambiguous_overlay),
         Err(Error::InvalidRange)
     ));
 }
