@@ -848,12 +848,46 @@ struct Admission {
 }
 
 /// Control answered a host's report or mesh plan fetch `Unavailable`. The
-/// cause is read from the store's state at that moment; it is diagnostic only.
+/// cause is the local reason control failed with, or else read from the
+/// store's state at that moment; it is diagnostic only.
 const STORE_UNAVAILABLE: &str = "control_store_unavailable";
 /// Report requests, for `STORE_UNAVAILABLE`.
 const REPORT: &str = "report";
 /// Mesh plan fetches, for `STORE_UNAVAILABLE`.
 const MESH_PLAN: &str = "mesh_plan";
+/// This control node's own mesh worker, which builds its plan from the
+/// store in process rather than over the control port.
+const LOCAL_MESH_PLAN: &str = "local_mesh_plan";
+/// The store applied another entry between the snapshot a mesh plan was
+/// built from and the read of the node's project slices, so the plan no
+/// longer matches. The fetch reads the snapshot again up to
+/// `MESH_POSITION_RETRIES` times before answering `Unavailable`.
+const MESH_POSITION_MOVED: &str = "mesh_plan_position_moved";
+
+/// The precise local reason behind a failure answered `Unavailable`.
+fn local_cause(failure: &Failure) -> Option<&'static str> {
+    match failure {
+        Failure::Local(reason) => Some(reason),
+        _ => None,
+    }
+}
+
+/// The cause to name for an in-process mesh plan fetch: the local reason,
+/// or the store's for `Unavailable`; `None` for any other answer.
+async fn local_mesh_cause<T>(
+    store: &SqliteStore,
+    replicated: bool,
+    result: &Result<T, Failure>,
+) -> Option<&'static str> {
+    match result {
+        Ok(_) => None,
+        Err(Failure::Api(ErrorCode::Unavailable)) => {
+            Some(store_unavailable_cause(store, replicated).await)
+        }
+        Err(Failure::Api(_)) => None,
+        Err(failure) => Some(local_cause(failure).unwrap_or("unclassified")),
+    }
+}
 
 /// Names a store cause once per change for each request kind; any other
 /// answer to that kind ends the stretch.
@@ -899,14 +933,22 @@ async fn store_unavailable_cause(store: &SqliteStore, replicated: bool) -> &'sta
     cause.name()
 }
 
-async fn note_store_answer(services: Services<'_>, request: &'static str, reply: &Reply) {
+async fn note_store_answer(
+    services: Services<'_>,
+    request: &'static str,
+    reply: &Reply,
+    named: Option<&'static str>,
+) {
     let cause = if matches!(
         reply,
         Reply::Rejected {
             code: ErrorCode::Unavailable
         }
     ) {
-        Some(store_unavailable_cause(services.store, services.replicated).await)
+        Some(match named {
+            Some(cause) => cause,
+            None => store_unavailable_cause(services.store, services.replicated).await,
+        })
     } else {
         None
     };
@@ -1198,37 +1240,49 @@ async fn connection(
         } else {
             placement::REPLY_BYTES
         };
-        let reply = match peer {
+        let (reply, named) = match peer {
             Some(chain) => match placement_reply(&mut stream, services, &chain, request).await {
-                Ok(reply) => Reply::PlacementV1 { reply },
-                Err(Failure::Api(code)) => Reply::Rejected { code },
-                Err(_) => Reply::Rejected {
-                    code: ErrorCode::Unavailable,
+                Ok(reply) => (Reply::PlacementV1 { reply }, None),
+                Err(Failure::Api(code)) => (Reply::Rejected { code }, None),
+                Err(failure) => (
+                    Reply::Rejected {
+                        code: ErrorCode::Unavailable,
+                    },
+                    local_cause(&failure),
+                ),
+            },
+            None => (
+                Reply::Rejected {
+                    code: ErrorCode::InvalidCredentials,
                 },
-            },
-            None => Reply::Rejected {
-                code: ErrorCode::InvalidCredentials,
-            },
+                None,
+            ),
         };
         if report {
-            note_store_answer(services, REPORT, &reply).await;
+            note_store_answer(services, REPORT, &reply, named).await;
         }
         return write_frame(&mut stream, &reply, reply_limit).await;
     }
     if let Request::MeshV1 { request } = request {
-        let reply = match peer {
+        let (reply, named) = match peer {
             Some(chain) => match mesh_reply(services, &chain, &request).await {
-                Ok(plan) => Reply::MeshV1 { plan },
-                Err(Failure::Api(code)) => Reply::Rejected { code },
-                Err(_) => Reply::Rejected {
-                    code: ErrorCode::Unavailable,
+                Ok(plan) => (Reply::MeshV1 { plan }, None),
+                Err(Failure::Api(code)) => (Reply::Rejected { code }, None),
+                Err(failure) => (
+                    Reply::Rejected {
+                        code: ErrorCode::Unavailable,
+                    },
+                    local_cause(&failure),
+                ),
+            },
+            None => (
+                Reply::Rejected {
+                    code: ErrorCode::InvalidCredentials,
                 },
-            },
-            None => Reply::Rejected {
-                code: ErrorCode::InvalidCredentials,
-            },
+                None,
+            ),
         };
-        note_store_answer(services, MESH_PLAN, &reply).await;
+        note_store_answer(services, MESH_PLAN, &reply, named).await;
         return write_frame(&mut stream, &reply, mesh::REPLY_BYTES).await;
     }
     if let Request::Checkpoint { anchor } = request {
@@ -1716,14 +1770,14 @@ async fn mesh_reply(
         request,
     )
     .await?;
-    let mut plan =
-        issue_authenticated_mesh(&current, subject, &key, &services.ca.certificate, request)?;
-    add_mesh_prefixes(
+    let plan = mesh_plan_with_prefixes(
         services.store,
         services.replicated,
-        &current,
+        current,
         subject,
-        &mut plan,
+        |current| {
+            issue_authenticated_mesh(current, subject, &key, &services.ca.certificate, request)
+        },
     )
     .await?;
     if let Some(applied) = request.applied {
@@ -1835,21 +1889,82 @@ fn issue_mesh(
     )
 }
 
-async fn add_mesh_prefixes(
+/// How many times a mesh plan fetch reads the snapshot again when the store
+/// applied another entry between the plan and its project slices.
+const MESH_POSITION_RETRIES: u32 = 2;
+
+/// Issues the node's mesh plan and, on a replicated store, adds its project
+/// slices read at the same applied position.
+async fn mesh_plan_with_prefixes(
     store: &SqliteStore,
     replicated: bool,
-    cluster: &Cluster,
+    current: Cluster,
     subject: SubjectId,
-    plan: &mut mesh::Plan,
-) -> Result<(), Failure> {
-    if replicated {
-        let slices = store
-            .mesh_project_slices(cluster.mesh_revision, subject.actor())
-            .await
-            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
-        plan.add_project_networks(slices)?;
+    issue: impl Fn(&Cluster) -> Result<mesh::Plan, Failure>,
+) -> Result<mesh::Plan, Failure> {
+    if !replicated {
+        return issue(&current);
     }
-    Ok(())
+    at_one_position(
+        current,
+        |cluster| cluster.mesh_revision,
+        || cluster_for(store, true),
+        issue,
+        |position| store.mesh_project_slices(position, subject.actor()),
+        mesh::Plan::add_project_networks,
+    )
+    .await
+}
+
+/// Issues a plan from `current` and adds the slices read at its applied
+/// position. When the store has moved past that position in between, the
+/// snapshot is read again and the plan issued again, at most
+/// `MESH_POSITION_RETRIES` times, before the fetch is answered
+/// `MESH_POSITION_MOVED`. Every issued plan comes from one snapshot.
+async fn at_one_position<C, P, R, RF, S, SF>(
+    mut current: C,
+    position: impl Fn(&C) -> u64,
+    mut reread: R,
+    issue: impl Fn(&C) -> Result<P, Failure>,
+    mut slices: S,
+    add: impl Fn(&mut P, Vec<canaveral_domain::ProjectNetworkSlice>) -> Result<(), Failure>,
+) -> Result<P, Failure>
+where
+    R: FnMut() -> RF,
+    RF: std::future::Future<Output = Result<C, Failure>>,
+    S: FnMut(u64) -> SF,
+    SF: std::future::Future<
+        Output = Result<
+            Option<Vec<canaveral_domain::ProjectNetworkSlice>>,
+            canaveral_domain::StoreError,
+        >,
+    >,
+{
+    let mut retries = 0;
+    loop {
+        let mut plan = issue(&current)?;
+        match slices_at_plan_position(slices(position(&current)).await) {
+            Ok(found) => {
+                add(&mut plan, found)?;
+                return Ok(plan);
+            }
+            Err(Failure::Local(MESH_POSITION_MOVED)) if retries < MESH_POSITION_RETRIES => {
+                retries += 1;
+                current = reread().await?;
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
+}
+
+/// The slices read at the plan's applied position. A position the store
+/// has moved past is answered `Unavailable` under its own cause once the
+/// retries are exhausted.
+fn slices_at_plan_position(
+    read: Result<Option<Vec<canaveral_domain::ProjectNetworkSlice>>, canaveral_domain::StoreError>,
+) -> Result<Vec<canaveral_domain::ProjectNetworkSlice>, Failure> {
+    read.map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+        .ok_or(Failure::Local(MESH_POSITION_MOVED))
 }
 
 pub(crate) async fn run_local_mesh(
@@ -1881,6 +1996,10 @@ pub(crate) async fn run_local_mesh(
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
+    // The in-process fetch bypasses the control port, so it names its own
+    // unavailable answers here.
+    let named = StoreUnavailable::default();
+    let named = &named;
     mesh::drive(
         config,
         directory,
@@ -1888,12 +2007,21 @@ pub(crate) async fn run_local_mesh(
         subject,
         None,
         |request| async move {
-            let current = cluster_for(store, replicated).await?;
-            let current =
-                publish_mesh(store, replicated, signal, current, subject, &request).await?;
-            let mut plan = issue_mesh(&current, subject, &request)?;
-            add_mesh_prefixes(store, replicated, &current, subject, &mut plan).await?;
-            Ok(plan)
+            let result = async {
+                let current = cluster_for(store, replicated).await?;
+                let current =
+                    publish_mesh(store, replicated, signal, current, subject, &request).await?;
+                mesh_plan_with_prefixes(store, replicated, current, subject, |current| {
+                    issue_mesh(current, subject, &request)
+                })
+                .await
+            }
+            .await;
+            named.answered(
+                LOCAL_MESH_PLAN,
+                local_mesh_cause(store, replicated, &result).await,
+            );
+            result
         },
     )
     .await;
@@ -2267,6 +2395,121 @@ mod tests {
         assert_eq!(
             logged,
             vec![("WARN".to_owned(), STORE_UNAVAILABLE.to_owned()); 4]
+        );
+    }
+
+    /// A mesh plan whose applied position the store moved past before the
+    /// project slices were read is answered `Unavailable` under its own
+    /// cause, not as an unclassified store failure. Other local reasons are
+    /// named as they are; a store refusal keeps the store's cause.
+    #[tokio::test]
+    async fn a_moved_mesh_plan_position_is_named() {
+        assert!(matches!(
+            slices_at_plan_position(Ok(None)),
+            Err(Failure::Local(MESH_POSITION_MOVED))
+        ));
+        assert!(matches!(
+            slices_at_plan_position(Ok(Some(Vec::new()))),
+            Ok(slices) if slices.is_empty()
+        ));
+        assert!(matches!(
+            slices_at_plan_position(Err(canaveral_domain::StoreError::Unavailable)),
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        assert_eq!(MESH_POSITION_MOVED, "mesh_plan_position_moved");
+        assert_eq!(
+            local_cause(&Failure::Local(MESH_POSITION_MOVED)),
+            Some("mesh_plan_position_moved")
+        );
+        assert_eq!(local_cause(&Failure::Network), None);
+        assert_eq!(local_cause(&Failure::Api(ErrorCode::Unavailable)), None);
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = fixture(directory.path(), &directory.path().join("store.db")).await;
+        let moved: Result<(), Failure> = Err(Failure::Local(MESH_POSITION_MOVED));
+        assert_eq!(
+            local_mesh_cause(&store, false, &moved).await,
+            Some("mesh_plan_position_moved")
+        );
+        let unavailable: Result<(), Failure> = Err(Failure::Api(ErrorCode::Unavailable));
+        assert_eq!(
+            local_mesh_cause(&store, false, &unavailable).await,
+            Some("unclassified")
+        );
+        let refused: Result<(), Failure> = Err(Failure::Api(ErrorCode::InvalidCredentials));
+        assert_eq!(local_mesh_cause(&store, false, &refused).await, None);
+        assert_eq!(local_mesh_cause(&store, false, &Ok(())).await, None);
+    }
+
+    /// An entry applied between a mesh plan's snapshot and its project
+    /// slices no longer fails the fetch: the snapshot is read again and the
+    /// plan issued from it. Only a store that keeps moving through every
+    /// retry is answered `mesh_plan_position_moved`, after three reads.
+    #[tokio::test]
+    async fn a_mesh_plan_is_rebuilt_when_an_entry_lands_between_its_reads() {
+        use std::cell::Cell;
+        // The store's applied position, and how many entries land just
+        // before each slices read.
+        let fetch = |moves: u64| async move {
+            let applied = Cell::new(10_u64);
+            let landing = Cell::new(moves);
+            let issued = Cell::new(Vec::new());
+            let reads = Cell::new(0);
+            let result = at_one_position(
+                applied.get(),
+                |position| *position,
+                || async { Ok::<_, Failure>(applied.get()) },
+                |position: &u64| {
+                    let mut seen = issued.take();
+                    seen.push(*position);
+                    issued.set(seen);
+                    Ok(*position)
+                },
+                |position| {
+                    reads.set(reads.get() + 1);
+                    if landing.get() > 0 {
+                        landing.set(landing.get() - 1);
+                        applied.set(applied.get() + 1);
+                    }
+                    let at = applied.get();
+                    async move { Ok((position == at).then(Vec::new)) }
+                },
+                |_, slices| {
+                    assert!(slices.is_empty());
+                    Ok(())
+                },
+            )
+            .await;
+            (result, issued.take(), reads.get())
+        };
+        assert!(matches!(fetch(0).await, (Ok(10), issued, 1) if issued == [10]));
+        // One entry between the reads: the plan is issued again at the new
+        // position and the fetch succeeds.
+        assert!(matches!(fetch(1).await, (Ok(11), issued, 2) if issued == [10, 11]));
+        assert!(matches!(fetch(2).await, (Ok(12), issued, 3) if issued == [10, 11, 12]));
+        assert!(matches!(
+            fetch(3).await,
+            (Err(Failure::Local(MESH_POSITION_MOVED)), issued, 3) if issued == [10, 11, 12]
+        ));
+    }
+
+    /// This control node's own mesh worker names its unavailable answers
+    /// under its own request kind, once per change, as the control port
+    /// does for hosts.
+    #[test]
+    fn the_local_mesh_plan_is_named_apart_from_hosts() {
+        use crate::node_enrolment::mesh::tests::conditions;
+        let named = StoreUnavailable::default();
+        let (_, logged) = conditions(|| {
+            assert!(named.answered(MESH_PLAN, Some(MESH_POSITION_MOVED)));
+            assert!(named.answered(LOCAL_MESH_PLAN, Some(MESH_POSITION_MOVED)));
+            assert!(!named.answered(LOCAL_MESH_PLAN, Some(MESH_POSITION_MOVED)));
+            assert!(!named.answered(LOCAL_MESH_PLAN, None));
+            assert!(named.answered(LOCAL_MESH_PLAN, Some(MESH_POSITION_MOVED)));
+        });
+        assert_eq!(
+            logged,
+            vec![("WARN".to_owned(), STORE_UNAVAILABLE.to_owned()); 3]
         );
     }
 
@@ -2683,6 +2926,281 @@ mod tests {
         ] {
             assert!(!limits.recent_placement_attestation(changed, 10));
         }
+    }
+
+    /// After a host proves its replica absent, as on an executor restart,
+    /// control hands the old permit back for cleanup and offers the new one
+    /// in the same pass: the replacement no longer waits for the next 2 s
+    /// scan. One pass is what the reconciler runs on one tick.
+    #[tokio::test]
+    async fn a_cleanup_offer_and_its_start_offer_land_in_one_pass() {
+        use crate::node_enrolment::member::{contact_placement, MemberState};
+        use crate::remote_placement::{submit, PlacementReconciler};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("store");
+        let (store, operator) = fixture(directory.path(), &db).await;
+        let authority = control_identity(&store, directory.path(), true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let controller = authority.node;
+        let trusted = [authority.certificate.clone()];
+        let (endpoint, stop, _listener) =
+            test_listener(&store, directory.path(), TestPeers::default()).await;
+        let mut inventory = canaverald::inventory(directory.path(), true).await.unwrap();
+        inventory.platform = HostPlatform::Linux;
+        inventory.architecture = "aarch64".into();
+        let project = ProjectScope {
+            organisation_id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+        };
+        let object = Object {
+            collection: Collection::Permanent {
+                project,
+                resource_kind: PermanentKind::Service,
+            },
+            id: Uuid::new_v4(),
+        };
+        let image_id = Uuid::new_v4();
+        let resources = Resources {
+            cpu_millicores: 1,
+            memory_bytes: 4096,
+            disk_bytes: 0,
+            gpu_memory_bytes: 0,
+        };
+        let spec = PermanentSpec {
+            schema_version: 1,
+            name: "one-pass".into(),
+            workload: PermanentConfig::Service(ServiceSpec {
+                architecture: "aarch64".into(),
+                replicas: 1,
+                containers: vec![ServiceContainer {
+                    name: "web".into(),
+                    image: ImageRef { id: image_id },
+                    resources,
+                    ports: vec![],
+                    health_check: None,
+                    restart_policy: RestartPolicy::Always,
+                    volumes: vec![],
+                    secrets: vec![],
+                    command: None,
+                    args: None,
+                }],
+            }),
+        };
+        for (command, label) in [
+            (
+                Mutation::CreateOrganisation {
+                    organisation_id: project.organisation_id,
+                    name: "Fixture organisation".into(),
+                    first_owner_id: Uuid::new_v4(),
+                    setup: None,
+                },
+                "organisation",
+            ),
+            (
+                Mutation::CreateProject {
+                    project,
+                    name: "Fixture project".into(),
+                    first_owner_id: Uuid::new_v4(),
+                },
+                "project",
+            ),
+            (
+                Mutation::CreatePermanent {
+                    object,
+                    spec: Box::new(spec),
+                    manager: PermanentManager::Direct,
+                },
+                "service",
+            ),
+        ] {
+            assert!(matches!(
+                propose(
+                    store.as_ref(),
+                    None,
+                    operator,
+                    command,
+                    operation(label.as_bytes())
+                )
+                .await
+                .unwrap(),
+                Applied::Resource(_)
+            ));
+        }
+        let (signing, certificate) = enrol_host(
+            &store,
+            operator,
+            &inventory,
+            endpoint,
+            &trusted,
+            [31; 32],
+            (HostRole::Container, None),
+        )
+        .await;
+        let subject = certificate.subject;
+        let current = cluster(&*store).await.unwrap();
+        let version = current
+            .nodes
+            .iter()
+            .find(|node| node.id == subject.node_id)
+            .unwrap()
+            .version;
+        assert!(matches!(
+            store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at: now(),
+                    if_match: Some(version),
+                    operation: operation(subject.node_id.as_bytes()),
+                    mutation: Mutation::ConfigureNode {
+                        node: subject.actor(),
+                        name: None,
+                        roles: None,
+                        budgets: Some(NodeBudgets {
+                            permanent: resources,
+                            ..NodeBudgets::default()
+                        }),
+                        tenancy: Some(NodeTenancy::Dedicated {
+                            organisation_id: project.organisation_id
+                        }),
+                    },
+                }))
+                .await
+                .unwrap(),
+            Outcome::V1(Applied::Resource(_))
+        ));
+        let current = cluster(&*store).await.unwrap();
+        publish_mesh(
+            &store,
+            false,
+            None,
+            current,
+            subject,
+            &mesh::Request {
+                nonce: Uuid::new_v4(),
+                public_key: [31; 32],
+                endpoint: SocketAddr::from(([192, 0, 2, 31], 51820)),
+                publish_new_key: true,
+                previous_public: None,
+                floor: None,
+                applied: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (probe, mut probes) = mesh::probe_channel();
+        let probe_task = tokio::spawn(async move {
+            while let Some((_, response)) = probes.recv().await {
+                let _ = response.send(Some(15_000));
+            }
+        });
+        let state = MemberState::placement_fixture(endpoint, trusted[0].clone(), certificate);
+        let poll = || async {
+            match contact_placement(
+                &state,
+                &signing,
+                placement::Request::Poll {
+                    nonce: Uuid::new_v4(),
+                    after: None,
+                },
+                probe.clone(),
+            )
+            .await
+            {
+                Ok(placement::Reply::Dispatch { dispatch, .. }) => Ok(dispatch),
+                Ok(_) => panic!("unexpected placement reply"),
+                Err(error) => Err(error),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !matches!(poll().await, Ok(None)) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("control did not observe the host");
+        let blob = RegistryBlob {
+            digest: format!("sha256:{}", "cd".repeat(32)),
+            size: 900,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        };
+        submit(
+            &store,
+            false,
+            controller,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(
+                    [(
+                        image_id,
+                        RegistryImageDescriptor {
+                            name: RegistryRepository {
+                                registry: "registry.example".into(),
+                                repository: "fixture/one-pass".into(),
+                            },
+                            root: blob.clone(),
+                            manifest: blob,
+                            platform: RegistryPlatform::Arm64,
+                        },
+                    )]
+                    .into(),
+                ),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        // A pass is what one 2 s tick runs: steps until the cursor has
+        // walked every service.
+        let mut reconciler = PlacementReconciler::new(controller);
+        macro_rules! pass {
+            () => {
+                for _ in 0..64 {
+                    if !reconciler.step(&store, false, None, None).await.unwrap() {
+                        break;
+                    }
+                }
+            };
+        }
+        // Reserving and offering the first permit take a pass each.
+        pass!();
+        pass!();
+        let first = poll().await.unwrap().expect("first permit offered");
+        let work = first.work;
+        for (sequence, result) in [
+            (1, RemoteResult::Accepted),
+            (2, RemoteResult::Started),
+            (3, RemoteResult::Unknown),
+            (4, RemoteResult::Absent),
+        ] {
+            contact_placement(
+                &state,
+                &signing,
+                placement::Request::Report {
+                    nonce: Uuid::new_v4(),
+                    progress: RemoteProgress {
+                        work,
+                        sequence,
+                        result,
+                    },
+                },
+                probe.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        pass!();
+        let replacement = poll()
+            .await
+            .unwrap()
+            .expect("replacement offered in the same pass");
+        assert_ne!(replacement.work.permit.id, work.permit.id);
+        assert!(replacement.progress.is_none());
+        let _ = stop.send(());
+        probe_task.abort();
     }
 
     #[tokio::test]

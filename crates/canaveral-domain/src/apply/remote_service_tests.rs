@@ -2140,6 +2140,114 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
     }
 }
 
+/// A slot whose restart policy declines another execution at its
+/// generation releases the host's reservation once the old permit is
+/// cleaned up, so its status reads `pending` and the host's budget is
+/// free. A slot waiting out a timed back-off keeps its reservation for the
+/// restart.
+#[test]
+fn a_policy_suppressed_slot_releases_its_reservation() {
+    use RestartPolicy::{Always, Never, OnFailure};
+    for (policy, container, exit_status, suppressed) in [
+        (Never, 0, 0, true),
+        (Never, 1, 17, true),
+        (OnFailure, 0, 0, true),
+        (OnFailure, 1, 17, false),
+        (Always, 0, 0, false),
+    ] {
+        let (mut tx, object, owner, _) = fixture_with_restart_policy(Some(policy));
+        attest(&mut tx, HOST);
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(images()),
+            },
+        );
+        assert_eq!(place_replica(&mut tx, object, 0), HOST);
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        for (sequence, result) in [
+            (1, RemoteResult::Accepted),
+            (2, RemoteResult::Started),
+            (
+                3,
+                RemoteResult::Exited {
+                    container,
+                    exit_status,
+                },
+            ),
+        ] {
+            assert!(!matches!(
+                remote(
+                    &mut tx,
+                    CONTROL,
+                    RemotePlacement::Report {
+                        progress: RemoteProgress {
+                            work,
+                            sequence,
+                            result
+                        },
+                        enrolment_key: HOST_KEY.into(),
+                    }
+                ),
+                Applied::Rejected(_)
+            ));
+        }
+        let release = RemotePlacement::Release { object, replica: 0 };
+        let placed = RemotePlacementStep::Placed {
+            node_id: HOST.node_id,
+        };
+        let reservation = RecordKey::PermanentReservation(permanent_assignment(object, 0));
+        // The old permit's cleanup comes first: until it retires the
+        // permit, nothing records the policy's decision.
+        assert!(matches!(
+            remote(&mut tx, CONTROL, release.clone()),
+            Applied::Rejected(_)
+        ));
+        assert!(tx.get(&reservation).unwrap().is_some());
+        let offer = RemotePlacement::Offer {
+            object,
+            replica: 0,
+            generation: 1,
+            node: HOST,
+        };
+        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        assert!(permanent::report_permit(&tx, object, 0).unwrap().is_none());
+        assert_eq!(steps(&tx, owner, object)[0], placed);
+        if suppressed {
+            assert!(matches!(
+                remote(&mut tx, CONTROL, release.clone()),
+                Applied::Resource(Resource::Node(_))
+            ));
+            assert_eq!(tx.get(&reservation).unwrap(), None);
+            assert_eq!(steps(&tx, owner, object)[0], PENDING);
+            // Nothing is placed at this generation, however long it waits.
+            let later = issuer_deadline(maintenance::clock(&tx).unwrap().at, 64).unwrap();
+            maintenance::advance(&mut tx, later).unwrap();
+            attest(&mut tx, HOST);
+            assert_eq!(
+                remote(&mut tx, CONTROL, offer),
+                Applied::Rejected(ErrorCode::PermanentBusy)
+            );
+            assert_eq!(steps(&tx, owner, object)[0], PENDING);
+            assert_eq!(
+                remote(&mut tx, CONTROL, release),
+                Applied::Rejected(ErrorCode::PermanentReportStale)
+            );
+        } else {
+            assert_eq!(
+                remote(&mut tx, CONTROL, release),
+                Applied::Rejected(ErrorCode::PermanentReportStale)
+            );
+            assert!(tx.get(&reservation).unwrap().is_some());
+            assert_eq!(steps(&tx, owner, object)[0], placed);
+        }
+    }
+}
+
 #[test]
 fn remote_launch_edits_wait_for_old_permit_cleanup_before_replacement() {
     for field in ["command", "args", "image"] {
