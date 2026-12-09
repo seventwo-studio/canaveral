@@ -496,7 +496,7 @@ fn drift_needing_an_operator_stays_fenced_without_rewrites() {
 
 #[test]
 fn repair_journal_uncertainty_requires_new_authority() {
-    struct FailingRepairStore(TestStore, Rc<Cell<Option<usize>>>);
+    struct FailingRepairStore(FileRevisionStore, Rc<Cell<Option<usize>>>);
 
     impl RevisionStore for FailingRepairStore {
         fn load(&mut self) -> io::Result<RevisionState> {
@@ -519,32 +519,59 @@ fn repair_journal_uncertainty_requires_new_authority() {
         }
     }
 
-    for cut in [1, 2] {
-        let clock = Clock::default();
-        let (adapter, wire) = MemoryAdapter::new(clock.clone());
-        let fault = Rc::new(Cell::new(None));
-        let store = FailingRepairStore(
-            TestStore(RevisionState::empty(scope(), id(1))),
-            fault.clone(),
-        );
-        let mut mesh = Mesh::new(adapter, clock, || Ok(store), config(1, scope())).unwrap();
-        let remote = peer(2, address(2));
-        let desired = plan(1, [remote.clone()]);
-        mesh.apply(desired.clone()).unwrap();
-        mesh.set_gate(Some(gate(1, 100))).unwrap();
-        wire.edit_native(|projection| projection.peers.clear());
-        fault.set(Some(cut));
-        assert!(matches!(mesh.reconcile(|_| {}), Err(MeshError::Journal(_))));
-        assert_eq!(wire.snapshot().unwrap().peers.is_empty(), cut == 1);
-        assert!(!mesh
-            .reconcile(|_| panic!("retry after uncertain write"))
-            .unwrap());
-        assert!(matches!(mesh.apply(desired), Err(MeshError::StaleRevision)));
-        mesh.set_gate(Some(gate(1, 100))).unwrap();
-        assert!(!wire.release_overlay(packet(remote.identity, 1)));
-        mesh.apply(plan(2, [remote.clone()])).unwrap();
-        mesh.set_gate(Some(gate(2, 100))).unwrap();
-        assert!(wire.release_overlay(packet(remote.identity, 2)));
+    // Cut 1 persists the repair intent and cut 2 the completed repair, each
+    // with an uncertain outcome. Either the live worker carries on or it
+    // restarts from that persisted marker; both need authority above it.
+    for (cut, marker) in [(1, "\"repairing\":true"), (2, "\"repairing\":false")] {
+        for reopen in [false, true] {
+            let directory = tempdir().unwrap();
+            let clock = Clock::default();
+            let (adapter, wire) = MemoryAdapter::new(clock.clone());
+            let fault = Rc::new(Cell::new(None));
+            let store = FailingRepairStore(
+                FileRevisionStore::initialize(directory.path(), scope(), id(1)).unwrap(),
+                fault.clone(),
+            );
+            let mut mesh =
+                Mesh::new(adapter, clock.clone(), || Ok(store), config(1, scope())).unwrap();
+            let remote = peer(2, address(2));
+            let desired = plan(1, [remote.clone()]);
+            mesh.apply(desired.clone()).unwrap();
+            mesh.set_gate(Some(gate(1, 100))).unwrap();
+            wire.edit_native(|projection| projection.peers.clear());
+            fault.set(Some(cut));
+            assert!(matches!(mesh.reconcile(|_| {}), Err(MeshError::Journal(_))));
+            assert_eq!(wire.snapshot().unwrap().peers.is_empty(), cut == 1);
+            let record = std::fs::read(directory.path().join("mesh-revision")).unwrap();
+            assert!(
+                String::from_utf8_lossy(&record).contains(marker),
+                "cut {cut} persisted no {marker} marker"
+            );
+            if reopen {
+                drop(mesh);
+                let journal = FailingRepairStore(
+                    FileRevisionStore::open(directory.path()).unwrap(),
+                    Rc::new(Cell::new(None)),
+                );
+                mesh = Mesh::new(
+                    wire.reconnect(),
+                    clock.clone(),
+                    || Ok(journal),
+                    config(1, scope()),
+                )
+                .unwrap();
+            }
+            assert_eq!(mesh.enforced(), None, "cut {cut} reopen {reopen}");
+            assert!(!mesh
+                .reconcile(|_| panic!("retry after uncertain write"))
+                .unwrap());
+            assert!(matches!(mesh.apply(desired), Err(MeshError::StaleRevision)));
+            mesh.set_gate(Some(gate(1, 100))).unwrap();
+            assert!(!wire.release_overlay(packet(remote.identity, 1)));
+            mesh.apply(plan(2, [remote.clone()])).unwrap();
+            mesh.set_gate(Some(gate(2, 100))).unwrap();
+            assert!(wire.release_overlay(packet(remote.identity, 2)));
+        }
     }
 }
 

@@ -372,5 +372,8 @@ slices. Complete cleanup before removing a host, or confirm fencing before
 re-enrolment or reassignment to a different tenant.
 
 The two-namespace packet fixture uses a synthetic routed link to test
-project isolation and TCP traffic. Actual encrypted traffic, relay and
+project isolation and TCP traffic. Its cross-project check gives the client a
+route to the other project through its gateway, so counters on both sides of
+the forward guard show the guard, not a missing route, refuses it. After
+detach it checks that each guest namespace keeps no project route. Actual encrypted traffic, relay and
 revocation across hosts require the enrolled Linux lab.

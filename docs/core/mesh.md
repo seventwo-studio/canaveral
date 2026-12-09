@@ -532,6 +532,13 @@ performs after every install, before admission reopens.
 The required mesh-control matrix also runs the pure netlink codec
 and instruction tests on Ubuntu, macOS and Windows. The hosted runner
 cannot establish physical suspend behavior or downstream NIC buffering.
+The hosted wire fixture deletes a peer host route and a project /26, pauses
+the repair after peers and routes are rewritten but before the stamp is
+published, and checks that no tunnel packet leaves while every route is
+back. The hosted daemon fixture deletes a peer route under a running worker
+and checks that the worker repairs it on its own, through its route
+notification or periodic check, and that traffic resumes after a fresh
+grant.
 Use the native mesh fixture to qualify route-deletion notification, periodic
 detection of AllowedIPs changes, exact route and peer restoration, and packet
 fencing through repair. Exercise a peer host route and a remote project /26 on

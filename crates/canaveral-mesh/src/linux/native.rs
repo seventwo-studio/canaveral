@@ -110,6 +110,10 @@ pub struct LinuxAdapter {
     uplink: u32,
     relay_sockets: BTreeMap<SocketAddr, RelaySocket>,
     mark_sequence: u32,
+    /// Runs after an install has rewritten peers and routes and before it
+    /// publishes the stamp, so the fixture can probe the wire meanwhile.
+    #[cfg(all(test, feature = "linux-wire-tests"))]
+    before_stamp: Option<Box<dyn FnMut()>>,
 }
 
 impl LinuxAdapter {
@@ -227,6 +231,8 @@ impl LinuxAdapter {
             grant: None,
             expected: None,
             needs_flush: false,
+            #[cfg(all(test, feature = "linux-wire-tests"))]
+            before_stamp: None,
             inside: inside.index,
             outside: outside.index,
             outside_bridge,
@@ -774,6 +780,10 @@ impl Adapter for LinuxAdapter {
             .map(wire::KernelRoute::expected)
             .collect();
         self.reconcile_routes(index, &addresses)?;
+        #[cfg(all(test, feature = "linux-wire-tests"))]
+        if let Some(hook) = self.before_stamp.as_mut() {
+            hook();
+        }
         self.gate.stamp(Some(enforcement.stamp))?;
         self.expected = Some(enforcement.clone());
         self.needs_flush = false;

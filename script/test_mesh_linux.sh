@@ -606,10 +606,32 @@ if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
   gate_applied 1 60000
   expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 fi
+# Revision 5 also routes a project /26 through B.
+command_to 1 'project 2 10.128.0.64' '^OK project$'
 command_to 1 "apply 5 2 $key_rotated 3 $key_spare" '^OK apply 5$'
 command_to 1 'path 2' '^OK path$'
 gate_applied 1 60000
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+
+if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
+  stage "project /26 and host routes repair while the gate holds packets"
+  [[ -n $(ip -n "$a" route show exact 10.128.0.64/26 dev mesh-wg) ]]
+  ip -n "$a" route del 10.128.0.64/26 dev mesh-wg proto 99
+  ip -n "$a" route del 10.123.42.2/32 dev mesh-wg proto 99
+  offset=$(wc -l <"$scratch/1.log")
+  # The fixture pauses after the rewrite and before the stamp: every route
+  # is back, so only the closed gate keeps packets off the wire.
+  command_to 1 'hold-repair 5' '^INSTALLING$'
+  [[ -n $(ip -n "$a" route show exact 10.128.0.64/26 dev mesh-wg) ]]
+  [[ -n $(ip -n "$a" route show exact 10.123.42.2/32 dev mesh-wg) ]]
+  assert_closed_wire held-repair
+  : >"$scratch/1/continue-install"
+  poll_log "$scratch/1.log" "$offset" '^OK repair 5$'
+  [[ -n $(ip -n "$a" route show exact 10.128.0.64/26 dev mesh-wg) ]]
+  command_to 1 'path 2' '^OK path$'
+  gate_applied 1 60000
+  expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+fi
 
 if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
   stage "a changed listen port needs an operator and is never rewritten"

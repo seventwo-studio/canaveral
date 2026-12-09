@@ -639,6 +639,7 @@ coverage:
       - cli:mesh-worker
       - feature:daemon-mesh-linux-wire
       - feature:daemon-mesh-separate-authority-lane
+      - feature:daemon-mesh-worker-repairs-without-a-command
     checks:
       - job: core/linux-mesh-wire
         tests:
@@ -4989,12 +4990,14 @@ coverage:
   - capabilities:
       - mesh-linux-operation:LinuxAdapter.check_host
       - feature:linux-mesh-listen-port-drift-needs-operator
+      - feature:linux-mesh-project-prefix-repair-holds-packets
     checks:
       - job: core/linux-mesh-wire
         tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
   - capabilities:
       - mesh-operation:Mesh.reconcile
       - feature:mesh-journaled-projection-repair
+      - feature:mesh-repair-journal-markers-survive-reopen
     checks:
       - job: core/mesh-control
         tests:
@@ -5380,6 +5383,8 @@ coverage:
   - capabilities:
       - feature:project-network-links-ipv4-only
       - feature:project-network-routed-attach-keeps-mesh-route-check
+      - feature:project-network-routed-cross-project-forward-guard
+      - feature:project-network-routed-detach-removes-guest-routes
     checks:
       - job: core/project-network
         tests: [canaveral_network::policy::tests::project_links_never_generate_ipv6_addresses]
