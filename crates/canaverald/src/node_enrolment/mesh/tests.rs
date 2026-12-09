@@ -714,3 +714,81 @@ fn project_prefix_projection_is_versioned_and_binds_the_exact_incarnation() {
     candidate.project_networks.routes[0].node.incarnation += 1;
     assert!(candidate.for_request(subject, nonce).is_err());
 }
+
+/// The resolver uses a report only while the daemon keeps refreshing it:
+/// a gate the worker closed reaches DNS within the report's freshness even
+/// though the kernel deadline it last reported is still ahead.
+#[test]
+fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
+    let runtime = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(100));
+    let clock = Clock(&time);
+    let boot = clock.boot_id();
+    let prefix = canaveral_mesh::ProjectPrefix::try_from(
+        "10.128.0.64".parse::<std::net::Ipv4Addr>().unwrap(),
+    )
+    .unwrap();
+    let peer = |node: u128, direct: bool| PeerStatus {
+        node_id: Uuid::from_u128(node),
+        node_incarnation: 9,
+        overlay_address: overlay_address(Uuid::from_u128(1), Uuid::from_u128(node)),
+        revision_applied: 10,
+        last_handshake_age_ms: None,
+        direct_path_verified: direct,
+        project_prefixes: vec![prefix],
+    };
+    let write = |gate: GateState, fresh_until: Option<(Uuid, Duration)>| {
+        let report = StatusReport {
+            state_directory: state.path().canonicalize().unwrap(),
+            observed_at: now(),
+            fresh_until,
+            status: Status {
+                condition: Condition::MeshEnforced,
+                gate,
+                peers: vec![peer(3, true), peer(4, false)],
+                kernel_deadline: Some((boot, Duration::from_secs(120))),
+            },
+        };
+        crate::private_file::write(
+            &runtime.path().join(STATUS_FILE),
+            &serde_json::to_vec(&report).unwrap(),
+            true,
+        )
+        .unwrap();
+    };
+    let read = || installed_project_prefixes_at(runtime.path(), state.path(), Some(clock));
+    let fresh = Some((boot, time.get() + REPORT_FRESHNESS));
+    let expected = BTreeSet::from([(
+        NodeActor {
+            node_id: Uuid::from_u128(3),
+            incarnation: 9,
+        },
+        prefix,
+    )]);
+
+    write(GateState::Open, fresh);
+    assert_eq!(read(), expected, "only verified direct paths count");
+    assert!(installed_project_prefixes_at(runtime.path(), state.path(), None::<Clock>).is_empty());
+    // A refresh that stops leaves the report stale before the grant ends.
+    time.set(Duration::from_secs(100) + REPORT_FRESHNESS);
+    assert!(read().is_empty());
+    let fresh = Some((boot, time.get() + REPORT_FRESHNESS));
+    write(GateState::Open, fresh);
+    assert_eq!(read(), expected);
+    // The next refresh after a repair reports the gate closed.
+    write(GateState::Closed, fresh);
+    assert!(read().is_empty());
+    // Reports from before the freshness bound, or another boot, never count.
+    write(GateState::Open, None);
+    assert!(read().is_empty());
+    write(
+        GateState::Open,
+        Some((Uuid::from_u128(5), time.get() + REPORT_FRESHNESS)),
+    );
+    assert!(read().is_empty());
+    // The kernel deadline still bounds a fresh report.
+    time.set(Duration::from_secs(120));
+    write(GateState::Open, Some((boot, time.get() + REPORT_FRESHNESS)));
+    assert!(read().is_empty());
+}

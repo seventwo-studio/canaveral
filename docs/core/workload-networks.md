@@ -293,11 +293,17 @@ current boot and namespace before accepting project prefixes. Omitting
 allows only the project bridge's exact connected route. Both the mesh
 admission gate and the project packet filter must allow traffic. The executor
 only returns remote addresses for read-back prefixes on a verified mesh path.
-It re-reads them every 250 ms on the DNS thread, so a remote address stops
-being answered within 250 ms of the mesh status losing its open gate,
-kernel deadline or verified path. The mesh rewrites that status on each
-five-second contact, and a status older than seven seconds counts as no
-path.
+A thread of its own re-reads them every 250 ms, so a slow read never delays
+DNS, and DNS uses a read only for one second; if that thread stalls or ends,
+remote addresses stop being answered. The enrolment daemon refreshes the
+mesh status from the worker every 500 ms, also while it waits for the
+authority, and stamps each report as usable for 1.5 s on the boot clock. A
+report without that bound, past it, from another boot, or past its kernel
+deadline counts as no path. A remote address therefore stops being answered
+within about two seconds of the worker closing its gate, including when a
+repair closes it or a busy worker stops replying. To keep these reads cheap,
+the worker reads WireGuard handshake times for status at most every three
+seconds; the ages it reports are still computed when asked.
 Workloads have no WAN egress through this routed mode.
 
 Set or remove `routedNetwork` only on a host with no project networks.

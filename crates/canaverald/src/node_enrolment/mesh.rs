@@ -38,6 +38,12 @@ const REPAIR_RETRY_MAX: Duration = Duration::from_secs(30);
 const KEY_FILE: &str = "mesh-key.json";
 const STATUS_FILE: &str = "mesh-status.json";
 const CONTACT_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the daemon refreshes the status report from the worker.
+const STATUS_REFRESH: Duration = Duration::from_millis(500);
+/// How long a status report may serve admission-dependent answers: three
+/// refreshes, so one slow worker reply does not interrupt them.
+#[cfg(any(test, target_os = "linux"))]
+const REPORT_FRESHNESS: Duration = Duration::from_millis(1500);
 const PROBE_PORT: u16 = 51821;
 
 #[derive(Clone)]
@@ -645,6 +651,10 @@ impl Status {
 struct StatusReport {
     state_directory: PathBuf,
     observed_at: u64,
+    /// Boot ID and continuous-clock time after which the report must not
+    /// be used for admission-dependent answers. Older reports lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fresh_until: Option<(Uuid, Duration)>,
     #[serde(flatten)]
     status: Status,
 }
@@ -685,22 +695,38 @@ pub(super) fn installed_project_prefixes(
     runtime: &Path,
     state: &Path,
 ) -> BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)> {
+    installed_project_prefixes_at(
+        runtime,
+        state,
+        canaveral_mesh::linux::LinuxClock::open().ok(),
+    )
+}
+
+/// The project prefixes behind verified direct paths, from a report that is
+/// still fresh, for this state directory, with an open gate and a kernel
+/// deadline ahead on `clock`. Anything else, including a report without a
+/// freshness bound, yields none.
+#[cfg(any(test, target_os = "linux"))]
+fn installed_project_prefixes_at(
+    runtime: &Path,
+    state: &Path,
+    clock: Option<impl ContinuousClock>,
+) -> BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)> {
     let report = load::<StatusReport>(&runtime.join(STATUS_FILE))
         .ok()
         .flatten();
-    let Some(report) = report.filter(|report| {
-        now().saturating_sub(report.observed_at) < CONTACT_INTERVAL.as_secs() + 2
-            && state
-                .canonicalize()
-                .is_ok_and(|state| report.state_directory == state)
-            && matches!(report.status.gate, GateState::Open)
-    }) else {
+    let Some((report, clock)) = report.zip(clock) else {
         return BTreeSet::new();
     };
-    let clock = canaveral_mesh::linux::LinuxClock::open().ok();
-    if !clock
-        .zip(report.status.kernel_deadline)
-        .is_some_and(|(clock, (boot, until))| clock.boot_id() == boot && clock.now() < until)
+    let ahead = |bound: Option<(Uuid, Duration)>| {
+        bound.is_some_and(|(boot, until)| clock.boot_id() == boot && clock.now() < until)
+    };
+    if !(ahead(report.fresh_until)
+        && ahead(report.status.kernel_deadline)
+        && matches!(report.status.gate, GateState::Open)
+        && state
+            .canonicalize()
+            .is_ok_and(|state| report.state_directory == state))
     {
         return BTreeSet::new();
     }
@@ -791,12 +817,26 @@ pub(super) async fn drive<F, Fut>(
     };
     let mut interval = tokio::time::interval(CONTACT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Keeps the report the resolver reads current between and during
+    // authority rounds, so a gate the worker closes reaches it promptly.
+    let mut refresh = tokio::time::interval(STATUS_REFRESH);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut client: Option<worker::Client> = None;
     let mut unavailable_logged = false;
     let mut previous_fetch_error = None;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
+            _ = refresh.tick() => {
+                if let Some(lane) = &mut client {
+                    let status = lane.status().await;
+                    if status.is_err() {
+                        client = None;
+                    }
+                    write_report(runtime, &canonical_state, status.unwrap_or_else(|_| Status::unavailable()));
+                }
+                continue;
+            }
             request = async {
                 match &mut probes {
                     Some(probes) => probes.recv().await,
@@ -830,7 +870,14 @@ pub(super) async fn drive<F, Fut>(
                 floor: turn.floor,
                 applied: turn.applied,
             };
-            let result = tokio::time::timeout(CONTACT_INTERVAL, fetch(request)).await;
+            let fetching = tokio::time::timeout(CONTACT_INTERVAL, fetch(request));
+            tokio::pin!(fetching);
+            let result = loop {
+                tokio::select! {
+                    result = &mut fetching => break result,
+                    _ = refresh.tick() => write_report(runtime, &canonical_state, lane.status().await?),
+                }
+            };
             let fetch_error = match &result {
                 Ok(Ok(_)) => None,
                 Ok(Err(error)) => Some(error.to_string()),
@@ -864,13 +911,28 @@ pub(super) async fn drive<F, Fut>(
             tracing::warn!("mesh_unavailable: local mesh worker or qualification unavailable");
         }
         unavailable_logged = status.condition == Condition::MeshUnavailable;
-        let report = StatusReport {
-            state_directory: canonical_state.clone(),
-            observed_at: now(),
-            status,
-        };
-        if let Ok(bytes) = serde_json::to_vec(&report) {
-            let _ = private_file::write(&runtime.join(STATUS_FILE), &bytes, true);
-        }
+        write_report(runtime, &canonical_state, status);
     }
+}
+
+fn write_report(runtime: &Path, state: &Path, status: Status) {
+    let report = StatusReport {
+        state_directory: state.to_path_buf(),
+        observed_at: now(),
+        fresh_until: fresh_until(),
+        status,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&report) {
+        let _ = private_file::write(&runtime.join(STATUS_FILE), &bytes, true);
+    }
+}
+
+fn fresh_until() -> Option<(Uuid, Duration)> {
+    #[cfg(target_os = "linux")]
+    {
+        let clock = canaveral_mesh::linux::LinuxClock::open().ok()?;
+        Some((clock.boot_id(), clock.now().checked_add(REPORT_FRESHNESS)?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }

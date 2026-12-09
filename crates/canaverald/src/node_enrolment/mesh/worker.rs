@@ -449,10 +449,17 @@ mod native {
         evidence: PathEvidence,
     }
 
+    #[derive(Default)]
+    struct Handshakes {
+        read: Option<(Duration, AppliedRevision)>,
+        last: BTreeMap<Uuid, Option<Duration>>,
+    }
+
     struct Probes {
         socket: UdpSocket,
         awaiting: BTreeMap<Uuid, Probe>,
         routes: Option<RouteChanges>,
+        handshakes: Handshakes,
     }
 
     impl Probes {
@@ -481,24 +488,44 @@ mod native {
             Ok(Self {
                 socket,
                 awaiting: BTreeMap::new(),
+                handshakes: Handshakes::default(),
                 routes,
             })
         }
 
-        fn status(&self, running: &NativeMesh) -> Status {
+        fn status(&mut self, running: &NativeMesh) -> Status {
             let now = running.clock.now();
             let stamp = running.mesh.enforced();
+            // Status is read every half second; handshake times are a
+            // diagnostic, so the per-peer WireGuard reads run at most once per
+            // check interval or revision. Ages are still computed now.
+            if let Some(stamp) = stamp.filter(|&stamp| {
+                self.handshakes.read.is_none_or(|(at, read)| {
+                    read != stamp || now.saturating_sub(at) >= PROBE_INTERVAL
+                })
+            }) {
+                self.handshakes.last = running
+                    .peers()
+                    .into_iter()
+                    .map(|node| {
+                        let stats = running.mesh.peer_stats(node).ok().flatten();
+                        (node, stats.and_then(|stats| stats.last_handshake))
+                    })
+                    .collect();
+                self.handshakes.read = Some((now, stamp));
+            }
             let peers = stamp.map_or_else(Vec::new, |stamp| {
                 running
                     .peers()
                     .into_iter()
                     .map(|node| {
-                        let age = running
-                            .mesh
-                            .peer_stats(node)
-                            .ok()
+                        let age = self
+                            .handshakes
+                            .last
+                            .get(&node)
+                            .copied()
                             .flatten()
-                            .and_then(|stats| now.checked_sub(stats.last_handshake?));
+                            .and_then(|at| now.checked_sub(at));
                         PeerStatus {
                             node_id: node,
                             node_incarnation: running

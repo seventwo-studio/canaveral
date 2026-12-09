@@ -5312,10 +5312,15 @@ coverage:
           - canaveral_network::tests::a_drained_host_switches_mode_and_takes_the_same_project_again
           - canaveral_network::tests::a_local_removal_is_acknowledged_after_a_switch_to_routed
   - capabilities:
-      - feature:host-executor-mesh-prefix-refresh-timer
+      - feature:host-executor-mesh-prefix-refresh-thread
+      - feature:host-executor-stale-mesh-prefixes-fail-closed
+      - feature:mesh-status-report-freshness-bound
     checks:
       - job: core/foundation
-        tests: [canaverald-bin::node_enrolment::executor::threads::tests::every_is_due_once_per_period_and_first_at_once]
+        tests:
+          - canaverald-bin::node_enrolment::executor::threads::tests::refreshing_repeats_on_its_period_and_goes_stale_when_stopped
+          - canaverald-bin::node_enrolment::executor::threads::tests::a_failing_refresh_leaves_no_value
+          - canaverald-bin::node_enrolment::mesh::tests::installed_prefixes_need_a_fresh_report_with_an_open_gate
   - capabilities:
       - feature:project-network-routed-workload-project-route
     checks:
