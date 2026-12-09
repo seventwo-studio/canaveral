@@ -5,6 +5,8 @@
 mod api;
 mod asset_types;
 mod auth;
+#[doc(hidden)]
+pub mod container_output;
 pub mod control_features;
 pub mod control_membership;
 pub use control_membership::{ControlDomainEffect, ControlMembershipRequest, MembershipRefusal};

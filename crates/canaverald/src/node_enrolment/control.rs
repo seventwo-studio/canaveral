@@ -466,6 +466,7 @@ pub(crate) struct Listener {
     replicated: bool,
     renewal: OrdinaryRenewal,
     renewal_lane: Option<Arc<renewal::Lane>>,
+    pub(crate) output: Arc<canaverald::container_output::Relay>,
     #[cfg(test)]
     fail_once: bool,
     #[cfg(test)]
@@ -490,6 +491,7 @@ impl Listener {
             replicated: false,
             renewal: OrdinaryRenewal::default(),
             renewal_lane: None,
+            output: Arc::default(),
             #[cfg(test)]
             fail_once: false,
             #[cfg(test)]
@@ -732,13 +734,14 @@ pub(crate) async fn listen(
                 let replicated = listener.replicated;
                 let renewal = listener.renewal;
                 let renewal_lane = Arc::clone(&renewal_lane);
+                let output = Arc::clone(&listener.output);
                 connections.spawn(async move {
                     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
                     drop((prefix_slot, slot));
                     let Ok(Ok(stream)) = tls else { return; };
                     let authenticated = stream.get_ref().1.peer_certificates().is_some();
                     let Ok(_slot) = Arc::clone(&slots[usize::from(authenticated)]).try_acquire_owned() else { return };
-                    let services = Services { store: &store, ca: &ca, issuance: &issuance, lifetime, signal: signal.as_ref(), limits: &limits, replicated, renewal, renewal_lane: &renewal_lane };
+                    let services = Services { store: &store, ca: &ca, issuance: &issuance, lifetime, signal: signal.as_ref(), limits: &limits, replicated, renewal, renewal_lane: &renewal_lane, output: &output };
                     let _ = tokio::time::timeout(DEADLINE - HANDSHAKE_TIMEOUT, connection(stream, peer, &captured, services)).await;
                 });
             }
@@ -838,6 +841,7 @@ struct Admission {
     placement: std::sync::Mutex<MemberWindow>,
     endpoints: std::sync::Mutex<MemberWindow>,
     network_sync: std::sync::Mutex<MemberWindow>,
+    output: std::sync::Mutex<MemberWindow>,
     placement_attestations: std::sync::Mutex<BTreeMap<Uuid, MeshPlacementAdmission>>,
     mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
 }
@@ -853,6 +857,7 @@ impl Default for Admission {
             placement: MemberWindow::new(32).into(),
             endpoints: MemberWindow::new(64).into(),
             network_sync: MemberWindow::new(32).into(),
+            output: MemberWindow::new(8).into(),
             placement_attestations: std::sync::Mutex::default(),
             mesh_read_back: std::sync::Mutex::default(),
         }
@@ -1069,6 +1074,7 @@ struct Services<'a> {
     replicated: bool,
     renewal: OrdinaryRenewal,
     renewal_lane: &'a Arc<renewal::Lane>,
+    output: &'a canaverald::container_output::Relay,
 }
 
 async fn connection(
@@ -1093,6 +1099,44 @@ async fn connection(
         .export_keying_material([0; 32], EXPORTER, None)
         .map_err(|_| crypto_error())?;
     let request = read_frame(&mut stream, REQUEST_LIMIT).await?;
+    if let Request::OutputPollV1 { retained } = request {
+        let chain = peer.as_deref().ok_or_else(crypto_error)?;
+        let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
+        let (accepted, _) = captured.authenticate(leaf)?;
+        Admission::node_request(&limits.output, accepted.node_id)?;
+        let _poll = services
+            .output
+            .polls
+            .try_acquire()
+            .map_err(|_| crypto_error())?;
+        let current = cluster_for(store, replicated).await?;
+        let (subject, _) = current.authenticate(leaf)?;
+        current
+            .client_verifier()?
+            .verify_client_cert(leaf, intermediates, UnixTime::now())
+            .map_err(|_| crypto_error())?;
+        if !current.authorities().contains(&ca.certificate) || current.epoch != EPOCH {
+            return Err(crypto_error());
+        }
+        let host = current
+            .nodes
+            .iter()
+            .find(|node| node.id == subject.node_id)
+            .ok_or_else(crypto_error)?;
+        let NodeTenancy::Dedicated { organisation_id } = host.cluster.tenancy else {
+            return Err(crypto_error());
+        };
+        return super::output::serve(
+            &mut stream,
+            store.as_ref(),
+            services.output,
+            ca.node,
+            subject.actor(),
+            organisation_id,
+            retained,
+        )
+        .await;
+    }
     if let Request::PlacementV1 { request } = request {
         let reply_limit = if matches!(request, placement::Request::ProjectEndpoints { .. }) {
             placement::PROJECT_ENDPOINT_REPLY_BYTES

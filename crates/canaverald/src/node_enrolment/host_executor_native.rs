@@ -426,6 +426,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         socket: Some(fixture.listener),
         ..Listener::new(None)
     };
+    let output_relay = Arc::clone(&listener.output);
     listener.set_replicated();
     listener
         .enable_ordinary_renewal(&fixture.store)
@@ -1322,6 +1323,98 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         namespace_pin.exists(),
         "deletion stopped the unrelated server"
     );
+
+    // Qualify a natural nonzero exit and the separate node-local output read.
+    {
+        use canaverald::container_output::{Read, Slot, Tail};
+        let failed_object = Object {
+            id: Uuid::new_v4(),
+            ..object
+        };
+        let mut spec = dispatch.spec.clone();
+        spec.name = "stderr-exit".into();
+        let PermanentConfig::Service(service) = &mut spec.workload else {
+            panic!("expected server spec");
+        };
+        service.containers[0].command = Some(vec!["/hello".into()]);
+        service.containers[0].args = Some(vec!["fail-with-output".into()]);
+        service.containers[0].health_check = None;
+        service.containers[0].restart_policy = RestartPolicy::Never;
+        let created = mutate(
+            Mutation::CreatePermanent {
+                object: failed_object,
+                manager: PermanentManager::Direct,
+                spec: Box::new(spec),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(created, Outcome::V1(Applied::Resource(_))));
+        let generation = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                planner
+                    .step(&fixture.store, true, Some(&imports), None)
+                    .await
+                    .unwrap();
+                let passed = host_member
+                    .pass(&probe, Some(&queue), &mut exchange)
+                    .await
+                    .is_ok();
+                let view = fixture
+                    .store
+                    .read(Query {
+                        actor: Actor::Node(controller),
+                        at: 0,
+                        kind: QueryKind::PermanentExecution {
+                            object: failed_object,
+                            replica: 0,
+                        },
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let View::PermanentExecution(execution) = view.value else {
+                    panic!("expected failure execution");
+                };
+                if execution
+                    .resource
+                    .observed
+                    .iter()
+                    .any(|row| row.stop_evidence == Some(StopEvidence::ExitConfirmed))
+                {
+                    assert!(!serde_json::to_string(&execution.resource)
+                        .unwrap()
+                        .contains("fixture: known container stderr"));
+                    break execution.resource.generation;
+                }
+                tokio::time::sleep(host_member.next_pause(passed)).await;
+            }
+        })
+        .await
+        .expect("fixture failure did not commit exit evidence");
+        let slot = Slot {
+            object: failed_object,
+            generation,
+            replica: 0,
+        };
+        let mut tails = output_relay
+            .read(
+                subject.actor(),
+                vec![Read {
+                    slot,
+                    prefer_exit: true,
+                }],
+            )
+            .await
+            .expect("host did not answer the output read");
+        let Some(Tail::Exited { members }) = tails.pop() else {
+            panic!("expected a retained exit tail");
+        };
+        assert_eq!(members.len(), 1);
+        assert!(members[0].stdout.text.is_empty());
+        assert_eq!(members[0].stderr.text, "fixture: known container stderr\n");
+    }
 
     let cgroup = server_cgroup(&root);
     control.park.store(true, Ordering::Release);

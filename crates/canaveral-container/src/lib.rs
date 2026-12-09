@@ -12,6 +12,7 @@ mod native;
 #[cfg(any(target_os = "linux", test))]
 #[path = "native/oci.rs"]
 mod oci;
+mod output;
 pub mod registry;
 #[cfg(any(target_os = "linux", test))]
 mod runtime;
@@ -24,10 +25,13 @@ pub use attached_network::AttachedNetwork;
 #[cfg(all(test, not(target_os = "linux")))]
 use attached_network::AttachedNetwork;
 #[cfg(target_os = "linux")]
+pub use native::OutputReader;
+#[cfg(target_os = "linux")]
 pub use native::{
     CgroupBudget, Containerd, ContainerdConfig, ExitCutoffs, ImageDiskBudget, StopWatchdog,
     VerifiedTool,
 };
+pub use output::{MemberOutput, StreamTail, STREAM_TAIL_BYTES};
 #[cfg(any(target_os = "linux", test))]
 pub use runtime::{ImagePreparer, Runtime};
 pub use spec::*;

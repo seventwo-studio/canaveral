@@ -26,6 +26,7 @@ use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
 pub(crate) mod input;
+mod output;
 
 #[derive(Clone)]
 pub struct ApiConfig {
@@ -805,6 +806,9 @@ async fn get<S: Store>(
     query: Option<&str>,
 ) -> ApiResult<Response> {
     let kind = match endpoint {
+        Endpoint::PermanentItem(PermanentKind::Service) => {
+            return output::get(state, actor, endpoint.object(ids)?, query).await;
+        }
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
         Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,

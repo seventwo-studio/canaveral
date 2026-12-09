@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D42 and cited where it is used.
+  as D1 to D44 and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Default**: a recommendation of this document, adopted as the working
@@ -1011,7 +1011,7 @@ O15 became D24 to D32, and the rest became A1 to A11 as listed above.
 Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
 the first interview, D24 to D32 from the second, which settled the four
 decisions that blocked the cluster phase, and D33 from the third. The owner
-settled D34, D35, D36 and D37 on 6 December 2026 and D38 to D42 on
+settled D34, D35, D36 and D37 on 6 December 2026 and D38 to D44 on
 9 December 2026. Quoted text is the owner's own wording where
 it differed from the offered options.
 
@@ -1059,3 +1059,4 @@ it differed from the offered options.
 | D40 | Full replica answers (9 December 2026) | Provide bounded DNS over TCP fallback for answers with up to 32 ready replicas. Bound connections per network and per querier, request time and message size. |
 | D41 | Cross-host networking formats (9 December 2026) | Advance SQLite schema and state to 32, Raft format to 29, snapshot magic to `CNVSNP24`, frame magic to `CNVM`, TLS ALPN to `canaveral-store/22` and the network checkpoint to `CNVNET04`. Refuse incompatible formats in both directions. Add an authenticated versioned mesh prefix projection and extend the placement protocol with a separate request and reply. |
 | D42 | Project endpoint read authority and budget (9 December 2026) | Read from a dedicated single-voter committed snapshot with no leader barrier. Keep the generic read contract. Admit eight active projects per node and one read per project per 700 ms, for at most 64 admitted reads per node per five seconds. Report a placement refusal at the project limit and log endpoint rate limiting at warn level. |
+| D44 | Container output custody (9 December 2026) | The executor keeps a node-local tail of stdout and stderr. It retains the bounded last exit output while the same host holds the replica slot. Control authenticates the project reader, then relays a bounded read to that host over the enrolled TLS channel. Output can contain tenant secrets. It never enters replicated state, control logs, snapshots or backups. The service read names a missing tail or unreachable host. |

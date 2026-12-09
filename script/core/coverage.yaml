@@ -1,6 +1,31 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:bounded-container-output
+      - feature:container-terminal-output-escaping
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::output::ring::tests::ring_keeps_only_the_last_bytes_across_wraps_and_large_writes
+          - canaveral_container::output::ring::tests::truncation_respects_split_utf8_and_limits_invalid_text
+          - canaveral_container::output::terminal_output_escapes_control_characters
+  - capabilities:
+      - feature:project-scoped-container-output
+      - feature:host-local-retained-container-output
+      - cli:permanent logs
+    checks:
+      - job: core/foundation
+        tests:
+          - http::service_output_queries_share_project_scope_and_use_named_missing_state
+          - canaverald::api::output::tests::output_passes_the_callers_identity_and_exact_scope_to_service_authorization
+          - canaverald::api::output::tests::relay_returns_only_scoped_tail_after_rechecking_the_grant
+          - canaverald::container_output::tests::relay_binds_work_to_the_exact_host_incarnation
+          - canaverald-bin::node_enrolment::executor::output::tests::exit_tail_is_scoped_and_published_only_after_confirmed_cleanup
+          - canaverald-bin::cli::permanent::tests::logs_command_escapes_untrusted_service_output
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
+  - capabilities:
       - feature:service-container-command-arguments
       - feature:service-process-shared-argument-rule
     checks:

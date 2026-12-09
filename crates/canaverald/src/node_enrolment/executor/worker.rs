@@ -113,6 +113,7 @@ struct Host {
     state_dir: PathBuf,
     queue: Queue,
     runtime: Arc<Mutex<containers::Runtime>>,
+    output: Arc<super::output::HostOutput>,
     restart_cutoffs: Arc<containers::ExitCutoffs>,
     restart_contained_at: Option<(Uuid, Instant)>,
     network: Arc<Mutex<Networks>>,
@@ -412,7 +413,7 @@ impl Worker {
         }
         let organisation =
             containers::Id::try_from(settings.organisation).map_err(engine_unavailable)?;
-        let runtime = containers::Runtime::open(
+        let (runtime, output_reader) = containers::Runtime::open_with_output(
             &settings.runtime_root,
             containers::ContainerdConfig {
                 organisation,
@@ -467,6 +468,7 @@ impl Worker {
             settings: Arc::new(settings),
             io: Arc::new(threads::io_runtime().map_err(engine_unavailable)?),
             runtime: Arc::new(Mutex::new(runtime)),
+            output: Arc::new(super::output::HostOutput::new(output_reader)),
             restart_cutoffs: Arc::new(restart_cutoffs),
             restart_contained_at,
             dns: network.dns_server(),
@@ -496,6 +498,14 @@ struct Reaper {
     network_sweep: routed::Sweep,
 }
 
+struct OutputPoll(tokio::task::JoinHandle<()>);
+
+impl Drop for OutputPoll {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
         // Stopped when the loop returns, on every path.
@@ -506,6 +516,37 @@ impl Host {
             self.mesh_prefixes.clone(),
             self.queue.subject.actor(),
         )?;
+        let output = Arc::clone(&self.output);
+        let state_dir = self.state_dir.clone();
+        let subject = self.queue.subject;
+        let _poll = OutputPoll(self.io.spawn(async move {
+            let mut next_sweep = tokio::time::Instant::now();
+            loop {
+                let retained = if tokio::time::Instant::now() >= next_sweep {
+                    next_sweep = tokio::time::Instant::now() + Duration::from_secs(30);
+                    output.retained_slots()
+                } else {
+                    Vec::new()
+                };
+                let result = tokio::time::timeout(
+                    DEADLINE,
+                    member::poll_output(
+                        &state_dir,
+                        subject,
+                        retained,
+                        |read| output.read(read),
+                        |expired| output.expire(expired),
+                    ),
+                )
+                .await;
+                let delay = if matches!(result, Ok(Ok(()))) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(2)
+                };
+                tokio::time::sleep(delay).await;
+            }
+        }));
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
         let mut reaper = Reaper::default();
@@ -1158,6 +1199,7 @@ impl Host {
                 return Err(local("host_executor_first_placement_refused"));
             }
 
+            self.output.register(work, execution);
             let started = self.prepare_and_run(
                 &intent,
                 scope,
@@ -1892,7 +1934,10 @@ impl Host {
             assignment,
             private,
             cut_file,
+            retain_output: cut.natural_exit.is_some(),
         })?;
+        self.output
+            .cleanup(intent.dispatch.work, execution, cut.natural_exit.is_some());
         if let Some((container, exit_status)) = cut.natural_exit {
             self.write_receipt(
                 intent,
@@ -1947,6 +1992,7 @@ struct Cleanup<'a> {
     assignment: network::AssignmentId,
     private: &'a Path,
     cut_file: &'a Path,
+    retain_output: bool,
 }
 
 impl Cleanup<'_> {
@@ -2008,6 +2054,9 @@ impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
             .map_err(engine_unavailable)?;
         match stopped {
             containers::Outcome::Applied(containers::Effect::Stop) => {
+                if self.retain_output {
+                    self.host.output.stop(self.execution);
+                }
                 let removed = runtime
                     .destroy(request(4), &container_floors())
                     .map_err(engine_unavailable)?;

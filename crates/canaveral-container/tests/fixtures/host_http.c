@@ -229,8 +229,14 @@ static int seconds_argument(const char *text, unsigned long *seconds) {
     return end != text && !*end && *seconds != 0 && *seconds <= 600;
 }
 
+static int fail_with_output(void) {
+    const char line[] = "fixture: known container stderr\n";
+    return write_all(STDERR_FILENO, line, sizeof line - 1) ? 42 : 5;
+}
+
 int main(int argc, char **argv) {
     unsigned long seconds;
+    if (argc == 2 && !strcmp(argv[1], "fail-with-output")) return fail_with_output();
     if (argc == 2 && !strcmp(argv[1], "serve")) return serve();
     if (argc == 4 && !strcmp(argv[1], "steady"))
         return seconds_argument(argv[3], &seconds) ? steady(argv[2], seconds) : 5;

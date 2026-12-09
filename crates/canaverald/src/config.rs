@@ -453,6 +453,7 @@ impl Serve {
                 enrolment.enable_ordinary_renewal(&store).await?;
             }
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
+            let output_relay = Arc::clone(&enrolment.output);
             let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
                 certificate_seconds, change_signal.clone(), stop_receiver);
             if !self.system && bootstrap.setup_credential.is_some() {
@@ -478,6 +479,7 @@ impl Serve {
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
                     let mut diagnostics = Diagnostics::sqlite(&store, host, started);
+                    diagnostics.output = Some(output_relay);
                     if replication.is_some() {
                         let directory = state.clone();
                         diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {

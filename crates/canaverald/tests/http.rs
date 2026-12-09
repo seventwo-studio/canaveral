@@ -290,6 +290,7 @@ impl Server {
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
             join_material: None,
+            output: None,
             membership: Some(Arc::new(|_, operation, _| {
                 Box::pin(async move {
                     Ok(
@@ -4971,6 +4972,27 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
         )
         .await;
         if kind == PermanentKind::Service {
+            let plain = server
+                .send(
+                    Method::GET,
+                    &format!("{}/{}/{object}", f.project_path(), kind.path()),
+                    f.auth("project_owner"),
+                    None,
+                    None,
+                )
+                .await;
+            plain.assert_status(200);
+            let tails = shown
+                .as_object_mut()
+                .unwrap()
+                .remove("replicaOutput")
+                .unwrap();
+            let expected: Vec<_> = (0..spec.replica_count())
+                .map(|replica| json!({"replica": replica, "state": "tail_gone"}))
+                .collect();
+            assert_eq!(tails, json!(expected));
+            assert_eq!(shown, plain.json());
+
             // `service show` adds each slot's placement step; nothing is
             // pinned here, so every slot is blocked on its images.
             let blocked = json!({"state":"blocked","reason":"images_unresolved"});
@@ -5026,6 +5048,10 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
         .await;
         assert_eq!(event["subject"]["id"], object);
         assert_eq!(event["resourceVersion"], 2);
+        if kind == PermanentKind::Service {
+            assert!(event["resource"].is_object());
+            assert!(event["resource"].get("replicaOutput").is_none());
+        }
         let release = call(&["release", object, "--version", "3"]);
         let direct = cli(
             &server,
@@ -5254,6 +5280,71 @@ async fn service_read_shows_derived_placement_steps_to_project_readers() {
         )
         .await
         .code(ErrorCode::NotFound);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn service_output_queries_share_project_scope_and_use_named_missing_state() {
+    let fixture = Fixture::build().await;
+    let server = fixture.serve().await;
+    let path = format!("{}/services/{}", fixture.project_path(), id(498));
+    let missing = format!("{}/services/{}", fixture.project_path(), id(499));
+    let owner = fixture.auth("project_owner");
+    let spec = serde_json::to_value(permanent_spec(PermanentKind::Service)).unwrap();
+    let replicas = spec["workload"]["config"]["replicas"].as_u64().unwrap();
+    let expected: Vec<_> = (0..replicas)
+        .map(|replica| json!({"replica": replica, "state":"tail_gone"}))
+        .collect();
+    let created = server
+        .send(Method::PUT, &path, owner, Some(json!({"spec": spec})), None)
+        .await
+        .json();
+    assert!(created.get("replicaOutput").is_none());
+    for query in ["", "?output=last_exit", "?output=running"] {
+        for name in ["project_owner", "member", "viewer", "project_key"] {
+            let resource = server
+                .send(
+                    Method::GET,
+                    &format!("{path}{query}"),
+                    fixture.auth(name),
+                    None,
+                    None,
+                )
+                .await
+                .json();
+            if query.is_empty() {
+                assert!(resource.get("replicaOutput").is_none(), "{name}");
+            } else {
+                assert_eq!(resource["replicaOutput"], json!(expected), "{name}");
+            }
+        }
+        for name in [
+            "foreign_organisation_owner",
+            "foreign_project_key",
+            "key_lacking_action",
+        ] {
+            let auth = fixture.auth(name);
+            let existing = server
+                .send(Method::GET, &format!("{path}{query}"), auth, None, None)
+                .await;
+            let missing = server
+                .send(Method::GET, &format!("{missing}{query}"), auth, None, None)
+                .await;
+            existing.identical_problem(&missing);
+            assert_ne!(existing.status, 200);
+        }
+    }
+    let page = server
+        .send(
+            Method::GET,
+            &format!("{}/services", fixture.project_path()),
+            owner,
+            None,
+            None,
+        )
+        .await
+        .json();
+    assert!(page["items"][0].get("replicaOutput").is_none());
     server.stop().await;
 }
 
