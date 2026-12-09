@@ -669,6 +669,29 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::reports_of_executing_work_need_standing_not_a_mesh_grant
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:host-member-retries-an-unreached-report-at-the-next-scan-step
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::an_unreached_report_is_retried_at_the_next_scan_step
+  - capabilities:
+      - feature:host-member-resynchronises-an-out-of-sequence-report-without-a-mesh-grant
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::an_out_of_sequence_report_resynchronises_without_a_mesh_grant
+          - canaverald-bin::node_enrolment::executor::probes::tests::a_report_control_did_not_commit_is_followed_by_a_running_sample
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:replacement-milestones-are-named
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::remote_placement::tests::a_restart_backoff_hold_is_logged_once_when_held_and_once_when_released
+          - canaverald-bin::node_enrolment::placement::tests::launch_milestones_track_a_start_until_its_first_running_report
+          - canaverald-bin::node_enrolment::executor::recovery::tests::only_a_natural_exit_is_classified_as_an_exit
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
       - feature:host-keeps-own-local-names-while-control-is-unreachable
     checks:
       - job: core/foundation
@@ -678,8 +701,18 @@ coverage:
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_attachment_deadline_ends_a_cut_off_name
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_dead_supervision_loop_ends_a_cut_off_name_within_three_seconds
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_read_control_never_answers_keeps_the_own_name_past_the_page_window
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_own_name_holds_until_the_first_read_into_a_blackhole_is_recorded
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::only_a_read_sent_while_the_page_was_current_holds_it
           - canaverald-bin::node_enrolment::control::tests::an_unreachable_control_is_a_network_failure_not_an_untrusted_one
           - canaverald-bin::node_enrolment::executor::threads::tests::endpoint_reads_complete_on_a_plain_thread_under_their_bound
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:host-names-the-attachment-deadline-ending-a-cut-off-name
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_attachment_deadline_ends_a_cut_off_name
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_dead_supervision_loop_ends_a_cut_off_name_within_three_seconds
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
       - cli:host-executor

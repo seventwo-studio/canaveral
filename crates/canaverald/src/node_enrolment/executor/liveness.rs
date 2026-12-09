@@ -282,6 +282,7 @@ mod tests {
             include_str!("project_endpoints.rs"),
             include_str!("../control.rs"),
             include_str!("../../../../canaveral-store/src/lib.rs"),
+            include_str!("../../remote_placement.rs"),
         ];
         // Only production code counts, not the literals these tests pin.
         let sources = sources.map(|source| source.split("mod tests {").next().unwrap());
@@ -289,7 +290,12 @@ mod tests {
         let prefixes = [
             "host_executor_",
             "placement_poll_",
+            "placement_report_",
+            "placement_dispatch_",
+            "placement_start_",
             "control_store_",
+            "control_restart_",
+            "control_replacement_",
             "raft_store_",
         ];
         for (runbook, prefix) in runbooks
