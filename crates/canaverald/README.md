@@ -9,11 +9,14 @@ startup requires the matching database.
 
 ## Run locally
 
+Build the daemon and the separate API client with
+`cargo build -p canaverald -p canaveral-cli --locked`.
+
 ```sh
 canaverald serve
-canaverald setup --credential-file /path/printed/by/serve --display-name "Local operator"
-canaverald login <account-id-from-setup>
-canaverald --output json status
+canaveral setup --credential-file /path/printed/by/serve --display-name "Local operator"
+canaveral login <account-id-from-setup>
+canaveral --output json status
 ```
 
 Setup and login prompt for passwords without echo. For automation, pass
@@ -187,7 +190,8 @@ the daemon is running and that read is available.
 
 ## Tests
 
-`cargo test -p canaverald --locked` exercises the HTTP API, WebSocket and CLI
+`cargo build -p canaveral-cli --locked` builds the client used by the integration tests.
+`cargo test -p canaverald -p canaveral-cli --locked` exercises the HTTP API, WebSocket and CLI
 against ephemeral loopback listeners. HTTP contract tests use the memory store.
 The binary test covers acknowledged CLI writes across SIGKILL and restart
 against SQLite.
@@ -209,8 +213,8 @@ daemon advertises a concrete bound address at first boot. Set
 or `enrolment_advertise` in the config file) when members reach a different
 address. A wildcard listener needs an explicit advertised address. A
 provisioned daemon reuses its recorded enrolment address on restart.
-The operator can inspect `canaverald join-token material` before running
-`canaverald join-token create`. The API returns `enrolment_unavailable` if
+The operator can inspect `canaveral join-token material` before running
+`canaveral join-token create`. The API returns `enrolment_unavailable` if
 it has no advertised address to give to joining nodes. The output contains
 metadata and the complete join string. Protect that string like a setup
 credential. The list returns metadata without the secret.
@@ -332,7 +336,7 @@ has been offline since before growth. Conflicting or unavailable evidence
 leaves the persisted pins in place. If no pinned signer can be reached or the
 anchor is older than retained evidence, the member remains on its current
 pins. On its next report the member confirms the position it persisted.
-`canaverald node control-set` lists hosts still awaiting confirmation and
+`canaveral node control-set` lists hosts still awaiting confirmation and
 the last set each confirmed. The response also reports any pending
 membership intent visible at the read position.
 
@@ -358,7 +362,7 @@ editing its candidate in a way that would disqualify it. Change a voter's or
 trusted learner's control authority through membership, which removes the
 domain role and CA in the same commit when that authority leaves the bundle.
 
-`canaverald --operation-id ID node membership REQUEST.json` submits one phase.
+`canaveral --operation-id ID node membership REQUEST.json` submits one phase.
 Use `{"action":"prepare","expectedRevision":REVISION,"change":CHANGE}` to
 prepare, `{"action":"apply","expectedRevision":REVISION}` to apply and
 `{"action":"withdraw","intentPosition":POSITION}` to withdraw. Reuse

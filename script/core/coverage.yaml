@@ -10,7 +10,7 @@ coverage:
           - canaveral_domain::permanent::process_tests::overrides_follow_the_kubernetes_command_and_args_rule
           - canaveral_domain::permanent::process_tests::absent_overrides_are_omitted_and_null_is_not_a_write_value
           - http::service_command_and_arguments_are_bounded_and_merge_patched
-          - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
+          - canaveral-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
           - command_roundtrip::command_roundtrip
       - job: core/container
         tests:
@@ -127,7 +127,7 @@ coverage:
           - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
           - contract_lint::placement_block_reasons_and_steps_match_contract
           - contract_lint::permanent_condition_types_match_contract
-          - canaverald-bin::cli::permanent::tests::service_show_prints_each_replica_placement_step_and_reason
+          - canaveral-bin::cli::permanent::tests::service_show_prints_each_replica_placement_step_and_reason
   - capabilities:
       - feature:container-launch-store-format-fence
       - feature:project-network-store-format-fence
@@ -460,7 +460,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::cli::tests::subcommand_inventory
+          - canaverald-bin::local_cli::tests::subcommand_inventory
           - canaverald-bin::node_enrolment::executor::tests::executor_observes_exact_durable_work_without_launching
           - canaverald-bin::node_enrolment::first_placement::tests::first_placement_checks_signed_horizon_and_full_committed_binding
   - capabilities:
@@ -2226,6 +2226,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::join_string_matches_shared_wire_golden
+          - canaveral-bin::cli::cluster::tests::join_string_matches_shared_wire_golden
   - capabilities:
       - feature:control-checkpoint-quorum-verification
       - feature:control-checkpoint-exchange
@@ -4444,7 +4445,7 @@ coverage:
         tests:
           - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
           - contract_lint::permanent_additive_responses_and_architecture_principle
-          - canaverald-bin::cli::permanent::tests::cli_requires_resource_id_and_validates_known_response_types
+          - canaveral-bin::cli::permanent::tests::cli_requires_resource_id_and_validates_known_response_types
 
   - capabilities:
       - feature:permanent-budget-independent-operation-identity
@@ -4467,8 +4468,8 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
-          - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
+          - canaveral-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
+          - canaveral-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
 
   - capabilities:
       - command:AssignPermanent

@@ -1,3 +1,5 @@
+mod common;
+
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use std::{
@@ -213,7 +215,7 @@ impl Daemon {
     async fn cli(&self, work: &WorkingDirectory, args: &[&str]) -> Value {
         let output = timeout(
             TIMEOUT,
-            Command::new(BIN)
+            Command::new(common::client_binary())
                 .args([
                     "--output",
                     "json",
@@ -718,10 +720,11 @@ async fn nested_runtime_first_boot_and_restart() {
     })
     .await
     .expect("restarted daemon did not report nested store health");
-    let recovered = daemon
-        .cli(
-            &work,
-            &["setup-credential", "--state-dir", state.to_str().unwrap()],
+    let recovered = work
+        .read_status(
+            Command::new(BIN)
+                .args(["--output", "json", "setup-credential", "--state-dir"])
+                .arg(&state),
         )
         .await;
     assert!(
@@ -895,8 +898,8 @@ async fn pending_foreground_setup_survives_loss_of_runtime_files() {
     let daemon = Daemon::start(&work, 0).await;
     let state = work.path().join("state");
     let state = state.to_str().unwrap();
-    let args = ["setup-credential", "--state-dir", state];
-    let recovered = daemon.cli(&work, &args).await;
+    let args = ["--output", "json", "setup-credential", "--state-dir", state];
+    let recovered = work.read_status(Command::new(BIN).args(args)).await;
     assert!(
         recovered["setupCredential"].as_str() == Some(&original),
         "installed setup credential changed"

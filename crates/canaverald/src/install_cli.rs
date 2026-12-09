@@ -23,7 +23,9 @@ pub(crate) struct Uninstall {
 }
 
 #[cfg(feature = "installer")]
-pub(crate) fn install(args: &Install) -> Result<Option<serde_json::Value>, crate::cli::Failure> {
+pub(crate) fn install(
+    args: &Install,
+) -> Result<Option<serde_json::Value>, crate::local_cli::Failure> {
     use canaveral_install::{install_current_with_options, InstallChange, InstallOptions};
     let report = install_current_with_options(
         env!("CARGO_PKG_VERSION"),
@@ -31,7 +33,7 @@ pub(crate) fn install(args: &Install) -> Result<Option<serde_json::Value>, crate
             allow_state_format_change: args.allow_state_format_change,
         },
     )
-    .map_err(|error| crate::cli::Failure::Startup(error.to_string()))?;
+    .map_err(|error| crate::local_cli::Failure::Startup(error.to_string()))?;
     let change = match report.change {
         InstallChange::Installed => "installed",
         InstallChange::Repaired => "repaired",
@@ -47,7 +49,7 @@ pub(crate) fn install(args: &Install) -> Result<Option<serde_json::Value>, crate
 #[cfg(feature = "installer")]
 pub(crate) fn uninstall(
     args: &Uninstall,
-) -> Result<Option<serde_json::Value>, crate::cli::Failure> {
+) -> Result<Option<serde_json::Value>, crate::local_cli::Failure> {
     use canaveral_install::{uninstall_current, Removal};
     let removal = match (args.purge, args.purge_all_state_without_confirmation) {
         (true, false) => Removal::ConfirmName,
@@ -56,7 +58,8 @@ pub(crate) fn uninstall(
     };
     // ConfirmName delegates the terminal check and prompt to the installer,
     // which verifies the current name again before removing state.
-    uninstall_current(removal).map_err(|error| crate::cli::Failure::Startup(error.to_string()))?;
+    uninstall_current(removal)
+        .map_err(|error| crate::local_cli::Failure::Startup(error.to_string()))?;
     Ok(None)
 }
 

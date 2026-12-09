@@ -48,7 +48,7 @@ async fn enrolment_boundary_child() {
             .await;
         }
         mode @ ("join" | "active") => {
-            let args = crate::cli::Args::try_parse_from([
+            let args = crate::local_cli::Args::try_parse_from([
                 "canaverald",
                 "join",
                 "--state-dir",
@@ -57,7 +57,7 @@ async fn enrolment_boundary_child() {
                 directory.join("offer").to_str().unwrap(),
             ])
             .unwrap();
-            let result = crate::cli::run(args).await;
+            let result = crate::local_cli::run(args).await;
             if mode == "active" {
                 assert!(matches!(
                     result,

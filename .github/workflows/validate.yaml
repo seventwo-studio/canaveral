@@ -88,8 +88,8 @@ jobs:
           rustup target add aarch64-unknown-linux-gnu
           cargo check -p canaveral-apple-native --target aarch64-unknown-linux-gnu --locked
       # These core crates have dedicated, platform-specific jobs in the core workflow.
-      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-vm --exclude canaveral-supervisor --exclude canaveral-mesh --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-vm --exclude canaveral-supervisor --exclude canaveral-mesh --locked
+      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-cli --exclude canaveral-vm --exclude canaveral-supervisor --exclude canaveral-mesh --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-cli --exclude canaveral-vm --exclude canaveral-supervisor --exclude canaveral-mesh --locked
   core:
     uses: ./.github/workflows/core.yaml
   validate:

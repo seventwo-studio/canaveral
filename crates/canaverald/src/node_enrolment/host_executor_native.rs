@@ -487,8 +487,8 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         token,
     };
     private_file::write_durable(&offer_file, offer.encode().unwrap().as_bytes(), false).unwrap();
-    crate::cli::run(
-        crate::cli::Args::try_parse_from([
+    crate::local_cli::run(
+        crate::local_cli::Args::try_parse_from([
             "canaverald",
             "join",
             "--state-dir",

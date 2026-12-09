@@ -1,3 +1,5 @@
+mod common;
+
 use canaveral_domain::*;
 use canaveral_store::{
     replication::{
@@ -3186,7 +3188,7 @@ async fn static_hosting_and_cursor_isolation() {
 }
 
 async fn cli(server: &Server, session: &std::path::Path, args: &[&str]) -> Value {
-    let bin = env!("CARGO_BIN_EXE_canaverald");
+    let bin = common::client_binary();
     let base = server.base.clone();
     let session = session.to_owned();
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();

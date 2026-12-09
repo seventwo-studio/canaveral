@@ -648,7 +648,7 @@ Use a private working directory for the commands below.
 
 ~~~bash
 umask 077
-cnv() { canaverald --api "$API" --session-file "$SESSION" --output json "$@"; }
+cnv() { canaveral --api "$API" --session-file "$SESSION" --output json "$@"; }
 auth() { jq -r '"header = \"Authorization: Bearer " + .token + "\""' "$SESSION"; }
 curl_ca=()
 if [[ -n ${CANAVERAL_CORE_CA_CERT:-} ]]; then curl_ca=(--cacert "$CANAVERAL_CORE_CA_CERT"); fi

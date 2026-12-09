@@ -1,4 +1,4 @@
-use crate::{cli::Failure, local, private_file};
+use crate::{local, local_cli::Failure, private_file};
 use canaveral_domain::{Actor, CredentialKind, Query, QueryKind, Store, View};
 use canaveral_store::SqliteStore;
 use serde::{Deserialize, Serialize};

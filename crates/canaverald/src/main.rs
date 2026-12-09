@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-mod cli;
 mod config;
 #[cfg(any(feature = "installer", test))]
 mod install_cli;
+mod local_cli;
 mod local_status;
 mod node_enrolment;
 mod private_file;
@@ -13,7 +13,7 @@ mod registry_fixture;
 mod remote_placement;
 
 use clap::{CommandFactory, Parser};
-use cli::{Args, Failure, Output};
+use local_cli::{Args, Failure, Output};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -52,7 +52,7 @@ async fn run(args: Args) -> ExitCode {
         .finish();
     tracing::subscriber::set_global_default(subscriber).expect("install daemon logger");
     let output = args.output;
-    match cli::run(args).await {
+    match local_cli::run(args).await {
         Ok(Some(value)) => {
             match output {
                 Output::Json => println!("{value}"),

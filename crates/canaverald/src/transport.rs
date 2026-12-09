@@ -73,14 +73,14 @@ impl BoundListener {
         let scheme = if tls.is_some() { "https" } else { "http" };
         let origin = match config.origin {
             Some(origin) => {
-                let url = reqwest::Url::parse(&origin).map_err(|_| "invalid configured origin")?;
+                let url = url::Url::parse(&origin).map_err(|_| "invalid configured origin")?;
                 if url.scheme() != scheme || url.origin().ascii_serialization() != origin {
                     return Err("origin must be an HTTP(S) origin with the listener's scheme, without a path".into());
                 }
                 origin
             }
             None => {
-                let url = reqwest::Url::parse(&format!("{scheme}://{}", listener.local_addr()?))?;
+                let url = url::Url::parse(&format!("{scheme}://{}", listener.local_addr()?))?;
                 url.origin().ascii_serialization()
             }
         };

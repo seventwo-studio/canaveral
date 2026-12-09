@@ -356,6 +356,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "canaveral-cli"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "canaveral-domain",
+ "clap",
+ "futures-util",
+ "libc",
+ "reqwest",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+]
+
+[[package]]
 name = "canaveral-container"
 version = "0.1.0"
 dependencies = [
@@ -599,7 +620,6 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
- "rpassword",
  "rustix",
  "rustls",
  "serde",
@@ -615,6 +635,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "x509-parser",
  "zeroize",

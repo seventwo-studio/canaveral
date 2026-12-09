@@ -1,7 +1,4 @@
-use crate::{
-    config::{self, Serve},
-    local, private_file,
-};
+use crate::{local, private_file};
 use canaveral_domain::{CredentialKind, ErrorCode};
 use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Method, Url};
@@ -26,12 +23,7 @@ pub enum Output {
 }
 
 #[derive(Parser)]
-#[command(
-    version,
-    about,
-    arg_required_else_help = true,
-    after_help = "Run --version --verbose to inspect the embedded dashboard."
-)]
+#[command(version, about, arg_required_else_help = true)]
 pub struct Args {
     #[arg(long, global = true, value_enum, default_value = "text")]
     pub output: Output,
@@ -57,37 +49,12 @@ pub struct Args {
         help = "Reuse the ID only with the same method, path and intent"
     )]
     operation_id: Option<Uuid>,
-    #[arg(
-        long,
-        exclusive = true,
-        help = "Print the state format version and exit"
-    )]
-    state_format_version: bool,
     #[command(subcommand)]
-    command: Option<Operation>,
-}
-
-impl Args {
-    pub fn has_command(&self) -> bool {
-        self.command.is_some() && !self.state_format_version
-    }
+    command: Operation,
 }
 
 #[derive(Subcommand)]
 enum Operation {
-    Serve(Box<Serve>),
-    Join(crate::node_enrolment::Join),
-    /// Create a public learner request using this enrolled node's local keys.
-    ControlRequest {
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-        #[arg(long)]
-        system: bool,
-        #[arg(long)]
-        replication_address: std::net::SocketAddr,
-        #[arg(long)]
-        enrolment_address: Vec<std::net::SocketAddr>,
-    },
     Node {
         #[command(subcommand)]
         command: cluster::Node,
@@ -100,10 +67,6 @@ enum Operation {
         #[command(subcommand)]
         command: cluster::Token,
     },
-    #[cfg(feature = "installer")]
-    Install(crate::install_cli::Install),
-    #[cfg(feature = "installer")]
-    Uninstall(crate::install_cli::Uninstall),
     Setup {
         #[arg(long)]
         credential_file: Option<PathBuf>,
@@ -119,38 +82,9 @@ enum Operation {
         #[arg(long)]
         password_file: Option<PathBuf>,
     },
-    #[command(about = "Read the pending operator setup credential from its private state file")]
-    SetupCredential {
-        #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
-        state_dir: Option<PathBuf>,
-        #[arg(long)]
-        system: bool,
-    },
     Logout,
     Whoami,
-    #[command(about = "Run the native mesh worker inside its provisioned Linux network namespace")]
-    MeshWorker(crate::node_enrolment::mesh::Worker),
-    #[command(about = "Run the independent supervisor for dedicated Linux container executions")]
-    HostExecutor(crate::node_enrolment::executor::Worker),
-    #[command(about = "Replace this node's local mesh key while the daemon is stopped")]
-    MeshRotateLocal {
-        #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
-        state_dir: Option<PathBuf>,
-        #[arg(long)]
-        system: bool,
-    },
-    Status {
-        #[arg(long)]
-        local: bool,
-        #[arg(long, requires = "local")]
-        system: bool,
-        #[arg(long, requires = "local")]
-        config: Option<PathBuf>,
-        #[arg(long, requires = "local")]
-        state_dir: Option<PathBuf>,
-        #[arg(long, requires = "local")]
-        runtime_dir: Option<PathBuf>,
-    },
+    Status,
     Org {
         #[command(subcommand)]
         command: resources::Org,
@@ -203,14 +137,13 @@ pub enum Failure {
     ControlLeader(std::net::SocketAddr),
     CurrentVersion { code: ErrorCode, version: u64 },
     Local(&'static str),
-    Startup(String),
     Network,
 }
 
 impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Local(_) | Self::Startup(_) => 2,
+            Self::Local(_) => 2,
             Self::Network | Self::ControlLeader(_) => 7,
             Self::Api(code) | Self::CurrentVersion { code, .. } => match code.status() {
                 401 | 403 => 3,
@@ -255,7 +188,6 @@ impl fmt::Display for Failure {
                 code.code()
             ),
             Self::Local(message) => out.write_str(message),
-            Self::Startup(message) => out.write_str(message),
             Self::Network => out.write_str("could not complete request to Canaveral"),
         }
     }
@@ -450,85 +382,32 @@ fn token(kind: CredentialKind) -> Result<String, Failure> {
         .map_err(|_| local("could not generate credentials"))
 }
 
-pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
-    let command = args
-        .command
-        .expect("subcommand validated before starting the runtime");
-    if let Operation::Join(join) = command {
-        return crate::node_enrolment::join(join).await.map(Some);
-    }
-    if let Operation::ControlRequest {
-        state_dir,
-        system,
-        replication_address,
-        enrolment_address,
-    } = command
-    {
-        let state = config::state_path(system, state_dir)?;
-        return crate::node_enrolment::BootstrapReplica::learner_request(
-            &state,
-            replication_address,
-            enrolment_address,
-        )
-        .map(Some);
-    }
-    #[cfg(feature = "installer")]
-    match &command {
-        Operation::Install(options) => return crate::install_cli::install(options),
-        Operation::Uninstall(options) => return crate::install_cli::uninstall(options),
-        _ => {}
-    }
-    if let Operation::Serve(serve) = command {
-        Box::pin(serve.run(args.output)).await?;
-        return Ok(None);
-    }
-    if let Operation::Status {
-        local: true,
-        system,
-        config,
-        state_dir,
-        runtime_dir,
-    } = command
-    {
-        return config::inspect_local(system, config, state_dir, runtime_dir).map(Some);
-    }
-    if let Operation::SetupCredential { state_dir, system } = command {
-        let token = config::setup_credential(state_dir, system)?;
-        return Ok(Some(json!({"setupCredential": token})));
-    }
-    if let Operation::MeshWorker(worker) = command {
-        worker.run().await?;
-        return Ok(None);
-    }
-    if let Operation::HostExecutor(worker) = command {
-        worker.run().await?;
-        return Ok(None);
-    }
-    if let Operation::MeshRotateLocal { state_dir, system } = command {
-        let state = config::state_path(system, state_dir)?;
-        crate::node_enrolment::mesh::IdentityFile::rotate(&state)?;
-        return Ok(Some(json!({})));
-    }
+fn session_path() -> Result<PathBuf, Failure> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or(local("HOME is unset"))?;
+    let state = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Canaveral Core/state")
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".local/state"))
+            .join("canaveral-core")
+    };
+    Ok(state.join("session.json"))
+}
+
+pub async fn run(args: Args) -> Result<Value, Failure> {
     let file = match args.session_file {
         Some(file) => file,
-        None => config::session_path()?,
+        None => session_path()?,
     };
     let api = Api::open(args.api, file, args.operation_id, args.ca_cert.as_deref())?;
-    let result = match command {
-        Operation::Serve(_)
-        | Operation::HostExecutor(_)
-        | Operation::Join(_)
-        | Operation::MeshWorker(_)
-        | Operation::MeshRotateLocal { .. }
-        | Operation::SetupCredential { .. }
-        | Operation::ControlRequest { .. } => {
-            unreachable!()
-        }
+    let result = match args.command {
         Operation::Node { command } => command.run(&api).await?,
         Operation::NodeDefaults { command } => command.run(&api).await?,
         Operation::JoinToken { command } => command.run(&api).await?,
-        #[cfg(feature = "installer")]
-        Operation::Install(_) | Operation::Uninstall(_) => unreachable!(),
         Operation::Setup {
             credential_file,
             password_file,
@@ -598,7 +477,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             }
         }
         Operation::Whoami => api.get("/me").await?,
-        Operation::Status { .. } => {
+        Operation::Status => {
             let installation = api.get("/installation").await?;
             let nodes = api.get("/nodes").await?;
             let diagnostics = api.get("/installation/diagnostics").await?;
@@ -631,7 +510,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             command,
         } => command.run(&api, organisation, project).await?,
     };
-    Ok(Some(result))
+    Ok(result)
 }
 
 #[cfg(test)]

@@ -29,8 +29,8 @@ const rustRuns = [
   },
   {
     job: foundation,
-    command: 'cargo test -p canaverald --locked',
-    targets: ['canaverald', 'canaverald-bin', 'http', 'durable'],
+    command: 'cargo test -p canaverald -p canaveral-cli --locked',
+    targets: ['canaverald', 'canaverald-bin', 'canaveral-bin', 'http', 'durable'],
   },
   {
     job: foundation,
@@ -364,10 +364,11 @@ export function rustInventory({ targets, command, inventoryCommand = command, su
       customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored'], invokeTest), explicitIgnored);
     for (const name of listed.names) names.add(`${target}${suffix}::${name}`);
     for (const name of listed.skipped) skipped.add(`${target}${suffix}::${name}`);
-    if (target === 'canaverald-bin') {
-      const inventory = invokeTest(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
+    if (target === 'canaverald-bin' || target === 'canaveral-bin') {
+      const module = target === 'canaverald-bin' ? 'local_cli' : 'cli';
+      const inventory = invokeTest(artifact.executable, ['--exact', `${module}::tests::subcommand_inventory`, '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
-      if (!line) throw new Error('Canaverald did not report its CLI command tree');
+      if (!line) throw new Error(`${target} did not report its CLI command tree`);
       for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.add(name);
     }
   }

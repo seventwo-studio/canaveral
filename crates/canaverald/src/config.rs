@@ -1,6 +1,6 @@
 use crate::{
-    cli::{Failure, Output},
     local,
+    local_cli::{Failure, Output},
     local_status::{self, Monitor},
     node_enrolment, private_file,
 };
@@ -197,10 +197,6 @@ pub fn setup_credential(state: Option<PathBuf>, system: bool) -> Result<String, 
         .verifier(&token)
         .map_err(|_| local("invalid pending setup credential file"))?;
     Ok(token)
-}
-
-pub fn session_path() -> Result<PathBuf, Failure> {
-    Ok(paths(false)?.state.join("session.json"))
 }
 
 pub(crate) fn state_path(system: bool, path: Option<PathBuf>) -> Result<PathBuf, Failure> {

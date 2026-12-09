@@ -121,9 +121,7 @@ impl Evidence {
         if !consumer_refused(error)
             && !matches!(
                 error,
-                Failure::Network
-                    | Failure::ControlLeader(_)
-                    | Failure::Api(ErrorCode::Unavailable | ErrorCode::RateLimited)
+                Failure::Network | Failure::Api(ErrorCode::Unavailable | ErrorCode::RateLimited)
             )
         {
             self.sent = Some(sent);
