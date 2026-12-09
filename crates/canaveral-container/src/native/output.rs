@@ -27,6 +27,26 @@ impl OutputReader {
             .filter(|((owner, _), _)| *owner == execution)
             .map(|((_, name), rings)| (name.clone(), Arc::clone(rings)))
             .collect();
+        Self::render(rings)
+    }
+
+    /// Take the stopped execution's rings before attempting container removal.
+    pub fn take(&self, execution: Execution) -> Vec<MemberOutput> {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<_> = all
+            .keys()
+            .filter(|(owner, _)| *owner == execution)
+            .cloned()
+            .collect();
+        let rings = keys
+            .into_iter()
+            .filter_map(|key| all.remove(&key).map(|rings| (key.1, rings)))
+            .collect();
+        drop(all);
+        Self::render(rings)
+    }
+
+    fn render(rings: Vec<(String, Rings)>) -> Vec<MemberOutput> {
         rings
             .into_iter()
             .map(|(member, rings)| {
@@ -93,7 +113,7 @@ impl Collector {
             tasks: Mutex::default(),
             drain: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
-                .enable_io()
+                .enable_all()
                 .build()?,
         })
     }
@@ -138,7 +158,9 @@ impl Collector {
         let rings = Rings::default();
         readers.insert(key.clone(), Arc::clone(&rings));
         let (stop, ending) = oneshot::channel();
-        let drain = self.drain.spawn(drain(endpoints, rings, ending));
+        let drain = self
+            .drain
+            .spawn(drain(endpoints, rings, ending, pipe::Receiver::try_read));
         tasks.insert(
             key,
             Capture {
@@ -187,6 +209,7 @@ async fn drain(
     [stdout, stderr]: [pipe::Receiver; 2],
     rings: Rings,
     mut ending: oneshot::Receiver<()>,
+    read: impl Fn(&pipe::Receiver, &mut [u8]) -> std::io::Result<usize>,
 ) {
     let append = |index: usize, bytes: &[u8]| {
         if let Ok(mut rings) = rings.lock() {
@@ -195,27 +218,43 @@ async fn drain(
     };
     let mut out = [0; 8192];
     let mut err = [0; 8192];
+    let mut capture = true;
     loop {
         tokio::select! {
             biased;
             _ = &mut ending => break,
             value = async {
-                tokio::select! {
-                    read = stdout.readable() => (read, 0, stdout.try_read(&mut out)),
-                    read = stderr.readable() => (read, 1, stderr.try_read(&mut err)),
+                if capture {
+                    tokio::select! {
+                        ready = stdout.readable() => ready.and_then(|_| read(&stdout, &mut out)).map(|n| (0, n)),
+                        ready = stderr.readable() => ready.and_then(|_| read(&stderr, &mut err)).map(|n| (1, n)),
+                    }
+                } else {
+                    // Tokio's readiness or read path failed. Keep the FIFO readers
+                    // open and discard via nonblocking syscalls until task deletion.
+                    let stdout = rustix::io::read(&stdout, &mut out);
+                    let stderr = rustix::io::read(&stderr, &mut err);
+                    if !stdout.is_ok_and(|n| n > 0) && !stderr.is_ok_and(|n| n > 0) {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Ok((0, 0))
                 }
             } => {
-                let (ready, index, result) = value;
-                if ready.is_err() { return; }
-                match result {
-                    Ok(n) if index == 0 => append(0, &out[..n]),
-                    Ok(n) => append(1, &err[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {},
-                    Err(_) => return,
+                match value {
+                    Ok((index, n)) if capture => append(index, if index == 0 { &out[..n] } else { &err[..n] }),
+                    Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => {
+                        eprintln!("condition=host_executor_output_drain_discarding");
+                        if let Ok(mut rings) = rings.lock() {
+                            for ring in rings.iter_mut() {
+                                ring.mark_truncated();
+                            }
+                        }
+                        capture = false;
+                    }
+                    _ => {}
                 }
             }
         }
-        // Hot pipes cannot monopolise the capture runtime.
         tokio::task::yield_now().await;
     }
     // Called after the shim has deleted the task. Bypass readiness caching to
@@ -223,9 +262,85 @@ async fn drain(
     for (index, pipe) in [&stdout, &stderr].into_iter().enumerate() {
         for _ in 0..128 {
             match rustix::io::read(pipe, &mut out) {
-                Ok(n) if n != 0 => append(index, &out[..n]),
+                Ok(n) if n != 0 => {
+                    if capture {
+                        append(index, &out[..n]);
+                    }
+                }
                 _ => break,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn fifo_keeps_draining_after_capture_read_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = ["stdout", "stderr"].map(|name| directory.path().join(name));
+        let pipes = paths.each_ref().map(|path| open_pipe(path).unwrap());
+        let mut writers = paths
+            .each_ref()
+            .map(|path| pipe::OpenOptions::new().open_sender(path).unwrap());
+        let rings = Rings::default();
+        let (stop, ending) = oneshot::channel();
+        let handle = tokio::spawn(drain(pipes, rings.clone(), ending, |_, _| {
+            Err(std::io::ErrorKind::Other.into())
+        }));
+        let bytes = vec![b'x'; 512 * 1024];
+        let [stdout, stderr] = &mut writers;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (out, err) = tokio::join!(stdout.write_all(&bytes), stderr.write_all(&bytes));
+            out.unwrap();
+            err.unwrap();
+        })
+        .await
+        .expect("FIFO stopped draining after the capture fault");
+        stop.send(()).unwrap();
+        handle.await.unwrap();
+        for ring in rings.lock().unwrap().iter() {
+            let tail = ring.snapshot();
+            assert!(tail.truncated && tail.text.is_empty());
+        }
+    }
+
+    #[test]
+    fn stopped_rings_release_capacity_before_destroy() {
+        use std::num::NonZeroU64;
+        let temp = tempfile::tempdir().unwrap();
+        let collector = Collector::open(temp.path()).unwrap();
+        let id = uuid::Uuid::from_u128(1).try_into().unwrap();
+        let execution = Execution {
+            organisation: id,
+            workload: id,
+            permit: id,
+            slot: 0,
+            generation: NonZeroU64::MIN,
+            node_incarnation: NonZeroU64::MIN,
+        };
+        let mut members = Vec::new();
+        for i in 0..MAX_ACTIVE_MEMBERS {
+            let member = format!("member-{i}");
+            assert!(collector.open_member(execution, &member, &member).is_some());
+            members.push(member);
+        }
+        let other = Execution {
+            slot: 1,
+            ..execution
+        };
+        assert!(collector.open_member(other, "extra", "extra").is_none());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        for member in members {
+            runtime.block_on(collector.finish(execution, &member));
+        }
+        assert_eq!(collector.reader().take(execution).len(), MAX_ACTIVE_MEMBERS);
+        assert!(collector.open_member(other, "extra", "extra").is_some());
     }
 }

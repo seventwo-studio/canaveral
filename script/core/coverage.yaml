@@ -9,6 +9,7 @@ coverage:
           - canaveral_container::output::ring::tests::ring_keeps_only_the_last_bytes_across_wraps_and_large_writes
           - canaveral_container::output::ring::tests::truncation_respects_split_utf8_and_limits_invalid_text
           - canaveral_container::output::terminal_output_escapes_control_characters
+          - canaveral_container::output::invisible_and_literal_escapes_are_unambiguous_and_bounded
   - capabilities:
       - feature:project-scoped-container-output
       - feature:host-local-retained-container-output
@@ -20,6 +21,9 @@ coverage:
           - canaverald::api::output::tests::output_passes_the_callers_identity_and_exact_scope_to_service_authorization
           - canaverald::api::output::tests::relay_returns_only_scoped_tail_after_rechecking_the_grant
           - canaverald::container_output::tests::relay_binds_work_to_the_exact_host_incarnation
+          - canaverald::container_output::tests::concurrent_host_reads_wait_fifo_and_report_busy_at_the_bound
+          - canaverald-bin::node_enrolment::output::tests::output_serve_refuses_foreign_offers_and_invalid_host_answers
+          - canaverald-bin::node_enrolment::executor::output::tests::retained_sweep_runs_once_each_thirty_seconds
           - canaverald-bin::node_enrolment::executor::output::tests::exit_tail_is_scoped_and_published_only_after_confirmed_cleanup
           - canaverald-bin::cli::permanent::tests::logs_command_escapes_untrusted_service_output
       - job: core/host-executor-native

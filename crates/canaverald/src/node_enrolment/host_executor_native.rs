@@ -719,6 +719,47 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await
     .expect("committed container dispatch did not arrive");
+    let running_slot = canaverald::container_output::Slot {
+        object,
+        generation: dispatch.work.generation(),
+        reservation_revision: dispatch.work.permit.reservation_revision.unwrap(),
+        replica: 0,
+    };
+    // Two queued reads differ only in the intended certificate incarnation.
+    // The real TLS connection may only claim the matching job.
+    {
+        use canaverald::container_output::{Read, Tail};
+        let stale = NodeActor {
+            incarnation: subject.incarnation + 1,
+            ..subject.actor()
+        };
+        let request = Read {
+            slot: running_slot,
+            prefer_exit: false,
+        };
+        let mut other = Box::pin(output_relay.read(stale, vec![request]));
+        assert!(futures_util::poll!(other.as_mut()).is_pending());
+        let old_reservation = canaverald::container_output::Slot {
+            reservation_revision: running_slot.reservation_revision + 1,
+            ..running_slot
+        };
+        let (current, fetched) = tokio::join!(
+            output_relay.read(subject.actor(), vec![request]),
+            member::poll_output(
+                &daemon,
+                subject,
+                vec![running_slot, old_reservation],
+                |read| {
+                    assert_eq!(read.slot, running_slot);
+                    Tail::TailGone
+                },
+                |expired| assert_eq!(expired, vec![old_reservation]),
+            ),
+        );
+        assert!(fetched.is_ok());
+        assert!(matches!(current.unwrap().as_slice(), [Tail::TailGone]));
+        assert!(futures_util::poll!(other.as_mut()).is_pending());
+    }
     let roster = roster_from_verified_checkpoint(state.verified_checkpoint().unwrap()).unwrap();
     let premature = crate::node_enrolment::first_placement::Claim {
         nonce: Uuid::new_v4(),
@@ -882,6 +923,21 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await;
     ready.expect("the server never reported its actual probe into committed readiness");
+    let capture = output_relay
+        .read(
+            subject.actor(),
+            vec![canaverald::container_output::Read {
+                slot: running_slot,
+                prefer_exit: false,
+            }],
+        )
+        .await
+        .unwrap();
+    let [canaverald::container_output::Tail::Running { members }] = capture.as_slice() else {
+        panic!("running capture did not resolve through the authenticated host");
+    };
+    assert_eq!(members[0].stdout.text, "fixture: running output\n");
+
     let intent = queue.intent(&dispatch).unwrap().unwrap();
     let namespace_pin = local
         .path()
@@ -1351,51 +1407,56 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         .await
         .unwrap();
         assert!(matches!(created, Outcome::V1(Applied::Resource(_))));
-        let generation = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                planner
-                    .step(&fixture.store, true, Some(&imports), None)
-                    .await
-                    .unwrap();
-                let passed = host_member
-                    .pass(&probe, Some(&queue), &mut exchange)
-                    .await
-                    .is_ok();
-                let view = fixture
-                    .store
-                    .read(Query {
-                        actor: Actor::Node(controller),
-                        at: 0,
-                        kind: QueryKind::PermanentExecution {
-                            object: failed_object,
-                            replica: 0,
-                        },
-                    })
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let View::PermanentExecution(execution) = view.value else {
-                    panic!("expected failure execution");
-                };
-                if execution
-                    .resource
-                    .observed
-                    .iter()
-                    .any(|row| row.stop_evidence == Some(StopEvidence::ExitConfirmed))
-                {
-                    assert!(!serde_json::to_string(&execution.resource)
+        let (generation, reservation_revision) =
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    planner
+                        .step(&fixture.store, true, Some(&imports), None)
+                        .await
+                        .unwrap();
+                    let passed = host_member
+                        .pass(&probe, Some(&queue), &mut exchange)
+                        .await
+                        .is_ok();
+                    let view = fixture
+                        .store
+                        .read(Query {
+                            actor: Actor::Node(controller),
+                            at: 0,
+                            kind: QueryKind::PermanentExecution {
+                                object: failed_object,
+                                replica: 0,
+                            },
+                        })
+                        .await
                         .unwrap()
-                        .contains("fixture: known container stderr"));
-                    break execution.resource.generation;
+                        .unwrap();
+                    let View::PermanentExecution(execution) = view.value else {
+                        panic!("expected failure execution");
+                    };
+                    if execution
+                        .resource
+                        .observed
+                        .iter()
+                        .any(|row| row.stop_evidence == Some(StopEvidence::ExitConfirmed))
+                    {
+                        assert!(!serde_json::to_string(&execution.resource)
+                            .unwrap()
+                            .contains("fixture: known container stderr"));
+                        break (
+                            execution.resource.generation,
+                            execution.reservation_revision.unwrap(),
+                        );
+                    }
+                    tokio::time::sleep(host_member.next_pause(passed)).await;
                 }
-                tokio::time::sleep(host_member.next_pause(passed)).await;
-            }
-        })
-        .await
-        .expect("fixture failure did not commit exit evidence");
+            })
+            .await
+            .expect("fixture failure did not commit exit evidence");
         let slot = Slot {
             object: failed_object,
             generation,
+            reservation_revision,
             replica: 0,
         };
         let mut tails = output_relay

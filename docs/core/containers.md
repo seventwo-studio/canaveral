@@ -907,7 +907,7 @@ generation.
 `cnv permanent --organisation ORG --project PROJECT service show SERVICE`
 requests `?output=last_exit` on the single-service read. A plain GET omits
 `replicaOutput` and skips the host relay. When the caller requests output,
-each desired replica slot has its ordinal and one of four states.
+each desired replica slot has its ordinal and one of the following states.
 
 | State | Meaning |
 | --- | --- |
@@ -925,8 +925,9 @@ current execution and prints the output array. This is a snapshot read.
 Each capture holds the last 4 KiB per stream. It discards the oldest bytes
 as new bytes arrive, drops incomplete leading and trailing UTF-8 fragments
 and replaces invalid UTF-8. Control escapes terminal controls and invisible
-formatting characters. If escaping expands the text beyond 4 KiB, it drops
-older characters at escape boundaries and sets `truncated`. Each replica
+formatting characters. It escapes literal backslashes to distinguish them from
+control escapes. If escaping expands the text beyond 4 KiB, it drops older
+characters at escape boundaries and sets `truncated`. Each replica
 has up to eight members, for 64 KiB of text before JSON encoding. The 32-slot
 limit bounds a single response to 2 MiB of text.
 
@@ -934,9 +935,9 @@ The Linux executor drains private FIFOs on a dedicated I/O worker. Capture
 uses at most 64 member pairs of 4 KiB rings and an 8 KiB read buffer per stream
 per pair. The OS bounds queued FIFO bytes. A writer can wait on a full pipe.
 Capture starts discarding stdout and stderr for new members if all capture
-slots are in use. No output bytes are written to files. The executor stages
+slots are in use and reports \`host_executor_output_capture_unavailable\`. Confirmed stop releases the rings before destroy. If the asynchronous read fails, the worker switches to nonblocking discard. It tracks up to 32 running replica slots per host. A 33rd untracked slot reports \`tail_gone\` and the worker reports \`host_executor_output_replica_limit\`. No output bytes are written to files. The executor stages
 up to 32 exit snapshots pending cleanup and retains the most recent exit per
-slot and generation for up to 32 slots (2 MiB of retained stream text).
+slot and reservation revision for up to 32 slots (2 MiB of retained stream text).
 On overflow, it evicts the earliest completed exit. Every 30 seconds it
 checks retained slots against committed ownership, generation, replica count
 and service state, then drops departed slots. Failed checks are retried.
@@ -947,9 +948,17 @@ authorization applies before any relay and is checked again before returning
 bytes. Control requests only the slot on its committed host incarnation.
 The executor answers over the existing authenticated enrolment connection.
 Control caps each host frame at 512 KiB, waits at most five seconds for each
-host and admits four concurrent reads. Tails are delivered only on the
+host and admits four concurrent API reads and up to four queued jobs per host.
+It admits 64 concurrent output polls and eight polls per node per five-second
+window. Tails are delivered only on the
 authorized single-resource API response. They are never cached, logged,
 included in errors or written to control state, watches, snapshots or backups.
+
+The host keeps polling its configured control node, with one connection every
+three seconds when idle. Output travels through that control node. In an
+installation with several control nodes, an API read served elsewhere reports
+the host as unavailable. Cross-control routing and idle poll overhead are
+part of the multi-control design.
 
 ### Exit and restart for a remote replica
 

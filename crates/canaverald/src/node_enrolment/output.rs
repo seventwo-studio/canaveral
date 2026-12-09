@@ -63,7 +63,7 @@ pub(super) async fn serve(
             }
             tails.push(tail);
         }
-        let _ = job.answer.send(tails);
+        let _ = job.answer.send(Ok(tails));
     }
     Ok(())
 }
@@ -89,6 +89,7 @@ async fn expired(
         let keep = match result {
             Ok(Ok(reply)) => matches!(reply.value, View::PermanentExecution(view)
                 if view.reservation.is_some_and(|held| held.node == node && held.generation == slot.generation)
+                    && view.reservation_revision == Some(slot.reservation_revision)
                     && view.resource.state == PermanentState::Desired
                     && view.resource.generation == slot.generation
                     && slot.replica < view.resource.spec.replica_count()),
@@ -101,4 +102,103 @@ async fn expired(
         }
     }
     expired
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canaverald::container_output::{Read, RelayFailure};
+
+    #[tokio::test(start_paused = true)]
+    async fn output_serve_refuses_foreign_offers_and_invalid_host_answers() {
+        let node = NodeActor {
+            node_id: Uuid::from_u128(1),
+            incarnation: 1,
+        };
+        let organisation_id = Uuid::from_u128(2);
+        let slot = Slot {
+            object: Object {
+                id: Uuid::from_u128(3),
+                collection: Collection::Permanent {
+                    project: ProjectScope {
+                        organisation_id,
+                        project_id: Uuid::from_u128(4),
+                    },
+                    resource_kind: PermanentKind::Service,
+                },
+            },
+            generation: 1,
+            reservation_revision: 1,
+            replica: 0,
+        };
+        for case in 0..4 {
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            let relay = Relay::default();
+            let store = MemoryStore::default();
+            let other_org = Uuid::from_u128(5);
+            let target_org = if case == 0 {
+                other_org
+            } else {
+                organisation_id
+            };
+            let (result, server, ()) = tokio::join!(
+                relay.read(
+                    node,
+                    vec![Read {
+                        slot,
+                        prefer_exit: true
+                    }]
+                ),
+                serve(&mut server, &store, &relay, node, node, target_org, vec![]),
+                async {
+                    let Reply::OutputOfferV1 { reads, .. } =
+                        read_frame(&mut client, OFFER_BYTES).await.unwrap()
+                    else {
+                        panic!("expected output offer");
+                    };
+                    if case == 0 {
+                        assert!(reads.is_empty());
+                        return;
+                    }
+                    assert_eq!(reads[0].slot, slot);
+                    let answer = Answer {
+                        slot: if case == 1 {
+                            Slot { replica: 1, ..slot }
+                        } else {
+                            slot
+                        },
+                        tail: if case == 2 {
+                            Tail::HostUnreachable
+                        } else {
+                            Tail::TailGone
+                        },
+                    };
+                    write_frame(&mut client, &answer, FRAME_BYTES)
+                        .await
+                        .unwrap();
+                },
+            );
+            match case {
+                0 => assert!(server.is_ok() && matches!(result, Err(RelayFailure::Unreachable))),
+                1 | 2 => {
+                    assert!(server.is_err() && matches!(result, Err(RelayFailure::Unreachable)))
+                }
+                _ => assert!(
+                    server.is_ok() && matches!(result.unwrap().as_slice(), [Tail::TailGone])
+                ),
+            }
+        }
+        let (mut stream, _) = tokio::io::duplex(8);
+        assert!(serve(
+            &mut stream,
+            &MemoryStore::default(),
+            &Relay::default(),
+            node,
+            node,
+            Uuid::from_u128(6),
+            vec![slot]
+        )
+        .await
+        .is_err());
+    }
 }

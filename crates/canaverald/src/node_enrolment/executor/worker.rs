@@ -439,6 +439,13 @@ impl Worker {
                 runc: settings.runc.container()?,
             },
             &container_floors(),
+            |execution| {
+                tracing::warn!(
+                    condition = "host_executor_output_capture_unavailable",
+                    permit = %Uuid::from(execution.permit),
+                    "container output capture unavailable"
+                );
+            },
         )
         .map_err(|_| local("host_executor_containerd_unavailable"))?;
         if !disjoint_workload_range(settings.range.base, settings.range.prefix) {
@@ -544,14 +551,10 @@ impl Host {
         let state_dir = self.state_dir.clone();
         let subject = self.queue.subject;
         let _poll = OutputPoll(self.io.spawn(async move {
-            let mut next_sweep = tokio::time::Instant::now();
+            let mut sweep = super::output::Sweep::default();
             loop {
-                let retained = if tokio::time::Instant::now() >= next_sweep {
-                    next_sweep = tokio::time::Instant::now() + Duration::from_secs(30);
-                    output.retained_slots()
-                } else {
-                    Vec::new()
-                };
+                let retained =
+                    sweep.retained(tokio::time::Instant::now(), || output.retained_slots());
                 let result = tokio::time::timeout(
                     DEADLINE,
                     member::poll_output(
@@ -1223,7 +1226,13 @@ impl Host {
                 return Err(local("host_executor_first_placement_refused"));
             }
 
-            self.output.register(work, execution);
+            if !self.output.register(work, execution) {
+                tracing::warn!(
+                    condition = "host_executor_output_replica_limit",
+                    permit = work.permit.id,
+                    "container output unavailable"
+                );
+            }
             let started = self.prepare_and_run(
                 &intent,
                 scope,
@@ -2078,9 +2087,11 @@ impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
             .map_err(engine_unavailable)?;
         match stopped {
             containers::Outcome::Applied(containers::Effect::Stop) => {
-                if self.retain_output {
-                    self.host.output.stop(self.execution);
-                }
+                self.host.output.stop(
+                    self.intent.dispatch.work,
+                    self.execution,
+                    self.retain_output,
+                );
                 let removed = runtime
                     .destroy(request(4), &container_floors())
                     .map_err(engine_unavailable)?;

@@ -100,7 +100,7 @@ impl Command {
     ) -> Result<Value, Failure> {
         let base = format!("/organisations/{org}/projects/{project}/{}s", kind.name());
         let list = matches!(&self, Self::List(_));
-        let mut response = match self {
+        let response = match self {
             Self::Create { id, spec } => {
                 let value = read_spec(&spec)?;
                 PermanentSpec::decode_write(value.clone()).map_err(Failure::Api)?;
@@ -116,8 +116,8 @@ impl Command {
                 if !matches!(kind, Kind::Service) {
                     return Err(crate::local("logs are available for services"));
                 }
-                let mut response = api.get(&format!("{base}/{id}?output=running")).await?;
-                escape_output(&mut response)?;
+                let response = api.get(&format!("{base}/{id}?output=running")).await?;
+                validate_output(&response)?;
                 validate_resource(&response, "service")?;
                 let logs = response
                     .get("replicaOutput")
@@ -154,7 +154,7 @@ impl Command {
         }?;
         validate_response(&response, kind, list)?;
         if matches!(kind, Kind::Service) {
-            escape_output(&mut response)?;
+            validate_output(&response)?;
         }
         Ok(response)
     }
@@ -274,14 +274,23 @@ fn validate_resource(value: &Value, kind: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-fn escape_output(value: &mut Value) -> Result<(), Failure> {
-    if let Some(output) = value.get_mut("replicaOutput") {
-        let mut entries: Vec<canaverald::container_output::ReplicaOutput> =
-            serde_json::from_value(std::mem::take(output)).map_err(|_| Failure::Network)?;
-        for entry in &mut entries {
-            entry.tail.escape_controls();
+fn validate_output(value: &Value) -> Result<(), Failure> {
+    if let Some(output) = value.get("replicaOutput") {
+        let entries: Vec<canaverald::container_output::ReplicaOutput> =
+            serde_json::from_value(output.clone()).map_err(|_| Failure::Network)?;
+        for entry in entries {
+            if let canaverald::container_output::Tail::Running { members }
+            | canaverald::container_output::Tail::Exited { members } = entry.tail
+            {
+                if members.iter().any(|member| {
+                    !member.within_limit()
+                        || !member.stdout.is_escaped()
+                        || !member.stderr.is_escaped()
+                }) {
+                    return Err(Failure::Network);
+                }
+            }
         }
-        *output = serde_json::to_value(entries).map_err(|_| Failure::Network)?;
     }
     Ok(())
 }
@@ -328,8 +337,11 @@ mod tests {
         let mut response = json!({"replicaOutput":[{"replica":0, "state":"exited", "members":[
             {"member":"web", "stdout":{"text":"", "truncated":false},
                 "stderr":{"text":"\x1b[2J\u{009b}0merror", "truncated":true}}
-        ]}, {"replica":1, "state":"host_unreachable"}]});
-        escape_output(&mut response).unwrap();
+        ]}, {"replica":1, "state":"output_busy"}]});
+        assert!(validate_output(&response).is_err());
+        response["replicaOutput"][0]["members"][0]["stderr"]["text"] =
+            json!("\\u{1b}[2J\\u{9b}0merror");
+        validate_output(&response).unwrap();
         assert_eq!(
             response["replicaOutput"][0]["members"][0]["stderr"]["text"],
             "\\u{1b}[2J\\u{9b}0merror"
@@ -338,7 +350,7 @@ mod tests {
             response["replicaOutput"][0]["members"][0]["stderr"]["truncated"],
             true
         );
-        assert_eq!(response["replicaOutput"][1]["state"], "host_unreachable");
+        assert_eq!(response["replicaOutput"][1]["state"], "output_busy");
     }
 
     #[test]

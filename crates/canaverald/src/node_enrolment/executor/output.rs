@@ -29,16 +29,33 @@ mod live {
             &self,
             work: PermanentWork,
             execution: Execution,
-        ) {
+        ) -> bool {
             let slot = slot(work);
             let mut active = self.active.lock().expect("active output");
             if active.len() < RETAINED_SLOTS || active.contains_key(&slot) {
                 active.insert(slot, execution);
+                true
+            } else {
+                false
             }
         }
 
-        pub(in crate::node_enrolment::executor) fn stop(&self, execution: Execution) {
-            let members = self.reader.snapshot(execution);
+        pub(in crate::node_enrolment::executor) fn stop(
+            &self,
+            work: PermanentWork,
+            execution: Execution,
+            retain: bool,
+        ) {
+            let members = self.reader.take(execution);
+            let mut active = self.active.lock().expect("active output");
+            let tracked = active.get(&slot(work)) == Some(&execution);
+            if tracked {
+                active.remove(&slot(work));
+            }
+            drop(active);
+            if !retain || !tracked {
+                return;
+            }
             self.retained
                 .lock()
                 .expect("retained output")
@@ -105,8 +122,7 @@ mod live {
             self.retained
                 .lock()
                 .expect("retained output")
-                .exits
-                .retain(|(slot, _)| !expired.contains(slot));
+                .expire(&expired);
         }
     }
 
@@ -114,6 +130,7 @@ mod live {
         Slot {
             object: work.object,
             generation: work.generation(),
+            reservation_revision: work.permit.reservation_revision.unwrap_or_default(),
             replica: work.replica,
         }
     }
@@ -150,6 +167,10 @@ impl Retained {
         }
     }
 
+    fn expire(&mut self, expired: &[Slot]) {
+        self.exits.retain(|(slot, _)| !expired.contains(slot));
+    }
+
     fn read(&self, slot: Slot) -> Option<Tail> {
         self.exits
             .iter()
@@ -162,10 +183,56 @@ impl Retained {
 
 use crate::node_enrolment::output::RETAINED_SLOTS;
 
+#[derive(Default)]
+pub(super) struct Sweep(Option<tokio::time::Instant>);
+
+impl Sweep {
+    pub(super) fn retained(
+        &mut self,
+        now: tokio::time::Instant,
+        list: impl FnOnce() -> Vec<Slot>,
+    ) -> Vec<Slot> {
+        if self.0.is_some_and(|next| now < next) {
+            return Vec::new();
+        }
+        self.0 = Some(now + Duration::from_secs(30));
+        list()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use canaveral_container::StreamTail;
+
+    #[test]
+    fn retained_sweep_runs_once_each_thirty_seconds() {
+        let start = tokio::time::Instant::now();
+        let mut sweep = Sweep::default();
+        let stale = slot(1, 3);
+        let list = || vec![stale];
+        assert_eq!(sweep.retained(start, list), [stale]);
+        assert!(sweep
+            .retained(start + Duration::from_millis(29_999), list)
+            .is_empty());
+        assert_eq!(
+            sweep.retained(start + Duration::from_secs(30), list),
+            [stale]
+        );
+        assert!(sweep
+            .retained(start + Duration::from_secs(59), list)
+            .is_empty());
+        assert_eq!(
+            sweep.retained(start + Duration::from_secs(60), list),
+            [stale]
+        );
+        let mut retained = Retained::default();
+        let other = slot(1, 4);
+        retained.exits.extend([(stale, vec![]), (other, vec![])]);
+        retained.expire(&[stale]);
+        assert!(retained.read(stale).is_none());
+        assert!(retained.read(other).is_some());
+    }
 
     fn slot(project: u128, id: u128) -> Slot {
         Slot {
@@ -180,6 +247,7 @@ mod tests {
                 id: Uuid::from_u128(id),
             },
             generation: 1,
+            reservation_revision: 1,
             replica: 0,
         }
     }
@@ -218,6 +286,12 @@ mod tests {
         assert!(retained
             .read(Slot {
                 replica: 1,
+                ..correct
+            })
+            .is_none());
+        assert!(retained
+            .read(Slot {
+                reservation_revision: 2,
                 ..correct
             })
             .is_none());

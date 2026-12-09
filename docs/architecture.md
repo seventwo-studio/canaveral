@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D44 and cited where it is used.
+  as D1 to D42 and D44 and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Default**: a recommendation of this document, adopted as the working
@@ -1011,7 +1011,7 @@ O15 became D24 to D32, and the rest became A1 to A11 as listed above.
 Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
 the first interview, D24 to D32 from the second, which settled the four
 decisions that blocked the cluster phase, and D33 from the third. The owner
-settled D34, D35, D36 and D37 on 6 December 2026 and D38 to D44 on
+settled D34, D35, D36 and D37 on 6 December 2026 and D38 to D42 and D44 on
 9 December 2026. Quoted text is the owner's own wording where
 it differed from the offered options.
 

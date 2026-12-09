@@ -5,11 +5,20 @@ use canaveral_domain::{
     MAX_SERVICE_REPLICAS,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Mutex, time::Duration};
-use tokio::sync::{oneshot, Notify, Semaphore};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Mutex,
+    time::Duration,
+};
+use tokio::{
+    sync::{oneshot, Notify, Semaphore},
+    time::Instant,
+};
 
 pub const FRAME_BYTES: usize = 512 * 1024;
 pub const POLL_WAIT: Duration = Duration::from_secs(3);
+const PER_HOST: usize = 4;
+const MAX_BUSY_HOSTS: usize = 512;
 const READ_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -17,6 +26,7 @@ const READ_WAIT: Duration = Duration::from_secs(5);
 pub struct Slot {
     pub object: Object,
     pub generation: Version,
+    pub reservation_revision: Version,
     pub replica: u16,
 }
 
@@ -30,6 +40,7 @@ impl Slot {
             }
         ) && !self.object.id.is_nil()
             && self.generation != 0
+            && self.reservation_revision != 0
             && self.replica < MAX_SERVICE_REPLICAS
     }
 }
@@ -55,6 +66,7 @@ pub enum Tail {
     Exited { members: Vec<MemberOutput> },
     TailGone,
     HostUnreachable,
+    OutputBusy,
 }
 
 impl Tail {
@@ -62,7 +74,7 @@ impl Tail {
         let members = match self {
             Self::Running { members } | Self::Exited { members } => members,
             Self::TailGone => return true,
-            Self::HostUnreachable => return false,
+            Self::HostUnreachable | Self::OutputBusy => return false,
         };
         !members.is_empty()
             && members.len() <= MAX_SERVICE_CONTAINERS
@@ -84,11 +96,24 @@ impl Tail {
 
 pub struct Job {
     pub reads: Vec<Read>,
-    pub answer: oneshot::Sender<Vec<Tail>>,
+    pub answer: oneshot::Sender<Result<Vec<Tail>, RelayFailure>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayFailure {
+    Unreachable,
+    Busy,
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: BTreeMap<NodeActor, VecDeque<Job>>,
+    busy: BTreeMap<NodeActor, Instant>,
+    overload_until: Option<Instant>,
 }
 
 pub struct Relay {
-    pending: Mutex<BTreeMap<NodeActor, Job>>,
+    queue: Mutex<Queue>,
     wake: Notify,
     pub admission: Semaphore,
     pub polls: Semaphore,
@@ -97,7 +122,7 @@ pub struct Relay {
 impl Default for Relay {
     fn default() -> Self {
         Self {
-            pending: Mutex::default(),
+            queue: Mutex::default(),
             wake: Notify::new(),
             admission: Semaphore::new(4),
             polls: Semaphore::new(64),
@@ -114,34 +139,64 @@ impl Drop for Pending<'_> {
     fn drop(&mut self) {
         // Remove a canceled request. A later API request may already have
         // replaced it after the host picked it up.
-        let mut pending = self.relay.pending.lock().expect("output relay");
-        if pending
-            .get(&self.node)
-            .is_some_and(|job| job.answer.is_closed())
-        {
-            pending.remove(&self.node);
+        let mut queue = self.relay.queue.lock().expect("output relay");
+        if let Some(jobs) = queue.pending.get_mut(&self.node) {
+            jobs.retain(|job| !job.answer.is_closed());
+            if jobs.is_empty() {
+                queue.pending.remove(&self.node);
+            }
         }
     }
 }
 
 impl Relay {
-    pub async fn read(&self, node: NodeActor, reads: Vec<Read>) -> Option<Vec<Tail>> {
-        if reads.is_empty() || reads.len() > usize::from(MAX_SERVICE_REPLICAS) {
-            return None;
+    pub fn mark_busy(&self, node: NodeActor, duration: Duration) {
+        let now = Instant::now();
+        let mut queue = self.queue.lock().expect("output relay");
+        queue.busy.retain(|_, deadline| *deadline > now);
+        if queue.busy.len() < MAX_BUSY_HOSTS || queue.busy.contains_key(&node) {
+            queue.busy.insert(node, now + duration);
+        } else {
+            queue.overload_until = Some(now + duration);
         }
-        let pending = Pending { relay: self, node };
+        if let Some(jobs) = queue.pending.remove(&node) {
+            for job in jobs {
+                let _ = job.answer.send(Err(RelayFailure::Busy));
+            }
+        }
+    }
+
+    pub async fn read(&self, node: NodeActor, reads: Vec<Read>) -> Result<Vec<Tail>, RelayFailure> {
+        if reads.is_empty() || reads.len() > usize::from(MAX_SERVICE_REPLICAS) {
+            return Err(RelayFailure::Unreachable);
+        }
+        let _pending = Pending { relay: self, node };
         let (answer, receiver) = oneshot::channel();
         {
-            let mut queue = self.pending.lock().expect("output relay");
-            if queue.get(&node).is_some_and(|job| !job.answer.is_closed()) {
-                return None;
+            let mut queue = self.queue.lock().expect("output relay");
+            if queue
+                .overload_until
+                .is_some_and(|deadline| deadline > Instant::now())
+                || queue
+                    .busy
+                    .get(&node)
+                    .is_some_and(|deadline| *deadline > Instant::now())
+            {
+                return Err(RelayFailure::Busy);
             }
-            queue.insert(node, Job { reads, answer });
+            let jobs = queue.pending.entry(node).or_default();
+            jobs.retain(|job| !job.answer.is_closed());
+            if jobs.len() == PER_HOST {
+                return Err(RelayFailure::Busy);
+            }
+            jobs.push_back(Job { reads, answer });
         }
         self.wake.notify_waiters();
-        let result = tokio::time::timeout(READ_WAIT, receiver).await.ok()?.ok();
-        drop(pending);
-        result
+        tokio::time::timeout(READ_WAIT, receiver)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(Err(RelayFailure::Unreachable))
     }
 
     pub async fn take(&self, node: NodeActor) -> Option<Job> {
@@ -151,7 +206,14 @@ impl Relay {
                 let wake = self.wake.notified();
                 tokio::pin!(wake);
                 wake.as_mut().enable();
-                let job = self.pending.lock().expect("output relay").remove(&node);
+                let job = {
+                    let mut queue = self.queue.lock().expect("output relay");
+                    queue.busy.remove(&node);
+                    queue.pending.get_mut(&node).and_then(|jobs| {
+                        jobs.retain(|job| !job.answer.is_closed());
+                        jobs.pop_front()
+                    })
+                };
                 if let Some(job) = job.filter(|job| !job.answer.is_closed()) {
                     return job;
                 }
@@ -180,7 +242,22 @@ mod tests {
             incarnation: 1,
             ..node
         };
-        let slot = Slot {
+        let slot = fixture_slot();
+        let reads = vec![Read {
+            slot,
+            prefer_exit: true,
+        }];
+        let (output, ()) = tokio::join!(relay.read(node, reads), async {
+            assert!(relay.take(stale).await.is_none());
+            let job = relay.take(node).await.unwrap();
+            assert_eq!(job.reads[0].slot, slot);
+            job.answer.send(Ok(vec![Tail::TailGone])).ok().unwrap();
+        });
+        assert!(matches!(output.unwrap().as_slice(), [Tail::TailGone]));
+    }
+
+    fn fixture_slot() -> Slot {
+        Slot {
             object: Object {
                 id: Uuid::from_u128(2),
                 collection: Collection::Permanent {
@@ -192,18 +269,56 @@ mod tests {
                 },
             },
             generation: 1,
+            reservation_revision: 1,
             replica: 0,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_host_reads_wait_fifo_and_report_busy_at_the_bound() {
+        use futures_util::poll;
+        let relay = Relay::default();
+        let host = NodeActor {
+            node_id: Uuid::from_u128(1),
+            incarnation: 2,
         };
-        let reads = vec![Read {
-            slot,
-            prefer_exit: true,
-        }];
-        let (output, ()) = tokio::join!(relay.read(node, reads), async {
-            assert!(relay.take(stale).await.is_none());
-            let job = relay.take(node).await.unwrap();
-            assert_eq!(job.reads[0].slot, slot);
-            job.answer.send(vec![Tail::TailGone]).ok().unwrap();
-        });
-        assert!(matches!(output.unwrap().as_slice(), [Tail::TailGone]));
+        let request = |replica| {
+            vec![Read {
+                slot: Slot {
+                    replica,
+                    ..fixture_slot()
+                },
+                prefer_exit: true,
+            }]
+        };
+        let mut reads: Vec<_> = (0..PER_HOST as u16)
+            .map(|replica| Box::pin(relay.read(host, request(replica))))
+            .collect();
+        for read in &mut reads {
+            assert!(poll!(read.as_mut()).is_pending());
+        }
+        assert!(matches!(
+            relay.read(host, request(5)).await,
+            Err(RelayFailure::Busy)
+        ));
+        for (index, read) in reads.into_iter().enumerate() {
+            let job = relay.take(host).await.unwrap();
+            assert_eq!(job.reads[0].slot.replica, index as u16);
+            job.answer.send(Ok(vec![Tail::TailGone])).ok().unwrap();
+            assert!(matches!(read.await.unwrap().as_slice(), [Tail::TailGone]));
+        }
+        let mut pending = Box::pin(relay.read(host, request(0)));
+        assert!(poll!(pending.as_mut()).is_pending());
+        relay.mark_busy(host, Duration::from_secs(5));
+        assert!(matches!(pending.await, Err(RelayFailure::Busy)));
+        assert!(matches!(
+            relay.read(host, request(0)).await,
+            Err(RelayFailure::Busy)
+        ));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(matches!(
+            relay.read(host, request(0)).await,
+            Err(RelayFailure::Unreachable)
+        ));
     }
 }

@@ -31,6 +31,8 @@ static void timeout(int fd) {
 }
 
 static int serve(void) {
+    const char ready[] = "fixture: running output\n";
+    if (!write_all(STDOUT_FILENO, ready, sizeof ready - 1)) return 5;
     for (;;) {
         int server = socket(AF_INET, SOCK_STREAM, 0);
         if (server < 0) return 1;

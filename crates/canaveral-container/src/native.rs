@@ -104,6 +104,7 @@ struct Native {
     executor: tokio::runtime::Runtime,
     exit_watches: Mutex<BTreeMap<String, rpc::ExitWatch>>,
     output: Arc<OnceLock<output::Collector>>,
+    capture_unavailable: fn(crate::Execution),
 }
 
 /// What the controller and its image preparer share: the verified engine
@@ -132,13 +133,14 @@ impl Runtime {
         config: ContainerdConfig,
         floors: &AuthorityFloors,
     ) -> Result<Self, Error> {
-        Self::open_with_output(path, config, floors).map(|(runtime, _)| runtime)
+        Self::open_with_output(path, config, floors, |_| {}).map(|(runtime, _)| runtime)
     }
 
     pub fn open_with_output(
         path: &Path,
         config: ContainerdConfig,
         floors: &AuthorityFloors,
+        capture_unavailable: fn(crate::Execution),
     ) -> Result<(Self, OutputReader), Error> {
         let uid = rustix::process::geteuid().as_raw();
         verify_socket(&config.socket, uid)?;
@@ -164,6 +166,7 @@ impl Runtime {
             executor,
             exit_watches: Mutex::new(BTreeMap::new()),
             output: Arc::clone(&output),
+            capture_unavailable,
         };
         native.executor.block_on(native.check_version())?;
         native.cgroups.configure()?;
@@ -1306,7 +1309,10 @@ impl Native {
             .output
             .get()
             .and_then(|output| output.open_member(target.execution, member, id))
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                (self.capture_unavailable)(target.execution);
+                Default::default()
+            });
         required(
             self.rpc::<w::Empty>(
                 org,

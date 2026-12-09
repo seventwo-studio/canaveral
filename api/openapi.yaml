@@ -4526,7 +4526,7 @@ components:
           required: [replica, state]
           properties:
             replica: {type: integer, minimum: 0, maximum: 31}
-            state: {enum: [tail_gone, host_unreachable]}
+            state: {enum: [tail_gone, host_unreachable, output_busy]}
     ServiceMemberOutput:
       type: object
       additionalProperties: false

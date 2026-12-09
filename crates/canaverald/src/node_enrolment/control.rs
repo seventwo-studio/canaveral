@@ -1103,12 +1103,19 @@ async fn connection(
         let chain = peer.as_deref().ok_or_else(crypto_error)?;
         let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
         let (accepted, _) = captured.authenticate(leaf)?;
-        Admission::node_request(&limits.output, accepted.node_id)?;
-        let _poll = services
-            .output
-            .polls
-            .try_acquire()
-            .map_err(|_| crypto_error())?;
+        let poll = services.output.polls.try_acquire();
+        if Admission::node_request(&limits.output, accepted.node_id).is_err() || poll.is_err() {
+            services.output.mark_busy(accepted.actor(), MIN_HEARTBEAT);
+            return write_frame(
+                &mut stream,
+                &Reply::Rejected {
+                    code: ErrorCode::RateLimited,
+                },
+                REPLY_LIMIT,
+            )
+            .await;
+        }
+        let _poll = poll.expect("poll admitted");
         let current = cluster_for(store, replicated).await?;
         let (subject, _) = current.authenticate(leaf)?;
         current

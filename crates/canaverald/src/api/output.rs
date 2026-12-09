@@ -1,5 +1,5 @@
 use super::*;
-use crate::container_output::{Read, Relay, ReplicaOutput, Slot, Tail};
+use crate::container_output::{Read, Relay, RelayFailure, ReplicaOutput, Slot, Tail};
 use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
@@ -30,8 +30,15 @@ pub(super) async fn get<S: Store>(
     let mut tails = unavailable(&service);
     // Keep an admission slot until the JSON response has been constructed.
     let permit = relay.and_then(|relay| relay.admission.try_acquire().ok());
+    if relay.is_some() && permit.is_none() {
+        for entry in &mut tails {
+            if matches!(entry.tail, Tail::HostUnreachable) {
+                entry.tail = Tail::OutputBusy;
+            }
+        }
+    }
     if let (Some(relay), Some(_)) = (relay, &permit) {
-        let fetched = tokio::time::timeout(
+        let (fetched, routes) = tokio::time::timeout(
             std::time::Duration::from_secs(6),
             fetch(
                 state,
@@ -42,7 +49,7 @@ pub(super) async fn get<S: Store>(
             ),
         )
         .await
-        .unwrap_or_else(|_| unavailable(&service));
+        .unwrap_or_else(|_| (unavailable(&service), BTreeMap::new()));
         if fetched
             .iter()
             .any(|entry| matches!(entry.tail, Tail::Running { .. } | Tail::Exited { .. }))
@@ -53,6 +60,7 @@ pub(super) async fn get<S: Store>(
             tails = if latest.state == service.state
                 && latest.generation == service.generation
                 && latest.replica_steps == service.replica_steps
+                && placement_routes(state, object, &latest).await == routes
             {
                 fetched
             } else {
@@ -105,38 +113,37 @@ fn unavailable(service: &PermanentResource) -> Vec<ReplicaOutput> {
         .collect()
 }
 
-async fn fetch<S: Store>(
+type Routes = BTreeMap<u16, (NodeActor, Slot)>;
+
+async fn placement_routes<S: Store>(
     state: &State<S>,
-    relay: &Relay,
     object: Object,
     service: &PermanentResource,
-    prefer_exit: bool,
-) -> Vec<ReplicaOutput> {
-    let mut outputs = unavailable(service);
+) -> Routes {
     if service
         .replica_steps
         .iter()
         .all(|step| !matches!(step.remote_placement, RemotePlacementStep::Placed { .. }))
     {
-        return outputs;
+        return BTreeMap::new();
     }
     let Some(node_id) = state.diagnostics.as_ref().map(|d| d.node_id) else {
-        return outputs;
+        return BTreeMap::new();
     };
     let Ok(local) = state
         .read(Actor::Internal, QueryKind::LocalNode { node_id })
         .await
     else {
-        return outputs;
+        return BTreeMap::new();
     };
     let View::Resource(Resource::Node(local)) = local.value else {
-        return outputs;
+        return BTreeMap::new();
     };
     let control = Actor::Node(NodeActor {
         node_id,
         incarnation: local.cluster.incarnation,
     });
-    let mut requests = BTreeMap::<NodeActor, Vec<Read>>::new();
+    let mut routes = BTreeMap::new();
     for step in &service.replica_steps {
         let RemotePlacementStep::Placed { node_id } = step.remote_placement else {
             continue;
@@ -162,22 +169,50 @@ async fn fetch<S: Store>(
         else {
             continue;
         };
-        requests.entry(held.node).or_default().push(Read {
-            slot: Slot {
-                object,
-                generation: service.generation,
-                replica: step.replica,
-            },
-            prefer_exit,
-        });
+        let Some(reservation_revision) = view.reservation_revision else {
+            continue;
+        };
+        routes.insert(
+            step.replica,
+            (
+                held.node,
+                Slot {
+                    object,
+                    generation: service.generation,
+                    replica: step.replica,
+                    reservation_revision,
+                },
+            ),
+        );
+    }
+    routes
+}
+
+async fn fetch<S: Store>(
+    state: &State<S>,
+    relay: &Relay,
+    object: Object,
+    service: &PermanentResource,
+    prefer_exit: bool,
+) -> (Vec<ReplicaOutput>, Routes) {
+    let mut outputs = unavailable(service);
+    let routes = placement_routes(state, object, service).await;
+    let mut requests = BTreeMap::<NodeActor, Vec<Read>>::new();
+    for &(node, slot) in routes.values() {
+        requests
+            .entry(node)
+            .or_default()
+            .push(Read { slot, prefer_exit });
     }
     let gathered =
         futures_util::future::join_all(requests.into_iter().map(|(node, reads)| async move {
             let replicas: Vec<_> = reads.iter().map(|read| read.slot.replica).collect();
-            relay
-                .read(node, reads)
-                .await
-                .map(|tails| replicas.into_iter().zip(tails))
+            let tails = match relay.read(node, reads).await {
+                Ok(tails) => tails,
+                Err(RelayFailure::Busy) => replicas.iter().map(|_| Tail::OutputBusy).collect(),
+                Err(RelayFailure::Unreachable) => return None,
+            };
+            Some(replicas.into_iter().zip(tails))
         }))
         .await;
     for (replica, tail) in gathered.into_iter().flatten().flatten() {
@@ -185,7 +220,7 @@ async fn fetch<S: Store>(
             output.tail = tail;
         }
     }
-    outputs
+    (outputs, routes)
 }
 
 #[cfg(test)]
@@ -260,11 +295,20 @@ mod tests {
         controller: NodeActor,
         host: NodeActor,
         revoked: std::sync::atomic::AtomicBool,
+        changed: AtomicUsize,
     }
 
     impl Store for PlacedService {
         async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
-            let resource = || Resource::Permanent(Box::new(self.service.clone()));
+            let change = self.changed.load(Ordering::Relaxed);
+            let mut service = self.service.clone();
+            if change == 1 {
+                service.generation += 1;
+            }
+            if change == 2 {
+                service.replica_steps[0].remote_placement = RemotePlacementStep::Pending;
+            }
+            let resource = || Resource::Permanent(Box::new(service.clone()));
             let value = match query.kind {
                 QueryKind::Get(Subject::Object(object)) => {
                     assert_eq!((query.actor, object), (self.reader, self.object));
@@ -300,16 +344,16 @@ mod tests {
                         (Actor::Node(self.controller), self.object, 0)
                     );
                     View::PermanentExecution(Box::new(PermanentExecution {
-                        resource: self.service.clone(),
+                        resource: service.clone(),
                         permit: None,
                         runnable: false,
                         reservation: Some(PermanentReservation {
                             object,
                             replica,
-                            generation: self.service.generation,
+                            generation: service.generation,
                             node: self.host,
                         }),
-                        reservation_revision: Some(1),
+                        reservation_revision: Some(if change == 3 { 2 } else { 1 }),
                         protection: PermanentProtection::Local,
                         runs: Vec::new(),
                         restart_blocked: true,
@@ -369,6 +413,7 @@ mod tests {
             controller,
             host,
             revoked: false.into(),
+            changed: AtomicUsize::default(),
             service: PermanentResource {
                 id: object.id,
                 project,
@@ -420,7 +465,9 @@ mod tests {
         )
         .await
         .unwrap();
-        for revoke in [false, true] {
+        for (revoke, change) in [(false, 0), (true, 0), (false, 1), (false, 2), (false, 3)] {
+            store.changed.store(0, Ordering::Relaxed);
+            store.revoked.store(false, Ordering::Relaxed);
             let (response, ()) =
                 tokio::join!(get(&state, reader, object, Some("output=running")), async {
                     let job = relay.take(host).await.expect("routed host read");
@@ -430,12 +477,14 @@ mod tests {
                         Slot {
                             object,
                             replica: 0,
+                            reservation_revision: 1,
                             generation: 1
                         }
                     );
                     store.revoked.store(revoke, Ordering::Relaxed);
+                    store.changed.store(change, Ordering::Relaxed);
                     job.answer
-                        .send(vec![Tail::Running {
+                        .send(Ok(vec![Tail::Running {
                             members: vec![canaveral_container::MemberOutput {
                                 member: "web".into(),
                                 stdout: canaveral_container::StreamTail {
@@ -447,7 +496,7 @@ mod tests {
                                     truncated: false,
                                 },
                             }],
-                        }])
+                        }]))
                         .ok()
                         .unwrap();
                 });
@@ -457,6 +506,18 @@ mod tests {
                 let response = response.unwrap();
                 let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
                 let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if change != 0 {
+                    assert_eq!(
+                        value["replicaOutput"][0]["state"],
+                        if change == 2 {
+                            "tail_gone"
+                        } else {
+                            "host_unreachable"
+                        }
+                    );
+                    assert!(value["replicaOutput"][0].get("members").is_none());
+                    continue;
+                }
                 assert_eq!(value["replicaOutput"][0]["state"], "running");
                 assert_eq!(
                     value["replicaOutput"][0]["members"][0]["stderr"]["text"],
@@ -465,6 +526,7 @@ mod tests {
             }
         }
         store.revoked.store(false, Ordering::Relaxed);
+        store.changed.store(0, Ordering::Relaxed);
         let response = get(&state, reader, object, None).await.unwrap();
         let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -475,5 +537,12 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["replicaOutput"][0]["state"], "host_unreachable");
+        let _admission = relay.admission.acquire_many(4).await.unwrap();
+        let response = get(&state, reader, object, Some("output=last_exit"))
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["replicaOutput"][0]["state"], "output_busy");
     }
 }

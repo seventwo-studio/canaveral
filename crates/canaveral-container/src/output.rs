@@ -16,6 +16,40 @@ impl StreamTail {
         self.text.len() <= STREAM_TAIL_BYTES
     }
 
+    pub fn is_escaped(&self) -> bool {
+        if !self.within_limit() {
+            return false;
+        }
+        let mut chars = self.text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                let Some(rest) = chars.as_str().strip_prefix("u{") else {
+                    return false;
+                };
+                let Some((hex, after)) = rest.split_once('}') else {
+                    return false;
+                };
+                let Some(value) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) else {
+                    return false;
+                };
+                if !terminal_control(value)
+                    || !value
+                        .escape_unicode()
+                        .skip(3)
+                        .take(hex.len())
+                        .eq(hex.chars())
+                    || value.escape_unicode().len() != hex.len() + 4
+                {
+                    return false;
+                }
+                chars = after.chars();
+            } else if terminal_control(ch) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Keep terminal controls and invisible Unicode formatting characters
     /// out of text rendered by an operator client.
     pub fn escape_controls(&mut self) {
@@ -47,8 +81,13 @@ impl StreamTail {
 }
 
 fn terminal_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    ch == '\\'
+        || ch.is_control()
+        || matches!(ch,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -86,6 +125,11 @@ mod ring {
             self.truncated |= input_drop != 0 || stored_drop != 0;
             self.bytes.drain(..stored_drop);
             self.bytes.extend(input);
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn mark_truncated(&mut self) {
+            self.truncated = true;
         }
 
         pub(crate) fn snapshot(&self) -> StreamTail {
@@ -170,4 +214,48 @@ fn terminal_output_escapes_control_characters() {
     };
     tail.escape_controls();
     assert_eq!(tail.text, "\\u{1b}[2J\\u{9b}0m\\u{d}\\u{a}\\u{202e}hello");
+}
+
+#[cfg(test)]
+#[test]
+fn invisible_and_literal_escapes_are_unambiguous_and_bounded() {
+    let hidden = [
+        '\u{e0000}',
+        '\u{e007f}',
+        '\u{ad}',
+        '\u{180e}',
+        '\u{fff9}',
+        '\u{fffb}',
+        '\u{34f}',
+        '\u{180f}',
+        '\u{fe0f}',
+        '\u{e01ef}',
+    ];
+    for ch in hidden {
+        let mut tail = StreamTail {
+            text: ch.to_string(),
+            truncated: false,
+        };
+        assert!(!tail.is_escaped());
+        tail.escape_controls();
+        assert_eq!(tail.text, ch.escape_unicode().to_string());
+        assert!(tail.is_escaped());
+    }
+    let mut tail = StreamTail {
+        text: "a".repeat(STREAM_TAIL_BYTES - 2) + "\x1b\\",
+        truncated: false,
+    };
+    assert!(tail.within_limit());
+    tail.escape_controls();
+    assert!(tail.truncated && tail.is_escaped());
+    assert_eq!(
+        tail.text,
+        "a".repeat(STREAM_TAIL_BYTES - 12) + "\\u{1b}\\u{5c}"
+    );
+    let mut literal = StreamTail {
+        text: "\\u{1b}".into(),
+        truncated: false,
+    };
+    literal.escape_controls();
+    assert_eq!(literal.text, "\\u{5c}u{1b}");
 }
