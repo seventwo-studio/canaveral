@@ -105,6 +105,9 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         BeginHostnameOrder { route, .. } => {
             return permanent::internal_path(route, "hostname-begin-order")
         }
+        UpdateHostnameOrder { route, .. } => {
+            return permanent::internal_path(route, "hostname-update-order")
+        }
         FinishHostnameOrder { route, .. } => {
             return permanent::internal_path(route, "hostname-finish-order")
         }
@@ -459,6 +462,7 @@ pub(super) fn prepare(
         | Mutation::AuthorizeHostnameServing { .. }
         | Mutation::ObserveHostnameNode { .. }
         | Mutation::BeginHostnameOrder { .. }
+        | Mutation::UpdateHostnameOrder { .. }
         | Mutation::FinishHostnameOrder { .. } => hostname::prepare(reader, identity, command),
         Mutation::IssueIngressProjection { .. }
         | Mutation::SetIngressLimits { .. }

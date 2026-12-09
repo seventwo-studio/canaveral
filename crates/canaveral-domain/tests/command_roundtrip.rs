@@ -136,6 +136,18 @@ fn samples() -> Golden {
     let listener_address = "192.0.2.1".parse().unwrap();
     let mutations = [
         (
+            Actor::Internal,
+            Mutation::UpdateHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+                expected_revision: 2,
+                update: HostnameOrderUpdate::PublishChallenge {
+                    authority_order: "https://example.com/orders/1".into(),
+                },
+            },
+        ),
+        (
             session,
             Mutation::SetIngressLimits {
                 limits: IngressLimits::default(),

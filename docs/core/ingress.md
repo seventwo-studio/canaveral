@@ -243,3 +243,18 @@ control confirms fencing and the last grant expires. An unresolved certificate
 order also keeps the claim held. A claim that never received a serving grant
 and has no unresolved order can release in the withdrawal commit. A different
 project must complete a fresh DNS lookup after release to acquire the name.
+
+### Certificate order lifecycle
+
+A certificate attempt consumes a new matching DNS proof and one slot in each
+rolling-day order budget. The control leader records intent before creating
+or finalising an authority order. An interrupted creation stays held until its
+outcome is known. A finalisation with a lost reply is resumed by reading the
+known order at the certificate authority.
+
+The order progresses from fresh proof to challenge publication,
+acknowledgement, finalisation and certificate storage. The challenge must be
+acknowledged within 60 committed seconds. Confirmed failures record a reason
+and retry after five committed minutes. Renewal becomes due at two-thirds
+of the certificate lifetime. A failed renewal retains the prior certificate
+until its expiry.

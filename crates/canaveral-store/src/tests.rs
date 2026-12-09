@@ -3624,11 +3624,20 @@ async fn hostname_records_survive_snapshot_install() {
             return;
         }
         let project = route.collection.project().unwrap();
+        let Some(Record::HostnameClaim(claim)) = source
+            .database
+            .snapshot(move |rows| rows.get(&RecordKey::HostnameClaim(route)))
+            .await
+            .unwrap()
+        else {
+            panic!("expected hostname claim before snapshot")
+        };
         assert_snapshot_restores(
             &source,
             [
                 RecordKey::HostnameClaim(route),
                 RecordKey::HostnameOwner("app.example.com".into()),
+                RecordKey::HostnameOrder(route, claim.generation),
                 RecordKey::NodeHostnames(canaveral_domain::NodeActor {
                     node_id: id,
                     incarnation: 1,

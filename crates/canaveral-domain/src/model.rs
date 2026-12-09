@@ -535,6 +535,13 @@ pub enum Mutation {
         generation: Version,
         attempt_id: Uuid,
     },
+    UpdateHostnameOrder {
+        route: Object,
+        generation: Version,
+        attempt_id: Uuid,
+        expected_revision: Version,
+        update: crate::HostnameOrderUpdate,
+    },
     FinishHostnameOrder {
         route: Object,
         generation: Version,
@@ -1138,6 +1145,8 @@ errors! {
     HostnameConnectionLimit => ("hostname_connection_limit", 409, "Hostname connection limit exceeds the project or node connection limit"),
     HostnameProjectOrderLimit => ("hostname_project_order_limit", 409, "Project hostname order limit reached"),
     HostnameInstallationOrderLimit => ("hostname_installation_order_limit", 409, "Installation hostname order limit reached"),
+    HostnameOrderNotDue => ("hostname_order_not_due", 409, "Hostname certificate order is not due"),
+    HostnameOrderTransition => ("hostname_order_transition", 409, "Hostname certificate order cannot apply this transition"),
     HostnameOrderPending => ("hostname_order_pending", 409, "A hostname order attempt is unresolved"),
     SharedWebListenerRequired => ("shared_web_listener_required", 409, "The node needs a shared HTTPS listener reservation"),
     SharedWebListenerInUse => ("shared_web_listener_in_use", 409, "The shared web listener reservation is in use"),

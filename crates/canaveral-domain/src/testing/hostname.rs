@@ -541,6 +541,30 @@ pub async fn hostname_conformance(
         proposed(Actor::Internal, 748, order(route_a, generation, 1)).await,
         Applied::Empty
     );
+    assert!(read(
+        store,
+        at,
+        owner_a,
+        QueryKind::Hostname(HostnameQuery::Order { route: route_a })
+    )
+    .await
+    .is_err());
+    let View::HostnameOrder {
+        order: current_order,
+        ..
+    } = read(
+        store,
+        at,
+        Actor::Internal,
+        QueryKind::Hostname(HostnameQuery::Order { route: route_a }),
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("expected internal order view");
+    };
+    assert_eq!(current_order.unwrap().state, HostnameOrderState::ProofFresh);
     assert_eq!(
         proposed(Actor::Internal, 749, order(route_a, generation, 2)).await,
         rejected(ErrorCode::HostnameOrderPending)

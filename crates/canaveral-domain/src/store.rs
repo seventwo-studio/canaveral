@@ -245,6 +245,11 @@ pub enum View {
     HostnameLimits(crate::HostnameLimits),
     HostnameStatus(Box<crate::HostnameStatus>),
     HostnameVerificationReplay,
+    HostnameOrder {
+        claim: Box<crate::HostnameClaim>,
+        order: Option<Box<crate::HostnameOrder>>,
+        certificate: Option<crate::HostnameCertificate>,
+    },
     HostnameChallenge {
         status: Box<crate::HostnameStatus>,
         cooling_down: bool,

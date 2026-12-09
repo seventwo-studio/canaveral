@@ -1642,6 +1642,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::AuthorizeHostnameServing { .. }
         | Mutation::ObserveHostnameNode { .. }
         | Mutation::BeginHostnameOrder { .. }
+        | Mutation::UpdateHostnameOrder { .. }
         | Mutation::FinishHostnameOrder { .. }
         | Mutation::IssueIngressProjection { .. }
         | Mutation::SetIngressLimits { .. }

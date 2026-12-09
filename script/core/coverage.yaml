@@ -27,6 +27,7 @@ coverage:
       - command:AuthorizeHostnameServing
       - command:ObserveHostnameNode
       - command:BeginHostnameOrder
+      - command:UpdateHostnameOrder
       - command:FinishHostnameOrder
       - state:HostnameState.pending
       - state:HostnameState.verified
@@ -44,6 +45,8 @@ coverage:
       - error:hostname_project_order_limit
       - error:hostname_installation_order_limit
       - error:hostname_order_pending
+      - error:hostname_order_not_due
+      - error:hostname_order_transition
       - error:shared_web_listener_required
       - error:shared_web_listener_in_use
     checks:
@@ -54,6 +57,8 @@ coverage:
           - canaveral_domain::apply::hostname::tests::hostname_order_window_expires_at_exactly_one_day
           - canaveral_domain::apply::hostname::tests::hostname_proof_requires_an_active_control_verifier
           - canaveral_domain::apply::hostname::tests::pruning_a_release_preserves_a_newer_hostname_epoch
+          - canaveral_domain::apply::hostname::order::tests::order_preserves_dispatch_intent_and_certificate_across_renewal_failure
+          - canaveral_domain::apply::hostname::order::tests::order_enforces_challenge_deadline_and_abandons_only_resolved_work
           - canaveral_domain::apply::hostname::tests::hostname_becomes_active_after_every_selected_node_acknowledges
           - canaveral_store::tests::hostname_records_survive_snapshot_install
   - capabilities:

@@ -206,6 +206,10 @@ pub enum HostnameQuery {
     Status {
         route: Object,
     },
+    /// Internal progress view for resuming a committed certificate order.
+    Order {
+        route: Object,
+    },
     /// Control-side preflight for an authorized DNS lookup.
     Verification {
         route: Object,

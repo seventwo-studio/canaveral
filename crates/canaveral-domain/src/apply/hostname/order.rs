@@ -1,0 +1,461 @@
+use super::*;
+
+fn key(claim: &HostnameClaim) -> RecordKey {
+    RecordKey::HostnameOrder(claim.route, claim.generation)
+}
+
+fn certificate_key(claim: &HostnameClaim) -> RecordKey {
+    RecordKey::HostnameCertificate(claim.route, claim.generation)
+}
+
+fn order(reader: &impl Reader, claim: &HostnameClaim) -> StorageResult<Option<HostnameOrder>> {
+    match reader.get(&key(claim))? {
+        None => Ok(None),
+        Some(Record::HostnameOrder(order)) => Ok(Some(*order)),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn certificate(
+    reader: &impl Reader,
+    claim: &HostnameClaim,
+) -> StorageResult<Option<HostnameCertificate>> {
+    match reader.get(&certificate_key(claim))? {
+        None => Ok(None),
+        Some(Record::HostnameCertificate(certificate)) => Ok(Some(certificate)),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+pub(super) fn view(reader: &impl Reader, claim: HostnameClaim) -> Decision<View> {
+    Ok(View::HostnameOrder {
+        order: order(reader, &claim)?.map(Box::new),
+        certificate: certificate(reader, &claim)?,
+        claim: Box::new(claim),
+    })
+}
+
+pub(super) fn require_due(
+    reader: &impl Reader,
+    claim: &HostnameClaim,
+    at: Timestamp,
+    id: Uuid,
+) -> Decision<()> {
+    if let Some(order) = order(reader, claim)? {
+        if order.attempt_id == id {
+            return Err(ErrorCode::HostnameOrderTransition.into());
+        }
+        if order.retry_at.is_some_and(|retry| at < retry) {
+            return Err(ErrorCode::HostnameOrderNotDue.into());
+        }
+    }
+    if let Some(certificate) = certificate(reader, claim)? {
+        let renew_at = certificate.lifetime.renew_at().ok_or(StoreError::Corrupt)?;
+        if at < renew_at {
+            return Err(ErrorCode::HostnameOrderNotDue.into());
+        }
+    }
+    Ok(())
+}
+
+fn save(plan: &mut Plan, claim: &HostnameClaim, order: HostnameOrder) {
+    plan.put(key(claim), Record::HostnameOrder(Box::new(order)));
+}
+
+pub(super) fn start(plan: &mut Plan, claim: &HostnameClaim, at: Timestamp, id: Uuid) {
+    save(
+        plan,
+        claim,
+        HostnameOrder {
+            attempt_id: id,
+            revision: 1,
+            state: HostnameOrderState::ProofFresh,
+            started_at: at,
+            authority_order: None,
+            challenge_deadline: None,
+            failure: None,
+            retry_at: None,
+        },
+    );
+}
+
+pub(super) fn retire(plan: &mut Plan, claim: &HostnameClaim) {
+    plan.put(key(claim), Record::Pruned);
+    plan.put(certificate_key(claim), Record::Pruned);
+}
+
+fn current(reader: &impl Reader, claim: &HostnameClaim, id: Uuid) -> Decision<HostnameOrder> {
+    if claim.order_attempt != Some(id) {
+        return Err(ErrorCode::IngressClaimStale.into());
+    }
+    let order = order(reader, claim)?.ok_or(StoreError::Corrupt)?;
+    if order.attempt_id != id {
+        return Err(StoreError::Corrupt.into());
+    }
+    Ok(order)
+}
+
+fn resolve_failure(
+    claim: &mut HostnameClaim,
+    order: &mut HostnameOrder,
+    at: Timestamp,
+    reason: HostnameOrderFailure,
+) {
+    order.state = HostnameOrderState::Failed;
+    order.failure = Some(reason);
+    order.retry_at = Some(at.saturating_add(HOSTNAME_ORDER_RETRY_SECONDS));
+    claim.order_attempt = None;
+}
+
+pub(super) fn cancel(
+    reader: &impl Reader,
+    plan: &mut Plan,
+    claim: &mut HostnameClaim,
+    at: Timestamp,
+    id: Uuid,
+) -> Decision<()> {
+    let mut order = current(reader, claim, id)?;
+    if order.state != HostnameOrderState::ProofFresh {
+        return Err(ErrorCode::HostnameOrderTransition.into());
+    }
+    resolve_failure(claim, &mut order, at, HostnameOrderFailure::Cancelled);
+    // No dispatch was authorized. The next fresh proof can start immediately.
+    order.retry_at = Some(at);
+    order.revision += 1;
+    save(plan, claim, order);
+    Ok(())
+}
+
+pub(super) fn update(
+    reader: &impl Reader,
+    plan: &mut Plan,
+    claim: &mut HostnameClaim,
+    at: Timestamp,
+    id: Uuid,
+    expected_revision: Version,
+    update: &HostnameOrderUpdate,
+) -> Decision<()> {
+    use HostnameOrderState::*;
+    use HostnameOrderUpdate::*;
+    let mut order = current(reader, claim, id)?;
+    mutation::expect_version(order.revision, Some(expected_revision))?;
+    match (order.state, update) {
+        (ProofFresh, DispatchCreate) => {
+            fresh(claim, at)?;
+            claim.ordered_proof_revision = claim.proof_revision;
+            order.state = Creating;
+        }
+        (Creating, PublishChallenge { authority_order }) => {
+            if !valid_locator(authority_order) {
+                return Err(ErrorCode::HostnameInvalid.into());
+            }
+            order.authority_order = Some(authority_order.clone());
+            order.challenge_deadline = at.checked_add(HOSTNAME_CHALLENGE_WAIT_SECONDS);
+            order.state = ChallengePublished;
+        }
+        (ChallengePublished, ConfirmChallenge)
+            if claim.state != HostnameState::Withdrawing && !challenge_expired(&order, at) =>
+        {
+            order.state = ChallengeAnswered;
+        }
+        (ChallengeAnswered, DispatchFinalise) => {
+            fresh(claim, at)?;
+            claim.ordered_proof_revision = claim.proof_revision;
+            order.state = Finalising;
+        }
+        (Finalising, ConfirmFinalised) => order.state = Finalised,
+        (Finalised, StoreCertificate { lifetime }) if claim.state != HostnameState::Withdrawing => {
+            if lifetime.renew_at().is_none()
+                || lifetime.not_before > at
+                || lifetime.expires_at <= at
+            {
+                return Err(ErrorCode::HostnameOrderTransition.into());
+            }
+            plan.put(
+                certificate_key(claim),
+                Record::HostnameCertificate(HostnameCertificate {
+                    attempt_id: id,
+                    lifetime: *lifetime,
+                }),
+            );
+            order.state = CertificateStored;
+            claim.order_attempt = None;
+        }
+        (_, Fail { reason }) if can_fail(claim, &order, at, *reason) => {
+            resolve_failure(claim, &mut order, at, *reason);
+        }
+        _ => return Err(ErrorCode::HostnameOrderTransition.into()),
+    }
+    order.revision = order.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+    save(plan, claim, order);
+    Ok(())
+}
+
+fn challenge_expired(order: &HostnameOrder, at: Timestamp) -> bool {
+    order
+        .challenge_deadline
+        .is_none_or(|deadline| at >= deadline)
+}
+
+fn can_fail(
+    claim: &HostnameClaim,
+    order: &HostnameOrder,
+    at: Timestamp,
+    reason: HostnameOrderFailure,
+) -> bool {
+    use HostnameOrderFailure::*;
+    use HostnameOrderState::*;
+    match (order.state, reason) {
+        (Creating, OrderRejected)
+        | (ChallengePublished | ChallengeAnswered, ValidationRejected)
+        | (Finalising, FinalisationRejected)
+        | (Finalised, CertificateRejected) => true,
+        (ChallengePublished, ChallengeTimedOut) => challenge_expired(order, at),
+        (ProofFresh | ChallengePublished | ChallengeAnswered, Cancelled) => {
+            claim.state == HostnameState::Withdrawing
+        }
+        _ => false,
+    }
+}
+
+fn valid_locator(locator: &str) -> bool {
+    locator.len() <= 2048
+        && locator.strip_prefix("https://").is_some_and(|path| {
+            path.split_once('/').is_some_and(|(host, path)| {
+                !host.is_empty() && !host.contains('@') && !path.is_empty()
+            })
+        })
+        && !locator
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MemoryTransaction;
+
+    fn fixture() -> (MemoryTransaction, HostnameClaim, Uuid) {
+        let project = ProjectScope {
+            organisation_id: Uuid::from_u128(1),
+            project_id: Uuid::from_u128(2),
+        };
+        let node = NodeActor {
+            node_id: Uuid::from_u128(3),
+            incarnation: 1,
+        };
+        let attempt = Uuid::from_u128(4);
+        let claim = HostnameClaim {
+            route: obj(
+                Collection::Permanent {
+                    project,
+                    resource_kind: PermanentKind::Route,
+                },
+                Uuid::from_u128(5),
+            ),
+            route_generation: 1,
+            hostname: "app.example.com".into(),
+            generation: 1,
+            nodes: Vec::new(),
+            state: HostnameState::Verified,
+            verification: Some(HostnameVerification {
+                generation: 1,
+                observed_at: 10,
+                verifier: node,
+                result: HostnameProofResult::Matched,
+            }),
+            last_failed_proof_at: None,
+            proof_revision: 1,
+            ordered_proof_revision: 1,
+            order_attempt: Some(attempt),
+        };
+        let mut plan = Plan::new(Applied::Empty);
+        start(&mut plan, &claim, 10, attempt);
+        let mut tx = MemoryTransaction::default();
+        apply_plan(&mut tx, plan);
+        (tx, claim, attempt)
+    }
+
+    fn apply_plan(tx: &mut MemoryTransaction, plan: Plan) {
+        for (key, row) in plan.writes {
+            tx.put(key, row).unwrap();
+        }
+    }
+
+    fn step(
+        tx: &mut MemoryTransaction,
+        claim: &mut HostnameClaim,
+        at: Timestamp,
+        revision: Version,
+        action: HostnameOrderUpdate,
+    ) -> Result<(), ErrorCode> {
+        let id = claim.order_attempt.unwrap();
+        let mut plan = Plan::new(Applied::Empty);
+        match update(tx, &mut plan, claim, at, id, revision, &action) {
+            Ok(()) => {
+                apply_plan(tx, plan);
+                Ok(())
+            }
+            Err(Failure::Rejected(code)) => Err(code),
+            Err(Failure::Store(error)) => panic!("unexpected store error: {error:?}"),
+        }
+    }
+
+    #[test]
+    fn order_preserves_dispatch_intent_and_certificate_across_renewal_failure() {
+        use HostnameOrderUpdate::*;
+        let (mut tx, mut claim, attempt) = fixture();
+        assert_eq!(
+            step(&mut tx, &mut claim, 41, 1, DispatchCreate),
+            Err(ErrorCode::HostnameProofStale)
+        );
+        assert_eq!(step(&mut tx, &mut claim, 10, 1, DispatchCreate), Ok(()));
+        assert_eq!(
+            step(&mut tx, &mut claim, 10, 1, DispatchCreate),
+            Err(ErrorCode::VersionConflict)
+        );
+        assert_eq!(
+            order(&tx, &claim).unwrap().unwrap().state,
+            HostnameOrderState::Creating
+        );
+        assert!(matches!(
+            cancel(&tx, &mut Plan::new(Applied::Empty), &mut claim, 11, attempt),
+            Err(Failure::Rejected(ErrorCode::HostnameOrderTransition))
+        ));
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                11,
+                2,
+                PublishChallenge {
+                    authority_order: "https://example.com/orders/1".into()
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            step(&mut tx, &mut claim, 11, 3, DispatchFinalise),
+            Err(ErrorCode::HostnameOrderTransition)
+        );
+        assert_eq!(step(&mut tx, &mut claim, 12, 3, ConfirmChallenge), Ok(()));
+        claim.verification.as_mut().unwrap().result = HostnameProofResult::TokenMissing;
+        assert_eq!(
+            step(&mut tx, &mut claim, 13, 4, DispatchFinalise),
+            Err(ErrorCode::HostnameProofStale)
+        );
+        claim.verification.as_mut().unwrap().result = HostnameProofResult::Matched;
+        assert_eq!(step(&mut tx, &mut claim, 13, 4, DispatchFinalise), Ok(()));
+        assert_eq!(
+            step(&mut tx, &mut claim, 13, 5, DispatchFinalise),
+            Err(ErrorCode::HostnameOrderTransition)
+        );
+        let durable = order(&tx, &claim).unwrap().unwrap();
+        assert_eq!(durable.state, HostnameOrderState::Finalising);
+        assert_eq!(
+            durable.authority_order.as_deref(),
+            Some("https://example.com/orders/1")
+        );
+        assert_eq!(step(&mut tx, &mut claim, 14, 5, ConfirmFinalised), Ok(()));
+        let lifetime = HostnameCertificateLifetime {
+            not_before: 14,
+            expires_at: 314,
+        };
+        assert_eq!(
+            step(&mut tx, &mut claim, 14, 6, StoreCertificate { lifetime }),
+            Ok(())
+        );
+        assert!(claim.order_attempt.is_none());
+        let next = Uuid::from_u128(6);
+        assert!(matches!(
+            require_due(&tx, &claim, 213, next),
+            Err(Failure::Rejected(ErrorCode::HostnameOrderNotDue))
+        ));
+        assert!(require_due(&tx, &claim, 214, next).is_ok());
+
+        let mut plan = Plan::new(Applied::Empty);
+        start(&mut plan, &claim, 214, next);
+        apply_plan(&mut tx, plan);
+        claim.order_attempt = Some(next);
+        claim.verification.as_mut().unwrap().observed_at = 214;
+        assert_eq!(step(&mut tx, &mut claim, 214, 1, DispatchCreate), Ok(()));
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                214,
+                2,
+                Fail {
+                    reason: HostnameOrderFailure::OrderRejected
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            certificate(&tx, &claim).unwrap(),
+            Some(HostnameCertificate {
+                attempt_id: attempt,
+                lifetime
+            })
+        );
+        let failed = order(&tx, &claim).unwrap().unwrap();
+        assert_eq!(failed.retry_at, Some(514));
+        assert!(matches!(
+            require_due(&tx, &claim, 513, Uuid::from_u128(7)),
+            Err(Failure::Rejected(ErrorCode::HostnameOrderNotDue))
+        ));
+        assert!(require_due(&tx, &claim, 514, Uuid::from_u128(7)).is_ok());
+    }
+
+    #[test]
+    fn order_enforces_challenge_deadline_and_abandons_only_resolved_work() {
+        use HostnameOrderUpdate::*;
+        let (mut tx, mut claim, _) = fixture();
+        assert_eq!(step(&mut tx, &mut claim, 10, 1, DispatchCreate), Ok(()));
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                10,
+                2,
+                PublishChallenge {
+                    authority_order: "https://example.com/orders/1".into()
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                69,
+                3,
+                Fail {
+                    reason: HostnameOrderFailure::ChallengeTimedOut
+                }
+            ),
+            Err(ErrorCode::HostnameOrderTransition)
+        );
+        assert_eq!(
+            step(&mut tx, &mut claim, 70, 3, ConfirmChallenge),
+            Err(ErrorCode::HostnameOrderTransition)
+        );
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                70,
+                3,
+                Fail {
+                    reason: HostnameOrderFailure::ChallengeTimedOut
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            order(&tx, &claim).unwrap().unwrap().failure,
+            Some(HostnameOrderFailure::ChallengeTimedOut)
+        );
+        assert!(claim.order_attempt.is_none());
+    }
+}

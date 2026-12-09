@@ -1,6 +1,8 @@
 use super::*;
 use std::net::IpAddr;
 
+mod order;
+
 const ORDER_WINDOW: u64 = 86_400;
 const WEB_PORTS: [u16; 2] = [80, 443];
 
@@ -193,6 +195,12 @@ pub(super) fn read(
             );
             Ok(View::SharedWebListeners(listeners))
         }
+        HostnameQuery::Order { route } => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            ingress::route_project(route)?;
+            let claim = claim(reader, route)?.ok_or(ErrorCode::NotFound)?;
+            order::view(reader, claim)
+        }
         HostnameQuery::Status { route } | HostnameQuery::Verification { route, .. } => {
             ingress::route_project(route)?;
             if matches!(query, HostnameQuery::Verification { .. }) {
@@ -255,6 +263,7 @@ pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutatio
         Mutation::RefreshHostnameProof { .. }
         | Mutation::AuthorizeHostnameServing { .. }
         | Mutation::BeginHostnameOrder { .. }
+        | Mutation::UpdateHostnameOrder { .. }
         | Mutation::FinishHostnameOrder { .. }
             if !matches!(identity, Identity::Internal) =>
         {
@@ -583,6 +592,7 @@ fn begin_order(
         return Err(ErrorCode::HostnameOrderPending.into());
     }
     fresh(claim, at)?;
+    order::require_due(reader, claim, at, id)?;
     if claim.ordered_proof_revision >= claim.proof_revision {
         return Err(ErrorCode::HostnameProofStale.into());
     }
@@ -620,6 +630,7 @@ fn begin_order(
             Record::HostnameOrderTimes(times),
         );
     }
+    order::start(plan, claim, at, id);
     claim.order_attempt = Some(id);
     claim.ordered_proof_revision = claim.proof_revision;
     Ok(())
@@ -653,6 +664,7 @@ fn maybe_release(reader: &impl Reader, claim: &mut HostnameClaim, plan: &mut Pla
             Record::IngressRoutes(routes)
         },
     );
+    order::retire(plan, claim);
     claim.state = HostnameState::Released;
     Ok(())
 }
@@ -821,6 +833,9 @@ pub(super) fn prepare(
         | Mutation::BeginHostnameOrder {
             route, generation, ..
         }
+        | Mutation::UpdateHostnameOrder {
+            route, generation, ..
+        }
         | Mutation::FinishHostnameOrder {
             route, generation, ..
         } => (*route, Some(*generation)),
@@ -885,11 +900,24 @@ pub(super) fn prepare(
         Mutation::BeginHostnameOrder { attempt_id, .. } => {
             begin_order(reader, &mut claim, command.at, attempt_id, &mut plan)?
         }
+        Mutation::UpdateHostnameOrder {
+            attempt_id,
+            expected_revision,
+            ref update,
+            ..
+        } => {
+            order::update(
+                reader,
+                &mut plan,
+                &mut claim,
+                command.at,
+                attempt_id,
+                expected_revision,
+                update,
+            )?;
+        }
         Mutation::FinishHostnameOrder { attempt_id, .. } => {
-            if claim.order_attempt != Some(attempt_id) {
-                return Err(ErrorCode::IngressClaimStale.into());
-            }
-            claim.order_attempt = None;
+            order::cancel(reader, &mut plan, &mut claim, command.at, attempt_id)?;
         }
         _ => return Err(StoreError::Corrupt.into()),
     }

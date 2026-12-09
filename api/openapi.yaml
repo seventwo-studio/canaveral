@@ -4451,7 +4451,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [hostname_already_claimed, hostname_unavailable, hostname_proof_stale, hostname_limit, hostname_connection_limit, hostname_project_order_limit, hostname_installation_order_limit, hostname_order_pending, shared_web_listener_required, shared_web_listener_in_use, ingress_already_published, ingress_port_taken, ingress_route_limit, ingress_listener_limit, ingress_attachment_unavailable, host_project_network_limit, project_host_addresses_exhausted, project_host_slices_exhausted, project_network_pool_exhausted, project_network_cleanup_pending, ingress_node_unavailable, ingress_platform_unavailable, ingress_withdrawal_pending, ingress_claim_stale, operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale]
+                    enum: [hostname_already_claimed, hostname_unavailable, hostname_proof_stale, hostname_limit, hostname_connection_limit, hostname_project_order_limit, hostname_installation_order_limit, hostname_order_pending, hostname_order_not_due, hostname_order_transition, shared_web_listener_required, shared_web_listener_in_use, ingress_already_published, ingress_port_taken, ingress_route_limit, ingress_listener_limit, ingress_attachment_unavailable, host_project_network_limit, project_host_addresses_exhausted, project_host_slices_exhausted, project_network_pool_exhausted, project_network_cleanup_pending, ingress_node_unavailable, ingress_platform_unavailable, ingress_withdrawal_pending, ingress_claim_stale, operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale]
     Problem410:
       description: Cursor expired
       content:
@@ -6004,6 +6004,8 @@ components:
         - hostname_connection_limit
         - hostname_project_order_limit
         - hostname_installation_order_limit
+        - hostname_order_not_due
+        - hostname_order_transition
         - hostname_order_pending
         - shared_web_listener_required
         - shared_web_listener_in_use
