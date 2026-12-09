@@ -3531,6 +3531,21 @@ fn project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_
     );
     assert_ne!(before.endpoints[0].address, before.endpoints[1].address);
 
+    // A remote host that stops being dedicated to the organisation stops
+    // serving the project, even while its replica still reports ready.
+    // The same holds for a host that has lost its enrolment key.
+    let dedicated = fixture_node(&tx, SECOND);
+    let mut shared = dedicated.clone();
+    shared.cluster.tenancy = NodeTenancy::Shared;
+    let mut unenrolled = dedicated.clone();
+    unenrolled.cluster.identity.enrolment_public_key = None;
+    for changed in [shared, unenrolled] {
+        put_node(&mut tx, changed);
+        assert_eq!(snapshot(&tx).endpoints, before.endpoints[..1]);
+    }
+    put_node(&mut tx, dedicated);
+    assert_eq!(snapshot(&tx).endpoints, before.endpoints);
+
     let remote_work = dispatch(&tx, SECOND, None).0.unwrap().work;
     assert_eq!(
         run(

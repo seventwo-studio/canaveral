@@ -442,6 +442,7 @@ canaverald host-executor --state-dir /var/lib/canaveral/node \
 | `cgroupParent`, `cpuMillis`, `memoryBytes`, `processLimit` | cgroup v2 delegated exclusively to this executor, with freeze and kill, outside the daemon, supervisor and engine cgroups | `host_executor_containerd_unavailable` |
 | `runtimeRoot`, `networkRoot`, `registryStaging`, `imageRoot`, `imageCacheBytes`, `imageBytes` | Private local state and a separate bounded containerd cache filesystem | `host_executor_engine_unavailable` or `host_executor_network_journal_unavailable` |
 | `range` with `base`, `prefix` and `project_prefix`, plus `ip`, `nft`, `nsenter`, `conntrack` | Reserved RFC1918 range and verified networking tools, in the managed network namespace | `host_executor_network_engine_unavailable` or `host_executor_network_tool_unverified` |
+| `routedNetwork` | The same mode as every project network in the journal; see [switching modes](workload-networks.md) | `host_executor_network_mode_change_requires_drain` |
 | Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
 | Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
 | Process | The declared `command` and `args` over the image's `Entrypoint` and `Cmd` give an absolute executable within the argument bounds | `host_executor_process_invalid` |

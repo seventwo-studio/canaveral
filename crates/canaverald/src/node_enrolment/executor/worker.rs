@@ -259,17 +259,25 @@ fn published_dns(
 
 /// Project DNS on a thread of its own. It reads the view the network
 /// controller publishes and the publications, never the controller, so an
-/// operation in flight there does not delay it.
+/// operation in flight there does not delay it. On a routed host it also
+/// re-reads the mesh's installed project prefixes on its own timer.
 fn start_dns(
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
     project_reads: Arc<Mutex<project_endpoints::Projects>>,
     mesh_prefixes: routed::Installed,
+    refresh: Option<Box<dyn Fn() + Send + Sync>>,
     node: NodeActor,
 ) -> Result<threads::DnsPolling, Failure> {
     let failing = std::sync::atomic::AtomicBool::new(false);
+    let every = threads::Every::new(routed::PREFIX_REFRESH);
     threads::DnsPolling::start(move || {
         use std::sync::atomic::Ordering;
+        if let Some(refresh) = &refresh {
+            if every.due(std::time::Instant::now()) {
+                refresh();
+            }
+        }
         let served = dns.poll_project(|network, name, clock| {
             let publications = publications.lock().ok()?;
             let project_reads = project_reads.lock().ok()?;
@@ -460,7 +468,22 @@ impl Worker {
             &network_floors,
             engine,
         )
-        .map_err(|_| local("host_executor_network_journal_unavailable"))?;
+        .map_err(|error| match error {
+            network::Error::ModeChanged(networks) => {
+                let projects: Vec<_> = networks
+                    .iter()
+                    .map(|network| format!("{}/{}", Uuid::from(network.project), network.generation))
+                    .collect();
+                tracing::error!(
+                    condition = "host_executor_network_mode_change_requires_drain",
+                    routed = settings.routed_network.is_some(),
+                    ?projects,
+                    "project networks of the other mode remain; drain the host before changing routedNetwork"
+                );
+                local("host_executor_network_mode_change_requires_drain")
+            }
+            _ => local("host_executor_network_journal_unavailable"),
+        })?;
         let host = Host {
             state_dir: self.state_dir,
             queue,
@@ -504,6 +527,7 @@ impl Host {
             self.publications.clone(),
             self.project_reads.clone(),
             self.mesh_prefixes.clone(),
+            routed::prefix_refresh(self).map(|refresh| Box::new(refresh) as Box<_>),
             self.queue.subject.actor(),
         )?;
         let mut jobs = BTreeMap::new();

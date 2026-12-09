@@ -544,7 +544,10 @@ Wait for the gate to open and both other members to show
 peer address from local status.
 
 On a routed container host, add the following object to the existing host
-executor configuration before starting the executor. Keep the executor
+executor configuration before starting the executor. Add or remove it
+only on a host without project networks; see
+[changing a host's network mode](../../docs/core/workload-networks.md).
+The executor refuses to start otherwise. Keep the executor
 process in the host namespace. The `namespace` path tells its networking
 tools which namespace to enter. The commands below use the root-owned lab
 configuration. If `--mesh-interface` is set, set `MESH_INTERFACE` to that name.

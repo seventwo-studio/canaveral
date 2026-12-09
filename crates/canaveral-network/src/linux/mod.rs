@@ -1248,6 +1248,10 @@ impl Engine for Linux {
         crate::range::check(range, &self.config.denied, &known, &routes, &addresses)
     }
 
+    fn routed(&self) -> bool {
+        self.routed.is_some()
+    }
+
     fn check_routed_range(
         &self,
         root: Uuid,
@@ -1556,59 +1560,67 @@ impl DnsServer {
                     }
                 },
             );
-            let mut query = [0; 513];
-            let (length, source) = match listener.socket.recv_from(&mut query) {
-                Ok(value) => value,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let SocketAddr::V4(source) = source else {
-                continue;
-            };
-            let Some(client) = view.endpoint(*network, *source.ip(), now) else {
-                continue;
-            };
-            let client = client.handle.attachment();
-            let counter = listener
-                .queries
-                .entry(client)
-                .or_insert((Instant::now(), 0));
-            if counter.0.elapsed() >= Duration::from_secs(1) {
-                *counter = (Instant::now(), 0);
-            }
-            if counter.1 >= 32 {
-                continue;
-            }
-            counter.1 += 1;
-            let query = &query[..length];
-            match view.serve(
-                *network,
-                *source.ip(),
-                query,
-                now,
-                self.upstream.is_some(),
-                |view, network, name, clock| {
-                    Some(rotation.order(client, name, lookup(view, network, name, clock)?))
-                },
-            ) {
-                DnsServe::Reply(reply, deadline) => {
-                    if deadline.is_none_or(|deadline| {
-                        boottime(self.boot).is_ok_and(|clock| deadline.valid_at(clock))
-                    }) {
-                        listener.socket.send_to(&reply, source)?;
-                        served += 1;
-                    }
+            // Each poll drains up to one datagram per admitted endpoint.
+            // A datagram over its sender's budget is dropped without
+            // costing another querier its turn.
+            for _ in 0..crate::MAX_ENDPOINTS {
+                let mut query = [0; 513];
+                let (length, source) = match listener.socket.recv_from(&mut query) {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let SocketAddr::V4(source) = source else {
+                    continue;
+                };
+                let Some(client) = view.endpoint(*network, *source.ip(), now) else {
+                    continue;
+                };
+                let client = client.handle.attachment();
+                let counter = listener
+                    .queries
+                    .entry(client)
+                    .or_insert((Instant::now(), 0));
+                if counter.0.elapsed() >= Duration::from_secs(1) {
+                    *counter = (Instant::now(), 0);
                 }
-                DnsServe::Forward(handle) => {
-                    if let Some(upstream) = self.upstream {
-                        let client = DnsClient {
-                            handle,
-                            address: source,
-                        };
-                        let _ = forwarder.start(upstream, query, client, Instant::now());
-                    }
+                if counter.1 >= policy::DNS_QUERY_RATE {
+                    continue;
                 }
-                DnsServe::Drop => {}
+                counter.1 += 1;
+                let query = &query[..length];
+                match view.serve(
+                    *network,
+                    *source.ip(),
+                    query,
+                    now,
+                    self.upstream.is_some(),
+                    |view, network, name, clock| {
+                        Some(rotation.order(client, name, lookup(view, network, name, clock)?))
+                    },
+                ) {
+                    DnsServe::Reply(reply, deadline) => {
+                        if deadline.is_none_or(|deadline| {
+                            boottime(self.boot).is_ok_and(|clock| deadline.valid_at(clock))
+                        }) {
+                            // UDP is lossy: a reply the socket refuses is
+                            // dropped and the other queriers are still served.
+                            if listener.socket.send_to(&reply, source).is_ok() {
+                                served += 1;
+                            }
+                        }
+                    }
+                    DnsServe::Forward(handle) => {
+                        if let Some(upstream) = self.upstream {
+                            let client = DnsClient {
+                                handle,
+                                address: source,
+                            };
+                            let _ = forwarder.start(upstream, query, client, Instant::now());
+                        }
+                    }
+                    DnsServe::Drop => {}
+                }
             }
         }
         Ok(served)

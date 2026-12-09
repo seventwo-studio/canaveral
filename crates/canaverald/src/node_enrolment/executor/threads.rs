@@ -80,6 +80,33 @@ where
     })
 }
 
+/// A fixed period on the monotonic clock for work a polling thread does less
+/// often than it polls. The first call is due.
+pub(super) struct Every {
+    period: Duration,
+    next: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl Every {
+    pub(super) fn new(period: Duration) -> Self {
+        Self {
+            period,
+            next: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(super) fn due(&self, now: std::time::Instant) -> bool {
+        let Ok(mut next) = self.next.lock() else {
+            return true;
+        };
+        if next.is_some_and(|next| now < next) {
+            return false;
+        }
+        *next = Some(now + self.period);
+        true
+    }
+}
+
 const DNS_THREAD: &str = "host-project-dns";
 const DNS_PERIOD: Duration = Duration::from_millis(20);
 const DNS_RESTART: Duration = Duration::from_secs(1);
@@ -245,6 +272,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(thread.join().unwrap(), None);
+    }
+
+    /// The DNS thread re-reads the mesh's installed project prefixes on this
+    /// period, whatever else the executor is doing.
+    #[test]
+    fn every_is_due_once_per_period_and_first_at_once() {
+        let every = Every::new(Duration::from_millis(250));
+        let start = std::time::Instant::now();
+        assert!(every.due(start));
+        assert!(!every.due(start + Duration::from_millis(249)));
+        assert!(every.due(start + Duration::from_millis(250)));
+        assert!(!every.due(start + Duration::from_millis(499)));
+        // A late call starts the next period from itself.
+        assert!(every.due(start + Duration::from_millis(900)));
+        assert!(!every.due(start + Duration::from_millis(1149)));
+        assert!(every.due(start + Duration::from_millis(1150)));
     }
 
     /// The DNS thread polls on a plain thread and comes back, once a
