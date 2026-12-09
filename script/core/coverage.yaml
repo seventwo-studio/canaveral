@@ -1,6 +1,15 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:ingress-certificate-worker-and-status
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::acme::worker::tests::leader_resumes_known_orders_and_reconciles_a_lost_finalise_reply
+          - canaverald::acme::worker::tests::worker_rechecks_dns_and_holds_an_unknown_order_on_restart
+          - http::hostname_cases::hostname_claim_verifies_replays_hides_and_withdraws_via_http
+          - canaverald-bin::cli::ingress_client::tests::hostname_client_uses_only_public_http_resources
+  - capabilities:
       - feature:ingress-certificate-key-custody
       - command:UpdateHostnameAcmeAccount
       - error:hostname_wrapping_key_unavailable

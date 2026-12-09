@@ -154,6 +154,7 @@ fn status(reader: &impl Reader, claim: &HostnameClaim) -> Decision<Box<HostnameS
             .iter()
             .map(|binding| binding.node.node_id)
             .collect(),
+        certificate: order::status(reader, claim, clock)?,
         ready_nodes: claim
             .nodes
             .iter()
@@ -200,6 +201,10 @@ pub(super) fn read(
                 |(_, listeners)| listeners,
             );
             Ok(View::SharedWebListeners(listeners))
+        }
+        HostnameQuery::Work { after } => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            order_work(reader, after)
         }
         HostnameQuery::AcmeAccount { environment } => {
             check(reader, identity, Action::Internal, Target::Public)?;
@@ -801,6 +806,7 @@ pub(super) fn confirm(
     let mut plan = Plan::new(Applied::Empty);
     observe(reader, identity, &mut claim, node, true, &mut plan)?;
     maybe_release(reader, &mut claim, &mut plan)?;
+    index_order_work(&mut plan, &claim);
     save(&mut plan, claim);
     Ok(plan)
 }
@@ -947,8 +953,70 @@ pub(super) fn prepare(
         _ => return Err(StoreError::Corrupt.into()),
     }
     maybe_release(reader, &mut claim, &mut plan)?;
+    index_order_work(&mut plan, &claim);
     save(&mut plan, claim);
     Ok(plan)
+}
+
+fn index_order_work(plan: &mut Plan, claim: &HostnameClaim) {
+    let wanted = matches!(claim.state, HostnameState::Verified | HostnameState::Active)
+        || (claim.state == HostnameState::Withdrawing && claim.order_attempt.is_some());
+    plan.put(
+        RecordKey::Subject(Subject::Object(obj(
+            Collection::HostnameReconcile,
+            Uuid::from_u128(claim.generation.into()),
+        ))),
+        if wanted {
+            Record::PermanentObject(claim.route)
+        } else {
+            Record::Pruned
+        },
+    );
+}
+
+fn order_work(reader: &impl Reader, after: Option<Uuid>) -> Decision<View> {
+    const PAGE: usize = 32;
+    let at = maintenance::clock(reader)?.at;
+    let rows = reader.objects(Collection::HostnameReconcile, after, PAGE)?;
+    let next_after = if rows.len() == PAGE {
+        rows.last().map(|(entry, _)| entry.id)
+    } else {
+        None
+    };
+    let mut routes = Vec::new();
+    for (_, row) in rows {
+        let Record::PermanentObject(route) = row else {
+            return Err(StoreError::Corrupt.into());
+        };
+        let claim = claim(reader, route)?.ok_or(StoreError::Corrupt)?;
+        if let Some(active) = claim.order_attempt {
+            let order = order::order(reader, &claim)?.ok_or(StoreError::Corrupt)?;
+            if order.attempt_id == active
+                && !(order.state == HostnameOrderState::Creating && order.authority_order.is_none())
+            {
+                routes.push(route);
+            }
+            continue;
+        }
+        let project = ingress::route_project(route)?;
+        let limits = limits(reader)?;
+        if claim.verification.is_some_and(|proof| {
+            proof.result != HostnameProofResult::Matched
+                && at
+                    < proof
+                        .observed_at
+                        .saturating_add(HOSTNAME_ORDER_RETRY_SECONDS)
+        }) || !order::is_due(reader, &claim, at)?
+            || order_times(reader, Some(project), at)?.len()
+                >= usize::from(limits.project_orders_per_day)
+            || order_times(reader, None, at)?.len()
+                >= usize::from(limits.installation_orders_per_day)
+        {
+            continue;
+        }
+        routes.push(route);
+    }
+    Ok(View::HostnameOrderWork { routes, next_after })
 }
 
 #[cfg(test)]

@@ -127,11 +127,14 @@ impl ConsensusGate for ControlRenewalGate {
         admission_command(command)
             || matches!(
                 body.mutation,
-                Mutation::RemotePlacement { .. } | Mutation::UpdateHostnameAcmeAccount { .. }
+                Mutation::RemotePlacement { .. }
+                    | Mutation::UpdateHostnameAcmeAccount { .. }
+                    | Mutation::BeginHostnameOrder { .. }
+                    | Mutation::RefreshHostnameProof { .. }
             )
             || matches!(
                 &body.mutation,
-                Mutation::UpdateHostnameOrder { update, .. } if update.is_challenge_gate()
+                Mutation::UpdateHostnameOrder { update, .. } if update.requires_local_order_leader()
             )
     }
 

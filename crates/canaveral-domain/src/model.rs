@@ -57,6 +57,7 @@ pub enum Collection {
         node_id: Uuid,
     },
     PermanentReconcile,
+    HostnameReconcile,
     PermanentRuns {
         node: NodeActor,
     },

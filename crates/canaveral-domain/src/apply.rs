@@ -490,6 +490,7 @@ impl Collection {
             Self::Nodes
             | Self::VolumeEngineFloors { .. }
             | Self::PermanentReconcile
+            | Self::HostnameReconcile
             | Self::PermanentRuns { .. }
             | Self::Organisations
             | Self::JoinTokens
@@ -545,9 +546,10 @@ impl Collection {
             Self::LiveVolumes { .. }
             | Self::VolumeReferences { .. }
             | Self::VolumeEngineFloors { .. } => return Action::Internal,
-            Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
-                return Action::Internal
-            }
+            Self::PermanentLive { .. }
+            | Self::PermanentRuns { .. }
+            | Self::PermanentReconcile
+            | Self::HostnameReconcile => return Action::Internal,
             Self::Ephemeral { .. } => GET_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -575,9 +577,10 @@ impl Collection {
             Self::LiveVolumes { .. }
             | Self::VolumeReferences { .. }
             | Self::VolumeEngineFloors { .. } => return Action::Internal,
-            Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
-                return Action::Internal
-            }
+            Self::PermanentLive { .. }
+            | Self::PermanentRuns { .. }
+            | Self::PermanentReconcile
+            | Self::HostnameReconcile => return Action::Internal,
             Self::Ephemeral { .. } => LIST_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -908,6 +911,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::VolumeEngineFloors { .. }
                                 | Collection::PermanentLive { .. }
                                 | Collection::PermanentReconcile
+                                | Collection::HostnameReconcile
                                 | Collection::PermanentRuns { .. } => false,
                                 Collection::Nodes
                                 | Collection::JoinTokens
@@ -1778,6 +1782,7 @@ fn list(
         | Collection::PermanentLive { .. }
         | Collection::VolumeEngineFloors { .. }
         | Collection::PermanentReconcile
+        | Collection::HostnameReconcile
         | Collection::PermanentRuns { .. } => None,
         Collection::Volumes { project }
         | Collection::Permanent { project, .. }

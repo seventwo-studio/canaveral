@@ -63,6 +63,9 @@ pub struct Settings {
     /// ACME directory URL for managed ingress certificates.
     #[arg(long, env = "CANAVERAL_CORE_ACME_DIRECTORY")]
     pub acme_directory: Option<String>,
+    /// Enable managed certificate orders and accept the selected CA's terms.
+    #[arg(long, env = "CANAVERAL_CORE_ACME_ACCEPT_TERMS")]
+    pub acme_accept_terms: Option<bool>,
     /// Operator-provisioned 32-byte wrapping key for managed certificates.
     #[arg(long, env = "CANAVERAL_CORE_ACME_WRAPPING_KEY_FILE")]
     pub acme_wrapping_key_file: Option<PathBuf>,
@@ -241,6 +244,10 @@ impl Serve {
         let flags = self.overrides;
         let snapshot_limits = flags.snapshot_limits(&file);
         let acme_directory = flags.acme_directory(&file)?;
+        let acme_enabled = flags
+            .acme_accept_terms
+            .or(file.acme_accept_terms)
+            .unwrap_or(false);
         let control = flags.control.or(file.control).unwrap_or(true);
         let ordinary_renewal =
             ordinary_renewal(flags.ordinary_renewal.or(file.ordinary_renewal), control)?;
@@ -404,9 +411,11 @@ impl Serve {
             None => enrolment_address,
         };
         let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
-        enrolment
-            .set_wrapping_key_file(flags.acme_wrapping_key_file.or(file.acme_wrapping_key_file));
-
+        let acme_wrapping_key_file = flags
+            .acme_wrapping_key_file
+            .or(file.acme_wrapping_key_file)
+            .unwrap_or_else(|| state.join("hostname-wrapping-key"));
+        enrolment.set_wrapping_key_file(Some(acme_wrapping_key_file.clone()));
         enrolment.bind().await;
         if ordinary_renewal.enabled() && enrolment.bound_address().is_none() {
             return Err(local("ordinary_renewal_requires_enrolment_listener"));
@@ -543,6 +552,9 @@ impl Serve {
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
                     _ = crate::remote_placement::run(&store, bootstrap.node.actor(), replication.is_some(), imports, change_signal.as_ref()), if control => Err(local("remote placement controller stopped")),
                     _ = node_enrolment::run_local_mesh(&store, &state, &runtime, mesh, replication.is_some(), change_signal.as_ref()) => Err(local("local mesh supervision stopped")),
+                    () = canaverald::acme::run_hostname_orders(&store, acme_directory,
+                        || private_file::hostname_wrapping_key(&acme_wrapping_key_file)),
+                        if control && replication.is_some() && acme_enabled => Err(local("hostname order worker stopped")),
                     () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());

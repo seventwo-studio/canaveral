@@ -196,7 +196,10 @@ async fn lost_finalise_reply_recovers_the_existing_order_before_sending_a_csr() 
     let locator = authority.new_order(HOSTNAME).await.unwrap();
     let request = CertificateRequest::new(HOSTNAME, &rcgen::KeyPair::generate().unwrap()).unwrap();
     assert_eq!(
-        authority.finalise(&locator, &request).await.unwrap(),
+        authority
+            .finalise(&locator, &request, async { Ok(()) })
+            .await
+            .unwrap(),
         Phase::Pending
     );
     let observed = authority.inspect(&locator, HOSTNAME).await.unwrap();
@@ -226,7 +229,9 @@ async fn lost_finalise_reply_recovers_the_existing_order_before_sending_a_csr() 
         .await
         .unwrap();
     assert_eq!(
-        authority.finalise(&locator, &request).await,
+        authority
+            .finalise(&locator, &request, async { Ok(()) })
+            .await,
         Err(AuthorityError::Uncertain)
     );
     drop(authority);
@@ -235,7 +240,10 @@ async fn lost_finalise_reply_recovers_the_existing_order_before_sending_a_csr() 
     let resumed = adapter(fake.clone(), &restored_key).await;
     let locator = OrderLocator::from_stored(Directory::Staging, locator.0).unwrap();
     assert_eq!(
-        resumed.finalise(&locator, &request).await.unwrap(),
+        resumed
+            .finalise(&locator, &request, async { Ok(()) })
+            .await
+            .unwrap(),
         Phase::Valid
     );
     assert!(resumed

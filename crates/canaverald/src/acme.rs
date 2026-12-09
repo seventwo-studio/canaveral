@@ -14,7 +14,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod challenge_control;
 mod custody;
+mod worker;
 pub use custody::WrappingKey;
+pub use worker::run_hostname_orders;
 mod transport;
 pub use challenge_control::validate_published_challenge;
 
@@ -226,6 +228,7 @@ pub trait OrderAuthority: Send + Sync {
         &self,
         order: &OrderLocator,
         request: &CertificateRequest,
+        authorize: impl Future<Output = Result<(), AuthorityError>> + Send,
     ) -> impl Future<Output = Result<Phase, AuthorityError>> + Send;
     fn download(
         &self,
@@ -443,12 +446,14 @@ impl OrderAuthority for AcmeAuthority {
         &self,
         locator: &OrderLocator,
         request: &CertificateRequest,
+        authorize: impl Future<Output = Result<(), AuthorityError>> + Send,
     ) -> Result<Phase, AuthorityError> {
         // Always query the existing order before sending a CSR, including after
         // a lost reply. Pending is not ready. Processing and valid need no POST.
         let mut order = self.open(locator, &request.hostname).await?;
         match order.state().status {
             OrderStatus::Ready => {
+                authorize.await?;
                 bounded(
                     order.finalize_csr(request.as_der()),
                     AuthorityError::Uncertain,

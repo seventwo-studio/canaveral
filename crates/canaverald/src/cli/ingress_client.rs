@@ -132,6 +132,7 @@ pub(super) enum Hostname {
         #[arg(long)]
         generation: u64,
     },
+    /// Show hostname and managed certificate status.
     Status {
         route: Uuid,
     },

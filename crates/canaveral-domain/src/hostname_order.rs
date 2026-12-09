@@ -23,6 +23,8 @@ pub enum HostnameOrderState {
 #[serde(rename_all = "snake_case")]
 pub enum HostnameOrderFailure {
     Cancelled,
+    ProofRecheckFailed,
+    CreationUncertain,
     OrderRejected,
     ChallengeTimedOut,
     ValidationRejected,
@@ -101,16 +103,32 @@ pub enum HostnameOrderUpdate {
 }
 
 impl HostnameOrderUpdate {
-    /// These leader-only checks retry against the current order revision.
-    pub fn is_challenge_gate(&self) -> bool {
-        matches!(
-            self,
-            Self::ConfirmChallenge
-                | Self::Fail {
-                    reason: HostnameOrderFailure::ChallengeTimedOut,
-                }
-        )
+    /// A known locator may be handed back after the dispatching leader steps down.
+    pub fn requires_local_order_leader(&self) -> bool {
+        !matches!(self, Self::RecordAuthorityOrder { .. })
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostnameCertificateState {
+    #[default]
+    NotRequested,
+    Issuing,
+    Ready,
+    Renewing,
+    Expired,
+    Failed,
+    Withdrawing,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostnameCertificateStatus {
+    pub state: HostnameCertificateState,
+    pub expires_at: Option<Timestamp>,
+    pub last_attempt_at: Option<Timestamp>,
+    pub failure_reason: Option<HostnameOrderFailure>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

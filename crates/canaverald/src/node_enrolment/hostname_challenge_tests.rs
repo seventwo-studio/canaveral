@@ -40,6 +40,7 @@ impl OrderAuthority for FakeAuthority {
         &self,
         _: &OrderLocator,
         _: &CertificateRequest,
+        _: impl Future<Output = Result<(), AuthorityError>> + Send,
     ) -> Result<Phase, AuthorityError> {
         panic!("unexpected finalisation")
     }
@@ -121,16 +122,25 @@ async fn hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls()
             id: Uuid::new_v4(),
             fingerprint: Fingerprint::of(&serde_json::to_vec(&mutation).unwrap()),
         });
-        let Outcome::V1(applied) = store
-            .propose(Command::V2(CommandV2 {
-                actor,
-                at,
-                operation,
-                if_match,
-                mutation,
-            }))
-            .await
-            .unwrap();
+        let proof = matches!(&mutation, Mutation::BeginHostnameOrder { .. })
+            || matches!(&mutation, Mutation::UpdateHostnameOrder { update, .. } if update.requires_local_order_leader());
+        let body = Command::V2(CommandV2 {
+            actor,
+            at,
+            operation,
+            if_match,
+            mutation,
+        });
+        let Outcome::V1(applied) = if proof {
+            let leader = store.leader_command_authority().await.unwrap();
+            store
+                .propose_leader_command(leader, body)
+                .await
+                .unwrap()
+                .outcome
+        } else {
+            store.propose(body).await.unwrap()
+        };
         applied
     };
     for ((_, leaf), address) in nodes.iter().zip(["192.0.2.1", "192.0.2.2", "192.0.2.3"]) {

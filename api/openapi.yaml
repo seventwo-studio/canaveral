@@ -1819,7 +1819,7 @@ paths:
     get:
       operationId: getHostname
       x-domain-binding: "QueryKind::Hostname(Status)"
-      summary: Read the hostname claim and DNS challenge
+      summary: Read the hostname claim, DNS proof and certificate status
       x-authorization:
         - action: read_permanent
           actors: [project_owner, member, viewer, project_key]
@@ -5130,7 +5130,7 @@ components:
     HostnameStatus:
       type: object
       additionalProperties: false
-      required: [routeId, hostname, generation, state, verification, txtName, txtValue, nodes, readyNodes]
+      required: [routeId, hostname, generation, state, verification, txtName, txtValue, nodes, readyNodes, certificate]
       properties:
         routeId: {$ref: '#/components/schemas/Id'}
         hostname: {type: string, maxLength: 242, description: Canonical absolute DNS name without the trailing dot.}
@@ -5144,6 +5144,23 @@ components:
         txtValue: {type: string, pattern: '^canaveral-v1=[A-Za-z0-9_-]{43}$'}
         nodes: {type: array, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
         readyNodes: {type: array, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
+        certificate: {$ref: '#/components/schemas/HostnameCertificateStatus'}
+    HostnameCertificateStatus:
+      type: object
+      additionalProperties: false
+      required: [state, expiresAt, lastAttemptAt, failureReason]
+      properties:
+        state: {enum: [not_requested, issuing, ready, renewing, expired, failed, withdrawing]}
+        expiresAt:
+          type: [integer, 'null']
+          minimum: 0
+          description: Expiry of the last stored certificate in Unix seconds.
+        lastAttemptAt:
+          type: [integer, 'null']
+          minimum: 0
+          description: Committed start time of the last certificate attempt in Unix seconds.
+        failureReason:
+          enum: [null, cancelled, proof_recheck_failed, creation_uncertain, order_rejected, challenge_timed_out, validation_rejected, finalisation_rejected, certificate_rejected]
     IngressLimits:
       type: object
       additionalProperties: false

@@ -346,3 +346,28 @@ revision, advertised membership, serving grant, fencing and certificate
 lifetime before decrypting. The response carries the public chain and private
 key for that recipient only. Part C uses the fetch with its serving projection
 and keeps the key in memory within the local serving grant.
+
+### Enable certificate ordering and check status
+
+Enable the worker after provisioning the wrapping key. Set
+`acme_accept_terms` to `true`, pass `--acme-accept-terms true`, or set
+`CANAVERAL_CORE_ACME_ACCEPT_TERMS=true` to accept the selected authority's
+terms and start managed orders. The worker runs on the control leader where
+the existing single-voter ingress clock is available. The HTTP-01 listener
+on each advertised address must be available to the certificate authority.
+
+The worker scans verified claims, rechecks their TXT proof before sending a
+new order or a CSR, and records the authority URL and encrypted leaf key
+before progressing. The successor reads the stored order before retrying
+finalisation. A lost creation reply with no recorded URL stays held as
+`creation_uncertain`. A known URL can be recorded by the former leader
+against the exact attempt and revision while it remains authorized to propose.
+A creation with no recorded URL shows the uncertainty after 60 committed
+seconds from the attempt start.
+
+The hostname GET and `ingress project hostname status` include a
+`certificate` object with state, expiry, last attempt time and any named
+failure. Times are Unix seconds from committed state. `ready` means a
+stored certificate is still within its lifetime. It can carry a failure
+reason if the last renewal failed. Once expired, the status reports
+`expired` while the worker still follows its committed retry schedule.

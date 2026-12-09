@@ -190,6 +190,8 @@ pub struct HostnameStatus {
     pub txt_value: String,
     pub nodes: Vec<Uuid>,
     pub ready_nodes: Vec<Uuid>,
+    #[serde(default)]
+    pub certificate: crate::HostnameCertificateStatus,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -209,6 +211,9 @@ pub enum HostnameQuery {
     /// Internal progress view for resuming a committed certificate order.
     Order {
         route: Object,
+    },
+    Work {
+        after: Option<Uuid>,
     },
     AcmeAccount {
         environment: crate::AcmeEnvironment,

@@ -92,9 +92,6 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         ),
         ClaimHostname { route, .. } => return ingress::route_access(route, CLAIM_HOSTNAME),
         VerifyHostname { route, .. } => return ingress::route_access(route, VERIFY_HOSTNAME),
-        RefreshHostnameProof { route, .. } => {
-            return permanent::internal_path(route, "hostname-refresh-proof")
-        }
         WithdrawHostname { route } => return ingress::route_access(route, WITHDRAW_HOSTNAME),
         AuthorizeHostnameServing { route, .. } => {
             return permanent::internal_path(route, "hostname-serving")
@@ -110,21 +107,15 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             });
         }
-        BeginHostnameOrder { route, .. } => {
-            return permanent::internal_path(route, "hostname-begin-order")
-        }
-        UpdateHostnameOrder { ref update, .. } if update.is_challenge_gate() => {
-            // The order revision is the retry guard. Polling for acknowledgements
-            // must not consume the shared internal operation-receipt quota.
+        RefreshHostnameProof { .. } | BeginHostnameOrder { .. } | UpdateHostnameOrder { .. } => {
+            // Claim generations and order revisions guard these internal
+            // commands. The controller polls without public operation receipts.
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
                 method: None,
                 path: String::new(),
             });
-        }
-        UpdateHostnameOrder { route, .. } => {
-            return permanent::internal_path(route, "hostname-update-order")
         }
         FinishHostnameOrder { route, .. } => {
             return permanent::internal_path(route, "hostname-finish-order")

@@ -250,6 +250,10 @@ pub enum View {
         order: Option<Box<crate::HostnameOrder>>,
         certificate: Option<crate::HostnameCertificate>,
     },
+    HostnameOrderWork {
+        routes: Vec<Object>,
+        next_after: Option<Uuid>,
+    },
     HostnameAcmeAccount(Option<Box<crate::HostnameAcmeAccount>>),
     HostnameIngressCertificate {
         hostname: String,

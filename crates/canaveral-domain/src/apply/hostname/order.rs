@@ -38,25 +38,76 @@ pub(super) fn view(reader: &impl Reader, claim: HostnameClaim) -> Decision<View>
     })
 }
 
+pub(super) fn status(
+    reader: &impl Reader,
+    claim: &HostnameClaim,
+    at: Timestamp,
+) -> Decision<HostnameCertificateStatus> {
+    use HostnameCertificateState::*;
+    let order = order(reader, claim)?;
+    let expires_at = certificate(reader, claim)?.map(|certificate| certificate.lifetime.expires_at);
+    let valid = expires_at.is_some_and(|expiry| at < expiry);
+    let mut failure_reason = order.as_ref().and_then(|order| order.failure);
+    if order.as_ref().is_some_and(|order| {
+        order.state == HostnameOrderState::Creating
+            && order.authority_order.is_none()
+            && at
+                >= order
+                    .started_at
+                    .saturating_add(HOSTNAME_CHALLENGE_WAIT_SECONDS)
+    }) {
+        failure_reason = Some(HostnameOrderFailure::CreationUncertain);
+    } else if claim
+        .verification
+        .is_some_and(|proof| proof.result != HostnameProofResult::Matched)
+    {
+        failure_reason = Some(HostnameOrderFailure::ProofRecheckFailed);
+    }
+    let state = match (claim.state, expires_at, valid, claim.order_attempt) {
+        (HostnameState::Withdrawing, _, _, _) => Withdrawing,
+        (_, _, true, Some(_)) => Renewing,
+        (_, _, true, None) => Ready,
+        (_, Some(_), false, _) => Expired,
+        (_, None, false, Some(_)) => Issuing,
+        (_, None, false, None) if failure_reason.is_some() => Failed,
+        _ => NotRequested,
+    };
+    Ok(HostnameCertificateStatus {
+        state,
+        expires_at,
+        last_attempt_at: order.map(|order| order.started_at),
+        failure_reason,
+    })
+}
+
+pub(super) fn is_due(
+    reader: &impl Reader,
+    claim: &HostnameClaim,
+    at: Timestamp,
+) -> StorageResult<bool> {
+    if order(reader, claim)?
+        .and_then(|order| order.retry_at)
+        .is_some_and(|retry| at < retry)
+    {
+        return Ok(false);
+    }
+    let Some(certificate) = certificate(reader, claim)? else {
+        return Ok(true);
+    };
+    Ok(at >= certificate.lifetime.renew_at().ok_or(StoreError::Corrupt)?)
+}
+
 pub(super) fn require_due(
     reader: &impl Reader,
     claim: &HostnameClaim,
     at: Timestamp,
     id: Uuid,
 ) -> Decision<()> {
-    if let Some(order) = order(reader, claim)? {
-        if order.attempt_id == id {
-            return Err(ErrorCode::HostnameOrderTransition.into());
-        }
-        if order.retry_at.is_some_and(|retry| at < retry) {
-            return Err(ErrorCode::HostnameOrderNotDue.into());
-        }
+    if order(reader, claim)?.is_some_and(|order| order.attempt_id == id) {
+        return Err(ErrorCode::HostnameOrderTransition.into());
     }
-    if let Some(certificate) = certificate(reader, claim)? {
-        let renew_at = certificate.lifetime.renew_at().ok_or(StoreError::Corrupt)?;
-        if at < renew_at {
-            return Err(ErrorCode::HostnameOrderNotDue.into());
-        }
+    if !is_due(reader, claim, at)? {
+        return Err(ErrorCode::HostnameOrderNotDue.into());
     }
     Ok(())
 }
@@ -274,9 +325,14 @@ fn can_fail(
         | (Finalising, FinalisationRejected)
         | (Finalised, CertificateRejected) => true,
         (ChallengePublished, ChallengeTimedOut) => challenge_expired(order, at),
-        (ProofFresh | ChallengePublished | ChallengeAnswered, Cancelled) => {
-            claim.state == HostnameState::Withdrawing
-        }
+        (ProofFresh | ChallengeAnswered | Finalising, ProofRecheckFailed) => claim
+            .verification
+            .is_some_and(|proof| proof.result != HostnameProofResult::Matched),
+        (Creating, Cancelled) if order.authority_order.is_none() => false,
+        (
+            ProofFresh | Creating | ChallengePublished | ChallengeAnswered | Finalising | Finalised,
+            Cancelled,
+        ) => claim.state == HostnameState::Withdrawing,
         _ => false,
     }
 }

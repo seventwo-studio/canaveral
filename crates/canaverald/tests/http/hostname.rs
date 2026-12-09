@@ -92,6 +92,13 @@ async fn hostname_claim_verifies_replays_hides_and_withdraws_via_http() {
     let status = claim.json();
     let generation = status["generation"].as_u64().unwrap();
     assert_eq!(status["state"], "pending");
+    let certificate = json!({
+        "state": "not_requested", "expiresAt": null, "lastAttemptAt": null, "failureReason": null
+    });
+    assert_eq!(status["certificate"], certificate);
+    let read = server.send(Method::GET, &path, owner, None, None).await;
+    read.assert_status(200);
+    assert_eq!(read.json()["certificate"], certificate);
     let hidden = server
         .send(
             Method::GET,
