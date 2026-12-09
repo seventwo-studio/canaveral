@@ -147,6 +147,22 @@ coverage:
       - job: core/foundation
         tests: [canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::image_resolution_pending_and_failure_follow_the_committed_generation]
   - capabilities:
+      - feature:remote-placement-registry-lookup-isolation
+      - feature:remote-placement-stale-registry-result-rejected
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::node_enrolment::control::tests::registry_lookup_does_not_delay_placement_or_cleanup]
+  - capabilities:
+      - feature:remote-placement-registry-retry-backoff
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::remote_placement::tests::image_retries_double_to_the_cap_and_reset]
+  - capabilities:
+      - feature:remote-placement-bounded-registry-lookups
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::remote_placement::tests::image_lookup_pool_limits_duplicates_and_total_in_flight]
+  - capabilities:
       - feature:host-executor-reserved-renewal-request-budget
     checks:
       - job: core/foundation
