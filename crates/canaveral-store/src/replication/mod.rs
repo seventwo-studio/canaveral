@@ -1737,12 +1737,22 @@ pub(crate) async fn timeout<T>(
 pub(crate) async fn startup(
     lane: &Replication,
     future: impl Future<Output = Result<(), crate::OpenError>>,
-) -> bool {
-    deadline(lane.clock(), crate::STARTUP_TIMEOUT, async {
-        future.await.map_err(io::Error::other)
-    })
-    .await
-    .is_ok()
+) -> crate::Startup {
+    startup_outcome(
+        deadline(lane.clock(), crate::STARTUP_TIMEOUT, async {
+            future.await.map_err(io::Error::other)
+        })
+        .await,
+    )
+}
+
+/// A refusal maps to `Other`, so only the deadline yields `TimedOut`.
+pub(crate) fn startup_outcome(result: io::Result<()>) -> crate::Startup {
+    match result {
+        Ok(()) => crate::Startup::Ready,
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => crate::Startup::TimedOut,
+        Err(_) => crate::Startup::Refused,
+    }
 }
 
 fn valid_peer(local: PeerIdentity, peer: &Peer) -> bool {
