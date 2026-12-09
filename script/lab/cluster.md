@@ -1397,6 +1397,112 @@ logged `mesh plan fetch failed: Store unavailable` at 22:23:50.9,
 22:25:25.8, 22:28:55.8 and 22:29:50.8. The ce1c50a2 sweep found none. No
 effect on serving was visible.
 
+## Control cuts at 27215d3d and regressions at 2a53105c and 6f726bf9 (single-machine rehearsal)
+
+The same three guests on one Mac ran these checks. They are not
+separate-machine acceptance. 27215d3d replaced 5cef7ae0 on all three
+guests in place, and 5cef7ae0 stays the rollback. It adds three changes:
+
+- ad2f7367 holds the own name until the first blackholed read is
+  recorded.
+- d1d1af1a names the attachment deadline when the own name's hold ends.
+- 27215d3d retries an unreached placement report at the next 250 ms
+  step.
+
+Each cut dropped c3's host-namespace packets to and from control, as
+before. Permits 98 and 102 are c3's busybox client and permits 99 and
+103 its nginx replica. A poller on c1 read both services every 0.25 s.
+
+| Check | Result |
+| --- | --- |
+| Own names during a cut (eleven cuts) | No `read_failed` withdrawal and no SERVFAIL or missing own address on c3 while any cut was in place |
+| 10 s cuts (five) | No withdrawal during the cut. After the path returned, cuts 1 to 3 withdrew both names with `row_absent` for 1.1 to 3.4 s; cuts 4 and 5 withdrew nothing |
+| 100 s cut | Own names answered until the kernel deadline. `host_executor_local_name_withdrawn` with cause `attachment_deadline` at +86.58 s (client) and +88.48 s (nginx), each 0.05 s before `host_executor_lease_expired` |
+| 40 s cuts (five, start offsets 0 to 2.4 s across a 3 s period) | Both names withdrawn with `row_absent` on recovery every time. nginx was refused with `permanent_report_stale` followed by `placement_report_resync` in all five cuts |
+| Store unavailability | Twelve `mesh plan fetch failed: Store unavailable` lines from c1's own mesh worker on a 15 s grid, not tied to the cuts; no `control_store_unavailable` |
+| Ingress case at 2a53105c, three runs | Pass, Pass, Pass (23.2, 26.4 and 24.2 s) |
+| Host executor fixture with container output at 6f726bf9, one run | Fail: panic at `host_executor_native.rs:1075` (see below) |
+| Final state | nginx 2/2 Ready, both clients Ready |
+
+40 s cuts. Times are seconds after the path returned. "Resync" is the
+`permanent_report_stale` refusal and the `placement_report_resync` line,
+logged together. "First nginx report" is when the poller saw the replica
+`not_ready`, which is the first report control accepted after the
+resync.
+
+| Cut (offset) | Names withdrawn | Client name back | Resync | First nginx report | nginx name back |
+| --- | --- | --- | --- | --- | --- |
+| 1 (0.0 s) | 1.12, 1.19 | 3.80 | 3.58 | 4.26 | 10.88 |
+| 2 (0.6 s) | 0.24, 0.32 | 3.88 | 3.89 | 4.66 | 11.54 |
+| 3 (1.2 s) | 0.20, 0.30 | 3.09 | 3.07 | 3.82 | 13.76 |
+| 4 (1.8 s) | 0.42, 0.55 | 4.09 | 3.81 | 4.49 | 14.60 |
+| 5 (2.4 s) | 0.30, 0.39 | 1.05 | 1.56 | 2.29 | 12.41 |
+
+- At 5cef7ae0 the client's name came back after 3.2 s and nginx's after
+  10.3 s, without a refusal. Here the client took 1.05 to 4.09 s and
+  nginx 10.9 to 14.6 s, so recovery is no faster.
+- The first report accepted after the path returned came 1.6 to 3.9 s
+  later. That is not the single 250 ms step that 27215d3d describes.
+  Debug logs on `canaverald::node_enrolment::placement` would show the
+  held report, but the daemon's log filter is fixed at INFO with no
+  environment override (`main.rs`), so the deployed binary cannot emit
+  them without a code change. Socket counts sampled every 0.25 s did not
+  settle the question.
+- After the resync, nginx's name returned 7.3 to 10.9 s later. That
+  matches the documented open question: after the lapse, control needs
+  one running report and then two passing probe reports at a 5 s
+  interval.
+- Every cut hit the refused-report path, so the author's 1 s
+  health-check recipe was not needed.
+- Gate timeline in each 40 s cut: the gate expired 15.5 to 17.8 s into
+  the cut and reopened 0.5 to 1.7 s after the path returned.
+
+10 s cuts. Times are seconds after the path returned. A dash means
+nothing was withdrawn.
+
+| Cut | Client withdrawn / back | nginx withdrawn / back |
+| --- | --- | --- |
+| 1 | 1.40 / 3.77 | 2.67 / 5.16 |
+| 2 | 2.01 / 3.26 | 2.01 / 5.85 |
+| 3 | 3.51 / 6.17 | 0.39 / 2.58 |
+| 4 | - | - |
+| 5 | - | - |
+
+The service view stayed Ready, with no conditions, throughout all five
+10 s cuts. c2's client also lost c3's nginx address for about 3 s in
+cuts 1 to 3, so control's endpoint page dropped the rows. A likely
+mechanism, inferred and not logged: a row's validity runs from its last
+committed report, the running grant of 25 s less the consumer's 11 s
+margin. A 10 s cut plus up to 3 s of report cadence can therefore reach
+the edge before the first report after the path returns lands. A 10 s
+cut therefore does not always keep the names published.
+
+100 s cut. The kernel's live set elements expired at +84.18 and +86.18
+s. The `meta time` cutoffs were +86.0 and +88.0 s, 1.8 s later. c3's
+client query timed out at +84.56 s. The two `attachment_deadline` lines
+came 0.58 and 0.48 s after their `meta time` cutoffs. After the path
+returned at +100.1 s, replacements started at +116 and +127 s, and
+nginx was 2/2 Ready at +137.7 s.
+
+Container output fixture at 6f726bf9. It passed at 1ccc93e5. In this
+one run the server reached `task_started`, its probes passed and its
+lease renewed. Then, 49.9 s into the test:
+
+```
+thread 'node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end' panicked at crates/canaverald/src/node_enrolment/host_executor_native.rs:1075:22:
+called `Result::unwrap()` on an `Err` value: Api(PermanentReportAuthority)
+```
+
+The line is the `.unwrap()` on `planner.step(...)` in the steady-phase
+loop, before the container output step. It ran once, as asked, and was
+not repeated.
+
+Afterwards 27215d3d was installed on all three guests and nginx had
+generation 3 with its original spec: two replicas, 5 s health checks
+and `restartPolicy: never`. nginx had two Ready replicas and both
+clients were Ready. Both drop-ins were in place on c2, and no cut table
+was left.
+
 To leave and join again from a clean state, stop the host's units, then
 remove its containerd tasks and containers, the images of the
 organisation's namespace and the namespace itself, before the new
