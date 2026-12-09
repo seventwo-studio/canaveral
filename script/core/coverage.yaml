@@ -1,6 +1,17 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:api-client-boundary
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::local_cli::tests::daemon_command_surface_is_local
+          - http::cli_end_to_end
+      - job: validate
+        tests:
+          - boundaries::core boundaries reject indirect internal crates and daemon HTTP clients
+          - boundaries::daemon boundary rejects API subcommands
+  - capabilities:
       - feature:service-container-command-arguments
       - feature:service-process-shared-argument-rule
     checks:

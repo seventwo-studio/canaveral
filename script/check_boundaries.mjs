@@ -2,6 +2,7 @@
 // Enforces the component boundaries in docs/component-boundaries.md.
 // Host, controller and SDK code may share code only through coordination/src/protocol.
 // Existing crossings are listed in script/boundary-allowlist.json; the list may only shrink.
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -97,6 +98,61 @@ export function check(found, allowed) {
   };
 }
 
+const daemon = 'canaverald';
+const client = 'canaveral-cli';
+const clientForbidden = new Set([
+  daemon, 'canaveral-container', 'canaveral-install', 'canaveral-mesh',
+  'canaveral-network', 'canaveral-store', 'canaveral-supervisor', 'canaveral-vm',
+]);
+const httpClients = new Set(['reqwest', 'ureq', 'isahc', 'curl', 'awc']);
+const localCommands = new Set([
+  'Serve', 'Join', 'ControlRequest', 'Install', 'Uninstall', 'SetupCredential',
+  'MeshWorker', 'HostExecutor', 'MeshRotateLocal', 'Status',
+]);
+
+export function coreDependencyViolations(metadata) {
+  const members = new Set(metadata.workspace_members);
+  const names = new Map(metadata.packages.map(pkg => [pkg.id, pkg.name]));
+  const graph = new Map(metadata.resolve.nodes.map(node => [node.id, node.deps]));
+  const violations = new Set();
+  for (const [name, forbidden] of [[daemon, new Set([client])], [client, clientForbidden]]) {
+    const pkg = metadata.packages.find(pkg => pkg.name === name && members.has(pkg.id));
+    if (!pkg) throw new Error(`Missing core package ${name}`);
+    const seen = new Set();
+    function visit(id) {
+      if (seen.has(id)) return;
+      seen.add(id);
+      if (forbidden.has(names.get(id))) violations.add(`${name} depends on ${names.get(id)}`);
+      for (const dependency of graph.get(id)) {
+        // Cargo does not include transitive development dependencies in a build.
+        if (id === pkg.id || dependency.dep_kinds.some(({ kind }) => kind !== 'dev')) visit(dependency.pkg);
+      }
+    }
+    visit(pkg.id);
+    // OCI registry I/O in canaveral-container and HTTP integration tests are
+    // separate from the daemon production crate making API-client requests.
+    if (name === daemon) {
+      for (const dependency of pkg.dependencies) {
+        if (dependency.kind === 'dev') continue;
+        if (httpClients.has(dependency.name)
+          || (['hyper', 'hyper-util'].includes(dependency.name)
+            && dependency.features.some(feature => feature === 'full' || feature.startsWith('client')))) {
+          violations.add(`${daemon} has an HTTP client dependency on ${dependency.name}`);
+        }
+      }
+    }
+  }
+  return [...violations].sort();
+}
+
+export function daemonCommandViolations(source) {
+  const operation = /^enum Operation \{\n([\s\S]*?)^\}/m.exec(source);
+  if (!operation) throw new Error('Canaverald command declaration is missing');
+  const variants = [...operation[1].matchAll(/^    ([A-Z]\w*)[\s(,]/gm)].map(match => match[1]);
+  return variants.filter(variant => !localCommands.has(variant))
+    .map(variant => `${daemon} declares non-local command ${variant}`);
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const chains = new Map();
   const found = crossings(SOURCE, chains);
@@ -116,5 +172,14 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     console.error('Move shared code into coordination/src/protocol. See docs/component-boundaries.md.');
     process.exit(1);
   }
+  const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--format-version', '1'], {
+    cwd: ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
+  }));
+  const core = [
+    ...coreDependencyViolations(metadata),
+    ...daemonCommandViolations(readFileSync(join(ROOT, 'crates/canaverald/src/local_cli.rs'), 'utf8')),
+  ];
+  for (const violation of core) console.error(`Core boundary crossing: ${violation}`);
+  if (core.length) process.exit(1);
   console.log(`Boundaries hold (${found.length} allowlisted crossings remain).`);
 }

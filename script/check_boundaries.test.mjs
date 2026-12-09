@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { check, crossings, importsOf, zoneOf } from './check_boundaries.mjs';
+import { check, coreDependencyViolations, crossings, daemonCommandViolations, importsOf, zoneOf } from './check_boundaries.mjs';
 
 test('classifies source paths into boundaries', () => {
   assert.equal(zoneOf('protocol/transfers.ts'), 'protocol');
@@ -83,4 +83,43 @@ test('flags new crossings and allowlist entries that are no longer needed', () =
 test('the repository matches its allowlist exactly', () => {
   const allowed = JSON.parse(readFileSync(new URL('./boundary-allowlist.json', import.meta.url), 'utf8'));
   assert.deepEqual(check(crossings(), allowed), { added: [], stale: [] });
+});
+
+test('core boundaries reject indirect internal crates and daemon HTTP clients', () => {
+  const dependency = (name, kind = null, features = []) => ({ name, kind, features });
+  const edge = (pkg, kind = null) => ({ pkg, dep_kinds: [{ kind }] });
+  const packageInfo = (name, dependencies = []) => ({ id: name, name, dependencies });
+  const node = (id, deps = []) => ({ id, deps });
+  const metadata = {
+    workspace_members: ['canaverald', 'canaveral-cli', 'canaveral-domain', 'canaveral-container'],
+    packages: [
+      packageInfo('canaverald', [dependency('hyper', null, ['server']), dependency('reqwest', 'dev')]),
+      packageInfo('canaveral-cli'), packageInfo('canaveral-domain'), packageInfo('canaveral-container'),
+      packageInfo('reqwest'), packageInfo('canaveral-store'),
+    ],
+    resolve: { nodes: [
+      node('canaverald', [edge('canaveral-container'), edge('reqwest', 'dev')]),
+      node('canaveral-cli', [edge('canaveral-domain')]),
+      node('canaveral-container', [edge('reqwest')]),
+      node('canaveral-domain'), node('reqwest'), node('canaveral-store'),
+    ] },
+  };
+  assert.deepEqual(coreDependencyViolations(metadata), []);
+  metadata.packages[0].dependencies.push(dependency('reqwest'), dependency('hyper-util', null, ['client-legacy']));
+  metadata.resolve.nodes[0].deps.push(edge('canaveral-cli', 'build'));
+  metadata.resolve.nodes[3].deps.push(edge('canaveral-store'));
+  assert.deepEqual(coreDependencyViolations(metadata), [
+    'canaveral-cli depends on canaveral-store',
+    'canaverald depends on canaveral-cli',
+    'canaverald has an HTTP client dependency on hyper-util',
+    'canaverald has an HTTP client dependency on reqwest',
+  ]);
+});
+
+test('daemon boundary rejects API subcommands', () => {
+  assert.deepEqual(daemonCommandViolations('enum Operation {\n    Join(Join),\n}'), []);
+  assert.deepEqual(daemonCommandViolations('enum Operation {\n    Node {\n        command: Node,\n    },\n    Volume(Volume),\n}'), [
+    'canaverald declares non-local command Node',
+    'canaverald declares non-local command Volume',
+  ]);
 });

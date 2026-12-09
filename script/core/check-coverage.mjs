@@ -48,6 +48,12 @@ const nodeRuns = [
     files: ['script/core/check-coverage.test.mjs'],
     target: 'coverage-checker',
   },
+  {
+    job: 'validate',
+    command: 'npm run test:tools',
+    files: ['script/check_boundaries.test.mjs'],
+    target: 'boundaries',
+  },
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
