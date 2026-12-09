@@ -202,6 +202,22 @@ pub async fn hostname_conformance(
         proposed(owner_a, 731, publish(tcp)).await,
         rejected(ErrorCode::IngressPortTaken)
     );
+    let http_projection = |sequence| {
+        proposed(
+            Actor::Node(node),
+            sequence,
+            Mutation::IssueIngressProjection {
+                node,
+                identity_revision: 0,
+                observations: Default::default(),
+                challenge_ack: None,
+            },
+        )
+    };
+    let Applied::IngressProjection(empty_http) = http_projection(790).await else {
+        panic!("expected projection with shared listener reservations");
+    };
+    assert!(empty_http.hostname_http.is_empty());
 
     let set_limits =
         |project_hostnames,
@@ -390,6 +406,10 @@ pub async fn hostname_conformance(
         proposed(operator, 780, reserve(vec![443])).await,
         Applied::Empty
     );
+    let Applied::IngressProjection(tls_only) = http_projection(791).await else {
+        panic!("expected projection with TLS-only reservation");
+    };
+    assert!(tls_only.hostname_http.is_empty());
     assert_eq!(
         proposed(Actor::Internal, 781, order(route_a, generation, 1)).await,
         rejected(ErrorCode::SharedWebListenerRequired)
@@ -398,6 +418,21 @@ pub async fn hostname_conformance(
         proposed(operator, 782, reserve(vec![80, 443])).await,
         Applied::Empty
     );
+    let Applied::IngressProjection(http) = http_projection(792).await else {
+        panic!("expected shared HTTP serving grant");
+    };
+    assert_eq!(
+        http.hostname_http,
+        [HostnameHttpGrant {
+            listener: IngressRetirement {
+                route: route_a,
+                generation
+            },
+            hostname: "app.example.com".into(),
+            addresses: vec![addr],
+        }]
+    );
+    assert!(http.hostname_challenges.is_empty());
     assert_eq!(
         proposed(Actor::Internal, 748, order(route_a, generation, 1)).await,
         Applied::Empty
@@ -529,6 +564,14 @@ pub async fn hostname_conformance(
         status(owner_a, route_a).await.state,
         HostnameState::Withdrawing
     );
+    let Applied::IngressProjection(withdrawal) = http_projection(793).await else {
+        panic!("expected shared HTTP withdrawal");
+    };
+    assert!(withdrawal.hostname_http.is_empty());
+    assert!(withdrawal.withdrawals.contains(&IngressRetirement {
+        route: route_a,
+        generation
+    }));
     assert_eq!(
         proposed(Actor::Internal, 757, observe(node, generation, None, true)).await,
         rejected(ErrorCode::IngressWithdrawalPending)
@@ -564,6 +607,14 @@ pub async fn hostname_conformance(
         status(owner_a, route_a).await.state,
         HostnameState::Released
     );
+    let Applied::IngressProjection(released) = http_projection(794).await else {
+        panic!("expected projection after release");
+    };
+    assert!(released.hostname_http.is_empty());
+    assert!(!released.withdrawals.contains(&IngressRetirement {
+        route: route_a,
+        generation
+    }));
     assert_eq!(
         proposed(
             Actor::Internal,

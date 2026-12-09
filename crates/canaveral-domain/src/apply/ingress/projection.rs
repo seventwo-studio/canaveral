@@ -228,6 +228,14 @@ pub(super) fn issue(
         revision,
         challenge_ack,
     )?;
+    let hostname_http = hostname::http::project(
+        reader,
+        &mut plan,
+        &host,
+        clock,
+        grant_deadline,
+        &mut withdrawals,
+    )?;
     plan.put(key, Record::ExecutionRevision(revision));
     plan.outcome = Applied::IngressProjection(Box::new(IngressProjection {
         version: INGRESS_PROJECTION_VERSION,
@@ -240,6 +248,7 @@ pub(super) fn issue(
         preparations,
         withdrawals,
         hostname_challenges,
+        hostname_http,
     }));
     Ok(plan)
 }

@@ -317,9 +317,30 @@ eligibility stops new grants. Finalisation or failure removes the challenge.
 An advertised node that stays offline blocks validation and renewal until the
 hostname is withdrawn and re-claimed with a reachable set of nodes.
 
-Part C connects the responder to the port-80 listener. A node must have
-installed the response on every projected address before acknowledging it
-when the listener is enabled.
+### Shared HTTP listener
+
+The node binds port 80 on its reserved addresses while an exact verified or
+active hostname has a current HTTP grant. Projection version 2 carries these
+names in `hostnameHttp`. An exact challenge GET returns the key authorization
+as `application/octet-stream`. Other requests for a known Host get a 308
+redirect to its canonical HTTPS URL with the original path and query.
+Unknown or missing Host and methods other than GET on the challenge path get
+the same empty 404 response. Malformed HTTP is refused.
+
+The node acknowledges the challenge revision after every challenge address is
+bound. A failed bind logs `hostname_http_listener_bind_failed` and is eligible
+for retry on a subsequent fresh projection after one second. A withdrawal
+removes the name and stops outstanding HTTP responses before acknowledgement.
+When the last name for an address leaves, the socket closes. Admission and
+responses stop at the earliest of snapshot freshness, the independent node
+lease and the grant deadline less the ingress margin.
+
+HTTP/1 limits headers to 8 KiB and 32 fields, the request line to 2 KiB,
+header reads to two seconds, and a connection to three seconds. Each connection
+serves one request and passes only its headers to the HTTP parser. A node admits up to 64 HTTP
+connections within its shared TCP and HTTP node connection budget. A bounded
+handoff queue holds up to 16 sockets awaiting HTTP admission. TLS serving on
+port 443 is a separate slice.
 
 ### Certificate key custody
 

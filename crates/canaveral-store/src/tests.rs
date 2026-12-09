@@ -3642,6 +3642,10 @@ async fn hostname_records_survive_snapshot_install() {
                     node_id: id,
                     incarnation: 1,
                 }),
+                RecordKey::NodeHostnameRoutes(canaveral_domain::NodeActor {
+                    node_id: id,
+                    incarnation: 1,
+                }),
                 RecordKey::ProjectHostnames(project),
                 RecordKey::SharedWebListeners(id),
                 RecordKey::SharedWebPort(443),

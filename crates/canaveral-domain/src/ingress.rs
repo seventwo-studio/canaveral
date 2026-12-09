@@ -218,6 +218,17 @@ pub struct IngressProjection {
     pub withdrawals: Vec<IngressRetirement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hostname_challenges: Vec<HostnameChallengeGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostname_http: Vec<HostnameHttpGrant>,
+}
+
+/// Exact name and reserved addresses authorized on the node's shared HTTP port.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostnameHttpGrant {
+    pub listener: IngressRetirement,
+    pub hostname: String,
+    pub addresses: Vec<IpAddr>,
 }
 
 pub const MAX_INGRESS_OBSERVATIONS: usize = 32;

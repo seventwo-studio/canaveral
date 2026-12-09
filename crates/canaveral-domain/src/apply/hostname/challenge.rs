@@ -34,6 +34,15 @@ pub(super) fn addresses(
     claim: &HostnameClaim,
     host: &Node,
 ) -> Decision<Option<Vec<IpAddr>>> {
+    addresses_for(reader, claim, host, &WEB_PORTS)
+}
+
+pub(super) fn addresses_for(
+    reader: &impl Reader,
+    claim: &HostnameClaim,
+    host: &Node,
+    ports: &[u16],
+) -> Decision<Option<Vec<IpAddr>>> {
     let actor = ingress::actor(host);
     let project = ingress::route_project(claim.route)?;
     if !matches!(claim.state, HostnameState::Verified | HostnameState::Active)
@@ -54,7 +63,7 @@ pub(super) fn addresses(
     };
     let allowed = ingress::addresses(reader, actor)?;
     Ok((reserved == actor
-        && WEB_PORTS.iter().all(|port| listeners.ports.contains(port))
+        && ports.iter().all(|port| listeners.ports.contains(port))
         && !listeners.addresses.is_empty()
         && listeners
             .addresses

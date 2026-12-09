@@ -1,6 +1,19 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:ingress-shared-http-listeners
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::testing::tests::memory_store_hostnames_conform
+          - canaveral_store::tests::hostname_records_survive_snapshot_install
+          - canaverald::ingress::http::tests::shared_http_answers_exact_tokens_and_redirects_only_known_hosts
+          - canaverald::ingress::http::tests::shared_http_bounds_headers_slow_reads_and_keep_alive
+          - canaverald::ingress::http::tests::shared_http_refuses_fragments_in_the_raw_challenge_path
+          - canaverald::ingress::http::tests::shared_http_acknowledges_only_after_all_binds_and_retries
+          - canaverald::ingress::http::tests::shared_http_two_nodes_answer_and_fenced_node_closes
+          - canaverald::ingress::http::tests::shared_http_admission_stays_inside_the_node_connection_budget
+  - capabilities:
       - feature:ingress-certificate-worker-and-status
     checks:
       - job: core/foundation

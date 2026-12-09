@@ -2,6 +2,7 @@ use super::*;
 use std::net::IpAddr;
 
 pub(super) mod challenge;
+pub(super) mod http;
 mod keys;
 mod order;
 
@@ -558,6 +559,9 @@ fn verify(
                 Record::PermanentObject(claim.route),
             );
             claim.state = HostnameState::Verified;
+            for binding in &claim.nodes {
+                http::index(reader, plan, binding.node, claim.route, true)?;
+            }
         }
     }
     if proof.result != HostnameProofResult::Matched {
@@ -736,12 +740,23 @@ fn authorize_serving(
     {
         return Err(ErrorCode::IngressNodeUnavailable.into());
     }
+    require_shared_ports(reader, node, &[443])?;
+    extend_serving(reader, claim, node, now, deadline, plan)
+}
+
+fn extend_serving(
+    reader: &impl Reader,
+    claim: &mut HostnameClaim,
+    node: NodeActor,
+    now: Timestamp,
+    deadline: Timestamp,
+    plan: &mut Plan,
+) -> Decision<()> {
     let binding = claim
         .nodes
         .iter_mut()
         .find(|binding| binding.node == node && !binding.withdrawn)
         .ok_or(ErrorCode::IngressClaimStale)?;
-    require_shared_ports(reader, node, &[443])?;
     if binding.grant_deadline.is_none() {
         adjust_count(plan, reader, RecordKey::NodeHostnames(node), true)?;
     }
@@ -819,6 +834,7 @@ pub(super) fn confirm(
         .ok_or(ErrorCode::IngressClaimStale)?;
     let mut plan = Plan::new(Applied::Empty);
     observe(reader, identity, &mut claim, node, true, &mut plan)?;
+    http::index(reader, &mut plan, node, route, false)?;
     maybe_release(reader, &mut claim, &mut plan)?;
     index_order_work(&mut plan, &claim);
     save(&mut plan, claim);
@@ -933,6 +949,7 @@ pub(super) fn prepare(
                 for binding in &mut claim.nodes {
                     if binding.grant_deadline.is_none() {
                         retire_node(reader, binding, &mut plan)?;
+                        http::index(reader, &mut plan, binding.node, route, false)?;
                     }
                 }
             }
@@ -944,6 +961,9 @@ pub(super) fn prepare(
             node, withdrawn, ..
         } => {
             observe(reader, identity, &mut claim, node, withdrawn, &mut plan)?;
+            if withdrawn {
+                http::index(reader, &mut plan, node, route, false)?;
+            }
         }
         Mutation::BeginHostnameOrder { attempt_id, .. } => {
             begin_order(reader, &mut claim, command.at, attempt_id, &mut plan)?

@@ -29,6 +29,7 @@ use tokio::{
 use uuid::Uuid;
 
 mod challenge;
+mod http;
 mod reactor;
 pub use challenge::ChallengeResponder;
 #[cfg(test)]
@@ -46,6 +47,7 @@ pub fn descriptor_budget_allows(limit: Option<u64>, listeners: u16, connections:
     const EXECUTOR_RESERVE: u64 = 1_024;
     let demand = EXECUTOR_RESERVE
         + ACCEPT_QUEUE as u64
+        + http::ACCEPT_QUEUE as u64
         + 2 * u64::from(listeners)
         + 2 * u64::from(connections);
     limit.is_none_or(|limit| demand <= limit)
@@ -183,6 +185,7 @@ impl Engine {
             node,
             clock,
             connector,
+            Box::new(http::bind),
             #[cfg(test)]
             false,
         )
@@ -192,6 +195,7 @@ impl Engine {
         node: NodeActor,
         clock: Arc<dyn Clock>,
         connector: Arc<dyn Connector>,
+        http_bind: http::Binder,
         #[cfg(test)] fail_first_accept: bool,
     ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -205,6 +209,7 @@ impl Engine {
                     node,
                     clock,
                     connector,
+                    http_bind,
                     receiver,
                     #[cfg(test)]
                     fail_first_accept,
@@ -273,6 +278,18 @@ impl Engine {
         reply.await.map_err(|_| closed())
     }
 
+    /// Acknowledge only a fresh challenge table with all of its sockets bound.
+    pub async fn challenge_acknowledgement(&self) -> io::Result<Option<u64>> {
+        let (result, reply) = oneshot::channel();
+        self.commands
+            .as_ref()
+            .ok_or_else(closed)?
+            .send(Update::ChallengeAcknowledgement { result })
+            .await
+            .map_err(|_| closed())?;
+        reply.await.map_err(|_| closed())
+    }
+
     /// Withdraw missing routes and exact backend permits before preparing any
     /// new sockets. This call can only remove authority.
     pub async fn restrict(
@@ -307,6 +324,9 @@ impl Drop for Engine {
 }
 
 enum Update {
+    ChallengeAcknowledgement {
+        result: oneshot::Sender<Option<u64>>,
+    },
     Suspend {
         result: oneshot::Sender<()>,
     },

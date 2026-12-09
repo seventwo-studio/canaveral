@@ -10,6 +10,7 @@ const PATH_PREFIX: &str = "/.well-known/acme-challenge/";
 
 /// The port-80 adapter supplies the recipient, local boot clock and independent
 /// ingress lease. Clear this state on explicit fencing or identity changes.
+#[derive(Clone)]
 pub struct ChallengeResponder {
     boot: Uuid,
     sent: u64,
@@ -19,6 +20,17 @@ pub struct ChallengeResponder {
 }
 
 impl ChallengeResponder {
+    pub(super) fn same_grants(&self, other: &Self) -> bool {
+        self.challenges == other.challenges
+    }
+
+    pub(super) fn all_addresses(&self, bound: impl Fn(&IpAddr) -> bool) -> bool {
+        self.challenges
+            .values()
+            .flat_map(|grant| &grant.addresses)
+            .all(bound)
+    }
+
     pub fn from_projection(
         node: NodeActor,
         clock: &dyn Clock,
@@ -164,6 +176,7 @@ mod tests {
                 addresses: vec![address],
                 response: response.clone(),
             }],
+            hostname_http: Vec::new(),
         };
         let clock = FakeClock(boot, 0);
         let horizon = Horizon {

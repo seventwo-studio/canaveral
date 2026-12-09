@@ -299,7 +299,7 @@ where
     P: FnMut(Uuid) -> Probe,
     Probe: std::future::Future<Output = Option<u64>>,
 {
-    use canaverald::ingress::{ChallengeResponder, Engine, Horizon};
+    use canaverald::ingress::{Engine, Horizon};
     let engine = Engine::spawn(recipient.actor(), clock.clone(), platform.connector())
         .map_err(|_| local("could not start ingress forwarding reactor"))?;
     let file = directory.join("ingress-withdrawals.json");
@@ -308,7 +308,6 @@ where
     let mut capacity_refused = false;
     let mut cadence = Duration::from_millis(INGRESS_FASTEST_REFRESH_MILLIS);
     let mut observations = IngressObservations::default();
-    let mut challenges: Option<ChallengeResponder> = None;
     loop {
         tokio::time::sleep(cadence).await;
         flush_withdrawal_acks(&file, &mut journal, contact).await?;
@@ -318,9 +317,10 @@ where
         let request = Request::Snapshot {
             nonce: Uuid::new_v4(),
             observations: std::mem::take(&mut observations),
-            challenge_ack: challenges
-                .as_ref()
-                .and_then(|responder| responder.acknowledgement(clock.as_ref())),
+            challenge_ack: engine
+                .challenge_acknowledgement()
+                .await
+                .map_err(|_| local("ingress forwarding reactor stopped"))?,
         };
         let reply = match contact(request).await {
             Ok(reply) => reply,
@@ -329,7 +329,6 @@ where
                 | ErrorCode::InvalidCredentials
                 | ErrorCode::StaleIncarnation,
             )) => {
-                challenges = None;
                 engine
                     .suspend()
                     .await
@@ -361,13 +360,12 @@ where
             continue;
         };
         let bound = report.bound;
-        challenges = None;
         for withdrawal in report.closed {
             if journal.pending.contains(&withdrawal) {
                 continue;
             }
             if journal.pending.len() >= usize::from(MAX_INGRESS_LISTENERS_PER_NODE) {
-                return Err(crypto_error());
+                break;
             }
             if platform.withdrawn(withdrawal).await.is_ok() {
                 journal.pending.push(withdrawal);
@@ -415,19 +413,12 @@ where
             continue;
         };
         let address_in_use = std::mem::take(&mut prepared.address_in_use);
-        let responder = ChallengeResponder::from_projection(
-            recipient.actor(),
-            clock.as_ref(),
-            horizon,
-            &projection,
-        );
         let Ok(report) = engine
             .reconcile_prepared(horizon, projection, prepared)
             .await
         else {
             continue;
         };
-        challenges = responder;
         observations = listener_observations(report, address_in_use);
     }
 }
@@ -764,6 +755,7 @@ mod tests {
                 publications: Vec::new(),
                 withdrawals: Vec::new(),
                 hostname_challenges: Vec::new(),
+                hostname_http: Vec::new(),
             })),
         };
         assert!(reply.matches(nonce, subject, controller, true));
