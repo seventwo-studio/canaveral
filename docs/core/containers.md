@@ -309,10 +309,11 @@ the replica span only shrinks from the top, so retiring from the host that
 holds the most replicas would need slots retired out of order. That is not
 built.
 
-Spreading does not yet give cross-host reachability. A service name
-resolves only for clients on a host that runs a replica of that service, and
-then only to the replicas on that host; cross-host resolution is not built.
-A client on a host without a replica cannot reach the service by name.
+On enrolled Linux hosts with routed project networking enabled, a project's
+service name returns the eligible replica addresses on this host and on
+other hosts. Traffic crosses the existing WireGuard mesh within that project.
+A host using only the local adapter serves its local replicas. See
+[project network deployment](workload-networks.md#routed-linux-hosts).
 
 ### Placement status
 
@@ -393,11 +394,12 @@ verified control checkpoint. With a second voter, including during a joint
 membership change, the supervisor refuses every launch with
 `ordinary_renewal_requires_single_voter` before it contacts control. The
 checkpoint does not list learners, so control alone enforces that part.
-Control answers a host's endpoint read from its own committed state with no
-leader barrier. That is sound only with this single voter: the eleven-second
-consumer margin assumes the clock in the page is the leader's committed
-clock. Before followers serve endpoint reads, add a barrier to that path or
-revisit the margin for a follower's lag.
+Project discovery uses a dedicated read of the serving voter's committed
+snapshot. It checks the stable sole-voter roster and applied revision without
+a Raft ReadIndex barrier. The generic `Store::read` contract and the legacy
+service endpoint page still take ReadIndex. A multi-voter reader would need
+proof of current read authority and of applied clock freshness within the
+11-second consumer margin. The executor continues to require one voter.
 This follows the project's restrictive reading of A4 and Fencing. A dedicated
 node can also hold the VM role. Container executions always use the
 container admission binding. Shared nodes need a separate organisation
@@ -550,9 +552,10 @@ An ambiguous launch stays unknown.
 
 The host runs the declared named-port TCP probes from a disposable trusted
 thread in the replica's pinned network namespace. A failed probe withdraws
-readiness through the committed report path. The project resolver publishes
-addresses only while both the exact attachment and committed endpoint
-evidence are current. Its stub listens at the project gateway on UDP port 53.
+readiness through the committed report path. The project resolver uses committed endpoint evidence. A local row also
+requires the exact live attachment and a current running sample. A remote
+row needs the corresponding host incarnation and prefix installed on the
+mesh. Its stub listens at the project gateway on port 53 for UDP and TCP.
 The stub publishes IPv4 A records. An AAAA query for an existing ready
 service returns an empty answer. While no endpoint of an existing service is
 current, both return SERVFAIL, never NXDOMAIN.
@@ -571,7 +574,7 @@ the host's own authority.
 | Running grant | commit + 15 + 10 s | Readiness lapses without reports |
 | Probe grant | commit + max(3 × interval + timeout, 15) + 10 s | A probe that stops reporting lapses |
 | Consumer margin | 11 s (1 + 2 × tick cap) | A consumer stops before control's clock can reach `validUntil` |
-| Host endpoint read | every 700 ms per replica on its own thread, one request, cached at most 3 s | A committed withdrawal reaches DNS in 3 s; no call of the execution loop delays it |
+| Host project endpoint read | one snapshot per project per 700 ms, cached at most 3 s | A committed withdrawal reaches DNS in 3 s; no call of the execution loop delays it |
 | Stopped clock | 5 s after the last read that saw it advance | Answers stop when logical time stops |
 | Report cadence | 2 s between scans, 250 ms between requests | Each execution reports in about 3 s alone and at most 7 s with eight |
 | Probe report window | interval + timeout | A probe result is not lost to phase between probes and reports |
@@ -598,13 +601,15 @@ to a 5 s cadence, about five executions on one host. More checked containers
 or more executions need a faster report channel. Control admits 32 placement
 requests per node in five seconds; the report loop uses at most 20.
 
-Each replica reads only its own rows, in one request: the cursor starts
-after the previous replica, and a service has at most 64 ports, one page.
-Control admits 64 endpoint reads per node in five seconds, which eight
-replicas on one host use exactly at 700 ms. The host logs
-`host_executor_endpoint_reads_rate_limited` when control refuses a read for
-that budget and `host_executor_endpoint_page_overflow` if a page ever ends
-inside its own replica. A refused or lost read keeps the last bounded answer.
+The worker shares one snapshot read across the project's executions. The
+committed address plan admits at most eight project slices on a node,
+including cleanup holds. Eight projects can send at most
+`8 × ceil(5 / 0.7) = 64` requests per five seconds. The worker also enforces a
+rolling 64-send limit during project churn. Control admits 64 endpoint reads
+per node per five seconds on a budget separate from placement. The host logs
+`host_executor_endpoint_reads_rate_limited` at warn when it starts receiving
+rate-limit refusals. A lost read keeps the previous bound. Refused authority
+and an unavailable committed clock withdraw the affected snapshot.
 
 The kernel continues to enforce the installed network deadline while the
 supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the

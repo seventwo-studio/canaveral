@@ -2,13 +2,15 @@
 
 Each project has one implicit private network. The Linux adapter gives members
 of that project a private IPv4 subnet and resolves ready services and replicas
-inside the project. Local operation needs a trusted caller on the node. Cluster
-placement and cross-node forwarding require separate wiring.
+inside the project. Local operation needs a trusted caller on the node.
+Enrolled Linux hosts can also use committed routed project slices.
 
 | Operation | Local contract |
 | --- | --- |
 | Ensure | Install the project generation on a subnet selected deterministically from the configured private range. Probe other subnets in a deterministic order when a live project already holds the first choice. |
+| Ensure routed | Install the exact committed /26 and verify the host and mesh ranges before adding the bridge. |
 | Attach | Reserve an address and return a handle bound to the project, assignment and attachment. The Linux consumer supplies an open descriptor for a network namespace that contains only loopback. Outbound attachments need an uplink and timed attachments need at least four seconds remaining at admission. |
+| Attach routed | Install the exact reserved address on the routed slice. This path requires an attachment deadline and permits project traffic only. |
 | Ready | Add or withdraw the service and replica name from the project's `cnv` DNS zone. |
 | Renew deadline | Replace a live attachment's cutoff with a strictly later certified deadline in the same boot. The exact handle and previously installed cutoff bind the change. |
 | Fence | Withdraw all endpoints of the assignment and block their traffic. An optional deadline also fences the endpoints in the kernel. |
@@ -93,8 +95,9 @@ show zero matches before reuse.
 | Traffic | Decision |
 | --- | --- |
 | Between members | Allow IPv4 and ARP between owned ports of the same bridge. The source must match the port's assigned IPv4 and MAC. ARP must carry the same sender IPv4 and MAC. Forwarded IPv4 must also match the destination port's IPv4 and MAC. |
-| To the node | Permit UDP DNS to the assigned project gateway port. Drop other local traffic, including control listeners. |
+| To the node | Permit UDP and TCP DNS to the assigned project gateway port from its own bridge. Drop other local traffic, including control listeners. |
 | Between projects | Drop routed and bridged traffic across project boundaries. |
+| Over the mesh | Match the WireGuard interface and the project prefix in both directions. The local bridge still requires the live attachment address and MAC. |
 | External egress | Default to `Egress::None`. `Egress::Outbound` can use the configured uplink with NAT. It excludes private, loopback, link-local, carrier NAT, benchmark, multicast and configured node, mesh and control addresses. Return traffic must be tracked and use the same uplink. The product default belongs to the owner. |
 | IPv6 and other Ethernet types | Drop at the bridge guard. This adapter assigns IPv4 addresses. |
 
@@ -109,8 +112,11 @@ only through the matching project bridge. It serves ready service and
 replica names with TTL zero, including multi-replica A records. It handles one
 IN question per UDP packet, up to 512 bytes, and accepts a single EDNS(0)
 OPT record. It ignores query AD and CD flags and returns FORMERR on invalid
-queries with a readable header. It admits up to 32 queries per project per
-one-second window. With configured outbound access, A and AAAA
+queries with a readable header. It admits up to 32 UDP queries per live attachment per second. A UDP answer
+that would exceed 512 bytes sets TC. TCP serves one length-prefixed request
+per connection for up to 500 ms, with a 512-byte request and 800-byte reply
+limit. It admits 64 live TCP connections per project and one per exact
+attachment. The resolver rechecks the attachment before answering. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
 The resolver answers from a view the network controller publishes at every
 journal write and authority refresh, never from the controller itself, so a
@@ -140,7 +146,7 @@ it, or when its execution is reaped; a failed commit leaves it fenced until
 then. The enrolled executor polls a
 `DnsServer` every 20 ms on a thread of its own, which takes neither the
 controller lock nor the runtime lock, and supplies a separate live projection
-of committed endpoint handles. A lookup is answered within one poll period
+of committed endpoint evidence. A lookup is answered within one poll period
 while a renewal, an attachment, a pull or an unpack before the runtime lock
 runs. A create holds the container runtime lock, and the execution loop
 needs that lock to observe its task. A long create can therefore outlast the
@@ -155,27 +161,33 @@ or SERVFAIL. It is never NXDOMAIN: clients treat NXDOMAIN as final, stop
 retrying and may cache it, while an unready replica, lapsed evidence, a
 fenced attachment or an unavailable projection can recover within seconds.
 `poll_dns` without the committed projection keeps answering NXDOMAIN for an
-empty local result. A valid cached answer still requires the live attachment
-in the project's local journal and expires on the host boot clock. The
-executor reads each replica's own rows with that replica's current consumer
-permit, in one request: its cursor starts after the previous replica and one
-64-row page holds every port of a service. Control admits up to 64 endpoint reads from an enrolled node in a
-five-second window on a budget separate from placement.
+empty local result. A cached local address still requires a live local
+attachment. All addresses expire on the host boot clock. The worker shares
+one committed endpoint snapshot per project across its executions. A snapshot holds one address per ready replica regardless of
+named port count. Control admits at most eight slices per node and a separate
+budget of 64 endpoint reads per five seconds. Service answers list local
+replicas first. Within each group, the resolver sorts by replica number and
+rotates left by the query counter modulo group size. The counter starts at
+zero and advances for each lookup, scoped to the listener, attachment and
+normalized name. Each attachment retains up to 64 names. Adding another
+name evicts the lexicographically first entry from that attachment's table.
 
 A continuously healthy replica resolves continuously, and an answer never
-outlives control's own withdrawal. Each replica's endpoint row is read every
-700 ms on a thread of its own, independent of the supervision loop's renewals,
-fence reads and runtime waits. The resolver serves a read until the earliest
+outlives the grant from control. The worker requests project snapshots at
+most every 700 ms, independently of supervision, renewals and fence reads. The resolver serves a read until the earliest
 of three bounds, all counted from the read's send time on the boot clock:
-three seconds; one tick cap (five seconds) after the last read that saw the
-committed clock advance; and `validUntil - clock` less the consumer margin
-of eleven seconds. The supervision loop separately keeps a local bound of
-three seconds after its last running sample, or its probes' lifetime, and
-the resolver answers only while both hold. A read lost in transit keeps the
-previous bound; a refusal withdraws at once. Hence a committed probe failure,
+the send time plus three seconds, five seconds after the last read that
+saw the clock advance, and the send time plus `validUntil - clock` minus the
+11-second consumer margin. The supervision loop separately keeps a local bound of
+three seconds after its last running sample, or its probes' lifetime. Local
+addresses need both bounds. Remote addresses also need a verified mesh path. A read lost in transit keeps the
+previous bound. A refused consumer permit fences its own querier and leaves
+other members' evidence available. A project clock or integrity refusal
+withdraws the shared snapshot. A committed probe failure,
 fence or retirement stops answers within three seconds, a stopped committed
-clock within six, and a supervision loop that ends with its lease within
-three, before the kernel's attachment deadline.
+clock stops answers within five seconds of the last read that saw it
+advance. An expired local supervision sample withdraws that local address
+within three seconds, before the kernel attachment deadline.
 See [service readiness](containers.md#service-readiness-timing) for the
 report cadence that keeps `validUntil` ahead of these bounds.
 Upstream sockets are nonblocking. Up to 64 requests are in flight across
@@ -212,13 +224,64 @@ controller idle.
 - `canaveral-vm` needs a driver-owned namespace or a future TAP adapter that
   binds the virtual NIC to the attachment. Keep the identity with the VM
   generation and drain the attachment before releasing the driver resource.
-- `canaveral-mesh` supplies the `MeshHop` implementation for authenticated
-  cross-node endpoint publication and assignment withdrawal. Remote routes
-  require placement and local lease fencing.
+- The mesh gets a versioned prefix projection bound to the peer's node
+  key and incarnation. Linux installs and reads back the peer AllowedIPs
+  and the matching routes under the closed mesh gate.
 
-This package covers the single-node contract and Linux IPv4 data path.
-Cross-node forwarding, ingress and route publication are separate packages.
+This package covers the local and routed Linux IPv4 data paths. Ingress
+and public route publication are separate packages.
 macOS needs an execution-VM or native attachment engine. Windows needs an
 equivalent host-owned attachment and filtering engine. The contract, journal
 and resolver tests run on all three platforms. The Ubuntu packet fixture
 uses separate network and mount namespaces and a synthetic uplink.
+
+## Routed Linux hosts
+
+Control allocates a /20 from `10.128.0.0/12` for each active project, up to 256.
+Each project has up to 64 /26 host slices. The first usable address is the
+gateway and 61 addresses are available to members. The slice belongs to a
+project, node incarnation and generation. Placement refuses a full pool,
+project, slice or host with `project_network_pool_exhausted`,
+`project_host_slices_exhausted`, `project_host_addresses_exhausted` or
+`host_project_network_limit`. The latter admits eight slices per host,
+including cleanup holds.
+
+Use a disjoint configured local range. The executor rejects an overlapping
+range, underlay, overlay address or unexpected host route with
+`host_executor_project_network_range_conflict`. The mesh namespace must
+use the Linux layout in [the mesh contract](mesh.md#linux-adapter). Enable
+IPv4 forwarding and turn off bridge IPv4 netfilter compatibility there.
+Keep the executor process, control TLS and image pulls in their original
+namespace. The executor networking tools enter the provisioned mesh
+namespace, and its DNS sockets bind there.
+
+Set the optional `routedNetwork` object in the executor settings.
+
+| Field | Value |
+| --- | --- |
+| `namespace` | Absolute path to the configured native mesh network namespace. |
+| `interface` | WireGuard interface name in that namespace. |
+| `meshRuntime` | Private directory holding the enrolment daemon's live mesh status. |
+| `projectGuard` | Private readiness file shared with the mesh worker. Pass the same path to the mesh worker's `--project-guard`. |
+
+The executor installs the owned guard and checks its read-back before it
+confirms the local prefix. The mesh worker checks the readiness file's boot
+and namespace identity before accepting project prefixes. Its route check
+allows only the project bridge's exact connected route. Both the mesh
+admission gate and the project packet filter must allow traffic. The executor
+only returns remote addresses for read-back prefixes on a verified mesh path.
+Workloads have no WAN egress through this routed mode.
+
+When the last reservation leaves, the slice stops authorizing traffic.
+The host waits at least three seconds after observing the committed
+retirement. It then removes that generation's bridge, project filter
+tables and resolver, verifies network and conntrack cleanup, and confirms
+release to control. A single address in a still-populated slice stays out
+of allocation until the same grace period and exact conntrack cleanup
+have been confirmed. A confirmed node fence can reclaim that incarnation's
+slices. Complete cleanup before removing a host, or confirm fencing before
+re-enrolment or reassignment to a different tenant.
+
+The two-namespace packet fixture uses a synthetic routed link to test
+project isolation and TCP traffic. Actual encrypted traffic, relay and
+revocation across hosts require the enrolled Linux lab.
