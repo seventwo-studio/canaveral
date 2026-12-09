@@ -110,6 +110,10 @@ pub struct LinuxAdapter {
     uplink: u32,
     relay_sockets: BTreeMap<SocketAddr, RelaySocket>,
     mark_sequence: u32,
+    /// Runs after an install has rewritten peers and routes and before it
+    /// publishes the stamp, so the fixture can probe the wire meanwhile.
+    #[cfg(all(test, feature = "linux-wire-tests"))]
+    before_stamp: Option<Box<dyn FnMut()>>,
 }
 
 impl LinuxAdapter {
@@ -227,6 +231,8 @@ impl LinuxAdapter {
             grant: None,
             expected: None,
             needs_flush: false,
+            #[cfg(all(test, feature = "linux-wire-tests"))]
+            before_stamp: None,
             inside: inside.index,
             outside: outside.index,
             outside_bridge,
@@ -577,6 +583,21 @@ impl LinuxAdapter {
         Ok(())
     }
 
+    /// The device settings install does not restore: a change needs an
+    /// operator.
+    fn check_device(&self, device: &wire::Device) -> io::Result<()> {
+        if device.name.as_deref() != Some(self.config.wireguard.as_str())
+            || device.mark != Some(0)
+            || self.device != device.port.zip(device.public_key)
+        {
+            return Err(crate::NeedsOperator::error(
+                io::ErrorKind::Other,
+                "WireGuard device identity, listen port or mark changed",
+            ));
+        }
+        Ok(())
+    }
+
     fn reconcile_routes(
         &self,
         index: u32,
@@ -759,10 +780,24 @@ impl Adapter for LinuxAdapter {
             .map(wire::KernelRoute::expected)
             .collect();
         self.reconcile_routes(index, &addresses)?;
+        #[cfg(all(test, feature = "linux-wire-tests"))]
+        if let Some(hook) = self.before_stamp.as_mut() {
+            hook();
+        }
         self.gate.stamp(Some(enforcement.stamp))?;
         self.expected = Some(enforcement.clone());
         self.needs_flush = false;
         Ok(())
+    }
+
+    fn check_host(&self) -> io::Result<()> {
+        // Unlike read_back, this runs whether or not a stamp is installed: a
+        // failed install clears the stamp, and the drift must still show.
+        let index = self.index()?;
+        let frames =
+            netlink::generic()?.request(self.family, wire::DUMP, &wire::get_peers(index))?;
+        self.check_device(&wire::device(index, &frames)?)?;
+        overlay_routes(index, &self.overlay_addresses).map(drop)
     }
 
     fn read_back(&self) -> io::Result<Option<Enforcement>> {
@@ -772,15 +807,7 @@ impl Adapter for LinuxAdapter {
         let index = self.index()?;
         let frames =
             netlink::generic()?.request(self.family, wire::DUMP, &wire::get_peers(index))?;
-        let device = wire::device(index, &frames)?;
-        if device.name.as_deref() != Some(self.config.wireguard.as_str())
-            || device.mark != Some(0)
-            || self.device != device.port.zip(device.public_key)
-        {
-            return Err(io::Error::other(
-                "WireGuard device identity, listen port or mark changed",
-            ));
-        }
+        self.check_device(&wire::device(index, &frames)?)?;
         let peers: BTreeMap<_, _> = wire::peers(index, frames)?
             .into_iter()
             .map(|(key, peer)| (key, peer.projection()))
@@ -1170,6 +1197,39 @@ fn check_bridge(
     Ok((outer.index, uplink))
 }
 
+/// The route the calling thread's network namespace would use for
+/// `destination`, from an unprivileged FIB-match lookup, or none when no
+/// route matches. A host route the provisioner installed is a unicast /32
+/// with [`OWNED_ROUTE_PROTOCOL`](wire::OWNED_ROUTE_PROTOCOL).
+pub fn host_route(destination: std::net::Ipv4Addr) -> io::Result<Option<wire::MatchedRoute>> {
+    match netlink::route()?.request(wire::GET_ROUTE, 0, &wire::fib_match_request(destination)) {
+        Err(error)
+            if matches!(
+                netlink::code(&error),
+                Some(libc::ENETUNREACH | libc::EHOSTUNREACH)
+            ) =>
+        {
+            Ok(None)
+        }
+        Ok(replies) if replies.len() == 1 => wire::matched_route(&replies[0]).map(Some),
+        Ok(_) => Err(wire::malformed()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The route check the worker runs on every install and gate change, for
+/// fixtures that build a namespace like the mesh's: every unicast route in
+/// the calling thread's network namespace must leave through `underlay`,
+/// loopback, `overlay` or a project bridge's own /26.
+pub fn check_namespace_routes(underlay: &str, overlay: Option<&str>) -> io::Result<()> {
+    let index = |name: &str| {
+        netlink::link(name)?
+            .map(|link| link.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no link {name}")))
+    };
+    check_routes(index(underlay)?, overlay.map(index).transpose()?)
+}
+
 fn check_routes(underlay: u32, overlay: Option<u32>) -> io::Result<()> {
     let loopback = netlink::link("lo")?.ok_or_else(wire::malformed)?.index;
     let links =
@@ -1229,7 +1289,10 @@ fn overlay_routes(
     for data in netlink::route()?.request(wire::GET_ROUTE, wire::DUMP, &[0; 12])? {
         if let Some(address) = wire::overlay_route(&data, index, addresses)? {
             if !routes.insert(address) {
-                return Err(invalid("duplicate Linux WireGuard route"));
+                return Err(crate::NeedsOperator::error(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Linux WireGuard route",
+                ));
             }
         }
     }

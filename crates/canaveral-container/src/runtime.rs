@@ -134,6 +134,12 @@ pub(crate) trait Engine: Send {
         Ok(false)
     }
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error>;
+    /// Reads the journal label on the organisation's namespace, with no effect.
+    fn namespace_claim(
+        &mut self,
+        root: Uuid,
+        execution: Execution,
+    ) -> Result<NamespaceClaim, Error>;
     fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error>;
     fn prune(
         &mut self,
@@ -310,6 +316,13 @@ impl Runtime {
         floors: &AuthorityFloors,
     ) -> Result<Outcome, Error> {
         self.create_registry(project, request, spec, images, None, floors)
+    }
+
+    /// Reads which journal the organisation's engine namespace names, with
+    /// no effect. It names an `Ownership` refusal on create: a namespace that
+    /// another journal left behind refuses every create from this one.
+    pub fn namespace_claim(&mut self, execution: Execution) -> Result<NamespaceClaim, Error> {
+        self.engine.namespace_claim(self.root, execution)
     }
 
     /// Prepare an entire replica to use one pinned project namespace.

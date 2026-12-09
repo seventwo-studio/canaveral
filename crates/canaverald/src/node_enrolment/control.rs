@@ -836,6 +836,7 @@ struct Admission {
     joins: std::sync::Mutex<Window>,
     reanchors: std::sync::Mutex<Window>,
     members: std::sync::Mutex<MemberWindow>,
+    renewals: std::sync::Mutex<MemberWindow>,
     checkpoints: std::sync::Mutex<MemberWindow>,
     mesh: std::sync::Mutex<MemberWindow>,
     placement: std::sync::Mutex<MemberWindow>,
@@ -852,6 +853,9 @@ impl Default for Admission {
             joins: Window::new(JOIN_QUOTA).into(),
             reanchors: Window::new(REANCHOR_QUOTA).into(),
             members: std::sync::Mutex::default(),
+            // Up to two rounds in five seconds, two RPCs per round, for
+            // eight host executions and one ordinary supervisor mailbox.
+            renewals: MemberWindow::new((super::executor::ACTIVE_EXECUTIONS + 1) * 2 * 2).into(),
             checkpoints: MemberWindow::new(control_proof::RETAINED_STEPS).into(),
             mesh: std::sync::Mutex::default(),
             placement: MemberWindow::new(32).into(),
@@ -959,6 +963,10 @@ impl Admission {
 
     fn member(&self, node: Uuid) -> Result<(), Failure> {
         Self::node_request(&self.members, node)
+    }
+
+    fn renewal(&self, node: Uuid) -> Result<(), Failure> {
+        Self::node_request(&self.renewals, node)
     }
 
     fn checkpoint(&self, node: Uuid) -> Result<(), Failure> {
@@ -1860,7 +1868,7 @@ async fn renewal_reply(
         .client_verifier()?
         .verify_client_cert(leaf, intermediates, UnixTime::now())
         .map_err(|_| Failure::Api(ErrorCode::InvalidCredentials))?;
-    services.limits.member(subject.node_id)?;
+    services.limits.renewal(subject.node_id)?;
     Ok(renewal::answer(
         services.store,
         (services.renewal, services.renewal_lane),
@@ -3280,6 +3288,31 @@ mod tests {
                 assert!(members.take(Uuid::from_u128(node), tick));
             }
         }
+    }
+
+    #[test]
+    fn renewal_budget_covers_a_full_host_and_is_separate_from_reads_and_reports() {
+        let limits = Admission::default();
+        let node = Uuid::from_u128(1);
+        for window in [&limits.members, &limits.endpoints, &limits.placement] {
+            let count = window.lock().unwrap().limit;
+            for _ in 0..count {
+                assert!(Admission::node_request(window, node).is_ok());
+            }
+            assert!(matches!(
+                Admission::node_request(window, node),
+                Err(Failure::Api(ErrorCode::RateLimited))
+            ));
+        }
+        // Every execution can probe and submit twice inside the same window.
+        for _ in 0..36 {
+            assert!(limits.renewal(node).is_ok());
+        }
+        assert!(matches!(
+            limits.renewal(node),
+            Err(Failure::Api(ErrorCode::RateLimited))
+        ));
+        assert!(limits.renewal(Uuid::from_u128(2)).is_ok());
     }
 
     #[test]

@@ -17,6 +17,9 @@ tempfile = "3"
 rustix = { version = "1.1", features = ["fs", "process", "thread", "time"] }
 
 [dev-dependencies]
+# The native fixture runs the mesh worker's route check beside a routed
+# project network.
+canaveral-mesh = { path = "../canaveral-mesh" }
 tempfile = "3"
 
 [features]

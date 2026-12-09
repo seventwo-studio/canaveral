@@ -70,6 +70,15 @@ full execution. Tasks inherit their owned container association and OCI
 ownership annotation. An owned container label distinguishes a fresh isolated
 namespace from an execution bound to a project attachment.
 
+A journal never adopts a namespace labelled with another journal's UUID. A
+host removed and joined again opens a fresh journal, so a namespace its
+previous incarnation left behind refuses every create with `Ownership`. The
+executor reads the label, with no effect, and logs the refusal as
+`host_executor_namespace_foreign` with the previous journal's UUID. The
+host's receipt for the execution carries that condition, while control still
+reports the generic `remote_executor_refused`. Any other ownership refusal is
+`host_executor_ownership_refused`.
+
 The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
 preceding stamp, it can re-dispatch the same operation. A terminal start
@@ -327,7 +336,7 @@ responses carry the stored record without it.
 
 | `state` | Meaning |
 | --- | --- |
-| `pending` | Not yet decided. A host qualifies and control has not reserved it, or the slot is not control's to place now: it still holds a reservation of an older generation, its restart policy has suppressed a replacement, or it has failover protection. |
+| `pending` | Not yet decided. The current generation awaits its first confirmed image-resolution outcome, a host qualifies and control has not reserved it, or the slot is not control's to place now: it still holds a reservation of an older generation, its restart policy has suppressed a replacement, or it has failover protection. |
 | `placed` | The slot holds a reservation for the current generation on `nodeId`. |
 | `blocked` | Committed state leaves no host for the slot; `reason` says why. |
 
@@ -339,7 +348,7 @@ vocabulary:
 | `reason` | Cause |
 | --- | --- |
 | `image_source_not_allowed` | Project policy does not allow registry images. |
-| `images_unresolved` | The current generation's images are not pinned yet. |
+| `images_unresolved` | The current generation has no image pin and control has committed `registry_resolution_unconfirmed` after a failed or refused resolution. A new generation clears the failure. Project policy that disallows registry images uses `image_source_not_allowed`. |
 | `volume_unavailable` | An attached volume is not ready or is held by another writer. |
 | `no_eligible_host` | No host dedicated to the organisation, and no shared container host, exists. |
 | `tenancy_not_dedicated` | A container host is shared, not dedicated to the organisation. |
@@ -363,9 +372,15 @@ vocabulary:
 
 The first three apply to the whole service and are checked first, in that
 order. The rest come from judging each host. When hosts refuse for
-different reasons, the status shows the one furthest down this table,
-whatever the hosts' order; one host that can take the replica makes the
-slot `pending`. No reason names a host.
+different reasons, a host that could take the replica once its state,
+admission or use changes counts before one that never could: a shared,
+non-Linux, role-less or removed host, another architecture, or a budget
+below the replica even with nothing reserved. Within the group that counts,
+the status shows the reason furthest down this table, whatever the hosts'
+order. A host with a closed mesh gate is therefore reported as
+`mesh_admission_missing` even when another host has no budget at all,
+while `insufficient_budget` from budget in use still outranks it. One host
+that can take the replica makes the slot `pending`. No reason names a host.
 
 A host dedicated to another organisation contributes nothing, whatever its
 state, budget or role, so the status is the same as if it did not exist.
@@ -446,6 +461,7 @@ canaverald host-executor --state-dir /var/lib/canaveral/node \
 | Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
 | Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
 | Process | The declared `command` and `args` over the image's `Entrypoint` and `Cmd` give an absolute executable within the argument bounds | `host_executor_process_invalid` |
+| Organisation container namespace | Absent, or labelled with this executor's journal | `host_executor_namespace_foreign` or `host_executor_ownership_refused` |
 | Control membership | Exactly one control voter in the verified checkpoint | `ordinary_renewal_requires_single_voter` |
 
 Every tool entry has a `path` and a hexadecimal `sha256`. The current native
@@ -601,6 +617,22 @@ result at most every other report, which holds with at least 5 s of slack up
 to a 5 s cadence, about five executions on one host. More checked containers
 or more executions need a faster report channel. Control admits 32 placement
 requests per node in five seconds; the report loop uses at most 20.
+
+Lease heartbeats have a separate allowance of 36 requests per node in
+five seconds. A normal round against the single voter uses two requests,
+a term probe and a submission. At the four-second execution cadence,
+eight executions can each start two rounds in one window. The allowance
+also leaves two rounds for the ordinary supervisor mailbox. Endpoint reads,
+placement reports and inventory do not spend this allowance.
+
+When a client attachment commits, its first lookup for an already
+published, continuously Ready service is eligible on the next 20 ms DNS
+poll. The native fixture allows 250 ms for that first reply to cover local
+packet delivery and scheduling. A service that has just turned Ready
+still needs a fresh endpoint evidence read. Reads start on a 700 ms
+cadence, with a 2 s bound per read. An older read can still be in flight
+when readiness commits. The resolver can return SERVFAIL until it has
+current evidence.
 
 The worker shares one snapshot read across the project's executions. The
 committed address plan admits at most eight project slices on a node,
@@ -1045,10 +1077,12 @@ SERVFAIL and each gap in DNS polling. DNS is polled on its own thread from
 the published network view, so a project attachment renewal holding the
 network controller no longer opens such a gap.
 A third resolver runs from the server's namespace for the client's whole life
-and cleanup and logs to a file the fixture reads. Every one of its lookups
-must get a reply, never NXDOMAIN, and at most one address, and the lookups
-must continue until the client's execution is pruned. SERVFAIL is allowed,
-because the server is deliberately unready for a while after its one GET.
+and cleanup and logs to a file the fixture reads. Every lookup must yield
+the same IPv4 address or SERVFAIL. The watcher sleeps 250 ms after each
+reply. After the client's committed exit, the fixture requires observations
+no more than two watcher periods apart, through at least two seconds after
+the execution is pruned. SERVFAIL is expected while the server is
+deliberately unready after its one GET.
 The client's attach, fence and detach are member-level, so they never
 silence the server; before that change, the client's cleanup fence silenced
 the whole project for 0.85 to 2 s.

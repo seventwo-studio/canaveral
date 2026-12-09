@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
+pub(super) const IMAGE_RESOLUTION_UNCONFIRMED: &str = "registry_resolution_unconfirmed";
+
 const ADMISSION_SECONDS: u64 = 5;
 const ADMISSION_NANOS: u64 = ADMISSION_SECONDS * 1_000_000_000;
 
@@ -272,9 +274,15 @@ pub(super) fn replica_steps(
     {
         return Ok(Vec::new());
     }
+    let images_pinned = pinned(reader, object, value.generation)?.is_some();
     let service_block = if !registry_allowed(reader, value.project)? {
         Some(PlacementBlockReason::ImageSourceNotAllowed)
-    } else if pinned(reader, object, value.generation)?.is_none() {
+    } else if !images_pinned
+        && value
+            .conditions
+            .iter()
+            .any(|condition| condition.reason == IMAGE_RESOLUTION_UNCONFIRMED)
+    {
         Some(PlacementBlockReason::ImagesUnresolved)
     } else {
         None
@@ -297,6 +305,7 @@ pub(super) fn replica_steps(
             }
             None => match service_block {
                 Some(reason) => RemotePlacementStep::Blocked { reason },
+                None if !images_pinned => RemotePlacementStep::Pending,
                 None => host_step(reader, object, replica, value, &nodes, clock)?,
             },
         };
@@ -323,6 +332,9 @@ fn host_step(
         });
     }
     let assignment = permanent_assignment(object, replica);
+    // Ranked by whether the host could ever take the replica, then by
+    // progress, so a host waiting on admission, a network slot, a hold or
+    // budget in use is shown over one that never could.
     let mut shown = None;
     for node in nodes {
         let reason = match host_verdict(
@@ -335,7 +347,7 @@ fn host_step(
             Gate::Committed,
         )? {
             HostVerdict::Hidden => continue,
-            HostVerdict::Refused(reason) => reason,
+            HostVerdict::Refused(reason) => (!never_eligible(reason), reason),
             HostVerdict::Candidate(NodePlacementExplanation {
                 decision: PlacementDecision::Place { .. },
                 ..
@@ -343,13 +355,40 @@ fn host_step(
             HostVerdict::Candidate(NodePlacementExplanation {
                 decision: PlacementDecision::Blocked { reason, .. },
                 ..
-            }) => allocation_refusal(reason),
+            }) => (fits_when_empty(value, node)?, allocation_refusal(reason)),
         };
         shown = shown.max(Some(reason));
     }
     Ok(RemotePlacementStep::Blocked {
-        reason: shown.unwrap_or(PlacementBlockReason::NoEligibleHost),
+        reason: shown.map_or(PlacementBlockReason::NoEligibleHost, |(_, reason)| reason),
     })
+}
+
+/// Host refusals that no change of state, admission or use can lift.
+fn never_eligible(reason: PlacementBlockReason) -> bool {
+    use PlacementBlockReason::*;
+    matches!(
+        reason,
+        TenancyNotDedicated | PlatformUnsupported | RoleMissing | HostRemoved
+    )
+}
+
+/// Whether the host could take the replica with nothing reserved on it:
+/// false for an architecture mismatch or a budget below the replica.
+fn fits_when_empty(value: &PermanentResource, node: &Node) -> Decision<bool> {
+    let request = value
+        .spec
+        .placement_for(value.project, node)
+        .ok_or(StoreError::Corrupt)?;
+    let empty = CapacityLedger::default();
+    Ok(scheduler::allocation(
+        &request,
+        PlacementNode {
+            node,
+            ledger: &empty,
+        },
+    )
+    .is_ok())
 }
 
 /// Add the derived placement status to a service read. A blocked slot also
@@ -672,7 +711,7 @@ pub(super) fn prepare(
                 }
                 return Ok(plan);
             }
-            let reason = "registry_resolution_unconfirmed";
+            let reason = IMAGE_RESOLUTION_UNCONFIRMED;
             if let Some(images) = images {
                 let ids: std::collections::BTreeSet<_> = spec
                     .containers

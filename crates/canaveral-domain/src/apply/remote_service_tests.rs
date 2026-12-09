@@ -196,6 +196,7 @@ fn reserve_replica(tx: &mut MemoryTransaction, object: Object, replica: u16) -> 
     else {
         panic!("no placement: {:?}", placement(tx, object, replica));
     };
+    let generation = permanent::row(tx, object).ok().unwrap().generation;
     assert!(matches!(
         remote(
             tx,
@@ -203,7 +204,7 @@ fn reserve_replica(tx: &mut MemoryTransaction, object: Object, replica: u16) -> 
             RemotePlacement::Reserve {
                 object,
                 replica,
-                generation: 1,
+                generation,
                 node,
                 ledger_revision: expected_revision,
             }
@@ -2753,14 +2754,87 @@ fn placement_status_names_the_host_and_clears_once_placed() {
     ));
     assert_eq!(edited.generation, 2);
     assert!(edited.replica_steps.is_empty());
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING, PENDING]);
+}
+
+#[test]
+fn image_resolution_pending_and_failure_follow_the_committed_generation() {
+    let (mut tx, object, owner, desired) = fixture_with_service();
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(blocked_condition(&shown(&tx, owner, object)), None);
+
+    let failed = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: None,
+        },
+    ));
     assert_eq!(
         steps(&tx, owner, object),
-        [
-            PENDING,
-            PENDING,
-            blocked(PlacementBlockReason::ImagesUnresolved)
-        ]
+        [blocked(PlacementBlockReason::ImagesUnresolved); 2]
     );
+
+    let PermanentConfig::Service(mut spec) = desired.workload else {
+        unreachable!();
+    };
+    spec.containers[0].command = Some(vec!["/bin/true".into()]);
+    let edited = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            2,
+            Some(failed.version),
+            patch_spec(
+                object,
+                serde_json::json!({"workload":{"config":{"containers":spec.containers}}}),
+            ),
+        ),
+    ));
+    assert_eq!(edited.generation, 2);
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(blocked_condition(&shown(&tx, owner, object)), None);
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: None
+            }
+        ),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 2,
+            images: None,
+        },
+    ));
+    assert_eq!(
+        steps(&tx, owner, object),
+        [blocked(PlacementBlockReason::ImagesUnresolved); 2]
+    );
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 2,
+            images: Some(images()),
+        },
+    ));
+    attest(&mut tx, HOST);
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(reserve_replica(&mut tx, object, 0), HOST);
+    assert_eq!(steps(&tx, owner, object)[0], placed(HOST));
 }
 
 #[test]
@@ -3035,6 +3109,16 @@ fn every_placement_block_reason_is_reachable_and_shown() {
     .unwrap();
     tx.put(RecordKey::PinnedServiceImages(object), Record::Pruned)
         .unwrap();
+    assert_eq!(steps(&tx, owner, object), [PENDING]);
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: None,
+        },
+    ));
     shows(&tx, ImagesUnresolved);
     reached.insert(ImagesUnresolved);
 
@@ -3078,16 +3162,24 @@ fn the_shown_reason_is_the_furthest_progress_and_other_tenants_stay_hidden() {
     let no_role: fn(&mut Node) = |node| {
         node.cluster.roles.host.remove(&HostRole::Container);
     };
-    // Whichever host refuses with the further reason, that reason is shown.
-    for (first, other) in [(draining, no_budget), (no_budget, draining)] {
-        set(&mut tx, &host, first);
-        set(&mut tx, &second, other);
-        assert_eq!(steps(&tx, owner, object), [blocked(InsufficientBudget)]);
-    }
-    for (first, other) in [(draining, no_role), (no_role, draining)] {
-        set(&mut tx, &host, first);
-        set(&mut tx, &second, other);
-        assert_eq!(steps(&tx, owner, object), [blocked(HostDraining)]);
+    let no_admission: fn(&mut Node) = |node| node.cluster.identity.revision += 1;
+    let other_architecture: fn(&mut Node) = |node| node.inventory.architecture = "x86_64".into();
+    // A host that could take the replica once its state, admission or use
+    // changes is shown over one that never could, in either host order:
+    // a budget below the replica even when empty, another architecture or
+    // a missing role. Among the rest the furthest reason is shown.
+    for (could, never, reason) in [
+        (draining, no_budget, HostDraining),
+        (no_admission, no_budget, MeshAdmissionMissing),
+        (no_admission, other_architecture, MeshAdmissionMissing),
+        (draining, no_role, HostDraining),
+        (no_role, no_budget, InsufficientBudget),
+    ] {
+        for (first, other) in [(could, never), (never, could)] {
+            set(&mut tx, &host, first);
+            set(&mut tx, &second, other);
+            assert_eq!(steps(&tx, owner, object), [blocked(reason)], "{reason:?}");
+        }
     }
     // One qualified host is enough for the slot to be pending.
     set(&mut tx, &host, draining);

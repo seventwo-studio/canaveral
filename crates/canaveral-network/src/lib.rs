@@ -1,6 +1,9 @@
 //! Single-node project network authority and platform interfaces.
 
 #[cfg(any(target_os = "linux", test))]
+#[path = "linux/dns_tcp.rs"]
+mod dns_tcp;
+#[cfg(any(target_os = "linux", test))]
 #[path = "linux/flows.rs"]
 mod flows;
 #[cfg(any(target_os = "linux", test))]

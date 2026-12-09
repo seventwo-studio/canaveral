@@ -142,6 +142,7 @@ coverage:
       - feature:service-placement-status
       - feature:committed-project-network-prefixes
       - feature:service-placement-blocked-reasons
+      - feature:service-placement-reason-prefers-hosts-that-could-place
       - feature:service-placement-status-tenant-isolation
       - feature:service-resolver-pending-removed
       - state:PermanentConditionType.PlacementBlocked
@@ -211,6 +212,24 @@ coverage:
         tests:
           - canaveral_network::resolver::rotation::rotates_groups_independently_per_querier_and_name
           - canaveral_network::resolver::tests::large_service_answers_use_tcp_for_all_32_addresses
+  - capabilities:
+      - feature:remote-placement-pending-image-resolution
+    checks:
+      - job: core/foundation
+        tests: [canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::image_resolution_pending_and_failure_follow_the_committed_generation]
+  - capabilities:
+      - feature:host-executor-reserved-renewal-request-budget
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::node_enrolment::control::tests::renewal_budget_covers_a_full_host_and_is_separate_from_reads_and_reports]
+  - capabilities:
+      - feature:container-stop-tolerates-shim-exit-race
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::stop_task::tests::fenced_task_can_disappear_while_its_shim_is_exiting
+          - canaveral_container::stop_task::tests::stop_needs_task_absence_and_an_empty_cgroup
+          - canaveral_container::stop_task::tests::stop_signals_only_tasks_that_are_still_owned
   - capabilities:
       - feature:host-executor-committed-dns-expiry
       - feature:host-executor-durable-probe-order
@@ -401,6 +420,13 @@ coverage:
       - job: core/container-native
         tests: [canaveral_container::native::cgroup::containment_requests_kill_even_when_freeze_fails]
   - capabilities:
+      - feature:host-executor-first-dns-answer-after-attachment-commit
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::node_enrolment::executor::tests::dns_probe_waits_for_the_exact_committed_attachment]
+      - job: core/host-executor-native
+        tests: [canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end]
+  - capabilities:
       - feature:host-executor-concurrent-project-workloads
       - feature:host-executor-probed-http-200-through-project-dns
       - feature:host-executor-probe-withdrawal-without-restart
@@ -408,6 +434,7 @@ coverage:
       - feature:host-executor-watchdog-with-parked-executor
       - feature:host-executor-restart-containment-without-containerd
       - feature:host-executor-committed-client-exit-prunes
+      - feature:host-executor-project-dns-after-client-prune
       - feature:host-executor-sustained-project-dns-resolution
     checks:
       - job: core/host-executor-native
@@ -624,12 +651,22 @@ coverage:
       - feature:daemon-mesh-boot-local-admission
       - feature:daemon-mesh-repair-admission
       - feature:daemon-mesh-repair-conditions
+      - feature:daemon-mesh-repair-retry-backoff
+      - feature:daemon-mesh-observed-revision-above-floor
+      - feature:daemon-mesh-refusal-reasons
+      - feature:daemon-mesh-needs-operator-reported-once
+      - feature:daemon-mesh-repair-failure-reported-once-with-reminder
     checks:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::mesh::tests::plan_binding_replay_and_deadline_keep_the_gate_closed
           - canaverald-bin::node_enrolment::mesh::tests::journal_cuts_require_a_new_revision_before_reopening
           - canaverald-bin::node_enrolment::mesh::tests::repaired_mesh_waits_for_a_fresh_grant_at_the_same_revision
+          - canaverald-bin::node_enrolment::mesh::tests::repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan
+          - canaverald-bin::node_enrolment::mesh::tests::a_journal_fault_during_repair_admits_an_observed_revision_above_the_floor
+          - canaverald-bin::node_enrolment::mesh::tests::refused_plans_name_their_reason
+          - canaverald-bin::node_enrolment::mesh::tests::drift_needing_an_operator_is_reported_once_and_never_rewritten
+          - canaverald-bin::node_enrolment::mesh::tests::repair_failures_are_reported_once_per_episode_with_a_bounded_reminder
   - capabilities:
       - mesh-operation:Mesh.stage_direct_probe
       - mesh-operation:Mesh.selected_path
@@ -641,6 +678,39 @@ coverage:
       - cli:mesh-worker
       - feature:daemon-mesh-linux-wire
       - feature:daemon-mesh-separate-authority-lane
+      - feature:daemon-mesh-worker-repairs-without-a-command
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
+  - capabilities:
+      - feature:daemon-mesh-underlay-route-check
+      - feature:mesh-host-route-fib-match
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::mesh::tests::a_missing_underlay_route_is_named_and_marks_its_paths_unverified
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::fib_match_reads_the_matched_route
+      - job: core/linux-mesh-wire
+        tests:
+          - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
+  - capabilities:
+      - feature:host-executor-names-a-foreign-namespace
+      - container-operation:Runtime.namespace_claim
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::an_ownership_refusal_names_a_namespace_left_by_another_journal
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::a_namespace_left_by_another_journal_is_named_and_refuses_create
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
+      - feature:linux-mesh-provisioning-restores-owned-routes
+      - feature:linux-mesh-provisioning-accepts-project-links
     checks:
       - job: core/linux-mesh-wire
         tests:
@@ -4977,19 +5047,41 @@ coverage:
         tests:
           - mesh::marks_only_live_read_back_as_applied
   - capabilities:
+      - trait:Adapter.check_host
+      - error:MeshError.NeedsOperator
+      - feature:mesh-drift-needing-operator-not-rewritten
+      - feature:mesh-route-notification-close
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::drift_needing_an_operator_stays_fenced_without_rewrites
+          - canaveral_mesh::linux::wire::tests::keeps_mutated_owned_route_metric_for_exact_removal
+          - canaveral_mesh::linux::wire::tests::configures_only_explicit_ipv6_overlay_addresses_and_routes
+          - canaveral_mesh::linux::wire::tests::route_notifications_close_on_an_empty_receive
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.check_host
+      - feature:linux-mesh-listen-port-drift-needs-operator
+      - feature:linux-mesh-project-prefix-repair-holds-packets
+    checks:
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+  - capabilities:
       - mesh-operation:Mesh.reconcile
       - feature:mesh-journaled-projection-repair
+      - feature:mesh-repair-journal-markers-survive-reopen
+      - feature:mesh-journal-older-writer-leaves-reader-closed
     checks:
       - job: core/mesh-control
         tests:
           - mesh::repairs_only_the_confirmed_projection_and_requires_a_fresh_gate
           - mesh::repair_journal_uncertainty_requires_new_authority
+          - mesh::an_older_writer_erasing_the_projection_leaves_the_newer_reader_closed
           - canaveral_mesh::journal::tests::projection_is_fixed_per_floor_and_repair_needs_a_confirmed_floor
           - canaveral_mesh::linux::wire::tests::keeps_mutated_owned_route_metric_for_exact_removal
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
       - job: core/linux-mesh-wire
         tests:
           - canaveral_mesh::linux::native::qualification::linux_wire_fixture
-          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
   - capabilities:
       - trait:Adapter.peer_stats
     checks:
@@ -5345,10 +5437,15 @@ coverage:
           - canaveral_network::tests::a_drained_host_switches_mode_and_takes_the_same_project_again
           - canaveral_network::tests::a_local_removal_is_acknowledged_after_a_switch_to_routed
   - capabilities:
-      - feature:host-executor-mesh-prefix-refresh-timer
+      - feature:host-executor-mesh-prefix-refresh-thread
+      - feature:host-executor-stale-mesh-prefixes-fail-closed
+      - feature:mesh-status-report-freshness-bound
     checks:
       - job: core/foundation
-        tests: [canaverald-bin::node_enrolment::executor::threads::tests::every_is_due_once_per_period_and_first_at_once]
+        tests:
+          - canaverald-bin::node_enrolment::executor::threads::tests::refreshing_repeats_on_its_period_and_goes_stale_when_stopped
+          - canaverald-bin::node_enrolment::executor::threads::tests::a_failing_refresh_leaves_no_value
+          - canaverald-bin::node_enrolment::mesh::tests::installed_prefixes_need_a_fresh_report_with_an_open_gate
   - capabilities:
       - feature:project-network-routed-workload-project-route
     checks:
@@ -5357,10 +5454,35 @@ coverage:
       - job: core/project-network-native
         tests: [project_network_native::two_host_project_packets]
   - capabilities:
+      - feature:project-network-links-ipv4-only
+      - feature:project-network-routed-attach-keeps-mesh-route-check
+      - feature:project-network-routed-cross-project-forward-guard
+      - feature:project-network-routed-detach-removes-guest-routes
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::project_links_never_generate_ipv6_addresses]
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
+  - capabilities:
       - feature:project-dns-per-source-limit
     checks:
       - job: core/project-network
         tests: [canaveral_network::policy::tests::dns_limits_meter_each_source_before_the_resolver_accepts]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-dns-full-meter-set-refuses
+      - feature:project-dns-start-up-burst-admitted
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::dns_limits_meter_each_source_before_the_resolver_accepts]
+      - job: core/project-network-native
+        tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-dns-tcp-share-matches-kernel
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::dns_tcp::tests::serves_every_connection_the_kernel_admits_from_one_client]
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]
   - capabilities:

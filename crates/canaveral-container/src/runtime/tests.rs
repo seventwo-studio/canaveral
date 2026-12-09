@@ -59,6 +59,8 @@ struct Fixture {
     require_registry: bool,
     preparer: bool,
     prepared: Vec<(Uuid, Execution, Execution, usize)>,
+    /// The journal root on the organisation namespace, as native labels it.
+    namespace: Option<Uuid>,
 }
 
 #[derive(Clone, Default)]
@@ -82,6 +84,13 @@ impl Engine for Fake {
         let fixture = self.0.lock().unwrap();
         if fixture.unavailable {
             return Err(Error::EngineUnavailable);
+        }
+        if fixture.namespace.is_some_and(|root| root != target.root) {
+            return Ok(Probe {
+                states: vec![EngineMember::Foreign; target.spec.containers.len()],
+                other: Vec::new(),
+                owned_artifacts: false,
+            });
         }
         let states = target
             .spec
@@ -110,6 +119,14 @@ impl Engine for Fake {
             states,
             other: fixture.objects.keys().cloned().collect(),
             owned_artifacts: fixture.extra_owned_artifact,
+        })
+    }
+
+    fn namespace_claim(&mut self, root: Uuid, _: Execution) -> Result<NamespaceClaim, Error> {
+        Ok(match self.0.lock().unwrap().namespace {
+            None => NamespaceClaim::Absent,
+            Some(label) if label == root => NamespaceClaim::ThisJournal,
+            Some(label) => NamespaceClaim::OtherJournal(label),
         })
     }
 
@@ -228,6 +245,9 @@ impl Engine for Fake {
             if !eligible {
                 return Err(Error::EngineUnavailable);
             }
+        }
+        if effect == Effect::Create {
+            fixture.namespace.get_or_insert(target.root);
         }
         fixture.calls.push(effect);
         let limit = fixture.stop_after.take().unwrap_or(ids.len());
@@ -1703,4 +1723,34 @@ fn images_unpack_outside_the_runtime_only_into_its_owned_namespace() {
         ..second
     };
     assert!(runtime.lock().unwrap().image_preparer(foreign).is_none());
+}
+
+#[test]
+fn a_namespace_left_by_another_journal_is_named_and_refuses_create() {
+    let (_dir, fake, mut previous) = fixture();
+    assert_eq!(
+        previous.namespace_claim(req(1).execution).unwrap(),
+        NamespaceClaim::Absent
+    );
+    advance(&mut previous, EFFECTS.len());
+    assert_eq!(
+        previous.namespace_claim(req(1).execution).unwrap(),
+        NamespaceClaim::ThisJournal
+    );
+    // A re-joined host opens a fresh journal against the same engine.
+    let rejoined = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(rejoined.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut driver = reopen(&rejoined, &fake);
+    assert_ne!(driver.root, previous.root);
+    assert_eq!(
+        driver
+            .create(req(1), replica(), &AuthorityFloors::empty())
+            .unwrap(),
+        Outcome::Refused(Refusal::Ownership)
+    );
+    assert_eq!(
+        driver.namespace_claim(req(1).execution).unwrap(),
+        NamespaceClaim::OtherJournal(previous.root)
+    );
+    assert_eq!(fake.0.lock().unwrap().calls.len(), EFFECTS.len());
 }

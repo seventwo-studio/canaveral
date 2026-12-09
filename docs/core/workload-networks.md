@@ -99,7 +99,7 @@ show zero matches before reuse.
 | Between projects | Drop routed and bridged traffic across project boundaries. |
 | Over the mesh | Match the WireGuard interface and the project prefix in both directions. On receipt, the raw prerouting guard admits only sources in the project's own /20 outside the local slice, towards the local slice; host addresses and other projects' sources are dropped before routing. The local bridge still requires the live attachment address and MAC. |
 | External egress | Default to `Egress::None`. `Egress::Outbound` can use the configured uplink with NAT. It excludes private, loopback, link-local, carrier NAT, benchmark, multicast and configured node, mesh and control addresses. Return traffic must be tracked and use the same uplink. The product default belongs to the owner. |
-| IPv6 and other Ethernet types | Drop at the bridge guard. This adapter assigns IPv4 addresses. |
+| IPv6 and other Ethernet types | Drop at the bridge guard. This adapter assigns IPv4 addresses. Every project link (bridge, host port and workload side, in both modes) has kernel IPv6 address generation off before it comes up, so it holds no fe80:: address or route. In routed mode such a route through a port would be a path around the mesh gate, which the worker refuses. |
 
 Placement does not consider egress. The host executor attaches every
 workload with `Egress::None`, and the service specification has no egress
@@ -125,14 +125,31 @@ input guard enforce the same budget per source address first, so one querier
 cannot fill the shared receive queue or TCP accept backlog. Each meter rule
 carries a counter that rises when it drops, and the bridge's inet table lists
 the metered sources in the `dns_queries`, `dns_connects` and
-`dns_connections` sets. Meters
-reset when the bridge table is replaced. Meters need nf_tables dynamic sets
-with `limit` and `ct count`; the native packet fixture proves the
-meters on the target kernel. A UDP answer
+`dns_connections` sets. Each set holds 256 sources, four times the
+endpoints a bridge admits. If a set were full anyway, nf_tables would skip
+the metering rule rather than drop; the rule after each meter refuses a
+source the set does not hold, so a full set refuses new sources instead of
+admitting them unmetered. Meters reset when the bridge table is replaced:
+on every membership change, including a fence, and on every deadline
+renewal, which a running timed attachment makes about every four seconds.
+Each reset gives every source one fresh burst (32 queries and 8
+connections) and stops counting its open TCP connections. With n timed
+attachments on a bridge, one source can therefore pass about 32 + 8n
+queries a second instead of 32: a few times the budget on a small bridge,
+which is accepted for now, but about 16 times it near the 64-endpoint cap.
+The resolver's own per-attachment budget and connection share do not
+reset, so this widens only what reaches the shared receive queue and accept
+backlog. Keeping the meters across replacements needs their sets outside
+the replaced table. Meters need nf_tables dynamic sets
+with `limit` and `ct count`. The native packet fixture proves on the
+target kernel that the meters drop a flood, admit a start-up burst of
+parallel lookups and their retries, admit two TCP connections from one
+source and refuse a third, and that a full set refuses a new source. A UDP answer
 that would exceed 512 bytes sets TC. TCP serves one length-prefixed request
 per connection for up to 500 ms, with a 512-byte request and 800-byte reply
-limit. It admits 64 live TCP connections per project and one per exact
-attachment. The resolver rechecks the attachment before answering. With configured outbound access, A and AAAA
+limit. It admits two live TCP connections per exact attachment, the number
+the kernel admits per source, so it never discards a connection the kernel
+allowed, and 128 per project. The resolver rechecks the attachment before answering. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
 The resolver answers from a view the network controller publishes at every
 journal write and authority refresh, never from the controller itself, so a
@@ -293,11 +310,20 @@ current boot and namespace before accepting project prefixes. Omitting
 allows only the project bridge's exact connected route. Both the mesh
 admission gate and the project packet filter must allow traffic. The executor
 only returns remote addresses for read-back prefixes on a verified mesh path.
-It re-reads them every 250 ms on the DNS thread, so a remote address stops
-being answered within 250 ms of the mesh status losing its open gate,
-kernel deadline or verified path. The mesh rewrites that status on each
-five-second contact, and a status older than seven seconds counts as no
-path.
+A thread of its own re-reads them every 250 ms, so a slow read never delays
+DNS, and DNS uses a read only for one second; if that thread stalls or ends,
+remote addresses stop being answered. The enrolment daemon refreshes the
+mesh status from the worker every 500 ms, also while it waits for the
+authority, and stamps each report as usable for 1.5 s on the boot clock. A
+report without that bound, past it, from another boot, or past its kernel
+deadline counts as no path. So does a peer whose host route to its mesh
+endpoint is missing in the daemon's namespace, which the daemon checks on
+every refresh; see
+[mesh route loss](../../crates/canaverald/README.md#provision-a-routed-namespace-on-each-linux-host). A remote address therefore stops being answered
+within about two seconds of the worker closing its gate, including when a
+repair closes it or a busy worker stops replying. To keep these reads cheap,
+the worker reads WireGuard handshake times for status at most every three
+seconds; the ages it reports are still computed when asked.
 Workloads have no WAN egress through this routed mode.
 
 Set or remove `routedNetwork` only on a host with no project networks.
@@ -349,5 +375,8 @@ slices. Complete cleanup before removing a host, or confirm fencing before
 re-enrolment or reassignment to a different tenant.
 
 The two-namespace packet fixture uses a synthetic routed link to test
-project isolation and TCP traffic. Actual encrypted traffic, relay and
+project isolation and TCP traffic. Its cross-project check gives the client a
+route to the other project through its gateway, so counters on both sides of
+the forward guard show the guard, not a missing route, refuses it. After
+detach it checks that each guest namespace keeps no project route. Actual encrypted traffic, relay and
 revocation across hosts require the enrolled Linux lab.

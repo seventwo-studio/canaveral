@@ -260,38 +260,34 @@ fn published_dns(
 
 /// Project DNS on a thread of its own. It reads the view the network
 /// controller publishes and the publications, never the controller, so an
-/// operation in flight there does not delay it. On a routed host it also
-/// re-reads the mesh's installed project prefixes on its own timer.
+/// operation in flight there does not delay it. On a routed host it reads
+/// the mesh prefixes another thread keeps current, and none once that read
+/// is stale.
 fn start_dns(
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
     project_reads: Arc<Mutex<project_endpoints::Projects>>,
     mesh_prefixes: routed::Installed,
-    refresh: Option<Box<dyn Fn() + Send + Sync>>,
     node: NodeActor,
-) -> Result<threads::DnsPolling, Failure> {
+) -> Result<threads::Polling, Failure> {
     let failing = std::sync::atomic::AtomicBool::new(false);
-    let every = threads::Every::new(routed::PREFIX_REFRESH);
-    threads::DnsPolling::start(move || {
+    threads::Polling::start(&threads::DNS, move || {
         use std::sync::atomic::Ordering;
-        if let Some(refresh) = &refresh {
-            if every.due(std::time::Instant::now()) {
-                refresh();
-            }
-        }
         let served = dns.poll_project(|network, name, clock| {
             let publications = publications.lock().ok()?;
             let project_reads = project_reads.lock().ok()?;
-            let mesh_prefixes = mesh_prefixes.lock().ok()?;
-            published_dns(
-                &publications,
-                &project_reads,
-                &mesh_prefixes,
-                node,
-                network,
-                name,
-                clock,
-            )
+            let none = routed::Prefixes::new();
+            mesh_prefixes.read(std::time::Instant::now(), |installed| {
+                published_dns(
+                    &publications,
+                    &project_reads,
+                    installed.unwrap_or(&none),
+                    node,
+                    network,
+                    name,
+                    clock,
+                )
+            })
         });
         match served {
             // Warn once when polling starts failing, and once when it recovers.
@@ -504,7 +500,7 @@ impl Worker {
             dns: network.dns_server(),
             publications: Arc::default(),
             project_reads: Arc::default(),
-            mesh_prefixes: Arc::default(),
+            mesh_prefixes: Arc::new(threads::Fresh::new(threads::MESH_PREFIX_FRESHNESS)),
             network: Arc::new(Mutex::new(Networks {
                 controller: network,
                 floors: network_floors,
@@ -544,9 +540,9 @@ impl Host {
             self.publications.clone(),
             self.project_reads.clone(),
             self.mesh_prefixes.clone(),
-            routed::prefix_refresh(self).map(|refresh| Box::new(refresh) as Box<_>),
             self.queue.subject.actor(),
         )?;
+        let mut prefixes = routed::prefix_refresh(self)?;
         let output = Arc::clone(&self.output);
         let state_dir = self.state_dir.clone();
         let subject = self.queue.subject;
@@ -595,6 +591,9 @@ impl Host {
                 return Ok(());
             }
             dns.check();
+            if let Some(prefixes) = &mut prefixes {
+                prefixes.check();
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -1354,7 +1353,13 @@ impl Host {
             )
             .map_err(engine_unavailable)?;
         if result != containers::Outcome::Applied(containers::Effect::Create) {
-            return Err(local("host_executor_prepare_unconfirmed"));
+            return Err(local(prepare_refusal(&result, || {
+                self.runtime
+                    .lock()
+                    .map_err(engine_unavailable)?
+                    .namespace_claim(driver.execution)
+                    .map_err(engine_unavailable)
+            })));
         }
         let deadline = binding
             .report()
