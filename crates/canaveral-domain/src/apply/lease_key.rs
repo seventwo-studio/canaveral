@@ -201,3 +201,81 @@ pub(super) fn check_key(
         node: lease.node,
     })
 }
+
+pub(super) fn check_bulk(
+    reader: &impl Reader,
+    at: Timestamp,
+    control: NodeActor,
+    target: LeaseTarget,
+    verifier: Verifier,
+) -> Decision<Result<Timestamp, BulkLeaseRefusal>> {
+    use BulkLeaseRefusal::*;
+    let control = match mutation::current_node(reader, control) {
+        Ok(node) => node,
+        Err(Failure::Rejected(_)) => return Ok(Err(ControlAuthorityRevoked)),
+        Err(error) => return Err(error),
+    };
+    if control.cluster.state != NodeState::Active
+        || !control.cluster.roles.control
+        || control.cluster.placement.fenced
+        || control.cluster.identity.enrolment_public_key.is_none()
+    {
+        return Ok(Err(ControlAuthorityRevoked));
+    }
+
+    let scope = target.scope;
+    if !organisation(reader, scope.project.organisation_id)?
+        .is_some_and(|org| org.state == OrganisationState::Active)
+        || object_resource(reader, project_object(scope.project))?.is_none()
+    {
+        return Ok(Err(WrongTenant));
+    }
+    let Some(Resource::Ephemeral(request)) = object_resource(reader, object(scope))? else {
+        return Ok(Err(WrongTenant));
+    };
+    let Some(lease) = request.lease.filter(|lease| lease.id == scope.lease_id) else {
+        return Ok(Err(WrongExecution));
+    };
+    let credential = match credential(reader, object(scope)) {
+        Ok(credential) => credential,
+        Err(Failure::Rejected(_)) => return Ok(Err(Revoked)),
+        Err(error) => return Err(error),
+    };
+    if !credential.issued.is_some_and(|issued| {
+        issued.lease_id == scope.lease_id && issued.verifier.matches(verifier)
+    }) {
+        return Ok(Err(Revoked));
+    }
+    if lease.node.node_id != target.node.node_id {
+        return Ok(Err(WrongExecution));
+    }
+    if lease.node.incarnation != target.node.incarnation {
+        return Ok(Err(StaleIncarnation));
+    }
+    let node = match mutation::current_node(reader, target.node) {
+        Ok(node) => node,
+        Err(Failure::Rejected(_)) => return Ok(Err(StaleIncarnation)),
+        Err(error) => return Err(error),
+    };
+    if lease.fenced || node.cluster.placement.fenced {
+        return Ok(Err(Fenced));
+    }
+    let deadline = lease
+        .deadline
+        .min(lease.notice_deadline.unwrap_or(lease.deadline));
+    if at >= deadline {
+        return Ok(Err(Expired));
+    }
+    if lease.ended_as.is_some()
+        || !request.state.running()
+        || node.cluster.state != NodeState::Active
+        || node.cluster.identity.enrolment_public_key.is_none()
+        || node.cluster.roles.host.is_empty()
+    {
+        return Ok(Err(Revoked));
+    }
+    if request.state != EphemeralState::Ready && lease.notice_from != Some(EphemeralState::Ready) {
+        return Ok(Err(TargetUnavailable));
+    }
+    Ok(Ok(deadline))
+}

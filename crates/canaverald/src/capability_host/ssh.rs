@@ -374,6 +374,10 @@ fn mutation(request: &Request) -> CapabilityResult<u64> {
 }
 
 impl HostCapabilityProvider for SshProvider {
+    fn file_transfer_route(&self) -> Option<super::FileTransferRoute> {
+        Some(super::FileTransferRoute::Ssh)
+    }
+
     fn advertisement(&self, target: LeaseTarget) -> Advertisement {
         Advertisement {
             version: canaveral_capability::VERSION,

@@ -290,7 +290,7 @@ The prefix for these routes is
 | Method and suffix | Use |
 | --- | --- |
 | `PUT /key` | Claim the key. Send an `Operation-Id` UUID. |
-| `GET /capabilities` | Get `{ channel, advertisement }` for the live agent. |
+| `GET /capabilities` | Get `{ channel, advertisement }` and the selected `fileTransferRoute` when available. |
 | `PUT /capabilities/{capabilityOperation}` | Invoke the named operation. Send `{ channel, request }` and receive the operation's JSON result or an RFC 9457 problem. Directory creation uses the `files.write` route and the `files.mkdir` request operation. |
 | `GET /capability-stream` | Upgrade with the `canaveral.capability.v1` WebSocket subprotocol. |
 
@@ -406,10 +406,62 @@ mutation returns its receipt. A changed request using that number returns
 
 The daemon's default connector refuses with `capability_unavailable`.
 Hosted fixtures exercise the guest and host routes with child processes.
-The real VM transport, power and framebuffer bindings, mesh hop, agent-side
+The real VM transport, power and framebuffer bindings, native mesh binding, agent-side
 display, gestures, Accessibility, Apps, RDP fallback, clipboard
 and audio remain to be built. Native VM acceptance is tracked separately
 from the hosted fixtures.
+
+## Managed file transfer routing
+
+`fileTransferRoute` reports `managed_agent` when the assigned host is active
+and enrolled, the supervisor identifies a private agent attachment for the
+managed execution, and the current guest session advertises a bound upload
+or download operation. It reports `ssh` when an SSH upload or download
+binding is selected as the compatibility provider. The field is absent
+when neither applies. Existing upload and download requests keep their
+current bindings and limits. A remote discovery returns the route and
+channel with an empty public operation list until the bulk transport is
+available.
+
+`canaveral-capability/1` is an internal TLS ALPN. Each daemon uses its enrolled
+certificate and private key. The control client connects to the supervisor's
+private endpoint for the exact host incarnation. It checks the host
+certificate against the current cluster trust bundle, enrolled key and
+installation-bound certificate URI. The receiving host requires mTLS and
+checks the sender's active control role, enrolled identity and current CA
+trust. It reads committed state to validate the organisation, project,
+request, lease key verifier, assigned host incarnation, readiness,
+fencing and current deadline, including an earlier preemption notice.
+The lease ID is the execution identity. Preparation also requires the
+discovered channel and its still-current private agent generation. No
+tenant-visible diagnostic distinguishes a foreign lease from a missing one.
+
+One control connection carries a length-prefixed JSON open of at most
+4 KiB, then independently readable heartbeat or cancellation frames and a
+terminal reply. Discovery responds with route metadata. Preparation
+validates upload or download against that same negotiated guest binding.
+Connection loss or cancellation drops pending preparation; any future
+publication with a lost result must still preserve an uncertain outcome.
+While dispatch is pending, the host rechecks trust and lease authority on
+change notifications and every second. Version 1 exchanges no file data.
+The data protocol must use a separate admission pool and transport lane so
+a blocked data writer cannot delay the control connection.
+
+The host refuses immediately with `job_limit`, `target_limit` or
+`node_limit` after authority verification when the corresponding admission
+limit is full. The defaults are 2 outstanding requests per lease, 4 per
+tenant-scoped target request, and 32 per receiving node. The supervisor
+can override these through `capability_channel::AdmissionLimits`, in
+nondecreasing order with a maximum below the 64-connection control pool.
+Cancellation, revocation and heartbeat use the already admitted control
+connection. They take no additional job slot.
+
+The control router and receiving host service can be wired by the daemon
+supervisor. The fixture uses two loopback endpoints and independent
+authority views. The default CLI on this branch requires a host supervisor
+with a private mesh listener, enrolled node credentials and an
+authoritative lease reader before it can enable remote discovery. No
+cluster records or state format changes are needed for the protocol.
 
 ## Lifecycle
 

@@ -2396,3 +2396,30 @@ coverage:
           - node_driver::idle_tunnel_survives_granted_receive_credit_without_data
           - node_driver::backpressured_tunnel_survives_exhausted_send_credit
           - node_driver::bidirectional_data_refreshes_idle_but_not_absolute_lifetime
+  - capabilities:
+      - query:BulkLease
+      - feature:bulk-capability-lease-refusals-and-public-concealment
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::lease_verifier_requires_live_parents_node_and_notice
+  - capabilities:
+      - feature:bulk-capability-enrolled-node-routing
+      - feature:bulk-capability-live-guest-binding
+      - trait:TargetConnector.managed_agent_generation
+      - trait:HostCapabilityProvider.file_transfer_route
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::control_api_discovers_remote_guest_and_prepares_only_file_operations
+          - canaverald::capability_host::remote::tests::enrolled_tls_pins_host_and_guest_generation
+          - canaverald::capability_host::remote::tests::local_route_requires_enrolment_and_keeps_the_ssh_fallback
+  - capabilities:
+      - feature:bulk-capability-quotas-and-control-lane
+      - feature:bulk-capability-inflight-trust-and-lease-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::cancel_precedes_dispatch_and_control_remains_live_at_job_limit
+          - canaverald::capability_host::remote::tests::quota_limits_are_independent_and_released_on_drop
+          - canaverald::capability_host::remote::tests::trust_and_lease_changes_interrupt_remote_dispatch

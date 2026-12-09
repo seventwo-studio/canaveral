@@ -2306,6 +2306,30 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         lease_id: id(701),
     };
     let verifier = verifier(60);
+    for actor in [CONTROL, HOST] {
+        let mut node = fixture_node(&tx, actor);
+        node.cluster.identity.enrolment_public_key = Some("fixture".into());
+        put_node(&mut tx, node);
+    }
+    let proof = |scope, node, verifier| QueryKind::BulkLease {
+        control: CONTROL,
+        target: LeaseTarget { scope, node },
+        verifier,
+    };
+    let bulk = |tx: &MemoryTransaction, kind| read_as(tx, Actor::Internal, kind);
+    let public = |tx: &MemoryTransaction, scope, verifier| {
+        read_as(
+            tx,
+            Actor::Internal,
+            QueryKind::LeaseTarget { scope, verifier },
+        )
+    };
+    let refused = |tx: &MemoryTransaction, scope, node, verifier, reason| {
+        assert_eq!(
+            bulk(tx, proof(scope, node, verifier)),
+            Ok(View::BulkLease(Err(reason)))
+        );
+    };
     send(
         &mut tx,
         owner,
@@ -2359,6 +2383,36 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         run(&mut tx, conflicting),
         Applied::Rejected(ErrorCode::OperationConflict)
     );
+    use BulkLeaseRefusal::*;
+    let good_proof = proof(scope, HOST, verifier);
+    assert_eq!(bulk(&tx, good_proof.clone()), Ok(View::BulkLease(Ok(110))));
+    assert_eq!(read_as(&tx, owner, good_proof), Err(ErrorCode::NotFound));
+    let other_tenant = LeaseScope {
+        project: ProjectScope {
+            organisation_id: id(603),
+            ..scope.project
+        },
+        ..scope
+    };
+    let other_execution = LeaseScope {
+        lease_id: id(704),
+        ..scope
+    };
+    for (wrong, reason) in [
+        (other_tenant, WrongTenant),
+        (other_execution, WrongExecution),
+    ] {
+        refused(&tx, wrong, HOST, verifier, reason);
+        assert_eq!(public(&tx, wrong, verifier), Err(ErrorCode::NotFound));
+    }
+    let wrong_verifier = super::verifier(61);
+    refused(&tx, scope, HOST, wrong_verifier, Revoked);
+    assert_eq!(public(&tx, scope, wrong_verifier), Err(ErrorCode::NotFound));
+    let mut revoked = tx.clone();
+    let mut control = fixture_node(&revoked, CONTROL);
+    control.cluster.roles.control = false;
+    put_node(&mut revoked, control);
+    refused(&revoked, scope, HOST, verifier, ControlAuthorityRevoked);
     let project = project_object(PROJECT);
     let delete = |seq, tx: &MemoryTransaction| {
         command(
@@ -2396,6 +2450,8 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         }
         put_node(&mut copy, node);
         assert_eq!(read(&copy), Err(ErrorCode::NotFound), "node case {changed}");
+        let reason = [Fenced, Revoked, StaleIncarnation][changed];
+        refused(&copy, scope, HOST, verifier, reason);
     }
     for deleted in [
         obj(Collection::Organisations, PROJECT.organisation_id),
@@ -2452,7 +2508,12 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         panic!("no notice")
     };
     let deadline = notices[0].deadline;
+    assert_eq!(
+        bulk(&tx, proof(scope, HOST, verifier)),
+        Ok(View::BulkLease(Ok(deadline)))
+    );
     advance_fixture_clock(&mut tx, deadline).unwrap();
+    refused(&tx, scope, HOST, verifier, Expired);
     assert_eq!(
         read(&tx),
         Err(ErrorCode::NotFound),

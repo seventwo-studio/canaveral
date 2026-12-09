@@ -261,7 +261,7 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Router, ErrorCode> {
-    make_router(store, config, shutdown, diagnostics, None).await
+    make_router(store, config, shutdown, diagnostics, None, None).await
 }
 
 /// Build an API with the local host's connector supplied by its supervisor.
@@ -272,7 +272,35 @@ pub async fn router_with_connector<S: Store + 'static>(
     connector: Arc<dyn crate::TargetConnector>,
     shutdown: tokio::sync::watch::Receiver<()>,
 ) -> Result<Router, ErrorCode> {
-    make_router(store, config, Some(shutdown), None, Some((node, connector))).await
+    make_router(
+        store,
+        config,
+        Some(shutdown),
+        None,
+        Some((node, connector)),
+        None,
+    )
+    .await
+}
+
+/// Build the control API with a private node capability channel.
+pub async fn router_with_capability_channel<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    node: NodeActor,
+    connector: Arc<dyn crate::TargetConnector>,
+    channel: crate::capability_channel::Client<S>,
+    shutdown: tokio::sync::watch::Receiver<()>,
+) -> Result<Router, ErrorCode> {
+    make_router(
+        store,
+        config,
+        Some(shutdown),
+        None,
+        Some((node, connector)),
+        Some(channel),
+    )
+    .await
 }
 
 async fn make_router<S: Store + 'static>(
@@ -281,10 +309,12 @@ async fn make_router<S: Store + 'static>(
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
     connector: Option<(NodeActor, Arc<dyn crate::TargetConnector>)>,
+    remote: Option<crate::capability_channel::Client<S>>,
 ) -> Result<Router, ErrorCode> {
     let limits = config.limits;
     let dashboard = Dashboard::new(config.dashboard.clone(), &config.origin, config.secure);
-    let state = build_state_with_connector(store, config, shutdown, diagnostics, connector).await?;
+    let state =
+        build_state_with_connector(store, config, shutdown, diagnostics, connector, remote).await?;
     let missing = || async { crate::ApiError(ErrorCode::NotFound) };
     let api = register()
         .fallback(missing)
@@ -308,7 +338,7 @@ pub(crate) async fn build_state<S: Store + 'static>(
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Arc<State<S>>, ErrorCode> {
-    build_state_with_connector(store, config, shutdown, diagnostics, None).await
+    build_state_with_connector(store, config, shutdown, diagnostics, None, None).await
 }
 
 async fn build_state_with_connector<S: Store + 'static>(
@@ -317,6 +347,7 @@ async fn build_state_with_connector<S: Store + 'static>(
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
     connector: Option<(NodeActor, Arc<dyn crate::TargetConnector>)>,
+    remote: Option<crate::capability_channel::Client<S>>,
 ) -> Result<Arc<State<S>>, ErrorCode> {
     if !config.limits.valid() {
         return Err(ErrorCode::InvalidRequest);
@@ -340,14 +371,15 @@ async fn build_state_with_connector<S: Store + 'static>(
     };
     let capability_clock =
         crate::capability_host::ClockProgress::start(&store, shutdown.clone()).await;
-    let capabilities = Arc::new(crate::capability_host::LocalCapabilityHop::new(
+    let local = crate::capability_host::LocalCapabilityHop::new(
         store.clone(),
         node,
         capability_clock.clone(),
         connector,
         config.change_signal.clone(),
         shutdown.clone(),
-    ));
+    );
+    let capabilities = Arc::new(crate::capability_host::remote::RoutingHop { local, remote });
     Ok(Arc::new(State {
         store,
         capabilities,

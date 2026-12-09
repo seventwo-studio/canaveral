@@ -1,0 +1,709 @@
+use super::*;
+use crate::{
+    capability_host::{wire, AgentConnection, RefusingConnector},
+    ApiConfig,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use canaveral_domain::{
+    Batch, Command, CredentialKind, Cursor, HostPlatform, Node, NodeCluster, NodeInventory,
+    Outcome, PublicControlCa, ReadResult, Scope, StorageResult, Versioned,
+};
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    PublicKeyData, SanType,
+};
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use std::{
+    num::NonZeroU64,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+};
+use tokio::{sync::Notify, task::JoinHandle};
+
+const INSTALLATION: Uuid = Uuid::from_u128(10);
+const CONTROL: NodeActor = NodeActor {
+    node_id: Uuid::from_u128(11),
+    incarnation: 1,
+};
+const HOST: NodeActor = NodeActor {
+    node_id: Uuid::from_u128(12),
+    incarnation: 1,
+};
+
+fn scope(id: u128) -> LeaseScope {
+    LeaseScope {
+        project: ProjectScope {
+            organisation_id: Uuid::from_u128(1),
+            project_id: Uuid::from_u128(2),
+        },
+        request_id: Uuid::from_u128(3),
+        lease_id: Uuid::from_u128(id),
+    }
+}
+
+fn identity(actor: NodeActor, issuer: &Issuer<'static, KeyPair>) -> (Node, NodeCredentials) {
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::default();
+    params.subject_alt_names = vec![SanType::URI(
+        format!(
+            "urn:canaveral:node:{INSTALLATION}:{}:{}",
+            actor.node_id, actor.incarnation
+        )
+        .try_into()
+        .unwrap(),
+    )];
+    params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let leaf = params.signed_by(&key, issuer).unwrap();
+    let credentials = NodeCredentials::new(
+        leaf.der().clone(),
+        PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    );
+    let mut cluster = NodeCluster::default();
+    cluster.roles.control = actor == CONTROL;
+    cluster.identity.enrolment_public_key = Some(STANDARD.encode(key.subject_public_key_info()));
+    (
+        Node {
+            id: actor.node_id,
+            name: "Fixture node".into(),
+            created_at: 0,
+            version: 1,
+            inventory: NodeInventory {
+                platform: HostPlatform::Linux,
+                architecture: "aarch64".into(),
+                logical_cpus: 1,
+                memory_bytes: 4096,
+                gpu_memory_bytes: None,
+                reported_at: 0,
+                disk: None,
+                os_name: None,
+                os_version: None,
+                virtualisation: None,
+                health: None,
+            },
+            cluster: Box::new(cluster),
+        },
+        credentials,
+    )
+}
+
+fn credentials() -> (Vec<Node>, NodeCredentials, NodeCredentials) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let (mut control, control_leaf) = identity(CONTROL, &issuer);
+    let (host, host_leaf) = identity(HOST, &issuer);
+    control.cluster.control_ca =
+        Some(PublicControlCa::from_base64(&STANDARD.encode(ca.der())).unwrap());
+    (vec![control, host], control_leaf, host_leaf)
+}
+
+struct State {
+    nodes: Mutex<Vec<Node>>,
+    caller: CapabilityCaller,
+    clock: AtomicU64,
+    revoked: AtomicBool,
+    hold: AtomicBool,
+    checking: Notify,
+    release: Notify,
+}
+
+impl State {
+    fn new(nodes: Vec<Node>, caller: CapabilityCaller) -> Self {
+        Self {
+            nodes: Mutex::new(nodes),
+            caller,
+            clock: AtomicU64::new(1),
+            revoked: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
+            checking: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+}
+
+impl Store for State {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        Ok(true)
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        let value = match query.kind {
+            QueryKind::Clock => View::Clock(self.clock.fetch_add(1, SeqCst)),
+            QueryKind::LocalCluster => View::LocalCluster {
+                installation_id: INSTALLATION,
+                nodes: self.nodes.lock().unwrap().clone(),
+            },
+            QueryKind::LeaseTarget { scope, verifier } => {
+                if scope != self.caller.target.scope
+                    || !verifier.matches(self.caller.verifier)
+                    || self.revoked.load(SeqCst)
+                {
+                    return Ok(Err(ErrorCode::NotFound));
+                }
+                View::LeaseTarget(self.caller.target)
+            }
+            QueryKind::BulkLease {
+                control,
+                target,
+                verifier,
+            } => {
+                assert_eq!(control, CONTROL);
+                if self.hold.swap(false, SeqCst) {
+                    self.checking.notify_one();
+                    self.release.notified().await;
+                }
+                View::BulkLease(if target.scope != self.caller.target.scope {
+                    Err(BulkLeaseRefusal::WrongTenant)
+                } else if self.revoked.load(SeqCst) || !verifier.matches(self.caller.verifier) {
+                    Err(BulkLeaseRefusal::Revoked)
+                } else {
+                    Ok(1000)
+                })
+            }
+            _ => panic!("unexpected fixture query"),
+        };
+        Ok(Ok(Versioned {
+            value,
+            cursor: Cursor(0),
+        }))
+    }
+
+    async fn propose(&self, _: Command) -> StorageResult<Outcome> {
+        unreachable!()
+    }
+    async fn changes(&self, _: Scope, _: Cursor) -> ReadResult<Batch> {
+        unreachable!()
+    }
+}
+
+#[derive(Default)]
+struct Guest {
+    generation: AtomicU64,
+    connects: AtomicU64,
+    peer: Mutex<Option<tokio::io::DuplexStream>>,
+}
+
+impl TargetConnector for Guest {
+    fn managed_agent_generation(&self, _: LeaseTarget) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.generation.load(SeqCst))
+    }
+
+    fn connect(&self, target: LeaseTarget) -> CapabilityFuture<'_, AgentConnection> {
+        Box::pin(async move {
+            self.connects.fetch_add(1, SeqCst);
+            let generation = self
+                .managed_agent_generation(target)
+                .ok_or(ErrorCode::CapabilityUnavailable)?;
+            let stream = self
+                .peer
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or(ErrorCode::CapabilityUnavailable)?;
+            let (reader, writer) = tokio::io::split(stream);
+            Ok(AgentConnection {
+                generation,
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+            })
+        })
+    }
+}
+
+struct Loopback {
+    client: Client<State>,
+    store: Arc<State>,
+    caller: CapabilityCaller,
+    token: String,
+    stop: watch::Sender<()>,
+    host: JoinHandle<std::io::Result<()>>,
+    guest: Arc<Guest>,
+    agent: tokio::io::DuplexStream,
+    changes: ChangeSignal,
+}
+
+impl Loopback {
+    async fn start(limits: AdmissionLimits) -> Self {
+        let (nodes, control_leaf, host_leaf) = credentials();
+        let kind = CredentialKind::LeaseKey;
+        let token = kind.generate().unwrap();
+        let caller = CapabilityCaller {
+            target: LeaseTarget {
+                scope: scope(4),
+                node: HOST,
+            },
+            verifier: kind.verifier(&token).unwrap(),
+        };
+        let store = Arc::new(State::new(nodes.clone(), caller));
+        let control_store = Arc::new(State::new(nodes, caller));
+        let (implementation, agent) = tokio::io::duplex(8192);
+        let guest = Arc::new(Guest {
+            generation: 1.into(),
+            peer: Mutex::new(Some(implementation)),
+            ..Guest::default()
+        });
+        let (stop, shutdown) = watch::channel(());
+        let changes = ChangeSignal::default();
+        let host = Host::new(
+            store.clone(),
+            HOST,
+            host_leaf,
+            guest.clone(),
+            limits,
+            changes.clone(),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let host = tokio::spawn(Arc::new(host).serve(listener, shutdown));
+        let client = Client::new(control_store, control_leaf, move |node| {
+            (node == HOST).then_some(endpoint)
+        });
+        Self {
+            client,
+            store,
+            caller,
+            token,
+            stop,
+            host,
+            guest,
+            agent,
+            changes,
+        }
+    }
+
+    async fn guest_hello(&mut self) -> wire::Binding {
+        let wire::Message::Hello { binding, .. } = wire::receive(&mut self.agent, wire::IO_TIMEOUT)
+            .await
+            .unwrap()
+        else {
+            panic!("expected guest negotiation");
+        };
+        assert_eq!(binding.target, self.caller.target.scope.lease_id);
+        assert_eq!(binding.generation, 1);
+        binding
+    }
+
+    async fn open(&self) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let mut stream = self.client.connect(HOST).await.unwrap();
+        write_frame(
+            &mut stream,
+            &Open {
+                target: self.caller.target,
+                verifier: self.caller.verifier,
+                action: Action::Discover,
+            },
+        )
+        .await
+        .unwrap();
+        stream
+    }
+}
+
+async fn answer_guest(stream: &mut tokio::io::DuplexStream, binding: wire::Binding) {
+    wire::send(
+        stream,
+        &wire::Message::Ready {
+            version: wire::VERSION,
+            binding,
+            advertisement: contract::Advertisement {
+                version: contract::VERSION,
+                operations: vec![
+                    contract::Operation::FilesUpload,
+                    contract::Operation::FilesDownload,
+                ],
+                limits: contract::Limits::default(),
+            },
+        },
+        wire::IO_TIMEOUT,
+    )
+    .await
+    .unwrap();
+}
+
+async fn receive(stream: &mut (impl AsyncRead + Unpin)) -> Response {
+    timeout(CAPABILITY_CONNECT_TIMEOUT, read_frame(stream))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn control_api_discovers_remote_guest_and_prepares_only_file_operations() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let mut stream = lab.open().await;
+    let binding = lab.guest_hello().await;
+    answer_guest(&mut lab.agent, binding).await;
+    let Response::Route(route) = receive(&mut stream).await else {
+        panic!("expected route");
+    };
+    assert_eq!(
+        route.file_transfer_route,
+        Some(FileTransferRoute::ManagedAgent)
+    );
+    assert!(route.advertisement.operations.is_empty());
+    assert_eq!(
+        lab.client
+            .prepare(lab.caller, route.channel, contract::Operation::FilesUpload)
+            .await,
+        Ok(())
+    );
+    assert_eq!(
+        lab.client
+            .prepare(lab.caller, route.channel, contract::Operation::CommandsRun)
+            .await,
+        Err(Refusal::UnsupportedOperation)
+    );
+    assert_eq!(
+        lab.client
+            .prepare(lab.caller, Uuid::nil(), contract::Operation::FilesUpload)
+            .await,
+        Err(Refusal::WrongExecution)
+    );
+
+    let http = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = http.local_addr().unwrap();
+    let router = crate::router_with_capability_channel(
+        lab.client.store.clone(),
+        ApiConfig {
+            origin: format!("http://{address}"),
+            secure: false,
+            dashboard: None,
+            limits: crate::Limits::default(),
+            change_signal: ChangeSignal::default(),
+        },
+        CONTROL,
+        Arc::new(RefusingConnector),
+        lab.client,
+        lab.stop.subscribe(),
+    )
+    .await
+    .unwrap();
+    let mut shutdown = lab.stop.subscribe();
+    let api = tokio::spawn(async move {
+        axum::serve(http, router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .await
+    });
+    let job = lab.caller.target.scope;
+    let url = format!("http://{address}/api/v1/organisations/{}/projects/{}/ephemeral-requests/{}/leases/{}/capabilities",
+        job.project.organisation_id, job.project.project_id, job.request_id, job.lease_id);
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(CAPABILITY_CONNECT_TIMEOUT)
+        .build()
+        .unwrap()
+        .get(url)
+        .header("Authorization", format!("LeaseKey {}", lab.token))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<TargetAdvertisement>()
+        .await
+        .unwrap();
+    assert_eq!(response.channel, route.channel);
+    assert_eq!(
+        response.file_transfer_route,
+        Some(FileTransferRoute::ManagedAgent)
+    );
+    lab.guest.generation.store(2, SeqCst);
+    assert_eq!(lab.guest.connects.load(SeqCst), 1);
+    lab.stop.send_replace(());
+    api.await.unwrap().unwrap();
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn trust_and_lease_changes_interrupt_remote_dispatch() {
+    for revoke_trust in [false, true] {
+        let mut lab = Loopback::start(AdmissionLimits::default()).await;
+        let mut stream = lab.open().await;
+        let _ = lab.guest_hello().await;
+        if revoke_trust {
+            // Keep the node record and key. Remove only the published issuer.
+            lab.store.nodes.lock().unwrap()[0].cluster.control_ca = None;
+        } else {
+            lab.store.revoked.store(true, SeqCst);
+        }
+        lab.changes.notify();
+        let Response::Refused(refusal) = receive(&mut stream).await else {
+            panic!("expected refusal");
+        };
+        assert_eq!(
+            refusal,
+            if revoke_trust {
+                Refusal::ControlAuthorityRevoked
+            } else {
+                Refusal::Lease(BulkLeaseRefusal::Revoked)
+            }
+        );
+        lab.stop.send_replace(());
+        lab.host.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancel_precedes_dispatch_and_control_remains_live_at_job_limit() {
+    let mut lab = Loopback::start(AdmissionLimits {
+        per_job: 1,
+        ..AdmissionLimits::default()
+    })
+    .await;
+    lab.store.hold.store(true, SeqCst);
+    let mut stream = lab.open().await;
+    timeout(CAPABILITY_CONNECT_TIMEOUT, lab.store.checking.notified())
+        .await
+        .unwrap();
+    write_frame(&mut stream, &Control::Cancel).await.unwrap();
+    assert!(matches!(
+        receive(&mut stream).await,
+        Response::Refused(Refusal::Cancelled)
+    ));
+    lab.store.release.notify_one();
+    assert_eq!(lab.guest.connects.load(SeqCst), 0);
+
+    let mut stream = lab.open().await;
+    let _ = lab.guest_hello().await;
+    assert!(matches!(
+        lab.client.discover(lab.caller).await,
+        Err(Refusal::JobLimit)
+    ));
+    write_frame(&mut stream, &Control::Ping(7)).await.unwrap();
+    assert!(matches!(receive(&mut stream).await, Response::Pong(7)));
+    write_frame(&mut stream, &Control::Cancel).await.unwrap();
+    assert!(matches!(
+        receive(&mut stream).await,
+        Response::Refused(Refusal::Cancelled)
+    ));
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[test]
+fn quota_limits_are_independent_and_released_on_drop() {
+    let admission = Admission::new(AdmissionLimits {
+        per_job: 1,
+        per_target: 2,
+        per_node: 3,
+    })
+    .unwrap();
+    let job = admission.take(scope(4)).unwrap();
+    assert!(matches!(admission.take(scope(4)), Err(Refusal::JobLimit)));
+    let second = admission.take(scope(5)).unwrap();
+    assert!(matches!(
+        admission.take(scope(6)),
+        Err(Refusal::TargetLimit)
+    ));
+    let other = LeaseScope {
+        request_id: Uuid::from_u128(10),
+        ..scope(4)
+    };
+    let _other = admission.take(other).unwrap();
+    assert!(matches!(
+        admission.take(LeaseScope {
+            lease_id: Uuid::from_u128(11),
+            ..other
+        }),
+        Err(Refusal::NodeLimit)
+    ));
+    drop((job, second));
+    assert!(admission.take(scope(4)).is_ok());
+}
+
+#[tokio::test]
+async fn enrolled_tls_pins_host_and_guest_generation() {
+    let (nodes, control, host) = credentials();
+    let caller = CapabilityCaller {
+        target: LeaseTarget {
+            scope: scope(4),
+            node: HOST,
+        },
+        verifier: serde_json::from_value(serde_json::json!(vec![1_u8; 32])).unwrap(),
+    };
+    let store = Arc::new(State::new(nodes, caller));
+    let (guest_side, mut agent) = tokio::io::duplex(8192);
+    let guest = Arc::new(Guest {
+        generation: 1.into(),
+        peer: Mutex::new(Some(guest_side)),
+        ..Guest::default()
+    });
+    let (stop, shutdown) = watch::channel(());
+    let host = Host::new(
+        store.clone(),
+        HOST,
+        host,
+        guest.clone(),
+        AdmissionLimits::default(),
+        ChangeSignal::default(),
+        shutdown,
+    )
+    .await
+    .unwrap();
+    let name = rustls::pki_types::ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into());
+    let authority = tls::Cluster::load(&*store).await.unwrap();
+    let connector =
+        tokio_rustls::TlsConnector::from(Arc::new(control.client(authority, CONTROL).unwrap()));
+    let (server, client) = tokio::io::duplex(16 * 1024);
+    let (outcome, refused) = tokio::join!(
+        host.connection(server),
+        connector.connect(name.clone(), client)
+    );
+    assert!(matches!(outcome, Err(Refusal::ControlAuthorityRevoked)));
+    assert!(refused.is_err());
+
+    let authority = tls::Cluster::load(&*store).await.unwrap();
+    let connector =
+        tokio_rustls::TlsConnector::from(Arc::new(control.client(authority, HOST).unwrap()));
+    let exchange = |action| {
+        let name = name.clone();
+        let host = &host;
+        let connector = &connector;
+        async move {
+            let (server, client) = tokio::io::duplex(16 * 1024);
+            let request = async {
+                let mut stream = connector.connect(name, client).await.unwrap();
+                write_frame(
+                    &mut stream,
+                    &Open {
+                        target: caller.target,
+                        verifier: caller.verifier,
+                        action,
+                    },
+                )
+                .await
+                .unwrap();
+                receive(&mut stream).await
+            };
+            let (outcome, reply) = tokio::join!(host.connection(server), request);
+            assert_eq!(outcome, Ok(()));
+            reply
+        }
+    };
+    let guest_handshake = async {
+        let wire::Message::Hello { binding, .. } =
+            wire::receive(&mut agent, wire::IO_TIMEOUT).await.unwrap()
+        else {
+            panic!("expected guest negotiation");
+        };
+        answer_guest(&mut agent, binding).await;
+    };
+    let (discovery, ()) = tokio::join!(exchange(Action::Discover), guest_handshake);
+    let Response::Route(route) = discovery else {
+        panic!("expected route");
+    };
+    let prepare = Action::Prepare {
+        channel: route.channel,
+        operation: contract::Operation::FilesDownload,
+    };
+    assert!(matches!(exchange(prepare).await, Response::Prepared));
+    guest.generation.store(2, SeqCst);
+    assert!(matches!(
+        exchange(prepare).await,
+        Response::Refused(Refusal::WrongExecution)
+    ));
+    assert_eq!(guest.connects.load(SeqCst), 1);
+    stop.send_replace(());
+}
+
+#[tokio::test]
+async fn local_route_requires_enrolment_and_keeps_the_ssh_fallback() {
+    use crate::{
+        CapabilityProvider, ProviderBindings, SshBinding, SshCredential, SshEndpoint, SshKey,
+        SshProvider, SshSocket, SshTransports,
+    };
+    use contract::Operation::{FilesDownload, FilesUpload};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct NoConnection;
+    impl SshEndpoint for NoConnection {
+        fn connect(&self, _: LeaseTarget, _: Uuid) -> CapabilityFuture<'_, SshSocket> {
+            panic!("advertising the SSH route must not open a connection")
+        }
+    }
+
+    let (nodes, _, _) = credentials();
+    let target = LeaseTarget {
+        scope: scope(4),
+        node: HOST,
+    };
+    let caller = CapabilityCaller {
+        target,
+        verifier: serde_json::from_value(serde_json::json!(vec![1_u8; 32])).unwrap(),
+    };
+    let store = Arc::new(State::new(nodes, caller));
+    let guest = Arc::new(Guest {
+        generation: 1.into(),
+        ..Guest::default()
+    });
+    let local = LocalCapabilityHop::new(
+        store.clone(),
+        Some(HOST),
+        Arc::default(),
+        guest.clone(),
+        ChangeSignal::default(),
+        None,
+    );
+    let mut bindings = ProviderBindings::guest();
+    let private = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(private.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let ssh = SshProvider::new(
+        private.path(),
+        SshBinding {
+            target,
+            execution: target.scope.lease_id,
+            account: "fixture".into(),
+            host_key: None,
+            confined_files: true,
+        },
+        Arc::new(NoConnection),
+        SshCredential::Injected(Arc::new(SshKey::generate().unwrap())),
+        SshTransports::default(),
+    )
+    .unwrap();
+    bindings.bind(FilesUpload, Some(CapabilityProvider::Host(ssh)));
+    let mut active = bindings
+        .negotiate(
+            target,
+            Some(&contract::Advertisement {
+                version: contract::VERSION,
+                operations: vec![FilesDownload],
+                limits: contract::Limits::default(),
+            }),
+            false,
+        )
+        .unwrap();
+    active.guest_generation = Some(NonZeroU64::MIN);
+
+    assert_eq!(
+        local_route(&local, target, &active).await,
+        Some(FileTransferRoute::ManagedAgent)
+    );
+    guest.generation.store(0, SeqCst);
+    assert_eq!(
+        local_route(&local, target, &active).await,
+        Some(FileTransferRoute::Ssh)
+    );
+    guest.generation.store(1, SeqCst);
+    store.nodes.lock().unwrap()[1]
+        .cluster
+        .identity
+        .enrolment_public_key = None;
+    assert_eq!(
+        local_route(&local, target, &active).await,
+        Some(FileTransferRoute::Ssh)
+    );
+}

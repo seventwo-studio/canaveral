@@ -29,6 +29,7 @@ pub use ssh::{
     SshSecretResolver, SshSocket, SshTransports, SshUnresolved,
 };
 mod providers;
+pub mod remote;
 pub use lifecycle::{
     LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,
     LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence, LifecycleStatus,
@@ -58,6 +59,11 @@ pub struct AgentConnection {
 
 pub trait TargetConnector: Send + Sync {
     fn connect(&self, target: LeaseTarget) -> CapabilityFuture<'_, AgentConnection>;
+
+    /// The live private agent attachment for a platform-managed execution.
+    fn managed_agent_generation(&self, _target: LeaseTarget) -> Option<NonZeroU64> {
+        None
+    }
 
     fn providers(&self, _target: LeaseTarget) -> ProviderBindings {
         ProviderBindings::guest()
@@ -90,11 +96,24 @@ pub struct CapabilityCall {
     pub request: Request,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferRoute {
+    ManagedAgent,
+    Ssh,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetAdvertisement {
     pub channel: Uuid,
     pub advertisement: Advertisement,
+    #[serde(
+        default,
+        rename = "fileTransferRoute",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub file_transfer_route: Option<FileTransferRoute>,
 }
 
 /// The control-to-host seam. Both calls carry a lease proof and the exact host incarnation.
@@ -612,10 +631,13 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
             self.check(caller).await?;
             let mut session = self.session(caller, None)?;
             let advertisement = session.ready().await?;
+            let file_transfer_route =
+                remote::local_route(self, caller.target, &advertisement).await;
             revalidate(&*self.store, &self.clock, caller).await?;
             Ok(TargetAdvertisement {
                 channel: session.channel,
                 advertisement: advertisement.advertisement.clone(),
+                file_transfer_route,
             })
         })
     }
@@ -882,6 +904,7 @@ async fn run(
                 Deadlines::default(),
             )
             .await
+            .map(|driver| (driver, connection.generation))
             .map_err(|_| ErrorCode::CapabilityChannelLost)
         };
         let connection = if bindings.uses_guest() && (lifecycle.is_none() || expected.is_some()) {
@@ -898,10 +921,17 @@ async fn run(
                 .as_ref()
                 .ok()
                 .and_then(Option::as_ref)
-                .map(NodeDriver::advertisement),
+                .map(|(driver, _)| driver.advertisement()),
             lifecycle.is_some(),
         ) {
-            Ok(active) => Arc::new(active),
+            Ok(mut active) => {
+                active.guest_generation = connection
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|(_, generation)| *generation);
+                Arc::new(active)
+            }
             Err(error) => return error,
         };
         if active.advertisement.operations.is_empty() {
@@ -910,7 +940,7 @@ async fn run(
             }
         }
         status.send_replace(SessionState::Open(active.clone()));
-        if let Some(driver) = connection.ok().flatten() {
+        if let Some((driver, _)) = connection.ok().flatten() {
             break (driver, active, expected);
         }
         let poll_guest = lifecycle.is_some() && bindings.uses_guest();

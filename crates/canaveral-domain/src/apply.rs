@@ -1133,6 +1133,18 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         QueryKind::LeaseKeyPrevious { scope } => {
             View::LeaseKeyPrevious(lease_key::previous(reader, identity, scope)?)
         }
+        QueryKind::BulkLease {
+            control,
+            target,
+            verifier,
+        } => {
+            if !matches!(identity, Identity::Internal) {
+                return Err(ErrorCode::NotFound.into());
+            }
+            View::BulkLease(lease_key::check_bulk(
+                reader, at, control, target, verifier,
+            )?)
+        }
         QueryKind::LeaseTarget { scope, verifier }
         | QueryKind::LifecycleLeaseTarget { scope, verifier } => {
             if !matches!(identity, Identity::Internal) {

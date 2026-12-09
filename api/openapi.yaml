@@ -3045,6 +3045,10 @@ components:
       required: [channel, advertisement]
       properties:
         channel: {$ref: '#/components/schemas/Id'}
+        fileTransferRoute:
+          type: string
+          enum: [managed_agent, ssh]
+          description: Selected file transfer transport when a provider is available. Managed-agent bulk data is reserved for a later protocol version.
         advertisement:
           type: object
           additionalProperties: false
