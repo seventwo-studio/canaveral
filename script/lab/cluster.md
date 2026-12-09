@@ -370,10 +370,11 @@ are still active in the control inventory.
 
 Read the pinned source's `docs/core/containers.md` three-node runbook
 and `docs/core/workload-networks.md` before starting the supervisor.
-Use c1 for control only and c2 for direct container placement. Add c3 as
-a second container host for the spread check, as described below.
-The c1 bootstrap node has no member enrolment file, so starting its
-supervisor at `ca7774b2` returned `host_executor_enrolment_missing`.
+Use c2 for direct container placement. Add c3 as a second container host
+for the spread check, and from `e48b202e` make c1 a third, as described
+below. Before `e48b202e` the c1 bootstrap node had no member enrolment
+file: starting its supervisor at `ca7774b2` returned
+`host_executor_enrolment_missing`, so c1 stayed control only.
 
 Enrol c2 as guest root from the start with a token for the container role
 (`{"control":false,"host":["container"]}`). Keep the state, runtime, and
@@ -422,8 +423,40 @@ Stop c3's member unit and start it again with the same arguments and
 `CANAVERAL_HOST_EXECUTOR_QUEUE` set, wait for the gate and both direct
 paths, then start the host executor unit. Last, give c3 the dedicated
 tenancy and permanent budget with `node update` from the operator session.
-The c1 bootstrap node has no member enrolment file, so it can't run a host
-executor.
+
+### Make c1, the first control node, a container host
+
+From `e48b202e`, follow the pinned source's "Use the first control node as
+the container host" steps in `docs/core/containers.md`. In this cluster
+they map to these actions:
+
+1. Keep c1's root-owned state directory and its API, TLS and replication
+   arguments. Check that the `--enrolment-bind` address is bound on c1's
+   `eth0`. In these guests it is a DHCP address, so it must not change
+   while c1 is the control node.
+2. The mesh worker for c1's node ID is already running from the mesh
+   qualification; leave it running. Create the private queue directory
+   with mode 0700. Stop the control unit, then start `serve` again with the
+   same arguments plus `--control true --host true`, keeping
+   `--ordinary-renewal true`, and with `CANAVERAL_HOST_EXECUTOR_QUEUE` set
+   to the queue. Wait for `node-enrolment.json` in the state directory, then
+   for an open gate with both direct paths in `status --local`.
+3. From the operator session, run `node update` on c1 with roles
+   `{"control":true,"host":["container"]}`, the dedicated tenancy and the
+   permanent budget. c1 was formed with `{"control":true,"host":["vm"]}`
+   and shared tenancy. Repeat c3's host setup in c1: containerd, the
+   bounded cache, the executor cgroup and the sysctls. Give c1 its own
+   project range, for example `10.83.0.0/24`. Pin c1's own tool digests: its
+   `nft` package was a different build from c2's, so a copied configuration
+   names the wrong digest. Start the host executor unit with the same
+   state directory and queue.
+
+Check c1's own mesh admission from the mesh worker's status file, as root:
+`runtime/mesh-status.json` field `kernelDeadline` holds the boot ID and the
+CLOCK_BOOTTIME deadline. Control admits c1's own poll only when the
+remaining time is between 10 and 20 seconds. The daemon logs at INFO, and
+poll failures are DEBUG, so a refused self-poll doesn't show in the
+journal.
 
 ## Submit the digest-pinned service
 
@@ -579,6 +612,27 @@ c3's supervisor unit alone. The c3 replica must stop, and a new permit
 must reach Ready on c3. Control must commit no exit for the old permit.
 `observed` must show `exits: 0` for both replicas, and the private
 containerd on c3 must list only the new task.
+
+## Check the first node as a host
+
+With c1 a container host, create a three-replica copy of the server spec.
+Expect one replica per host and `replicaSteps` naming c1, c2 and c3, and a
+task on each host that resolves its own replica and answers HTTP 200.
+
+Run three checks while it runs, recording each host's queue, containerd
+tasks with PIDs and the workload cgroups with process count and `frozen`.
+
+- Restart c1's control unit (`serve` with control and host). c1's task must
+  keep its PID and permit and stay Ready.
+- Restart c1's supervisor unit alone. Its cgroup must be frozen and empty
+  and a new permit must reach Ready on c1, with no exit committed.
+- Stop c1's control unit and leave it stopped. Each queued
+  `<permit>-execution.json` holds `armed_deadline.due` in CLOCK_BOOTTIME
+  nanoseconds. Convert it to wall time and sample each host's cgroups every
+  250 ms in a transient guest unit. Every workload must be frozen and empty
+  at its last armed deadline, about 88 seconds after the last renewal.
+  Start the control unit again with the same arguments and environment.
+  The gate must reopen and every replica must come back.
 
 ## Result at 021928ad (single-machine rehearsal)
 
@@ -751,6 +805,64 @@ with no conditions.
   (`host_executor_engine_unavailable`) on c3, 88 ms after a fence during
   the scale from 3 to 2. The shim exited 242 ms later and the scale-down
   settled normally.
+
+## Result at e48b202e (single-machine rehearsal)
+
+The same three guests on one Mac ran this result too. It is not
+separate-machine acceptance. c1, the first control voter, became a third
+container host by the first-node steps; c2 and c3 were unchanged.
+
+- Overnight the daily `systemd-networkd` restart removed the mesh peer
+  routes again. nginx's replica was lost; the guest journals had rotated,
+  so when is unknown. After the routes were re-added, all six paths
+  verified, and control placed nginx again, Ready 45 seconds later.
+- One `executor-native` run, the containerd/runc fixture, the network
+  packet and coverage fixtures and the Linux mesh wire fixture passed in
+  c1. The client watcher's first five queries (2.3 seconds) went
+  unanswered before it answered; at 1b42a89b the first query answered.
+- The same binary was installed on all three guests. c2 and c3 reopened
+  their gates with both paths verified.
+- On c1, `node-enrolment.json` appeared one second after `serve` started
+  with `--control true --host true`, and the gate was open with both paths
+  five seconds later. c1 reported its own mesh read-back as node and
+  incarnation 1.
+- Over 180 seconds, c1's kernel gate deadline was bound to the current
+  boot and refreshed every 5.0 seconds, with 14.96 to 19.95 seconds
+  remaining. It never left the 10–20 second self-admission window; c2
+  matched.
+- A three-replica service put one replica on each host in 33 seconds.
+  `replicaSteps` named c1, c2 and c3, and each host's task resolved its
+  own replica and answered HTTP 200.
+- Restarting c1's control unit reopened the gate in 7 seconds. The c1
+  task kept its PID and permit and stayed Ready.
+- Restarting c1's supervisor froze and emptied the old cgroup at once.
+  The new permit was Ready 34 seconds later, with no committed exit.
+- With control stopped, every container ran until its last armed
+  deadline. The first 250 ms sample after the deadline found its cgroup
+  frozen and empty: c3 by 128 ms, c2 by 34 and 167 ms, c1 by 41 ms. All
+  ended `host_executor_lease_expired`, about 88 seconds after the last
+  renewal. After the control unit started again, the API answered in
+  12 seconds, and all four replicas were Ready 40 seconds after the start.
+- With c1 and c3 budgets at zero, two servers on c2 answered 1200 and
+  1199 of 1200 DNS queries at 250 ms. The only miss was the second
+  server's first query, a SERVFAIL as it turned Ready. Readiness didn't
+  change, and c2 logged no `RateLimited` renewal failure.
+- Under capture, the client resolved A 10.81.0.195, fetched
+  `HTTP/1.1 200 OK`, and control committed `exit_status 0`. Deleting the
+  running second server took 9 seconds.
+- New services showed `pending`, then `placed`, with no `blocked` or
+  `images_unresolved`, polled every 0.3 seconds.
+- Scaling a six-replica service (2+2+2) to three fenced one replica per
+  host. No `host_executor_engine_unavailable` appeared on any host.
+- From a tenant task on c1 or c2, only UDP 53 on the bridge gateway
+  answered. c1's control ports 18080, 18443 and 18444 timed out on the
+  gateway, because the project input guard drops all other bridge input.
+  The primary, mesh endpoint and overlay addresses were unreachable: the
+  task network has only its on-link /28 and no default route. This was a
+  hand-made probe from the task's network namespace.
+- While control was down, c2 and c3 logged the mesh plan fetch and
+  inventory contact failures as `could not authenticate a control node
+  with the configured trust bundle`, although nothing was listening.
 
 Remove the client and server through Canaveral after verification. Check
 that the task, namespace, veth, rules and DNS answer are gone before
