@@ -614,7 +614,15 @@ when the host has no executor, naming the replica and the retired permit.
 Each replica shows only its newest refusal, and none once a later permit of
 that replica has reported, so a ready service lists no refusal it has moved
 past.
-An ambiguous launch stays unknown.
+An ambiguous launch stays unknown, and control holds the replica's start.
+The condition names what control saw. `execution_launch_unconfirmed` means
+the host accepted the launch but never reported a start.
+`execution_supervision_lost` means the host reported a start and then
+reported unknown, for example after its executor stopped and the receipt
+lapsed. Both offer `observe_again` and `clear_hold` and release the same way.
+A remote start hold recorded before these names existed shows the generic
+`execution_start_indeterminate`, which a local start hold still uses. Control
+renames it on the next change to any of the service's runs.
 
 The host runs the declared named-port TCP probes from a disposable trusted
 thread in the replica's pinned network namespace. A failed probe withdraws

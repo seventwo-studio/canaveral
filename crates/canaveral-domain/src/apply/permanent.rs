@@ -489,7 +489,7 @@ pub(super) fn retire_refused_remote_run(
     run.resolution = Some(PermanentResolution::Absent);
     let message = format!("Replica {}, permit {}", work.replica, work.permit.id);
     value.conditions.retain(|condition| {
-        condition.reason != PermanentHold::Start.reason()
+        !PermanentHold::is_start_reason(&condition.reason)
             || condition.message.as_deref() != Some(message.as_str())
     });
     plan.put(
@@ -1159,24 +1159,20 @@ fn change_run(
     } else {
         runs.remove(&work.permit.id);
     }
+    let holds = runs.values().filter_map(hold_condition).collect::<Vec<_>>();
+    // A remote start hold stored under the generic start reason is replaced
+    // by its remote reason on the next run change.
+    let relabelled = value.conditions.iter().any(|condition| {
+        condition.reason == PermanentHold::Start.reason() && !holds.contains(condition)
+    });
     let condition_changed = before.and_then(|run| run.hold) != after.and_then(|run| run.hold)
-        || before.is_some_and(missing_exit_evidence) != after.is_some_and(missing_exit_evidence);
+        || before.is_some_and(missing_exit_evidence) != after.is_some_and(missing_exit_evidence)
+        || relabelled;
     if condition_changed {
         value
             .conditions
             .retain(|condition| !is_run_condition(condition));
-        value.conditions.extend(runs.values().filter_map(|run| {
-            let hold = run.hold?;
-            Some(PermanentCondition {
-                kind: PermanentConditionType::HostUncertain,
-                reason: hold.reason().into(),
-                message: Some(format!(
-                    "Replica {}, permit {}",
-                    run.work.replica, run.work.permit.id
-                )),
-                choices: vec!["observe_again".into(), "clear_hold".into()],
-            })
-        }));
+        value.conditions.extend(holds);
         value.conditions.extend(
             runs.values()
                 .filter(|run| missing_exit_evidence(**run))
@@ -1388,19 +1384,48 @@ pub(super) fn refresh_volumes(
     Ok(plan)
 }
 
+/// The operation id control records when it dispatches a remote run. A local
+/// driver records its own journal operation id instead.
+pub(super) fn remote_operation(work: PermanentWork) -> Uuid {
+    Uuid::from_u128(work.permit.id.into())
+}
+
+/// The condition a held run shows. A remote start hold names what control
+/// knows: the host accepted the launch but never confirmed a start, or it
+/// reported a start and then stopped confirming supervision. The hold, its
+/// choices and its release are the same for both.
+fn hold_condition(run: &PermanentRun) -> Option<PermanentCondition> {
+    let hold = run.hold?;
+    let remote = run.first_dispatch == Some(remote_operation(run.work));
+    let reason = match hold {
+        PermanentHold::Start if remote && run.sample.is_some() => PermanentHold::SUPERVISION_LOST,
+        PermanentHold::Start if remote => PermanentHold::LAUNCH_UNCONFIRMED,
+        hold => hold.reason(),
+    };
+    Some(PermanentCondition {
+        kind: PermanentConditionType::HostUncertain,
+        reason: reason.into(),
+        message: Some(format!(
+            "Replica {}, permit {}",
+            run.work.replica, run.work.permit.id
+        )),
+        choices: vec!["observe_again".into(), "clear_hold".into()],
+    })
+}
+
 fn is_run_condition(condition: &PermanentCondition) -> bool {
     matches!(
         condition.reason.as_str(),
         "exit_evidence_missing" | "registry_resolution_unconfirmed"
-    ) || [
-        PermanentHold::Create,
-        PermanentHold::Start,
-        PermanentHold::Stop,
-        PermanentHold::Destroy,
-        PermanentHold::Observe,
-    ]
-    .iter()
-    .any(|hold| condition.reason == hold.reason())
+    ) || PermanentHold::is_start_reason(&condition.reason)
+        || [
+            PermanentHold::Create,
+            PermanentHold::Stop,
+            PermanentHold::Destroy,
+            PermanentHold::Observe,
+        ]
+        .iter()
+        .any(|hold| condition.reason == hold.reason())
 }
 
 /// A refused launch names its replica and retired permit. Only the newest

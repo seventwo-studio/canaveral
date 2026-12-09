@@ -1077,7 +1077,7 @@ fn report(
                 && registry_allowed(reader, view.resource.project)? =>
         {
             update(PermanentRunUpdate::MarkDispatched {
-                operation_id: Uuid::from_u128(work.permit.id.into()),
+                operation_id: permanent::remote_operation(work),
                 unstarted: true,
             })
         }

@@ -666,6 +666,12 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_service_shows_only_the_newest_refusal_and_none_once_a_later_permit_reports
   - capabilities:
+      - feature:remote-start-hold-names-launch-or-supervision-loss
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_remote_start_hold_names_its_history_and_replaces_the_generic_reason
+  - capabilities:
       - feature:host-executor-retires-an-emptied-namespace
       - container-operation:Runtime.retire_empty_namespace
     checks:
