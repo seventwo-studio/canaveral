@@ -930,6 +930,14 @@ namespace, with a /26 slice per host in a /20 per project.
   namespace. With `KeepConfiguration=dhcp` in a drop-in for the uplink's
   `.network` file as well as the README drop-in, the restart interrupted
   nothing; either setting alone did not.
+- Confirmation at 55526783: the binary replaced 8d4053b0 on all three
+  guests; all gates reopened with both paths and the two replicas were
+  Ready 35 seconds after the host restarts. The Linux mesh wire fixture,
+  including the repair stages, and the `core/linux-mesh-wire` coverage
+  check passed in c1. The networkd restart behaved as at 8d4053b0: with
+  the README drop-in only, both peer routes went, no condition was
+  logged and traffic stayed down until the routes were added by hand;
+  with both drop-ins, nothing was interrupted.
 
 To leave and join again from a clean state, stop the host's units, then
 remove its containerd tasks and containers, the images of the
