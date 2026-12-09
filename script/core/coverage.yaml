@@ -5413,6 +5413,13 @@ coverage:
       - job: core/project-network-native
         tests: [project_network_native::two_host_project_packets]
   - capabilities:
+      - feature:project-network-peers-keep-no-flow-state
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::mesh_path_rules_keep_no_connection_state_or_address_rewrite]
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
+  - capabilities:
       - network-error:ModeChanged
       - feature:project-network-mode-change-requires-drain
       - feature:project-network-slice-generation-in-both-modes
