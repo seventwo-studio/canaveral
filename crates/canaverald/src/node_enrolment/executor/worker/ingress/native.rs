@@ -499,7 +499,7 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         .attach_ingress(next.clone(), source, &replacement, &floors)
         .is_err());
     assert!(!local
-        .cleanup_routed(project, first_slice, Some(source), &floors)
+        .cleanup_slice(project, first_slice, Some(source), &floors)
         .unwrap());
     projection.revision += 1;
     projection.publications.clear();

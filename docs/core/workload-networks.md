@@ -10,7 +10,7 @@ Enrolled Linux hosts can also use committed routed project slices.
 | Ensure | Install the project generation on a subnet selected deterministically from the configured private range. Probe other subnets in a deterministic order when a live project already holds the first choice. |
 | Ensure routed | Install the exact committed /26 and verify the host and mesh ranges before adding the bridge. |
 | Attach | Reserve an address and return a handle bound to the project, assignment and attachment. The Linux consumer supplies an open descriptor for a network namespace that contains only loopback. Outbound attachments need an uplink and timed attachments need at least four seconds remaining at admission. |
-| Attach routed | Install the exact reserved address on the routed slice. This path requires an attachment deadline and permits project traffic only. |
+| Attach routed | Install the exact reserved address on the routed slice. The workload namespace routes the project's /20 through the slice gateway, whatever its egress, so it reaches the project's slices on other hosts; only `Egress::Outbound` adds a default route. This path requires an attachment deadline and permits project traffic only. |
 | Ready | Add or withdraw the service and replica name from the project's `cnv` DNS zone. |
 | Renew deadline | Replace a live attachment's cutoff with a strictly later certified deadline in the same boot. The exact handle and previously installed cutoff bind the change. |
 | Fence | Withdraw all endpoints of the assignment and block their traffic. An optional deadline also fences the endpoints in the kernel. |
@@ -95,11 +95,17 @@ show zero matches before reuse.
 | Traffic | Decision |
 | --- | --- |
 | Between members | Allow IPv4 and ARP between owned ports of the same bridge. The source must match the port's assigned IPv4 and MAC. ARP must carry the same sender IPv4 and MAC. Forwarded IPv4 must also match the destination port's IPv4 and MAC. |
-| To the node | Permit UDP and TCP DNS to the assigned project gateway port from its own bridge. Drop other local traffic, including control listeners. |
+| To the node | Permit UDP and TCP DNS to the assigned project gateway port from its own bridge. Per-source meters drop UDP queries over 32 a second, new TCP connections over 4 a second (burst 8) and a third open TCP connection before the resolver sees them. Drop other local traffic, including control listeners. |
 | Between projects | Drop routed and bridged traffic across project boundaries. |
 | Over the mesh | Match the WireGuard interface and the project prefix in both directions. On receipt, the raw prerouting guard admits only sources in the project's own /20 outside the local slice, towards the local slice; host addresses and other projects' sources are dropped before routing. The local bridge still requires the live attachment address and MAC. |
 | External egress | Default to `Egress::None`. `Egress::Outbound` can use the configured uplink with NAT. It excludes private, loopback, link-local, carrier NAT, benchmark, multicast and configured node, mesh and control addresses. Return traffic must be tracked and use the same uplink. The product default belongs to the owner. |
-| IPv6 and other Ethernet types | Drop at the bridge guard. This adapter assigns IPv4 addresses. |
+| IPv6 and other Ethernet types | Drop at the bridge guard. This adapter assigns IPv4 addresses. Every project link (bridge, host port and workload side, in both modes) has kernel IPv6 address generation off before it comes up, so it holds no fe80:: address or route. In routed mode such a route through a port would be a path around the mesh gate, which the worker refuses. |
+
+Placement does not consider egress. The host executor attaches every
+workload with `Egress::None`, and the service specification has no egress
+requirement to place against. Adding one, with a host egress capability and
+a placement reason for hosts without it, is an owner decision and a format
+change.
 
 Configure the denied list with all additional node, mesh and control-plane
 destinations reachable through the uplink. The threat model includes malformed
@@ -112,11 +118,38 @@ only through the matching project bridge. It serves ready service and
 replica names with TTL zero, including multi-replica A records. It handles one
 IN question per UDP packet, up to 512 bytes, and accepts a single EDNS(0)
 OPT record. It ignores query AD and CD flags and returns FORMERR on invalid
-queries with a readable header. It admits up to 32 UDP queries per live attachment per second. A UDP answer
+queries with a readable header. It admits up to 32 UDP queries per live attachment per second. Each poll drains up to one
+datagram per admissible endpoint, so a datagram dropped for its sender's
+budget does not cost another querier its turn. The kernel meters in the
+input guard enforce the same budget per source address first, so one querier
+cannot fill the shared receive queue or TCP accept backlog. Each meter rule
+carries a counter that rises when it drops, and the bridge's inet table lists
+the metered sources in the `dns_queries`, `dns_connects` and
+`dns_connections` sets. Each set holds 256 sources, four times the
+endpoints a bridge admits. If a set were full anyway, nf_tables would skip
+the metering rule rather than drop; the rule after each meter refuses a
+source the set does not hold, so a full set refuses new sources instead of
+admitting them unmetered. Meters reset when the bridge table is replaced:
+on every membership change, including a fence, and on every deadline
+renewal, which a running timed attachment makes about every four seconds.
+Each reset gives every source one fresh burst (32 queries and 8
+connections) and stops counting its open TCP connections. With n timed
+attachments on a bridge, one source can therefore pass about 32 + 8n
+queries a second instead of 32: a few times the budget on a small bridge,
+which is accepted for now, but about 16 times it near the 64-endpoint cap.
+The resolver's own per-attachment budget and connection share do not
+reset, so this widens only what reaches the shared receive queue and accept
+backlog. Keeping the meters across replacements needs their sets outside
+the replaced table. Meters need nf_tables dynamic sets
+with `limit` and `ct count`. The native packet fixture proves on the
+target kernel that the meters drop a flood, admit a start-up burst of
+parallel lookups and their retries, admit two TCP connections from one
+source and refuse a third, and that a full set refuses a new source. A UDP answer
 that would exceed 512 bytes sets TC. TCP serves one length-prefixed request
 per connection for up to 500 ms, with a 512-byte request and 800-byte reply
-limit. It admits 64 live TCP connections per project and one per exact
-attachment. The resolver rechecks the attachment before answering. With configured outbound access, A and AAAA
+limit. It admits two live TCP connections per exact attachment, the number
+the kernel admits per source, so it never discards a connection the kernel
+allowed, and 128 per project. The resolver rechecks the attachment before answering. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
 The resolver answers from a view the network controller publishes at every
 journal write and authority refresh, never from the controller itself, so a
@@ -301,7 +334,56 @@ current boot and namespace before accepting project prefixes. Omitting
 allows only the project bridge's exact connected route. Both the mesh
 admission gate and the project packet filter must allow traffic. The executor
 only returns remote addresses for read-back prefixes on a verified mesh path.
+A thread of its own re-reads them every 250 ms, so a slow read never delays
+DNS, and DNS uses a read only for one second; if that thread stalls or ends,
+remote addresses stop being answered. The enrolment daemon refreshes the
+mesh status from the worker every 500 ms, also while it waits for the
+authority, and stamps each report as usable for 1.5 s on the boot clock. A
+report without that bound, past it, from another boot, or past its kernel
+deadline counts as no path. A remote address therefore stops being answered
+within about two seconds of the worker closing its gate, including when a
+repair closes it or a busy worker stops replying. To keep these reads cheap,
+the worker reads WireGuard handshake times for status at most every three
+seconds; the ages it reports are still computed when asked.
 Workloads have no WAN egress through this routed mode.
+
+Set or remove `routedNetwork` only on a host with no project networks.
+Local project bridges live in the host namespace and routed slices in the
+mesh namespace, so an executor of the other mode would find them gone and
+retire them while their kernel state remains. The executor therefore
+refuses to start while its journal holds networks of the other mode, with
+`host_executor_network_mode_change_requires_drain`, and logs each one as
+`project/generation`.
+
+Both modes name a host network by the generation of the project's committed
+slice on that host, so a local placement also asks control for its slice.
+Control gives a host a new slice, with a new generation, only after the host
+has cleaned and released the old one. A retired network of either mode
+therefore never blocks the next placement of the same project, in the same
+mode or after a switch. The cleanup sweep follows the journal, not the
+current mode: a local network is removed by its own subnet, and a removal the
+other mode already confirmed is acknowledged without being observed again.
+
+To switch a host:
+
+1. Remove, or move to other hosts, every service replica placed on it.
+   There is no operator drain hold for hosts yet. A replica that stays
+   keeps its network, and step 3 names it.
+2. Keep the executor running in its current mode while its cleanup sweep
+   removes each empty network. A committed retirement waits three seconds
+   before its cleanup. If the host stops before control acknowledges a
+   removal, the new mode acknowledges it; nothing is left to do by hand.
+3. Stop the executor, change `routedNetwork`, and start it. If it refuses
+   with `host_executor_network_mode_change_requires_drain`, a network or an
+   unfinished removal of the other mode remains: start it again in the old
+   mode, remove the replicas of the projects it names, wait for cleanup and
+   retry.
+4. After the switch, `host_executor_network_binding_unconfirmed` on a
+   placement means the executor could not read that placement's committed
+   slice and address from control; check that control is reachable.
+   `host_executor_network_unavailable` from creating the network means the
+   journal refused the slice's generation as already retired. Control never
+   reuses a released slice, so report it as a defect.
 
 When the last reservation leaves, the slice stops authorizing traffic.
 The host waits at least three seconds after observing the committed
@@ -314,5 +396,8 @@ slices. Complete cleanup before removing a host, or confirm fencing before
 re-enrolment or reassignment to a different tenant.
 
 The two-namespace packet fixture uses a synthetic routed link to test
-project isolation and TCP traffic. Actual encrypted traffic, relay and
+project isolation and TCP traffic. Its cross-project check gives the client a
+route to the other project through its gateway, so counters on both sides of
+the forward guard show the guard, not a missing route, refuses it. After
+detach it checks that each guest namespace keeps no project route. Actual encrypted traffic, relay and
 revocation across hosts require the enrolled Linux lab.

@@ -1,6 +1,25 @@
 use super::*;
 
-pub(super) type Installed = Arc<Mutex<BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)>>>;
+pub(super) type Prefixes = BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)>;
+pub(super) type Installed = Arc<threads::Fresh<Prefixes>>;
+
+/// On a routed host, re-read the prefixes the mesh reports installed on a
+/// thread of its own, never behind DNS polling or a cleanup sweep. The read
+/// re-checks the report's freshness, gate and kernel deadline against the
+/// live clock; the daemon refreshes the report every half second.
+pub(super) fn prefix_refresh(host: &Host) -> Result<Option<threads::Polling>, Failure> {
+    let Some(settings) = host.settings.routed_network.as_ref() else {
+        return Ok(None);
+    };
+    let (runtime, state) = (settings.mesh_runtime.clone(), host.state_dir.clone());
+    threads::refreshing(
+        &threads::MESH_PREFIXES,
+        host.mesh_prefixes.clone(),
+        move || mesh::installed_project_prefixes(&runtime, &state),
+    )
+    .map(Some)
+    .map_err(engine_unavailable)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,14 +89,6 @@ impl Sweep {
         let mut pending = std::mem::take(&mut self.pending);
         self.job = Some(
             threads::spawn("host-project-cleanup", move || {
-                if let Some(settings) = &host.settings.routed_network {
-                    if let Ok(mut installed) = host.mesh_prefixes.lock() {
-                        *installed = mesh::installed_project_prefixes(
-                            &settings.mesh_runtime,
-                            &host.state_dir,
-                        );
-                    }
-                }
                 if let Err(error) = host.sweep_networks(&mut pending) {
                     tracing::debug!(%error, "project network cleanup deferred");
                 }
@@ -250,29 +261,19 @@ impl Host {
                 .project_id
                 .try_into()
                 .map_err(engine_unavailable)?;
-            let routed = self.settings.routed_network.is_some();
+            // Both modes name a host network by its slice generation, so
+            // the journal record, not the current mode, decides the cleanup.
             let id = network::Network {
                 project,
-                generation: if routed {
-                    NonZeroU64::new(key.generation).ok_or_else(crypto_error)?
-                } else {
-                    NonZeroU64::MIN
-                },
+                generation: NonZeroU64::new(key.generation).ok_or_else(crypto_error)?,
             };
             let (subnet, address) = visible[&key];
             let clean = {
                 let mut managed = self.networks()?;
                 let Networks { controller, floors } = &mut *managed;
-                if routed {
-                    controller.cleanup_routed(id, subnet, address, floors)
-                } else if address.is_none() {
-                    controller.cleanup_local_project(id, floors)
-                } else {
-                    // A legacy local address is from the disjoint local
-                    // pool, so it has never backed this routed address.
-                    Ok(true)
-                }
-                .map_err(engine_unavailable)?
+                controller
+                    .cleanup_slice(id, subnet, address, floors)
+                    .map_err(engine_unavailable)?
             };
             if clean {
                 self.network_sync(

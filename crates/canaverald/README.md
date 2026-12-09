@@ -449,6 +449,50 @@ the permanent local-ingress deny hook before raising the gate veth pair.
 The routed WireGuard address lives on the inside bridge. Advertise the
 dedicated address and port.
 
+Configure the host network manager to leave Canaveral's mesh and project
+interfaces and their foreign routes and routing rules under Canaveral ownership.
+For systemd-networkd, exclude those interfaces from matching `.network` files
+or match them with `Unmanaged=yes` in the `[Link]` section. Set these
+manager-wide options in a `networkd.conf.d` drop-in wherever networkd runs
+in a namespace with Canaveral-managed routes or rules.
+
+~~~ini
+[Network]
+ManageForeignRoutes=no
+ManageForeignRoutingPolicyRules=no
+~~~
+
+These settings preserve foreign routes and rules across networkd restarts.
+Repeated deletion fences the mesh while the worker repairs the routes and
+obtains a fresh grant.
+[networkd.conf](https://www.freedesktop.org/software/systemd/man/latest/networkd.conf.html)
+[systemd.network](https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html)
+
+For NetworkManager, mark the same interfaces unmanaged in a
+`NetworkManager.conf.d` drop-in in each namespace it runs in. Project
+bridges are named `cb` and their ports `cv`, each followed by 12 hex
+digits. Add the mesh WireGuard interface and the host veth to the outside
+bridge by the names you provisioned.
+
+~~~ini
+[keyfile]
+unmanaged-devices=interface-name:cb*;interface-name:cv*;interface-name:<wireguard>;interface-name:<host-veth>
+~~~
+
+[NetworkManager.conf](https://networkmanager.dev/docs/api/latest/NetworkManager.conf.html)
+
+The worker checks the installed WireGuard peers and routes against its
+journal every three seconds and soon after a route change on its WireGuard
+interface. Watch for these warning conditions:
+
+| Condition | Meaning |
+| --- | --- |
+| `mesh_enforcement_diverged` | Installed peers or routes differ from the journal; admission is fenced. |
+| `mesh_enforcement_repair_failed` | Reinstalling the journaled projection failed; admission stays fenced and retries back off from 2 s to 30 s; a newer plan ends the repair. Logged once per episode, then at most once a minute while it keeps failing. |
+| `mesh_enforcement_needs_operator` | The WireGuard device identity, listen port or fwmark changed, or an unrecognised route goes through the tunnel. The worker rewrites nothing; admission stays fenced until an operator restores the host, then the next check repairs it. Logged once per episode. |
+| `mesh_enforcement_repaired` | The journaled projection is back and verified; admission resumes on the next fresh grant. |
+| `mesh_route_notifications_unavailable` | Route change notifications stopped; checks continue every three seconds. |
+
 The three-guest example assumes the management addresses are on-link.
 Use the guests' actual management IPs for the three `LAN` values. Reserve
 `198.18.124.1` through `198.18.124.3` for the isolated lab and
@@ -544,7 +588,10 @@ Wait for the gate to open and both other members to show
 peer address from local status.
 
 On a routed container host, add the following object to the existing host
-executor configuration before starting the executor. Keep the executor
+executor configuration before starting the executor. Add or remove it
+only on a host without project networks; see
+[changing a host's network mode](../../docs/core/workload-networks.md).
+The executor refuses to start otherwise. Keep the executor
 process in the host namespace. The `namespace` path tells its networking
 tools which namespace to enter. The commands below use the root-owned lab
 configuration. If `--mesh-interface` is set, set `MESH_INTERFACE` to that name.

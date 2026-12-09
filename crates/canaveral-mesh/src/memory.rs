@@ -56,6 +56,9 @@ struct State {
     fault: Option<Fault>,
     last_relay: Option<RelayedPacket>,
     bad_readback: bool,
+    route_drift: bool,
+    host_drift: bool,
+    installs: u64,
 }
 
 pub struct MemoryAdapter<C> {
@@ -90,6 +93,27 @@ impl<C: ContinuousClock + Clone> MemoryHandle<C> {
 
     pub fn snapshot(&self) -> Option<Enforcement> {
         self.state.borrow().native.clone()
+    }
+
+    pub fn edit_native(&self, edit: impl FnOnce(&mut Enforcement)) {
+        if let Some(native) = &mut self.state.borrow_mut().native {
+            edit(native);
+        }
+    }
+
+    pub fn drift_routes(&self) {
+        self.state.borrow_mut().route_drift = true;
+    }
+
+    /// Simulate host configuration only an operator can restore, such as a
+    /// changed listen port, until cleared.
+    pub fn drift_host(&self, drifted: bool) {
+        self.state.borrow_mut().host_drift = drifted;
+    }
+
+    /// How many projection installs the adapter has attempted.
+    pub fn installs(&self) -> u64 {
+        self.state.borrow().installs
     }
 
     pub fn reconnect(&self) -> MemoryAdapter<C> {
@@ -197,6 +221,7 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
     }
 
     fn install(&mut self, native: &Enforcement) -> io::Result<()> {
+        self.handle.state.borrow_mut().installs += 1;
         let fault = {
             let mut state = self.handle.state.borrow_mut();
             match state.fault {
@@ -237,6 +262,12 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
 
     fn read_back(&self) -> io::Result<Option<Enforcement>> {
         let state = self.handle.state.borrow();
+        if state.host_drift {
+            return Err(host_drift());
+        }
+        if state.route_drift {
+            return Err(io::Error::other("simulated route drift"));
+        }
         let mut native = state.native.clone();
         if state.bad_readback {
             if let Some(native) = &mut native {
@@ -244,6 +275,13 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
             }
         }
         Ok(native)
+    }
+
+    fn check_host(&self) -> io::Result<()> {
+        if self.handle.state.borrow().host_drift {
+            return Err(host_drift());
+        }
+        Ok(())
     }
 
     fn peer_stats(&self, peer: PeerIdentity) -> io::Result<Option<PeerStats>> {
@@ -375,6 +413,11 @@ impl<C> MemoryAdapter<C> {
         state.paths.clear();
         state.stats.clear();
         state.bad_readback = bad_readback;
+        state.route_drift = false;
         Ok(())
     }
+}
+
+fn host_drift() -> io::Error {
+    crate::NeedsOperator::error(io::ErrorKind::Other, "simulated host drift")
 }

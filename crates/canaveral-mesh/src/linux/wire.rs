@@ -422,7 +422,29 @@ pub fn route_request(index: u32, route: TunnelRoute) -> Vec<u8> {
     bytes
 }
 
-pub fn route(data: &[u8], index: u32) -> io::Result<Option<TunnelRoute>> {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct KernelRoute {
+    pub target: TunnelRoute,
+    pub metric: u32,
+}
+
+impl KernelRoute {
+    pub fn expected(target: TunnelRoute) -> Self {
+        let metric = match target {
+            TunnelRoute::Host(IpAddr::V6(_)) => 1024, // IP6_RT_PRIO_USER
+            _ => 0,
+        };
+        Self { target, metric }
+    }
+
+    pub fn delete_request(self, index: u32) -> Vec<u8> {
+        let mut body = route_request(index, self.target);
+        attr(&mut body, 6, &self.metric.to_ne_bytes());
+        body
+    }
+}
+
+pub fn route(data: &[u8], index: u32) -> io::Result<Option<KernelRoute>> {
     let header = data.get(..12).ok_or_else(malformed)?;
     let scope = match u16::from(header[0]) {
         INET => 253,
@@ -452,7 +474,12 @@ pub fn route(data: &[u8], index: u32) -> io::Result<Option<TunnelRoute>> {
         .find(|field| field.0 == 1)
         .map(|field| {
             let address = ip(header[0].into(), field.1)?;
-            TunnelRoute::from_wire(address, header[1])
+            let target = TunnelRoute::from_wire(address, header[1])?;
+            let metric = attrs.iter().find(|field| field.0 == 6).map_or_else(
+                || Ok(KernelRoute::expected(target).metric),
+                |field| u32_at(field.1, 0),
+            )?;
+            Ok(KernelRoute { target, metric })
         })
         .transpose()
 }
@@ -506,7 +533,7 @@ pub fn overlay_route(
     data: &[u8],
     index: u32,
     local_addresses: &std::collections::BTreeSet<IpAddr>,
-) -> io::Result<Option<TunnelRoute>> {
+) -> io::Result<Option<KernelRoute>> {
     let header = data.get(..12).ok_or_else(malformed)?;
     let fields = attrs(&data[12..])?;
     if !fields
@@ -558,14 +585,44 @@ pub fn overlay_route(
             destination.map_or_else(|| "default".into(), |address| address.to_string());
         format!("unmanaged route through Linux WireGuard interface: destination={destination}/{} table={table} protocol={protocol} scope={scope} type={kind}", header[1])
     };
+    // The worker cannot remove a route it does not own, so this drift needs
+    // an operator rather than another rewrite.
     match route(data, index) {
         Ok(Some(address)) => Ok(Some(address)),
-        Ok(None) => Err(io::Error::new(io::ErrorKind::InvalidData, unexpected())),
-        Err(error) => Err(io::Error::new(
+        Ok(None) => Err(crate::NeedsOperator::error(
+            io::ErrorKind::InvalidData,
+            unexpected(),
+        )),
+        Err(error) => Err(crate::NeedsOperator::error(
             error.kind(),
             format!("{}: {error}", unexpected()),
         )),
     }
+}
+
+/// Whether one receive on the route notification socket may concern the
+/// interface. Unreadable or truncated input counts as a change, since the
+/// worker verifies by dump. A zero-byte receive means the socket closed.
+pub fn route_change(received: &[u8], truncated: bool, index: u32) -> io::Result<bool> {
+    if truncated {
+        return Ok(true);
+    }
+    if received.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "route notification socket closed",
+        ));
+    }
+    Ok(messages(received).map_or(true, |messages| {
+        messages.into_iter().any(|message| {
+            matches!(message.kind, NEW_ROUTE | DEL_ROUTE)
+                && attrs(message.data.get(12..).unwrap_or_default()).map_or(true, |fields| {
+                    fields
+                        .iter()
+                        .any(|field| field.0 == 4 && u32_at(field.1, 0).ok() == Some(index))
+                })
+        })
+    }))
 }
 
 pub fn family_request() -> Vec<u8> {
@@ -1168,7 +1225,7 @@ mod tests {
         attr(&mut frame, 15, &254u32.to_ne_bytes());
         assert_eq!(
             route(&frame, 7).unwrap(),
-            Some(TunnelRoute::Host(address.into()))
+            Some(KernelRoute::expected(TunnelRoute::Host(address.into())))
         );
         assert_eq!(route(&frame, 8).unwrap(), None);
 
@@ -1177,6 +1234,26 @@ mod tests {
         assert!(route(&gateway, 7).is_err());
         frame[1] = 64;
         assert!(route(&frame, 7).is_err());
+    }
+
+    #[test]
+    fn keeps_mutated_owned_route_metric_for_exact_removal() {
+        for target in [
+            TunnelRoute::Host("fd00::2".parse().unwrap()),
+            TunnelRoute::Project(ProjectPrefix::try_from(Ipv4Addr::new(10, 128, 0, 64)).unwrap()),
+        ] {
+            let mut mutated = route_request(7, target);
+            attr(&mut mutated, 6, &47u32.to_ne_bytes());
+            let reported = overlay_route(&mutated, 7, &BTreeSet::new())
+                .unwrap()
+                .unwrap();
+            assert_ne!(reported, KernelRoute::expected(target));
+            assert_eq!(reported.delete_request(7), mutated);
+            mutated[5] = 4;
+            assert!(crate::NeedsOperator::is(
+                &overlay_route(&mutated, 7, &BTreeSet::new()).unwrap_err()
+            ));
+        }
     }
 
     #[test]
@@ -1216,9 +1293,36 @@ mod tests {
         automatic_prefix[1] = 64;
         automatic_prefix[5] = 2;
         let error = overlay_route(&automatic_prefix, index, &owned).unwrap_err();
+        assert!(crate::NeedsOperator::is(&error));
         assert!(error
             .to_string()
             .contains("destination=fe80::/64 table=254 protocol=2 scope=0 type=1"));
+    }
+
+    #[test]
+    fn route_notifications_close_on_an_empty_receive() {
+        let message = |kind: u16, data: &[u8]| {
+            let mut bytes = u32::try_from(16 + data.len())
+                .unwrap()
+                .to_ne_bytes()
+                .to_vec();
+            bytes.extend(kind.to_ne_bytes());
+            bytes.extend([0; 10]);
+            bytes.extend(data);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            bytes
+        };
+        let host = TunnelRoute::Host("fd00::2".parse().unwrap());
+        let ours = message(NEW_ROUTE, &route_request(7, host));
+        assert!(route_change(&ours, false, 7).unwrap());
+        assert!(route_change(&message(DEL_ROUTE, &route_request(7, host)), false, 7).unwrap());
+        assert!(!route_change(&ours, false, 8).unwrap());
+        assert!(!route_change(&message(NEW_ADDR, &route_request(7, host)), false, 7).unwrap());
+        // Unreadable or truncated input asks for a check by dump.
+        assert!(route_change(&[1, 2, 3], false, 8).unwrap());
+        assert!(route_change(&ours, true, 8).unwrap());
+        let closed = route_change(&[], false, 7).unwrap_err();
+        assert_eq!(closed.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -1229,7 +1333,7 @@ mod tests {
         let mut frame = route_request(7, route);
         assert_eq!(
             overlay_route(&frame, 7, &BTreeSet::new()).unwrap(),
-            Some(route)
+            Some(KernelRoute::expected(route))
         );
         frame[5] = 2; // The bridge's connected route is installed by the kernel.
         assert!(!project_bridge_route(&frame).unwrap());
@@ -1265,7 +1369,7 @@ mod tests {
             assert_eq!(endpoint(&socket_address(addr)).unwrap(), addr);
             assert_eq!(
                 route(&route_request(2, TunnelRoute::Host(addr.ip())), 2).unwrap(),
-                Some(TunnelRoute::Host(addr.ip()))
+                Some(KernelRoute::expected(TunnelRoute::Host(addr.ip())))
             );
         }
     }

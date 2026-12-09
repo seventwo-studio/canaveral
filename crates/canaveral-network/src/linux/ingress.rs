@@ -49,29 +49,6 @@ impl Linux {
         self.config.nsenter.run(&command, input)
     }
 
-    pub(super) fn ingress_route(
-        &self,
-        target: &NetNamespace,
-        peer: &str,
-        subnet: Subnet,
-    ) -> Result<(), Error> {
-        let project = Ipv4Addr::from(u32::from(subnet.base) & !4095);
-        self.guest(
-            target,
-            &[
-                "-4",
-                "route",
-                "add",
-                &format!("{project}/20"),
-                "via",
-                &subnet.gateway().to_string(),
-                "dev",
-                peer,
-            ],
-        )?;
-        Ok(())
-    }
-
     fn gate(
         &self,
         target: &NetNamespace,
@@ -406,7 +383,7 @@ impl ProjectNetworks<Linux> {
                 return Ok(false);
             }
         }
-        self.cleanup_routed(network, subnet, Some(source), floors)
+        self.cleanup_slice(network, subnet, Some(source), floors)
     }
 
     fn ingress_operation(

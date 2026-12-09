@@ -4,6 +4,8 @@ use canaveral_supervisor::{BootClock, Instant};
 #[cfg(any(target_os = "linux", test))]
 use canaverald::control_renewal::roster_from_verified_checkpoint;
 use std::path::PathBuf;
+
+pub(super) const ACTIVE_EXECUTIONS: usize = 8;
 #[cfg(any(target_os = "linux", test))]
 use std::{future::Future, pin::Pin};
 
@@ -240,6 +242,24 @@ impl Queue {
         }
         intents.sort_unstable_by_key(|intent| intent.dispatch.work.permit.id);
         Ok(intents)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_attachment_committed(
+        &self,
+        work: PermanentWork,
+        generation: Uuid,
+    ) -> Result<bool, Failure> {
+        Ok(
+            load::<recovery::Cut<serde_json::Value>>(&self.path(work, "execution"))?.is_some_and(
+                |cut| {
+                    cut.generation == generation
+                        && cut.attach_issued
+                        && cut.attachment.is_some()
+                        && !cut.done
+                },
+            ),
+        )
     }
 
     fn prune_completed_orphan(&self, permit: u64) -> Result<(), Failure> {
@@ -683,6 +703,41 @@ pub(crate) use worker::FixtureControl;
 pub(super) mod tests {
     use super::*;
     use crate::node_enrolment::placement::Executor;
+
+    #[test]
+    fn dns_probe_waits_for_the_exact_committed_attachment() {
+        let (subject, dispatch) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue::open_with_clock(directory.path().join("queue"), subject, None).unwrap();
+        queue.enqueue(&dispatch).unwrap();
+        let generation = queue.intent(&dispatch).unwrap().unwrap().generation;
+        let private = queue.root.join(generation.to_string());
+        // Both files exist before the host creates and attaches the veth.
+        for file in ["netns", "resolv.conf"] {
+            private_file::write_durable(&private.join(file), b"fixture", false).unwrap();
+        }
+        let work = dispatch.work;
+        let committed = || {
+            queue
+                .fixture_attachment_committed(work, generation)
+                .unwrap()
+        };
+        assert!(!committed());
+        let path = queue.path(work, "execution");
+        let mut cut = recovery::Cut::<u8>::new(generation);
+        cut.attach_issued = true;
+        save(&path, &cut, false).unwrap();
+        assert!(!committed());
+        cut.attachment = Some(1);
+        save(&path, &cut, true).unwrap();
+        assert!(committed());
+        assert!(!queue
+            .fixture_attachment_committed(work, Uuid::new_v4())
+            .unwrap());
+        cut.done = true;
+        save(&path, &cut, true).unwrap();
+        assert!(!committed());
+    }
 
     #[test]
     fn queue_scan_skips_corrupt_and_misnamed_intents() {

@@ -4995,9 +4995,6 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
         )
         .await;
         if kind == PermanentKind::Service {
-            // `service show` adds each slot's placement step; nothing is
-            // pinned here, so every slot is blocked on its images.
-            let blocked = json!({"state":"blocked","reason":"images_unresolved"});
             let steps = shown
                 .as_object_mut()
                 .unwrap()
@@ -5006,12 +5003,11 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
             let steps = steps.as_array().unwrap();
             assert_eq!(steps.len(), usize::from(spec.replica_count()));
             for (replica, step) in steps.iter().enumerate() {
-                assert_eq!(step, &json!({"replica":replica,"remotePlacement":blocked}));
+                assert_eq!(
+                    step,
+                    &json!({"replica":replica,"remotePlacement":{"state":"pending"}})
+                );
             }
-            assert_eq!(
-                shown["conditions"].as_array_mut().unwrap().pop().unwrap(),
-                json!({"type":"placement_blocked","reason":"images_unresolved","message":"Replica 0"})
-            );
         }
         assert_eq!(shown, created);
         let stack = id(999).to_string();
@@ -5178,7 +5174,16 @@ async fn permanent_partial_writes_require_versions_and_redact_write_only_receipt
     assert!(!conditions
         .iter()
         .any(|condition| condition["type"] == "reference_unresolved"));
-    assert_eq!(conditions.last().unwrap()["type"], "placement_blocked");
+    assert!(!conditions
+        .iter()
+        .any(|condition| condition["type"] == "placement_blocked"));
+    assert_eq!(
+        current["replicaSteps"],
+        json!([
+            {"replica":0,"remotePlacement":{"state":"pending"}},
+            {"replica":1,"remotePlacement":{"state":"pending"}}
+        ])
+    );
     let conflict = server.send(Method::DELETE, &path, key, None, Some(1)).await;
     conflict.code(ErrorCode::VersionConflict);
     assert_eq!(conflict.headers["etag"], "\"2\"");
@@ -5224,32 +5229,70 @@ async fn service_read_shows_derived_placement_steps_to_project_readers() {
     let f = Fixture::build().await;
     let server = f.serve().await;
     let owner = f.auth("project_owner");
-    let path = format!("{}/services/{}", f.project_path(), id(498));
-    let spec = serde_json::to_value(permanent_spec(PermanentKind::Service)).unwrap();
+    let object_id = id(498);
+    let path = format!("{}/services/{object_id}", f.project_path());
+    let spec = permanent_spec(PermanentKind::Service);
+    let replicas = spec.replica_count();
     server
         .send(Method::PUT, &path, owner, Some(json!({"spec":spec})), None)
         .await
         .assert_status(201);
-    // No image is pinned, so every slot is blocked before any host is judged.
-    let replicas = spec["workload"]["config"]["replicas"].as_u64().unwrap();
-    let expected: Vec<_> = (0..replicas)
-        .map(|replica| {
-            json!({"replica":replica,"remotePlacement":{"state":"blocked","reason":"images_unresolved"}})
-        })
-        .collect();
-    for actor in ["project_owner", "member", "viewer", "project_key"] {
-        let shown = server
-            .send(Method::GET, &path, f.auth(actor), None, None)
-            .await
-            .json();
-        assert_eq!(shown["replicaSteps"], json!(expected), "{actor}");
-        let conditions = shown["conditions"].as_array().unwrap();
-        assert!(conditions.contains(&json!({
-            "type":"placement_blocked","reason":"images_unresolved","message":"Replica 0"
-        })));
-        assert!(!conditions
-            .iter()
-            .any(|condition| condition["reason"] == "resolver_pending"));
+    let blocked_condition = json!({
+        "type":"placement_blocked","reason":"images_unresolved","message":"Replica 0"
+    });
+    let pending = json!({"state":"pending"});
+    let blocked = json!({"state":"blocked","reason":"images_unresolved"});
+    for step in [&pending, &blocked] {
+        if step == &blocked {
+            // Commit the resolver's failure through the same command used
+            // by the reconciler, then check the read projection.
+            assert!(matches!(
+                proposal(
+                    &f.s,
+                    Actor::Internal,
+                    Mutation::RemotePlacement {
+                        controller: NodeActor {
+                            node_id: f.node,
+                            incarnation: 1
+                        },
+                        time: PlacementTime {
+                            boot: id(499),
+                            elapsed_nanos: 1
+                        },
+                        action: Box::new(RemotePlacement::ResolveImages {
+                            object: Object {
+                                collection: Collection::Permanent {
+                                    project: f.project,
+                                    resource_kind: PermanentKind::Service,
+                                },
+                                id: object_id,
+                            },
+                            generation: 1,
+                            images: None,
+                        }),
+                    },
+                    None,
+                    time(),
+                )
+                .await,
+                Applied::Resource(Resource::Permanent(_))
+            ));
+        }
+        let expected: Vec<_> = (0..replicas)
+            .map(|replica| json!({"replica":replica,"remotePlacement":step}))
+            .collect();
+        for actor in ["project_owner", "member", "viewer", "project_key"] {
+            let shown = server
+                .send(Method::GET, &path, f.auth(actor), None, None)
+                .await
+                .json();
+            assert_eq!(shown["replicaSteps"], json!(expected), "{actor}");
+            let conditions = shown["conditions"].as_array().unwrap();
+            assert_eq!(conditions.contains(&blocked_condition), step == &blocked);
+            assert!(!conditions
+                .iter()
+                .any(|condition| condition["reason"] == "resolver_pending"));
+        }
     }
     // Pages carry the stored record, without the derived steps.
     let page = server

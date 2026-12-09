@@ -110,6 +110,10 @@ pub struct LinuxAdapter {
     uplink: u32,
     relay_sockets: BTreeMap<SocketAddr, RelaySocket>,
     mark_sequence: u32,
+    /// Runs after an install has rewritten peers and routes and before it
+    /// publishes the stamp, so the fixture can probe the wire meanwhile.
+    #[cfg(all(test, feature = "linux-wire-tests"))]
+    before_stamp: Option<Box<dyn FnMut()>>,
 }
 
 impl LinuxAdapter {
@@ -227,6 +231,8 @@ impl LinuxAdapter {
             grant: None,
             expected: None,
             needs_flush: false,
+            #[cfg(all(test, feature = "linux-wire-tests"))]
+            before_stamp: None,
             inside: inside.index,
             outside: outside.index,
             outside_bridge,
@@ -484,11 +490,17 @@ impl LinuxAdapter {
             // revokes session keys. Transit qdiscs retain their old tags.
             let index = self.index()?;
             let peers = self.peers()?;
+            let expected = self.expected.as_ref().ok_or_else(wire::malformed)?;
             self.wg_replace(
                 index,
-                peers
-                    .iter()
-                    .map(|(key, peer)| (key, &peer.addresses, &peer.projects, peer.endpoint)),
+                expected.peers.iter().map(|(key, peer)| {
+                    (
+                        key,
+                        &peer.allowed_addresses,
+                        &peer.project_prefixes,
+                        peers.get(key).and_then(|current| current.endpoint),
+                    )
+                }),
             )?;
         }
         let listeners: Vec<_> = self.relay_sockets.keys().copied().collect();
@@ -571,20 +583,35 @@ impl LinuxAdapter {
         Ok(())
     }
 
+    /// The device settings install does not restore: a change needs an
+    /// operator.
+    fn check_device(&self, device: &wire::Device) -> io::Result<()> {
+        if device.name.as_deref() != Some(self.config.wireguard.as_str())
+            || device.mark != Some(0)
+            || self.device != device.port.zip(device.public_key)
+        {
+            return Err(crate::NeedsOperator::error(
+                io::ErrorKind::Other,
+                "WireGuard device identity, listen port or mark changed",
+            ));
+        }
+        Ok(())
+    }
+
     fn reconcile_routes(
         &self,
         index: u32,
-        desired: &BTreeSet<wire::TunnelRoute>,
+        desired: &BTreeSet<wire::KernelRoute>,
     ) -> io::Result<()> {
         let current = overlay_routes(index, &self.overlay_addresses)?;
         let frames: Vec<_> = current
             .difference(desired)
-            .map(|destination| (wire::DEL_ROUTE, 0, wire::route_request(index, *destination)))
+            .map(|route| (wire::DEL_ROUTE, 0, route.delete_request(index)))
             .chain(desired.difference(&current).map(|destination| {
                 (
                     wire::NEW_ROUTE,
                     wire::CREATE_EXCLUSIVE,
-                    wire::route_request(index, *destination),
+                    wire::route_request(index, destination.target),
                 )
             }))
             .collect();
@@ -675,7 +702,7 @@ impl Adapter for LinuxAdapter {
             // cannot be reused until a new committed plan is verified.
             let overlay_only = overlay_routes(index, &self.overlay_addresses)?
                 .into_iter()
-                .filter(|route| matches!(route, wire::TunnelRoute::Host(_)))
+                .filter(|route| matches!(route.target, wire::TunnelRoute::Host(_)))
                 .collect();
             self.reconcile_routes(index, &overlay_only)?;
             self.device = Some((
@@ -733,6 +760,8 @@ impl Adapter for LinuxAdapter {
             ));
         }
         self.close()?;
+        self.gate.verify()?;
+        self.check_transport()?;
         let index = self.index()?;
         self.gate.stamp(None)?;
         self.wg_replace(
@@ -748,12 +777,27 @@ impl Adapter for LinuxAdapter {
             .flat_map(|peer| {
                 wire::TunnelRoute::all(&peer.allowed_addresses, &peer.project_prefixes)
             })
+            .map(wire::KernelRoute::expected)
             .collect();
         self.reconcile_routes(index, &addresses)?;
+        #[cfg(all(test, feature = "linux-wire-tests"))]
+        if let Some(hook) = self.before_stamp.as_mut() {
+            hook();
+        }
         self.gate.stamp(Some(enforcement.stamp))?;
         self.expected = Some(enforcement.clone());
         self.needs_flush = false;
         Ok(())
+    }
+
+    fn check_host(&self) -> io::Result<()> {
+        // Unlike read_back, this runs whether or not a stamp is installed: a
+        // failed install clears the stamp, and the drift must still show.
+        let index = self.index()?;
+        let frames =
+            netlink::generic()?.request(self.family, wire::DUMP, &wire::get_peers(index))?;
+        self.check_device(&wire::device(index, &frames)?)?;
+        overlay_routes(index, &self.overlay_addresses).map(drop)
     }
 
     fn read_back(&self) -> io::Result<Option<Enforcement>> {
@@ -763,15 +807,7 @@ impl Adapter for LinuxAdapter {
         let index = self.index()?;
         let frames =
             netlink::generic()?.request(self.family, wire::DUMP, &wire::get_peers(index))?;
-        let device = wire::device(index, &frames)?;
-        if device.name.as_deref() != Some(self.config.wireguard.as_str())
-            || device.mark != Some(0)
-            || self.device != device.port.zip(device.public_key)
-        {
-            return Err(io::Error::other(
-                "WireGuard device identity, listen port or mark changed",
-            ));
-        }
+        self.check_device(&wire::device(index, &frames)?)?;
         let peers: BTreeMap<_, _> = wire::peers(index, frames)?
             .into_iter()
             .map(|(key, peer)| (key, peer.projection()))
@@ -781,10 +817,11 @@ impl Adapter for LinuxAdapter {
             .flat_map(|peer| {
                 wire::TunnelRoute::all(&peer.allowed_addresses, &peer.project_prefixes)
             })
+            .map(wire::KernelRoute::expected)
             .collect();
         if overlay_routes(index, &self.overlay_addresses)? != desired {
             return Err(io::Error::other(
-                "Linux WireGuard host routes differ from allowed addresses",
+                "Linux WireGuard routes differ from allowed prefixes",
             ));
         }
         Ok(Some(Enforcement { stamp, peers }))
@@ -823,12 +860,17 @@ impl Adapter for LinuxAdapter {
                 self.wg(&wire::set_endpoint(index, &peer.public_key, endpoint))?;
             } else {
                 self.close()?;
+                let expected = self
+                    .expected
+                    .as_ref()
+                    .and_then(|expected| expected.peers.get(&peer.public_key))
+                    .ok_or_else(|| invalid("unknown journaled WireGuard peer"))?;
                 self.wg(&wire::remove_peer(index, &peer.public_key))?;
                 self.wg(&wire::set_peer(
                     index,
                     &peer.public_key,
-                    &current.addresses,
-                    &current.projects,
+                    &expected.allowed_addresses,
+                    &expected.project_prefixes,
                     None,
                 ))?;
                 self.flush_local()?;
@@ -1155,6 +1197,19 @@ fn check_bridge(
     Ok((outer.index, uplink))
 }
 
+/// The route check the worker runs on every install and gate change, for
+/// fixtures that build a namespace like the mesh's: every unicast route in
+/// the calling thread's network namespace must leave through `underlay`,
+/// loopback, `overlay` or a project bridge's own /26.
+pub fn check_namespace_routes(underlay: &str, overlay: Option<&str>) -> io::Result<()> {
+    let index = |name: &str| {
+        netlink::link(name)?
+            .map(|link| link.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no link {name}")))
+    };
+    check_routes(index(underlay)?, overlay.map(index).transpose()?)
+}
+
 fn check_routes(underlay: u32, overlay: Option<u32>) -> io::Result<()> {
     let loopback = netlink::link("lo")?.ok_or_else(wire::malformed)?.index;
     let links =
@@ -1209,12 +1264,15 @@ fn interface_addresses(index: u32) -> io::Result<BTreeMap<IpAddr, u8>> {
 fn overlay_routes(
     index: u32,
     addresses: &BTreeSet<IpAddr>,
-) -> io::Result<BTreeSet<wire::TunnelRoute>> {
+) -> io::Result<BTreeSet<wire::KernelRoute>> {
     let mut routes = BTreeSet::new();
     for data in netlink::route()?.request(wire::GET_ROUTE, wire::DUMP, &[0; 12])? {
         if let Some(address) = wire::overlay_route(&data, index, addresses)? {
             if !routes.insert(address) {
-                return Err(invalid("duplicate Linux WireGuard host route"));
+                return Err(crate::NeedsOperator::error(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Linux WireGuard route",
+                ));
             }
         }
     }

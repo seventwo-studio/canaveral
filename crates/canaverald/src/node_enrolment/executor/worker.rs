@@ -262,30 +262,34 @@ fn published_dns(
 
 /// Project DNS on a thread of its own. It reads the view the network
 /// controller publishes and the publications, never the controller, so an
-/// operation in flight there does not delay it.
+/// operation in flight there does not delay it. On a routed host it reads
+/// the mesh prefixes another thread keeps current, and none once that read
+/// is stale.
 fn start_dns(
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
     project_reads: Arc<Mutex<project_endpoints::Projects>>,
     mesh_prefixes: routed::Installed,
     node: NodeActor,
-) -> Result<threads::DnsPolling, Failure> {
+) -> Result<threads::Polling, Failure> {
     let failing = std::sync::atomic::AtomicBool::new(false);
-    threads::DnsPolling::start(move || {
+    threads::Polling::start(&threads::DNS, move || {
         use std::sync::atomic::Ordering;
         let served = dns.poll_project(|network, name, clock| {
             let publications = publications.lock().ok()?;
             let project_reads = project_reads.lock().ok()?;
-            let mesh_prefixes = mesh_prefixes.lock().ok()?;
-            published_dns(
-                &publications,
-                &project_reads,
-                &mesh_prefixes,
-                node,
-                network,
-                name,
-                clock,
-            )
+            let none = routed::Prefixes::new();
+            mesh_prefixes.read(std::time::Instant::now(), |installed| {
+                published_dns(
+                    &publications,
+                    &project_reads,
+                    installed.unwrap_or(&none),
+                    node,
+                    network,
+                    name,
+                    clock,
+                )
+            })
         });
         match served {
             // Warn once when polling starts failing, and once when it recovers.
@@ -463,7 +467,22 @@ impl Worker {
             &network_floors,
             engine,
         )
-        .map_err(|_| local("host_executor_network_journal_unavailable"))?;
+        .map_err(|error| match error {
+            network::Error::ModeChanged(networks) => {
+                let projects: Vec<_> = networks
+                    .iter()
+                    .map(|network| format!("{}/{}", Uuid::from(network.project), network.generation))
+                    .collect();
+                tracing::error!(
+                    condition = "host_executor_network_mode_change_requires_drain",
+                    routed = settings.routed_network.is_some(),
+                    ?projects,
+                    "project networks of the other mode remain; drain the host before changing routedNetwork"
+                );
+                local("host_executor_network_mode_change_requires_drain")
+            }
+            _ => local("host_executor_network_journal_unavailable"),
+        })?;
         let host = Host {
             state_dir: self.state_dir,
             queue,
@@ -475,7 +494,7 @@ impl Worker {
             dns: network.dns_server(),
             publications: Arc::default(),
             project_reads: Arc::default(),
-            mesh_prefixes: Arc::default(),
+            mesh_prefixes: Arc::new(threads::Fresh::new(threads::MESH_PREFIX_FRESHNESS)),
             network: Arc::new(Mutex::new(Networks {
                 controller: network,
                 floors: network_floors,
@@ -510,6 +529,7 @@ impl Host {
             self.mesh_prefixes.clone(),
             self.queue.subject.actor(),
         )?;
+        let mut prefixes = routed::prefix_refresh(self)?;
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
         let mut reaper = Reaper::default();
@@ -531,6 +551,9 @@ impl Host {
                 return Ok(());
             }
             dns.check();
+            if let Some(prefixes) = &mut prefixes {
+                prefixes.check();
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -974,22 +997,22 @@ impl Host {
         let recovering = old.is_some();
         let mut cut = old.unwrap_or_else(|| Cut::new(intent.generation));
         let project_id = project.project_id.try_into().map_err(engine_unavailable)?;
-        let network_binding = if !recovering && self.settings.routed_network.is_some() {
+        // Local and routed networks are both named by the committed slice
+        // generation. Control allocates a new slice, with a new generation,
+        // after the host cleans an old one, so a retired network of either
+        // mode never blocks the next placement of the same project.
+        let network_binding = if recovering {
+            None
+        } else {
             let binding = self.routed_binding(work, project_id)?;
             cut.network_generation = Some(binding.network.generation);
-            Some(binding)
-        } else {
-            None
+            self.settings.routed_network.is_some().then_some(binding)
         };
         let network_id = network::Network {
             project: project_id,
             generation: cut.network_generation.unwrap_or(NonZeroU64::MIN),
         };
-        if recovering
-            && cut.attach_issued
-            && self.settings.routed_network.is_some()
-            && cut.network_generation.is_none()
-        {
+        if recovering && cut.attach_issued && cut.network_generation.is_none() {
             return Err(local("host_executor_network_binding_unconfirmed"));
         }
         let assignment = intent.generation.try_into().map_err(engine_unavailable)?;

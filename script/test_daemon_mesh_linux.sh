@@ -208,6 +208,24 @@ wait_for 15 ping_peer "$a" "$b_overlay"
 wait_for 15 ping_peer "$b" "$a_overlay"
 echo 'ASSERT ACTUAL_DAEMON_MESH_TRAFFIC'
 
+# The worker repairs drift on its own: nothing here asks it to check. A
+# deleted peer route comes back through its route notification or its
+# periodic check, and traffic resumes after a fresh grant.
+worker_logged() {
+  grep -q "$2" "$1-worker.log"
+}
+peer_route() {
+  [[ -n $(ip -n "$1" -6 route show "$2" dev cnvwg0) ]]
+}
+peer_route "$a" "$b_overlay"
+mesh_run ip -n "$a" -6 route del "$b_overlay" dev cnvwg0
+wait_for 15 worker_logged "$control_dir" mesh_enforcement_repaired
+worker_logged "$control_dir" mesh_enforcement_diverged
+peer_route "$a" "$b_overlay"
+wait_for 40 both_paths
+wait_for 15 ping_peer "$a" "$b_overlay"
+echo 'ASSERT ACTUAL_DAEMON_MESH_WORKER_REPAIR'
+
 kill -STOP "$control_pid"
 member_gate_expired() {
   status "$member_dir" | jq -e '.daemonRunning and .mesh.gate == "expired"' >/dev/null

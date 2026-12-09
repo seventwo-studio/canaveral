@@ -1,4 +1,3 @@
-mod dns_tcp;
 mod ingress;
 mod routed;
 
@@ -203,7 +202,7 @@ struct DnsClient {
 
 struct Listener {
     socket: UdpSocket,
-    tcp: dns_tcp::Listener,
+    tcp: crate::dns_tcp::Listener,
     rotation: Rotation,
     queries: BTreeMap<AttachmentId, (Instant, u8)>,
 }
@@ -382,6 +381,21 @@ impl Linux {
 
     fn nft(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
         self.run_tool(&self.config.nft, args, input)
+    }
+
+    /// Turn off kernel IPv6 address generation on a project link, in
+    /// `target` or in the engine's namespace (see [`policy::ipv4_only`]).
+    /// A kernel without IPv6 has nothing to turn off.
+    fn ipv4_only(&self, target: Option<&NetNamespace>, link: &str) -> Result<(), Error> {
+        if !std::path::Path::new("/proc/net/if_inet6").exists() {
+            return Ok(());
+        }
+        let args = policy::ipv4_only(link);
+        match target {
+            Some(target) => self.guest(target, &args),
+            None => self.ip(&args),
+        }
+        .map(drop)
     }
 
     fn guest(&self, target: &NetNamespace, args: &[&str]) -> Result<Vec<u8>, Error> {
@@ -617,7 +631,7 @@ impl Linux {
                 socket.set_nonblocking(true)?;
                 Ok(Listener {
                     socket,
-                    tcp: dns_tcp::Listener::bind(address)?,
+                    tcp: crate::dns_tcp::Listener::bind(address)?,
                     rotation: Rotation::default(),
                     queries: BTreeMap::new(),
                 })
@@ -655,9 +669,7 @@ impl Linux {
         ])?;
         // RTM_NEWLINK creation accepts the address but does not apply IFLA_IFALIAS.
         self.ip(&["link", "set", "dev", bridge, "alias", &names.label])?;
-        if after.subnet.routed() {
-            self.ip(&["link", "set", "dev", bridge, "addrgenmode", "none"])?;
-        }
+        self.ipv4_only(None, bridge)?;
         if !self.bridge(names, &self.links()?)? {
             fixture_note(format_args!(
                 "Ensure created {} but bridge read-back is absent",
@@ -730,9 +742,7 @@ impl Linux {
             "address",
             &port.mac,
         ])?;
-        if ingress::is_ingress(endpoint) {
-            self.ip(&["link", "set", "dev", &port.name, "addrgenmode", "none"])?;
-        }
+        self.ipv4_only(None, &port.name)?;
         self.ip(&["link", "set", "dev", &port.name, "master", &names.bridge])?;
         if !self.port(names, &port, &self.links()?)? {
             fixture_note(format_args!(
@@ -742,33 +752,28 @@ impl Linux {
             return Err(Error::Engine);
         }
         self.ip(&["link", "set", "dev", &peer, "netns", &target.proc_path()])?;
-        if ingress::is_ingress(endpoint) {
-            self.guest(
-                target,
-                &["link", "set", "dev", &peer, "addrgenmode", "none"],
-            )?;
-        }
         let address = format!("{}/{}", endpoint.address, after.subnet.prefix);
         self.guest(target, &["-4", "addr", "add", &address, "dev", &peer])?;
         // Local delivery to the attachment address, including TCP health
         // checks from within this namespace, uses its loopback device.
         self.guest(target, &["link", "set", "dev", "lo", "up"])?;
+        // A move to another namespace resets IPv6 settings, so the workload's
+        // side is made IPv4-only there, before it comes up.
+        self.ipv4_only(Some(target), &peer)?;
         // The guest needs an up interface for its connected route. The
         // host port stays down until the filtering transaction is installed.
         self.guest(target, &["link", "set", "dev", &peer, "up"])?;
-        if ingress::is_ingress(endpoint) {
-            self.ingress_route(target, &peer, after.subnet)?;
-        }
-        if endpoint.spec.egress == Egress::Outbound {
+        let gateway = after.subnet.gateway().to_string();
+        for destination in policy::guest_routes(after.subnet, endpoint.spec.egress) {
             self.guest(
                 target,
                 &[
                     "-4",
                     "route",
                     "add",
-                    "default",
+                    &destination,
                     "via",
-                    &after.subnet.gateway().to_string(),
+                    &gateway,
                     "dev",
                     &peer,
                 ],
@@ -931,6 +936,13 @@ impl Linux {
 }
 
 impl Engine for Linux {
+    fn drain_address(&self, address: Ipv4Addr) -> Result<(), Error> {
+        self.drain_flows(Subnet {
+            base: address,
+            prefix: 32,
+        })
+    }
+
     type Target = NetNamespace;
 
     fn target_identity(&self, target: &NetNamespace) -> Result<TargetIdentity, Error> {
@@ -1261,6 +1273,10 @@ impl Engine for Linux {
         crate::range::check(range, &self.config.denied, &known, &routes, &addresses)
     }
 
+    fn routed(&self) -> bool {
+        self.routed.is_some()
+    }
+
     fn check_routed_range(
         &self,
         root: Uuid,
@@ -1327,105 +1343,6 @@ fn boottime(boot: Uuid) -> Result<Deadline, Error> {
 impl ProjectNetworks<Linux> {
     pub fn clock(&self) -> Result<Deadline, Error> {
         self.engine.now()
-    }
-
-    pub fn cleanup_local_project(
-        &mut self,
-        network: Network,
-        floors: &AuthorityFloors,
-    ) -> Result<bool, Error> {
-        self.refresh(floors)?;
-        if self.authority_held || self.state.pending.contains_key(&network.project) {
-            return Ok(false);
-        }
-        let Some(subnet) = self
-            .state
-            .projects
-            .get(&network.project)
-            .filter(|project| project.network == network)
-            .map(|project| project.subnet)
-        else {
-            return Ok(true);
-        };
-        self.cleanup_routed(network, subnet, None, floors)
-    }
-
-    /// Clean a quarantined address or retire the exact empty routed slice.
-    /// This operation has a journaled terminal state and needs no caller
-    /// receipt, so subsequent confirmed sweep passes cost no receipt slots.
-    pub fn cleanup_routed(
-        &mut self,
-        network: Network,
-        subnet: Subnet,
-        address: Option<Ipv4Addr>,
-        floors: &AuthorityFloors,
-    ) -> Result<bool, Error> {
-        self.refresh(floors)?;
-        if self.authority_held || self.state.pending.contains_key(&network.project) {
-            return Ok(false);
-        }
-        let known = self.state.projects.get(&network.project);
-        if known
-            .is_some_and(|known| known.network != network || known.subnet != subnet || known.held)
-        {
-            return Ok(false);
-        }
-        if let Some(address) = address {
-            if !subnet.usable(address)
-                || known.is_some_and(|known| {
-                    known
-                        .endpoints
-                        .values()
-                        .any(|endpoint| endpoint.address == address)
-                })
-            {
-                return Ok(false);
-            }
-            self.engine.drain_flows(Subnet {
-                base: address,
-                prefix: 32,
-            })?;
-            return Ok(true);
-        }
-        if let Some(project) = known.filter(|project| !project.removed) {
-            if !project.endpoints.is_empty() {
-                return Ok(false);
-            }
-            let (effect, committed, success) = self
-                .plan(&Command::Remove(network), None, None, self.engine.now()?)
-                .map_err(|_| Error::Engine)?;
-            let before = self.before(network.project);
-            let after = committed.installed();
-            self.state.pending.insert(
-                network.project,
-                Pending {
-                    id: None,
-                    effect: effect.clone(),
-                    committed,
-                    success,
-                },
-            );
-            self.save()?;
-            self.dispatch()?;
-            if self
-                .engine
-                .apply(self.state.root, &effect, before.as_ref(), &after, None)?
-                != Confirmation::Confirmed
-            {
-                return Ok(false);
-            }
-            self.complete(network.project)?;
-            return Ok(true);
-        }
-        self.engine.gone(
-            self.state.root,
-            &[Inventory {
-                network,
-                subnet,
-                held: false,
-                endpoints: Vec::new(),
-            }],
-        )
     }
 
     /// Verify and refresh the containment guard even when reusing an existing
@@ -1569,59 +1486,67 @@ impl DnsServer {
                     }
                 },
             );
-            let mut query = [0; 513];
-            let (length, source) = match listener.socket.recv_from(&mut query) {
-                Ok(value) => value,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let SocketAddr::V4(source) = source else {
-                continue;
-            };
-            let Some(client) = view.endpoint(*network, *source.ip(), now) else {
-                continue;
-            };
-            let client = client.handle.attachment();
-            let counter = listener
-                .queries
-                .entry(client)
-                .or_insert((Instant::now(), 0));
-            if counter.0.elapsed() >= Duration::from_secs(1) {
-                *counter = (Instant::now(), 0);
-            }
-            if counter.1 >= 32 {
-                continue;
-            }
-            counter.1 += 1;
-            let query = &query[..length];
-            match view.serve(
-                *network,
-                *source.ip(),
-                query,
-                now,
-                self.upstream.is_some(),
-                |view, network, name, clock| {
-                    Some(rotation.order(client, name, lookup(view, network, name, clock)?))
-                },
-            ) {
-                DnsServe::Reply(reply, deadline) => {
-                    if deadline.is_none_or(|deadline| {
-                        boottime(self.boot).is_ok_and(|clock| deadline.valid_at(clock))
-                    }) {
-                        listener.socket.send_to(&reply, source)?;
-                        served += 1;
-                    }
+            // Each poll drains up to one datagram per admitted endpoint.
+            // A datagram over its sender's budget is dropped without
+            // costing another querier its turn.
+            for _ in 0..crate::MAX_ENDPOINTS {
+                let mut query = [0; 513];
+                let (length, source) = match listener.socket.recv_from(&mut query) {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let SocketAddr::V4(source) = source else {
+                    continue;
+                };
+                let Some(client) = view.endpoint(*network, *source.ip(), now) else {
+                    continue;
+                };
+                let client = client.handle.attachment();
+                let counter = listener
+                    .queries
+                    .entry(client)
+                    .or_insert((Instant::now(), 0));
+                if counter.0.elapsed() >= Duration::from_secs(1) {
+                    *counter = (Instant::now(), 0);
                 }
-                DnsServe::Forward(handle) => {
-                    if let Some(upstream) = self.upstream {
-                        let client = DnsClient {
-                            handle,
-                            address: source,
-                        };
-                        let _ = forwarder.start(upstream, query, client, Instant::now());
-                    }
+                if counter.1 >= policy::DNS_QUERY_RATE {
+                    continue;
                 }
-                DnsServe::Drop => {}
+                counter.1 += 1;
+                let query = &query[..length];
+                match view.serve(
+                    *network,
+                    *source.ip(),
+                    query,
+                    now,
+                    self.upstream.is_some(),
+                    |view, network, name, clock| {
+                        Some(rotation.order(client, name, lookup(view, network, name, clock)?))
+                    },
+                ) {
+                    DnsServe::Reply(reply, deadline) => {
+                        if deadline.is_none_or(|deadline| {
+                            boottime(self.boot).is_ok_and(|clock| deadline.valid_at(clock))
+                        }) {
+                            // UDP is lossy: a reply the socket refuses is
+                            // dropped and the other queriers are still served.
+                            if listener.socket.send_to(&reply, source).is_ok() {
+                                served += 1;
+                            }
+                        }
+                    }
+                    DnsServe::Forward(handle) => {
+                        if let Some(upstream) = self.upstream {
+                            let client = DnsClient {
+                                handle,
+                                address: source,
+                            };
+                            let _ = forwarder.start(upstream, query, client, Instant::now());
+                        }
+                    }
+                    DnsServe::Drop => {}
+                }
             }
         }
         Ok(served)
