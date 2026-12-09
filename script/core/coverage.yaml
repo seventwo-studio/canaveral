@@ -59,6 +59,7 @@ coverage:
           - canaverald::ingress::tests::ingress_tcp_rotates_exact_backends_and_closes_withdrawn_streams
           - canaverald::ingress::tests::ingress_tcp_enforces_node_limit_and_joins_streams_before_withdrawal_proof
           - canaverald::ingress::tests::ingress_tcp_freshness_stops_new_connections_and_preserves_a_granted_stream
+          - canaverald::ingress::tests::ingress_tcp_retains_a_flow_on_an_unvisited_gate_without_extending_it
           - canaverald::ingress::tests::ingress_tcp_uses_the_configured_idle_timeout
           - canaverald::ingress::tests::ingress_descriptor_budget_counts_both_stream_ends_and_listeners
           - canaverald::ingress::tests::ingress_accept_recovers_after_transient_socket_errors

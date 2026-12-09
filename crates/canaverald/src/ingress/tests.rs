@@ -408,3 +408,56 @@ async fn ingress_tcp_uses_the_configured_idle_timeout() {
         .store(BEGIN + nanos(Duration::from_secs(1)), Ordering::Relaxed);
     closed_stream(&mut client).await;
 }
+
+#[tokio::test]
+async fn ingress_tcp_retains_a_flow_on_an_unvisited_gate_without_extending_it() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, route, clock, mut horizon, mut projection) = fixture(address.port());
+    horizon.lease_deadline_nanos = BEGIN + nanos(Duration::from_secs(12));
+    projection.publications[0].backends[0].port = backend.local_addr().unwrap().port();
+    projection.publications[0].backends[0].valid_until = 45;
+    let engine = Engine::spawn(node, clock.clone(), Arc::new(TestConnector)).unwrap();
+    let gate = GateWindow {
+        accept_until: BEGIN + nanos(Duration::from_secs(1)),
+        flow_until: BEGIN + nanos(Duration::from_secs(5)),
+    };
+    let prepared = |ports| PreparedPorts {
+        ports,
+        gates: [((route, 1), gate)].into(),
+    };
+    engine
+        .reconcile_prepared(
+            horizon,
+            projection.clone(),
+            prepared(vec![BoundPort {
+                route,
+                generation: 1,
+                listener,
+            }]),
+        )
+        .await
+        .unwrap();
+    let (mut client, mut upstream) = pair(address, &backend).await;
+    horizon.sent_nanos = gate.accept_until;
+    clock.time.store(horizon.sent_nanos, Ordering::Relaxed);
+    projection.revision += 1;
+    projection.clock += 1;
+    projection.grant_deadline += 1;
+    let report = engine
+        .reconcile_prepared(horizon, projection, prepared(Vec::new()))
+        .await
+        .unwrap();
+    assert!(report.listening.is_empty());
+    assert!(TcpStream::connect(address).await.is_err());
+    upstream.write_all(b"held").await.unwrap();
+    let mut buffer = [0; 4];
+    tokio::time::timeout(LIMIT, client.read_exact(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer, b"held");
+    clock.time.store(gate.flow_until, Ordering::Relaxed);
+    closed_stream(&mut client).await;
+}

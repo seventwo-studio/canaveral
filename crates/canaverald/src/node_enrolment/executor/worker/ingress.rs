@@ -1,6 +1,7 @@
 use super::*;
 use canaverald::ingress::{
-    BoundAddress, BoundPort, Connector, Horizon, Platform, PreparedPorts, MAX_SNAPSHOT_AGE,
+    same_backend, BoundAddress, BoundPort, Connector, GateWindow, Horizon, Platform, PreparedPorts,
+    MAX_SNAPSHOT_AGE,
 };
 use rustix::thread::{move_into_link_name_space, LinkNameSpaceType};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -138,6 +139,18 @@ struct Journal {
 struct Live {
     namespace: Arc<network::NetNamespace>,
     activated: bool,
+    gate: Option<InstalledGate>,
+}
+
+struct InstalledGate {
+    backends: Vec<IngressBackend>,
+    window: GateWindow,
+}
+
+impl InstalledGate {
+    fn retains(&self, backend: &IngressBackend, now: u64) -> bool {
+        now < self.window.flow_until && self.backends.iter().any(|old| same_backend(old, backend))
+    }
 }
 
 struct State {
@@ -286,7 +299,7 @@ impl LinuxPlatform {
         }
         let count = projection.publications.len();
         let mut ports = Vec::new();
-        let mut reachable = BTreeSet::new();
+        let mut gates = BTreeMap::new();
         let mut targets = BTreeMap::new();
         if self.host.settings.routed_network.is_none() {
             return Err(invalid());
@@ -312,16 +325,21 @@ impl LinuxPlatform {
             })
             .map(|entry| ((entry.network, entry.work.permit.id), entry.handle))
             .collect();
+        // Batch a bounded number of namespace transactions per snapshot. A
+        // visit is independent of whether the rest of the batch admits flows.
+        let batch = usize::from(projection.limits.node_listeners);
         let mut visited = 0;
         for offset in 0..count {
             let index = (state.next + offset) % count;
             let publication = &projection.publications[index];
-            if self.host.queue.sample().is_none_or(|(boot, now)| {
-                boot != horizon.boot || now.0 / 1_000_000 + 1_000 >= gate_deadline.millis.get()
-            }) {
-                break;
+            let may_update = offset == visited
+                && visited < batch
+                && self.host.queue.sample().is_some_and(|(boot, now)| {
+                    boot == horizon.boot && now.0 / 1_000_000 + 1_000 < gate_deadline.millis.get()
+                });
+            if may_update {
+                visited += 1;
             }
-            visited += 1;
             let row = Row::from(publication)?;
             let eligible: Vec<_> = publication
                 .backends
@@ -346,51 +364,54 @@ impl LinuxPlatform {
                         }
                 })
                 .collect();
-            // The namespace still needs a routed slice when the remote route
-            // has not been installed on either peer yet.
-            if let Err(error) = self.prepare_attachment(&mut state, row, attachment_deadline) {
-                tracing::debug!(kind = ?error.kind(), "ingress attachment unavailable");
-                continue;
-            }
-            if eligible.is_empty() || publication.project_connections == 0 {
-                continue;
-            }
-            let live = state.live.get(&key(row.retirement)).ok_or_else(invalid)?;
-            let through = eligible
-                .iter()
-                .map(|backend| {
-                    let lifetime = backend.valid_until.saturating_sub(projection.clock);
-                    horizon.sent_nanos / 1_000_000 + lifetime.saturating_mul(1_000)
-                })
-                .min()
-                .unwrap_or_default()
-                .min(attachment_deadline.millis.get());
-            let Some(through) = NonZeroU64::new(through) else {
-                continue;
-            };
-            let live_deadline = network::Deadline {
-                millis: through,
-                ..attachment_deadline
-            };
-            let admission_deadline = network::Deadline {
-                millis: gate_deadline.millis.min(through),
-                ..gate_deadline
-            };
-            let admitted = match self.gate(
-                row,
-                live,
-                &eligible,
-                &local,
-                admission_deadline,
-                live_deadline,
-            ) {
-                Ok(admitted) => admitted,
-                Err(error) => {
-                    tracing::debug!(kind = ?error.kind(), "ingress packet gate unavailable");
-                    continue;
+            let row_key = key(row.retirement);
+            if may_update && !eligible.is_empty() && publication.project_connections != 0 {
+                // All backend tuples for this namespace are replaced together.
+                if let Err(error) = self.refresh_gate(
+                    &mut state,
+                    row,
+                    &eligible,
+                    &local,
+                    projection.clock,
+                    horizon,
+                    attachment_deadline,
+                    gate_deadline,
+                ) {
+                    tracing::debug!(kind = ?error.kind(), "ingress packet gate update deferred");
                 }
+            }
+            let Some(live) = state.live.get(&row_key) else {
+                continue;
             };
-            if admitted.is_empty() {
+            let Some(installed) = live.gate.as_ref() else {
+                continue;
+            };
+            let Some((boot, now)) = self.host.queue.sample() else {
+                continue;
+            };
+            if boot != horizon.boot || publication.project_connections == 0 {
+                continue;
+            }
+            let mut admitting = false;
+            for backend in eligible
+                .into_iter()
+                .filter(|backend| installed.retains(backend, now.0))
+            {
+                gates.insert((publication.route, backend.permit), installed.window);
+                if now.0 < installed.window.accept_until {
+                    admitting = true;
+                    targets.insert(
+                        (row_key, backend.permit),
+                        Target {
+                            backend,
+                            source: row.source,
+                            peer: SocketAddrV4::new(backend.address, backend.port),
+                            namespace: live.namespace.clone(),
+                        },
+                    );
+                }
+            }
+            if !admitting {
                 continue;
             }
             for address in &publication.addresses {
@@ -409,25 +430,58 @@ impl LinuxPlatform {
                     });
                 }
             }
-            for backend in admitted {
-                let peer = SocketAddrV4::new(backend.address, backend.port);
-                reachable.insert((publication.route, backend.permit));
-                targets.insert(
-                    (key(row.retirement), backend.permit),
-                    Target {
-                        backend,
-                        source: row.source,
-                        peer,
-                        namespace: live.namespace.clone(),
-                    },
-                );
-            }
         }
         if count > 0 {
             state.next = (state.next + visited.max(1)) % count;
         }
         *self.dialer.targets.lock().map_err(|_| unavailable())? = targets;
-        Ok(PreparedPorts { ports, reachable })
+        Ok(PreparedPorts { ports, gates })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_gate(
+        &self,
+        state: &mut State,
+        row: Row,
+        eligible: &[IngressBackend],
+        local: &BTreeMap<(network::Network, Version), network::AttachmentHandle>,
+        clock: Timestamp,
+        horizon: Horizon,
+        attachment: network::Deadline,
+        admission: network::Deadline,
+    ) -> io::Result<()> {
+        self.prepare_attachment(state, row, attachment)?;
+        let live = state
+            .live
+            .get_mut(&key(row.retirement))
+            .ok_or_else(invalid)?;
+        let through = eligible
+            .iter()
+            .map(|backend| {
+                let lifetime = backend.valid_until.saturating_sub(clock);
+                (horizon.sent_nanos / 1_000_000).saturating_add(lifetime.saturating_mul(1_000))
+            })
+            .min()
+            .unwrap_or_default()
+            .min(attachment.millis.get());
+        let through = NonZeroU64::new(through).ok_or_else(invalid)?;
+        let deadline = network::Deadline {
+            millis: through,
+            ..attachment
+        };
+        let fresh = network::Deadline {
+            millis: admission.millis.min(through),
+            ..admission
+        };
+        let backends = self.gate(row, live, eligible, local, fresh, deadline)?;
+        live.gate = Some(InstalledGate {
+            backends,
+            window: GateWindow {
+                accept_until: fresh.millis.get().saturating_mul(1_000_000),
+                flow_until: deadline.millis.get().saturating_mul(1_000_000),
+            },
+        });
+        Ok(())
     }
 
     fn prepare_attachment(
@@ -463,7 +517,6 @@ impl LinuxPlatform {
                         .map_err(network_error)?
                         != network::Outcome::Updated
                 {
-                    state.live.remove(&row_key);
                     return Err(unavailable());
                 }
             } else {
@@ -500,6 +553,7 @@ impl LinuxPlatform {
                     Live {
                         namespace,
                         activated: false,
+                        gate: None,
                     },
                 );
             }

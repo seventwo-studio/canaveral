@@ -56,8 +56,8 @@ pub(super) async fn run(
                         while let Ok((_, stream)) = accepts.try_recv() { drop(stream); }
                         let _ = result.send(());
                     }
-                    Update::Apply { projection, horizon, ports, result } => {
-                        let reply = current.replace(projection, horizon, ports, &mut accepts).await;
+                    Update::Apply { projection, horizon, ports, gates, result } => {
+                        let reply = current.replace(projection, horizon, ports, gates, &mut accepts).await;
                         let _ = result.send(reply);
                     }
                     Update::Restrict { projection, boot, sent_nanos, result } => {
@@ -80,6 +80,8 @@ impl Working {
                 self.stop().await;
             } else if !policy.fresh(self.clock.as_ref()) {
                 self.stop_listeners().await;
+            } else {
+                self.prune_listeners(&policy).await;
             }
         }
         self.flows.retain(|flow| !flow.task.is_finished());
@@ -106,6 +108,7 @@ impl Working {
         projection: IngressProjection,
         horizon: Horizon,
         ports: Vec<BoundPort>,
+        gates: Option<BTreeMap<(Object, u64), GateWindow>>,
         accepts: &mut mpsc::Receiver<(ListenerKey, TcpStream)>,
     ) -> io::Result<Report> {
         if projection.revision <= self.revision || projection.revision < self.restricted_revision {
@@ -124,12 +127,9 @@ impl Working {
             _ => (logical, horizon.sent_nanos),
         };
         let withdrawals = projection.withdrawals.clone();
-        let policy = Arc::new(Policy::validated(
-            self.node,
-            self.clock.as_ref(),
-            horizon,
-            projection,
-        )?);
+        let mut policy = Policy::validated(self.node, self.clock.as_ref(), horizon, projection)?;
+        policy.gates = gates;
+        let policy = Arc::new(policy);
         if ports.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE) {
             return Err(invalid());
         }
@@ -142,8 +142,12 @@ impl Working {
                 generation: port.generation,
                 address: port.listener.local_addr()?,
             };
-            if !policy.listener(key)
-                || self.listeners.contains_key(&key)
+            if !policy.listener(self.clock.as_ref(), key) {
+                // A prepared gate can pass its admission cutoff before the
+                // batch returns. It does not invalidate other publications.
+                continue;
+            }
+            if self.listeners.contains_key(&key)
                 || new_ports
                     .insert(key, TcpListener::from_std(port.listener)?)
                     .is_some()
@@ -234,22 +238,26 @@ impl Working {
         Ok(self.report(withdrawals))
     }
 
-    async fn prune(
-        &mut self,
-        policy: &Policy,
-        accepts: &mut mpsc::Receiver<(ListenerKey, TcpStream)>,
-    ) {
+    async fn prune_listeners(&mut self, policy: &Policy) {
         let retired: Vec<_> = self
             .listeners
             .keys()
             .copied()
-            .filter(|key| !policy.listener(*key))
+            .filter(|key| !policy.listener(self.clock.as_ref(), *key))
             .collect();
         for key in retired {
             if let Some(task) = self.listeners.remove(&key) {
                 finish(task).await;
             }
         }
+    }
+
+    async fn prune(
+        &mut self,
+        policy: &Policy,
+        accepts: &mut mpsc::Receiver<(ListenerKey, TcpStream)>,
+    ) {
+        self.prune_listeners(policy).await;
         let mut keep = Vec::new();
         let mut project_counts = BTreeMap::new();
         for flow in self.flows.drain(..) {
@@ -371,6 +379,9 @@ impl Working {
             policy
                 .permits(self.clock.as_ref(), key)
                 .then_some((trial, key))
+                .filter(|_| {
+                    policy.gate_live(self.clock.as_ref(), key.route, key.backend.permit, true)
+                })
         });
         let Some((trial, key)) = chosen else { return };
         *index = (trial + 1) % count;

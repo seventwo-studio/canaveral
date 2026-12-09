@@ -97,7 +97,14 @@ pub trait Platform: Send + Sync + 'static {
 
 pub struct PreparedPorts {
     pub ports: Vec<BoundPort>,
-    pub reachable: BTreeSet<(Object, u64)>,
+    pub gates: BTreeMap<(Object, u64), GateWindow>,
+}
+
+/// Local boot-clock cutoffs of a successfully installed packet gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GateWindow {
+    pub accept_until: u64,
+    pub flow_until: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,6 +170,26 @@ impl Engine {
         projection: IngressProjection,
         ports: Vec<BoundPort>,
     ) -> io::Result<Report> {
+        self.apply(horizon, projection, ports, None).await
+    }
+
+    pub async fn reconcile_prepared(
+        &self,
+        horizon: Horizon,
+        projection: IngressProjection,
+        prepared: PreparedPorts,
+    ) -> io::Result<Report> {
+        self.apply(horizon, projection, prepared.ports, Some(prepared.gates))
+            .await
+    }
+
+    async fn apply(
+        &self,
+        horizon: Horizon,
+        projection: IngressProjection,
+        ports: Vec<BoundPort>,
+        gates: Option<BTreeMap<(Object, u64), GateWindow>>,
+    ) -> io::Result<Report> {
         let (result, reply) = oneshot::channel();
         self.commands
             .as_ref()
@@ -171,6 +198,7 @@ impl Engine {
                 projection,
                 horizon,
                 ports,
+                gates,
                 result,
             })
             .await
@@ -232,6 +260,7 @@ enum Update {
         projection: IngressProjection,
         horizon: Horizon,
         ports: Vec<BoundPort>,
+        gates: Option<BTreeMap<(Object, u64), GateWindow>>,
         result: oneshot::Sender<io::Result<Report>>,
     },
     Restrict {
@@ -266,6 +295,7 @@ struct Policy {
     node_limit: u16,
     idle_timeout: u64,
     publications: BTreeMap<Object, IngressPublication>,
+    gates: Option<BTreeMap<(Object, u64), GateWindow>>,
 }
 
 impl Policy {
@@ -361,6 +391,7 @@ impl Policy {
                 projection.limits.connection_idle_seconds,
             ))),
             publications,
+            gates: None,
         })
     }
 
@@ -382,6 +413,7 @@ impl Policy {
                 plan.generation == key.generation
                     && plan.backends.iter().any(|backend| {
                         same_backend(backend, &key.backend)
+                            && self.gate_live(clock, key.route, backend.permit, false)
                             && clock.sample().is_some_and(|(_, now)| {
                                 now.saturating_sub(self.sent)
                                     < nanos(Duration::from_secs(
@@ -392,12 +424,30 @@ impl Policy {
             })
     }
 
-    fn listener(&self, key: ListenerKey) -> bool {
+    fn gate_live(&self, clock: &dyn Clock, route: Object, permit: u64, accepting: bool) -> bool {
+        self.gates.as_ref().is_none_or(|gates| {
+            gates.get(&(route, permit)).is_some_and(|gate| {
+                let until = if accepting {
+                    gate.accept_until
+                } else {
+                    gate.flow_until
+                };
+                clock
+                    .sample()
+                    .is_some_and(|(boot, now)| boot == self.boot && now < until)
+            })
+        })
+    }
+
+    fn listener(&self, clock: &dyn Clock, key: ListenerKey) -> bool {
         self.publications.get(&key.route).is_some_and(|plan| {
             plan.generation == key.generation
                 && plan.port == key.address.port()
                 && plan.addresses.contains(&key.address.ip())
-                && !plan.backends.is_empty()
+                && plan
+                    .backends
+                    .iter()
+                    .any(|backend| self.gate_live(clock, key.route, backend.permit, true))
                 && plan.project_connections != 0
                 && self.node_limit != 0
         })
@@ -426,7 +476,7 @@ fn closed() -> io::Error {
     io::Error::from(io::ErrorKind::BrokenPipe)
 }
 
-fn same_backend(left: &IngressBackend, right: &IngressBackend) -> bool {
+pub fn same_backend(left: &IngressBackend, right: &IngressBackend) -> bool {
     left.permit == right.permit
         && left.node == right.node
         && left.slice_generation == right.slice_generation

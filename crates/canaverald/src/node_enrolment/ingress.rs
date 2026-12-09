@@ -305,26 +305,10 @@ where
         let Ok(prepared) = platform.prepare(&projection, horizon, &bound).await else {
             continue;
         };
-        for publication in &mut projection.publications {
-            publication.backends.retain(|backend| {
-                prepared
-                    .reachable
-                    .contains(&(publication.route, backend.permit))
-            });
-        }
-        let ports = prepared
-            .ports
-            .into_iter()
-            .filter(|port| {
-                projection.publications.iter().any(|publication| {
-                    publication.route == port.route
-                        && publication.generation == port.generation
-                        && !publication.backends.is_empty()
-                        && publication.project_connections != 0
-                })
-            })
-            .collect();
-        let Ok(report) = engine.reconcile(horizon, projection, ports).await else {
+        let Ok(report) = engine
+            .reconcile_prepared(horizon, projection, prepared)
+            .await
+        else {
             continue;
         };
         for (listener, reason) in report.refused.into_iter().take(MAX_INGRESS_OBSERVATIONS) {
