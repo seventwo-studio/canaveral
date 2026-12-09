@@ -4953,10 +4953,10 @@ coverage:
           - mesh::repair_journal_uncertainty_requires_new_authority
           - canaveral_mesh::journal::tests::projection_is_fixed_per_floor_and_repair_needs_a_confirmed_floor
           - canaveral_mesh::linux::wire::tests::keeps_mutated_owned_route_metric_for_exact_removal
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
       - job: core/linux-mesh-wire
         tests:
           - canaveral_mesh::linux::native::qualification::linux_wire_fixture
-          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
   - capabilities:
       - trait:Adapter.peer_stats
     checks:
