@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D42 and cited where it is used.
+  and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Default**: a recommendation of this document, adopted as the working
@@ -49,11 +49,10 @@ strangers to depend on once they are declared stable.
 1. **One machine is a complete installation.** Every feature that does not
    need a second machine works on one. Adding machines adds capacity and
    resilience, not a different product.
-2. **One program.** A machine runs one Canaveral binary. What that machine does
-   is a matter of roles and budgets, not of which software is installed (D9).
-3. **The core is the API.** The daemon exposes one API and nothing visual.
-   Every client, including the dashboard, the CLI and the Terraform provider,
-   uses that same API and has no private route (D14).
+2. **One daemon per node.** Roles and budgets determine what a node does.
+   One daemon binary contains both roles (D9).
+3. **The core is the API.** The CLI, MCP server, dashboard and other clients
+   ship separately and use the same public API (D14, D50).
 4. **Orchestrate, do not reinvent.** Canaveral owns the experience: one API,
    placement, lifecycle, credentials, backup and failover decisions. Data paths
    are proven open-source engines that Canaveral installs and supervises behind
@@ -107,7 +106,7 @@ resource) are 0.9 terms and are not part of this design.
 ## System shape
 
 ```text
- Clients (all use the one API)
+ Separately deployed clients (all use the one API)
  ┌───────────┬─────────┬──────────┬─────────────┬───────────────────┬──────────┐
  │ Dashboard │   CLI   │   MCP    │   SDK       │ Terraform, GitOps │ CI hooks │
  └─────┬─────┴────┬────┴────┬─────┴──────┬──────┴─────────┬─────────┴────┬─────┘
@@ -851,22 +850,26 @@ from which the SDK and reference documentation are generated.
 | --- | --- | --- |
 | **Dashboard** | TypeScript | A web application that talks only to the API. Covers both buckets, storage, nodes and budgets, the queue, live screens, pipelines (the block editor) and administration. |
 | **SDK** | TypeScript first | Generated from the API description, with hand-written helpers for streams. |
-| **CLI** | Rust, in the binary (A1) | `canaveral`, for operators, scripts and CI. Every node needs it to install and join, so it needs no second runtime. |
-| **MCP server** | Rust, in the binary (A1) | Lets coding agents request and drive environments. |
+| **CLI** | Rust, separate program (D50) | `canaveral`, for operators, scripts and CI. |
+| **MCP server** | Rust, separate program (D50) | Lets coding agents request and drive environments through the public API. |
 | **Terraform provider** | Go | Terraform's plugin framework is Go; this is the one component outside Rust, Swift and TypeScript. |
 
 ## Implementation
 
 - **Core**: Rust, one binary, no runtime to install (D14). It contains both
   roles, the cluster state, the mesh control, the drivers and engine
-  supervision.
+  supervision. The implementation reading of D50 keeps local node commands in
+  `canaverald`: serve, install and uninstall, enrolment, local status and
+  recovery, version and state-format probes, and local worker entry points.
+  These start or provision the API, use a node protocol, or operate on local
+  files and processes. Commands for a running installation belong in
+  `canaveral` and use the public API.
 - **Apple virtualisation**: Swift, the native language of Apple's framework
   and of the existing package that has booted real guests. A helper process
   the Apple VM driver supervises.
 - **Guest agent**: Rust, one codebase, built for Linux, macOS and Windows.
-- **Everything visual**: TypeScript. The daemon serves the dashboard's built
-  files as static files and contains no dashboard logic, so a single machine
-  has a UI with nothing else to deploy (A2).
+- **Everything visual**: TypeScript. Deploy the dashboard separately from the
+  daemon (D50). Daemon-side embedding and static asset serving are removed.
 - **Third-party engines** are separate processes that Canaveral downloads at
   pinned, verified versions and supervises. They are not linked into the
   binary.
@@ -968,8 +971,8 @@ overturn any of them, and a real-hardware trial can replace an engine.
 
 | # | Was | Topic | Default |
 | --- | --- | --- | --- |
-| A1 | O2 | CLI and MCP server | Rust, inside the one binary. Every node needs the CLI to install and join, and it then needs no second runtime. |
-| A2 | O3 | Dashboard files | The daemon serves the dashboard's built files as static files only. No dashboard logic in the daemon. |
+| A1 | O2 | CLI and MCP server | **Superseded by D50.** Rust, inside the one binary. Every node needs the CLI to install and join, and it then needs no second runtime. |
+| A2 | O3 | Dashboard files | **Superseded by D50.** The daemon serves the dashboard's built files as static files only. No dashboard logic in the daemon. |
 | A3 | O6 | First engines | See the table below. One engine per kind; alternatives stay behind the interface. |
 | A4 | O8 | Containers on a shared node | Each organisation's containers run inside its own VM on a node shared by several organisations, and directly on a node dedicated to one. |
 | A5 | O9 | iOS simulators | One organisation per Mac, for trusted code only. macOS guests would isolate properly, but Apple allows two per Mac. |
@@ -1000,8 +1003,8 @@ so each stays a first candidate until its phase's trial passes.
 
 ## Open decisions
 
-None on 9 December 2026. A new question is added here with a recommendation,
-and work does not build on it until it is settled.
+New questions are added here with a recommendation. Work does not build on
+an open question until it is settled.
 
 The earlier numbers are retired and not reused: O1 became D33, O4, O5, O7 and
 O15 became D24 to D32, and the rest became A1 to A11 as listed above.
@@ -1012,7 +1015,7 @@ Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
 the first interview, D24 to D32 from the second, which settled the four
 decisions that blocked the cluster phase, and D33 from the third. The owner
 settled D34, D35, D36 and D37 on 6 December 2026 and D38 to D42 on
-9 December 2026. Quoted text is the owner's own wording where
+9 December 2026. The owner also settled D50 on 9 December 2026. Quoted text is the owner's own wording where
 it differed from the offered options.
 
 | # | Topic | Decision |
@@ -1059,3 +1062,4 @@ it differed from the offered options.
 | D40 | Full replica answers (9 December 2026) | Provide bounded DNS over TCP fallback for answers with up to 32 ready replicas. Bound connections per network and per querier, request time and message size. |
 | D41 | Cross-host networking formats (9 December 2026) | Advance SQLite schema and state to 32, Raft format to 29, snapshot magic to `CNVSNP24`, frame magic to `CNVM`, TLS ALPN to `canaveral-store/22` and the network checkpoint to `CNVNET04`. Refuse incompatible formats in both directions. Add an authenticated versioned mesh prefix projection and extend the placement protocol with a separate request and reply. |
 | D42 | Project endpoint read authority and budget (9 December 2026) | Read from a dedicated single-voter committed snapshot with no leader barrier. Keep the generic read contract. Admit eight active projects per node and one read per project per 700 ms, for at most 64 admitted reads per node per five seconds. Report a placement refusal at the project limit and log endpoint rate limiting at warn level. |
+| D50 | Client deployment boundary (9 December 2026) | "Things like the CLI, MCP or a dashboard app all use the same API, and there is a strict boundary where no CLI, MCP or dashboard code is attached to the Canaveral you deploy." |
