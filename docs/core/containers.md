@@ -609,6 +609,11 @@ A full execution set reports `host_executor_execution_capacity`. Known
 pre-launch refusals retain a condition in the local receipt and use
 `executor_refused` in the control report. Control resolves the exact
 unobserved run as absent and releases its permit before offering a fresh one.
+The service shows the refusal as `remote_executor_refused`, or `no_executor`
+when the host has no executor, naming the replica and the retired permit.
+Each replica shows only its newest refusal, and none once a later permit of
+that replica has reported, so a ready service lists no refusal it has moved
+past.
 An ambiguous launch stays unknown.
 
 The host runs the declared named-port TCP probes from a disposable trusted

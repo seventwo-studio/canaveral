@@ -3799,3 +3799,90 @@ fn project_discovery_reads_a_different_service_on_another_host() {
         "10.128.0.66".parse::<std::net::Ipv4Addr>().unwrap()
     );
 }
+
+#[test]
+fn a_service_shows_only_the_newest_refusal_and_none_once_a_later_permit_reports() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    let offer = RemotePlacement::Offer {
+        object,
+        replica: 0,
+        generation: 1,
+        node: HOST,
+    };
+    let report = |work, sequence, result| RemotePlacement::Report {
+        progress: RemoteProgress {
+            work,
+            sequence,
+            result,
+        },
+        enrolment_key: HOST_KEY.into(),
+    };
+    let refusals = |resource: &PermanentResource| -> Vec<String> {
+        resource
+            .conditions
+            .iter()
+            .filter(|condition| condition.reason == "remote_executor_refused")
+            .map(|condition| condition.message.clone().unwrap())
+            .collect()
+    };
+    let reoffer = |tx: &mut MemoryTransaction| {
+        let _ = remote(tx, CONTROL, offer.clone());
+        assert!(matches!(
+            remote(tx, CONTROL, offer.clone()),
+            Applied::PermanentPermit(_)
+        ));
+    };
+    for round in 0..3 {
+        if round > 0 {
+            reoffer(&mut tx);
+        }
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(work, 1, RemoteResult::Accepted)),
+            Applied::Empty
+        );
+        let refused = resource_reply(remote(
+            &mut tx,
+            CONTROL,
+            report(
+                work,
+                2,
+                RemoteResult::Refused {
+                    reason: RemoteRefusal::ExecutorRefused,
+                },
+            ),
+        ));
+        // Each refusal replaces the one before it for the same replica.
+        assert_eq!(
+            refusals(&refused),
+            [format!("Replica 0, permit {}", work.permit.id)]
+        );
+    }
+    reoffer(&mut tx);
+    let work = dispatch(&tx, HOST, None).0.unwrap().work;
+    assert_eq!(
+        remote(&mut tx, CONTROL, report(work, 1, RemoteResult::Accepted)),
+        Applied::Empty
+    );
+    let started = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        report(work, 2, RemoteResult::Started),
+    ));
+    assert!(started
+        .observed
+        .iter()
+        .any(|observed| observed.permit_id == work.permit.id));
+    assert!(refusals(&started).is_empty());
+}

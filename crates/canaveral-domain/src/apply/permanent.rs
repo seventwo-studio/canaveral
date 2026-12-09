@@ -1403,6 +1403,57 @@ fn is_run_condition(condition: &PermanentCondition) -> bool {
     .any(|hold| condition.reason == hold.reason())
 }
 
+/// A refused launch names its replica and retired permit. Only the newest
+/// refusal of each replica stays, and none once a later permit of that
+/// replica has reported, so a ready service shows no refusal of a permit it
+/// has moved past. Returns the indexes of the refusals to keep.
+fn current_refusals(
+    conditions: &[PermanentCondition],
+    observed: &[ReplicaReport],
+) -> BTreeSet<usize> {
+    let refusals: Vec<_> = conditions
+        .iter()
+        .enumerate()
+        .filter(|(_, condition)| {
+            matches!(
+                condition.reason.as_str(),
+                "no_executor" | "remote_executor_refused"
+            )
+        })
+        .map(|(index, condition)| (index, refused_slot(condition)))
+        .collect();
+    refusals
+        .iter()
+        .filter(|(_, slot)| {
+            let Some((replica, permit)) = *slot else {
+                return true;
+            };
+            !refusals.iter().any(|(_, other)| {
+                other.is_some_and(|(other_replica, other_permit)| {
+                    other_replica == replica && other_permit > permit
+                })
+            }) && !observed
+                .iter()
+                .any(|report| report.replica == replica && report.permit_id > permit)
+        })
+        .map(|(index, _)| *index)
+        .collect()
+}
+
+/// The replica and permit a refusal names, as `refusal_message` writes them.
+fn refused_slot(condition: &PermanentCondition) -> Option<(u16, Version)> {
+    let (replica, permit) = condition
+        .message
+        .as_deref()?
+        .strip_prefix("Replica ")?
+        .split_once(", permit ")?;
+    Some((replica.parse().ok()?, permit.parse().ok()?))
+}
+
+pub(super) fn refusal_message(replica: u16, permit: Version) -> String {
+    format!("Replica {replica}, permit {permit}")
+}
+
 /// Drop conditions that no code sets any more from a stored record that
 /// predates their removal. `resolver_pending` was always present and said
 /// nothing; image pins are committed by digest.
@@ -1420,15 +1471,20 @@ pub(super) fn publish(
 ) -> Decision<()> {
     value.version = value.version.checked_add(1).ok_or(StoreError::Corrupt)?;
     let mut projected = conditions(&value);
-    projected.extend(value.conditions.into_iter().filter(|condition| {
-        is_run_condition(condition)
-            || is_volume_condition(condition)
-            || condition.kind == PermanentConditionType::ScalingDown
-            || matches!(
-                condition.reason.as_str(),
-                "no_executor" | "remote_executor_refused"
-            )
-    }));
+    let refusals = current_refusals(&value.conditions, &value.observed);
+    projected.extend(
+        value
+            .conditions
+            .into_iter()
+            .enumerate()
+            .filter(|(index, condition)| {
+                is_run_condition(condition)
+                    || is_volume_condition(condition)
+                    || condition.kind == PermanentConditionType::ScalingDown
+                    || refusals.contains(index)
+            })
+            .map(|(_, condition)| condition),
+    );
     value.conditions = projected;
     value.replica_steps.clear();
     let list_key = RecordKey::Subject(Subject::Object(obj(
