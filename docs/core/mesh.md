@@ -92,7 +92,14 @@ removed peers and restarts.
 The file store keeps the installation, local node, most recent epoch, highest
 reserved revision, last confirmed revision, local rotation records and the
 reserved native projection with its repair intent. Earlier CMR2 records omit
-the projection and remain readable. CMR2 checksums the header and complete
+the projection and remain readable. The projection is an additive field, so the
+format stays CMR2. A binary from before projections that loads a newer record
+and saves it drops the projection under the same floor. The newer reader
+opens such a record closed: it fences the gate, cannot repair without a
+recorded projection, refuses every revision up to the floor and admits
+traffic again only after a plan above it. Both versions require authority
+above the floor after a restart, so a downgrade and upgrade never reopen
+admission on their own. CMR2 checksums the header and complete
 payload with CRC-32. The
 stable lock file carries no data. Provisioning and reopening are explicit
 operations in a node-owned private directory. Missing, invalid or locked

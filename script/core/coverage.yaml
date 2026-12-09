@@ -5000,11 +5000,13 @@ coverage:
       - mesh-operation:Mesh.reconcile
       - feature:mesh-journaled-projection-repair
       - feature:mesh-repair-journal-markers-survive-reopen
+      - feature:mesh-journal-older-writer-leaves-reader-closed
     checks:
       - job: core/mesh-control
         tests:
           - mesh::repairs_only_the_confirmed_projection_and_requires_a_fresh_gate
           - mesh::repair_journal_uncertainty_requires_new_authority
+          - mesh::an_older_writer_erasing_the_projection_leaves_the_newer_reader_closed
           - canaveral_mesh::journal::tests::projection_is_fixed_per_floor_and_repair_needs_a_confirmed_floor
           - canaveral_mesh::linux::wire::tests::keeps_mutated_owned_route_metric_for_exact_removal
           - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen

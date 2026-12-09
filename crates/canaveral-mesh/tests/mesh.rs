@@ -575,6 +575,61 @@ fn repair_journal_uncertainty_requires_new_authority() {
     }
 }
 
+/// A binary from before projections loads a record and saves its own shape,
+/// erasing the projection under the same floor. CMR2 stays: the newer reader
+/// opens that record closed, cannot repair from it and needs a revision above
+/// the floor.
+#[test]
+fn an_older_writer_erasing_the_projection_leaves_the_newer_reader_closed() {
+    let directory = tempdir().unwrap();
+    let clock = Clock::default();
+    let (adapter, wire) = MemoryAdapter::new(clock.clone());
+    let remote = peer(2, address(2));
+    let first = packet(remote.identity, 1);
+    let journal = FileRevisionStore::initialize(directory.path(), scope(), id(1)).unwrap();
+    let mut mesh = Mesh::new(adapter, clock.clone(), || Ok(journal), config(1, scope())).unwrap();
+    mesh.apply(plan(1, [remote.clone()])).unwrap();
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    assert!(wire.release_overlay(first));
+    drop(mesh);
+
+    let path = directory.path().join("mesh-revision");
+    let record = std::fs::read(&path).unwrap();
+    assert!(record.starts_with(b"CMR2"));
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&record[4..record.len() - 4]).unwrap();
+    assert!(state
+        .as_object_mut()
+        .unwrap()
+        .remove("projection")
+        .is_some());
+    let mut older = b"CMR2".to_vec();
+    serde_json::to_writer(&mut older, &state).unwrap();
+    older.extend(crc32fast::hash(&older).to_be_bytes());
+    std::fs::write(&path, older).unwrap();
+
+    let journal = FileRevisionStore::open(directory.path()).unwrap();
+    let mut mesh = Mesh::new(wire.reconnect(), clock, || Ok(journal), config(1, scope())).unwrap();
+    assert_eq!(mesh.enforced(), None);
+    // The gate the earlier run left open admits nothing after reopen.
+    assert!(!wire.release_overlay(first));
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    assert!(!wire.release_overlay(first));
+    // Without a recorded projection there is nothing to repair from.
+    wire.edit_native(|projection| projection.peers.clear());
+    assert!(!mesh
+        .reconcile(|_| panic!("repaired without a projection"))
+        .unwrap());
+    assert!(matches!(
+        mesh.apply(plan(1, [remote.clone()])),
+        Err(MeshError::StaleRevision)
+    ));
+    assert!(!wire.release_overlay(first));
+    mesh.apply(plan(2, [remote.clone()])).unwrap();
+    mesh.set_gate(Some(gate(2, 100))).unwrap();
+    assert!(wire.release_overlay(packet(remote.identity, 2)));
+}
+
 #[test]
 fn missing_and_corrupt_journal_never_bootstrap_on_reopen() {
     let directory = tempdir().unwrap();
