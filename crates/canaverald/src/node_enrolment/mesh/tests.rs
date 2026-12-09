@@ -144,7 +144,7 @@ impl<'a> Machine<'a> {
     pub(in crate::node_enrolment) fn receive(
         &mut self,
         plan: Plan,
-    ) -> Result<AppliedRevision, Failure> {
+    ) -> Result<AppliedRevision, Refusal> {
         self.running.receive(plan)
     }
 
@@ -791,4 +791,55 @@ fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
     time.set(Duration::from_secs(120));
     write(GateState::Open, Some((boot, time.get() + REPORT_FRESHNESS)));
     assert!(read().is_empty());
+}
+
+/// A refused plan names its reason, including the adapter's own cause,
+/// instead of a generic unavailable error.
+#[test]
+fn refused_plans_name_their_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let reason = |result: Result<AppliedRevision, Refusal>| result.unwrap_err().to_string();
+
+    assert_eq!(
+        reason(machine.receive(plan(local, 10, Uuid::from_u128(8)))),
+        "no challenge is outstanding for this answer"
+    );
+    let mut foreign = plan(local, 10, machine.running.challenge());
+    foreign.recipient.node_id = Uuid::from_u128(8);
+    assert_eq!(
+        reason(machine.receive(foreign)),
+        "plan does not match this host's challenge, identity or scope"
+    );
+    let late = plan(local, 10, machine.running.challenge());
+    time.set(Duration::from_secs(3) + GRANT_DURATION);
+    assert_eq!(
+        reason(machine.receive(late)),
+        "answer arrived outside its grant window"
+    );
+    machine.data.inject(Fault::Reject);
+    let rejected = plan(local, 10, machine.running.challenge());
+    assert_eq!(
+        reason(machine.receive(rejected)),
+        "install and read back peer plan: mesh adapter failed: injected mesh apply failure"
+    );
+    let stale = plan(local, 10, machine.running.challenge());
+    assert_eq!(
+        reason(machine.receive(stale)),
+        "revision 10 is not above the durable floor 10"
+    );
+    let first = plan(local, 12, machine.running.challenge());
+    machine.receive(first).unwrap();
+    let older = plan(local, 11, machine.running.challenge());
+    assert_eq!(
+        reason(machine.receive(older)),
+        "revision 11 is older than observed revision 12"
+    );
+    machine.data.inject(Fault::CloseGate);
+    // A changed peer needs a fresh apply, which closes the gate first.
+    let mut closing = plan(local, 13, machine.running.challenge());
+    closing.peers[0].incarnation = 10;
+    assert!(reason(machine.receive(closing)).starts_with("close the gate before applying: "));
 }

@@ -391,8 +391,8 @@ mod native {
                     if !guard_ready(project_guard, running.clock.boot_id()) {
                         plan.project_networks.routes.clear();
                     }
-                    if let Err(error) = running.receive(plan) {
-                        tracing::warn!(%error, "mesh plan did not open the gate");
+                    if let Err(refusal) = running.receive(plan) {
+                        tracing::warn!(reason = %refusal, "mesh plan did not open the gate");
                         // A replay, mismatch or incomplete apply never opens
                         // a gate; stay connected to recover above the floor.
                         paths.status(running).into()

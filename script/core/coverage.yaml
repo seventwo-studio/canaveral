@@ -615,6 +615,7 @@ coverage:
       - feature:daemon-mesh-repair-conditions
       - feature:daemon-mesh-repair-retry-backoff
       - feature:daemon-mesh-observed-revision-above-floor
+      - feature:daemon-mesh-refusal-reasons
     checks:
       - job: core/foundation
         tests:
@@ -623,6 +624,7 @@ coverage:
           - canaverald-bin::node_enrolment::mesh::tests::repaired_mesh_waits_for_a_fresh_grant_at_the_same_revision
           - canaverald-bin::node_enrolment::mesh::tests::repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan
           - canaverald-bin::node_enrolment::mesh::tests::a_journal_fault_during_repair_admits_an_observed_revision_above_the_floor
+          - canaverald-bin::node_enrolment::mesh::tests::refused_plans_name_their_reason
   - capabilities:
       - mesh-operation:Mesh.stage_direct_probe
       - mesh-operation:Mesh.selected_path

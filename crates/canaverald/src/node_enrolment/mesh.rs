@@ -19,7 +19,7 @@ pub(crate) use worker::Worker;
 
 pub(super) const REPLY_BYTES: usize = 512 * 1024;
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn worker_error(stage: &'static str, error: &canaveral_mesh::MeshError) {
     match error {
         canaveral_mesh::MeshError::Adapter(cause) | canaveral_mesh::MeshError::Journal(cause) => {
@@ -449,6 +449,59 @@ pub(super) fn overlay_address(installation: Uuid, node: Uuid) -> IpAddr {
     Ipv6Addr::from(address).into()
 }
 
+/// Why a plan did not open the gate. The worker logs it; the authority
+/// sees only the resulting status.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug)]
+pub(super) enum Refusal {
+    NoChallenge,
+    Binding,
+    Expired,
+    Older { revision: u64, observed: u64 },
+    Stale { revision: u64, floor: u64 },
+    Close(canaveral_mesh::MeshError),
+    Apply(canaveral_mesh::MeshError),
+    NotEnforced,
+    Gate(canaveral_mesh::MeshError),
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mesh =
+            |f: &mut std::fmt::Formatter<'_>, stage: &str, error: &canaveral_mesh::MeshError| {
+                use canaveral_mesh::MeshError::{Adapter, Journal};
+                match error {
+                    Adapter(cause) | Journal(cause) => write!(f, "{stage}: {error}: {cause}"),
+                    _ => write!(f, "{stage}: {error}"),
+                }
+            };
+        match self {
+            Self::NoChallenge => f.write_str("no challenge is outstanding for this answer"),
+            Self::Binding => {
+                f.write_str("plan does not match this host's challenge, identity or scope")
+            }
+            Self::Expired => f.write_str("answer arrived outside its grant window"),
+            Self::Older { revision, observed } => {
+                write!(
+                    f,
+                    "revision {revision} is older than observed revision {observed}"
+                )
+            }
+            Self::Stale { revision, floor } => {
+                write!(
+                    f,
+                    "revision {revision} is not above the durable floor {floor}"
+                )
+            }
+            Self::Close(error) => mesh(f, "close the gate before applying", error),
+            Self::Apply(error) => mesh(f, "install and read back peer plan", error),
+            Self::NotEnforced => f.write_str("no revision is enforced after the plan"),
+            Self::Gate(error) => mesh(f, "open mesh gate", error),
+        }
+    }
+}
+
 #[cfg(any(test, target_os = "linux"))]
 struct Running<A, C, S> {
     mesh: Mesh<A, C, S>,
@@ -479,18 +532,23 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
         nonce
     }
 
-    fn receive(&mut self, plan: Plan) -> Result<AppliedRevision, Failure> {
-        let (nonce, sent) = self.challenge.take().ok_or_else(invalid)?;
-        let plan = plan.for_request(self.subject, nonce)?;
-        let deadline = sent.checked_add(GRANT_DURATION).ok_or_else(unavailable)?;
+    fn receive(&mut self, plan: Plan) -> Result<AppliedRevision, Refusal> {
+        let (nonce, sent) = self.challenge.take().ok_or(Refusal::NoChallenge)?;
+        let plan = plan
+            .for_request(self.subject, nonce)
+            .map_err(|_| Refusal::Binding)?;
+        let deadline = sent.checked_add(GRANT_DURATION).ok_or(Refusal::Expired)?;
         if self.clock.now() >= deadline || self.clock.now() < sent {
-            return Err(unavailable());
+            return Err(Refusal::Expired);
         }
-        if self
+        if let Some(observed) = self
             .observed_revision
-            .is_some_and(|observed| plan.revision < observed)
+            .filter(|&observed| plan.revision < observed)
         {
-            return Err(unavailable());
+            return Err(Refusal::Older {
+                revision: plan.revision,
+                observed,
+            });
         }
         let can_renew = self.verified.as_ref().is_some_and(|previous| {
             self.mesh.enforced() == Some(previous.stamp())
@@ -500,25 +558,25 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
         if !can_renew {
             // A renewal observes a revision without reserving it, so only the
             // durable floor (never the observed revision) makes a plan stale.
-            if self.floor.is_some_and(|floor| plan.revision <= floor) {
-                return Err(unavailable());
+            if let Some(floor) = self.floor.filter(|&floor| plan.revision <= floor) {
+                return Err(Refusal::Stale {
+                    revision: plan.revision,
+                    floor,
+                });
             }
-            self.close()?;
+            self.deadline = None;
+            self.mesh.set_gate(None).map_err(Refusal::Close)?;
             // Mesh::apply enforces the durable floor. Keep the advertised
             // watermark monotonic even if that apply fails.
             self.floor = Some(self.floor.unwrap_or_default().max(plan.revision));
-            let applied = self
-                .mesh
-                .apply(plan.clone())
-                .inspect_err(|error| worker_error("install and read back peer plan", error))
-                .map_err(|_| unavailable())?;
+            let applied = self.mesh.apply(plan.clone()).map_err(Refusal::Apply)?;
             self.applied = Some(applied.revision);
             self.verified = Some(plan.clone());
             // A newer plan replaces any repair in progress.
             self.retry = RepairRetry::default();
         }
         self.observed_revision = Some(plan.revision);
-        let stamp = self.mesh.enforced().ok_or_else(unavailable)?;
+        let stamp = self.mesh.enforced().ok_or(Refusal::NotEnforced)?;
         self.deadline = None;
         self.mesh
             .set_gate(Some(Gate {
@@ -526,8 +584,7 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
                 required_revision: stamp.revision,
                 deadline,
             }))
-            .inspect_err(|error| worker_error("open mesh gate", error))
-            .map_err(|_| unavailable())?;
+            .map_err(Refusal::Gate)?;
         self.deadline = Some(deadline);
         Ok(stamp)
     }
@@ -582,6 +639,7 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
         true
     }
 
+    #[cfg(target_os = "linux")]
     fn close(&mut self) -> Result<(), Failure> {
         self.deadline = None;
         self.mesh.set_gate(None).map_err(|_| unavailable())
