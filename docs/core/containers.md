@@ -659,7 +659,8 @@ the host's own authority.
 | Poll withheld | no mesh grant: no poll, no new dispatch; executing work keeps the report cadence | A closed mesh gate never ends the readiness of work already running |
 | Probe report window | interval + timeout | A probe result is not lost to phase between probes and reports |
 | DNS answer TTL | 0 | No resolver extends an answer |
-| Local DNS bound | 3 s after the loop's last running sample, or the probe lifetime | Lease loss, a failed probe pass or a dead loop stops answers in 3 s |
+| Local DNS bound | 3 s after the loop's last running sample, or the probe lifetime, never past the attachment deadline | Lease loss, a failed probe pass or a dead loop stops answers in 3 s |
+| Control unreachable | own running replicas from the last committed page while reads fail in transit, until the local DNS bound ends; at most 90 s after the last lease renewal | A host cut off from control keeps its own names no longer than its traffic |
 | Attachment deadline | renewed every 4 s from the lease | The kernel cuts traffic without the executor |
 | Executor stopped | no answers until it restarts; traffic until the attachment deadline, at most 90 s | Nothing answers for workloads the host no longer supervises |
 
@@ -719,6 +720,33 @@ per node per five seconds on a budget separate from placement. The host logs
 `host_executor_endpoint_reads_rate_limited` at warn when it starts receiving
 rate-limit refusals. A lost read keeps the previous bound. Refused authority
 and an unavailable committed clock withdraw the affected snapshot.
+
+#### Local names while control is unreachable
+
+Decision taken on 9 December 2026 by the lead under the owner's standing
+instruction to take the recommended option. It awaits the owner's
+confirmation and is not in the architecture's decision log.
+
+While every endpoint read since the last committed page has failed in
+transit (a network failure, no reachable leader, or control unavailable),
+the host keeps answering from that page for its own replicas only. It
+answers a replica while the supervision loop confirms its task within the
+local DNS bound, 3 s after the loop last saw it, and never past the
+attachment's kernel deadline, at most 90 s after the last lease renewal.
+That is no longer than the replica's traffic is allowed anyway. The page
+answers no other host's replica. Any reply from control ends this at
+once. After a refusal, a rate limit or an unavailable clock the host
+answers only from current evidence, as above. The first page control
+returns governs, so a withdrawal committed during the cut applies on the
+first successful read.
+
+When the resolver stops answering a replica whose task still runs, the
+host logs `host_executor_local_name_withdrawn` at warn, once per change of
+cause: `row_absent` (control's page no longer lists it, its readiness
+lapsed or control withdrew it), `read_failed`, `clock_stalled`, `slow_read`
+(a slow or older read), or `supervision_lapsed` (the loop's bound or the
+attachment deadline ended). It logs `host_executor_local_name_restored` at
+info when answers resume.
 
 The kernel continues to enforce the installed network deadline while the
 supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the
