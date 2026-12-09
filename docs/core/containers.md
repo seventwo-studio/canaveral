@@ -329,6 +329,26 @@ it can establish an equivalent project access proof and supply verified,
 immutable bytes for local import. The daemon still needs per-project
 staging reservations and admission within the engine's shared disk budget.
 
+Known cost and open owner question: every launch pulls its images in
+full, even when containerd already holds them. The client asks for a
+token, fetches the index, manifest and config, downloads every layer,
+scans it, writes and syncs the OCI archive, and then imports it. Lab runs
+measured about 10 s per launch for `nginx` and about 2 s for `busybox`,
+from authorization to pulled images, with the image already on the host.
+A launch could skip the transfer for an image already held only if all
+three of these hold:
+
+- It fetches the root manifest and the config again by digest, so the
+  registry still serves the image and the config is checked again.
+- A durable local acceptance record exists, keyed by the manifest digest
+  and the scanner and `PullLimits` version, because the scanner's verdict
+  depends on those limits.
+- A containerd lease holds the content from the check until create, so
+  garbage collection cannot remove it in between.
+
+Such a launch would cost roughly the registry round trips. The skip is not
+built; it waits for the owner's decision.
+
 ## Replica placement
 
 Control places a service one replica slot at a time. A host is a candidate
