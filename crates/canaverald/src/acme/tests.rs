@@ -204,11 +204,25 @@ async fn lost_finalise_reply_recovers_the_existing_order_before_sending_a_csr() 
     let challenge = observed.challenge.unwrap();
     let wrong = Http01::new(TOKEN.into(), format!("{TOKEN}.{}", "A".repeat(43))).unwrap();
     assert_eq!(
-        authority.validate(&locator, HOSTNAME, &wrong).await,
+        authority
+            .validate(&locator, HOSTNAME, &wrong, async { Ok(()) })
+            .await,
         Err(AuthorityError::InvalidChallenge)
     );
+    assert_eq!(
+        authority
+            .validate(&locator, HOSTNAME, &challenge, async {
+                Err(AuthorityError::ChallengeNotAcknowledged)
+            })
+            .await,
+        Err(AuthorityError::ChallengeNotAcknowledged),
+    );
+    assert_eq!(
+        authority.inspect(&locator, HOSTNAME).await.unwrap().phase,
+        Phase::Pending
+    );
     authority
-        .validate(&locator, HOSTNAME, &challenge)
+        .validate(&locator, HOSTNAME, &challenge, async { Ok(()) })
         .await
         .unwrap();
     assert_eq!(

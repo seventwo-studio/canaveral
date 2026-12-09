@@ -6,6 +6,7 @@ pub(super) fn issue(
     node: NodeActor,
     identity_revision: Version,
     observations: &[IngressObservation],
+    challenge_ack: Option<Version>,
 ) -> Decision<Plan> {
     if !matches!(identity, Identity::Node(caller) if caller == node) {
         return Err(ErrorCode::Unauthenticated.into());
@@ -194,6 +195,15 @@ pub(super) fn issue(
     }
     publications.sort_unstable_by_key(|publication| publication.route);
     withdrawals.sort_unstable_by_key(|retirement| retirement.route);
+    let hostname_challenges = hostname::challenge::project(
+        reader,
+        &mut plan,
+        &host,
+        clock,
+        grant_deadline,
+        revision,
+        challenge_ack,
+    )?;
     plan.put(key, Record::ExecutionRevision(revision));
     plan.outcome = Applied::IngressProjection(Box::new(IngressProjection {
         version: INGRESS_PROJECTION_VERSION,
@@ -205,6 +215,7 @@ pub(super) fn issue(
         publications,
         preparations,
         withdrawals,
+        hostname_challenges,
     }));
     Ok(plan)
 }

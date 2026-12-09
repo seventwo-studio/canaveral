@@ -134,7 +134,7 @@ pub enum IngressQuery {
     Publication { route: Object },
 }
 
-pub const INGRESS_PROJECTION_VERSION: u8 = 1;
+pub const INGRESS_PROJECTION_VERSION: u8 = 2;
 pub const INGRESS_GRANT_SECONDS: u64 = 25;
 pub const INGRESS_ACTIVATION_MARGIN_SECONDS: u64 = 11;
 
@@ -195,6 +195,8 @@ pub struct IngressProjection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preparations: Vec<IngressPreparation>,
     pub withdrawals: Vec<IngressRetirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostname_challenges: Vec<HostnameChallengeGrant>,
 }
 
 pub const MAX_INGRESS_OBSERVATIONS: usize = 32;
@@ -215,4 +217,15 @@ pub enum IngressRuntimeState {
 pub struct IngressObservation {
     pub listener: IngressRetirement,
     pub state: IngressRuntimeState,
+}
+
+/// Challenge installed on every projected port-80 address for this recipient.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostnameChallengeGrant {
+    pub listener: IngressRetirement,
+    pub attempt_id: Uuid,
+    pub hostname: String,
+    pub addresses: Vec<IpAddr>,
+    pub response: crate::HostnameChallengeResponse,
 }

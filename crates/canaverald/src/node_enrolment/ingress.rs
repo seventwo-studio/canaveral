@@ -1,8 +1,8 @@
 use super::*;
 use canaverald::ingress::{Clock, Platform};
 
-// 512 publications with up to 32 backend permits and explicit addresses.
-pub(super) const REPLY_BYTES: usize = 6 * 1024 * 1024;
+// Up to 512 TCP publications plus bounded HTTP-01 grants with explicit addresses.
+pub(super) const REPLY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -10,6 +10,8 @@ pub(super) enum Request {
     Snapshot {
         nonce: Uuid,
         observations: Vec<IngressObservation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        challenge_ack: Option<Version>,
     },
     Withdrawn {
         nonce: Uuid,
@@ -235,7 +237,7 @@ where
     P: FnMut(Uuid) -> Probe,
     Probe: std::future::Future<Output = Option<u64>>,
 {
-    use canaverald::ingress::{Engine, Horizon, Refusal};
+    use canaverald::ingress::{ChallengeResponder, Engine, Horizon, Refusal};
     let engine = Engine::spawn(recipient.actor(), clock.clone(), platform.connector())
         .map_err(|_| local("could not start ingress forwarding reactor"))?;
     let file = directory.join("ingress-withdrawals.json");
@@ -245,6 +247,7 @@ where
     let mut cadence = Duration::from_millis(700);
     let mut observations = Vec::new();
     let mut observation_offset = 0;
+    let mut challenges: Option<ChallengeResponder> = None;
     loop {
         tokio::time::sleep(cadence).await;
         flush_withdrawal_acks(&file, &mut journal, contact).await?;
@@ -254,6 +257,9 @@ where
         let request = Request::Snapshot {
             nonce: Uuid::new_v4(),
             observations: std::mem::take(&mut observations),
+            challenge_ack: challenges
+                .as_ref()
+                .and_then(|responder| responder.acknowledgement(clock.as_ref())),
         };
         let reply = match contact(request).await {
             Ok(reply) => reply,
@@ -262,6 +268,7 @@ where
                 | ErrorCode::InvalidCredentials
                 | ErrorCode::StaleIncarnation,
             )) => {
+                challenges = None;
                 engine
                     .suspend()
                     .await
@@ -295,6 +302,7 @@ where
             continue;
         };
         let bound = report.bound;
+        challenges = None;
         for withdrawal in report.closed {
             if journal.pending.contains(&withdrawal) {
                 continue;
@@ -365,12 +373,19 @@ where
                     state: IngressRuntimeState::ListenerAddressInUse,
                 }),
         );
+        let responder = ChallengeResponder::from_projection(
+            recipient.actor(),
+            clock.as_ref(),
+            horizon,
+            &projection,
+        );
         let Ok(report) = engine
             .reconcile_prepared(horizon, projection, prepared)
             .await
         else {
             continue;
         };
+        challenges = responder;
         for (listener, reason) in report
             .refused
             .into_iter()
@@ -596,6 +611,7 @@ mod tests {
         let request = Request::Snapshot {
             nonce: Uuid::from_u128(1),
             observations: Vec::new(),
+            challenge_ack: None,
         };
         let invalid_frames: &[(&[u8], &str)] = &[
             (b"", "could not read ingress reply length"),
@@ -629,7 +645,7 @@ mod tests {
             recipient: subject,
             controller,
             projection: Some(Box::new(IngressProjection {
-                version: 1,
+                version: INGRESS_PROJECTION_VERSION,
                 node: subject.actor(),
                 revision: 1,
                 clock: 10,
@@ -638,6 +654,7 @@ mod tests {
                 preparations: Vec::new(),
                 publications: Vec::new(),
                 withdrawals: Vec::new(),
+                hostname_challenges: Vec::new(),
             })),
         };
         assert!(reply.matches(nonce, subject, controller, true));
@@ -664,12 +681,13 @@ mod tests {
         reply.projection.as_mut().unwrap().node.incarnation += 1;
         assert!(!reply.matches(nonce, subject, controller, true));
         reply.projection.as_mut().unwrap().node = subject.actor();
-        reply.projection.as_mut().unwrap().version = 2;
+        reply.projection.as_mut().unwrap().version = 1;
         assert!(!reply.matches(nonce, subject, controller, true));
         let body = serde_json::to_value(super::super::Request::IngressV1 {
             request: Request::Snapshot {
                 nonce,
                 observations: Vec::new(),
+                challenge_ack: None,
             },
         })
         .unwrap();

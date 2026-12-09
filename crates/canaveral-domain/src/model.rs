@@ -551,6 +551,8 @@ pub enum Mutation {
         node: NodeActor,
         identity_revision: Version,
         observations: Vec<crate::IngressObservation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        challenge_ack: Option<Version>,
     },
     SetIngressLimits {
         limits: crate::IngressLimits,

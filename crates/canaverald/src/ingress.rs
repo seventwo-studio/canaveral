@@ -28,7 +28,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod challenge;
 mod reactor;
+pub use challenge::ChallengeResponder;
 #[cfg(test)]
 mod tests;
 

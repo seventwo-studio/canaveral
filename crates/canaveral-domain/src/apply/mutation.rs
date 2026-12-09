@@ -105,6 +105,16 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         BeginHostnameOrder { route, .. } => {
             return permanent::internal_path(route, "hostname-begin-order")
         }
+        UpdateHostnameOrder { ref update, .. } if update.is_challenge_gate() => {
+            // The order revision is the retry guard. Polling for acknowledgements
+            // must not consume the shared internal operation-receipt quota.
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            });
+        }
         UpdateHostnameOrder { route, .. } => {
             return permanent::internal_path(route, "hostname-update-order")
         }

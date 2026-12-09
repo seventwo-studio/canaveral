@@ -1,6 +1,7 @@
 use super::*;
 use std::net::IpAddr;
 
+pub(super) mod challenge;
 mod order;
 
 const ORDER_WINDOW: u64 = 86_400;
@@ -20,7 +21,11 @@ fn adjust_count(
     key: RecordKey,
     adding: bool,
 ) -> StorageResult<()> {
-    let n = count(reader, &key)?;
+    let n = match plan.get(reader, &key)? {
+        None => 0,
+        Some(Record::ExecutionRevision(value)) => value,
+        _ => return Err(StoreError::Corrupt),
+    };
     let next = if adding {
         n.checked_add(1)
     } else {
@@ -369,10 +374,10 @@ fn set_listeners(
     Ok(plan)
 }
 
-fn require_shared_https(reader: &impl Reader, node: NodeActor) -> Decision<()> {
-    if reservation(reader, node.node_id)?
-        .is_some_and(|(actor, listeners)| actor == node && listeners.ports.contains(&443))
-    {
+fn require_shared_ports(reader: &impl Reader, node: NodeActor, ports: &[u16]) -> Decision<()> {
+    if reservation(reader, node.node_id)?.is_some_and(|(actor, listeners)| {
+        actor == node && ports.iter().all(|port| listeners.ports.contains(port))
+    }) {
         Ok(())
     } else {
         Err(ErrorCode::SharedWebListenerRequired.into())
@@ -444,7 +449,7 @@ fn create(
         if !ingress::eligible(&host, project) {
             return Err(ErrorCode::IngressNodeUnavailable.into());
         }
-        require_shared_https(reader, node)?;
+        require_shared_ports(reader, node, &[443])?;
         bindings.push(HostnameNode {
             node,
             ready: false,
@@ -606,7 +611,7 @@ fn begin_order(
         {
             return Err(ErrorCode::IngressNodeUnavailable.into());
         }
-        require_shared_https(reader, binding.node)?;
+        require_shared_ports(reader, binding.node, &WEB_PORTS)?;
     }
     for (scope, limit, error) in [
         (
@@ -704,7 +709,7 @@ fn authorize_serving(
         .iter_mut()
         .find(|binding| binding.node == node && !binding.withdrawn)
         .ok_or(ErrorCode::IngressClaimStale)?;
-    require_shared_https(reader, node)?;
+    require_shared_ports(reader, node, &[443])?;
     if binding.grant_deadline.is_none() {
         adjust_count(plan, reader, RecordKey::NodeHostnames(node), true)?;
     }

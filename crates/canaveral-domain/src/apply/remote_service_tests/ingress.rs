@@ -21,6 +21,7 @@ fn projected(
                 node,
                 identity_revision,
                 observations,
+                challenge_ack: None,
             },
         ),
     );
@@ -240,6 +241,7 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
                     node: HOST,
                     identity_revision: 0,
                     observations: Vec::new(),
+                    challenge_ack: None,
                 }
             )
         ),

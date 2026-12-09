@@ -277,3 +277,33 @@ an exact-name HTTP-01 authorization. If a finalisation response is lost,
 recover the known order and read its status before deciding whether to
 send the CSR again. An unknown new-order outcome stays held for
 reconciliation. The configuration and adapter alone initiate no orders.
+
+### HTTP-01 projection and acknowledgement
+
+Before opening an order, each advertised node needs reservations for ports 80
+and 443. The control leader records the authority's order URL before looking up
+its challenge. If the authority already considers the authorization valid, the
+leader can record that the order is ready without publishing an HTTP-01 grant.
+
+Ingress projection version 2 sends `hostnameChallenges` on the existing
+authenticated node channel. Each grant names the route and claim generation,
+order attempt, exact hostname, port-80 addresses, token and key authorization.
+Only a currently eligible, unfenced incarnation selected by the claim receives
+it. A challenge grant extends the claim's withdrawal watermark. The node serves
+from the current table only within its independent lease and a three-second
+local freshness window. The portable responder checks the destination address,
+HTTP method, Host authority and exact raw challenge path.
+
+A node reports the revision of the installed table using `challenge_ack` on
+its next snapshot request. Control matches the acknowledgement to the issued
+projection and authenticated identity revision and accepts it only within three
+committed seconds of issuance. It commits `ConfirmChallenge` only when every
+advertised node has a current acknowledgement. The local leader rechecks the
+gate immediately before asking the authority to validate. If acknowledgements
+are still missing at the 60-second committed deadline, the order records
+`challenge_timed_out` and the normal retry time. Withdrawal, fencing or loss of
+eligibility stops new grants. Finalisation or failure removes the challenge.
+
+Part C connects the responder to the port-80 listener. A node must have
+installed the response on every projected address before acknowledging it
+when the listener is enabled.

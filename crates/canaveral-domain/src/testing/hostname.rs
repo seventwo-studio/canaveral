@@ -43,10 +43,8 @@ pub async fn hostname_conformance(
     };
 
     let operator = sign_in(store, at, &setup, 3).await;
-    let (org_a, owner_a) = create_org(store, at, operator, 501).await;
-    let (org_b, owner_b) = create_org(store, at, operator, 511).await;
-    let project_a = project(org_a);
-    let project_b = project(org_b);
+    let (project_a, owner_a) = hostname_project_fixture(store, at, operator, 501, 700).await;
+    let (project_b, owner_b) = hostname_project_fixture(store, at, operator, 511, 710).await;
     let mut roles = host.cluster.roles.clone();
     roles.host.insert(HostRole::Ingress);
     assert!(matches!(
@@ -75,156 +73,6 @@ pub async fn hostname_conformance(
         },
         id: id(n),
     };
-    let mut next = 700;
-    for (project, owner) in [(project_a, owner_a), (project_b, owner_b)] {
-        assert!(matches!(
-            send(
-                store,
-                at,
-                owner,
-                next,
-                None,
-                Mutation::CreateProject {
-                    project,
-                    name: "Published services".into(),
-                    first_owner_id: id(1)
-                },
-            )
-            .await,
-            Applied::Resource(Resource::Project(_))
-        ));
-        let View::Page(members) = read(
-            store,
-            at,
-            owner,
-            QueryKind::List {
-                collection: Collection::ProjectMembers { project },
-                after: None,
-                limit: 1,
-            },
-        )
-        .await
-        .unwrap()
-        .value
-        else {
-            panic!("missing project owner membership")
-        };
-        let Resource::ProjectMember(member) = &members.items[0] else {
-            panic!("expected project owner")
-        };
-        assert_eq!(
-            send(
-                store,
-                at,
-                owner,
-                next + 1,
-                None,
-                Mutation::SetIngressPermission {
-                    member: Object {
-                        collection: Collection::ProjectMembers { project },
-                        id: member.id
-                    },
-                    allowed: true,
-                },
-            )
-            .await,
-            Applied::Empty
-        );
-        let service = object(project, PermanentKind::Service, 701);
-        let backend = RouteBackend::Service {
-            service_id: service.id,
-            port: "http".into(),
-        };
-        for (i, (object, workload)) in [
-            (
-                service,
-                PermanentConfig::Service(ServiceSpec {
-                    architecture: "aarch64".into(),
-                    replicas: 1,
-                    containers: vec![ServiceContainer {
-                        name: "web".into(),
-                        image: ImageRef { id: id(1) },
-                        resources: Resources {
-                            cpu_millicores: 100,
-                            ..Default::default()
-                        },
-                        ports: vec![ServicePort {
-                            name: "http".into(),
-                            port: 8080,
-                        }],
-                        health_check: None,
-                        restart_policy: RestartPolicy::Never,
-                        volumes: vec![],
-                        secrets: vec![],
-                        command: None,
-                        args: None,
-                    }],
-                }),
-            ),
-            (
-                object(project, PermanentKind::Route, 702),
-                PermanentConfig::Route(RouteSpec {
-                    listener: RouteListener::Https {
-                        hostname: "App.Example.COM.".into(),
-                    },
-                    backend: backend.clone(),
-                    audience: RouteAudience::Public,
-                }),
-            ),
-            (
-                object(project, PermanentKind::Route, 703),
-                PermanentConfig::Route(RouteSpec {
-                    listener: RouteListener::Https {
-                        hostname: "extra.example.com".into(),
-                    },
-                    backend: backend.clone(),
-                    audience: RouteAudience::Public,
-                }),
-            ),
-            (
-                object(project, PermanentKind::Route, 704),
-                PermanentConfig::Route(RouteSpec {
-                    listener: RouteListener::Tcp { port: 443 },
-                    backend: backend.clone(),
-                    audience: RouteAudience::Public,
-                }),
-            ),
-            (
-                object(project, PermanentKind::Route, 705),
-                PermanentConfig::Route(RouteSpec {
-                    listener: RouteListener::Tcp { port: 9000 },
-                    backend,
-                    audience: RouteAudience::Public,
-                }),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert!(matches!(
-                send(
-                    store,
-                    at,
-                    owner,
-                    next + 2 + i as u128,
-                    None,
-                    Mutation::CreatePermanent {
-                        object,
-                        spec: Box::new(PermanentSpec {
-                            schema_version: 1,
-                            name: "test".into(),
-                            workload
-                        }),
-                        manager: PermanentManager::Direct,
-                    },
-                )
-                .await,
-                Applied::Resource(Resource::Permanent(_))
-            ));
-        }
-        next += 10;
-    }
-
     let route_a = object(project_a, PermanentKind::Route, 702);
     let route_b = object(project_b, PermanentKind::Route, 702);
     let extra = object(project_a, PermanentKind::Route, 703);
@@ -306,6 +154,7 @@ pub async fn hostname_conformance(
                 node,
                 identity_revision: 0,
                 observations: Default::default(),
+                challenge_ack: None,
             }
         )
         .await,
@@ -537,6 +386,18 @@ pub async fn hostname_conformance(
         generation,
         attempt_id: id(attempt),
     };
+    assert_eq!(
+        proposed(operator, 780, reserve(vec![443])).await,
+        Applied::Empty
+    );
+    assert_eq!(
+        proposed(Actor::Internal, 781, order(route_a, generation, 1)).await,
+        rejected(ErrorCode::SharedWebListenerRequired)
+    );
+    assert_eq!(
+        proposed(operator, 782, reserve(vec![80, 443])).await,
+        Applied::Empty
+    );
     assert_eq!(
         proposed(Actor::Internal, 748, order(route_a, generation, 1)).await,
         Applied::Empty
@@ -792,4 +653,169 @@ pub async fn hostname_conformance(
         status(owner_b, route_b).await.state,
         HostnameState::Released
     );
+}
+
+#[doc(hidden)]
+pub async fn hostname_project_fixture(
+    store: &impl Store,
+    at: Timestamp,
+    operator: Actor,
+    organisation_sequence: u128,
+    next: u128,
+) -> (ProjectScope, Actor) {
+    let (org, owner) = create_org(store, at, operator, organisation_sequence).await;
+    let project = project(org);
+    let object = |project, resource_kind, n| Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind,
+        },
+        id: id(n),
+    };
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            next,
+            None,
+            Mutation::CreateProject {
+                project,
+                name: "Published services".into(),
+                first_owner_id: id(1)
+            },
+        )
+        .await,
+        Applied::Resource(Resource::Project(_))
+    ));
+    let View::Page(members) = read(
+        store,
+        at,
+        owner,
+        QueryKind::List {
+            collection: Collection::ProjectMembers { project },
+            after: None,
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("missing project owner membership")
+    };
+    let Resource::ProjectMember(member) = &members.items[0] else {
+        panic!("expected project owner")
+    };
+    assert_eq!(
+        send(
+            store,
+            at,
+            owner,
+            next + 1,
+            None,
+            Mutation::SetIngressPermission {
+                member: Object {
+                    collection: Collection::ProjectMembers { project },
+                    id: member.id
+                },
+                allowed: true,
+            },
+        )
+        .await,
+        Applied::Empty
+    );
+    let service = object(project, PermanentKind::Service, 701);
+    let backend = RouteBackend::Service {
+        service_id: service.id,
+        port: "http".into(),
+    };
+    for (i, (object, workload)) in [
+        (
+            service,
+            PermanentConfig::Service(ServiceSpec {
+                architecture: "aarch64".into(),
+                replicas: 1,
+                containers: vec![ServiceContainer {
+                    name: "web".into(),
+                    image: ImageRef { id: id(1) },
+                    resources: Resources {
+                        cpu_millicores: 100,
+                        ..Default::default()
+                    },
+                    ports: vec![ServicePort {
+                        name: "http".into(),
+                        port: 8080,
+                    }],
+                    health_check: None,
+                    restart_policy: RestartPolicy::Never,
+                    volumes: vec![],
+                    secrets: vec![],
+                    command: None,
+                    args: None,
+                }],
+            }),
+        ),
+        (
+            object(project, PermanentKind::Route, 702),
+            PermanentConfig::Route(RouteSpec {
+                listener: RouteListener::Https {
+                    hostname: "App.Example.COM.".into(),
+                },
+                backend: backend.clone(),
+                audience: RouteAudience::Public,
+            }),
+        ),
+        (
+            object(project, PermanentKind::Route, 703),
+            PermanentConfig::Route(RouteSpec {
+                listener: RouteListener::Https {
+                    hostname: "extra.example.com".into(),
+                },
+                backend: backend.clone(),
+                audience: RouteAudience::Public,
+            }),
+        ),
+        (
+            object(project, PermanentKind::Route, 704),
+            PermanentConfig::Route(RouteSpec {
+                listener: RouteListener::Tcp { port: 443 },
+                backend: backend.clone(),
+                audience: RouteAudience::Public,
+            }),
+        ),
+        (
+            object(project, PermanentKind::Route, 705),
+            PermanentConfig::Route(RouteSpec {
+                listener: RouteListener::Tcp { port: 9000 },
+                backend,
+                audience: RouteAudience::Public,
+            }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(matches!(
+            send(
+                store,
+                at,
+                owner,
+                next + 2 + i as u128,
+                None,
+                Mutation::CreatePermanent {
+                    object,
+                    spec: Box::new(PermanentSpec {
+                        schema_version: 1,
+                        name: "test".into(),
+                        workload
+                    }),
+                    manager: PermanentManager::Direct,
+                },
+            )
+            .await,
+            Applied::Resource(Resource::Permanent(_))
+        ));
+    }
+    (project, owner)
 }

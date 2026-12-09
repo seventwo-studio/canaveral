@@ -145,6 +145,7 @@ async fn seed_routes(f: &Fixture, withdraw: bool, https: bool) {
             node,
             identity_revision: host.cluster.identity.revision,
             observations: Vec::new(),
+            challenge_ack: None,
         },
         None,
         time(),

@@ -44,6 +44,7 @@ pub enum RecordKey {
     HostnameEpochPruneQueue(u64),
     ProjectHostnames(ProjectScope),
     NodeHostnames(NodeActor),
+    NodeHostnameChallenges(NodeActor),
     HostnameOrders(Option<ProjectScope>),
     IngressLimits,
     IngressAddresses(NodeActor),

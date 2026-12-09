@@ -12,7 +12,9 @@ use std::future::Future;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
+mod challenge_control;
 mod transport;
+pub use challenge_control::validate_published_challenge;
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LOCATOR_BYTES: usize = 2048;
@@ -69,6 +71,8 @@ pub enum AuthorityError {
     InvalidHostname,
     InvalidAuthorization,
     InvalidChallenge,
+    ChallengeNotAcknowledged,
+    ChallengeTimedOut,
     InvalidCsr,
     InvalidCertificate,
     Rejected,
@@ -87,6 +91,10 @@ impl fmt::Display for AuthorityError {
             Self::InvalidHostname => "ACME requires an exact canonical hostname",
             Self::InvalidAuthorization => "ACME authorization does not cover the exact hostname",
             Self::InvalidChallenge => "ACME HTTP-01 challenge is invalid",
+            Self::ChallengeNotAcknowledged => {
+                "ACME challenge has not been acknowledged by all advertised nodes"
+            }
+            Self::ChallengeTimedOut => "ACME challenge acknowledgement timed out",
             Self::InvalidCsr => "ACME certificate request is invalid",
             Self::InvalidCertificate => "ACME certificate chain is invalid",
             Self::Rejected => "ACME operation was rejected",
@@ -158,42 +166,7 @@ impl OrderLocator {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
-pub struct Http01 {
-    token: String,
-    key_authorization: String,
-}
-
-impl Http01 {
-    pub fn new(token: String, key_authorization: String) -> Result<Self, AuthorityError> {
-        let base64url = |value: &str| {
-            value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        };
-        if !(22..=256).contains(&token.len())
-            || !base64url(&token)
-            || !key_authorization
-                .strip_prefix(&token)
-                .and_then(|remainder| remainder.strip_prefix('.'))
-                .is_some_and(|thumbprint| thumbprint.len() == 43 && base64url(thumbprint))
-        {
-            return Err(AuthorityError::InvalidChallenge);
-        }
-        Ok(Self {
-            token,
-            key_authorization,
-        })
-    }
-
-    pub fn token(&self) -> &str {
-        &self.token
-    }
-
-    pub fn key_authorization(&self) -> &str {
-        &self.key_authorization
-    }
-}
+pub use canaveral_domain::HostnameChallengeResponse as Http01;
 
 pub struct Observation {
     pub phase: Phase,
@@ -237,11 +210,13 @@ pub trait OrderAuthority: Send + Sync {
         order: &OrderLocator,
         hostname: &str,
     ) -> impl Future<Output = Result<Observation, AuthorityError>> + Send;
+    /// Await authorization immediately before sending validation to the CA.
     fn validate(
         &self,
         order: &OrderLocator,
         hostname: &str,
         challenge: &Http01,
+        authorize: impl Future<Output = Result<(), AuthorityError>> + Send,
     ) -> impl Future<Output = Result<(), AuthorityError>> + Send;
     fn finalise(
         &self,
@@ -399,10 +374,13 @@ impl OrderAuthority for AcmeAuthority {
                     let handle = authorization
                         .challenge(ChallengeType::Http01)
                         .ok_or(AuthorityError::InvalidChallenge)?;
-                    Some(Http01::new(
-                        handle.token.clone(),
-                        handle.key_authorization().as_str().into(),
-                    )?)
+                    Some(
+                        Http01::new(
+                            handle.token.clone(),
+                            handle.key_authorization().as_str().into(),
+                        )
+                        .ok_or(AuthorityError::InvalidChallenge)?,
+                    )
                 }
                 _ => return Err(AuthorityError::Rejected),
             }
@@ -417,13 +395,14 @@ impl OrderAuthority for AcmeAuthority {
         locator: &OrderLocator,
         hostname: &str,
         challenge: &Http01,
+        authorize: impl Future<Output = Result<(), AuthorityError>> + Send,
     ) -> Result<(), AuthorityError> {
         let mut order = self.open(locator, hostname).await?;
         if order.state().status == OrderStatus::Invalid {
             return Err(AuthorityError::Rejected);
         }
         if order.state().status != OrderStatus::Pending {
-            return Ok(());
+            return authorize.await;
         }
         let mut auths = order.authorizations();
         let mut authorization = bounded(
@@ -433,19 +412,27 @@ impl OrderAuthority for AcmeAuthority {
         .await?
         .ok_or(AuthorityError::InvalidAuthorization)?;
         match authorization.status {
-            AuthorizationStatus::Valid => return Ok(()),
+            AuthorizationStatus::Valid => return authorize.await,
             AuthorizationStatus::Pending => {}
             _ => return Err(AuthorityError::Rejected),
         }
         let mut handle = authorization
             .challenge(ChallengeType::Http01)
             .ok_or(AuthorityError::InvalidChallenge)?;
-        if handle.token != challenge.token
-            || handle.key_authorization().as_str() != challenge.key_authorization
+        if handle.token != challenge.token()
+            || handle.key_authorization().as_str() != challenge.key_authorization()
         {
             return Err(AuthorityError::InvalidChallenge);
         }
-        bounded(handle.set_ready(), AuthorityError::Uncertain).await
+        use instant_acme::ChallengeStatus;
+        match handle.status {
+            ChallengeStatus::Invalid => Err(AuthorityError::Rejected),
+            ChallengeStatus::Valid | ChallengeStatus::Processing => authorize.await,
+            ChallengeStatus::Pending => {
+                authorize.await?;
+                bounded(handle.set_ready(), AuthorityError::Uncertain).await
+            }
+        }
     }
 
     async fn finalise(

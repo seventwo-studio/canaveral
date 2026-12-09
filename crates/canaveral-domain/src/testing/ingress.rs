@@ -337,6 +337,7 @@ pub async fn ingress_conformance_at_checkpoint<F, Fut>(
                 node,
                 identity_revision: 0,
                 observations: Vec::new(),
+                challenge_ack: None,
             }
         )
         .await,

@@ -8,7 +8,10 @@ fn certificate_key(claim: &HostnameClaim) -> RecordKey {
     RecordKey::HostnameCertificate(claim.route, claim.generation)
 }
 
-fn order(reader: &impl Reader, claim: &HostnameClaim) -> StorageResult<Option<HostnameOrder>> {
+pub(super) fn order(
+    reader: &impl Reader,
+    claim: &HostnameClaim,
+) -> StorageResult<Option<HostnameOrder>> {
     match reader.get(&key(claim))? {
         None => Ok(None),
         Some(Record::HostnameOrder(order)) => Ok(Some(*order)),
@@ -58,7 +61,7 @@ pub(super) fn require_due(
     Ok(())
 }
 
-fn save(plan: &mut Plan, claim: &HostnameClaim, order: HostnameOrder) {
+pub(super) fn save(plan: &mut Plan, claim: &HostnameClaim, order: HostnameOrder) {
     plan.put(key(claim), Record::HostnameOrder(Box::new(order)));
 }
 
@@ -73,6 +76,7 @@ pub(super) fn start(plan: &mut Plan, claim: &HostnameClaim, at: Timestamp, id: U
             started_at: at,
             authority_order: None,
             challenge_deadline: None,
+            challenge: None,
             failure: None,
             retry_at: None,
         },
@@ -145,17 +149,46 @@ pub(super) fn update(
             claim.ordered_proof_revision = claim.proof_revision;
             order.state = Creating;
         }
-        (Creating, PublishChallenge { authority_order }) => {
-            if !valid_locator(authority_order) {
-                return Err(ErrorCode::HostnameInvalid.into());
+        (Creating, RecordAuthorityOrder { authority_order }) => {
+            if !valid_locator(authority_order) || order.authority_order.is_some() {
+                return Err(ErrorCode::HostnameOrderTransition.into());
             }
             order.authority_order = Some(authority_order.clone());
+        }
+        (
+            Creating,
+            PublishChallenge {
+                authority_order,
+                response,
+            },
+        ) => {
+            if order.authority_order.as_deref() != Some(authority_order) || !response.is_valid() {
+                return Err(ErrorCode::HostnameOrderTransition.into());
+            }
             order.challenge_deadline = at.checked_add(HOSTNAME_CHALLENGE_WAIT_SECONDS);
+            challenge::index(reader, plan, claim, true)?;
+            order.challenge = Some(HostnameOrderChallenge {
+                response: response.clone(),
+                grants: Vec::new(),
+            });
             order.state = ChallengePublished;
         }
-        (ChallengePublished, ConfirmChallenge)
-            if claim.state != HostnameState::Withdrawing && !challenge_expired(&order, at) =>
+        (Creating, RecordReadyOrder { authority_order }) => {
+            if order.authority_order.as_deref() != Some(authority_order) {
+                return Err(ErrorCode::HostnameOrderTransition.into());
+            }
+            order.state = ChallengeAnswered;
+        }
+        (ChallengePublished | ChallengeAnswered, ConfirmChallenge)
+            if order.state == ChallengeAnswered || !challenge_expired(&order, at) =>
         {
+            let challenge = order
+                .challenge
+                .as_ref()
+                .ok_or(ErrorCode::HostnameOrderTransition)?;
+            if !challenge::acknowledged(reader, claim, challenge, at)? {
+                return Err(ErrorCode::HostnameOrderTransition.into());
+            }
             order.state = ChallengeAnswered;
         }
         (ChallengeAnswered, DispatchFinalise) => {
@@ -186,12 +219,17 @@ pub(super) fn update(
         }
         _ => return Err(ErrorCode::HostnameOrderTransition.into()),
     }
+    if !matches!(order.state, ChallengePublished | ChallengeAnswered)
+        && order.challenge.take().is_some()
+    {
+        challenge::index(reader, plan, claim, false)?;
+    }
     order.revision = order.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
     save(plan, claim, order);
     Ok(())
 }
 
-fn challenge_expired(order: &HostnameOrder, at: Timestamp) -> bool {
+pub(super) fn challenge_expired(order: &HostnameOrder, at: Timestamp) -> bool {
     order
         .challenge_deadline
         .is_none_or(|deadline| at >= deadline)
@@ -328,17 +366,24 @@ mod tests {
                 &mut claim,
                 11,
                 2,
-                PublishChallenge {
+                RecordAuthorityOrder {
                     authority_order: "https://example.com/orders/1".into()
                 }
             ),
             Ok(())
         );
         assert_eq!(
-            step(&mut tx, &mut claim, 11, 3, DispatchFinalise),
-            Err(ErrorCode::HostnameOrderTransition)
+            step(
+                &mut tx,
+                &mut claim,
+                11,
+                3,
+                RecordReadyOrder {
+                    authority_order: "https://example.com/orders/1".into()
+                }
+            ),
+            Ok(())
         );
-        assert_eq!(step(&mut tx, &mut claim, 12, 3, ConfirmChallenge), Ok(()));
         claim.verification.as_mut().unwrap().result = HostnameProofResult::TokenMissing;
         assert_eq!(
             step(&mut tx, &mut claim, 13, 4, DispatchFinalise),
@@ -407,6 +452,187 @@ mod tests {
         assert!(require_due(&tx, &claim, 514, Uuid::from_u128(7)).is_ok());
     }
 
+    // Use the leader's receipt-free command envelope and committed clock.
+    fn challenge_command(
+        tx: &mut MemoryTransaction,
+        claim: &HostnameClaim,
+        at: Timestamp,
+        expected_revision: Version,
+        update: HostnameOrderUpdate,
+    ) -> Applied {
+        maintenance::advance(tx, at).unwrap();
+        let Outcome::V1(applied) = apply(
+            tx,
+            Command::V2(CommandV2 {
+                actor: Actor::Internal,
+                at: 0,
+                operation: None,
+                if_match: None,
+                mutation: Mutation::UpdateHostnameOrder {
+                    route: claim.route,
+                    generation: claim.generation,
+                    attempt_id: claim.order_attempt.unwrap(),
+                    expected_revision,
+                    update,
+                },
+            }),
+        )
+        .unwrap();
+        applied
+    }
+
+    #[test]
+    fn challenge_requires_current_acknowledgements_from_every_advertised_node() {
+        use HostnameOrderUpdate::*;
+        let (mut tx, mut claim, _) = fixture();
+        let project = claim.route.collection.project().unwrap();
+        let organisation = Organisation {
+            id: project.organisation_id,
+            name: "Fixture organisation".into(),
+            state: OrganisationState::Active,
+            created_at: 10,
+            version: 1,
+            member_count: 1,
+            project_count: 1,
+            owner_setup: OwnerSetup::Complete,
+        };
+        tx.put(
+            RecordKey::Subject(Subject::Object(obj(
+                Collection::Organisations,
+                organisation.id,
+            ))),
+            Record::Resource(Resource::Organisation(organisation)),
+        )
+        .unwrap();
+        tx.put(
+            RecordKey::HostnameOwner(claim.hostname.clone()),
+            Record::PermanentObject(claim.route),
+        )
+        .unwrap();
+        let [first, second, unrelated] = [20, 21, 22].map(|id| {
+            let actor = NodeActor {
+                node_id: Uuid::from_u128(id),
+                incarnation: 1,
+            };
+            let mut host = crate::apply::cluster_tests::node(actor, false);
+            host.inventory.platform = HostPlatform::Linux;
+            host.cluster.roles.host.insert(HostRole::Ingress);
+            host.cluster.state = NodeState::Active;
+            let address = format!("192.0.2.{id}").parse().unwrap();
+            for (key, row) in [
+                (
+                    RecordKey::Subject(Subject::Object(obj(Collection::Nodes, actor.node_id))),
+                    Record::Resource(Resource::Node(host.clone())),
+                ),
+                (
+                    RecordKey::SharedWebListeners(actor.node_id),
+                    Record::SharedWebListeners(
+                        actor,
+                        SharedWebListeners {
+                            addresses: vec![address],
+                            ports: vec![80, 443],
+                        },
+                    ),
+                ),
+                (
+                    RecordKey::IngressAddresses(actor),
+                    Record::IngressAddresses(vec![address]),
+                ),
+            ] {
+                tx.put(key, row).unwrap();
+            }
+            host
+        });
+        claim.nodes = [&first, &second]
+            .map(|host| HostnameNode {
+                node: ingress::actor(host),
+                ready: false,
+                withdrawn: false,
+                grant_deadline: None,
+            })
+            .into();
+        let locator = "https://example.com/orders/1".to_owned();
+        let response = HostnameChallengeResponse::new(
+            "A".repeat(22),
+            format!("{}.{}", "A".repeat(22), "B".repeat(43)),
+        )
+        .unwrap();
+        assert_eq!(step(&mut tx, &mut claim, 10, 1, DispatchCreate), Ok(()));
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                10,
+                2,
+                RecordAuthorityOrder {
+                    authority_order: locator.clone()
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                10,
+                3,
+                PublishChallenge {
+                    authority_order: locator,
+                    response: response.clone()
+                }
+            ),
+            Ok(())
+        );
+        tx.put(
+            RecordKey::HostnameClaim(claim.route),
+            Record::HostnameClaim(Box::new(claim.clone())),
+        )
+        .unwrap();
+        let project_for = |tx: &mut MemoryTransaction, node, clock, revision, acknowledgement| {
+            let mut plan = Plan::new(Applied::Empty);
+            let Ok(grants) = challenge::project(
+                tx,
+                &mut plan,
+                node,
+                clock,
+                clock + 35,
+                revision,
+                acknowledgement,
+            ) else {
+                panic!("challenge projection failed")
+            };
+            apply_plan(tx, plan);
+            grants
+        };
+        assert!(project_for(&mut tx, &unrelated, 10, 1, None).is_empty());
+        for host in [&first, &second] {
+            let projected = project_for(&mut tx, host, 10, 1, None);
+            assert_eq!(projected[0].response, response);
+        }
+        project_for(&mut tx, &first, 11, 2, Some(1));
+        project_for(&mut tx, &second, 11, 2, Some(0));
+        let confirm = |tx: &mut MemoryTransaction, at, revision| {
+            challenge_command(tx, &claim, at, revision, ConfirmChallenge)
+        };
+        let waiting = Applied::Rejected(ErrorCode::HostnameOrderTransition);
+        assert_eq!(confirm(&mut tx, 11, 4), waiting);
+        project_for(&mut tx, &second, 12, 3, Some(2));
+        assert_eq!(confirm(&mut tx, 13, 4), waiting);
+        project_for(&mut tx, &first, 13, 3, Some(2));
+        assert_eq!(confirm(&mut tx, 13, 4), Applied::Empty);
+        tx.put(
+            RecordKey::IngressFence(ingress::actor(&second)),
+            Record::ExecutionRevision(claim.generation),
+        )
+        .unwrap();
+        assert!(project_for(&mut tx, &second, 13, 4, Some(3)).is_empty());
+        assert_eq!(confirm(&mut tx, 13, 5), waiting);
+        // Finalisation removes the challenge on every node, including ones
+        // that are still refreshing their projections.
+        assert_eq!(step(&mut tx, &mut claim, 13, 5, DispatchFinalise), Ok(()));
+        assert!(project_for(&mut tx, &first, 13, 4, Some(3)).is_empty());
+    }
+
     #[test]
     fn order_enforces_challenge_deadline_and_abandons_only_resolved_work() {
         use HostnameOrderUpdate::*;
@@ -418,7 +644,7 @@ mod tests {
                 &mut claim,
                 10,
                 2,
-                PublishChallenge {
+                RecordAuthorityOrder {
                     authority_order: "https://example.com/orders/1".into()
                 }
             ),
@@ -428,34 +654,60 @@ mod tests {
             step(
                 &mut tx,
                 &mut claim,
-                69,
+                10,
                 3,
-                Fail {
-                    reason: HostnameOrderFailure::ChallengeTimedOut
-                }
-            ),
-            Err(ErrorCode::HostnameOrderTransition)
-        );
-        assert_eq!(
-            step(&mut tx, &mut claim, 70, 3, ConfirmChallenge),
-            Err(ErrorCode::HostnameOrderTransition)
-        );
-        assert_eq!(
-            step(
-                &mut tx,
-                &mut claim,
-                70,
-                3,
-                Fail {
-                    reason: HostnameOrderFailure::ChallengeTimedOut
+                PublishChallenge {
+                    authority_order: "https://example.com/orders/1".into(),
+                    response: HostnameChallengeResponse::new(
+                        "A".repeat(22),
+                        format!("{}.{}", "A".repeat(22), "B".repeat(43))
+                    )
+                    .unwrap(),
                 }
             ),
             Ok(())
+        );
+        tx.put(
+            RecordKey::HostnameClaim(claim.route),
+            Record::HostnameClaim(Box::new(claim.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            challenge_command(
+                &mut tx,
+                &claim,
+                69,
+                4,
+                Fail {
+                    reason: HostnameOrderFailure::ChallengeTimedOut
+                }
+            ),
+            Applied::Rejected(ErrorCode::HostnameOrderTransition)
+        );
+        assert_eq!(
+            challenge_command(&mut tx, &claim, 70, 4, ConfirmChallenge),
+            Applied::Rejected(ErrorCode::HostnameOrderTransition)
+        );
+        assert_eq!(
+            challenge_command(
+                &mut tx,
+                &claim,
+                70,
+                4,
+                Fail {
+                    reason: HostnameOrderFailure::ChallengeTimedOut
+                }
+            ),
+            Applied::Empty
         );
         assert_eq!(
             order(&tx, &claim).unwrap().unwrap().failure,
             Some(HostnameOrderFailure::ChallengeTimedOut)
         );
-        assert!(claim.order_attempt.is_none());
+        assert!(super::super::claim(&tx, claim.route)
+            .unwrap()
+            .unwrap()
+            .order_attempt
+            .is_none());
     }
 }

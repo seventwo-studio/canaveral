@@ -144,6 +144,11 @@ fn samples() -> Golden {
                 expected_revision: 2,
                 update: HostnameOrderUpdate::PublishChallenge {
                     authority_order: "https://example.com/orders/1".into(),
+                    response: HostnameChallengeResponse::new(
+                        "A".repeat(22),
+                        format!("{}.{}", "A".repeat(22), "B".repeat(43)),
+                    )
+                    .unwrap(),
                 },
             },
         ),
@@ -194,6 +199,7 @@ fn samples() -> Golden {
             Mutation::IssueIngressProjection {
                 node: remote_node,
                 identity_revision: 3,
+                challenge_ack: Some(1),
                 observations: vec![IngressObservation {
                     listener: IngressRetirement {
                         route,
@@ -1483,7 +1489,8 @@ fn samples() -> Golden {
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
             Applied::IngressProjection(Box::new(IngressProjection {
-                version: 1, node: remote_node, revision: 1, clock: at, grant_deadline: at + 35,
+                version: INGRESS_PROJECTION_VERSION, node: remote_node, revision: 1, clock: at, grant_deadline: at + 35,
+                hostname_challenges: Vec::new(),
                 limits: IngressLimits::default(), publications: Vec::new(), preparations: vec![IngressPreparation { listener: IngressRetirement { route, generation: 1 }, assignment_id: id, source: "10.128.0.2".parse().unwrap(), source_slice_generation: 1 }], withdrawals: vec![IngressRetirement { route, generation: 1 }],
             })),
             Applied::IngressStatus(IngressStatus {

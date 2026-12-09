@@ -79,7 +79,11 @@ pub(super) async fn reply(
         .find(|host| host.id == node.node_id)
         .ok_or_else(crypto_error)?;
     let projection = match request {
-        ingress::Request::Snapshot { observations, .. } => {
+        ingress::Request::Snapshot {
+            observations,
+            challenge_ack,
+            ..
+        } => {
             if !store.ephemeral_clock_available().await.unwrap_or(false) {
                 return Err(Failure::Api(ErrorCode::ServiceClockUnavailable));
             }
@@ -91,6 +95,7 @@ pub(super) async fn reply(
                     node,
                     identity_revision: host.cluster.identity.revision,
                     observations,
+                    challenge_ack,
                 },
                 None,
             )

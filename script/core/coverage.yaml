@@ -1,6 +1,17 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:ingress-http01-challenge-projection
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::hostname::order::tests::challenge_requires_current_acknowledgements_from_every_advertised_node
+          - canaveral_domain::apply::hostname::order::tests::order_enforces_challenge_deadline_and_abandons_only_resolved_work
+          - canaverald::ingress::challenge::tests::challenge_responder_binds_host_address_path_and_live_lease
+          - canaverald::acme::tests::lost_finalise_reply_recovers_the_existing_order_before_sending_a_csr
+          - canaverald-bin::node_enrolment::control::renewal_tests::hostname_challenge_tests::hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls
+          - command_roundtrip::command_roundtrip
+  - capabilities:
       - feature:ingress-acme-authority
     checks:
       - job: core/foundation

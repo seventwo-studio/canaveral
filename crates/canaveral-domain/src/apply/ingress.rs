@@ -881,8 +881,16 @@ pub(super) fn prepare(
             node,
             identity_revision,
             observations,
+            challenge_ack,
         } => {
-            return projection::issue(reader, identity, *node, *identity_revision, observations);
+            return projection::issue(
+                reader,
+                identity,
+                *node,
+                *identity_revision,
+                observations,
+                *challenge_ack,
+            );
         }
         Mutation::SetIngressLimits { limits } => {
             if limits.node_refreshes_per_five_seconds < MIN_INGRESS_REFRESHES_PER_FIVE_SECONDS {
