@@ -30,6 +30,7 @@ impl DnsWatch {
         private: &Path,
         name: &str,
         label: &str,
+        command: &str,
         seconds: u64,
         output: Option<&Path>,
     ) -> Option<Self> {
@@ -40,7 +41,7 @@ impl DnsWatch {
         let child = std::process::Command::new("nsenter")
             .arg(format!("--net={}", namespace.display()))
             .arg(root.join("host-http"))
-            .args(["watch", name, &seconds.to_string()])
+            .args([command, name, &seconds.to_string()])
             .arg(resolver)
             .arg(label)
             .stdin(std::process::Stdio::null())
@@ -970,6 +971,7 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         namespace_pin.parent().unwrap(),
         &format!("svc-{}.cnv", object.id),
         "server-dns",
+        "watch",
         STEADY_SECONDS + 300,
         Some(&server_dns),
     )
@@ -1044,15 +1046,38 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                         .unwrap_or(0);
                 }
             }
-            if let (None, Some(generation)) = (dns_watch.as_ref(), client_generation) {
-                dns_watch = DnsWatch::start(
-                    &root,
-                    &local.path().join("queue").join(generation.to_string()),
-                    &format!("svc-{}.cnv", object.id),
-                    "client-dns",
-                    STEADY_SECONDS + 30,
-                    None,
-                );
+            if let (None, Some(generation), Some(dispatch)) = (
+                dns_watch.as_ref(),
+                client_generation,
+                client_dispatch.as_ref(),
+            ) {
+                if queue
+                    .fixture_attachment_committed(dispatch.work, generation)
+                    .unwrap()
+                {
+                    dns_watch = Some(
+                        DnsWatch::start(
+                            &root,
+                            &local.path().join("queue").join(generation.to_string()),
+                            &format!("svc-{}.cnv", object.id),
+                            "client-dns",
+                            "watch-attached",
+                            STEADY_SECONDS + 30,
+                            None,
+                        )
+                        .expect(
+                            "committed client attachment must retain its namespace and resolver",
+                        ),
+                    );
+                }
+            }
+            if let Some(watch) = &mut dns_watch {
+                if let Some(status) = watch.0.try_wait().unwrap() {
+                    assert!(
+                        status.success(),
+                        "first DNS query after attachment failed or exceeded 250 ms: {status}"
+                    );
+                }
             }
             if let Some(progress) = client_terminal.get() {
                 assert_eq!(
@@ -1101,6 +1126,10 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     .await
     .expect("second attached workload did not commit an exit after verifying HTTP 200");
     let client_ended = std::time::SystemTime::now();
+    assert!(
+        dns_watch.is_some(),
+        "no DNS observation after the client attachment committed"
+    );
     drop(dns_watch);
     stall_watch.abort();
     println!("attached client received HTTP 200 and verified hello-canaveral");

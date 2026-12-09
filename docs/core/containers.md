@@ -600,6 +600,15 @@ eight executions can each start two rounds in one window. The allowance
 also leaves two rounds for the ordinary supervisor mailbox. Endpoint reads,
 placement reports and inventory do not spend this allowance.
 
+When a client attachment commits, its first lookup for an already
+published, continuously Ready service is eligible on the next 20 ms DNS
+poll. The native fixture allows 250 ms for that first reply to cover local
+packet delivery and scheduling. A service that has just turned Ready
+still needs a fresh endpoint evidence read. Reads start on a 700 ms
+cadence, with a 2 s bound per read. An older read can still be in flight
+when readiness commits. The resolver can return SERVFAIL until it has
+current evidence.
+
 Each replica reads only its own rows, in one request: the cursor starts
 after the previous replica, and a service has at most 64 ports, one page.
 Control admits 64 endpoint reads per node in five seconds, which eight
