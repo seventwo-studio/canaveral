@@ -169,6 +169,7 @@ impl HostCapabilityProvider for HostInput {
             ..Default::default()
         };
         cap::Advertisement {
+            managed_staging: false,
             version: cap::VERSION,
             operations: vec![cap::Operation::InputText],
             limits,
@@ -283,6 +284,7 @@ impl TargetConnector for ChildSupervisor {
                             version: wire::VERSION,
                             binding,
                             advertisement: cap::Advertisement {
+                                managed_staging: false,
                                 version: cap::VERSION,
                                 operations: vec![cap::Operation::FilesStat],
                                 limits: Default::default(),

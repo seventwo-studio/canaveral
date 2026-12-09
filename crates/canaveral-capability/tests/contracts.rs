@@ -111,12 +111,26 @@ fn unknown_values_do_not_alias_supported_operations() {
         serde_json::from_value::<Upload>(json!({"step":"discard", "transfer": 1})).unwrap(),
         Upload::Unknown
     );
-    let offer = Advertisement {
+    let mut offer = Advertisement {
+        managed_staging: false,
         version: 1,
         operations: vec![Operation::Unknown, Operation::FilesRead],
         limits: Limits::default(),
     };
     assert!(!offer.supports(request.operation));
+    let legacy = serde_json::to_value(&offer).unwrap();
+    assert!(legacy.get("managed_staging").is_none());
+    assert_eq!(
+        serde_json::from_value::<Advertisement>(legacy).unwrap(),
+        offer
+    );
+    offer.managed_staging = true;
+    let opted_in = serde_json::to_value(&offer).unwrap();
+    assert_eq!(opted_in["managed_staging"], true);
+    assert_eq!(
+        serde_json::from_value::<Advertisement>(opted_in).unwrap(),
+        offer
+    );
 }
 
 #[test]

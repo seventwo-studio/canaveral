@@ -19,6 +19,7 @@ fn binding() -> Binding {
 
 fn advertisement() -> Advertisement {
     Advertisement {
+        managed_staging: false,
         version: 1,
         operations: vec![Operation::FilesRead],
         limits: Limits::default(),

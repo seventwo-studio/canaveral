@@ -11,8 +11,6 @@ use std::path::Path as OsPath;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-const MAX_MANAGED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
 pub struct Agent {
     target: Uuid,
     generation: u64,
@@ -46,6 +44,7 @@ impl Agent {
         let mut agent = Self::new(root, uid, gid, target, generation)?;
         agent.files = Files::with_managed_staging(root, staging_parent)?;
         agent.advertisement.limits.transfer_bytes = bytes;
+        agent.advertisement.managed_staging = true;
         agent.managed_transfer_limits = Some(transfer_limits);
         Ok(agent)
     }
@@ -78,6 +77,7 @@ impl Agent {
             files: Files::new(root)?,
             processes: Processes::default(),
             advertisement: Advertisement {
+                managed_staging: false,
                 version: VERSION,
                 operations,
                 limits: Limits {
@@ -162,7 +162,7 @@ impl Agent {
 }
 
 fn managed_limits(bytes: u64) -> Result<Limits> {
-    if !(1..=MAX_MANAGED_BYTES).contains(&bytes) {
+    if !(1..=MAX_MANAGED_TRANSFER_BYTES).contains(&bytes) {
         return Err(Error::LimitExceeded);
     }
     Ok(Limits {
@@ -352,7 +352,7 @@ mod tests {
     fn managed_transfer_bound_is_explicit_and_does_not_change_default_limits() {
         let baseline = Limits::default();
         assert_eq!(baseline.transfer_bytes, 64 * 1024 * 1024);
-        let managed = managed_limits(MAX_MANAGED_BYTES).unwrap();
+        let managed = managed_limits(MAX_MANAGED_TRANSFER_BYTES).unwrap();
         assert_eq!(managed.transfer_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(managed.file_bytes, managed.transfer_bytes);
         assert_eq!(managed.chunk_bytes, baseline.chunk_bytes);
@@ -362,6 +362,7 @@ mod tests {
         let target = Uuid::from_u128(1);
         let mut stock = Agent::new(root.path(), uid, gid, target, 1).unwrap();
         let staging = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let configured = DEFAULT_MANAGED_TRANSFER_BYTES / 2;
         let mut opted_in = Agent::with_managed_transfer_limit(
             root.path(),
             staging.path(),
@@ -369,7 +370,7 @@ mod tests {
             gid,
             target,
             2,
-            MAX_MANAGED_BYTES,
+            configured,
         )
         .unwrap();
         let begin = Request::new(
@@ -394,12 +395,29 @@ mod tests {
             opted_in.advertisement().limits.file_bytes,
             baseline.file_bytes
         );
-        assert_eq!(
-            opted_in.advertisement().limits.transfer_bytes,
-            MAX_MANAGED_BYTES
-        );
-        let receipt = opted_in.invoke(begin).decode::<TransferPosition>().unwrap();
-        assert_eq!((receipt.transfer, receipt.offset), (1, 0));
+        assert_eq!(opted_in.advertisement().limits.transfer_bytes, configured);
+        assert!(!stock.advertisement().managed_staging);
+        assert!(opted_in.advertisement().managed_staging);
+        assert_eq!(opted_in.invoke(begin), Reply::Error(Error::LimitExceeded));
+        let within_bound = Request::new(
+            Operation::FilesUpload,
+            Some(2),
+            Upload::Begin(UploadBegin {
+                path: "large-file".into(),
+                manifest: Manifest {
+                    bytes: configured,
+                    sha256: "0".repeat(64),
+                },
+                replace: false,
+                mode: 0o600,
+            }),
+        )
+        .unwrap();
+        let receipt = opted_in
+            .invoke(within_bound)
+            .decode::<TransferPosition>()
+            .unwrap();
+        assert_eq!((receipt.transfer, receipt.offset), (2, 0));
         let status = Request::new(
             Operation::FilesUpload,
             None,
@@ -415,10 +433,10 @@ mod tests {
         opted_in.disconnected();
         assert_eq!(opted_in.invoke(status), Reply::Error(Error::NotFound));
         assert!(!root.path().join("large-file").exists());
-        assert!(!valid_limits(&managed));
+
         assert_eq!(managed_limits(0), Err(Error::LimitExceeded));
         assert_eq!(
-            managed_limits(MAX_MANAGED_BYTES + 1),
+            managed_limits(MAX_MANAGED_TRANSFER_BYTES + 1),
             Err(Error::LimitExceeded)
         );
     }

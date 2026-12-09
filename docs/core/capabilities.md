@@ -415,8 +415,8 @@ from the hosted fixtures.
 
 `fileTransferRoute` reports `managed_agent` when the assigned host is active
 and enrolled, the supervisor identifies a private agent attachment for the
-managed execution, and the current guest session advertises a bound upload
-or download operation. It reports `ssh` when an SSH upload or download
+managed execution, and the current guest session advertises managed
+staging and a bound upload or download operation. It reports `ssh` when an SSH upload or download
 binding is selected as the compatibility provider. The field is absent
 when neither applies. Existing upload and download requests keep their
 current bindings and limits. A remote discovery returns the route and
@@ -467,7 +467,9 @@ buffer per receiving stream and 1 MiB across the node at the defaults.
 TLS, socket buffers and application buffers are separate. A sender
 borrows its existing chunk and the framing makes no copy. The pool
 rejects an additional stream immediately and uses none of the control
-connection slots.
+connection slots. Keep the listener mesh-private. An unauthenticated
+connection can occupy one of the 32 slots for up to five seconds during
+the TLS handshake.
 
 The daemon supervisor can bind the data ALPN to a second private
 listener and supply its address to the enrolled client. One connection
@@ -479,27 +481,41 @@ one receive chunk require at most 160 KiB per lane, or 5 MiB across
 32 lanes, excluding decoded application and TLS buffers. An operation
 has a 15-second data exchange deadline. The host checks trust and
 lease authority before receiving the operation and before dispatch,
-then rechecks both and the guest generation before responding. Clients use
-the existing `canaveral.capability.v1` WebSocket and the advertised channel
-for all managed upload and download steps.
+then rechecks both and the guest generation before responding. A
+publication retry can use the recorded outcome for its original channel
+even after the channel closes. Clients use the existing
+`canaveral.capability.v1` WebSocket and the advertised channel for all
+managed upload and download steps. Each 32 KiB operation opens a new
+mutual-TLS connection, so a 64 MiB transfer uses about 2,048 handshakes
+for its data steps. Connection reuse with continuing authority checks is
+deferred.
 
 A Linux or macOS guest supervisor opts in by supplying
 `managed-stage-parent:PATH` at agent launch. The parent must be outside
 and inaccessible to the workload filesystem view, on the same filesystem
-as the workspace, and exclusive to this execution. The agent creates a
-mode-0700 `.canaveral-transfer-staging` directory, locks it before sweeping,
-and reserves the name from managed file paths. It sweeps only the contents
+as the workspace, and exclusive to this execution. Its owner must be the
+agent’s effective user and it must disallow group and other writes. The
+agent opens the mode-0700 `.canaveral-transfer-staging` directory without
+following symlinks and locks it before sweeping. The file path policy
+reserves that name. It sweeps only the contents
 of that pinned private directory at startup and when the channel ends.
 The existing path policy refuses mounts and cross-filesystem destinations.
-A filesystem that cannot atomically rename or link from the private stage
-does not qualify for the managed route. A supervisor must withhold the
+If the publish rename or link reports a cross-device error, the upload
+returns an invalid-path refusal. Managed staging requires a filesystem
+that can publish atomically from the private stage. A supervisor must withhold the
 managed attachment when it cannot supply this confinement.
 
-The supervisor can also supply `managed-transfer-bytes:BYTES` up to 2 GiB. Without
-that argument the existing 64 MiB limit applies. The agent advertises
-the chosen transfer limit. Ordinary file reads and writes keep their
-existing limit. The managed route must reserve staging capacity for
-the advertised limit before accepting transfer work.
+The default managed ceiling is 64 MiB. The supervisor can set
+`managed-transfer-bytes:BYTES` at guest launch, and the receiving host
+applies its own `StagingLimits`. Both sides must be configured explicitly
+to allow more than 64 MiB, up to 2 GiB. The guest advertises its limit
+only after opening the private stage. Ordinary file reads and writes
+keep their existing limits, and SSH keeps its 1 GiB transfer limit.
+Upload verification and download snapshot creation currently run on the
+guest’s request loop. The hosted child-agent test snapshots the 64 MiB
+default within the exchange deadline. Slow native disks are unverified.
+Keeping guest heartbeats live during slow file I/O and validating larger
+transfers on native storage are follow-up work.
 
 The host refuses immediately with `job_limit`, `target_limit` or
 `node_limit` after authority verification when the corresponding admission
@@ -514,8 +530,8 @@ slots for the five-second TLS handshake deadline.
 
 The host also counts retained transfer sessions against the same numeric
 per-lease, per-target and per-node limits, with separate staging byte
-budgets. The default `StagingLimits` reserve up to 2 GiB per transfer,
-4 GiB per target request and 8 GiB per receiving node. Upload admission
+budgets. The default `StagingLimits` reserve up to 64 MiB per transfer,
+128 MiB per target request and 256 MiB per receiving node. Upload admission
 charges the manifest length. Download admission reserves the entire
 guest-advertised transfer ceiling until the guest reports the size of
 its pinned snapshot. Configure the guest ceiling within the host's
@@ -523,18 +539,24 @@ staging limits. The guest owns the stage and the host keeps an in-memory
 reservation while the execution and channel remain live, including
 between data connections. A successful close or publish releases the
 reservation. Each retained session rechecks its authority and generation
-every second. Expiry or lost authority closes the pinned guest channel
-and releases its reservations. An opted-in agent discards its staging
-when that private connection closes.
+every second. On transfer expiry the guest removes only that transfer’s
+stage, and the host releases the corresponding reservation. Loss of lease
+authority or a change of guest generation closes the channel and releases
+all its reservations. The agent discards the channel’s staging when that
+private connection closes.
 
 Upload abort and download close use an additive control message over
-the existing control listener and need no data queue slot. An admitted
-publication owns its outcome even if the request socket closes. A
-matching retry returns the observed result. A lost result without evidence
-returns `capability_publish_uncertain` as a problem frame and leaves the
-socket open. A matching retry checks the existing outcome without sending
-the publish a second time. Publication
-receipts and reservations end with the host or agent execution.
+the existing control listener and need no data queue slot. Cancel returns
+`capability_busy` if a step is in flight on that transfer. A publication
+refused before guest dispatch remains eligible for retry. Once dispatch
+may have reached the guest, a lost result returns
+`capability_publish_uncertain` as a problem frame and leaves the socket
+open while the public lease is live. A matching retry returns recorded
+evidence without sending the publish again. The host keeps up to 128
+terminal receipts per live lease, keyed by channel and guest generation.
+A receipt survives guest channel loss. If the receipt has aged out, the
+host returns uncertainty. Lease authority and generation are checked
+before a receipt is returned.
 
 TLS verifies the current CA bundle,
 enrolled public key and node incarnation. The certificate fingerprint and

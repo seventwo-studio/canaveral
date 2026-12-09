@@ -189,15 +189,25 @@ async fn in_process_conformance() {
     task.await.unwrap();
 }
 
-#[tokio::test]
-async fn child_process_conformance() {
-    let root = workspace();
+type ChildClient = Client<tokio::process::ChildStdout, tokio::process::ChildStdin>;
+
+async fn launch_child(
+    root: &OsPath,
+    staging: Option<&OsPath>,
+) -> (ChildClient, tokio::process::Child) {
     let (uid, gid) = identity();
     use tokio::io::AsyncReadExt;
     let mut binding = binding();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"))
-        .arg(root.path())
-        .args([uid.to_string(), gid.to_string(), binding.target.to_string()])
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"));
+    command
+        .arg(root)
+        .args([uid.to_string(), gid.to_string(), binding.target.to_string()]);
+    if let Some(parent) = staging {
+        let mut argument = std::ffi::OsString::from("managed-stage-parent:");
+        argument.push(parent.as_os_str());
+        command.arg(argument);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -209,10 +219,11 @@ async fn child_process_conformance() {
         .await
         .unwrap()
         .unwrap();
-    let mut client = Client::connect(stdout, child.stdin.take().unwrap(), binding).await;
-    tokio::time::timeout(OBSERVE, suite(&mut client))
-        .await
-        .unwrap();
+    let client = Client::connect(stdout, child.stdin.take().unwrap(), binding).await;
+    (client, child)
+}
+
+async fn stop_child(mut client: ChildClient, child: tokio::process::Child) {
     client.writer.shutdown().await.unwrap();
     drop(client);
     let output = tokio::time::timeout(OBSERVE, child.wait_with_output())
@@ -224,6 +235,59 @@ async fn child_process_conformance() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[tokio::test]
+async fn child_process_conformance() {
+    let root = workspace();
+    let (mut client, child) = launch_child(root.path(), None).await;
+    tokio::time::timeout(OBSERVE, suite(&mut client))
+        .await
+        .unwrap();
+    stop_child(client, child).await;
+}
+
+#[tokio::test]
+async fn managed_child_snapshots_default_ceiling_within_the_relay_deadline() {
+    let root = workspace();
+    let private = workspace();
+    std::fs::File::create(root.path().join("source"))
+        .unwrap()
+        .set_len(DEFAULT_MANAGED_TRANSFER_BYTES)
+        .unwrap();
+    let (mut client, child) = launch_child(root.path(), Some(private.path())).await;
+    assert!(client.advertisement().managed_staging);
+    let ready: DownloadReady = tokio::time::timeout(
+        Duration::from_secs(15),
+        invoke(
+            &mut client,
+            Operation::FilesDownload,
+            Some(1),
+            Download::Open(DownloadOpen {
+                path: "source".into(),
+            }),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ready.manifest.bytes, DEFAULT_MANAGED_TRANSFER_BYTES);
+    let bytes: ByteRange = invoke(
+        &mut client,
+        Operation::FilesDownload,
+        None,
+        Download::Read(DownloadRead {
+            transfer: ready.transfer,
+            offset: DEFAULT_MANAGED_TRANSFER_BYTES - 1,
+            limit: 1,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes.data.as_slice(), &[0]);
+    assert!(bytes.eof);
+    client.progress().await;
+    stop_child(client, child).await;
 }
 
 async fn invoke<T: serde::de::DeserializeOwned>(

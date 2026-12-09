@@ -2442,6 +2442,7 @@ coverage:
           - canaverald::capability_host::remote::data::tests::each_chunk_uses_fresh_credit_at_the_confirmed_offset
           - canaverald::capability_host::remote::data::tests::malformed_header_is_refused_before_payload_read
           - canaverald::capability_host::remote::data::tests::stalled_data_does_not_consume_control_credit_or_slots
+          - canaverald::capability_host::remote::tests::stalled_host_data_listener_keeps_control_slots_available
   - capabilities:
       - feature:bulk-data-enrolled-file-relay
     checks:
@@ -2454,6 +2455,7 @@ coverage:
       - job: core/capability-agent
         tests:
           - canaveral_agent::unix::tests::managed_transfer_bound_is_explicit_and_does_not_change_default_limits
+          - agent_conformance::managed_child_snapshots_default_ceiling_within_the_relay_deadline
   - capabilities:
       - feature:bulk-data-retained-staging-admission
       - feature:bulk-data-uncertain-publication-receipts
@@ -2463,6 +2465,12 @@ coverage:
         tests:
           - canaverald::capability_host::remote::retained::tests::retained_transfers_count_against_staging_after_the_request_finishes
           - canaverald::capability_host::remote::retained::tests::publish_retries_return_only_evidence_or_uncertainty
+          - canaverald::capability_host::remote::retained::tests::retiring_a_publication_preserves_evidence_across_sessions_and_leases
+          - canaverald::capability_host::remote::retained::tests::expired_reservation_does_not_retire_an_active_sibling
+          - canaverald::capability_host::remote::tests::publish_retry_after_guest_disconnect_remains_uncertain
+          - canaverald::capability_host::remote::tests::publish_refused_at_the_ordered_queue_can_be_retried
+          - canaverald::capability_host::remote::tests::lease_ending_after_guest_publish_is_reported_as_uncertain
+          - canaverald::capability_host::remote::tests::retained_watch_releases_staging_on_lease_end_and_generation_change
           - canaverald::capability_host::remote::tests::separate_data_listener_forwards_both_file_directions_on_one_guest_session
   - capabilities:
       - feature:bulk-data-public-route
@@ -2471,9 +2479,12 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald::capability_host::remote::tests::public_websocket_transfers_large_files_and_reports_uncertain_publish
+          - canaverald::capability_host::remote::tests::guest_without_managed_staging_cannot_advertise_the_route
   - capabilities:
       - feature:bulk-data-private-stage-sweep
     checks:
       - job: core/capability-agent
         tests:
           - canaveral_agent::files::managed_stage_tests::managed_stage_sweeps_only_private_files_and_publishes_verified_uploads
+          - canaveral_agent::files::managed_stage_tests::managed_stage_refuses_symlinks_and_writable_parents_before_sweeping
+          - canaveral_agent::files::managed_stage_tests::managed_stage_expiry_removes_only_the_idle_transfer

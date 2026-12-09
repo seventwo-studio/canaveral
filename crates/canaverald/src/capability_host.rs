@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use std::future::{pending, Future};
 use std::num::NonZeroU64;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
@@ -328,6 +331,7 @@ pub(crate) async fn revalidate(
 }
 
 struct Pending {
+    dispatched: Option<Arc<AtomicBool>>,
     managed_generation: Option<NonZeroU64>,
     request: Request,
     reply: oneshot::Sender<CapabilityResult<Reply>>,
@@ -490,6 +494,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
         caller: CapabilityCaller,
         call: CapabilityCall,
         managed_generation: Option<NonZeroU64>,
+        dispatched: Option<Arc<AtomicBool>>,
     ) -> CapabilityFuture<'_, Reply> {
         Box::pin(async move {
             self.check(caller).await?;
@@ -514,6 +519,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
             let queue_slot = session.reserve_call()?;
             let (reply, result) = oneshot::channel();
             match session.calls.try_send(Pending {
+                dispatched,
                 managed_generation,
                 request: call.request,
                 reply,
@@ -720,7 +726,7 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
         caller: CapabilityCaller,
         call: CapabilityCall,
     ) -> CapabilityFuture<'_, Reply> {
-        self.invoke_ordered(caller, call, None)
+        self.invoke_ordered(caller, call, None, None)
     }
 
     fn channel_end(&self, caller: CapabilityCaller, channel: Uuid) -> CapabilityFuture<'_, ()> {
@@ -1114,6 +1120,10 @@ async fn run(
                         Some(CapabilityProvider::Host(_))
                     ) {
                         return None;
+                    }
+                    // A partial write may already reach the guest.
+                    if let Some(dispatched) = &call.dispatched {
+                        dispatched.store(true, Ordering::Release);
                     }
                     return Some(
                         match reconnect_binding(&call.request, mutation_high_water) {

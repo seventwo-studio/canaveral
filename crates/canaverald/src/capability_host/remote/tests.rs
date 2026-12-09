@@ -259,6 +259,7 @@ struct Loopback {
     token: String,
     stop: watch::Sender<()>,
     host: JoinHandle<std::io::Result<()>>,
+    service: Arc<Host<State>>,
     guest: Arc<Guest>,
     agent: tokio::io::DuplexStream,
     changes: ChangeSignal,
@@ -272,6 +273,14 @@ impl Loopback {
     async fn start_with_accept_errors(
         limits: AdmissionLimits,
         failures: impl IntoIterator<Item = i32, IntoIter: Send + 'static>,
+    ) -> Self {
+        Self::start_with_data_limits(limits, failures, data::DataLimits::default()).await
+    }
+
+    async fn start_with_data_limits(
+        limits: AdmissionLimits,
+        failures: impl IntoIterator<Item = i32, IntoIter: Send + 'static>,
+        data_limits: data::DataLimits,
     ) -> Self {
         let (nodes, control_leaf, host_leaf) = credentials();
         let kind = CredentialKind::LeaseKey;
@@ -301,7 +310,10 @@ impl Loopback {
             shutdown.clone(),
         )
         .await;
-        let host = Host::new(local.clone(), host_leaf, limits).unwrap();
+        let host = Host::new(local.clone(), host_leaf, limits)
+            .unwrap()
+            .with_data_limits(data_limits)
+            .unwrap();
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -312,6 +324,7 @@ impl Loopback {
             .unwrap();
         let data_endpoint = data_listener.local_addr().unwrap();
         let data = host.clone().serve_data(data_listener, shutdown.clone());
+        let service = host.clone();
         let mut failures = failures.into_iter().peekable();
         let control = async move {
             if failures.peek().is_none() {
@@ -352,10 +365,21 @@ impl Loopback {
             token,
             stop,
             host,
+            service,
             guest,
             agent,
             changes,
         }
+    }
+
+    async fn open_files(&mut self) -> Uuid {
+        let mut socket = self.open().await;
+        let binding = self.guest_hello().await;
+        answer_guest(&mut self.agent, binding).await;
+        let Response::Route(route) = receive(&mut socket).await else {
+            panic!("expected managed route");
+        };
+        route.channel
     }
 
     async fn guest_hello(&mut self) -> wire::Binding {
@@ -387,12 +411,21 @@ impl Loopback {
 }
 
 async fn answer_guest(stream: &mut tokio::io::DuplexStream, binding: wire::Binding) {
+    answer_guest_offer(stream, binding, true).await
+}
+
+async fn answer_guest_offer(
+    stream: &mut tokio::io::DuplexStream,
+    binding: wire::Binding,
+    managed_staging: bool,
+) {
     wire::send(
         stream,
         &wire::Message::Ready {
             version: wire::VERSION,
             binding,
             advertisement: contract::Advertisement {
+                managed_staging,
                 version: contract::VERSION,
                 operations: vec![
                     contract::Operation::FilesUpload,
@@ -812,6 +845,7 @@ async fn local_route_requires_enrolment_and_keeps_the_ssh_fallback() {
         .negotiate(
             target,
             Some(&contract::Advertisement {
+                managed_staging: true,
                 version: contract::VERSION,
                 operations: vec![FilesDownload],
                 limits: contract::Limits::default(),
@@ -1275,6 +1309,7 @@ async fn public_websocket_transfers_large_files_and_reports_uncertain_publish() 
         status.advertisement.operations,
         vec![Operation::FilesUpload, Operation::FilesDownload]
     );
+    assert!(!status.advertisement.managed_staging);
 
     let mut upgrade = format!("ws://{base}/capability-stream")
         .into_client_request()
@@ -1394,5 +1429,296 @@ async fn public_websocket_transfers_large_files_and_reports_uncertain_publish() 
     .unwrap();
     lab.stop.send_replace(());
     api.await.unwrap().unwrap();
+    lab.host.await.unwrap().unwrap();
+}
+
+fn upload_call(channel: Uuid, mutation: Option<u64>, step: contract::Upload) -> CapabilityCall {
+    CapabilityCall {
+        channel,
+        request: contract::Request::new(contract::Operation::FilesUpload, mutation, step).unwrap(),
+    }
+}
+
+fn begin_upload(channel: Uuid, id: u64) -> (CapabilityCall, contract::Reply) {
+    let call = upload_call(
+        channel,
+        Some(id),
+        contract::Upload::Begin(contract::UploadBegin {
+            path: format!("file-{id}"),
+            manifest: contract::Manifest::of(b""),
+            replace: false,
+            mode: 0o600,
+        }),
+    );
+    let reply = contract::Reply::from_result(Ok(contract::TransferPosition {
+        transfer: id,
+        offset: 0,
+    }));
+    (call, reply)
+}
+
+async fn expect_guest_call(agent: &mut tokio::io::DuplexStream, expected: &CapabilityCall) -> u64 {
+    loop {
+        match wire::receive(agent, wire::IO_TIMEOUT).await.unwrap() {
+            wire::Message::Request { id, request } => {
+                assert_eq!(request, expected.request);
+                return id;
+            }
+            wire::Message::Ping { nonce } => {
+                wire::send(agent, &wire::Message::Pong { nonce }, wire::IO_TIMEOUT)
+                    .await
+                    .unwrap();
+            }
+            other => panic!("expected guest call, got {other:?}"),
+        }
+    }
+}
+
+async fn answer_transfer(lab: &mut Loopback, call: CapabilityCall, reply: contract::Reply) {
+    let expected = reply.clone();
+    let result = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+        tokio::join!(
+            lab.client.invoke_transfer(lab.caller, call.clone()),
+            async {
+                let id = expect_guest_call(&mut lab.agent, &call).await;
+                wire::send(
+                    &mut lab.agent,
+                    &wire::Message::Reply { id, reply },
+                    wire::IO_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            }
+        )
+        .0
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Ok(expected));
+}
+
+async fn wait_for_staging_release(retained: &retained::Retained, scope: LeaseScope) {
+    timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+        let mut tick = interval(Duration::from_millis(10));
+        while retained.has_reservation(scope) {
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("staging reservation was not released");
+}
+
+#[tokio::test]
+async fn publish_retry_after_guest_disconnect_remains_uncertain() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let channel = lab.open_files().await;
+    let (begin, position) = begin_upload(channel, 1);
+    answer_transfer(&mut lab, begin, position).await;
+    let finish = upload_call(
+        channel,
+        Some(2),
+        contract::Upload::Finish(contract::TransferId { transfer: 1 }),
+    );
+    let mut session = lab.local.session(lab.caller, Some(channel)).unwrap();
+    let (result, ()) = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+        tokio::join!(
+            lab.client.invoke_transfer(lab.caller, finish.clone()),
+            async {
+                expect_guest_call(&mut lab.agent, &finish).await;
+                drop(lab.agent);
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(ErrorCode::CapabilityPublishUncertain));
+    timeout(CAPABILITY_CONNECT_TIMEOUT, session.failure())
+        .await
+        .unwrap();
+    wait_for_staging_release(&lab.service.retained, lab.caller.target.scope).await;
+    assert_eq!(
+        lab.client.invoke_transfer(lab.caller, finish).await,
+        Err(ErrorCode::CapabilityPublishUncertain)
+    );
+    let changed = upload_call(
+        channel,
+        Some(3),
+        contract::Upload::Finish(contract::TransferId { transfer: 1 }),
+    );
+    assert_eq!(
+        lab.client.invoke_transfer(lab.caller, changed).await,
+        Ok(contract::Reply::Error(contract::Error::Conflict))
+    );
+    assert_eq!(lab.guest.connects.load(SeqCst), 1);
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn lease_ending_after_guest_publish_is_reported_as_uncertain() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let channel = lab.open_files().await;
+    let (begin, position) = begin_upload(channel, 1);
+    answer_transfer(&mut lab, begin, position.clone()).await;
+    let finish = upload_call(
+        channel,
+        Some(2),
+        contract::Upload::Finish(contract::TransferId { transfer: 1 }),
+    );
+    let (result, ()) = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+        tokio::join!(
+            lab.client.invoke_transfer(lab.caller, finish.clone()),
+            async {
+                let id = expect_guest_call(&mut lab.agent, &finish).await;
+                // The guest published. The very next committed lease check sees expiry.
+                lab.store.deadline.store(0, SeqCst);
+                wire::send(
+                    &mut lab.agent,
+                    &wire::Message::Reply {
+                        id,
+                        reply: position,
+                    },
+                    wire::IO_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(ErrorCode::CapabilityPublishUncertain));
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn publish_refused_at_the_ordered_queue_can_be_retried() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let channel = lab.open_files().await;
+    let (begin, position) = begin_upload(channel, 1);
+    answer_transfer(&mut lab, begin, position.clone()).await;
+    let finish = upload_call(
+        channel,
+        Some(2),
+        contract::Upload::Finish(contract::TransferId { transfer: 1 }),
+    );
+    let mut session = lab.local.session(lab.caller, Some(channel)).unwrap();
+    let pending = (0..super::super::CAPABILITY_QUEUE_DEPTH)
+        .map(|_| session.reserve_call().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lab.client.invoke_transfer(lab.caller, finish.clone()).await,
+        Err(ErrorCode::CapabilityBusy)
+    );
+    drop(pending);
+    answer_transfer(&mut lab, finish.clone(), position.clone()).await;
+    drop(lab.agent);
+    timeout(CAPABILITY_CONNECT_TIMEOUT, session.failure())
+        .await
+        .unwrap();
+    assert_eq!(
+        lab.client.invoke_transfer(lab.caller, finish).await,
+        Ok(position)
+    );
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn retained_watch_releases_staging_on_lease_end_and_generation_change() {
+    for lease_ended in [true, false] {
+        let mut lab = Loopback::start(AdmissionLimits::default()).await;
+        let channel = lab.open_files().await;
+        let mut session = lab.local.session(lab.caller, Some(channel)).unwrap();
+        let (begin, position) = begin_upload(channel, 1);
+        answer_transfer(&mut lab, begin, position).await;
+        let scope = lab.caller.target.scope;
+        assert!(lab.service.retained.has_reservation(scope));
+        if lease_ended {
+            // Leave the ordered hop's coarse LeaseTarget fixture valid to
+            // exercise the retained watch's authoritative BulkLease read.
+            lab.store.deadline.store(0, SeqCst);
+        } else {
+            lab.guest.generation.store(2, SeqCst);
+        }
+        timeout(CAPABILITY_CONNECT_TIMEOUT, session.failure())
+            .await
+            .unwrap();
+        wait_for_staging_release(&lab.service.retained, scope).await;
+        lab.stop.send_replace(());
+        lab.host.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn guest_without_managed_staging_cannot_advertise_the_route() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let mut socket = lab.open().await;
+    let binding = lab.guest_hello().await;
+    answer_guest_offer(&mut lab.agent, binding, false).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        Response::Refused(Refusal::TargetUnavailable)
+    ));
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stalled_host_data_listener_keeps_control_slots_available() {
+    let mut lab = Loopback::start_with_data_limits(
+        AdmissionLimits::default(),
+        [],
+        data::DataLimits {
+            streams: 1,
+            ..data::DataLimits::default()
+        },
+    )
+    .await;
+    let channel = lab.open_files().await;
+    let (begin, position) = begin_upload(channel, 1);
+    answer_transfer(&mut lab, begin, position).await;
+    let endpoint = lab.client.data_endpoint.as_ref().unwrap()(HOST).unwrap();
+    let mut data = lab
+        .client
+        .connect_to(HOST, endpoint, data::ALPN)
+        .await
+        .unwrap();
+    write_frame(
+        &mut data,
+        &serde_json::json!({
+            "target": lab.caller.target,
+            "verifier": lab.caller.verifier,
+            "channel": channel,
+            "operation": contract::Operation::FilesUpload,
+            "bytes": 1,
+            "chunk_bytes": 1,
+        }),
+    )
+    .await
+    .unwrap();
+    let ready: serde_json::Value = read_frame(&mut data).await.unwrap();
+    assert_eq!(ready["kind"], "ready");
+    // Its credit is outstanding. The second real data connection cannot
+    // complete TLS, but the control listener can still close the transfer.
+    assert!(lab
+        .client
+        .connect_to(HOST, endpoint, data::ALPN)
+        .await
+        .is_err());
+    let abort = upload_call(
+        channel,
+        Some(2),
+        contract::Upload::Abort(contract::TransferId { transfer: 1 }),
+    );
+    answer_transfer(
+        &mut lab,
+        abort,
+        contract::Reply::from_result(Ok(contract::Empty {})),
+    )
+    .await;
+    drop(data);
+    lab.stop.send_replace(());
     lab.host.await.unwrap().unwrap();
 }

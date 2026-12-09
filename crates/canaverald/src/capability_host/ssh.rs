@@ -380,6 +380,7 @@ impl HostCapabilityProvider for SshProvider {
 
     fn advertisement(&self, target: LeaseTarget) -> Advertisement {
         Advertisement {
+            managed_staging: false,
             version: canaveral_capability::VERSION,
             operations: self
                 .operations()

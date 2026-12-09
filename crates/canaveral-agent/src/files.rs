@@ -56,7 +56,13 @@ impl PrivateStages {
         let parent: File = fs::open(parent, DIRECTORY, Mode::empty())
             .map_err(os_error)?
             .into();
-        if fs::fstat(&parent).map_err(os_error)?.st_dev != root.identity.st_dev {
+        let info = fs::fstat(&parent).map_err(os_error)?;
+        if info.st_uid != rustix::process::geteuid().as_raw()
+            || Mode::from_raw_mode(info.st_mode).intersects(Mode::WGRP | Mode::WOTH)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if info.st_dev != root.identity.st_dev {
             return Err(Error::InvalidPath);
         }
         if contains_directory(&root.identity, &parent)? {
@@ -208,10 +214,12 @@ impl Staging {
             self.name = None;
         } else {
             fs::linkat(&self.parent, staging, parent, name, AtFlags::empty()).map_err(os_error)?;
-            self.unlink_staging()?;
+            self.unlink_staging().map_err(|_| Error::Io)?;
         }
-        parent.sync_all().map_err(io_error)?;
-        self.parent.sync_all().map_err(io_error)
+        // After the rename or link, any cleanup or durability failure has
+        // an uncertain publication outcome.
+        parent.sync_all().map_err(|_| Error::Io)?;
+        self.parent.sync_all().map_err(|_| Error::Io)
     }
 
     fn unlink_staging(&mut self) -> Result<()> {
@@ -330,7 +338,6 @@ struct Transfer<T> {
 struct Root {
     file: File,
     identity: Stat,
-    managed: bool,
 }
 
 fn same_inode(a: &Stat, b: &Stat) -> bool {
@@ -343,16 +350,11 @@ impl Root {
             .map_err(os_error)?
             .into();
         let identity = fs::fstat(&file).map_err(os_error)?;
-        Ok(Self {
-            file,
-            identity,
-            managed: false,
-        })
+        Ok(Self { file, identity })
     }
 
     fn lookup(&self, path: &str, flags: OFlags) -> Result<File> {
         let parts = path_parts(path, true)?;
-        self.check_reserved(parts.first().copied())?;
         if parts.is_empty() {
             return fs::openat(&self.file, ".", flags, Mode::empty())
                 .map(File::from)
@@ -386,20 +388,12 @@ impl Root {
 
     fn parent<'a>(&self, path: &'a str) -> Result<(File, &'a str)> {
         path_parts(path, false)?;
-        self.check_reserved(path.split('/').next())?;
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         let fd = self.lookup(parent, DIRECTORY)?;
         if fs::fstat(&fd).map_err(os_error)?.st_dev != self.identity.st_dev {
             return Err(Error::InvalidPath);
         }
         Ok((fd, name))
-    }
-
-    fn check_reserved(&self, first: Option<&str>) -> Result<()> {
-        if self.managed && first == Some(MANAGED_STAGES) {
-            return Err(Error::InvalidPath);
-        }
-        Ok(())
     }
 
     fn info(&self, name: &str, stat: &Stat) -> Result<FileInfo> {
@@ -494,7 +488,6 @@ impl Files {
     pub fn with_managed_staging(workspace: &OsPath, parent: &OsPath) -> Result<Self> {
         let mut files = Self::new(workspace)?;
         files.managed = Some(PrivateStages::open(workspace, parent, &files.root)?);
-        files.root.managed = true;
         Ok(files)
     }
 
@@ -934,6 +927,92 @@ mod tests {
 #[cfg(test)]
 mod managed_stage_tests {
     use super::*;
+
+    #[test]
+    fn managed_stage_refuses_symlinks_and_writable_parents_before_sweeping() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let workspace = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let private = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let unrelated = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let user_file = unrelated.path().join("keep");
+        std::fs::write(&user_file, b"user data").unwrap();
+        let entry = private.path().join(MANAGED_STAGES);
+        symlink(unrelated.path(), &entry).unwrap();
+        assert!(matches!(
+            Files::with_managed_staging(workspace.path(), private.path()),
+            Err(Error::InvalidPath | Error::PermissionDenied)
+        ));
+        assert_eq!(std::fs::read(&user_file).unwrap(), b"user data");
+        std::fs::remove_file(&entry).unwrap();
+
+        for mode in [0o720, 0o702] {
+            std::fs::set_permissions(private.path(), PermissionsExt::from_mode(mode)).unwrap();
+            assert!(matches!(
+                Files::with_managed_staging(workspace.path(), private.path()),
+                Err(Error::PermissionDenied)
+            ));
+            assert!(!entry.exists());
+        }
+        assert_eq!(os_error(Errno::XDEV), Error::InvalidPath);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn managed_stage_expiry_removes_only_the_idle_transfer() {
+        let workspace = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let private = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut files = Files::with_managed_staging(workspace.path(), private.path()).unwrap();
+        let limits = Limits {
+            idle_ms: 100,
+            absolute_ms: 300,
+            ..Limits::default()
+        };
+        for (id, path) in [(1, "idle"), (2, "active")] {
+            files
+                .upload(
+                    Upload::Begin(UploadBegin {
+                        path: path.into(),
+                        manifest: Manifest::of(b"data"),
+                        replace: false,
+                        mode: 0o600,
+                    }),
+                    id,
+                    &limits,
+                )
+                .unwrap();
+        }
+        tokio::time::advance(std::time::Duration::from_millis(75)).await;
+        files
+            .upload(
+                Upload::Chunk(UploadChunk {
+                    transfer: 2,
+                    offset: 0,
+                    data: Bytes::new(b"data".to_vec()).unwrap(),
+                }),
+                3,
+                &limits,
+            )
+            .unwrap();
+        tokio::time::advance(std::time::Duration::from_millis(26)).await;
+        files.tick(Instant::now());
+        assert_eq!(
+            files.upload(Upload::Status(TransferId { transfer: 1 }), 0, &limits),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            std::fs::read_dir(private.path().join(MANAGED_STAGES))
+                .unwrap()
+                .count(),
+            1
+        );
+        files
+            .upload(Upload::Finish(TransferId { transfer: 2 }), 4, &limits)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(workspace.path().join("active")).unwrap(),
+            b"data"
+        );
+    }
 
     #[test]
     fn managed_stage_sweeps_only_private_files_and_publishes_verified_uploads() {

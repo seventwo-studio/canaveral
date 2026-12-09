@@ -115,12 +115,12 @@ impl<S: Store + 'static> Host<S> {
         };
         self.validate(peer, open).await?;
         let _slot = self.data_jobs.take(open.target.scope)?;
-        let generation = self
-            .hop
-            .connector
-            .managed_agent_generation(open.target)
-            .ok_or(Refusal::TargetUnavailable)?;
-        self.dispatch(open, generation).await?;
+        if !matches!(
+            operation,
+            contract::Operation::FilesUpload | contract::Operation::FilesDownload
+        ) {
+            return Err(Refusal::UnsupportedOperation);
+        }
         lane.write_control(&DataResponse::Ready { chunk_bytes: chunk })
             .await?;
         let call: CapabilityCall = receive_message(lane, bytes, chunk, expiry).await?;
@@ -128,32 +128,22 @@ impl<S: Store + 'static> Host<S> {
             return Err(Refusal::Protocol);
         }
         self.validate(peer, open).await?;
-        self.check_generation(open.target, generation)?;
-
+        let generation = self
+            .hop
+            .connector
+            .managed_agent_generation(open.target)
+            .ok_or(Refusal::TargetUnavailable)?;
         let caller = CapabilityCaller {
             target: open.target,
             verifier: open.verifier,
         };
-        let mut session = self
-            .hop
-            .session(caller, Some(channel))
-            .map_err(|_| Refusal::WrongExecution)?;
-        let active = session
-            .ready()
-            .await
-            .map_err(|_| Refusal::TargetUnavailable)?;
-        let limits = active
-            .guest_limits
-            .as_ref()
-            .ok_or(Refusal::TargetUnavailable)?;
-        let reply = match self.retained.admit(caller.target.scope, &call, limits) {
-            Ok(retained::AdmissionResult::Reply(reply)) => Ok(reply),
+        let receipt = self
+            .retained
+            .publication_receipt(open.target.scope, &call, generation);
+        let reply = match receipt {
             Err(error) => Err(error),
-            Ok(retained::AdmissionResult::Forward(mut transfer)) => {
-                let hop = self.hop.clone();
-                transfer.watch(self.clone(), peer.to_vec(), caller, generation);
-                transfer.invoke(hop, caller, call, generation).await
-            }
+            Ok(Some(reply)) => Ok(reply),
+            Ok(None) => self.forward(peer, caller, call, generation).await?,
         };
         self.validate(peer, open).await?;
         self.check_generation(open.target, generation)?;
@@ -161,6 +151,48 @@ impl<S: Store + 'static> Host<S> {
         lane.write_control(&DataResponse::Reply { bytes: reply.len() })
             .await?;
         send_message(lane, &reply, chunk, expiry).await
+    }
+
+    async fn forward(
+        self: &Arc<Self>,
+        peer: &[Peer],
+        caller: CapabilityCaller,
+        call: CapabilityCall,
+        generation: NonZeroU64,
+    ) -> Result<super::super::CapabilityResult<contract::Reply>> {
+        let mut session = self
+            .hop
+            .session(caller, Some(call.channel))
+            .map_err(|_| Refusal::WrongExecution)?;
+        let active = session
+            .ready()
+            .await
+            .map_err(|_| Refusal::TargetUnavailable)?;
+        if active.guest_generation != Some(generation) {
+            return Err(Refusal::WrongExecution);
+        }
+        if !active.guest_transfer(call.request.operation) {
+            return Err(Refusal::UnsupportedOperation);
+        }
+        let limits = active
+            .guest_limits
+            .as_ref()
+            .ok_or(Refusal::TargetUnavailable)?;
+        Ok(
+            match self
+                .retained
+                .admit(caller.target.scope, &call, limits, generation)
+            {
+                Ok(retained::AdmissionResult::Reply(reply)) => Ok(reply),
+                Err(error) => Err(error),
+                Ok(retained::AdmissionResult::Forward(mut transfer)) => {
+                    transfer.watch(self.clone(), peer.to_vec(), caller, generation);
+                    transfer
+                        .invoke(self.hop.clone(), caller, call, generation)
+                        .await
+                }
+            },
+        )
     }
 
     fn check_generation(&self, target: LeaseTarget, expected: NonZeroU64) -> Result<()> {
@@ -252,11 +284,11 @@ impl<S: Store + 'static> Client<S> {
             send_message(&mut lane, &request, chunk, expiry).await?;
             drop(request);
             match read_frame(lane.transport()?).await? {
-                DataResponse::Reply { bytes } => {
-                    let result: super::super::CapabilityResult<contract::Reply> =
-                        receive_message(&mut lane, bytes, chunk, expiry).await?;
-                    result
-                }
+                DataResponse::Reply { bytes } => receive_message::<
+                    super::super::CapabilityResult<contract::Reply>,
+                >(&mut lane, bytes, chunk, expiry)
+                .await
+                .map_err(Into::into),
                 DataResponse::Refused { reason } => Err(transfer_refusal(reason)),
                 _ => Err(Refusal::Protocol.into()),
             }
@@ -264,18 +296,15 @@ impl<S: Store + 'static> Client<S> {
         .await
         .unwrap_or(Err(ErrorCode::CapabilityUnavailable));
         match outcome {
-            Ok(contract::Reply::Unknown | contract::Reply::Error(contract::Error::Unknown))
+            Ok(Ok(contract::Reply::Unknown | contract::Reply::Error(contract::Error::Unknown)))
                 if publication =>
             {
                 Err(ErrorCode::CapabilityPublishUncertain)
             }
-            Err(ErrorCode::CapabilityUnavailable | ErrorCode::CapabilityChannelLost)
-                if sent && publication =>
-            {
-                Err(ErrorCode::CapabilityPublishUncertain)
-            }
+            Err(_) if sent && publication => Err(ErrorCode::CapabilityPublishUncertain),
             Err(ErrorCode::CapabilityUnavailable) if sent => Err(ErrorCode::CapabilityChannelLost),
-            result => result,
+            Ok(result) => result,
+            Err(error) => Err(error),
         }
     }
 }

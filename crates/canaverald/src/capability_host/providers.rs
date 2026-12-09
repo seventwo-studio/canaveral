@@ -157,6 +157,7 @@ impl ProviderBindings {
         limits.network = network;
         Ok(ActiveProviders {
             advertisement: Advertisement {
+                managed_staging: false,
                 version: VERSION,
                 operations,
                 limits,
@@ -165,6 +166,7 @@ impl ProviderBindings {
             lifecycle,
             guest_generation: None,
             guest_limits: guest.map(|offer| offer.limits.clone()),
+            guest_managed_staging: guest.is_some_and(|offer| offer.managed_staging),
         })
     }
 }
@@ -174,6 +176,7 @@ pub(super) struct ActiveProviders {
     pub(super) lifecycle: bool,
     pub(super) guest_generation: Option<NonZeroU64>,
     pub(super) guest_limits: Option<Limits>,
+    guest_managed_staging: bool,
     providers: ProviderBindings,
 }
 
@@ -189,6 +192,7 @@ impl ActiveProviders {
 
     pub(super) fn guest_transfer(&self, operation: Operation) -> bool {
         matches!(operation, Operation::FilesUpload | Operation::FilesDownload)
+            && self.guest_managed_staging
             && matches!(self.provider(operation), Some(CapabilityProvider::Guest))
     }
     pub(super) fn has_host(&self) -> bool {

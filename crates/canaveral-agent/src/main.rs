@@ -48,7 +48,7 @@ fn main() -> std::process::ExitCode {
                 gid,
                 target,
                 generation,
-                bytes.unwrap_or_else(|| canaveral_capability::Limits::default().transfer_bytes),
+                bytes.unwrap_or(canaveral_capability::DEFAULT_MANAGED_TRANSFER_BYTES),
             )
             .ok()?,
             _ => return None,

@@ -19,6 +19,7 @@ impl Agent {
             target,
             generation,
             advertisement: Advertisement {
+                managed_staging: false,
                 version: VERSION,
                 operations: Vec::new(),
                 limits: Limits::default(),

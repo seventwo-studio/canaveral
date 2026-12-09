@@ -441,6 +441,7 @@ mod tests {
         }))
         .unwrap();
         let advertisement = Advertisement {
+            managed_staging: false,
             version: VERSION,
             operations: vec![Operation::FilesDelete],
             limits: Default::default(),

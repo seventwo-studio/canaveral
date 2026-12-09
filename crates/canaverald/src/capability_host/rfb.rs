@@ -541,6 +541,7 @@ async fn pump(
 impl HostCapabilityProvider for RfbProvider {
     fn advertisement(&self, target: LeaseTarget) -> Advertisement {
         Advertisement {
+            managed_staging: false,
             version: canaveral_capability::VERSION,
             operations: if target == self.target {
                 OPERATIONS.to_vec()

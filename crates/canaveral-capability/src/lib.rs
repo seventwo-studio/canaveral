@@ -146,6 +146,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Advertisement {
+    /// Opt-in reported on the private guest channel only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_staging: bool,
     pub version: u16,
     pub operations: Vec<Operation>,
     pub limits: Limits,

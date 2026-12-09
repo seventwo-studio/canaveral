@@ -583,6 +583,7 @@ impl<S: Store + 'static> Host<S> {
                         .guest_limits
                         .as_ref()
                         .ok_or(Refusal::TargetUnavailable)?,
+                    generation,
                 ) {
                     Ok(retained::AdmissionResult::Forward(transfer)) => {
                         transfer
