@@ -7,8 +7,8 @@ mod linux {
     }
     use sha2::{Digest, Sha256};
     use std::fs::File;
-    use std::io::{BufRead, BufReader};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
     use std::num::NonZeroU64;
     use std::path::Path;
     use std::process::{Child, Command as Process, Output, Stdio};
@@ -164,9 +164,15 @@ mod linux {
 
         fn query(&mut self, guest: &Guest, gateway: Ipv4Addr, name: &str, queued: bool) -> String {
             let mode = if queued { "--dns-queued" } else { "--dns" };
+            self.client(guest, &[mode, &gateway.to_string(), name], queued)
+        }
+
+        /// Runs a fixture client in `guest` while polling the resolver. A
+        /// `queued` client prints `sent` before anything polls.
+        fn client(&mut self, guest: &Guest, args: &[&str], queued: bool) -> String {
             let mut client = guest
                 .command(&std::env::current_exe().unwrap())
-                .args([mode, &gateway.to_string(), name])
+                .args(args)
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -248,6 +254,71 @@ mod linux {
         }
     }
 
+    /// A container's start-up burst: `lookups` parallel queries sent back to
+    /// back, then each again as a retry, before any reply is read. Prints
+    /// how many replies arrived.
+    fn dns_burst(gateway: &str, name: &str, lookups: &str) {
+        let lookups: u8 = lookups.parse().unwrap();
+        let socket = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+        socket.connect((gateway, DNS)).unwrap();
+        for _ in 0..2 {
+            for id in 0..lookups {
+                let mut question = dns_query(name);
+                question[1] = id;
+                socket.send(&question).unwrap();
+            }
+        }
+        println!("sent");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .unwrap();
+        let mut reply = [0; 512];
+        let mut replies = 0;
+        while replies < 2 * usize::from(lookups) {
+            let count = socket.recv(&mut reply).unwrap();
+            assert!(count > 12 && reply[0] == 0xde && reply[1] < lookups);
+            replies += 1;
+        }
+        println!("{replies}");
+    }
+
+    /// Holds as many TCP connections to the resolver as the kernel admits
+    /// from one source, checks the next is refused, then queries over both.
+    fn dns_tcp_pair(gateway: &str, name: &str) {
+        let address = SocketAddr::from((gateway.parse::<Ipv4Addr>().unwrap(), DNS));
+        let mut streams: Vec<_> = (0..2)
+            .map(|_| TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap())
+            .collect();
+        // The kernel drops the third SYN; its first retransmission is a
+        // second away, so the attempt times out.
+        assert!(
+            TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_err(),
+            "the kernel admitted a third TCP DNS connection"
+        );
+        for (index, stream) in streams.iter_mut().enumerate() {
+            let mut question = dns_query(name);
+            question[1] = u8::try_from(index).unwrap();
+            let mut frame = u16::try_from(question.len())
+                .unwrap()
+                .to_be_bytes()
+                .to_vec();
+            frame.extend_from_slice(&question);
+            stream.write_all(&frame).unwrap();
+        }
+        println!("sent");
+        for (index, stream) in streams.iter_mut().enumerate() {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(1500)))
+                .unwrap();
+            let mut header = [0; 2];
+            stream.read_exact(&mut header).unwrap();
+            let mut response = vec![0; usize::from(u16::from_be_bytes(header))];
+            stream.read_exact(&mut response).unwrap();
+            assert_eq!(response[..2], [0xde, u8::try_from(index).unwrap()]);
+            assert_ne!(response[6..8], [0, 0], "no answer over TCP");
+        }
+        println!("served");
+    }
     /// Sends `count` queries back to back from one source and exits without
     /// reading a reply.
     fn dns_flood(gateway: &str, name: &str, count: &str) {
@@ -295,6 +366,95 @@ mod linux {
             })
     }
 
+    fn nft(args: &[&str]) -> Output {
+        let result = Process::new("/usr/sbin/nft").args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "nft {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result
+    }
+
+    fn ruleset() -> Vec<serde_json::Value> {
+        let output = nft(&["-j", "list", "ruleset"]);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["nftables"].as_array().unwrap().clone()
+    }
+
+    fn matches(rule: &serde_json::Value, test: impl Fn(&serde_json::Value) -> bool) -> bool {
+        rule["expr"]
+            .as_array()
+            .is_some_and(|exprs| exprs.iter().any(|expr| test(&expr["match"])))
+    }
+
+    /// The bridge table whose DNS guard serves `gateway`.
+    fn dns_table(gateway: Ipv4Addr) -> String {
+        let gateway = gateway.to_string();
+        ruleset()
+            .iter()
+            .filter_map(|item| item.get("rule"))
+            .find(|rule| {
+                rule["chain"] == "input_guard" && matches(rule, |m| m["right"] == gateway.as_str())
+            })
+            .and_then(|rule| rule["table"].as_str())
+            .unwrap()
+            .to_owned()
+    }
+
+    /// Packets the rule after the query meter refused because their source
+    /// was not in the set.
+    fn full_set_refusals(table: &str) -> u64 {
+        ruleset()
+            .iter()
+            .filter_map(|item| item.get("rule"))
+            .filter(|rule| {
+                rule["table"] == table
+                    && rule["chain"] == "input_guard"
+                    && matches(rule, |m| m["op"] == "!=" && m["right"] == "@dns_queries")
+            })
+            .flat_map(|rule| rule["expr"].as_array().unwrap().clone())
+            .filter_map(|expr| expr["counter"]["packets"].as_u64())
+            .sum()
+    }
+
+    /// Fills a dynamic set to its size with addresses no guest uses.
+    fn fill_set(table: &str, set: &str) {
+        let json: serde_json::Value =
+            serde_json::from_slice(&nft(&["-j", "list", "set", "inet", table, set]).stdout)
+                .unwrap();
+        let description = json["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|item| item.get("set"))
+            .unwrap();
+        let size = description["size"].as_u64().unwrap();
+        let held = description["elem"].as_array().map_or(0, Vec::len) as u64;
+        let first = u32::from(Ipv4Addr::new(198, 51, 100, 0));
+        let elements = (0..size - held)
+            .map(|offset| Ipv4Addr::from(first + u32::try_from(offset).unwrap()).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        nft(&[
+            "add",
+            "element",
+            "inet",
+            table,
+            set,
+            &format!("{{ {elements} }}"),
+        ]);
+        assert!(
+            Process::new("/usr/sbin/nft")
+                .args(["add", "element", "inet", table, set, "{ 203.0.113.1 }"])
+                .output()
+                .unwrap()
+                .status
+                .code()
+                != Some(0),
+            "{set} is not full"
+        );
+    }
     fn listener(guest: Option<&Guest>, mode: &str, address: IpAddr) -> Child {
         let here = std::env::current_exe().unwrap();
         let mut command = guest.map_or_else(|| Process::new(&here), |guest| guest.command(&here));
@@ -654,6 +814,77 @@ mod linux {
         println!(
             "native packet proof: per-source DNS meter keeps a flood from starving its bridge"
         );
+        // A container starting up sends parallel lookups and retries them
+        // before any reply arrives. Its fresh meter admits the whole burst,
+        // over UDP, and every TCP connection the kernel admits is served.
+        let b_burst = Guest::new("fixture-b-burst");
+        let (burst_handle, _) = lab.attach(attachment(b, 31, "burst", Egress::None), &b_burst);
+        assert_eq!(
+            lab.run(Command::Ready(burst_handle, true)),
+            Outcome::Updated
+        );
+        let gateway_b = b_net.gateway().to_string();
+        let before = dns_meter_drops().1;
+        assert_eq!(
+            lab.client(
+                &b_burst,
+                &["--dns-burst", &gateway_b, "web.cnv", "12"],
+                true
+            ),
+            "24"
+        );
+        assert_eq!(
+            dns_meter_drops().1,
+            before,
+            "the DNS meter dropped part of a start-up burst"
+        );
+        println!("native packet proof: a same-bridge start-up burst passes the DNS meter");
+        assert_eq!(
+            lab.client(&b_burst, &["--dns-tcp-pair", &gateway_b, "web.cnv"], true),
+            "served"
+        );
+        println!(
+            "native packet proof: the resolver serves every TCP DNS connection the kernel admits"
+        );
+        lab.detach(burst_handle);
+        drop(b_burst);
+
+        // A full meter set makes the kernel skip the metering rule. The rule
+        // after it refuses a source the set does not hold.
+        let b_full = Guest::new("fixture-b-full");
+        let (full_handle, _) = lab.attach(attachment(b, 32, "full", Egress::None), &b_full);
+        assert_eq!(lab.run(Command::Ready(full_handle, true)), Outcome::Updated);
+        let table = dns_table(b_net.gateway());
+        fill_set(&table, "dns_queries");
+        let refused = full_set_refusals(&table);
+        let sent = b_full
+            .command(&std::env::current_exe().unwrap())
+            .args(["--dns-flood", &gateway_b, "web.cnv", "1"])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while full_set_refusals(&table) == refused {
+            assert_eq!(
+                lab.driver.poll_dns(&lab.floors).unwrap(),
+                0,
+                "full DNS set admitted a query"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "full DNS set did not refuse the query"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lab.driver.poll_dns(&lab.floors).unwrap(), 0);
+        nft(&["flush", "set", "inet", &table, "dns_queries"]);
+        assert_eq!(
+            lab.dns(&b_full, b_net.gateway(), "web.cnv"),
+            b_addr.to_string()
+        );
+        lab.detach(full_handle);
+        drop(b_full);
+        println!("native packet proof: a full DNS meter set refuses new sources");
         let mut upstream = listener(Some(&gateway), "--upstream", PUBLIC.parse().unwrap());
         assert_eq!(
             lab.dns(&client, a_net.gateway(), "external.invalid"),
@@ -1023,6 +1254,10 @@ mod linux {
             [mode, gateway, name, count] if mode == "--dns-flood" => {
                 dns_flood(gateway, name, count)
             }
+            [mode, gateway, name, lookups] if mode == "--dns-burst" => {
+                dns_burst(gateway, name, lookups)
+            }
+            [mode, gateway, name] if mode == "--dns-tcp-pair" => dns_tcp_pair(gateway, name),
             [mode, gateway, name, source] if mode == "--dns-from" => {
                 dns_client(gateway, name, Some(source), false)
             }

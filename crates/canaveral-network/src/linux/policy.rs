@@ -10,9 +10,9 @@ pub(crate) const DNS_QUERY_RATE: u8 = 32;
 /// New TCP DNS connections one source may open each second, and the burst.
 const DNS_CONNECT_RATE: usize = 4;
 const DNS_CONNECT_BURST: usize = 8;
-/// Open TCP DNS connections one source may hold. The resolver serves one
-/// at a time per attachment; the second covers a retry while one closes.
-const DNS_CONNECTIONS: usize = 2;
+/// Open TCP DNS connections one source may hold. The resolver holds as many
+/// per attachment; the second covers a retry while one closes.
+pub(crate) const DNS_CONNECTIONS: usize = 2;
 /// Every source a bridge admits fits, with room for addresses that left.
 const DNS_SOURCES: usize = 4 * crate::MAX_ENDPOINTS;
 
@@ -208,8 +208,11 @@ impl Filter<'_> {
         // fill the receive queue or the accept backlog the other queriers
         // share. The query rate matches the resolver's own per-attachment
         // budget; TCP is a fallback with one query per connection.
+        // A full set makes `update` and `add` skip the rest of their rule,
+        // drop included, so a source the set does not hold is refused by the
+        // rule after each one rather than reaching accept.
         writeln!(rules, " set dns_queries {{ type ipv4_addr; size {DNS_SOURCES}; flags dynamic,timeout; timeout 10s; }}\n set dns_connects {{ type ipv4_addr; size {DNS_SOURCES}; flags dynamic,timeout; timeout 10s; }}\n set dns_connections {{ type ipv4_addr; size {DNS_SOURCES}; flags dynamic; }}").expect("String writes");
-        writeln!(rules, " chain input_guard {{ type filter hook input priority -100; policy accept;\n  iifname != \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} drop\n  iifname \"{b}\" ip daddr {gateway} udp dport {dns} update @dns_queries {{ ip saddr limit rate over {DNS_QUERY_RATE}/second burst {DNS_QUERY_RATE} packets }} counter drop\n  iifname \"{b}\" ip daddr {gateway} tcp dport {dns} ct state new update @dns_connects {{ ip saddr limit rate over {DNS_CONNECT_RATE}/second burst {DNS_CONNECT_BURST} packets }} counter drop\n  iifname \"{b}\" ip daddr {gateway} tcp dport {dns} ct state new add @dns_connections {{ ip saddr ct count over {DNS_CONNECTIONS} }} counter drop\n  iifname \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} accept\n  iifname \"{b}\" drop\n }}").expect("String writes");
+        writeln!(rules, " chain input_guard {{ type filter hook input priority -100; policy accept;\n  iifname != \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} drop\n  iifname \"{b}\" ip daddr {gateway} udp dport {dns} update @dns_queries {{ ip saddr limit rate over {DNS_QUERY_RATE}/second burst {DNS_QUERY_RATE} packets }} counter drop\n  iifname \"{b}\" ip daddr {gateway} udp dport {dns} ip saddr != @dns_queries counter drop\n  iifname \"{b}\" ip daddr {gateway} tcp dport {dns} ct state new update @dns_connects {{ ip saddr limit rate over {DNS_CONNECT_RATE}/second burst {DNS_CONNECT_BURST} packets }} counter drop\n  iifname \"{b}\" ip daddr {gateway} tcp dport {dns} ct state new ip saddr != @dns_connects counter drop\n  iifname \"{b}\" ip daddr {gateway} tcp dport {dns} ct state new add @dns_connections {{ ip saddr ct count over {DNS_CONNECTIONS} }} counter drop\n  iifname \"{b}\" ip daddr {gateway} tcp dport {dns} ct state new ip saddr != @dns_connections counter drop\n  iifname \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} accept\n  iifname \"{b}\" drop\n }}").expect("String writes");
         writeln!(rules, " chain forward_guard {{ type filter hook forward priority -100; policy accept;\n{mesh_forwarding}  iifname \"{b}\" ip daddr @denied drop\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ct state new,established,related accept\n  oifname \"{b}\" iifname \"{uplink}\" ip daddr @outbound ip saddr != @denied ct state established,related accept\n  iifname \"{b}\" drop\n  oifname \"{b}\" drop\n }}").expect("String writes");
         writeln!(rules, " chain snat_egress {{ type nat hook postrouting priority srcnat; policy accept;\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ip daddr != @denied masquerade\n }}\n}}").expect("String writes");
         rules
@@ -397,7 +400,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             guard,
-            "{ type filter hook input priority -100; policy accept;\n  iifname != \"cbtest\" ip daddr 10.161.0.1 meta l4proto { udp, tcp } th dport 5353 drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 udp dport 5353 update @dns_queries { ip saddr limit rate over 32/second burst 32 packets } counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 tcp dport 5353 ct state new update @dns_connects { ip saddr limit rate over 4/second burst 8 packets } counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 tcp dport 5353 ct state new add @dns_connections { ip saddr ct count over 2 } counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 meta l4proto { udp, tcp } th dport 5353 accept\n  iifname \"cbtest\" drop"
+            "{ type filter hook input priority -100; policy accept;\n  iifname != \"cbtest\" ip daddr 10.161.0.1 meta l4proto { udp, tcp } th dport 5353 drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 udp dport 5353 update @dns_queries { ip saddr limit rate over 32/second burst 32 packets } counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 udp dport 5353 ip saddr != @dns_queries counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 tcp dport 5353 ct state new update @dns_connects { ip saddr limit rate over 4/second burst 8 packets } counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 tcp dport 5353 ct state new ip saddr != @dns_connects counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 tcp dport 5353 ct state new add @dns_connections { ip saddr ct count over 2 } counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 tcp dport 5353 ct state new ip saddr != @dns_connections counter drop\n  iifname \"cbtest\" ip daddr 10.161.0.1 meta l4proto { udp, tcp } th dport 5353 accept\n  iifname \"cbtest\" drop"
         );
     }
 

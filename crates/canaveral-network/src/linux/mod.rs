@@ -1,4 +1,3 @@
-mod dns_tcp;
 mod routed;
 
 use crate::link::Link;
@@ -202,7 +201,7 @@ struct DnsClient {
 
 struct Listener {
     socket: UdpSocket,
-    tcp: dns_tcp::Listener,
+    tcp: crate::dns_tcp::Listener,
     rotation: Rotation,
     queries: BTreeMap<AttachmentId, (Instant, u8)>,
 }
@@ -631,7 +630,7 @@ impl Linux {
                 socket.set_nonblocking(true)?;
                 Ok(Listener {
                     socket,
-                    tcp: dns_tcp::Listener::bind(address)?,
+                    tcp: crate::dns_tcp::Listener::bind(address)?,
                     rotation: Rotation::default(),
                     queries: BTreeMap::new(),
                 })

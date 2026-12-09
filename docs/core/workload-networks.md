@@ -125,14 +125,31 @@ input guard enforce the same budget per source address first, so one querier
 cannot fill the shared receive queue or TCP accept backlog. Each meter rule
 carries a counter that rises when it drops, and the bridge's inet table lists
 the metered sources in the `dns_queries`, `dns_connects` and
-`dns_connections` sets. Meters
-reset when the bridge table is replaced. Meters need nf_tables dynamic sets
-with `limit` and `ct count`; the native packet fixture proves the
-meters on the target kernel. A UDP answer
+`dns_connections` sets. Each set holds 256 sources, four times the
+endpoints a bridge admits. If a set were full anyway, nf_tables would skip
+the metering rule rather than drop; the rule after each meter refuses a
+source the set does not hold, so a full set refuses new sources instead of
+admitting them unmetered. Meters reset when the bridge table is replaced:
+on every membership change, including a fence, and on every deadline
+renewal, which a running timed attachment makes about every four seconds.
+Each reset gives every source one fresh burst (32 queries and 8
+connections) and stops counting its open TCP connections. With n timed
+attachments on a bridge, one source can therefore pass about 32 + 8n
+queries a second instead of 32: a few times the budget on a small bridge,
+which is accepted for now, but about 16 times it near the 64-endpoint cap.
+The resolver's own per-attachment budget and connection share do not
+reset, so this widens only what reaches the shared receive queue and accept
+backlog. Keeping the meters across replacements needs their sets outside
+the replaced table. Meters need nf_tables dynamic sets
+with `limit` and `ct count`. The native packet fixture proves on the
+target kernel that the meters drop a flood, admit a start-up burst of
+parallel lookups and their retries, admit two TCP connections from one
+source and refuse a third, and that a full set refuses a new source. A UDP answer
 that would exceed 512 bytes sets TC. TCP serves one length-prefixed request
 per connection for up to 500 ms, with a 512-byte request and 800-byte reply
-limit. It admits 64 live TCP connections per project and one per exact
-attachment. The resolver rechecks the attachment before answering. With configured outbound access, A and AAAA
+limit. It admits two live TCP connections per exact attachment, the number
+the kernel admits per source, so it never discards a connection the kernel
+allowed, and 128 per project. The resolver rechecks the attachment before answering. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
 The resolver answers from a view the network controller publishes at every
 journal write and authority refresh, never from the controller itself, so a
