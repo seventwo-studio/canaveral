@@ -30,6 +30,12 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
   - capabilities:
+      - feature:containerd-task-stdio
+    checks:
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
+  - capabilities:
       - feature:service-container-command-arguments
       - feature:service-process-shared-argument-rule
     checks:

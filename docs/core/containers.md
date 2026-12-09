@@ -934,10 +934,16 @@ limit bounds a single response to 2 MiB of text.
 The Linux executor drains private FIFOs on a dedicated I/O worker. Capture
 uses at most 64 member pairs of 4 KiB rings and an 8 KiB read buffer per stream
 per pair. The OS bounds queued FIFO bytes. A writer can wait on a full pipe.
-Capture starts discarding stdout and stderr for new members if all capture
-slots are in use and reports \`host_executor_output_capture_unavailable\`. Confirmed stop releases the rings before destroy. If the asynchronous read fails, the worker switches to nonblocking discard. It tracks up to 32 running replica slots per host. A 33rd untracked slot reports \`tail_gone\` and the worker reports \`host_executor_output_replica_limit\`. No output bytes are written to files. The executor stages
-up to 32 exit snapshots pending cleanup and retains the most recent exit per
-slot and reservation revision for up to 32 slots (2 MiB of retained stream text).
+If capture setup fails or all capture slots are in use, the executor reports
+`host_executor_output_capture_unavailable` and gives the shim writable
+`/dev/null` destinations for both streams. Confirmed stop releases the rings before
+destroy. If the asynchronous read fails, the worker switches to nonblocking
+discard. It tracks up to 32 running replica slots per host. A 33rd untracked
+slot without a retained exit tail reports `tail_gone` and the worker reports
+`host_executor_output_replica_limit`. No output bytes are written to files.
+The executor stages up to 32 exit snapshots pending cleanup and retains the
+most recent exit per slot and reservation revision for up to 32 slots (2 MiB
+of retained stream text).
 On overflow, it evicts the earliest completed exit. Every 30 seconds it
 checks retained slots against committed ownership, generation, replica count
 and service state, then drops departed slots. Failed checks are retried.

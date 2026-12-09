@@ -145,6 +145,14 @@ impl Collector {
         let paths =
             ["stdout", "stderr"].map(|stream| self.directory.join(format!("{id}.{stream}")));
         let names = [paths[0].to_str()?.to_owned(), paths[1].to_str()?.to_owned()];
+        // The shim parses stdout as a URI before opening both original paths.
+        // Fall back to NullIO when a path would require URI escaping.
+        if names.iter().any(|name| {
+            name.bytes()
+                .any(|byte| byte == b'%' || byte.is_ascii_control())
+        }) {
+            return None;
+        }
         let endpoints = (|| {
             let _runtime = self.drain.enter();
             Some([open_pipe(&paths[0]).ok()?, open_pipe(&paths[1]).ok()?])
@@ -191,6 +199,18 @@ impl Collector {
             rings.retain(|(owner, _), _| *owner != execution);
         }
     }
+}
+
+pub(super) fn task_streams(
+    paths: Option<[String; 2]>,
+    on_unavailable: impl FnOnce(),
+) -> [String; 2] {
+    paths.unwrap_or_else(|| {
+        on_unavailable();
+        // Empty stdio selects go-runc's NullIO, which opens /dev/null
+        // read-only. Explicit paths make the shim open its sink for writing.
+        ["/dev/null".into(), "/dev/null".into()]
+    })
 }
 
 fn open_pipe(path: &Path) -> std::io::Result<pipe::Receiver> {
@@ -278,33 +298,81 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
+    #[test]
+    fn unavailable_capture_gives_the_shim_writable_sinks() {
+        use rustix::fs::{open, Mode, OFlags};
+        let reported = std::cell::Cell::new(false);
+        let paths = task_streams(None, || reported.set(true));
+        assert!(reported.get());
+        assert_eq!(paths, ["/dev/null", "/dev/null"]);
+        // Match containerd's open flags for a non-FIFO output destination.
+        let sink = open(&paths[0], OFlags::WRONLY | OFlags::APPEND, Mode::empty()).unwrap();
+        assert_eq!(rustix::io::write(&sink, b"discard").unwrap(), 7);
+    }
+
     #[tokio::test]
     async fn fifo_keeps_draining_after_capture_read_fails() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let directory = tempfile::tempdir().unwrap();
         let paths = ["stdout", "stderr"].map(|name| directory.path().join(name));
         let pipes = paths.each_ref().map(|path| open_pipe(path).unwrap());
-        let mut writers = paths
+        // The shim opens the write end first, then holds an additional read
+        // end. NONBLOCK makes a missing executor reader fail with ENXIO
+        // instead of hanging the test at the writer open.
+        let [mut stdout, mut stderr] = paths.each_ref().map(|path| {
+            let writer = open(path, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()).unwrap();
+            pipe::Sender::from_owned_fd(writer).unwrap()
+        });
+        let _shim_readers = paths
             .each_ref()
-            .map(|path| pipe::OpenOptions::new().open_sender(path).unwrap());
+            .map(|path| open(path, OFlags::RDONLY, Mode::empty()).unwrap());
         let rings = Rings::default();
+        let fault = Arc::new(AtomicBool::new(false));
         let (stop, ending) = oneshot::channel();
-        let handle = tokio::spawn(drain(pipes, rings.clone(), ending, |_, _| {
-            Err(std::io::ErrorKind::Other.into())
+        let handle = tokio::spawn(drain(pipes, rings.clone(), ending, {
+            let fault = fault.clone();
+            move |pipe, buf| {
+                if fault.load(Ordering::Acquire) {
+                    Err(std::io::ErrorKind::Other.into())
+                } else {
+                    pipe.try_read(buf)
+                }
+            }
         }));
-        let bytes = vec![b'x'; 512 * 1024];
-        let [stdout, stderr] = &mut writers;
         tokio::time::timeout(Duration::from_secs(5), async {
+            stdout.write_all(b"stdout before fault").await.unwrap();
+            stderr.write_all(b"stderr before fault").await.unwrap();
+            loop {
+                let ready = rings
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|ring| !ring.snapshot().text.is_empty());
+                if ready {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            fault.store(true, Ordering::Release);
+            let bytes = vec![b'x'; 512 * 1024];
             let (out, err) = tokio::join!(stdout.write_all(&bytes), stderr.write_all(&bytes));
             out.unwrap();
             err.unwrap();
         })
         .await
-        .expect("FIFO stopped draining after the capture fault");
+        .expect("FIFO stopped draining while the shim's writers were open");
         stop.send(()).unwrap();
         handle.await.unwrap();
-        for ring in rings.lock().unwrap().iter() {
+        let rings = rings.lock().unwrap();
+        for (ring, expected) in rings
+            .iter()
+            .zip(["stdout before fault", "stderr before fault"])
+        {
             let tail = ring.snapshot();
-            assert!(tail.truncated && tail.text.is_empty());
+            assert!(tail.truncated);
+            assert_eq!(tail.text, expected);
         }
     }
 

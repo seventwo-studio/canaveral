@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +25,21 @@ static int write_all(int fd, const char *bytes, size_t count) {
     return 1;
 }
 
+/* Task stdio is a pipe or /dev/null. send() only works on sockets. */
+static int write_stdio(int fd, const char *bytes, size_t count) {
+    while (count != 0) {
+        ssize_t written = write(fd, bytes, count);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            if (written < 0) perror("fixture write to task stdio");
+            return 0;
+        }
+        count -= (size_t)written;
+        bytes += written;
+    }
+    return 1;
+}
+
 static void timeout(int fd) {
     const struct timeval limit = { .tv_sec = 1 };
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
@@ -32,7 +48,7 @@ static void timeout(int fd) {
 
 static int serve(void) {
     const char ready[] = "fixture: running output\n";
-    if (!write_all(STDOUT_FILENO, ready, sizeof ready - 1)) return 5;
+    if (!write_stdio(STDOUT_FILENO, ready, sizeof ready - 1)) return 5;
     for (;;) {
         int server = socket(AF_INET, SOCK_STREAM, 0);
         if (server < 0) return 1;
@@ -233,7 +249,7 @@ static int seconds_argument(const char *text, unsigned long *seconds) {
 
 static int fail_with_output(void) {
     const char line[] = "fixture: known container stderr\n";
-    return write_all(STDERR_FILENO, line, sizeof line - 1) ? 42 : 5;
+    return write_stdio(STDERR_FILENO, line, sizeof line - 1) ? 42 : 5;
 }
 
 int main(int argc, char **argv) {

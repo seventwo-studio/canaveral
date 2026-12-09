@@ -177,9 +177,15 @@ impl Runtime {
             Box::new(native),
             config_key,
         )?;
-        let collector = output::Collector::open(path)?;
-        let reader = collector.reader();
-        let _ = output.set(collector);
+        // The journal and engine can run without capture. Leave the collector
+        // unset on setup failure and report the condition for each affected task.
+        let reader = if let Ok(collector) = output::Collector::open(path) {
+            let reader = collector.reader();
+            let _ = output.set(collector);
+            reader
+        } else {
+            OutputReader::default()
+        };
         Ok((runtime, reader))
     }
 }
@@ -1305,14 +1311,12 @@ impl Native {
         if rootfs.is_empty() {
             return Err(Error::EngineUnavailable);
         }
-        let [stdout, stderr] = self
-            .output
-            .get()
-            .and_then(|output| output.open_member(target.execution, member, id))
-            .unwrap_or_else(|| {
-                (self.capture_unavailable)(target.execution);
-                Default::default()
-            });
+        let [stdout, stderr] = output::task_streams(
+            self.output
+                .get()
+                .and_then(|output| output.open_member(target.execution, member, id)),
+            || (self.capture_unavailable)(target.execution),
+        );
         required(
             self.rpc::<w::Empty>(
                 org,
