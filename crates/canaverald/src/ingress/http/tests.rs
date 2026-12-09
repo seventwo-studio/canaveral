@@ -75,6 +75,7 @@ impl Fixture {
                 hostname: NAME.into(),
                 addresses: addresses.to_vec(),
             }],
+            hostname_https: Vec::new(),
             hostname_challenges: vec![HostnameChallengeGrant {
                 listener,
                 attempt_id: Uuid::from_u128(6),

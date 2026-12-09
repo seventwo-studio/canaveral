@@ -220,6 +220,21 @@ pub struct IngressProjection {
     pub hostname_challenges: Vec<HostnameChallengeGrant>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hostname_http: Vec<HostnameHttpGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostname_https: Vec<HostnameHttpsGrant>,
+}
+
+/// Serving authority for one exact hostname. The certificate reference carries
+/// no key material and is matched against the authenticated delivery.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostnameHttpsGrant {
+    pub listener: IngressRetirement,
+    pub hostname: String,
+    pub addresses: Vec<IpAddr>,
+    pub certificate: crate::HostnameCertificate,
+    pub hostname_connections: u16,
+    pub project_connections: u16,
 }
 
 /// Exact name and reserved addresses authorized on the node's shared HTTP port.

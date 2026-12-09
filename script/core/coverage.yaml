@@ -1,6 +1,18 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:ingress-shared-https-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::hostname::order::tests::https_projection_requires_current_certificate_and_splits_the_project_share
+          - canaverald::ingress::https::tests::shared_https_validates_exact_sni_and_rejects_malformed_records
+          - canaverald::ingress::https::tests::shared_https_preread_bounds_time_and_bytes_and_keeps_following_data
+          - canaverald::ingress::https::tests::shared_https_binds_after_delivery_and_hands_off_exact_unmodified_hello
+          - canaverald::ingress::https::tests::shared_https_budgets_are_shared_by_scope_and_release_on_close
+          - canaverald::ingress::https::tests::shared_https_reload_preserves_flows_and_withdrawal_and_fence_close_them
+          - canaverald::ingress::https::tests::shared_https_freshness_stops_accepts_before_lease_closes_live_flows
+  - capabilities:
       - feature:ingress-shared-http-listeners
     checks:
       - job: core/foundation

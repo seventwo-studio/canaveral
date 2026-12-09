@@ -19,7 +19,7 @@ pub(super) fn order(
     }
 }
 
-fn certificate(
+pub(super) fn certificate(
     reader: &impl Reader,
     claim: &HostnameClaim,
 ) -> StorageResult<Option<HostnameCertificate>> {
@@ -853,6 +853,156 @@ mod tests {
             deliver(&tx, &first),
             Err(Failure::Rejected(ErrorCode::NotFound))
         ));
+    }
+
+    #[test]
+    fn https_projection_requires_current_certificate_and_splits_the_project_share() {
+        let (mut tx, claim, [first, second, unrelated], _) = challenge_fixture();
+        let project = claim.route.collection.project().unwrap();
+        let now = 15;
+        let certificate = HostnameCertificate {
+            attempt_id: claim.order_attempt.unwrap(),
+            lifetime: HostnameCertificateLifetime {
+                not_before: now,
+                expires_at: now + 60,
+            },
+        };
+        let route = Record::IngressRoutes(vec![claim.route]);
+        tx.put(RecordKey::ProjectHostnames(project), route.clone())
+            .unwrap();
+        for host in [&first, &second] {
+            tx.put(
+                RecordKey::NodeHostnameRoutes(ingress::actor(host)),
+                route.clone(),
+            )
+            .unwrap();
+        }
+        let first_actor = ingress::actor(&first);
+        tx.put(
+            RecordKey::SharedWebListeners(first.id),
+            Record::SharedWebListeners(
+                first_actor,
+                SharedWebListeners {
+                    addresses: vec!["192.0.2.20".parse().unwrap()],
+                    ports: vec![443],
+                },
+            ),
+        )
+        .unwrap();
+        let issue = |tx: &mut MemoryTransaction, node: &Node, clock| {
+            maintenance::advance(tx, clock).unwrap();
+            let actor = ingress::actor(node);
+            let Ok(plan) = ingress::prepare(
+                tx,
+                Identity::Node(actor),
+                &CommandV2 {
+                    actor: Actor::Internal,
+                    at: 0,
+                    operation: None,
+                    if_match: None,
+                    mutation: Mutation::IssueIngressProjection {
+                        node: actor,
+                        identity_revision: node.cluster.identity.revision,
+                        observations: IngressObservations::Legacy(Vec::new()),
+                        challenge_ack: None,
+                    },
+                },
+            ) else {
+                panic!("could not issue HTTPS projection");
+            };
+            let Applied::IngressProjection(projection) = &plan.outcome else {
+                panic!("missing projection")
+            };
+            let projection = (**projection).clone();
+            apply_plan(tx, plan);
+            projection
+        };
+        assert!(issue(&mut tx, &first, now).hostname_https.is_empty());
+        tx.put(
+            certificate_key(&claim),
+            Record::HostnameCertificate(certificate),
+        )
+        .unwrap();
+
+        tx.put(
+            keys::material_key(&claim),
+            Record::HostnameCertificateMaterial(Box::new(HostnameCertificateMaterial {
+                certificate,
+                chain_pem: "fixture public chain".into(),
+                key: wrapped_key(),
+            })),
+        )
+        .unwrap();
+
+        // Include a node that serves only TCP for this project. The HTTPS
+        // projections must share the same installation-wide allocation.
+        let tcp_route = Object {
+            id: Uuid::from_u128(40),
+            ..claim.route
+        };
+        tx.put(
+            RecordKey::IngressProject(project),
+            Record::IngressRoutes(vec![tcp_route]),
+        )
+        .unwrap();
+        tx.put(
+            RecordKey::IngressClaim(tcp_route),
+            Record::IngressClaim(Box::new(IngressClaim {
+                route: tcp_route,
+                route_generation: 1,
+                generation: 2,
+                port: 9000,
+                withdrawal_reason: None,
+                attachments: vec![IngressAttachment {
+                    node: ingress::actor(&unrelated),
+                    addresses: vec!["192.0.2.22".parse().unwrap()],
+                    assignment_id: Uuid::from_u128(41),
+                    address: "10.0.0.2".parse().unwrap(),
+                    slice_generation: 1,
+                    grant_deadline: None,
+                    withdrawal_requested: false,
+                    withdrawn: false,
+                }],
+            })),
+        )
+        .unwrap();
+
+        let first_projection = issue(&mut tx, &first, now);
+        let second_projection = issue(&mut tx, &second, now);
+        assert!(first_projection.hostname_http.is_empty());
+        assert!(matches!(
+            keys::ingress_certificate(
+                &tx,
+                Identity::Node(first_actor),
+                claim.route,
+                claim.generation,
+                first.cluster.identity.revision,
+            ),
+            Ok(View::HostnameIngressCertificate { .. })
+        ));
+        for (projection, share) in [(first_projection, 342), (second_projection, 341)] {
+            let [grant] = projection.hostname_https.as_slice() else {
+                panic!("expected one HTTPS grant")
+            };
+            assert_eq!(grant.listener.route, claim.route);
+            assert_eq!(grant.certificate, certificate);
+            assert_eq!(grant.hostname_connections, 256);
+            assert_eq!(grant.project_connections, share);
+        }
+        assert!(issue(&mut tx, &unrelated, now).hostname_https.is_empty());
+        tx.put(
+            RecordKey::IngressFence(ingress::actor(&second)),
+            Record::ExecutionRevision(claim.generation),
+        )
+        .unwrap();
+        assert!(issue(&mut tx, &second, now).hostname_https.is_empty());
+        assert_eq!(
+            issue(&mut tx, &first, now).hostname_https[0].project_connections,
+            342
+        );
+        assert!(issue(&mut tx, &first, certificate.lifetime.expires_at)
+            .hostname_https
+            .is_empty());
     }
 
     #[test]

@@ -26,9 +26,13 @@ pub(super) fn index(
     }
 }
 
-fn routes(reader: &impl Reader, plan: &mut Plan, node: NodeActor) -> StorageResult<Vec<Object>> {
+pub(super) fn routes(
+    reader: &impl Reader,
+    plan: &mut Plan,
+    node: NodeActor,
+) -> StorageResult<Vec<Object>> {
     let key = RecordKey::NodeHostnameRoutes(node);
-    match reader.get(&key)? {
+    match plan.get(reader, &key)? {
         Some(Record::IngressRoutes(routes)) => Ok(routes),
         None => {
             // Part B already indexed verified claims for order reconciliation.

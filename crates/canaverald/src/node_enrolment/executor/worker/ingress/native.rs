@@ -482,6 +482,7 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         withdrawals: Vec::new(),
         hostname_challenges: Vec::new(),
         hostname_http: Vec::new(),
+        hostname_https: Vec::new(),
         publications: vec![IngressPublication {
             route,
             generation: 1,

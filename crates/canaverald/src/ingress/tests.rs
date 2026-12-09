@@ -69,6 +69,7 @@ fn fixture(
         withdrawals: Vec::new(),
         hostname_challenges: Vec::new(),
         hostname_http: Vec::new(),
+        hostname_https: Vec::new(),
         preparations: Vec::new(),
         publications: vec![IngressPublication {
             route,
@@ -96,7 +97,7 @@ fn fixture(
 #[test]
 fn ingress_policy_rejects_stale_or_foreign_projection_and_uses_earliest_deadline() {
     let (node, route, clock, horizon, projection) = fixture(9001);
-    let policy = Policy::validated(node, clock.as_ref(), horizon, projection.clone()).unwrap();
+    let policy = Policy::validated(node, clock.as_ref(), horizon, &projection).unwrap();
     let key = StreamKey {
         route,
         generation: 1,
@@ -120,14 +121,14 @@ fn ingress_policy_rejects_stale_or_foreign_projection_and_uses_earliest_deadline
         },
         clock.as_ref(),
         horizon,
-        projection.clone()
+        &projection
     )
     .is_err());
     clock
         .time
         .store(horizon.lease_deadline_nanos, Ordering::Relaxed);
     assert!(!policy.permits(clock.as_ref(), key));
-    assert!(Policy::validated(node, clock.as_ref(), horizon, projection).is_err());
+    assert!(Policy::validated(node, clock.as_ref(), horizon, &projection).is_err());
 }
 
 async fn connect(address: SocketAddr) -> TcpStream {

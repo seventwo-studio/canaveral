@@ -3,6 +3,7 @@ use std::net::IpAddr;
 
 pub(super) mod challenge;
 pub(super) mod http;
+pub(super) mod https;
 mod keys;
 mod order;
 

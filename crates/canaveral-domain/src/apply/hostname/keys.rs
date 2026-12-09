@@ -97,7 +97,7 @@ pub(super) fn ingress_certificate(
         .filter(|claim| claim.generation == generation)
         .ok_or(ErrorCode::NotFound)?;
     if host.cluster.identity.revision != identity_revision
-        || challenge::addresses(reader, &claim, &host)?.is_none()
+        || challenge::addresses_for(reader, &claim, &host, &[443])?.is_none()
         || !claim.nodes.iter().any(|binding| {
             binding.node == actor && binding.grant_deadline.is_some_and(|until| now < until)
         })

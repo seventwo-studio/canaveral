@@ -177,6 +177,7 @@ mod tests {
                 response: response.clone(),
             }],
             hostname_http: Vec::new(),
+            hostname_https: Vec::new(),
         };
         let clock = FakeClock(boot, 0);
         let horizon = Horizon {

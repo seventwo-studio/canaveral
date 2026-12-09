@@ -174,15 +174,52 @@ pub(super) fn issue(
         listeners_remaining -= publication.addresses.len();
         true
     });
+    let hostname_challenges = hostname::challenge::project(
+        reader,
+        &mut plan,
+        &host,
+        clock,
+        grant_deadline,
+        revision,
+        challenge_ack,
+    )?;
+    let hostname_http = hostname::http::project(
+        reader,
+        &mut plan,
+        &host,
+        clock,
+        grant_deadline,
+        &mut withdrawals,
+    )?;
+    let https = hostname::https::project(reader, &mut plan, &host, clock)?;
     let shares = budget::shares(
         reader,
         node,
-        candidates.iter().map(|(project, _, _)| *project),
+        candidates
+            .iter()
+            .map(|(project, _, _)| *project)
+            .chain(https.iter().map(|(project, _)| *project)),
         limits.project_connections,
         clock,
         grant_deadline,
         &mut plan,
     )?;
+    let mut hostname_https = Vec::new();
+    for (project, mut grant) in https {
+        let Some(&share) = shares.get(&project).filter(|share| **share > 0) else {
+            continue;
+        };
+        hostname::https::authorize(
+            reader,
+            &mut plan,
+            grant.listener.route,
+            node,
+            clock,
+            grant_deadline,
+        )?;
+        grant.project_connections = share;
+        hostname_https.push(grant);
+    }
     for (project, mut claim, mut publication) in candidates {
         let Some(&share) = shares.get(&project) else {
             continue;
@@ -219,23 +256,6 @@ pub(super) fn issue(
     }
     publications.sort_unstable_by_key(|publication| publication.route);
     withdrawals.sort_unstable_by_key(|retirement| retirement.route);
-    let hostname_challenges = hostname::challenge::project(
-        reader,
-        &mut plan,
-        &host,
-        clock,
-        grant_deadline,
-        revision,
-        challenge_ack,
-    )?;
-    let hostname_http = hostname::http::project(
-        reader,
-        &mut plan,
-        &host,
-        clock,
-        grant_deadline,
-        &mut withdrawals,
-    )?;
     plan.put(key, Record::ExecutionRevision(revision));
     plan.outcome = Applied::IngressProjection(Box::new(IngressProjection {
         version: INGRESS_PROJECTION_VERSION,
@@ -249,6 +269,7 @@ pub(super) fn issue(
         withdrawals,
         hostname_challenges,
         hostname_http,
+        hostname_https,
     }));
     Ok(plan)
 }

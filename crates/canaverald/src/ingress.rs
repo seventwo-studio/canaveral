@@ -30,8 +30,10 @@ use uuid::Uuid;
 
 mod challenge;
 mod http;
+mod https;
 mod reactor;
 pub use challenge::ChallengeResponder;
+pub use https::{AdmittedSocket, HostnameWorker, HttpsHostnameStatus, HttpsRefusal, HttpsStatus};
 #[cfg(test)]
 mod tests;
 
@@ -191,11 +193,49 @@ impl Engine {
         )
     }
 
+    /// Enable the port 443 front using an authenticated local certificate
+    /// delivery and worker adapter. The ordinary engine leaves HTTPS dormant.
+    pub fn spawn_with_https(
+        node: NodeActor,
+        clock: Arc<dyn Clock>,
+        connector: Arc<dyn Connector>,
+        worker: Box<dyn HostnameWorker>,
+    ) -> io::Result<Self> {
+        Self::spawn_configured(
+            node,
+            clock,
+            connector,
+            Box::new(http::bind),
+            Some((Box::new(https::bind), worker)),
+            #[cfg(test)]
+            false,
+        )
+    }
+
     fn spawn_inner(
         node: NodeActor,
         clock: Arc<dyn Clock>,
         connector: Arc<dyn Connector>,
         http_bind: http::Binder,
+        #[cfg(test)] fail_first_accept: bool,
+    ) -> io::Result<Self> {
+        Self::spawn_configured(
+            node,
+            clock,
+            connector,
+            http_bind,
+            None,
+            #[cfg(test)]
+            fail_first_accept,
+        )
+    }
+
+    fn spawn_configured(
+        node: NodeActor,
+        clock: Arc<dyn Clock>,
+        connector: Arc<dyn Connector>,
+        http_bind: http::Binder,
+        https: Option<https::Configuration>,
         #[cfg(test)] fail_first_accept: bool,
     ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -209,7 +249,7 @@ impl Engine {
                     node,
                     clock,
                     connector,
-                    http_bind,
+                    (http_bind, https),
                     receiver,
                     #[cfg(test)]
                     fail_first_accept,
@@ -290,6 +330,18 @@ impl Engine {
         reply.await.map_err(|_| closed())
     }
 
+    /// Read local HTTPS admission state and refusal counts.
+    pub async fn https_status(&self) -> io::Result<HttpsStatus> {
+        let (result, reply) = oneshot::channel();
+        self.commands
+            .as_ref()
+            .ok_or_else(closed)?
+            .send(Update::HttpsStatus { result })
+            .await
+            .map_err(|_| closed())?;
+        reply.await.map_err(|_| closed())
+    }
+
     /// Withdraw missing routes and exact backend permits before preparing any
     /// new sockets. This call can only remove authority.
     pub async fn restrict(
@@ -324,6 +376,9 @@ impl Drop for Engine {
 }
 
 enum Update {
+    HttpsStatus {
+        result: oneshot::Sender<HttpsStatus>,
+    },
     ChallengeAcknowledgement {
         result: oneshot::Sender<Option<u64>>,
     },
@@ -377,7 +432,7 @@ impl Policy {
         node: NodeActor,
         clock: &dyn Clock,
         horizon: Horizon,
-        projection: IngressProjection,
+        projection: &IngressProjection,
     ) -> io::Result<Self> {
         let (boot, now) = clock.sample().ok_or_else(invalid)?;
         let headroom = projection
@@ -413,7 +468,7 @@ impl Policy {
         let mut publications = BTreeMap::new();
         let mut scopes = BTreeMap::new();
         let mut binds = BTreeSet::new();
-        for publication in projection.publications {
+        for publication in &projection.publications {
             let project = project(publication.route).ok_or_else(invalid)?;
             if publication.generation == 0
                 || publication.source_slice_generation == 0
@@ -436,7 +491,7 @@ impl Policy {
                         || backend.valid_until <= projection.clock
                 })
                 || publications
-                    .insert(publication.route, publication)
+                    .insert(publication.route, publication.clone())
                     .is_some()
             {
                 return Err(invalid());

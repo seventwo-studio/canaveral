@@ -756,6 +756,7 @@ mod tests {
                 withdrawals: Vec::new(),
                 hostname_challenges: Vec::new(),
                 hostname_http: Vec::new(),
+                hostname_https: Vec::new(),
             })),
         };
         assert!(reply.matches(nonce, subject, controller, true));

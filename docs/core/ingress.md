@@ -338,9 +338,50 @@ lease and the grant deadline less the ingress margin.
 HTTP/1 limits headers to 8 KiB and 32 fields, the request line to 2 KiB,
 header reads to two seconds, and a connection to three seconds. Each connection
 serves one request and passes only its headers to the HTTP parser. A node admits up to 64 HTTP
-connections within its shared TCP and HTTP node connection budget. A bounded
-handoff queue holds up to 16 sockets awaiting HTTP admission. TLS serving on
-port 443 is a separate slice.
+connections within the node connection budget. A bounded handoff queue holds
+up to 16 sockets awaiting HTTP admission.
+
+### Shared HTTPS admission
+
+Projection version 2 carries exact hostname grants for port 443 in
+`hostnameHttps`. Each grant lists the reserved addresses, the claim
+generation, the certificate reference and the connection shares. The node
+binds an address while it has a fresh grant and a locally installed certificate
+for at least one of its names. The port 443 front is available through the
+worker adapter. The ordinary daemon leaves it dormant pending the engine and
+certificate delivery integration.
+
+The front reads one TLS handshake record with a payload of at most 16 KiB
+within two seconds. A ClientHello can span TCP reads, and must fit entirely
+within that record. Admission folds ASCII case in the SNI DNS name and
+looks up the exact canonical name on the receiving address. Missing SNI,
+trailing dots, IP literals, unknown names and invalid ClientHellos all close
+silently. A bounded queue holds 16 accepted sockets and at most 64 can be
+reading their ClientHello at once. Pending reads count against the node budget.
+
+Defaults allow 256 admitted connections per hostname on each serving node.
+HTTPS and TCP use the same installation-wide project connection shares and
+HTTPS, TCP and port 80 use the same node budget. The node's local admission
+status tracks whether a hostname is listening on any of its reserved addresses,
+admitted connections, and refusal counts by cause. It reports refusals before hostname attribution
+separately. The status contains no credential material.
+
+The front passes the socket and the original ClientHello bytes to the worker.
+The worker must read those bytes first, enforce an HTTP authority that matches
+the admitted SNI on every request, and dial only the project's authenticated
+attachment permits. It owns no public listener and must keep bounded memory
+and descriptors. A successful certificate reload leaves established
+connections open. When a reload fails, the name pauses new admission and
+keeps its existing connections within their current cutoffs. The hand-off
+stays registered with the front for the whole
+connection so closure releases its budget and the front can shut it down
+independently.
+
+The snapshot cutoff stops new admissions. Existing connections are closed at
+the earliest of the node lease, the grant cutoff and the certificate expiry
+with the ingress safety margin. An explicit withdrawal closes the exact claim
+generation's connections before acknowledgement. Fencing closes all public
+sockets. When the last eligible name for an address leaves, its listener closes.
 
 ### Certificate key custody
 
