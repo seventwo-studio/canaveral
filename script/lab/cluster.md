@@ -1142,6 +1142,44 @@ Times are seconds from the action.
   (unavailable)` at 20:56:57, 20:58:12, 21:00:32, 21:01:02, 21:01:17 and
   21:02:17 UTC, none during the executor stop.
 
+## Ingress native fixture at e646bcf2 (single-machine rehearsal)
+
+The host executor fixture ran in c1 with the ingress case
+`routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse`.
+It is ingress's first native run to reach the traffic checks. The main
+host executor case passed.
+
+| Section | Result |
+| --- | --- |
+| Production preparation, one ingress link, no IPv6 address or route on either side | Pass |
+| Forwarding to a local backend and to a remote backend over the synthetic mesh link | Pass |
+| Exact-port isolation: denied destinations refused | Pass |
+| Cutoffs: new connections refused after the admission cutoff, no payload forwarded after the flow cutoff | Pass |
+| Withdrawal: ports and gates removed, exact port refused, a live stream closed | Pass |
+| Journal recovery: a restarted worker clears the previous worker's row and links | Pass |
+| Fence cleanup | Fail |
+
+The fence cleanup fails at `native.rs:677`: the restarted worker's
+`prepare` for the second, fenced publication returned no ports where one
+was expected. Earlier heads failed sooner: 3558259d at the IPv6 check,
+which expected one `ip -j -6 addr` entry with empty `addr_info` where
+iproute2 6.1 prints `[]` for a link without IPv6, and 7ab446c2 because
+the fixture's journal roots were not private.
+
+## Guest journal size
+
+Control logs every Raft heartbeat at INFO, about ten lines a second, for
+example:
+
+```json
+{"level":"INFO","fields":{"message":"openraft::core::raft_core::RaftCore<_, _, _, _>::handle_api_msg: received RaftMsg::ExternalCommand, cmd: Heartbeat"},"target":"openraft::core::raft_core"}
+```
+
+The target is the `openraft::core::raft_core` module. Within one session
+this filled c1's journal to 1 GB and, with the build output, left too
+little space to link the fixtures. Vacuum the journal on the control
+guest before a build, for example `journalctl --vacuum-size=300M`.
+
 To leave and join again from a clean state, stop the host's units, then
 remove its containerd tasks and containers, the images of the
 organisation's namespace and the namespace itself, before the new
