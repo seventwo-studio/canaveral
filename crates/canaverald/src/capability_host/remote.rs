@@ -27,6 +27,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+pub mod data;
 mod tls;
 pub use super::LocalCapabilityHop;
 pub use tls::NodeCredentials;

@@ -448,6 +448,28 @@ change notifications and every second. Version 1 exchanges no file data.
 The data protocol must use a separate admission pool and transport lane so
 a blocked data writer cannot delay the control connection.
 
+The data framing uses the separate `canaveral-capability-data/1` ALPN.
+A grant on an already authenticated transfer carries an eight-byte
+big-endian offset and a four-byte big-endian byte count. One chunk may
+answer it, using the same header and carrying exactly the stated number
+of payload bytes. The chunk offset must match the grant and its size
+must be nonzero and within credit. The receiver checks the header before
+allocating or reading the payload. EOF, timeout, malformed frames and
+cancellation retire the connection. The transfer's owner supplies the
+confirmed offset for a new connection and issues credit only after
+consuming the preceding chunk.
+
+The default data pool admits 32 streams with a 32 KiB maximum chunk and
+one chunk of credit per stream. The operator can reduce either setting
+through `DataLimits`. The framing allocates at most 32 KiB of payload
+buffer per receiving stream and 1 MiB across the node at the defaults.
+TLS, socket buffers and application buffers are separate. A sender
+borrows its existing chunk and the framing makes no copy. The pool
+rejects an additional stream immediately and uses none of the control
+connection slots. This slice defines and tests framing and credit. The
+subsequent transfer integration binds the data connection to the host
+and guest session and applies accounting to retained transfers.
+
 The host refuses immediately with `job_limit`, `target_limit` or
 `node_limit` after authority verification when the corresponding admission
 limit is full. The defaults are 2 outstanding requests per lease, 4 per
@@ -463,6 +485,8 @@ These limits count outstanding requests. Part 2 must separately bound
 retained host-side transfer sessions. TLS verifies the current CA bundle,
 enrolled public key and node incarnation. The certificate fingerprint and
 issuer recorded at activation under D34 are historical and are not pinned.
+Pinning current issuer or fingerprint would require a durable renewal
+record and is deferred.
 
 The daemon supervisor starts one `LocalCapabilityHop` and passes it to
 both the control router and receiving host service. They share the guest

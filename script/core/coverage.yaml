@@ -2433,3 +2433,12 @@ coverage:
           - canaverald::capability_host::remote::tests::remote_discovery_uses_the_local_session_limit
           - canaverald::capability_host::remote::tests::transient_accept_failures_keep_the_listener_and_compatibility_route_alive
           - canaverald::capability_host::remote::tests::host_checks_the_address_and_latest_fence_incarnation_and_deadline
+  - capabilities:
+      - feature:bulk-data-chunk-credit
+      - feature:bulk-data-control-independent-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::data::tests::each_chunk_uses_fresh_credit_at_the_confirmed_offset
+          - canaverald::capability_host::remote::data::tests::malformed_header_is_refused_before_payload_read
+          - canaverald::capability_host::remote::data::tests::stalled_data_does_not_consume_control_credit_or_slots
