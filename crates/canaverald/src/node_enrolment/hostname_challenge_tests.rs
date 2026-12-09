@@ -214,6 +214,7 @@ async fn hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls()
         Applied::Empty
     );
 
+    let wrapping_file = directory.path().join("hostname-wrapping-key");
     let directory = Directory::Staging;
     let locator = format!("{}/order/1", directory.url().trim_end_matches("/directory"));
     let response = HostnameChallengeResponse::new(
@@ -321,6 +322,134 @@ async fn hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls()
     assert_eq!(validate().await, Ok(()));
     assert_eq!(fake.0.load(Ordering::Relaxed), 1);
 
+    let read_order = async || {
+        let view = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Hostname(HostnameQuery::Order { route }),
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+        let View::HostnameOrder {
+            claim,
+            order: Some(order),
+            ..
+        } = view
+        else {
+            panic!("missing committed order");
+        };
+        (claim, order)
+    };
+    let update_order = async |expected_revision, update| {
+        assert_eq!(
+            command(
+                Actor::Internal,
+                None,
+                Mutation::UpdateHostnameOrder {
+                    route,
+                    generation,
+                    attempt_id,
+                    expected_revision,
+                    update,
+                }
+            )
+            .await,
+            Applied::Empty
+        );
+    };
+    let installation = authority.installation;
+    let wrapping_bytes = zeroize::Zeroizing::new([7; 32]);
+    let wrapping = acme::WrappingKey::from_bytes(&wrapping_bytes);
+    let (claim, order) = read_order().await;
+    update_order(
+        order.revision,
+        wrapping
+            .prepare_finalise(installation, &claim, attempt_id)
+            .unwrap(),
+    )
+    .await;
+    let (claim, order) = read_order().await;
+    let csr = wrapping
+        .certificate_request(installation, &claim, &order)
+        .unwrap();
+    let signer = rcgen::Issuer::new(
+        rcgen::CertificateParams::default(),
+        KeyPair::generate().unwrap(),
+    );
+    let leaf = rcgen::CertificateSigningRequestParams::from_der(&csr.as_der().into())
+        .unwrap()
+        .signed_by(&signer)
+        .unwrap();
+    update_order(order.revision, HostnameOrderUpdate::ConfirmFinalised).await;
+    let (claim, order) = read_order().await;
+    update_order(
+        order.revision,
+        wrapping
+            .store_certificate(installation, &claim, &order, leaf.pem())
+            .unwrap(),
+    )
+    .await;
+
+    let listener = IngressRetirement { route, generation };
+    let fetch_key = async |index: usize| {
+        let (key, leaf) = &nodes[index];
+        let nonce = Uuid::new_v4();
+        let reply = tokio::time::timeout(DEADLINE, async {
+            let mut connection = connect(&[endpoint], &trusted, Some((key, leaf)))
+                .await
+                .unwrap();
+            ingress::exchange(
+                &mut connection,
+                ingress::Request::Certificate { nonce, listener },
+            )
+            .await
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        match reply {
+            Reply::IngressV1 { reply } => {
+                assert!(reply.matches_certificate(nonce, leaf.subject, authority.node, listener));
+                Ok(reply.certificate.unwrap())
+            }
+            Reply::Rejected { code } => Err(code),
+            _ => panic!("unexpected certificate reply"),
+        }
+    };
+    assert!(matches!(
+        fetch_key(0).await,
+        Err(ErrorCode::HostnameWrappingKeyUnavailable)
+    ));
+    private_file::write_durable(&wrapping_file, &wrapping_bytes[..], false).unwrap();
+    let first_key = fetch_key(0).await.unwrap();
+    let second_key = fetch_key(1).await.unwrap();
+    assert_eq!(first_key.certificate.attempt_id, attempt_id);
+    assert_eq!(first_key.chain_pem, leaf.pem());
+    assert_eq!(second_key.chain_pem, first_key.chain_pem);
+    assert!(second_key.private_key.as_slice() == first_key.private_key.as_slice());
+    assert!(KeyPair::try_from(first_key.private_key.as_slice()).is_ok());
+    let status = store
+        .read(Query {
+            actor: owner,
+            at: 0,
+            kind: QueryKind::Hostname(HostnameQuery::Status { route }),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    let View::HostnameStatus(status) = status else {
+        panic!("missing public hostname status");
+    };
+    let status = serde_json::to_string(&status).unwrap();
+    let raw = serde_json::to_string(first_key.private_key.as_slice()).unwrap();
+    let encoded = STANDARD.encode(first_key.private_key.as_slice());
+    assert!(!status.contains(&raw) && !status.contains(&encoded));
+    assert!(matches!(fetch_key(2).await, Err(ErrorCode::NotFound)));
+
     assert_eq!(
         command(
             owner,
@@ -331,6 +460,7 @@ async fn hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls()
         Applied::Empty
     );
     assert!(fetch(0, None).await.hostname_challenges.is_empty());
+    assert!(matches!(fetch_key(0).await, Err(ErrorCode::NotFound)));
     assert_eq!(validate().await, waiting);
     assert_eq!(fake.0.load(Ordering::Relaxed), 1);
     stop.send(()).unwrap();

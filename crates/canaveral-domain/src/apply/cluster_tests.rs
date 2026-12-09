@@ -1641,6 +1641,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::WithdrawHostname { .. }
         | Mutation::AuthorizeHostnameServing { .. }
         | Mutation::ObserveHostnameNode { .. }
+        | Mutation::UpdateHostnameAcmeAccount { .. }
         | Mutation::BeginHostnameOrder { .. }
         | Mutation::UpdateHostnameOrder { .. }
         | Mutation::FinishHostnameOrder { .. }

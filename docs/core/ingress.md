@@ -307,3 +307,42 @@ eligibility stops new grants. Finalisation or failure removes the challenge.
 Part C connects the responder to the port-80 listener. A node must have
 installed the response on every projected address before acknowledging it
 when the listener is enabled.
+
+### Certificate key custody
+
+Before enabling managed certificates, provision one 32-byte random wrapping
+key for the installation. Generate it once in the operator's secret
+provisioning step. With a private destination directory and a fresh path,
+this shell example creates the binary key with mode 0600.
+
+```sh
+(umask 077; set -C; openssl rand 32 > "$key_file")
+```
+
+Install the same file on each control node before promotion, owned by the
+daemon user with mode 0600. The default name in the daemon state directory
+is `hostname-wrapping-key`. Override the path with
+`--acme-wrapping-key-file`, `CANAVERAL_CORE_ACME_WRAPPING_KEY_FILE`, or
+`acme_wrapping_key_file` in the daemon configuration. Back it up separately
+from Raft snapshots and supply it when restoring or replacing a control node.
+Remove the local copy when decommissioning a control node. A missing,
+unreadable or incorrect key causes `hostname_wrapping_key_unavailable` on
+certificate delivery. Recovery uses the backed-up key. Replacing the wrapping
+key requires re-encryption of existing records.
+
+The control leader seals the ACME account key before registering it. Account
+records are scoped to the installation and the production or staging
+directory. Each certificate attempt gets a new leaf key, sealed before CSR
+submission. The authenticated data binds it to the installation, project,
+route, hostname, claim generation and order attempt. The encrypted rows use
+ChaCha20-Poly1305 and are part of the unreleased 34/31 store format.
+Finalisation verifies the issued leaf against the saved key and exact hostname
+before replacing the live certificate record. Renewal failures preserve that
+record through its expiry.
+
+An ingress node fetches the exact route and claim generation over the
+mutually authenticated ingress channel. Control checks the node identity
+revision, advertised membership, serving grant, fencing and certificate
+lifetime before decrypting. The response carries the public chain and private
+key for that recipient only. Part C uses the fetch with its serving projection
+and keeps the key in memory within the local serving grant.

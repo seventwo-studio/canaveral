@@ -3655,3 +3655,96 @@ async fn hostname_records_survive_snapshot_install() {
     .await;
     source.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sealed_hostname_keys_survive_snapshot_without_plaintext() {
+    use canaveral_domain::{
+        AcmeEnvironment, HostnameAcmeAccountUpdate, HostnameCertificate,
+        HostnameCertificateLifetime, HostnameCertificateMaterial, Transaction, WrappedHostnameKey,
+    };
+    use std::io::{Read, Seek};
+
+    // Test vector under an all-4 key with zero nonce and AAD "fixture account".
+    const PLAINTEXT: &[u8] = b"fixture-only PKCS8 sentinel for snapshot checks";
+    let encrypted = WrappedHostnameKey {
+        version: 1,
+        nonce: [0; 12],
+        ciphertext: vec![
+            187, 1, 180, 118, 210, 230, 211, 58, 164, 230, 81, 96, 115, 250, 3, 210, 67, 73, 157,
+            37, 63, 7, 29, 174, 222, 81, 87, 202, 139, 223, 131, 84, 140, 69, 95, 186, 206, 32,
+            176, 230, 79, 196, 183, 40, 108, 48, 135, 98, 153, 8, 4, 112, 178, 161, 173, 74, 229,
+            229, 144, 72, 130, 67, 227,
+        ],
+    };
+    let directory = tempdir().unwrap();
+    let source = create(&directory.path().join("store.db")).await;
+    assert!(matches!(
+        source.propose(initialise(source.identity())).await.unwrap(),
+        Outcome::V1(Applied::Resource(_))
+    ));
+    let account = RecordKey::HostnameAcmeAccount(AcmeEnvironment::Production);
+    assert_eq!(
+        source
+            .propose(command(
+                Actor::Internal,
+                1,
+                None,
+                Mutation::UpdateHostnameAcmeAccount {
+                    environment: AcmeEnvironment::Production,
+                    expected_revision: 0,
+                    update: HostnameAcmeAccountUpdate::Prepare {
+                        key: encrypted.clone()
+                    },
+                }
+            ))
+            .await
+            .unwrap(),
+        Outcome::V1(Applied::Empty)
+    );
+    let route = Object {
+        collection: Collection::Permanent {
+            project: ProjectScope {
+                organisation_id: Uuid::from_u128(2),
+                project_id: Uuid::from_u128(3),
+            },
+            resource_kind: PermanentKind::Route,
+        },
+        id: Uuid::from_u128(4),
+    };
+    let material = RecordKey::HostnameCertificateMaterial(route, 1);
+    source
+        .database
+        .run({
+            let material = material.clone();
+            move |handle| {
+                Rows::new(&handle.connection, None).put(
+                    material,
+                    Record::HostnameCertificateMaterial(Box::new(HostnameCertificateMaterial {
+                        certificate: HostnameCertificate {
+                            attempt_id: Uuid::from_u128(5),
+                            lifetime: HostnameCertificateLifetime {
+                                not_before: AT,
+                                expires_at: AT + 300,
+                            },
+                        },
+                        chain_pem: "fixture public chain".into(),
+                        key: encrypted,
+                    })),
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+    let mut image = snapshot::build(&source.database).await.unwrap();
+    image.snapshot.rewind().unwrap();
+    let mut bytes = Vec::new();
+    image.snapshot.read_to_end(&mut bytes).unwrap();
+    let json = serde_json::to_vec(PLAINTEXT).unwrap();
+    assert!(!bytes
+        .windows(PLAINTEXT.len())
+        .any(|window| window == PLAINTEXT));
+    assert!(!bytes.windows(json.len()).any(|window| window == json));
+    assert_snapshot_restores(&source, [account, material]).await;
+    source.shutdown().await.unwrap();
+}

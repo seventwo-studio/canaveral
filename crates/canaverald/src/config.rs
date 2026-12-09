@@ -63,6 +63,10 @@ pub struct Settings {
     /// ACME directory URL for managed ingress certificates.
     #[arg(long, env = "CANAVERAL_CORE_ACME_DIRECTORY")]
     pub acme_directory: Option<String>,
+    /// Operator-provisioned 32-byte wrapping key for managed certificates.
+    #[arg(long, env = "CANAVERAL_CORE_ACME_WRAPPING_KEY_FILE")]
+    pub acme_wrapping_key_file: Option<PathBuf>,
+
     #[arg(long, env = "CANAVERAL_CORE_REGISTRY_IMPORTS")]
     pub registry_imports: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_ORIGIN")]
@@ -400,6 +404,9 @@ impl Serve {
             None => enrolment_address,
         };
         let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
+        enrolment
+            .set_wrapping_key_file(flags.acme_wrapping_key_file.or(file.acme_wrapping_key_file));
+
         enrolment.bind().await;
         if ordinary_renewal.enabled() && enrolment.bound_address().is_none() {
             return Err(local("ordinary_renewal_requires_enrolment_listener"));

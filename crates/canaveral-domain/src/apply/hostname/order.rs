@@ -77,6 +77,7 @@ pub(super) fn start(plan: &mut Plan, claim: &HostnameClaim, at: Timestamp, id: U
             authority_order: None,
             challenge_deadline: None,
             challenge: None,
+            pending_key: None,
             failure: None,
             retry_at: None,
         },
@@ -86,6 +87,7 @@ pub(super) fn start(plan: &mut Plan, claim: &HostnameClaim, at: Timestamp, id: U
 pub(super) fn retire(plan: &mut Plan, claim: &HostnameClaim) {
     plan.put(key(claim), Record::Pruned);
     plan.put(certificate_key(claim), Record::Pruned);
+    plan.put(keys::material_key(claim), Record::Pruned);
 }
 
 fn current(reader: &impl Reader, claim: &HostnameClaim, id: Uuid) -> Decision<HostnameOrder> {
@@ -106,6 +108,7 @@ fn resolve_failure(
     reason: HostnameOrderFailure,
 ) {
     order.state = HostnameOrderState::Failed;
+    order.pending_key = None;
     order.failure = Some(reason);
     order.retry_at = Some(at.saturating_add(HOSTNAME_ORDER_RETRY_SECONDS));
     claim.order_attempt = None;
@@ -191,25 +194,47 @@ pub(super) fn update(
             }
             order.state = ChallengeAnswered;
         }
-        (ChallengeAnswered, DispatchFinalise) => {
+        (ChallengeAnswered, DispatchFinalise { key }) if key.is_valid() => {
+            order.pending_key = Some(key.clone());
             fresh(claim, at)?;
             claim.ordered_proof_revision = claim.proof_revision;
             order.state = Finalising;
         }
         (Finalising, ConfirmFinalised) => order.state = Finalised,
-        (Finalised, StoreCertificate { lifetime }) if claim.state != HostnameState::Withdrawing => {
+        (
+            Finalised,
+            StoreCertificate {
+                lifetime,
+                chain_pem,
+            },
+        ) if claim.state != HostnameState::Withdrawing => {
             if lifetime.renew_at().is_none()
                 || lifetime.not_before > at
                 || lifetime.expires_at <= at
+                || chain_pem.is_empty()
+                || chain_pem.len() > MAX_HOSTNAME_CHAIN_BYTES
             {
                 return Err(ErrorCode::HostnameOrderTransition.into());
             }
+            let key = order
+                .pending_key
+                .take()
+                .ok_or(ErrorCode::HostnameOrderTransition)?;
+            let certificate = HostnameCertificate {
+                attempt_id: id,
+                lifetime: *lifetime,
+            };
             plan.put(
                 certificate_key(claim),
-                Record::HostnameCertificate(HostnameCertificate {
-                    attempt_id: id,
-                    lifetime: *lifetime,
-                }),
+                Record::HostnameCertificate(certificate),
+            );
+            plan.put(
+                keys::material_key(claim),
+                Record::HostnameCertificateMaterial(Box::new(HostnameCertificateMaterial {
+                    certificate,
+                    chain_pem: chain_pem.clone(),
+                    key,
+                })),
             );
             order.state = CertificateStored;
             claim.order_attempt = None;
@@ -256,7 +281,7 @@ fn can_fail(
     }
 }
 
-fn valid_locator(locator: &str) -> bool {
+pub(super) fn valid_locator(locator: &str) -> bool {
     locator.len() <= 2048
         && locator.strip_prefix("https://").is_some_and(|path| {
             path.split_once('/').is_some_and(|(host, path)| {
@@ -272,6 +297,14 @@ fn valid_locator(locator: &str) -> bool {
 mod tests {
     use super::*;
     use crate::store::MemoryTransaction;
+
+    fn wrapped_key() -> WrappedHostnameKey {
+        WrappedHostnameKey {
+            version: 1,
+            nonce: [1; 12],
+            ciphertext: vec![2; 48],
+        }
+    }
 
     fn fixture() -> (MemoryTransaction, HostnameClaim, Uuid) {
         let project = ProjectScope {
@@ -386,13 +419,34 @@ mod tests {
         );
         claim.verification.as_mut().unwrap().result = HostnameProofResult::TokenMissing;
         assert_eq!(
-            step(&mut tx, &mut claim, 13, 4, DispatchFinalise),
+            step(
+                &mut tx,
+                &mut claim,
+                13,
+                4,
+                DispatchFinalise { key: wrapped_key() }
+            ),
             Err(ErrorCode::HostnameProofStale)
         );
         claim.verification.as_mut().unwrap().result = HostnameProofResult::Matched;
-        assert_eq!(step(&mut tx, &mut claim, 13, 4, DispatchFinalise), Ok(()));
         assert_eq!(
-            step(&mut tx, &mut claim, 13, 5, DispatchFinalise),
+            step(
+                &mut tx,
+                &mut claim,
+                13,
+                4,
+                DispatchFinalise { key: wrapped_key() }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                13,
+                5,
+                DispatchFinalise { key: wrapped_key() }
+            ),
             Err(ErrorCode::HostnameOrderTransition)
         );
         let durable = order(&tx, &claim).unwrap().unwrap();
@@ -407,7 +461,16 @@ mod tests {
             expires_at: 314,
         };
         assert_eq!(
-            step(&mut tx, &mut claim, 14, 6, StoreCertificate { lifetime }),
+            step(
+                &mut tx,
+                &mut claim,
+                14,
+                6,
+                StoreCertificate {
+                    lifetime,
+                    chain_pem: "fixture chain".into()
+                }
+            ),
             Ok(())
         );
         assert!(claim.order_attempt.is_none());
@@ -629,8 +692,65 @@ mod tests {
         assert_eq!(confirm(&mut tx, 13, 5), waiting);
         // Finalisation removes the challenge on every node, including ones
         // that are still refreshing their projections.
-        assert_eq!(step(&mut tx, &mut claim, 13, 5, DispatchFinalise), Ok(()));
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                13,
+                5,
+                DispatchFinalise { key: wrapped_key() }
+            ),
+            Ok(())
+        );
         assert!(project_for(&mut tx, &first, 13, 4, Some(3)).is_empty());
+        assert_eq!(step(&mut tx, &mut claim, 14, 6, ConfirmFinalised), Ok(()));
+        assert_eq!(
+            step(
+                &mut tx,
+                &mut claim,
+                14,
+                7,
+                StoreCertificate {
+                    lifetime: HostnameCertificateLifetime {
+                        not_before: 14,
+                        expires_at: 300
+                    },
+                    chain_pem: "fixture public chain".into(),
+                }
+            ),
+            Ok(())
+        );
+        maintenance::advance(&mut tx, 14).unwrap();
+        let deliver = |tx: &MemoryTransaction, host: &Node| {
+            keys::ingress_certificate(
+                tx,
+                Identity::Node(ingress::actor(host)),
+                claim.route,
+                claim.generation,
+                host.cluster.identity.revision,
+            )
+        };
+        assert!(matches!(
+            deliver(&tx, &first),
+            Ok(View::HostnameIngressCertificate { .. })
+        ));
+        for host in [&second, &unrelated] {
+            assert!(matches!(
+                deliver(&tx, host),
+                Err(Failure::Rejected(ErrorCode::NotFound))
+            ));
+        }
+        let mut withdrawing = super::super::claim(&tx, claim.route).unwrap().unwrap();
+        withdrawing.state = HostnameState::Withdrawing;
+        tx.put(
+            RecordKey::HostnameClaim(claim.route),
+            Record::HostnameClaim(Box::new(withdrawing)),
+        )
+        .unwrap();
+        assert!(matches!(
+            deliver(&tx, &first),
+            Err(Failure::Rejected(ErrorCode::NotFound))
+        ));
     }
 
     #[test]

@@ -125,7 +125,10 @@ impl ConsensusGate for ControlRenewalGate {
     fn requires_leader_proof(&self, command: &Command) -> bool {
         let Command::V2(body) = command;
         admission_command(command)
-            || matches!(body.mutation, Mutation::RemotePlacement { .. })
+            || matches!(
+                body.mutation,
+                Mutation::RemotePlacement { .. } | Mutation::UpdateHostnameAcmeAccount { .. }
+            )
             || matches!(
                 &body.mutation,
                 Mutation::UpdateHostnameOrder { update, .. } if update.is_challenge_gate()

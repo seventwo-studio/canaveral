@@ -4585,7 +4585,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, control_quorum_unavailable, control_leader_required, control_leader_address_unavailable, ephemeral_clock_unavailable, service_clock_unavailable]
+                    enum: [unavailable, control_quorum_unavailable, control_leader_required, control_leader_address_unavailable, ephemeral_clock_unavailable, service_clock_unavailable, hostname_wrapping_key_unavailable]
     JoinMaterialUnavailable:
       description: Store unavailable or no enrolment endpoint is advertised.
       content:
@@ -6109,6 +6109,7 @@ components:
         - ephemeral_quota
         - ephemeral_clock_unavailable
         - service_clock_unavailable
+        - hostname_wrapping_key_unavailable
         - ephemeral_policy_denied
         - ephemeral_unsatisfiable
         - ephemeral_admission_changed

@@ -1134,6 +1134,11 @@ pub(super) async fn contact_ingress(
     };
     let nonce = request.nonce();
     let snapshot = matches!(request, ingress::Request::Snapshot { .. });
+    let certificate_listener = match request {
+        ingress::Request::Certificate { listener, .. } => Some(listener),
+        _ => None,
+    };
+
     let anchor = state.checkpoint.as_ref().ok_or_else(crypto_error)?;
     tokio::time::timeout(canaverald::ingress::MAX_SNAPSHOT_AGE, async {
         let mut stream = connect(
@@ -1151,7 +1156,12 @@ pub(super) async fn contact_ingress(
         match ingress::exchange(&mut stream, request).await? {
             Reply::Rejected { code } => Err(Failure::Api(code)),
             Reply::IngressV1 { reply }
-                if reply.matches(nonce, certificate.subject, serving, snapshot) =>
+                if certificate_listener.map_or_else(
+                    || reply.matches(nonce, certificate.subject, serving, snapshot),
+                    |listener| {
+                        reply.matches_certificate(nonce, certificate.subject, serving, listener)
+                    },
+                ) =>
             {
                 Ok(reply)
             }

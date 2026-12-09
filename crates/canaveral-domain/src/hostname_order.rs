@@ -62,6 +62,8 @@ pub struct HostnameOrder {
     pub challenge_deadline: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge: Option<HostnameOrderChallenge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_key: Option<crate::WrappedHostnameKey>,
     pub failure: Option<HostnameOrderFailure>,
     pub retry_at: Option<Timestamp>,
 }
@@ -85,10 +87,13 @@ pub enum HostnameOrderUpdate {
         authority_order: String,
     },
     ConfirmChallenge,
-    DispatchFinalise,
+    DispatchFinalise {
+        key: crate::WrappedHostnameKey,
+    },
     ConfirmFinalised,
     StoreCertificate {
         lifetime: HostnameCertificateLifetime,
+        chain_pem: String,
     },
     Fail {
         reason: HostnameOrderFailure,

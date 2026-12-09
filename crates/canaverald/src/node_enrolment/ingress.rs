@@ -13,6 +13,10 @@ pub(super) enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         challenge_ack: Option<Version>,
     },
+    Certificate {
+        nonce: Uuid,
+        listener: IngressRetirement,
+    },
     Withdrawn {
         nonce: Uuid,
         withdrawal: IngressRetirement,
@@ -22,7 +26,9 @@ pub(super) enum Request {
 impl Request {
     pub(super) fn nonce(&self) -> Uuid {
         match self {
-            Self::Snapshot { nonce, .. } | Self::Withdrawn { nonce, .. } => *nonce,
+            Self::Snapshot { nonce, .. }
+            | Self::Certificate { nonce, .. }
+            | Self::Withdrawn { nonce, .. } => *nonce,
         }
     }
 }
@@ -34,9 +40,63 @@ pub(super) struct Reply {
     pub recipient: SubjectId,
     pub controller: NodeActor,
     pub projection: Option<Box<IngressProjection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<CertificateDelivery>,
+}
+
+/// The only serializable plaintext key is carried in this mutually
+/// authenticated node reply. Never include it in diagnostic formatting.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct CertificateDelivery {
+    pub listener: IngressRetirement,
+    pub hostname: String,
+    pub certificate: HostnameCertificate,
+    pub chain_pem: String,
+    #[serde(with = "private_der")]
+    pub private_key: zeroize::Zeroizing<Vec<u8>>,
+}
+
+mod private_der {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub(super) fn serialize<S: Serializer>(
+        bytes: &Zeroizing<Vec<u8>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        bytes.as_slice().serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+        let bytes = Zeroizing::new(Vec::<u8>::deserialize(d)?);
+        if bytes.is_empty() || bytes.len() > canaveral_domain::MAX_HOSTNAME_PRIVATE_KEY_BYTES {
+            return Err(serde::de::Error::custom("invalid certificate key length"));
+        }
+        Ok(bytes)
+    }
 }
 
 impl Reply {
+    pub(super) fn matches_certificate(
+        &self,
+        nonce: Uuid,
+        recipient: SubjectId,
+        controller: NodeActor,
+        listener: IngressRetirement,
+    ) -> bool {
+        self.nonce == nonce
+            && self.recipient == recipient
+            && self.controller == controller
+            && self.projection.is_none()
+            && self
+                .certificate
+                .as_ref()
+                .is_some_and(|certificate| certificate.listener == listener)
+    }
+
     pub(super) fn matches(
         &self,
         nonce: Uuid,
@@ -47,6 +107,7 @@ impl Reply {
         self.nonce == nonce
             && self.recipient == recipient
             && self.controller == controller
+            && self.certificate.is_none()
             && self.projection.is_some() == snapshot
             && self.projection.as_ref().is_none_or(|projection| {
                 projection.version == INGRESS_PROJECTION_VERSION
@@ -644,6 +705,7 @@ mod tests {
             nonce,
             recipient: subject,
             controller,
+            certificate: None,
             projection: Some(Box::new(IngressProjection {
                 version: INGRESS_PROJECTION_VERSION,
                 node: subject.actor(),

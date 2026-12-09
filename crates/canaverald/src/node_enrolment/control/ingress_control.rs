@@ -78,6 +78,7 @@ pub(super) async fn reply(
         .iter()
         .find(|host| host.id == node.node_id)
         .ok_or_else(crypto_error)?;
+    let mut certificate = None;
     let projection = match request {
         ingress::Request::Snapshot {
             observations,
@@ -108,6 +109,50 @@ pub(super) async fn reply(
             }
             Some(projection)
         }
+        ingress::Request::Certificate { listener, .. } => {
+            if !store.ephemeral_clock_available().await.unwrap_or(false) {
+                return Err(Failure::Api(ErrorCode::ServiceClockUnavailable));
+            }
+            let view = store
+                .read(Query {
+                    actor: Actor::Node(node),
+                    at: 0,
+                    kind: QueryKind::Hostname(HostnameQuery::IngressCertificate {
+                        route: listener.route,
+                        generation: listener.generation,
+                        identity_revision: host.cluster.identity.revision,
+                    }),
+                })
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+                .map_err(Failure::Api)?
+                .value;
+            let View::HostnameIngressCertificate { hostname, material } = view else {
+                return Err(crypto_error());
+            };
+            let wrapping_key = private_file::hostname_wrapping_key(services.wrapping_key_file)
+                .map_err(Failure::Api)?;
+            let private_key = wrapping_key
+                .open_certificate(
+                    cluster.installation_id,
+                    listener.route,
+                    &hostname,
+                    listener.generation,
+                    &material,
+                )
+                .map_err(|_| Failure::Api(ErrorCode::HostnameWrappingKeyUnavailable))?;
+            if !store.ephemeral_clock_available().await.unwrap_or(false) {
+                return Err(Failure::Api(ErrorCode::ServiceClockUnavailable));
+            }
+            certificate = Some(ingress::CertificateDelivery {
+                listener,
+                hostname,
+                certificate: material.certificate,
+                chain_pem: material.chain_pem,
+                private_key,
+            });
+            None
+        }
         ingress::Request::Withdrawn { withdrawal, .. } => {
             let mutation = Mutation::ConfirmIngressWithdrawal {
                 route: withdrawal.route,
@@ -134,6 +179,7 @@ pub(super) async fn reply(
         recipient: subject,
         controller: services.ca.node,
         projection,
+        certificate,
     })
 }
 

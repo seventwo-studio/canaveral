@@ -530,6 +530,11 @@ pub enum Mutation {
         identity_revision: Option<Version>,
         withdrawn: bool,
     },
+    UpdateHostnameAcmeAccount {
+        environment: crate::AcmeEnvironment,
+        expected_revision: Version,
+        update: crate::HostnameAcmeAccountUpdate,
+    },
     BeginHostnameOrder {
         route: Object,
         generation: Version,
@@ -1150,6 +1155,7 @@ errors! {
     HostnameOrderNotDue => ("hostname_order_not_due", 409, "Hostname certificate order is not due"),
     HostnameOrderTransition => ("hostname_order_transition", 409, "Hostname certificate order cannot apply this transition"),
     HostnameOrderPending => ("hostname_order_pending", 409, "A hostname order attempt is unresolved"),
+    HostnameWrappingKeyUnavailable => ("hostname_wrapping_key_unavailable", 503, "Hostname wrapping key is unavailable"),
     SharedWebListenerRequired => ("shared_web_listener_required", 409, "The node needs a shared HTTPS listener reservation"),
     SharedWebListenerInUse => ("shared_web_listener_in_use", 409, "The shared web listener reservation is in use"),
     IngressClaimStale => ("ingress_claim_stale", 409, "Publication generation changed"),

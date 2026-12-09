@@ -2,6 +2,7 @@ use super::*;
 use std::net::IpAddr;
 
 pub(super) mod challenge;
+mod keys;
 mod order;
 
 const ORDER_WINDOW: u64 = 86_400;
@@ -200,6 +201,17 @@ pub(super) fn read(
             );
             Ok(View::SharedWebListeners(listeners))
         }
+        HostnameQuery::AcmeAccount { environment } => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            Ok(View::HostnameAcmeAccount(
+                keys::account(reader, environment)?.map(Box::new),
+            ))
+        }
+        HostnameQuery::IngressCertificate {
+            route,
+            generation,
+            identity_revision,
+        } => keys::ingress_certificate(reader, identity, route, generation, identity_revision),
         HostnameQuery::Order { route } => {
             check(reader, identity, Action::Internal, Target::Public)?;
             ingress::route_project(route)?;
@@ -267,6 +279,7 @@ pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutatio
         }
         Mutation::RefreshHostnameProof { .. }
         | Mutation::AuthorizeHostnameServing { .. }
+        | Mutation::UpdateHostnameAcmeAccount { .. }
         | Mutation::BeginHostnameOrder { .. }
         | Mutation::UpdateHostnameOrder { .. }
         | Mutation::FinishHostnameOrder { .. }
@@ -799,6 +812,13 @@ pub(super) fn prepare(
 ) -> Decision<Plan> {
     let mut plan = Plan::new(Applied::Empty);
     let (route, generation) = match &command.mutation {
+        Mutation::UpdateHostnameAcmeAccount {
+            environment,
+            expected_revision,
+            update,
+        } => {
+            return keys::update_account(reader, *environment, *expected_revision, update);
+        }
         Mutation::SetHostnameLimits { limits } => {
             if !(1..=MAX_INGRESS_ROUTES_PER_PROJECT).contains(&limits.project_hostnames)
                 || limits.hostname_connections_per_node == 0

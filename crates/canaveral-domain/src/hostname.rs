@@ -210,6 +210,14 @@ pub enum HostnameQuery {
     Order {
         route: Object,
     },
+    AcmeAccount {
+        environment: crate::AcmeEnvironment,
+    },
+    IngressCertificate {
+        route: Object,
+        generation: Version,
+        identity_revision: Version,
+    },
     /// Control-side preflight for an authorized DNS lookup.
     Verification {
         route: Object,

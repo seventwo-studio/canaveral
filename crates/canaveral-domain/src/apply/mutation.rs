@@ -102,6 +102,14 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         ObserveHostnameNode { route, .. } => {
             return permanent::internal_path(route, "hostname-observe")
         }
+        UpdateHostnameAcmeAccount { .. } => {
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            });
+        }
         BeginHostnameOrder { route, .. } => {
             return permanent::internal_path(route, "hostname-begin-order")
         }
@@ -471,6 +479,7 @@ pub(super) fn prepare(
         | Mutation::WithdrawHostname { .. }
         | Mutation::AuthorizeHostnameServing { .. }
         | Mutation::ObserveHostnameNode { .. }
+        | Mutation::UpdateHostnameAcmeAccount { .. }
         | Mutation::BeginHostnameOrder { .. }
         | Mutation::UpdateHostnameOrder { .. }
         | Mutation::FinishHostnameOrder { .. } => hostname::prepare(reader, identity, command),

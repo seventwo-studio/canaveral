@@ -29,7 +29,7 @@ pub(super) fn index(
     Ok(())
 }
 
-fn addresses(
+pub(super) fn addresses(
     reader: &impl Reader,
     claim: &HostnameClaim,
     host: &Node,

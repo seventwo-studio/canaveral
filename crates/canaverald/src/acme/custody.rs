@@ -1,0 +1,443 @@
+use super::*;
+use canaveral_domain::{
+    AcmeEnvironment, Actor, Applied, Command, CommandV2, ErrorCode, HostnameAcmeAccountUpdate,
+    HostnameCertificateLifetime, HostnameCertificateMaterial, HostnameClaim, HostnameOrderUpdate,
+    HostnameQuery, Mutation, Outcome, Query, QueryKind, Store, View, WrappedHostnameKey,
+    MAX_HOSTNAME_CHAIN_BYTES, MAX_HOSTNAME_PRIVATE_KEY_BYTES,
+};
+use canaveral_store::SqliteStore;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use uuid::Uuid;
+
+/// Kept outside the control database and its snapshots.
+pub struct WrappingKey(LessSafeKey);
+
+impl WrappingKey {
+    pub fn from_bytes(bytes: &Zeroizing<[u8; 32]>) -> Self {
+        Self(LessSafeKey::new(
+            UnboundKey::new(&CHACHA20_POLY1305, &bytes[..]).expect("fixed wrapping key length"),
+        ))
+    }
+
+    fn seal(
+        &self,
+        identity: &[u8],
+        plaintext: &[u8],
+    ) -> Result<WrappedHostnameKey, AuthorityError> {
+        if plaintext.is_empty() || plaintext.len() > MAX_HOSTNAME_PRIVATE_KEY_BYTES {
+            return Err(AuthorityError::InvalidPrivateKey);
+        }
+        let mut nonce = [0; 12];
+        getrandom::fill(&mut nonce).map_err(|_| AuthorityError::Unavailable)?;
+        let mut ciphertext = Zeroizing::new(plaintext.to_vec());
+        self.0
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(identity),
+                &mut *ciphertext,
+            )
+            .map_err(|_| AuthorityError::InvalidPrivateKey)?;
+        Ok(WrappedHostnameKey {
+            version: 1,
+            nonce,
+            ciphertext: std::mem::take(&mut *ciphertext),
+        })
+    }
+
+    fn open(
+        &self,
+        identity: &[u8],
+        wrapped: &WrappedHostnameKey,
+    ) -> Result<Zeroizing<Vec<u8>>, AuthorityError> {
+        if !wrapped.is_valid() {
+            return Err(AuthorityError::InvalidPrivateKey);
+        }
+        let mut bytes = Zeroizing::new(wrapped.ciphertext.clone());
+        let length = self
+            .0
+            .open_in_place(
+                Nonce::assume_unique_for_key(wrapped.nonce),
+                Aad::from(identity),
+                &mut bytes,
+            )
+            .map_err(|_| AuthorityError::InvalidPrivateKey)?
+            .len();
+        bytes[length..].zeroize();
+        bytes.truncate(length);
+        Ok(bytes)
+    }
+
+    /// The caller commits this update before using the key to sign the CSR.
+    /// Each attempt generates a distinct leaf key.
+    pub fn prepare_finalise(
+        &self,
+        installation: Uuid,
+        claim: &HostnameClaim,
+        attempt_id: Uuid,
+    ) -> Result<HostnameOrderUpdate, AuthorityError> {
+        let key = rcgen::KeyPair::generate().map_err(|_| AuthorityError::InvalidPrivateKey)?;
+        let pkcs8 = Zeroizing::new(key.serialize_der());
+        Ok(HostnameOrderUpdate::DispatchFinalise {
+            key: self.seal(
+                &certificate_aad(
+                    installation,
+                    claim.route,
+                    &claim.hostname,
+                    claim.generation,
+                    attempt_id,
+                ),
+                &pkcs8,
+            )?,
+        })
+    }
+
+    /// Recover the same leaf key after a restart or uncertain finalisation.
+    pub fn certificate_request(
+        &self,
+        installation: Uuid,
+        claim: &HostnameClaim,
+        order: &canaveral_domain::HostnameOrder,
+    ) -> Result<CertificateRequest, AuthorityError> {
+        let pkcs8 = self.open(
+            &certificate_aad(
+                installation,
+                claim.route,
+                &claim.hostname,
+                claim.generation,
+                order.attempt_id,
+            ),
+            order
+                .pending_key
+                .as_ref()
+                .ok_or(AuthorityError::InvalidPrivateKey)?,
+        )?;
+        let key = rcgen::KeyPair::try_from(pkcs8.as_slice())
+            .map_err(|_| AuthorityError::InvalidPrivateKey)?;
+        CertificateRequest::new(&claim.hostname, &key)
+    }
+
+    /// Check the exact hostname, key and certificate lifetime before committing.
+    pub fn store_certificate(
+        &self,
+        installation: Uuid,
+        claim: &HostnameClaim,
+        order: &canaveral_domain::HostnameOrder,
+        chain_pem: String,
+    ) -> Result<HostnameOrderUpdate, AuthorityError> {
+        let pkcs8 = self.open(
+            &certificate_aad(
+                installation,
+                claim.route,
+                &claim.hostname,
+                claim.generation,
+                order.attempt_id,
+            ),
+            order
+                .pending_key
+                .as_ref()
+                .ok_or(AuthorityError::InvalidPrivateKey)?,
+        )?;
+        let lifetime = certificate_metadata(&chain_pem, &claim.hostname, &pkcs8)?;
+        Ok(HostnameOrderUpdate::StoreCertificate {
+            lifetime,
+            chain_pem,
+        })
+    }
+
+    /// Decryption is called only after the control store authorizes delivery.
+    pub fn open_certificate(
+        &self,
+        installation: Uuid,
+        route: canaveral_domain::Object,
+        hostname: &str,
+        generation: u64,
+        material: &HostnameCertificateMaterial,
+    ) -> Result<Zeroizing<Vec<u8>>, AuthorityError> {
+        let pkcs8 = self.open(
+            &certificate_aad(
+                installation,
+                route,
+                hostname,
+                generation,
+                material.certificate.attempt_id,
+            ),
+            &material.key,
+        )?;
+        if certificate_metadata(&material.chain_pem, hostname, &pkcs8)?
+            != material.certificate.lifetime
+        {
+            return Err(AuthorityError::InvalidCertificate);
+        }
+        Ok(pkcs8)
+    }
+
+    /// Commit the encrypted account key before submitting registration. A lost
+    /// reply is recovered by registering again with that same committed key.
+    pub async fn account(
+        &self,
+        store: &SqliteStore,
+        directory: Directory,
+        terms_accepted: bool,
+    ) -> Result<AcmeAuthority, AuthorityError> {
+        let unavailable = AuthorityError::Unavailable;
+        let environment = match directory {
+            Directory::Production => AcmeEnvironment::Production,
+            Directory::Staging => AcmeEnvironment::Staging,
+        };
+        let leader = store
+            .leader_command_authority()
+            .await
+            .map_err(|_| unavailable)?;
+        let aad = account_aad(store.identity().installation_id, environment);
+        let write = async |expected_revision, update| {
+            let committed = store
+                .propose_leader_command(
+                    leader,
+                    Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        operation: None,
+                        if_match: None,
+                        mutation: Mutation::UpdateHostnameAcmeAccount {
+                            environment,
+                            expected_revision,
+                            update,
+                        },
+                    }),
+                )
+                .await
+                .map_err(|_| unavailable)?;
+            match committed.outcome {
+                Outcome::V1(Applied::Empty) => Ok(()),
+                Outcome::V1(Applied::Rejected(ErrorCode::VersionConflict)) => {
+                    Err(AuthorityError::Uncertain)
+                }
+                _ => Err(unavailable),
+            }
+        };
+        let view = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Hostname(HostnameQuery::AcmeAccount { environment }),
+            })
+            .await
+            .map_err(|_| unavailable)?
+            .map_err(|_| unavailable)?
+            .value;
+        let View::HostnameAcmeAccount(account) = view else {
+            return Err(unavailable);
+        };
+        let (key, revision) = match account {
+            Some(account) => {
+                let key = AccountKey::from_pkcs8(self.open(&aad, &account.key)?)?;
+                if let Some(account_id) = account.account_id {
+                    return AcmeAuthority::restore(directory, &account_id, &key).await;
+                }
+                (key, account.revision)
+            }
+            None if terms_accepted => {
+                let key = AccountKey::generate()?;
+                write(
+                    0,
+                    HostnameAcmeAccountUpdate::Prepare {
+                        key: self.seal(&aad, key.pkcs8())?,
+                    },
+                )
+                .await?;
+                (key, 1)
+            }
+            None => return Err(AuthorityError::TermsNotAccepted),
+        };
+        if store.leader_command_authority().await.ok() != Some(leader) {
+            return Err(unavailable);
+        }
+        let authority = AcmeAuthority::register(directory, &key, terms_accepted).await?;
+        write(
+            revision,
+            HostnameAcmeAccountUpdate::Registered {
+                account_id: authority.account_id().into(),
+            },
+        )
+        .await?;
+        Ok(authority)
+    }
+}
+
+fn certificate_aad(
+    installation: Uuid,
+    route: canaveral_domain::Object,
+    hostname: &str,
+    generation: u64,
+    attempt: Uuid,
+) -> Vec<u8> {
+    serde_json::to_vec(&(
+        "canaveral-hostname-leaf-v1",
+        installation,
+        route,
+        hostname,
+        generation,
+        attempt,
+    ))
+    .expect("record identity")
+}
+
+fn account_aad(installation: Uuid, environment: AcmeEnvironment) -> Vec<u8> {
+    serde_json::to_vec(&("canaveral-acme-account-v1", installation, environment))
+        .expect("record identity")
+}
+
+fn certificate_metadata(
+    chain: &str,
+    hostname: &str,
+    pkcs8: &[u8],
+) -> Result<HostnameCertificateLifetime, AuthorityError> {
+    use x509_parser::{parse_x509_certificate, pem::parse_x509_pem};
+    let invalid = AuthorityError::InvalidCertificate;
+    if chain.len() > MAX_HOSTNAME_CHAIN_BYTES {
+        return Err(invalid);
+    }
+    check_chain(chain, hostname)?;
+    let (_, leaf) = parse_x509_pem(chain.trim_start().as_bytes()).map_err(|_| invalid)?;
+    let (_, cert) = parse_x509_certificate(&leaf.contents).map_err(|_| invalid)?;
+    let key = rcgen::KeyPair::try_from(pkcs8).map_err(|_| AuthorityError::InvalidPrivateKey)?;
+    use rcgen::PublicKeyData as _;
+    if cert.public_key().raw != key.subject_public_key_info() {
+        return Err(invalid);
+    }
+    Ok(HostnameCertificateLifetime {
+        not_before: cert
+            .validity()
+            .not_before
+            .timestamp()
+            .try_into()
+            .map_err(|_| invalid)?,
+        expires_at: cert
+            .validity()
+            .not_after
+            .timestamp()
+            .try_into()
+            .map_err(|_| invalid)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use canaveral_domain::{Collection, HostnameCertificate, Object, PermanentKind, ProjectScope};
+
+    #[test]
+    fn wrapping_binds_the_installation_account_or_exact_certificate_record() {
+        let wrapping = WrappingKey::from_bytes(&Zeroizing::new([2; 32]));
+        let wrong = WrappingKey::from_bytes(&Zeroizing::new([3; 32]));
+        let installation = Uuid::from_u128(1);
+        let scope = ProjectScope {
+            organisation_id: Uuid::from_u128(2),
+            project_id: Uuid::from_u128(3),
+        };
+        let route = Object {
+            id: Uuid::from_u128(4),
+            collection: Collection::Permanent {
+                project: scope,
+                resource_kind: PermanentKind::Route,
+            },
+        };
+        let other_route = Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    project_id: Uuid::from_u128(5),
+                    ..scope
+                },
+                resource_kind: PermanentKind::Route,
+            },
+            ..route
+        };
+        let attempt = Uuid::from_u128(6);
+        let host = "app.example.com";
+        let leaf = rcgen::KeyPair::generate().unwrap();
+        let private = Zeroizing::new(leaf.serialize_der());
+        let aad = certificate_aad(installation, route, host, 1, attempt);
+        let key = wrapping.seal(&aad, &private).unwrap();
+        let chain = rcgen::CertificateParams::new(vec![host.into()])
+            .unwrap()
+            .self_signed(&leaf)
+            .unwrap()
+            .pem();
+        let unmatched = Zeroizing::new(rcgen::KeyPair::generate().unwrap().serialize_der());
+        assert_eq!(
+            certificate_metadata(&chain, host, &unmatched),
+            Err(AuthorityError::InvalidCertificate)
+        );
+        let lifetime = certificate_metadata(&chain, host, &private).unwrap();
+        let material = HostnameCertificateMaterial {
+            certificate: HostnameCertificate {
+                lifetime,
+                attempt_id: attempt,
+            },
+            key,
+            chain_pem: chain,
+        };
+        let opened = wrapping
+            .open_certificate(installation, route, host, 1, &material)
+            .unwrap();
+        assert!(opened.as_slice() == private.as_slice());
+        for (wrapping, installation, route, host, generation) in [
+            (&wrapping, installation, other_route, host, 1),
+            (&wrapping, installation, route, "other.example.com", 1),
+            (&wrapping, installation, route, host, 2),
+            (&wrapping, Uuid::from_u128(8), route, host, 1),
+            (&wrong, installation, route, host, 1),
+        ] {
+            assert!(matches!(
+                wrapping.open_certificate(installation, route, host, generation, &material),
+                Err(AuthorityError::InvalidPrivateKey)
+            ));
+        }
+        let mut moved = material.clone();
+        moved.certificate.attempt_id = Uuid::from_u128(7);
+        assert!(matches!(
+            wrapping.open_certificate(installation, route, host, 1, &moved),
+            Err(AuthorityError::InvalidPrivateKey)
+        ));
+        let mut tampered = material.clone();
+        tampered.key.ciphertext[0] ^= 1;
+        assert!(matches!(
+            wrapping.open_certificate(installation, route, host, 1, &tampered),
+            Err(AuthorityError::InvalidPrivateKey)
+        ));
+
+        let account_key = AccountKey::generate().unwrap();
+        let account_id = account_aad(installation, AcmeEnvironment::Production);
+        let account_wrapped = wrapping.seal(&account_id, account_key.pkcs8()).unwrap();
+        assert!(wrapping.open(&account_id, &account_wrapped).is_ok());
+        assert!(matches!(
+            wrapping.open(
+                &account_aad(installation, AcmeEnvironment::Staging),
+                &account_wrapped
+            ),
+            Err(AuthorityError::InvalidPrivateKey)
+        ));
+        assert!(matches!(
+            wrapping.open(&aad, &account_wrapped),
+            Err(AuthorityError::InvalidPrivateKey)
+        ));
+        let output = [
+            format!("{material:?}"),
+            serde_json::to_string(&canaveral_domain::Record::HostnameCertificateMaterial(
+                Box::new(material),
+            ))
+            .unwrap(),
+            format!("{account_wrapped:?}"),
+            serde_json::to_string(&account_wrapped).unwrap(),
+        ];
+        for secret in [private.as_slice(), account_key.pkcs8()] {
+            let array = serde_json::to_string(secret).unwrap();
+            let base64 = STANDARD.encode(secret);
+            let debug = format!("{secret:?}");
+            assert!(output.iter().all(|text| !text.contains(&array)
+                && !text.contains(&base64)
+                && !text.contains(&debug)));
+        }
+    }
+}

@@ -250,6 +250,11 @@ pub enum View {
         order: Option<Box<crate::HostnameOrder>>,
         certificate: Option<crate::HostnameCertificate>,
     },
+    HostnameAcmeAccount(Option<Box<crate::HostnameAcmeAccount>>),
+    HostnameIngressCertificate {
+        hostname: String,
+        material: Box<crate::HostnameCertificateMaterial>,
+    },
     HostnameChallenge {
         status: Box<crate::HostnameStatus>,
         cooling_down: bool,

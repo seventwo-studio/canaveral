@@ -13,6 +13,8 @@ use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 mod challenge_control;
+mod custody;
+pub use custody::WrappingKey;
 mod transport;
 pub use challenge_control::validate_published_challenge;
 
@@ -67,6 +69,7 @@ pub enum AuthorityError {
     DirectoryDenied,
     TermsNotAccepted,
     InvalidAccountKey,
+    InvalidPrivateKey,
     InvalidLocator,
     InvalidHostname,
     InvalidAuthorization,
@@ -87,6 +90,7 @@ impl fmt::Display for AuthorityError {
             Self::DirectoryDenied => "ACME directory is outside the configured trust policy",
             Self::TermsNotAccepted => "ACME terms must be accepted before registration",
             Self::InvalidAccountKey => "ACME account key is invalid",
+            Self::InvalidPrivateKey => "ACME certificate key is invalid",
             Self::InvalidLocator => "ACME resource URL is invalid",
             Self::InvalidHostname => "ACME requires an exact canonical hostname",
             Self::InvalidAuthorization => "ACME authorization does not cover the exact hostname",

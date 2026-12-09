@@ -134,7 +134,32 @@ fn samples() -> Golden {
     };
     let session = Actor::Session(verifier);
     let listener_address = "192.0.2.1".parse().unwrap();
+    let wrapped_key = WrappedHostnameKey {
+        version: 1,
+        nonce: [1; 12],
+        ciphertext: vec![5; 48],
+    };
     let mutations = [
+        (
+            Actor::Internal,
+            Mutation::UpdateHostnameAcmeAccount {
+                environment: AcmeEnvironment::Staging,
+                expected_revision: 0,
+                update: HostnameAcmeAccountUpdate::Prepare {
+                    key: wrapped_key.clone(),
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::UpdateHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+                expected_revision: 5,
+                update: HostnameOrderUpdate::DispatchFinalise { key: wrapped_key },
+            },
+        ),
         (
             Actor::Internal,
             Mutation::UpdateHostnameOrder {

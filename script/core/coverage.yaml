@@ -1,6 +1,20 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:ingress-certificate-key-custody
+      - command:UpdateHostnameAcmeAccount
+      - error:hostname_wrapping_key_unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::acme::custody::tests::wrapping_binds_the_installation_account_or_exact_certificate_record
+          - canaveral_domain::apply::hostname::keys::tests::account_registration_preserves_the_committed_key_across_retries
+          - command_roundtrip::command_roundtrip
+          - canaverald-bin::private_file::tests::hostname_wrapping_key_refuses_absent_truncated_and_exposed_files
+          - canaveral_domain::apply::hostname::order::tests::challenge_requires_current_acknowledgements_from_every_advertised_node
+          - canaveral_store::tests::sealed_hostname_keys_survive_snapshot_without_plaintext
+          - canaverald-bin::node_enrolment::control::renewal_tests::hostname_challenge_tests::hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls
+  - capabilities:
       - feature:ingress-http01-challenge-projection
     checks:
       - job: core/foundation
