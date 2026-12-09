@@ -239,18 +239,22 @@ fresh matching verification.
 
 When serving authority has been granted, the old project keeps the name until
 each node proves withdrawal for the exact claim and node incarnation, or
-control confirms fencing and the last grant expires. An unresolved certificate
-order also keeps the claim held. A claim that never received a serving grant
-and has no unresolved order can release in the withdrawal commit. A different
-project must complete a fresh DNS lookup after release to acquire the name.
+control confirms fencing and the last grant expires. The leader cancels any
+outstanding certificate attempt, including an unknown creation, to allow
+release. A claim with neither a serving grant nor an outstanding order can
+release in the withdrawal commit. A different project must complete a fresh
+DNS lookup after release to acquire the name.
 
 ### Certificate order lifecycle
 
 A certificate attempt consumes a new matching DNS proof and one slot in each
-rolling-day order budget. The control leader records intent before creating
-or finalising an authority order. An interrupted creation stays held until its
-outcome is known. A finalisation with a lost reply is resumed by reading the
-known order at the certificate authority.
+rolling-day order budget. Renewals share these budgets with new orders. The
+control leader records intent before creating or finalising an authority order.
+If a creation has no recorded URL after five committed minutes, the leader
+rechecks the TXT proof and repeats new-order for the same attempt without
+spending another budget slot. This can recover the authority's pending order
+for that account and hostname. A finalisation with a lost reply is resumed by
+reading the known order at the certificate authority.
 
 The order progresses from fresh proof to challenge publication,
 acknowledgement, finalisation and certificate storage. The challenge must be
@@ -275,8 +279,7 @@ acceptance of the authority's terms before account registration. It
 restricts network requests to the configured authority and accepts only
 an exact-name HTTP-01 authorization. If a finalisation response is lost,
 recover the known order and read its status before deciding whether to
-send the CSR again. An unknown new-order outcome stays held for
-reconciliation. The configuration and adapter alone initiate no orders.
+send the CSR again. The configuration and adapter alone initiate no orders.
 
 ### HTTP-01 projection and acknowledgement
 
@@ -359,11 +362,10 @@ on each advertised address must be available to the certificate authority.
 The worker scans verified claims, rechecks their TXT proof before sending a
 new order or a CSR, and records the authority URL and encrypted leaf key
 before progressing. The successor reads the stored order before retrying
-finalisation. A lost creation reply with no recorded URL stays held as
-`creation_uncertain`. A known URL can be recorded by the former leader
-against the exact attempt and revision while it remains authorized to propose.
-A creation with no recorded URL shows the uncertainty after 60 committed
-seconds from the attempt start.
+finalisation. A creation with no recorded URL shows `creation_uncertain`
+after 60 committed seconds from the attempt start. A known URL can be recorded
+by the former leader against the exact attempt and revision while it remains
+authorized to propose.
 
 The hostname GET and `ingress project hostname status` include a
 `certificate` object with state, expiry, last attempt time and any named

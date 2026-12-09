@@ -434,6 +434,21 @@ impl Fixture {
         status.certificate
     }
 
+    async fn order(&self) -> (Box<HostnameClaim>, Option<Box<HostnameOrder>>) {
+        let View::HostnameOrder { claim, order, .. } = self
+            .scheduler()
+            .await
+            .read(QueryKind::Hostname(HostnameQuery::Order {
+                route: self.route,
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!("missing hostname order view")
+        };
+        (claim, order)
+    }
+
     async fn tick(&self, authority: &Authority) -> Result<(), AuthorityError> {
         let scheduler = self.scheduler().await;
         let View::HostnameOrderWork { routes, .. } = scheduler
@@ -602,7 +617,9 @@ async fn leader_resumes_known_orders_and_reconciles_a_lost_finalise_reply() {
 }
 
 #[tokio::test]
-async fn worker_rechecks_dns_and_holds_an_unknown_order_on_restart() {
+async fn worker_rechecks_dns_and_reconciles_an_unknown_order_after_restart() {
+    use canaveral_domain::HOSTNAME_ORDER_RETRY_SECONDS as RETRY;
+
     let fixture = Fixture::start().await;
     let authority = Authority::default();
     let proof = std::mem::take(&mut *fixture.dns.0.lock().unwrap());
@@ -613,13 +630,14 @@ async fn worker_rechecks_dns_and_holds_an_unknown_order_on_restart() {
     );
     assert_eq!(authority.0.lock().unwrap().creates, 0);
     *fixture.dns.0.lock().unwrap() = proof;
-    fixture.advance_to(AT + 300).await;
+    fixture.advance_to(AT + RETRY).await;
     authority.0.lock().unwrap().lose_creation_reply = true;
     fixture.tick(&authority).await.unwrap();
     assert_eq!(
         fixture.tick(&authority).await,
         Err(AuthorityError::Uncertain)
     );
+    let original = fixture.order().await.1.unwrap();
     let fixture = fixture.restart().await;
     fixture.tick(&authority).await.unwrap();
     assert_eq!(authority.0.lock().unwrap().creates, 1);
@@ -627,10 +645,83 @@ async fn worker_rechecks_dns_and_holds_an_unknown_order_on_restart() {
         fixture.status().await.state,
         HostnameCertificateState::Issuing
     );
-    fixture.advance_to(AT + 360).await;
+    fixture.advance_to(AT + 2 * RETRY - 1).await;
+    fixture.tick(&authority).await.unwrap();
     assert_eq!(
         fixture.status().await.failure_reason,
         Some(Failure::CreationUncertain)
     );
+    assert_eq!(authority.0.lock().unwrap().creates, 1);
+    assert_eq!(*fixture.order().await.1.unwrap(), *original);
+
+    fixture.advance_to(AT + 2 * RETRY).await;
+    assert_eq!(
+        fixture.tick(&authority).await,
+        Err(AuthorityError::Uncertain)
+    );
+    let retried = fixture.order().await.1.unwrap();
+    assert_eq!(retried.attempt_id, original.attempt_id);
+    assert_eq!(retried.revision, original.revision + 1);
+    assert_eq!(retried.retry_at, Some(AT + 3 * RETRY));
+    authority.0.lock().unwrap().lose_creation_reply = false;
+    fixture.tick(&authority).await.unwrap();
+    assert_eq!(authority.0.lock().unwrap().creates, 2);
+
+    fixture.advance_to(AT + 3 * RETRY).await;
+    let proof = std::mem::take(&mut *fixture.dns.0.lock().unwrap());
+    fixture.tick(&authority).await.unwrap();
+    assert_eq!(authority.0.lock().unwrap().creates, 2);
+    assert_eq!(*fixture.order().await.1.unwrap(), *retried);
+    *fixture.dns.0.lock().unwrap() = proof;
+    fixture
+        .advance_to(AT + 3 * RETRY + canaveral_domain::HOSTNAME_FAILED_PROOF_INTERVAL)
+        .await;
+    fixture.tick(&authority).await.unwrap();
+    assert_eq!(authority.0.lock().unwrap().creates, 3);
+    let reconciled = fixture.order().await.1.unwrap();
+    assert_eq!(reconciled.attempt_id, original.attempt_id);
+    assert_eq!(reconciled.started_at, original.started_at);
+    assert_eq!(reconciled.retry_at, None);
+    assert!(reconciled.authority_order.is_some());
+    fixture.tick(&authority).await.unwrap();
+    assert_eq!(
+        fixture.order().await.1.unwrap().state,
+        State::ChallengePublished
+    );
+    fixture.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_releases_a_withdrawing_claim_during_unknown_creation_hold() {
+    let fixture = Fixture::start().await;
+    let authority = Authority::default();
+    authority.0.lock().unwrap().lose_creation_reply = true;
+    fixture.tick(&authority).await.unwrap();
+    assert_eq!(
+        fixture.tick(&authority).await,
+        Err(AuthorityError::Uncertain)
+    );
+    let before = fixture.order().await.1.unwrap();
+    assert_eq!(before.state, State::Creating);
+    assert!(before.authority_order.is_none());
+    assert_eq!(
+        write(
+            &fixture.store,
+            fixture.owner,
+            Some(fixture.generation),
+            Mutation::WithdrawHostname {
+                route: fixture.route
+            },
+        )
+        .await,
+        Applied::Empty
+    );
+    assert_eq!(fixture.order().await.0.state, HostnameState::Withdrawing);
+    fixture.tick(&authority).await.unwrap();
+    let (claim, order) = fixture.order().await;
+    assert_eq!(claim.state, HostnameState::Released);
+    assert!(claim.order_attempt.is_none());
+    assert!(order.is_none());
+    assert_eq!(authority.0.lock().unwrap().creates, 1);
     fixture.store.shutdown().await.unwrap();
 }

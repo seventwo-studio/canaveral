@@ -992,7 +992,11 @@ fn order_work(reader: &impl Reader, after: Option<Uuid>) -> Decision<View> {
         if let Some(active) = claim.order_attempt {
             let order = order::order(reader, &claim)?.ok_or(StoreError::Corrupt)?;
             if order.attempt_id == active
-                && !(order.state == HostnameOrderState::Creating && order.authority_order.is_none())
+                && (claim.state == HostnameState::Withdrawing
+                    || order.state != HostnameOrderState::Creating
+                    || order.authority_order.is_some()
+                    || (order::creation_retry_due(&order, at)
+                        && !failed_proof_cooling_down(&claim, at)))
             {
                 routes.push(route);
             }

@@ -261,10 +261,6 @@ impl Scheduler<'_> {
             }
             return Ok(None);
         };
-        if order.state == State::Creating && order.authority_order.is_none() {
-            // A new-order POST without a committed locator is uncertain.
-            return Ok(None);
-        }
         if claim.state == HostnameState::Withdrawing {
             self.update(
                 &claim,
@@ -305,7 +301,9 @@ impl Scheduler<'_> {
         authority: &impl OrderAuthority,
     ) -> Result<(), AuthorityError> {
         self.check_leader().await?;
-        if order.state == State::ProofFresh {
+        if order.state == State::ProofFresh
+            || (order.state == State::Creating && order.authority_order.is_none())
+        {
             return self.create(claim, order, authority).await;
         }
         if order.state == State::ChallengePublished {
@@ -417,7 +415,13 @@ impl Scheduler<'_> {
         order: &HostnameOrder,
         authority: &impl OrderAuthority,
     ) -> Result<(), AuthorityError> {
-        if !self.proof_for(claim, order).await? {
+        let proof_matches = if order.state == State::Creating {
+            // Keep the unresolved attempt if the fresh proof check fails.
+            self.refresh_proof(claim).await?
+        } else {
+            self.proof_for(claim, order).await?
+        };
+        if !proof_matches {
             return Ok(());
         }
         self.update(claim, order, Update::DispatchCreate).await?;

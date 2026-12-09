@@ -97,6 +97,16 @@ pub(super) fn is_due(
     Ok(at >= certificate.lifetime.renew_at().ok_or(StoreError::Corrupt)?)
 }
 
+pub(super) fn creation_retry_due(order: &HostnameOrder, at: Timestamp) -> bool {
+    // Older Creating records predate the dispatch deadline.
+    let retry_at = order.retry_at.unwrap_or_else(|| {
+        order
+            .started_at
+            .saturating_add(HOSTNAME_ORDER_RETRY_SECONDS)
+    });
+    order.state == HostnameOrderState::Creating && order.authority_order.is_none() && at >= retry_at
+}
+
 pub(super) fn require_due(
     reader: &impl Reader,
     claim: &HostnameClaim,
@@ -198,16 +208,23 @@ pub(super) fn update(
     let mut order = current(reader, claim, id)?;
     mutation::expect_version(order.revision, Some(expected_revision))?;
     match (order.state, update) {
-        (ProofFresh, DispatchCreate) => {
+        (ProofFresh | Creating, DispatchCreate)
+            if order.state == ProofFresh || creation_retry_due(&order, at) =>
+        {
             fresh(claim, at)?;
+            if order.state == Creating && claim.ordered_proof_revision >= claim.proof_revision {
+                return Err(ErrorCode::HostnameProofStale.into());
+            }
             claim.ordered_proof_revision = claim.proof_revision;
             order.state = Creating;
+            order.retry_at = Some(at.saturating_add(HOSTNAME_ORDER_RETRY_SECONDS));
         }
         (Creating, RecordAuthorityOrder { authority_order }) => {
             if !valid_locator(authority_order) || order.authority_order.is_some() {
                 return Err(ErrorCode::HostnameOrderTransition.into());
             }
             order.authority_order = Some(authority_order.clone());
+            order.retry_at = None;
         }
         (
             Creating,
@@ -328,7 +345,6 @@ fn can_fail(
         (ProofFresh | ChallengeAnswered | Finalising, ProofRecheckFailed) => claim
             .verification
             .is_some_and(|proof| proof.result != HostnameProofResult::Matched),
-        (Creating, Cancelled) if order.authority_order.is_none() => false,
         (
             ProofFresh | Creating | ChallengePublished | ChallengeAnswered | Finalising | Finalised,
             Cancelled,
