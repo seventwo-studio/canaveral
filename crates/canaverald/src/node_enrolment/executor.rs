@@ -4,6 +4,8 @@ use canaveral_supervisor::{BootClock, Instant};
 #[cfg(any(target_os = "linux", test))]
 use canaverald::control_renewal::roster_from_verified_checkpoint;
 use std::path::PathBuf;
+
+pub(super) const ACTIVE_EXECUTIONS: usize = 8;
 #[cfg(any(target_os = "linux", test))]
 use std::{future::Future, pin::Pin};
 
