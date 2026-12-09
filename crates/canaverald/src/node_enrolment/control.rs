@@ -845,12 +845,45 @@ struct Admission {
 }
 
 /// Control answered a host's report or mesh plan fetch `Unavailable`. The
-/// cause is read from the store's state at that moment; it is diagnostic only.
+/// cause is the local reason control failed with, or else read from the
+/// store's state at that moment; it is diagnostic only.
 const STORE_UNAVAILABLE: &str = "control_store_unavailable";
 /// Report requests, for `STORE_UNAVAILABLE`.
 const REPORT: &str = "report";
 /// Mesh plan fetches, for `STORE_UNAVAILABLE`.
 const MESH_PLAN: &str = "mesh_plan";
+/// This control node's own mesh worker, which builds its plan from the
+/// store in process rather than over the control port.
+const LOCAL_MESH_PLAN: &str = "local_mesh_plan";
+/// The store applied another entry between the snapshot a mesh plan was
+/// built from and the read of the node's project slices, so the plan no
+/// longer matches and the fetch is answered `Unavailable`.
+const MESH_POSITION_MOVED: &str = "mesh_plan_position_moved";
+
+/// The precise local reason behind a failure answered `Unavailable`.
+fn local_cause(failure: &Failure) -> Option<&'static str> {
+    match failure {
+        Failure::Local(reason) => Some(reason),
+        _ => None,
+    }
+}
+
+/// The cause to name for an in-process mesh plan fetch: the local reason,
+/// or the store's for `Unavailable`; `None` for any other answer.
+async fn local_mesh_cause<T>(
+    store: &SqliteStore,
+    replicated: bool,
+    result: &Result<T, Failure>,
+) -> Option<&'static str> {
+    match result {
+        Ok(_) => None,
+        Err(Failure::Api(ErrorCode::Unavailable)) => {
+            Some(store_unavailable_cause(store, replicated).await)
+        }
+        Err(Failure::Api(_)) => None,
+        Err(failure) => Some(local_cause(failure).unwrap_or("unclassified")),
+    }
+}
 
 /// Names a store cause once per change for each request kind; any other
 /// answer to that kind ends the stretch.
@@ -896,14 +929,22 @@ async fn store_unavailable_cause(store: &SqliteStore, replicated: bool) -> &'sta
     cause.name()
 }
 
-async fn note_store_answer(services: Services<'_>, request: &'static str, reply: &Reply) {
+async fn note_store_answer(
+    services: Services<'_>,
+    request: &'static str,
+    reply: &Reply,
+    named: Option<&'static str>,
+) {
     let cause = if matches!(
         reply,
         Reply::Rejected {
             code: ErrorCode::Unavailable
         }
     ) {
-        Some(store_unavailable_cause(services.store, services.replicated).await)
+        Some(match named {
+            Some(cause) => cause,
+            None => store_unavailable_cause(services.store, services.replicated).await,
+        })
     } else {
         None
     };
@@ -1176,37 +1217,49 @@ async fn connection(
         } else {
             placement::REPLY_BYTES
         };
-        let reply = match peer {
+        let (reply, named) = match peer {
             Some(chain) => match placement_reply(&mut stream, services, &chain, request).await {
-                Ok(reply) => Reply::PlacementV1 { reply },
-                Err(Failure::Api(code)) => Reply::Rejected { code },
-                Err(_) => Reply::Rejected {
-                    code: ErrorCode::Unavailable,
+                Ok(reply) => (Reply::PlacementV1 { reply }, None),
+                Err(Failure::Api(code)) => (Reply::Rejected { code }, None),
+                Err(failure) => (
+                    Reply::Rejected {
+                        code: ErrorCode::Unavailable,
+                    },
+                    local_cause(&failure),
+                ),
+            },
+            None => (
+                Reply::Rejected {
+                    code: ErrorCode::InvalidCredentials,
                 },
-            },
-            None => Reply::Rejected {
-                code: ErrorCode::InvalidCredentials,
-            },
+                None,
+            ),
         };
         if report {
-            note_store_answer(services, REPORT, &reply).await;
+            note_store_answer(services, REPORT, &reply, named).await;
         }
         return write_frame(&mut stream, &reply, reply_limit).await;
     }
     if let Request::MeshV1 { request } = request {
-        let reply = match peer {
+        let (reply, named) = match peer {
             Some(chain) => match mesh_reply(services, &chain, &request).await {
-                Ok(plan) => Reply::MeshV1 { plan },
-                Err(Failure::Api(code)) => Reply::Rejected { code },
-                Err(_) => Reply::Rejected {
-                    code: ErrorCode::Unavailable,
+                Ok(plan) => (Reply::MeshV1 { plan }, None),
+                Err(Failure::Api(code)) => (Reply::Rejected { code }, None),
+                Err(failure) => (
+                    Reply::Rejected {
+                        code: ErrorCode::Unavailable,
+                    },
+                    local_cause(&failure),
+                ),
+            },
+            None => (
+                Reply::Rejected {
+                    code: ErrorCode::InvalidCredentials,
                 },
-            },
-            None => Reply::Rejected {
-                code: ErrorCode::InvalidCredentials,
-            },
+                None,
+            ),
         };
-        note_store_answer(services, MESH_PLAN, &reply).await;
+        note_store_answer(services, MESH_PLAN, &reply, named).await;
         return write_frame(&mut stream, &reply, mesh::REPLY_BYTES).await;
     }
     if let Request::Checkpoint { anchor } = request {
@@ -1821,13 +1874,23 @@ async fn add_mesh_prefixes(
     plan: &mut mesh::Plan,
 ) -> Result<(), Failure> {
     if replicated {
-        let slices = store
-            .mesh_project_slices(cluster.mesh_revision, subject.actor())
-            .await
-            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+        let slices = slices_at_plan_position(
+            store
+                .mesh_project_slices(cluster.mesh_revision, subject.actor())
+                .await,
+        )?;
         plan.add_project_networks(slices)?;
     }
     Ok(())
+}
+
+/// The slices read at the plan's applied position. A position the store
+/// has moved past is still answered `Unavailable`, under its own cause.
+fn slices_at_plan_position(
+    read: Result<Option<Vec<canaveral_domain::ProjectNetworkSlice>>, canaveral_domain::StoreError>,
+) -> Result<Vec<canaveral_domain::ProjectNetworkSlice>, Failure> {
+    read.map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+        .ok_or(Failure::Local(MESH_POSITION_MOVED))
 }
 
 pub(crate) async fn run_local_mesh(
@@ -1859,6 +1922,10 @@ pub(crate) async fn run_local_mesh(
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
+    // The in-process fetch bypasses the control port, so it names its own
+    // unavailable answers here.
+    let named = StoreUnavailable::default();
+    let named = &named;
     mesh::drive(
         config,
         directory,
@@ -1866,12 +1933,20 @@ pub(crate) async fn run_local_mesh(
         subject,
         None,
         |request| async move {
-            let current = cluster_for(store, replicated).await?;
-            let current =
-                publish_mesh(store, replicated, signal, current, subject, &request).await?;
-            let mut plan = issue_mesh(&current, subject, &request)?;
-            add_mesh_prefixes(store, replicated, &current, subject, &mut plan).await?;
-            Ok(plan)
+            let result = async {
+                let current = cluster_for(store, replicated).await?;
+                let current =
+                    publish_mesh(store, replicated, signal, current, subject, &request).await?;
+                let mut plan = issue_mesh(&current, subject, &request)?;
+                add_mesh_prefixes(store, replicated, &current, subject, &mut plan).await?;
+                Ok(plan)
+            }
+            .await;
+            named.answered(
+                LOCAL_MESH_PLAN,
+                local_mesh_cause(store, replicated, &result).await,
+            );
+            result
         },
     )
     .await;
@@ -2245,6 +2320,69 @@ mod tests {
         assert_eq!(
             logged,
             vec![("WARN".to_owned(), STORE_UNAVAILABLE.to_owned()); 4]
+        );
+    }
+
+    /// A mesh plan whose applied position the store moved past before the
+    /// project slices were read is answered `Unavailable` under its own
+    /// cause, not as an unclassified store failure. Other local reasons are
+    /// named as they are; a store refusal keeps the store's cause.
+    #[tokio::test]
+    async fn a_moved_mesh_plan_position_is_named() {
+        assert!(matches!(
+            slices_at_plan_position(Ok(None)),
+            Err(Failure::Local(MESH_POSITION_MOVED))
+        ));
+        assert!(matches!(
+            slices_at_plan_position(Ok(Some(Vec::new()))),
+            Ok(slices) if slices.is_empty()
+        ));
+        assert!(matches!(
+            slices_at_plan_position(Err(canaveral_domain::StoreError::Unavailable)),
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        assert_eq!(MESH_POSITION_MOVED, "mesh_plan_position_moved");
+        assert_eq!(
+            local_cause(&Failure::Local(MESH_POSITION_MOVED)),
+            Some("mesh_plan_position_moved")
+        );
+        assert_eq!(local_cause(&Failure::Network), None);
+        assert_eq!(local_cause(&Failure::Api(ErrorCode::Unavailable)), None);
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = fixture(directory.path(), &directory.path().join("store.db")).await;
+        let moved: Result<(), Failure> = Err(Failure::Local(MESH_POSITION_MOVED));
+        assert_eq!(
+            local_mesh_cause(&store, false, &moved).await,
+            Some("mesh_plan_position_moved")
+        );
+        let unavailable: Result<(), Failure> = Err(Failure::Api(ErrorCode::Unavailable));
+        assert_eq!(
+            local_mesh_cause(&store, false, &unavailable).await,
+            Some("unclassified")
+        );
+        let refused: Result<(), Failure> = Err(Failure::Api(ErrorCode::InvalidCredentials));
+        assert_eq!(local_mesh_cause(&store, false, &refused).await, None);
+        assert_eq!(local_mesh_cause(&store, false, &Ok(())).await, None);
+    }
+
+    /// This control node's own mesh worker names its unavailable answers
+    /// under its own request kind, once per change, as the control port
+    /// does for hosts.
+    #[test]
+    fn the_local_mesh_plan_is_named_apart_from_hosts() {
+        use crate::node_enrolment::mesh::tests::conditions;
+        let named = StoreUnavailable::default();
+        let (_, logged) = conditions(|| {
+            assert!(named.answered(MESH_PLAN, Some(MESH_POSITION_MOVED)));
+            assert!(named.answered(LOCAL_MESH_PLAN, Some(MESH_POSITION_MOVED)));
+            assert!(!named.answered(LOCAL_MESH_PLAN, Some(MESH_POSITION_MOVED)));
+            assert!(!named.answered(LOCAL_MESH_PLAN, None));
+            assert!(named.answered(LOCAL_MESH_PLAN, Some(MESH_POSITION_MOVED)));
+        });
+        assert_eq!(
+            logged,
+            vec![("WARN".to_owned(), STORE_UNAVAILABLE.to_owned()); 3]
         );
     }
 

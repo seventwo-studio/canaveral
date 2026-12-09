@@ -276,6 +276,14 @@ coverage:
           - canaverald-bin::node_enrolment::executor::liveness::tests::condition_names_are_pinned
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:control-names-a-moved-mesh-plan-position-and-its-own-mesh-fetch
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::a_moved_mesh_plan_position_is_named
+          - canaverald-bin::node_enrolment::control::tests::the_local_mesh_plan_is_named_apart_from_hosts
+          - canaveral_store::replication::tests::project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
+  - capabilities:
       - feature:control-names-why-its-store-answered-unavailable
     checks:
       - job: core/foundation
