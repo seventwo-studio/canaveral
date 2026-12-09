@@ -99,6 +99,18 @@ pub(super) async fn seed(f: &Fixture, withdraw: bool) {
         time(),
     )
     .await;
+    proposal(
+        &f.s,
+        Actor::Node(node),
+        Mutation::IssueIngressProjection {
+            node,
+            identity_revision: host.cluster.identity.revision,
+            observations: Vec::new(),
+        },
+        None,
+        time(),
+    )
+    .await;
     let address = ADDRESS.parse().unwrap();
     for mutation in [
         Mutation::SetIngressAddresses {

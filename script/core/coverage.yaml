@@ -1,6 +1,12 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:ingress-native-packet-isolation-and-withdrawal
+    checks:
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::executor::worker::ingress::native::routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse
+  - capabilities:
       - command:IssueIngressProjection
       - feature:ingress-exact-ready-backend-projection
       - feature:ingress-global-project-connection-shares
@@ -10,6 +16,7 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::committed_clock_releases_fenced_ingress_claims_only_after_each_grant
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::ingress_only_node_prepares_before_receiving_a_routed_publication
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::authenticated_ineligible_ingress_node_receives_and_acknowledges_withdrawal
           - canaveral_domain::apply::ingress::budget::tests::project_share_division_is_deterministic_and_conserves_capacity
           - canaveral_domain::apply::ingress::budget::tests::retained_ingress_shares_conserve_capacity_across_layout_and_cap_changes
@@ -56,6 +63,7 @@ coverage:
       - error:ingress_listener_limit
       - error:ingress_attachment_unavailable
       - error:ingress_node_unavailable
+      - error:ingress_platform_unavailable
       - error:ingress_withdrawal_pending
       - error:ingress_claim_stale
     checks:

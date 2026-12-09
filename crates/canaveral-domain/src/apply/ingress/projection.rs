@@ -28,8 +28,15 @@ pub(super) fn issue(
         .checked_add(1)
         .ok_or(StoreError::Corrupt)?;
     let mut plan = Plan::new(Applied::Empty);
+    if live_host(&host) {
+        plan.put(
+            RecordKey::IngressPlatform(node),
+            Record::ExecutionRevision(clock.saturating_add(5)),
+        );
+    }
     report_observations(&mut plan, reader, node, clock, observations)?;
     let mut publications = Vec::new();
+    let mut preparations = Vec::new();
     let mut candidates = Vec::new();
     let mut withdrawals = Vec::new();
     for route in routes(
@@ -85,11 +92,32 @@ pub(super) fn issue(
         let Some(network) = committed_project_network(reader, project)? else {
             continue;
         };
-        if network.address(node, attachment.assignment_id) != Some(attachment.address)
-            || !network
-                .slices()
-                .any(|slice| slice.node == node && slice.generation == attachment.slice_generation)
-        {
+        let Some(slice) = network
+            .slices()
+            .find(|slice| slice.node == node && slice.generation == attachment.slice_generation)
+        else {
+            continue;
+        };
+        if network.address(node, attachment.assignment_id) != Some(attachment.address) {
+            continue;
+        }
+        if !slice.routed {
+            preparations.push(IngressPreparation {
+                listener: IngressRetirement {
+                    route,
+                    generation: claim.generation,
+                },
+                assignment_id: attachment.assignment_id,
+                source: attachment.address,
+                source_slice_generation: attachment.slice_generation,
+            });
+            if attachment
+                .grant_deadline
+                .is_none_or(|old| old < grant_deadline)
+            {
+                attachment.grant_deadline = Some(grant_deadline);
+                save_claim(&mut plan, claim);
+            }
             continue;
         }
         let backends = backends(reader, project, &spec.backend, &network, clock)?;
@@ -175,12 +203,13 @@ pub(super) fn issue(
         grant_deadline,
         limits,
         publications,
+        preparations,
         withdrawals,
     }));
     Ok(plan)
 }
 
-fn revision(reader: &impl Reader, key: &RecordKey) -> StorageResult<Version> {
+pub(super) fn revision(reader: &impl Reader, key: &RecordKey) -> StorageResult<Version> {
     match reader.get(key)? {
         Some(Record::ExecutionRevision(value)) => Ok(value),
         None => Ok(0),

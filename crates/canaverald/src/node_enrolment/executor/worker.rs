@@ -13,6 +13,7 @@ use std::{
 };
 
 mod driver;
+mod ingress;
 mod routed;
 use driver::{ContainerDriver, Phase};
 use recovery::{ArmedDeadline, NaturalExit};
@@ -35,6 +36,8 @@ struct Settings {
     image_bytes: u64,
     range: network::Range,
     routed_network: Option<routed::Settings>,
+    #[serde(default)]
+    ingress: bool,
     ctr: Tool,
     shim: Tool,
     runc: Tool,
@@ -498,6 +501,7 @@ struct Reaper {
 
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
+        let _ingress = ingress::start(self)?;
         // Stopped when the loop returns, on every path.
         let mut dns = start_dns(
             self.dns.clone(),

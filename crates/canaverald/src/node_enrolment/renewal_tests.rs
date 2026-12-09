@@ -1828,6 +1828,7 @@ async fn ingress_snapshot_uses_authenticated_ingress_node_over_mtls() {
     let projection = reply.projection.unwrap();
     assert_eq!(projection.node, leaf.subject.actor());
     assert!(projection.publications.is_empty());
+    assert!(projection.preparations.is_empty());
     assert!(projection.withdrawals.is_empty());
     stop.send(()).unwrap();
     server.await.unwrap();

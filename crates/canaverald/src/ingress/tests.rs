@@ -67,6 +67,7 @@ fn fixture(
         grant_deadline: 45,
         limits: Default::default(),
         withdrawals: Vec::new(),
+        preparations: Vec::new(),
         publications: vec![IngressPublication {
             route,
             generation: 1,

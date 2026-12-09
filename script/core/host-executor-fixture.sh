@@ -31,3 +31,12 @@ sudo -n env "CNV_CONTAINER_FIXTURE=$CNV_CONTAINER_FIXTURE" unshare --net -- sh -
   exec "$1" --exact "$2" --ignored --nocapture
 ' fixture "$test_bin" "$case_name"
 check_container_fixture_cleanup
+
+ingress_case=node_enrolment::executor::worker::ingress::native::routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse
+sudo -n env CNV_INGRESS_FIXTURE=1 unshare --net -- sh -ec '
+  ip link set lo up
+  if test -f /proc/sys/net/bridge/bridge-nf-call-iptables; then
+    sysctl -qw net.bridge.bridge-nf-call-iptables=0
+  fi
+  exec "$1" --exact "$2" --ignored --nocapture
+' fixture "$test_bin" "$ingress_case"

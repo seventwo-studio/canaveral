@@ -588,10 +588,14 @@ pub(crate) async fn run_member(
             let state = placement_latest.borrow().clone();
             async move { contact_placement(&state, key, request, probe).await }
         }) => Ok(()),
-        _ = super::ingress::drive(directory, subject, services.ingress, ingress_probe, |request| {
-            let state = ingress_latest.borrow().clone();
-            async move { contact_ingress(&state, key, request).await }
-        }) => Ok(()),
+        _ = super::ingress::drive(
+            directory, subject, services.ingress,
+            |controller| mesh::probe_grant(&ingress_probe, controller),
+            |request| {
+                let state = ingress_latest.borrow().clone();
+                async move { contact_ingress(&state, key, request).await }
+            },
+        ) => Ok(()),
         _ = async {
             if let Some(execution) = services.protected_execution {
                 drive_heartbeats(execution, latest, key).await;
@@ -1120,7 +1124,7 @@ pub(super) async fn exchange(
     .map_err(|_| Failure::Network)?
 }
 
-async fn contact_ingress(
+pub(super) async fn contact_ingress(
     state: &MemberState,
     key: &KeyPair,
     request: ingress::Request,

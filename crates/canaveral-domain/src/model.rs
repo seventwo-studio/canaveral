@@ -1071,6 +1071,7 @@ errors! {
     IngressRouteLimit => ("ingress_route_limit", 409, "Project publication limit reached"),
     IngressListenerLimit => ("ingress_listener_limit", 409, "Ingress node listener limit reached"),
     IngressAttachmentUnavailable => ("ingress_attachment_unavailable", 409, "Ingress attachment could not be reserved"),
+    IngressPlatformUnavailable => ("ingress_platform_unavailable", 409, "The ingress node has no live forwarding platform"),
     IngressNodeUnavailable => ("ingress_node_unavailable", 409, "Ingress node is unavailable"),
     IngressWithdrawalPending => ("ingress_withdrawal_pending", 409, "Listener withdrawal has not been proved"),
     IngressClaimStale => ("ingress_claim_stale", 409, "Publication generation changed"),

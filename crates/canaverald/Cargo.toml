@@ -9,7 +9,7 @@ publish = false
 embedded-dashboard = ["dep:flate2", "dep:sha2"]
 # Integration adds the optional canaveral-install path dependency.
 installer = []
-native-host-fixture = ["canaveral-container/native-fixture"]
+native-host-fixture = ["canaveral-container/native-fixture", "canaveral-network/native-fixture"]
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }

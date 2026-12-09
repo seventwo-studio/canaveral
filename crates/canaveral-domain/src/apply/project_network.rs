@@ -584,15 +584,73 @@ pub(super) fn release(
     Ok(())
 }
 
+/// Confirmed fencing stops the old slice routing. Its exact ingress source
+/// remains reserved until the listener deadline or the old holder's proof.
+pub(super) fn release_fenced_ingress(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    project: ProjectScope,
+    attachment: &IngressAttachment,
+) -> StorageResult<()> {
+    let node = attachment.node;
+    let Some(mut network) = committed_project_network(reader, project)? else {
+        return Ok(());
+    };
+    let Some((slot, slice)) = network.slice(node.node_id) else {
+        return Ok(());
+    };
+    if slice.node != node || slice.generation != attachment.slice_generation {
+        return Ok(());
+    }
+    let slice = network.slices.get_mut(&slot).ok_or(StoreError::Corrupt)?;
+    if slice.members.remove(&attachment.assignment_id).is_none() {
+        return Ok(());
+    }
+    if !slice.members.is_empty() {
+        plan.put(
+            RecordKey::ProjectNetwork(project),
+            Record::ProjectNetwork(network),
+        );
+        return Ok(());
+    }
+    if let Some(slot) = remove_slice(plan, project, network, slot) {
+        let mut busy = slots(reader)?;
+        busy.retain(|entry| *entry != slot);
+        plan.put(
+            RecordKey::ProjectNetworkSlots,
+            Record::ProjectNetworkSlots(busy),
+        );
+    }
+    let mut projects = committed_host_networks(reader, node.node_id)?;
+    projects.retain(|entry| *entry != project);
+    write_host(plan, node.node_id, projects);
+    Ok(())
+}
+
 pub(super) fn fence(plan: &mut Plan, reader: &impl Reader, node: NodeActor) -> StorageResult<()> {
+    let ingress = ingress::claimed_assignments(reader, node)?;
     let projects = committed_host_networks(reader, node.node_id)?;
     let mut retained = Vec::new();
     let mut retired = Vec::new();
     for &project in &projects {
-        let network = committed_project_network(reader, project)?.ok_or(StoreError::Corrupt)?;
+        let mut network = committed_project_network(reader, project)?.ok_or(StoreError::Corrupt)?;
         let (slot, slice) = network.slice(node.node_id).ok_or(StoreError::Corrupt)?;
         if slice.node == node {
-            retired.extend(remove_slice(plan, project, network, slot));
+            let entry = network.slices.get_mut(&slot).ok_or(StoreError::Corrupt)?;
+            entry
+                .members
+                .retain(|assignment, _| ingress.contains(assignment));
+            if entry.members.is_empty() {
+                retired.extend(remove_slice(plan, project, network, slot));
+                continue;
+            }
+            entry.routed = false;
+            entry.retired.clear();
+            plan.put(
+                RecordKey::ProjectNetwork(project),
+                Record::ProjectNetwork(network),
+            );
+            retained.push(project);
         } else {
             retained.push(project);
         }

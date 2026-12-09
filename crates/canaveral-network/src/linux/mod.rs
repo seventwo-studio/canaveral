@@ -1,4 +1,5 @@
 mod dns_tcp;
+mod ingress;
 mod routed;
 
 use crate::link::Link;
@@ -729,6 +730,9 @@ impl Linux {
             "address",
             &port.mac,
         ])?;
+        if ingress::is_ingress(endpoint) {
+            self.ip(&["link", "set", "dev", &port.name, "addrgenmode", "none"])?;
+        }
         self.ip(&["link", "set", "dev", &port.name, "master", &names.bridge])?;
         if !self.port(names, &port, &self.links()?)? {
             fixture_note(format_args!(
@@ -738,6 +742,12 @@ impl Linux {
             return Err(Error::Engine);
         }
         self.ip(&["link", "set", "dev", &peer, "netns", &target.proc_path()])?;
+        if ingress::is_ingress(endpoint) {
+            self.guest(
+                target,
+                &["link", "set", "dev", &peer, "addrgenmode", "none"],
+            )?;
+        }
         let address = format!("{}/{}", endpoint.address, after.subnet.prefix);
         self.guest(target, &["-4", "addr", "add", &address, "dev", &peer])?;
         // Local delivery to the attachment address, including TCP health
@@ -746,6 +756,9 @@ impl Linux {
         // The guest needs an up interface for its connected route. The
         // host port stays down until the filtering transaction is installed.
         self.guest(target, &["link", "set", "dev", &peer, "up"])?;
+        if ingress::is_ingress(endpoint) {
+            self.ingress_route(target, &peer, after.subnet)?;
+        }
         if endpoint.spec.egress == Egress::Outbound {
             self.guest(
                 target,

@@ -33,6 +33,7 @@ pub(crate) use remote_service::committed_container_work;
 pub enum RecordKey {
     IngressLimits,
     IngressAddresses(NodeActor),
+    IngressPlatform(NodeActor),
     IngressDelegation(ProjectScope),
     IngressPermission(Object),
     IngressClaim(Object),

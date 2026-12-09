@@ -1472,7 +1472,7 @@ fn samples() -> Golden {
             Applied::PermanentReceipt { version: 1 },
             Applied::IngressProjection(Box::new(IngressProjection {
                 version: 1, node: remote_node, revision: 1, clock: at, grant_deadline: at + 35,
-                limits: IngressLimits::default(), publications: Vec::new(), withdrawals: vec![IngressRetirement { route, generation: 1 }],
+                limits: IngressLimits::default(), publications: Vec::new(), preparations: vec![IngressPreparation { listener: IngressRetirement { route, generation: 1 }, assignment_id: id, source: "10.128.0.2".parse().unwrap(), source_slice_generation: 1 }], withdrawals: vec![IngressRetirement { route, generation: 1 }],
             })),
             Applied::IngressStatus(IngressStatus {
                 route_id: id,

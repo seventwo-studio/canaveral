@@ -321,6 +321,26 @@ pub async fn ingress_conformance_at_checkpoint<F, Fut>(
         Applied::Rejected(ErrorCode::IngressNodeUnavailable)
     );
 
+    assert_eq!(
+        send(store, at, owner, 681, None, publish(route)).await,
+        Applied::Rejected(ErrorCode::IngressPlatformUnavailable)
+    );
+    assert!(matches!(
+        send(
+            store,
+            at,
+            Actor::Node(node),
+            682,
+            None,
+            Mutation::IssueIngressProjection {
+                node,
+                identity_revision: 0,
+                observations: Vec::new(),
+            }
+        )
+        .await,
+        Applied::IngressProjection(_)
+    ));
     let addr_two = "192.0.2.2".parse().unwrap();
     assert_eq!(
         send(store, at, operator, 667, None, allow(vec![addr, addr_two])).await,

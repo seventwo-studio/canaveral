@@ -235,6 +235,30 @@ equivalent host-owned attachment and filtering engine. The contract, journal
 and resolver tests run on all three platforms. The Ubuntu packet fixture
 uses separate network and mount namespaces and a synthetic uplink.
 
+## Routed ingress attachments
+
+The host executor can own a TCP ingress attachment alongside its workload
+attachments. It installs the committed project source address in a private
+network namespace and attaches the veth to the existing routed project bridge.
+The mesh-side veth and its peer disable IPv6 address generation before link-up.
+In the mesh namespace, the attachment adds a port to the bridge. The bridge
+has the usual connected IPv4 /26. The same-project /20 route via the bridge
+gateway lives inside the private attachment namespace.
+
+The existing project bridge and mesh guards still apply. The private
+namespace adds a default-drop inet table. It allows TCP only between the
+assigned source and the exact projected backend IP and port. New backend
+connections require fresh authority. Established connections have the earlier
+cutoff of the backend's readiness, the node lease and the forwarding grant.
+The public TCP listener binds to an explicitly approved address in the host
+namespace. The ingress worker never bridges the public and project networks.
+
+The executor records the attachment identity before creating it. A restart
+drops the old sockets and lets the journal recover or remove their veths.
+A confirmed fence stops routing the old slice. The ingress source address
+stays reserved until its grant expires or control receives exact withdrawal
+proof, even when the publication can no longer be served.
+
 ## Routed Linux hosts
 
 Control allocates a /20 from `10.128.0.0/12` for each active project, up to 256.

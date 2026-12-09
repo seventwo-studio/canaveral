@@ -346,24 +346,69 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
 }
 
 fn held_ingress_claim() -> (MemoryTransaction, Object) {
-    let (mut tx, service, _, _) = fixture_with_hosts(&[HOST, SECOND], 2, None);
+    let (mut tx, service, owner, _) = fixture_with_hosts(&[HOST, SECOND], 2, None);
     let project = service.collection.project().unwrap();
     let route = object(project, PermanentKind::Route, 10_900);
+    resource_reply(at_committed_clock(
+        &mut tx,
+        command(
+            owner,
+            10_913,
+            None,
+            create(
+                route,
+                PermanentSpec {
+                    schema_version: 1,
+                    name: "ingress-fixture".into(),
+                    workload: PermanentConfig::Route(RouteSpec {
+                        listener: RouteListener::Tcp { port: 9000 },
+                        backend: RouteBackend::Service {
+                            service_id: service.id,
+                            port: "http".into(),
+                        },
+                        audience: RouteAudience::Public,
+                    }),
+                },
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
     let before = maintenance::clock(&tx).unwrap().at;
-    let attachments = [HOST, SECOND]
-        .into_iter()
-        .enumerate()
-        .map(|(index, node)| IngressAttachment {
+    let mut attachments = Vec::new();
+    for (index, node) in [HOST, SECOND].into_iter().enumerate() {
+        let assignment_id = id(10_901 + index as u128);
+        let bind = "192.0.2.1".parse().unwrap();
+        let mut plan = Plan::new(Applied::Empty);
+        let (address, slice_generation) =
+            project_network::reserve(&mut plan, &tx, project, node, assignment_id)
+                .unwrap_or_else(|_| panic!("reserve ingress fixture source"));
+        for (key, value) in plan.writes {
+            tx.put(key, value).unwrap();
+        }
+        tx.put(
+            RecordKey::IngressAddresses(node),
+            Record::IngressAddresses(vec![bind]),
+        )
+        .unwrap();
+        attachments.push(IngressAttachment {
             node,
-            addresses: vec!["192.0.2.1".parse().unwrap()],
-            assignment_id: id(10_901 + index as u128),
-            address: "10.128.0.2".parse().unwrap(),
-            slice_generation: 1,
+            addresses: vec![bind],
+            assignment_id,
+            address,
+            slice_generation,
             grant_deadline: Some(before + 2 + index as u64),
             withdrawal_requested: false,
             withdrawn: false,
-        })
-        .collect();
+        });
+    }
+    tx.put(
+        RecordKey::IngressDelegation(project),
+        Record::IngressDelegation(vec![IngressPortRange {
+            first: 9000,
+            last: 9000,
+        }]),
+    )
+    .unwrap();
     tx.put(
         RecordKey::IngressClaim(route),
         Record::IngressClaim(Box::new(IngressClaim {
@@ -442,7 +487,22 @@ fn committed_clock_releases_fenced_ingress_claims_only_after_each_grant() {
             Outcome::V1(Applied::Empty)
         );
     };
+    let source_assignment = id(10_901);
+    let before = committed_project_network(&tx, project)
+        .unwrap()
+        .unwrap()
+        .address(HOST, source_assignment);
+    assert!(before.is_some());
     fence_at_clock(&mut tx, HOST, 10_910);
+    let held = committed_project_network(&tx, project).unwrap().unwrap();
+    assert_eq!(held.address(HOST, source_assignment), before);
+    assert!(
+        !held
+            .slices()
+            .find(|slice| slice.node == HOST)
+            .unwrap()
+            .routed
+    );
     tick(&mut tx);
     assert_eq!(
         tx.get(&RecordKey::IngressNode(HOST)).unwrap(),
@@ -450,6 +510,11 @@ fn committed_clock_releases_fenced_ingress_claims_only_after_each_grant() {
     );
     tick(&mut tx);
     assert_eq!(tx.get(&RecordKey::IngressNode(HOST)).unwrap(), None);
+    assert!(committed_project_network(&tx, project)
+        .unwrap()
+        .unwrap()
+        .address(HOST, source_assignment)
+        .is_none());
     assert_eq!(
         tx.get(&RecordKey::IngressPort(9000)).unwrap(),
         Some(Record::PermanentObject(route))
@@ -511,4 +576,46 @@ fn authenticated_ineligible_ingress_node_receives_and_acknowledges_withdrawal() 
         tx.get(&RecordKey::IngressNode(SECOND)).unwrap(),
         Some(Record::IngressRoutes(vec![route]))
     );
+}
+
+#[test]
+fn ingress_only_node_prepares_before_receiving_a_routed_publication() {
+    let (mut tx, route) = held_ingress_claim();
+    let project = route.collection.project().unwrap();
+    let mut host = fixture_node(&tx, HOST);
+    host.cluster.roles.host = [HostRole::Ingress].into();
+    put_node(&mut tx, host);
+    let network = committed_project_network(&tx, project).unwrap().unwrap();
+    let slice = network.slices().find(|slice| slice.node == HOST).unwrap();
+    assert!(!slice.routed);
+    let activate = |generation| RemotePlacement::ActivateNetwork {
+        project,
+        node: HOST,
+        generation,
+        range_base: "10.161.0.0".parse().unwrap(),
+        range_prefix: 24,
+    };
+    assert_eq!(
+        remote(&mut tx, CONTROL, activate(slice.generation + 1)),
+        Applied::Rejected(ErrorCode::PermanentReportAuthority)
+    );
+    let preparing = projected(&mut tx, HOST, Vec::new());
+    assert!(preparing.publications.is_empty());
+    assert_eq!(preparing.preparations.len(), 1);
+    let preparation = preparing.preparations[0];
+    assert_eq!(
+        preparation.listener,
+        IngressRetirement {
+            route,
+            generation: 1
+        }
+    );
+    assert_eq!(preparation.source_slice_generation, slice.generation);
+    assert_eq!(
+        remote(&mut tx, CONTROL, activate(slice.generation)),
+        Applied::Empty
+    );
+    let routed = projected(&mut tx, HOST, Vec::new());
+    assert!(routed.preparations.is_empty());
+    assert_eq!(routed.publications[0].source, preparation.source);
 }

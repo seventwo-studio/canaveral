@@ -120,15 +120,17 @@ fn load_withdrawals(file: &Path, recipient: SubjectId) -> Result<(Withdrawals, b
     Ok((journal, true))
 }
 
-pub(super) async fn drive<F, Fut>(
+pub(super) async fn drive<F, Fut, P, Probe>(
     directory: &Path,
     recipient: SubjectId,
     platform: Option<Arc<dyn canaverald::ingress::Platform>>,
-    probe: mesh::Probe,
+    mut probe: P,
     mut contact: F,
 ) where
     F: FnMut(Request) -> Fut,
     Fut: std::future::Future<Output = Result<Reply, Failure>>,
+    P: FnMut(Uuid) -> Probe,
+    Probe: std::future::Future<Output = Option<u64>>,
 {
     let Some(platform) = platform else {
         return std::future::pending::<()>().await;
@@ -139,7 +141,7 @@ pub(super) async fn drive<F, Fut>(
             directory,
             recipient,
             platform.clone(),
-            probe.clone(),
+            &mut probe,
             &mut contact,
         )
         .await
@@ -151,16 +153,18 @@ pub(super) async fn drive<F, Fut>(
     }
 }
 
-async fn run<F, Fut>(
+async fn run<F, Fut, P, Probe>(
     directory: &Path,
     recipient: SubjectId,
     platform: Arc<dyn canaverald::ingress::Platform>,
-    probe: mesh::Probe,
+    mut probe: P,
     contact: &mut F,
 ) -> Result<(), Failure>
 where
     F: FnMut(Request) -> Fut,
     Fut: std::future::Future<Output = Result<Reply, Failure>>,
+    P: FnMut(Uuid) -> Probe,
+    Probe: std::future::Future<Output = Option<u64>>,
 {
     use canaverald::ingress::{Engine, Horizon, Refusal};
     let clock = Arc::new(canaveral_supervisor::BootClock::open().ok_or_else(crypto_error)?);
@@ -274,7 +278,7 @@ where
         let Some((probe_boot, probe_start)) = clock.sample_non_decreasing() else {
             continue;
         };
-        let Some(remaining) = mesh::probe_grant(&probe, reply.controller.node_id).await else {
+        let Some(remaining) = probe(reply.controller.node_id).await else {
             continue;
         };
         if probe_boot != boot || remaining < INGRESS_ACTIVATION_MARGIN_SECONDS * 1000 {
@@ -445,6 +449,7 @@ mod tests {
                 clock: 10,
                 grant_deadline: 45,
                 limits: IngressLimits::default(),
+                preparations: Vec::new(),
                 publications: Vec::new(),
                 withdrawals: Vec::new(),
             })),

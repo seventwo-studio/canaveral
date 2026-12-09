@@ -301,6 +301,7 @@ impl Policy {
             || projection.revision == 0
             || headroom > INGRESS_GRANT_SECONDS + 10
             || projection.withdrawals.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE)
+            || projection.preparations.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE)
             || projection.publications.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE)
         {
             return Err(invalid());

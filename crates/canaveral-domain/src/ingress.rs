@@ -169,6 +169,17 @@ pub struct IngressRetirement {
     pub generation: Version,
 }
 
+/// The node may install this exact packet-gated source attachment. No public
+/// listener or backend permit is issued until the slice is committed routed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressPreparation {
+    pub listener: IngressRetirement,
+    pub assignment_id: Uuid,
+    pub source: Ipv4Addr,
+    pub source_slice_generation: Version,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IngressProjection {
@@ -179,6 +190,8 @@ pub struct IngressProjection {
     pub grant_deadline: Timestamp,
     pub limits: IngressLimits,
     pub publications: Vec<IngressPublication>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preparations: Vec<IngressPreparation>,
     pub withdrawals: Vec<IngressRetirement>,
 }
 

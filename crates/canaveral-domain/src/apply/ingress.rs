@@ -190,16 +190,64 @@ fn actor(node: &Node) -> NodeActor {
     }
 }
 
-fn eligible(node: &Node, project: ProjectScope) -> bool {
+fn live_host(node: &Node) -> bool {
     node.inventory.platform == HostPlatform::Linux
         && node.cluster.state == NodeState::Active
         && node.cluster.roles.host.contains(&HostRole::Ingress)
         && !node.cluster.placement.fenced
         && !node.cluster.placement.draining
+}
+
+fn eligible(node: &Node, project: ProjectScope) -> bool {
+    live_host(node)
         && node
             .cluster
             .tenancy
             .permits(Some(project.organisation_id), WorkloadKind::General)
+}
+
+pub(super) fn may_activate_slice(
+    reader: &impl Reader,
+    host: &Node,
+    project: ProjectScope,
+    generation: Version,
+) -> StorageResult<bool> {
+    if !eligible(host, project) {
+        return Ok(false);
+    }
+    let node = actor(host);
+    let clock = maintenance::clock(reader)?.at;
+    let fence = projection::revision(reader, &RecordKey::IngressFence(node))?;
+    let allowed = addresses(reader, node)?;
+    for route in routes(
+        reader,
+        &RecordKey::IngressNode(node),
+        MAX_INGRESS_LISTENERS_PER_NODE,
+    )? {
+        let Some(claim) = claim(reader, route)? else {
+            return Err(StoreError::Corrupt);
+        };
+        if route.collection.project() == Some(project)
+            && claim.generation > fence
+            && claim.withdrawal_reason.is_none()
+            && delegated(reader, project, claim.port)?
+            && claim.attachments.iter().any(|attachment| {
+                attachment.node == node
+                    && !attachment.withdrawn
+                    && attachment.slice_generation == generation
+                    && attachment
+                        .addresses
+                        .iter()
+                        .all(|address| allowed.contains(address))
+                    && attachment
+                        .grant_deadline
+                        .is_some_and(|deadline| clock < deadline)
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn validate_address(reader: &impl Reader, address: IpAddr) -> Decision<()> {
@@ -484,6 +532,7 @@ fn publish(
         .filter(|value| *value <= MAX_API_INTEGER)
         .ok_or(StoreError::Corrupt)?;
     let mut plan = Plan::new(Applied::Empty);
+    let clock = maintenance::clock(reader)?.at;
     let mut attachments = Vec::new();
     for mut bind in binds {
         bind.addresses.sort_unstable();
@@ -508,6 +557,11 @@ fn publish(
             if !allow.contains(&address) {
                 return Err(ErrorCode::IngressAddressDenied.into());
             }
+        }
+        if !matches!(reader.get(&RecordKey::IngressPlatform(node_actor))?,
+            Some(Record::ExecutionRevision(until)) if clock < until
+        ) {
+            return Err(ErrorCode::IngressPlatformUnavailable.into());
         }
         let key = RecordKey::IngressNode(node_actor);
         let mut current = routes(reader, &key, MAX_INGRESS_LISTENERS_PER_NODE)?;
@@ -591,9 +645,9 @@ fn confirm(
         .iter_mut()
         .find(|attachment| attachment.node == node)
         .ok_or(ErrorCode::IngressClaimStale)?;
+    let fenced = matches!(reader.get(&RecordKey::IngressFence(node))?,
+        Some(Record::ExecutionRevision(through)) if through >= generation);
     if matches!(identity, Identity::Internal) {
-        let fenced = matches!(reader.get(&RecordKey::IngressFence(node))?,
-            Some(Record::ExecutionRevision(through)) if through >= generation);
         let now = maintenance::clock(reader)?.at;
         if !fenced
             || attachment
@@ -611,7 +665,11 @@ fn confirm(
     if attachment.withdrawn {
         return Ok(Plan::new(Applied::Empty));
     }
-    let mut plan = if matches!(identity, Identity::Node(_)) {
+    let mut plan = if fenced {
+        let mut plan = Plan::new(Applied::Empty);
+        project_network::release_fenced_ingress(&mut plan, reader, project, attachment)?;
+        plan
+    } else if matches!(identity, Identity::Node(_)) {
         let host = mutation::current_node(reader, node)?;
         let mut ledger = mutation::node_ledger(reader, node.node_id)?;
         ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -646,6 +704,28 @@ fn confirm(
         save_claim(&mut plan, claim);
     }
     Ok(plan)
+}
+
+pub(super) fn claimed_assignments(
+    reader: &impl Reader,
+    node: NodeActor,
+) -> StorageResult<std::collections::BTreeSet<Uuid>> {
+    let mut assignments = std::collections::BTreeSet::new();
+    for route in routes(
+        reader,
+        &RecordKey::IngressNode(node),
+        MAX_INGRESS_LISTENERS_PER_NODE,
+    )? {
+        let claim = claim(reader, route)?.ok_or(StoreError::Corrupt)?;
+        assignments.extend(
+            claim
+                .attachments
+                .iter()
+                .filter(|attachment| attachment.node == node && !attachment.withdrawn)
+                .map(|attachment| attachment.assignment_id),
+        );
+    }
+    Ok(assignments)
 }
 
 pub(super) fn fence(plan: &mut Plan, reader: &impl Reader, node: NodeActor) -> StorageResult<()> {

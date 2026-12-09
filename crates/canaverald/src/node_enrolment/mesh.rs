@@ -657,6 +657,17 @@ pub(crate) fn clear_status(runtime: &Path) -> Result<(), Failure> {
         .map_err(|_| local("could not clear the previous mesh status report"))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn runtime_grant(runtime: &Path, state: &Path, controller: Uuid) -> Option<u64> {
+    let report = load::<StatusReport>(&runtime.join(STATUS_FILE)).ok()??;
+    if now().saturating_sub(report.observed_at) >= CONTACT_INTERVAL.as_secs() + 2
+        || state.canonicalize().ok()? != report.state_directory
+    {
+        return None;
+    }
+    report.status.grant_remaining(controller)
+}
+
 type ProbeRequest = (Uuid, tokio::sync::oneshot::Sender<Option<u64>>);
 pub(super) type Probe = tokio::sync::mpsc::Sender<ProbeRequest>;
 
