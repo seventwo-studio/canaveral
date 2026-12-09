@@ -1166,6 +1166,27 @@ which expected one `ip -j -6 addr` entry with empty `addr_info` where
 iproute2 6.1 prints `[]` for a link without IPv6, and 7ab446c2 because
 the fixture's journal roots were not private.
 
+## Ingress native fixture at 4d90c57c (single-machine rehearsal)
+
+The host executor fixture ran once in c1 with the ingress case, and the
+ingress case ran twice more from the same test binary.
+
+| Run | Result |
+| --- | --- |
+| Fixture: main case, ingress case (23.2 s), both ingress unit tests | Pass, all seven sections |
+| Ingress case, repeat 2 | Fail in the withdrawal section |
+| Ingress case, repeat 3 (24.1 s) | Pass, all seven sections |
+
+Repeat 2 failed at `native.rs:622` with `Elapsed`: after the cutoffs the
+platform prepared again, and a direct probe to the exact local backend
+was not accepted within the wait. The only worker diagnostic in that run
+was `ingress packet gate update deferred kind=NotConnected`. The fence
+cleanup section, which failed at e646bcf2, passed in both other runs.
+
+Linking the fixture's test binary needs about 2.5 GB of memory. With
+six build jobs on a 2-CPU, 4 GB guest without swap the kernel killed
+`ld`; two jobs linked it.
+
 ## Guest journal size
 
 Control logs every Raft heartbeat at INFO, about ten lines a second, for
