@@ -70,6 +70,59 @@ full execution. Tasks inherit their owned container association and OCI
 ownership annotation. An owned container label distinguishes a fresh isolated
 namespace from an execution bound to a project attachment.
 
+A journal never adopts a namespace labelled with another journal's UUID. A
+host removed and joined again opens a fresh journal, so a namespace its
+previous incarnation left behind refuses every create with `Ownership`. The
+executor reads the label, with no effect, and logs the refusal as
+`host_executor_namespace_foreign` with the previous journal's UUID and the
+command that clears it. The host's receipt for the execution carries that
+condition. Placement status shows the generic `remote_executor_refused` until
+a later store format adds a named refusal to the host report. Any other
+ownership refusal is `host_executor_ownership_refused`.
+
+A re-joined host never adopts or cleans that namespace by itself. The labels
+name a journal UUID and a founding execution, not a host incarnation, so the
+host cannot prove from them that the old journal is fenced. A privileged
+restore may still replay that journal, and an executor that was not stopped
+could still write to the namespace. The operator makes that call. With the
+executor stopped, run:
+
+```sh
+canaverald host-executor-clear-namespace \
+  --queue /var/lib/canaveral/host-executor \
+  --config /etc/canaveral/host-executor.json \
+  --previous-journal <uuid from the log>
+```
+
+The command holds the executor's queue lock, so it refuses with
+`host_executor_already_owned` while the executor runs. It opens the live
+journal and refuses, deleting nothing, when:
+
+| Condition | Meaning |
+| --- | --- |
+| `host_executor_namespace_is_live` | The UUID is the live journal's. |
+| `host_executor_namespace_absent` | The organisation has no namespace. |
+| `host_executor_namespace_label_mismatch` | The namespace names another journal, or none. |
+| `host_executor_namespace_not_empty` | A container, task, active snapshot, lease or image another journal labelled remains. The log lists them. |
+
+Otherwise it deletes the images that journal labelled, then the namespace,
+confirms the namespace is gone and logs `host_executor_namespace_cleared`.
+The next create makes a namespace of the live journal's own.
+
+A journal removes its own namespace once it is empty, so a host removed after
+a clean drain leaves nothing behind. The executor tries this only when its
+queue holds no execution and no execution or recovery thread runs, so no
+image preparer can be writing to the namespace. The journal must also
+account for no replica that is not destroyed and no pending operation. The
+same checks as the operator's clear apply: only the journal's own label, and
+no container, task, active snapshot, lease or other journal's image. The
+journal's images go first, then the namespace, and only a confirmed removal
+forgets the founding execution, so a crash in between never leaves a
+namespace the journal would refuse. A refusal or engine error never fails an
+execution: the executor logs `host_executor_namespace_retained` with the
+reason once per changed reason and tries again after 30 s. A removal logs
+`host_executor_namespace_removed`.
+
 The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
 preceding stamp, it can re-dispatch the same operation. A terminal start
@@ -452,6 +505,7 @@ canaverald host-executor --state-dir /var/lib/canaveral/node \
 | Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
 | Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
 | Process | The declared `command` and `args` over the image's `Entrypoint` and `Cmd` give an absolute executable within the argument bounds | `host_executor_process_invalid` |
+| Organisation container namespace | Absent, or labelled with this executor's journal | `host_executor_namespace_foreign` or `host_executor_ownership_refused` |
 | Control membership | Exactly one control voter in the verified checkpoint | `ordinary_renewal_requires_single_voter` |
 
 Every tool entry has a `path` and a hexadecimal `sha256`. The current native
@@ -555,7 +609,20 @@ A full execution set reports `host_executor_execution_capacity`. Known
 pre-launch refusals retain a condition in the local receipt and use
 `executor_refused` in the control report. Control resolves the exact
 unobserved run as absent and releases its permit before offering a fresh one.
-An ambiguous launch stays unknown.
+The service shows the refusal as `remote_executor_refused`, or `no_executor`
+when the host has no executor, naming the replica and the retired permit.
+Each replica shows only its newest refusal, and none once a later permit of
+that replica has reported, so a ready service lists no refusal it has moved
+past.
+An ambiguous launch stays unknown, and control holds the replica's start.
+The condition names what control saw. `execution_launch_unconfirmed` means
+the host accepted the launch but never reported a start.
+`execution_supervision_lost` means the host reported a start and then
+reported unknown, for example after its executor stopped and the receipt
+lapsed. Both offer `observe_again` and `clear_hold` and release the same way.
+A remote start hold recorded before these names existed shows the generic
+`execution_start_indeterminate`, which a local start hold still uses. Control
+renames it on the next change to any of the service's runs.
 
 The host runs the declared named-port TCP probes from a disposable trusted
 thread in the replica's pinned network namespace. A failed probe withdraws
@@ -563,6 +630,11 @@ readiness through the committed report path. The project resolver uses committed
 requires the exact live attachment and a current running sample. A remote
 row needs the corresponding host incarnation and prefix installed on the
 mesh. Its stub listens at the project gateway on port 53 for UDP and TCP.
+The stub runs in the host executor process. While the executor is stopped,
+its workloads get no answers at all and their queries time out. Their
+traffic stays allowed until the kernel attachment deadline, at most one
+90 s lease after the last renewal, and answers return once the restarted
+executor reports again.
 The stub publishes IPv4 A records. An AAAA query for an existing ready
 service returns an empty answer. While no endpoint of an existing service is
 current, both return SERVFAIL, never NXDOMAIN.
@@ -588,6 +660,7 @@ the host's own authority.
 | DNS answer TTL | 0 | No resolver extends an answer |
 | Local DNS bound | 3 s after the loop's last running sample, or the probe lifetime | Lease loss, a failed probe pass or a dead loop stops answers in 3 s |
 | Attachment deadline | renewed every 4 s from the lease | The kernel cuts traffic without the executor |
+| Executor stopped | no answers until it restarts; traffic until the attachment deadline, at most 90 s | Nothing answers for workloads the host no longer supervises |
 
 A report carries a probe result when one is unreported and inside its window,
 otherwise a running sample. Control counts an accepted probe result as a

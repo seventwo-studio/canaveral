@@ -134,6 +134,19 @@ pub(crate) trait Engine: Send {
         Ok(false)
     }
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error>;
+    /// Reads the journal label on the organisation's namespace, with no effect.
+    fn namespace_claim(
+        &mut self,
+        root: Uuid,
+        execution: Execution,
+    ) -> Result<NamespaceClaim, Error>;
+    /// Removes the organisation namespace labelled by `root` and the images
+    /// that root labelled, only when nothing else remains in it.
+    fn remove_namespace(
+        &mut self,
+        root: Uuid,
+        organisation: Id,
+    ) -> Result<Result<usize, ClearRefusal>, Error>;
     fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error>;
     fn prune(
         &mut self,
@@ -310,6 +323,66 @@ impl Runtime {
         floors: &AuthorityFloors,
     ) -> Result<Outcome, Error> {
         self.create_registry(project, request, spec, images, None, floors)
+    }
+
+    /// Reads which journal the organisation's engine namespace names, with
+    /// no effect. It names an `Ownership` refusal on create: a namespace that
+    /// another journal left behind refuses every create from this one.
+    pub fn namespace_claim(&mut self, execution: Execution) -> Result<NamespaceClaim, Error> {
+        self.engine.namespace_claim(self.root, execution)
+    }
+
+    /// Removes, at an operator's request, the organisation namespace that
+    /// another journal left behind, with the images that journal labelled.
+    /// The operator asserts that journal will never run again; this runtime
+    /// never adopts or clears it on its own. Anything else in the namespace
+    /// refuses the removal and nothing is deleted. Returns the number of
+    /// images removed.
+    pub fn clear_foreign_namespace(
+        &mut self,
+        previous: Uuid,
+    ) -> Result<Result<usize, ClearRefusal>, Error> {
+        if previous == self.root {
+            return Ok(Err(ClearRefusal::LiveJournal));
+        }
+        self.engine
+            .remove_namespace(previous, self.state.organisation)
+    }
+
+    /// Removes this journal's own organisation namespace, with its images,
+    /// once the journal accounts for no replica that is not destroyed and no
+    /// operation is pending, so a host removed after a clean drain leaves
+    /// nothing a later journal would refuse. The caller must also hold off
+    /// image preparers. `None` means the journal owns no namespace. A refusal
+    /// or engine error leaves the namespace and its ownership in place for a
+    /// later retry; only a confirmed removal forgets the founding execution.
+    pub fn retire_empty_namespace(&mut self) -> Result<Option<Result<usize, ClearRefusal>>, Error> {
+        self.journal.healthy()?;
+        if self.state.namespace_owner.is_none() {
+            return Ok(None);
+        }
+        if !self.state.cache_prunes.is_empty()
+            || self
+                .state
+                .replicas
+                .iter()
+                .any(|entry| entry.phase != Phase::Destroyed || entry.pending.is_some())
+        {
+            return Ok(Some(Err(ClearRefusal::ReplicasRemain)));
+        }
+        // Remove first: a namespace left with a forgotten owner label would
+        // refuse this journal's next create.
+        let removed = match self
+            .engine
+            .remove_namespace(self.root, self.state.organisation)?
+        {
+            Ok(images) => images,
+            Err(ClearRefusal::Absent) => 0,
+            Err(refusal) => return Ok(Some(Err(refusal))),
+        };
+        self.state.namespace_owner = None;
+        self.journal.store(&self.state)?;
+        Ok(Some(Ok(removed)))
     }
 
     /// Prepare an entire replica to use one pinned project namespace.

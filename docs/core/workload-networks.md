@@ -91,6 +91,17 @@ verified bridges. Before releasing an address or subnet, the adapter checks all
 four IPv4 tuple addresses in the conntrack listing. It deletes matching flows
 with exact address filters in batches of at most 16. A fresh listing must
 show zero matches before reuse.
+A peer does not drain flows when a remote address or slice is withdrawn.
+Every rule on the mesh path, the slice's mesh lines and the namespace's
+`cnv_project_boundary` table, matches addresses and interfaces only: none
+reads conntrack state and none rewrites an address. A leftover peer entry
+therefore neither admits nor redirects a packet, and it expires on its
+normal timeout. The withdrawn address loses its path at the peer's
+WireGuard allowed IPs and routes, and its owning host drains its own flows
+before any reuse. Control never reuses a released slice, and an address
+reused within a slice stays in the same project. A NAT or connection-state
+rule on the mesh path would need a peer drain too. A policy test fails on
+any such rule, so that change cannot land unnoticed.
 
 | Traffic | Decision |
 | --- | --- |
@@ -347,7 +358,10 @@ remote addresses stop being answered. The enrolment daemon refreshes the
 mesh status from the worker every 500 ms, also while it waits for the
 authority, and stamps each report as usable for 1.5 s on the boot clock. A
 report without that bound, past it, from another boot, or past its kernel
-deadline counts as no path. A remote address therefore stops being answered
+deadline counts as no path. So does a peer whose host route to its mesh
+endpoint is missing in the daemon's namespace, which the daemon checks on
+every refresh; see
+[mesh route loss](../../crates/canaverald/README.md#provision-a-routed-namespace-on-each-linux-host). A remote address therefore stops being answered
 within about two seconds of the worker closing its gate, including when a
 repair closes it or a busy worker stops replying. TCP ingress
 reaches remote backends through the same read and takes its admission

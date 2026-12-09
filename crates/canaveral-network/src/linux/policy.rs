@@ -219,6 +219,33 @@ impl Filter<'_> {
     }
 }
 
+/// The routed namespace's project boundary: no host process talks to the
+/// project range over the mesh, and mesh traffic in that range only passes
+/// between the mesh and a project bridge. Like the slice's mesh rules it
+/// matches addresses and interfaces only, so a peer's leftover conntrack
+/// entry for a withdrawn remote address can neither admit nor redirect.
+pub(crate) fn boundary_table(table: &str, owner: &str, mesh: &str) -> String {
+    format!(
+        "table inet {table} {{
+  comment \"{owner}\"
+  chain host_input {{
+    type filter hook input priority -110; policy accept;
+    iifname \"{mesh}\" ip saddr 10.128.0.0/12 drop
+  }}
+  chain host_output {{
+    type filter hook output priority -110; policy accept;
+    oifname \"{mesh}\" ip daddr 10.128.0.0/12 drop
+  }}
+  chain boundary {{
+    type filter hook forward priority -110; policy accept;
+    iifname \"{mesh}\" ip saddr 10.128.0.0/12 ip daddr != 10.128.0.0/12 drop
+    iifname \"{mesh}\" ip saddr 10.128.0.0/12 oifname != \"cb*\" drop
+    oifname \"{mesh}\" ip daddr 10.128.0.0/12 iifname != \"cb*\" drop
+  }}
+}}\n"
+    )
+}
+
 pub(crate) fn public(address: Ipv4Addr) -> bool {
     !INTERNAL.split(", ").any(|entry| {
         let (network, prefix) = entry.split_once('/').expect("CIDR");
@@ -328,6 +355,52 @@ mod tests {
         )));
         // Nothing else admits the mesh link: no input, egress or NAT rule.
         assert_eq!(text.matches("\"cnvwg0\"").count(), 3);
+    }
+
+    /// Peers keep no per-address state for remote slices: every rule on the
+    /// mesh path matches addresses and interfaces only, so a leftover
+    /// conntrack entry for a withdrawn remote address cannot admit or
+    /// redirect a packet, and peers need no flow drain on withdrawal.
+    #[test]
+    fn mesh_path_rules_keep_no_connection_state_or_address_rewrite() {
+        let slice = Filter {
+            name: "cbtest",
+            owner: "fixture",
+            subnet: Subnet {
+                base: Ipv4Addr::new(10, 128, 16, 64),
+                prefix: 26,
+            },
+            uplink: "wan0",
+            denied: &[],
+            dns_port: 53,
+            mesh: Some("cnvwg0"),
+            ports: &[],
+            now: clock(1000),
+            wall: 1_800_000_000,
+        }
+        .render(false);
+        let boundary = boundary_table("cnv_project_boundary", "fixture", "cnvwg0");
+        assert_eq!(boundary.matches("\"cnvwg0\"").count(), 5);
+        let mesh_lines: Vec<_> = slice
+            .lines()
+            .chain(boundary.lines())
+            .filter(|line| line.contains("\"cnvwg0\""))
+            .collect();
+        assert_eq!(mesh_lines.len(), 8);
+        for line in mesh_lines {
+            for stateful in [" ct ", "nat", "masquerade", "snat", "dnat", "redirect"] {
+                assert!(
+                    !line.contains(stateful),
+                    "{stateful} on the mesh path: {line}"
+                );
+            }
+        }
+        // Connection state is read only on the uplink path.
+        assert!(slice
+            .lines()
+            .filter(|line| line.contains(" ct "))
+            .all(|line| line.contains("\"wan0\"") || line.contains("dport 53")));
+        assert!(!boundary.contains(" ct "));
     }
 
     #[test]

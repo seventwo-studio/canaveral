@@ -1197,6 +1197,26 @@ fn check_bridge(
     Ok((outer.index, uplink))
 }
 
+/// The route the calling thread's network namespace would use for
+/// `destination`, from an unprivileged FIB-match lookup, or none when no
+/// route matches. A host route the provisioner installed is a unicast /32
+/// with [`OWNED_ROUTE_PROTOCOL`](wire::OWNED_ROUTE_PROTOCOL).
+pub fn host_route(destination: std::net::Ipv4Addr) -> io::Result<Option<wire::MatchedRoute>> {
+    match netlink::route()?.request(wire::GET_ROUTE, 0, &wire::fib_match_request(destination)) {
+        Err(error)
+            if matches!(
+                netlink::code(&error),
+                Some(libc::ENETUNREACH | libc::EHOSTUNREACH)
+            ) =>
+        {
+            Ok(None)
+        }
+        Ok(replies) if replies.len() == 1 => wire::matched_route(&replies[0]).map(Some),
+        Ok(_) => Err(wire::malformed()),
+        Err(error) => Err(error),
+    }
+}
+
 /// The route check the worker runs on every install and gate change, for
 /// fixtures that build a namespace like the mesh's: every unicast route in
 /// the calling thread's network namespace must leave through `underlay`,

@@ -277,7 +277,10 @@ The host keeps observing holds with bounded backoff. An observation call
 that fails or times out is retried and does not by itself create operator
 work. An indeterminate or unknown driver state records a hold with the
 step for both live and retiring executions. The same condition is available
-while deleting or cleaning up a superseded grant. A definite observation
+while deleting or cleaning up a superseded grant. The condition names the
+step, such as `execution_start_indeterminate`. A remote start hold names
+what control saw instead, as described in
+[containers](containers.md#enrolled-linux-host-supervisor). A definite observation
 with a resolved pending operation clears the hold and records the evidence
 in the same commit that accepts the observation. A rejected observation
 leaves the hold in place.

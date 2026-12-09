@@ -1082,7 +1082,7 @@ fn remote_outcome_replays_bind_permit_incarnation_and_enrolled_key() {
     assert!(held
         .conditions
         .iter()
-        .any(|entry| entry.reason == PermanentHold::Start.reason()));
+        .any(|entry| entry.reason == PermanentHold::LAUNCH_UNCONFIRMED));
     let outcome = remote(
         &mut tx,
         CONTROL,
@@ -1550,7 +1550,7 @@ fn a_proven_absence_clears_the_hold_and_releases_the_permit() {
         assert!(!resource
             .conditions
             .iter()
-            .any(|entry| entry.reason == PermanentHold::Start.reason()));
+            .any(|entry| PermanentHold::is_start_reason(&entry.reason)));
         if started {
             let replica = resource
                 .observed
@@ -1838,7 +1838,7 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
     assert!(!resource
         .conditions
         .iter()
-        .any(|entry| entry.reason == PermanentHold::Start.reason()));
+        .any(|entry| PermanentHold::is_start_reason(&entry.reason)));
     let run = execution(&tx).runs[0];
     assert_eq!(run.hold, None);
     assert_eq!(run.resolution, Some(PermanentResolution::Absent));
@@ -2102,7 +2102,7 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
         assert!(!exited
             .conditions
             .iter()
-            .any(|entry| entry.reason == PermanentHold::Start.reason()));
+            .any(|entry| PermanentHold::is_start_reason(&entry.reason)));
         let offer = RemotePlacement::Offer {
             object,
             replica: 0,
@@ -3840,6 +3840,216 @@ fn project_discovery_reads_a_different_service_on_another_host() {
         endpoint.address,
         "10.128.0.66".parse::<std::net::Ipv4Addr>().unwrap()
     );
+}
+
+#[test]
+fn a_service_shows_only_the_newest_refusal_and_none_once_a_later_permit_reports() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    let offer = RemotePlacement::Offer {
+        object,
+        replica: 0,
+        generation: 1,
+        node: HOST,
+    };
+    let report = |work, sequence, result| RemotePlacement::Report {
+        progress: RemoteProgress {
+            work,
+            sequence,
+            result,
+        },
+        enrolment_key: HOST_KEY.into(),
+    };
+    let refusals = |resource: &PermanentResource| -> Vec<String> {
+        resource
+            .conditions
+            .iter()
+            .filter(|condition| condition.reason == "remote_executor_refused")
+            .map(|condition| condition.message.clone().unwrap())
+            .collect()
+    };
+    let reoffer = |tx: &mut MemoryTransaction| {
+        let _ = remote(tx, CONTROL, offer.clone());
+        assert!(matches!(
+            remote(tx, CONTROL, offer.clone()),
+            Applied::PermanentPermit(_)
+        ));
+    };
+    for round in 0..3 {
+        if round > 0 {
+            reoffer(&mut tx);
+        }
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(work, 1, RemoteResult::Accepted)),
+            Applied::Empty
+        );
+        let refused = resource_reply(remote(
+            &mut tx,
+            CONTROL,
+            report(
+                work,
+                2,
+                RemoteResult::Refused {
+                    reason: RemoteRefusal::ExecutorRefused,
+                },
+            ),
+        ));
+        // Each refusal replaces the one before it for the same replica.
+        assert_eq!(
+            refusals(&refused),
+            [format!("Replica 0, permit {}", work.permit.id)]
+        );
+    }
+    reoffer(&mut tx);
+    let work = dispatch(&tx, HOST, None).0.unwrap().work;
+    assert_eq!(
+        remote(&mut tx, CONTROL, report(work, 1, RemoteResult::Accepted)),
+        Applied::Empty
+    );
+    let started = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        report(work, 2, RemoteResult::Started),
+    ));
+    assert!(started
+        .observed
+        .iter()
+        .any(|observed| observed.permit_id == work.permit.id));
+    assert!(refusals(&started).is_empty());
+}
+
+#[test]
+fn a_remote_start_hold_names_its_history_and_replaces_the_generic_reason() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    attest(&mut tx, SECOND);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    assert_eq!(place_replica(&mut tx, object, 1), SECOND);
+    let launched = dispatch(&tx, HOST, None).0.unwrap().work;
+    let supervised = dispatch(&tx, SECOND, None).0.unwrap().work;
+    let report = |work, sequence, result| RemotePlacement::Report {
+        progress: RemoteProgress {
+            work,
+            sequence,
+            result,
+        },
+        enrolment_key: HOST_KEY.into(),
+    };
+    let shown = |resource: &PermanentResource, work: PermanentWork| -> Vec<String> {
+        let message = format!("Replica {}, permit {}", work.replica, work.permit.id);
+        resource
+            .conditions
+            .iter()
+            .filter(|condition| condition.message.as_deref() == Some(message.as_str()))
+            .map(|condition| {
+                assert_eq!(condition.kind, PermanentConditionType::HostUncertain);
+                assert_eq!(condition.choices, ["observe_again", "clear_hold"]);
+                condition.reason.clone()
+            })
+            .collect()
+    };
+    let held = |tx: &MemoryTransaction, replica| {
+        let View::PermanentExecution(view) = read_as(
+            tx,
+            Actor::Node(CONTROL),
+            QueryKind::PermanentExecution { object, replica },
+        )
+        .unwrap() else {
+            panic!("expected execution");
+        };
+        view.runs[0].hold
+    };
+
+    // Accepted, then unknown: the host never confirmed a start.
+    for (work, sequence, result) in [
+        (launched, 1, RemoteResult::Accepted),
+        (supervised, 1, RemoteResult::Accepted),
+    ] {
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(work, sequence, result)),
+            Applied::Empty
+        );
+    }
+    let unconfirmed = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        report(launched, 2, RemoteResult::Unknown),
+    ));
+    assert_eq!(held(&tx, 0), Some(PermanentHold::Start));
+    assert_eq!(
+        shown(&unconfirmed, launched),
+        [PermanentHold::LAUNCH_UNCONFIRMED]
+    );
+
+    // A hold stored under the generic start reason is recognised and
+    // replaced, not duplicated, on the next run change.
+    let mut stored = permanent::row(&tx, object).ok().unwrap();
+    for condition in &mut stored.conditions {
+        if condition.reason == PermanentHold::LAUNCH_UNCONFIRMED {
+            condition.reason = PermanentHold::Start.reason().into();
+        }
+    }
+    put_resource(
+        &mut tx,
+        Subject::Object(object),
+        Resource::Permanent(Box::new(stored)),
+    );
+    let started = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        report(supervised, 2, RemoteResult::Started),
+    ));
+    assert_eq!(
+        shown(&started, launched),
+        [PermanentHold::LAUNCH_UNCONFIRMED]
+    );
+    assert!(shown(&started, supervised).is_empty());
+    assert_eq!(held(&tx, 0), Some(PermanentHold::Start));
+
+    // Started, then unknown: the host stopped confirming that it still
+    // supervises the replica. A probe report can only follow a started one,
+    // which already recorded the start, so a probed run is named the same.
+    let lost = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        report(supervised, 3, RemoteResult::Unknown),
+    ));
+    assert_eq!(held(&tx, 1), Some(PermanentHold::Start));
+    assert_eq!(shown(&lost, supervised), [PermanentHold::SUPERVISION_LOST]);
+    assert_eq!(shown(&lost, launched), [PermanentHold::LAUNCH_UNCONFIRMED]);
+    assert!(!lost
+        .conditions
+        .iter()
+        .any(|condition| condition.reason == PermanentHold::Start.reason()));
+
+    let runbook = include_str!("../../../../docs/core/containers.md");
+    for reason in [
+        PermanentHold::LAUNCH_UNCONFIRMED,
+        PermanentHold::SUPERVISION_LOST,
+        PermanentHold::Start.reason(),
+    ] {
+        assert!(runbook.contains(&format!("`{reason}`")), "{reason}");
+    }
 }
 
 #[path = "remote_service_tests/ingress.rs"]
