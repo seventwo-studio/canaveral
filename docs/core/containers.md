@@ -1092,7 +1092,12 @@ proof that the host cleaned up the whole replica. After retiring the old
 permit, control can offer a replacement with bounded backoff for `always`
 or for a nonzero exit under `on_failure`. A successful exit under
 `on_failure` or any exit under `never` suppresses a replacement at that
-generation.
+generation. Once the old permit is cleaned up, control releases the
+host's reservation for that slot, so the slot reads `pending`, its
+observed replica stays `stopped` and the host's permanent budget is free.
+Only a new generation places it again. The generation changes only when
+the spec changes, so submitting the identical spec again does not restart
+the replica.
 
 ### Exit and restart for a remote replica
 

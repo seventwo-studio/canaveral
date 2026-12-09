@@ -548,9 +548,14 @@ impl PlacementReconciler {
             }
             return Ok(true);
         }
+        // An older generation's reservation, or one the restart policy
+        // leaves unused at this generation, goes back to the host's budget
+        // once the old permit is cleaned up. A timed back-off keeps its
+        // reservation for the restart.
         if view
             .reservation
             .is_some_and(|held| held.generation < resource.generation)
+            || (view.reservation.is_some() && view.restart_blocked && !view.restart_reserved)
         {
             submit(
                 store,
