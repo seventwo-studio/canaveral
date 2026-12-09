@@ -17,6 +17,54 @@ mod routed;
 use driver::{ContainerDriver, Phase};
 use recovery::{ArmedDeadline, NaturalExit};
 
+/// A launch milestone: `taken` when the worker takes a queued intent (with
+/// how long it was queued), then `authorized`, `images_pulled`,
+/// `images_ready`, `created`, `network_attached` and `task_started`, each
+/// with the milliseconds since it was taken.
+const LAUNCH_PHASE: &str = "host_executor_launch_phase";
+/// How an execution's end was reported: `exited` for a natural exit, which
+/// control counts toward the restart back-off, `absent` for a proven stop
+/// such as containment after an executor restart, which it does not, or
+/// `refused` when nothing started.
+const EXIT_CLASSIFIED: &str = "host_executor_exit_classified";
+
+/// The milestones of one launch.
+struct LaunchClock {
+    permit: u64,
+    taken: std::time::Instant,
+}
+
+impl LaunchClock {
+    fn take(queue: &Queue, work: PermanentWork) -> Self {
+        let queued_ms = fs::metadata(queue.path(work, "intent"))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|queued| queued.elapsed().ok())
+            .map(|queued| u64::try_from(queued.as_millis()).unwrap_or(u64::MAX));
+        tracing::info!(
+            condition = LAUNCH_PHASE,
+            permit = work.permit.id,
+            phase = "taken",
+            queued_ms,
+            "container launch milestone"
+        );
+        Self {
+            permit: work.permit.id,
+            taken: std::time::Instant::now(),
+        }
+    }
+
+    fn reached(&self, phase: &'static str) {
+        tracing::info!(
+            condition = LAUNCH_PHASE,
+            permit = self.permit,
+            phase,
+            since_taken_ms = u64::try_from(self.taken.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "container launch milestone"
+        );
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Settings {
@@ -220,6 +268,8 @@ struct Publication {
     /// Whether the resolver has answered for this replica yet, and why it
     /// stopped if it has, so each change is logged once.
     local_name: Option<Result<(), project_endpoints::Lapse>>,
+    /// The attachment's kernel deadline the loop last installed.
+    deadline: Option<Instant>,
 }
 
 const LOCAL_NAME_WITHDRAWN: &str = "host_executor_local_name_withdrawn";
@@ -255,6 +305,14 @@ impl Publication {
         }
         if self.local_name.is_some() || now.is_ok() {
             self.local_name = Some(now);
+        }
+    }
+
+    /// Names the end of the hold once the attachment's kernel deadline has
+    /// passed. Nothing else in the loop runs after it.
+    fn record_deadline(&mut self, now: Instant) {
+        if let Some(lapse) = project_endpoints::past_deadline(self.deadline, now) {
+            self.record_local_name(Err(lapse));
         }
     }
 }
@@ -1195,11 +1253,12 @@ impl Host {
                 save(&cut_file, &cut, true)?;
             }
             return self.cleanup(
-                &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
+                &intent, execution, network_id, assignment, &private, &cut_file, &mut cut, true,
             );
         }
         // Once the cut exists, recovery only cleans up or publishes a refusal.
         save(&cut_file, &cut, false)?;
+        let launch = LaunchClock::take(&self.queue, work);
         let started = (|| {
             let member = self.member()?;
             let (subject, key) = member.local_identity()?;
@@ -1346,6 +1405,7 @@ impl Host {
             ) {
                 return Err(local("host_executor_first_placement_refused"));
             }
+            launch.reached("authorized");
 
             if !self.output.register(work, execution) {
                 tracing::warn!(
@@ -1365,6 +1425,7 @@ impl Host {
                 &mut cut,
                 &driver,
                 &mut binding,
+                &launch,
             );
             drop(binding);
             if driver.fence_natural_end().is_err() {
@@ -1386,7 +1447,7 @@ impl Host {
             }
         }
         let cleanup = self.cleanup(
-            &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
+            &intent, execution, network_id, assignment, &private, &cut_file, &mut cut, false,
         );
         started.and(cleanup)
     }
@@ -1404,8 +1465,10 @@ impl Host {
         cut: &mut Cut,
         driver: &Arc<ContainerDriver>,
         binding: &mut ss::DriverBinding<'_, ContainerDriver, ss::FileStore>,
+        launch: &LaunchClock,
     ) -> Result<(), Failure> {
         let (spec, images) = self.io.block_on(self.pull(intent, scope))?;
+        launch.reached("images_pulled");
         // Unpack before taking the runtime that every other execution needs
         // to observe its task: create then finds the images ready. The first
         // replica of an organisation on this host still unpacks inside create.
@@ -1422,6 +1485,7 @@ impl Host {
                 "images unpack inside create instead"
             );
         }
+        launch.reached("images_ready");
         let work = intent.dispatch.work;
         let op = |offset| driver.operation(offset).operation;
         let subnet = {
@@ -1483,6 +1547,7 @@ impl Host {
                     .map_err(engine_unavailable)
             })));
         }
+        launch.reached("created");
         let deadline = binding
             .report()
             .authority
@@ -1520,6 +1585,7 @@ impl Host {
         else {
             return Err(local("host_executor_attachment_unconfirmed"));
         };
+        launch.reached("network_attached");
         #[cfg(all(test, feature = "native-host-fixture"))]
         if let Some(control) = &self.fixture_control {
             use std::sync::atomic::Ordering;
@@ -1563,6 +1629,7 @@ impl Host {
         if started.report.inventory.state != VmState::Running {
             return Err(local("host_executor_start_unconfirmed"));
         }
+        launch.reached("task_started");
         cut.start_confirmed = true;
         cut.armed_deadline = started.report.armed.map(|armed| ArmedDeadline {
             boot: started.report.origin.boot,
@@ -1578,6 +1645,7 @@ impl Host {
                 local_until: None,
                 consumer_refused: false,
                 local_name: None,
+                deadline: None,
             },
         );
         let reads = self.spawn_endpoint_reads(intent.generation, work)?;
@@ -1616,6 +1684,9 @@ impl Host {
             }
             // A failed sample anchors no extension.
             let before = self.queue.sample().map_or(Instant(0), |(_, now)| now);
+            if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
+                publication.record_deadline(before);
+            }
             let tick = binding.dispatch(ss::Event::Tick);
             let report = tick.report;
             let detail = (
@@ -1737,6 +1808,7 @@ impl Host {
             };
             if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
                 publication.local_until = local_until;
+                publication.deadline = Some(cutoff);
                 let project = publication.work.object.collection.project();
                 let projects = self.project_reads.lock().map_err(engine_unavailable)?;
                 let evidence = project.and_then(|project| projects.by_project.get(&project));
@@ -2096,6 +2168,7 @@ impl Host {
         private: &Path,
         cut_file: &Path,
         cut: &mut Cut,
+        recovering: bool,
     ) -> Result<(), Failure> {
         cut.clean(&mut Cleanup {
             host: self,
@@ -2109,6 +2182,18 @@ impl Host {
         })?;
         self.output
             .cleanup(intent.dispatch.work, execution, cut.natural_exit.is_some());
+        if let Some((result, reported_as_exit)) = cut.end_class() {
+            tracing::info!(
+                condition = EXIT_CLASSIFIED,
+                permit = intent.dispatch.work.permit.id,
+                result,
+                reported_as_exit,
+                recovering,
+                natural_exit = ?cut.natural_exit,
+                refusal = cut.refusal.as_deref(),
+                "execution end classified"
+            );
+        }
         if let Some((container, exit_status)) = cut.natural_exit {
             self.write_receipt(
                 intent,
@@ -2186,7 +2271,11 @@ impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
     }
 
     fn withdraw_endpoints(&mut self) -> Result<(), Failure> {
-        self.host.publications()?.remove(&self.intent.generation);
+        let removed = self.host.publications()?.remove(&self.intent.generation);
+        if let (Some(mut publication), Some((_, now))) = (removed, self.host.queue.sample()) {
+            // An exit in the same tick as the deadline still names it.
+            publication.record_deadline(now);
+        }
         Ok(())
     }
 

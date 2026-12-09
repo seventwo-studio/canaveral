@@ -702,6 +702,37 @@ execution. The member remembers executing work only in memory, so after a
 restart a poll must deliver it first. A frozen mesh worker therefore ends
 remote answers but not the local readiness of running replicas.
 
+A cut longer than the running grant lapses control's running observation,
+so control refuses the first probe result after it as out of sequence
+(`permanent_report_stale`). Control's sequence check is unchanged, and the
+member never sends a refused report again. For work it has seen executing,
+the member logs `placement_report_resync` and observes that work again at
+the next scan step, with or without a mesh grant. It numbers the new report
+after the progress control last acknowledged. The executor answers that
+observation with a running sample, because the same acknowledged progress
+seen twice means control committed nothing in between, and the running
+sample re-establishes the observation. The replica therefore reports again
+within about a second of the refusal, instead of when a poll next delivers
+it after the mesh grant returns. A second refusal before any report is
+accepted drops the work from the member's memory until a poll delivers it
+with control's progress, as before.
+
+A pending report that fails for want of a connection to control is retried
+at the next scan step, 250 ms later, instead of after the 2 s pause. It
+therefore reaches control within a step of the path returning. An answer
+from control, such as `unavailable` or a rate limit, still waits the full
+pause. Each step sends one request, which stays within the placement
+allowance.
+
+Known bound and open owner question: after a control cut longer than the
+observation deadline, control resets a health-checked replica's probe
+count when the replica's running observation returns. That replica's name
+therefore returns only after one accepted running report and then
+`success_threshold` accepted passing probe reports. A replica without a
+health check returns with the running report. The option not taken would
+credit a fresh passing probe that arrives together with the first
+post-lapse running sample. The lead has put this question to the owner.
+
 Lease heartbeats have a separate allowance of 36 requests per node in
 five seconds. A normal round against the single voter uses two requests,
 a term probe and a submission. At the four-second execution cadence,
@@ -749,7 +780,12 @@ first successful read.
 
 A read with no answer within its 2 s bound failed in transit, as on a path
 that drops packets: the host records it like any other network failure
-instead of letting the page lapse. A control endpoint that refuses or never
+instead of letting the page lapse. Until a read sent while the page was
+current is answered or recorded as failed, the page also keeps answering
+the host's own replicas, for at most that bound plus one read period:
+control has not answered since the page either, so the page cannot lapse
+in the gap before the first failed read is recorded. A read sent after the
+page lapsed holds nothing, and any answer ends the hold. A control endpoint that refuses or never
 completes a connection is unreachable, not untrusted; only a connection
 whose TLS handshake fails is reported against the trust bundle.
 
@@ -757,9 +793,16 @@ When the resolver stops answering a replica whose task still runs, the
 host logs `host_executor_local_name_withdrawn` at warn, once per change of
 cause: `row_absent` (control's page no longer lists it, its readiness
 lapsed or control withdrew it), `read_failed`, `clock_stalled`, `slow_read`
-(a slow or older read), or `supervision_lapsed` (the loop's bound or the
-attachment deadline ended). It logs `host_executor_local_name_restored` at
-info when answers resume.
+(a slow or older read), `supervision_lapsed` (the loop's bound ended), or
+`attachment_deadline`. The last marks the end of the hold through a cut:
+the attachment's kernel deadline passed, so the name ends with the host's
+network authority, before `host_executor_lease_expired` or
+`host_executor_attachment_cutoff_reached` ends the execution. It is
+logged from the first supervision tick at or after the deadline, or when
+the execution's endpoints are withdrawn if that comes first. The resolver
+already stops answering at the deadline itself; the line only names it.
+The host logs `host_executor_local_name_restored` at info when answers
+resume.
 
 The kernel continues to enforce the installed network deadline while the
 supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the
@@ -1149,6 +1192,29 @@ already saved under authority. A missing shim status cannot be recovered.
 Control rejects new exit reports for a fenced permit. For a retired lease
 whose permit still accepts cleanup, a new exit report records absence
 without applying exit-based restart policy.
+
+The following INFO lines trace a replacement from control's placement to
+the running task. Like the store diagnostics in the cluster contract, they
+only name what happened; none changes an outcome. Times are milliseconds
+on the logging process's own clock, so compare across processes by
+journal timestamp.
+
+| Condition | Process | When | Fields |
+|---|---|---|---|
+| `host_executor_exit_classified` | host executor | An execution's end is reported. `exited` is a natural exit, which control counts toward the restart back-off. `absent` is a proven stop, for example containment after an executor restart, which it does not count. `refused` means nothing started. | `permit`, `result`, `reported_as_exit`, `recovering`, `natural_exit`, `refusal` |
+| `control_restart_backoff_held` | control | The replica's next execution waits out the restart back-off (2^exits s plus the 10 s issuer margin). Logged once per hold. | `service`, `replica`, `generation` |
+| `control_restart_backoff_released` | control | That hold ended. | `service`, `replica`, `generation`, `held_ms` |
+| `control_replacement_reserved` | control | Control reserved a host for the replica. | `service`, `replica`, `node`, `generation` |
+| `control_replacement_offered` | control | Control offered the reserved host a permit. | `service`, `replica`, `node`, `generation` |
+| `placement_dispatch_received` | member | A poll delivered work to start. | `service`, `replica`, `permit`, `since_received_ms` |
+| `placement_start_handed_off` | member | The executor took the dispatch. Its `result` is normally `unknown`, because the worker launches after the handoff, so control shows `execution_launch_unconfirmed` until the running report. | `permit`, `result`, `since_received_ms` |
+| `host_executor_launch_phase` | host executor | The worker reached a launch phase: `taken` (with `queued_ms`), then `authorized`, `images_pulled`, `images_ready`, `created`, `network_attached` and `task_started`. | `permit`, `phase`, `queued_ms` or `since_taken_ms` |
+| `placement_start_confirmed` | member | Control acknowledged the first running report. | `permit`, `sequence`, `since_received_ms` |
+
+A deliberate stop of the host executor should show `absent` with
+`reported_as_exit=false` and no `control_restart_backoff_held` for that
+replica. An `exited` line from that stop would mean containment was
+counted as a crash.
 
 Editing a running service's command, arguments or image withdraws the old
 permit's renewal. Control keeps receiving cleanup reports for that permit

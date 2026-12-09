@@ -166,6 +166,23 @@ impl<A: Copy> Cut<A> {
     pub(super) fn uncertain_start(&self) -> bool {
         self.may_have_started && !self.start_confirmed && self.refusal.is_none()
     }
+
+    /// The result this execution's end is reported as, and whether control
+    /// counts it as an exit: only a natural exit is, which control counts
+    /// toward the restart back-off. A proven stop such as containment after
+    /// an executor restart is `absent`, and a launch that never started is
+    /// `refused`. An unfinished cut reports nothing yet.
+    pub(super) fn end_class(&self) -> Option<(&'static str, bool)> {
+        if self.natural_exit.is_some() {
+            Some(("exited", true))
+        } else if self.may_have_started && self.refusal.is_none() {
+            Some(("absent", false))
+        } else if self.refusal.is_some() {
+            Some(("refused", false))
+        } else {
+            None
+        }
+    }
 }
 
 pub(super) trait Cleanup<A> {
@@ -183,6 +200,19 @@ pub(super) trait Cleanup<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_natural_exit_is_classified_as_an_exit() {
+        let mut cut = Cut::<u8>::new(Uuid::from_u128(1));
+        assert_eq!(cut.end_class(), None);
+        cut.may_have_started = true;
+        assert_eq!(cut.end_class(), Some(("absent", false)));
+        cut.natural_exit = Some((0, 143));
+        assert_eq!(cut.end_class(), Some(("exited", true)));
+        let mut refused = Cut::<u8>::new(Uuid::from_u128(2));
+        refused.refusal = Some("host_executor_interrupted_before_start".to_owned());
+        assert_eq!(refused.end_class(), Some(("refused", false)));
+    }
 
     #[test]
     fn natural_exit_evidence_is_order_independent_across_supervisor_restart() {
