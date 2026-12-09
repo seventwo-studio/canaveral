@@ -660,6 +660,16 @@ coverage:
         tests:
           - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
   - capabilities:
+      - feature:host-executor-retires-an-emptied-namespace
+      - container-operation:Runtime.retire_empty_namespace
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::a_retained_namespace_is_named_once_and_retried_after_a_pause
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::an_emptied_namespace_is_retired_only_after_the_last_destroy
+  - capabilities:
       - cli:host-executor-clear-namespace
       - feature:host-executor-operator-clears-a-foreign-namespace
       - container-operation:Runtime.clear_foreign_namespace

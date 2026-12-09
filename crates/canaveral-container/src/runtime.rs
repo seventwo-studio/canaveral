@@ -349,6 +349,42 @@ impl Runtime {
             .remove_namespace(previous, self.state.organisation)
     }
 
+    /// Removes this journal's own organisation namespace, with its images,
+    /// once the journal accounts for no replica that is not destroyed and no
+    /// operation is pending, so a host removed after a clean drain leaves
+    /// nothing a later journal would refuse. The caller must also hold off
+    /// image preparers. `None` means the journal owns no namespace. A refusal
+    /// or engine error leaves the namespace and its ownership in place for a
+    /// later retry; only a confirmed removal forgets the founding execution.
+    pub fn retire_empty_namespace(&mut self) -> Result<Option<Result<usize, ClearRefusal>>, Error> {
+        self.journal.healthy()?;
+        if self.state.namespace_owner.is_none() {
+            return Ok(None);
+        }
+        if !self.state.cache_prunes.is_empty()
+            || self
+                .state
+                .replicas
+                .iter()
+                .any(|entry| entry.phase != Phase::Destroyed || entry.pending.is_some())
+        {
+            return Ok(Some(Err(ClearRefusal::ReplicasRemain)));
+        }
+        // Remove first: a namespace left with a forgotten owner label would
+        // refuse this journal's next create.
+        let removed = match self
+            .engine
+            .remove_namespace(self.root, self.state.organisation)?
+        {
+            Ok(images) => images,
+            Err(ClearRefusal::Absent) => 0,
+            Err(refusal) => return Ok(Some(Err(refusal))),
+        };
+        self.state.namespace_owner = None;
+        self.journal.store(&self.state)?;
+        Ok(Some(Ok(removed)))
+    }
+
     /// Prepare an entire replica to use one pinned project namespace.
     /// Journal the exact pins along with the runtime spec before any effect.
     pub fn create_with_registry_images_and_network(

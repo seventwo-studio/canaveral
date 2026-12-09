@@ -552,6 +552,7 @@ struct Reaper {
     recovery_after: u64,
     recovery: Option<std::thread::JoinHandle<()>>,
     network_sweep: routed::Sweep,
+    namespace: NamespaceRetirement,
 }
 
 impl Host {
@@ -644,7 +645,23 @@ impl Host {
         let mut held = BTreeSet::new();
         let mut done = Vec::new();
         let mut recovery = Vec::new();
-        for intent in self.queue.queued_intents()? {
+        let intents = self.queue.queued_intents()?;
+        // With no execution queued or running, nothing can be unpacking
+        // images into the namespace, so this journal's emptied one can go.
+        let now = std::time::Instant::now();
+        if intents.is_empty()
+            && jobs.is_empty()
+            && reaper.recovery.is_none()
+            && reaper.namespace.due(now)
+        {
+            let outcome = self
+                .runtime
+                .lock()
+                .map_err(|_| ())
+                .and_then(|mut runtime| runtime.retire_empty_namespace().map_err(|_| ()));
+            reaper.namespace.record(now, outcome);
+        }
+        for intent in intents {
             let permit = intent.dispatch.work.permit.id;
             let work = intent.dispatch.work;
             if jobs.contains_key(&permit) {

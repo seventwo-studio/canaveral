@@ -728,6 +728,65 @@ pub(super) fn clear_refusal_condition(refusal: &canaveral_container::ClearRefusa
     }
 }
 
+/// This journal's emptied namespace stayed in place; the reason says why.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const NAMESPACE_RETAINED: &str = "host_executor_namespace_retained";
+/// A retained namespace is tried again no sooner than this.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const NAMESPACE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Paces the removal of this journal's own namespace once the host holds no
+/// execution, and names each changed outcome once. A failure never touches
+/// an execution: the namespace stays and the next idle scan retries.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(super) struct NamespaceRetirement {
+    retry_at: Option<std::time::Instant>,
+    reported: Option<&'static str>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl NamespaceRetirement {
+    pub(super) fn due(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    /// Records the runtime's answer, or `Err` when it could not be asked.
+    pub(super) fn record(
+        &mut self,
+        now: std::time::Instant,
+        outcome: Result<Option<Result<usize, canaveral_container::ClearRefusal>>, ()>,
+    ) {
+        let (reason, refusal) = match outcome {
+            Ok(None) => {
+                *self = Self::default();
+                return;
+            }
+            Ok(Some(Ok(images))) => {
+                tracing::info!(
+                    condition = "host_executor_namespace_removed",
+                    images,
+                    "removed this journal's emptied container namespace"
+                );
+                *self = Self::default();
+                return;
+            }
+            Ok(Some(Err(refusal))) => (clear_refusal_condition(&refusal), Some(refusal)),
+            Err(()) => ("host_executor_engine_unavailable", None),
+        };
+        if self.reported != Some(reason) {
+            tracing::warn!(
+                condition = NAMESPACE_RETAINED,
+                reason,
+                ?refusal,
+                "kept this journal's emptied container namespace; it is tried again later"
+            );
+            self.reported = Some(reason);
+        }
+        self.retry_at = Some(now + NAMESPACE_RETRY);
+    }
+}
+
 /// A create refused because the organisation's container namespace names
 /// another executor journal, such as one a previous incarnation of this host
 /// left behind. Every create stays refused until an operator clears it.
@@ -820,6 +879,39 @@ pub(super) mod tests {
         ] {
             assert_eq!(clear_refusal_condition(&refusal), condition);
         }
+    }
+
+    #[test]
+    fn a_retained_namespace_is_named_once_and_retried_after_a_pause() {
+        use crate::node_enrolment::mesh::tests::conditions;
+        use canaveral_container::ClearRefusal::*;
+        let start = std::time::Instant::now();
+        let mut retirement = NamespaceRetirement::default();
+        assert!(retirement.due(start));
+        let (_, logged) = conditions(|| {
+            retirement.record(start, Ok(Some(Err(Present(vec!["lease l".into()])))));
+            retirement.record(start, Ok(Some(Err(Present(vec!["lease l".into()])))));
+        });
+        assert_eq!(logged, [("WARN".to_owned(), NAMESPACE_RETAINED.to_owned())]);
+        assert!(!retirement.due(start + NAMESPACE_RETRY - std::time::Duration::from_millis(1)));
+        assert!(retirement.due(start + NAMESPACE_RETRY));
+        // A changed reason is named again; a removal is named and resets.
+        let (_, logged) = conditions(|| {
+            retirement.record(start, Err(()));
+            retirement.record(start, Ok(Some(Ok(2))));
+            retirement.record(start, Ok(None));
+        });
+        assert_eq!(
+            logged,
+            [
+                ("WARN".to_owned(), NAMESPACE_RETAINED.to_owned()),
+                (
+                    "INFO".to_owned(),
+                    "host_executor_namespace_removed".to_owned()
+                ),
+            ]
+        );
+        assert!(retirement.due(start));
     }
 
     #[test]

@@ -109,6 +109,20 @@ Otherwise it deletes the images that journal labelled, then the namespace,
 confirms the namespace is gone and logs `host_executor_namespace_cleared`.
 The next create makes a namespace of the live journal's own.
 
+A journal removes its own namespace once it is empty, so a host removed after
+a clean drain leaves nothing behind. The executor tries this only when its
+queue holds no execution and no execution or recovery thread runs, so no
+image preparer can be writing to the namespace. The journal must also
+account for no replica that is not destroyed and no pending operation. The
+same checks as the operator's clear apply: only the journal's own label, and
+no container, task, active snapshot, lease or other journal's image. The
+journal's images go first, then the namespace, and only a confirmed removal
+forgets the founding execution, so a crash in between never leaves a
+namespace the journal would refuse. A refusal or engine error never fails an
+execution: the executor logs `host_executor_namespace_retained` with the
+reason once per changed reason and tries again after 30 s. A removal logs
+`host_executor_namespace_removed`.
+
 The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
 preceding stamp, it can re-dispatch the same operation. A terminal start

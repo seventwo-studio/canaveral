@@ -1830,3 +1830,53 @@ fn an_operator_clears_only_an_empty_namespace_another_journal_labelled() {
         NamespaceClaim::ThisJournal
     );
 }
+
+#[test]
+fn an_emptied_namespace_is_retired_only_after_the_last_destroy() {
+    let (dir, fake, mut driver) = fixture();
+    assert_eq!(driver.retire_empty_namespace().unwrap(), None);
+    advance(&mut driver, 1);
+    assert_eq!(
+        driver.retire_empty_namespace().unwrap(),
+        Some(Err(ClearRefusal::ReplicasRemain))
+    );
+    assert_eq!(fake.0.lock().unwrap().namespace, Some(driver.root));
+    for (index, effect) in EFFECTS.into_iter().enumerate().skip(1) {
+        assert_eq!(
+            run(&mut driver, effect, req(1 + index as u64)).unwrap(),
+            Outcome::Applied(effect)
+        );
+    }
+    // A stray object keeps the namespace and its owner for a later retry.
+    let stray = Object {
+        root: driver.root,
+        owner: req(1).execution,
+        stamp: Uuid::nil(),
+        state: EngineMember::Stopped,
+    };
+    fake.0.lock().unwrap().objects.insert("stray".into(), stray);
+    assert_eq!(
+        driver.retire_empty_namespace().unwrap(),
+        Some(Err(ClearRefusal::Present(vec!["stray".into()])))
+    );
+    fake.0.lock().unwrap().objects.clear();
+    fake.0.lock().unwrap().unavailable = true;
+    assert!(driver.retire_empty_namespace().is_err());
+    fake.0.lock().unwrap().unavailable = false;
+    assert_eq!(driver.state.namespace_owner, Some(req(1).execution));
+    assert_eq!(driver.retire_empty_namespace().unwrap(), Some(Ok(0)));
+    assert_eq!(fake.0.lock().unwrap().namespace, None);
+    drop(driver);
+    // The forgotten owner is durable, and the next execution founds a new one.
+    let mut driver = reopen(&dir, &fake);
+    assert_eq!(driver.state.namespace_owner, None);
+    assert_eq!(driver.retire_empty_namespace().unwrap(), None);
+    let mut next = req(EFFECTS.len() as u64 + 1);
+    next.execution.workload = Id::try_from(Uuid::from_u128(77)).unwrap();
+    assert_eq!(
+        run(&mut driver, Effect::Create, next).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    assert_eq!(driver.state.namespace_owner, Some(next.execution));
+    assert_eq!(fake.0.lock().unwrap().namespace, Some(driver.root));
+}

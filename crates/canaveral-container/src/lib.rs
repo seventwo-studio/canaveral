@@ -121,7 +121,8 @@ pub enum ClearRefusal {
     /// Objects remain that removal must not touch: containers, tasks,
     /// active snapshots, leases, or images the named journal did not label.
     Present(Vec<String>),
-    /// This journal still accounts for a replica that is not destroyed.
+    /// This journal still accounts for a replica that is not destroyed, or
+    /// for an operation that is still pending.
     ReplicasRemain,
 }
 
