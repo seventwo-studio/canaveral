@@ -160,13 +160,14 @@ fn make_network(id: u128) -> network::Network {
 
 fn spec(controller: &Controller, network: network::Network, id: u128) -> network::AttachmentSpec {
     let now = controller.clock().unwrap();
+    let replica = format!("fixture-replica-{id}").try_into().unwrap();
     let id = Uuid::from_u128(id);
     network::AttachmentSpec {
         network,
         attachment: id.try_into().unwrap(),
         assignment: id.try_into().unwrap(),
         service: "fixture-service".to_owned().try_into().unwrap(),
-        replica: "fixture-replica".to_owned().try_into().unwrap(),
+        replica,
         egress: network::Egress::None,
         deadline: Some(network::Deadline {
             millis: NonZeroU64::new(now.millis.get() + 60_000).unwrap(),
