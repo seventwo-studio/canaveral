@@ -140,6 +140,13 @@ pub(crate) trait Engine: Send {
         root: Uuid,
         execution: Execution,
     ) -> Result<NamespaceClaim, Error>;
+    /// Removes the organisation namespace labelled by `root` and the images
+    /// that root labelled, only when nothing else remains in it.
+    fn remove_namespace(
+        &mut self,
+        root: Uuid,
+        organisation: Id,
+    ) -> Result<Result<usize, ClearRefusal>, Error>;
     fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error>;
     fn prune(
         &mut self,
@@ -323,6 +330,23 @@ impl Runtime {
     /// another journal left behind refuses every create from this one.
     pub fn namespace_claim(&mut self, execution: Execution) -> Result<NamespaceClaim, Error> {
         self.engine.namespace_claim(self.root, execution)
+    }
+
+    /// Removes, at an operator's request, the organisation namespace that
+    /// another journal left behind, with the images that journal labelled.
+    /// The operator asserts that journal will never run again; this runtime
+    /// never adopts or clears it on its own. Anything else in the namespace
+    /// refuses the removal and nothing is deleted. Returns the number of
+    /// images removed.
+    pub fn clear_foreign_namespace(
+        &mut self,
+        previous: Uuid,
+    ) -> Result<Result<usize, ClearRefusal>, Error> {
+        if previous == self.root {
+            return Ok(Err(ClearRefusal::LiveJournal));
+        }
+        self.engine
+            .remove_namespace(previous, self.state.organisation)
     }
 
     /// Prepare an entire replica to use one pinned project namespace.

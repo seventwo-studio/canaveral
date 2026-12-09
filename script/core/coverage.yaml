@@ -660,6 +660,20 @@ coverage:
         tests:
           - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
   - capabilities:
+      - cli:host-executor-clear-namespace
+      - feature:host-executor-operator-clears-a-foreign-namespace
+      - container-operation:Runtime.clear_foreign_namespace
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::tests::subcommand_inventory
+          - canaverald-bin::node_enrolment::executor::tests::a_namespace_clear_needs_the_stopped_executor_and_names_each_refusal
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::an_operator_clears_only_an_empty_namespace_another_journal_labelled
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
       - feature:host-executor-names-a-foreign-namespace
       - container-operation:Runtime.namespace_claim
     checks:

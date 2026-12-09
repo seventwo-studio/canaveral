@@ -734,13 +734,25 @@ mod linux {
         std::fs::create_dir(&rejoined).unwrap();
         std::fs::set_permissions(&rejoined, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut fresh = open_at(&rejoined);
-        assert!(matches!(
+        let NamespaceClaim::OtherJournal(previous) =
+            fresh.namespace_claim(request(1206, 3).execution).unwrap()
+        else {
+            panic!("a fresh journal did not read the namespace as another journal's");
+        };
+        println!("a fresh journal reads the namespace as another journal's");
+        // The operator's clear removes the emptied namespace and its images.
+        let cleared = fresh.clear_foreign_namespace(previous).unwrap();
+        assert!(cleared.is_ok(), "namespace clear refused: {cleared:?}");
+        assert_eq!(
             fresh.namespace_claim(request(1206, 3).execution).unwrap(),
-            NamespaceClaim::OtherJournal(_)
-        ));
+            NamespaceClaim::Absent
+        );
+        assert!(ctr(&root, &["namespaces", "list", "--quiet"])
+            .lines()
+            .all(|name| name != NAMESPACE));
         drop(fresh);
         std::fs::remove_dir_all(&rejoined).unwrap();
-        println!("a fresh journal reads the namespace as another journal's");
+        println!("the operator clear removed the namespace another journal left behind");
         println!("native task joined its pinned namespace with its read-only resolver");
         println!("Real containerd and runc ran the pinned OCI fixture; task, cgroup stop proof and owned cache cleanup passed");
     }

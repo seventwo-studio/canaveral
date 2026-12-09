@@ -53,6 +53,78 @@ struct Tool {
     sha256: String,
 }
 
+impl Settings {
+    fn cgroups(&self) -> containers::CgroupBudget {
+        containers::CgroupBudget {
+            parent: self.cgroup_parent.clone(),
+            limits: containers::Limits {
+                cpu_millis: self.cpu_millis,
+                memory_bytes: self.memory_bytes,
+                processes: self.process_limit,
+            },
+        }
+    }
+
+    fn container_runtime(&self) -> Result<containers::Runtime, Failure> {
+        let organisation =
+            containers::Id::try_from(self.organisation).map_err(engine_unavailable)?;
+        containers::Runtime::open(
+            &self.runtime_root,
+            containers::ContainerdConfig {
+                organisation,
+                supervisor_key: None,
+                cgroups: self.cgroups(),
+                image_disk: containers::ImageDiskBudget {
+                    root: self.image_root.clone(),
+                    max_cache_bytes: self.image_cache_bytes,
+                    max_image_bytes: self.image_bytes,
+                },
+                socket: self.containerd_socket.clone(),
+                version: self.containerd_version.clone(),
+                ctr: self.ctr.container()?,
+                shim: self.shim.container()?,
+                runc: self.runc.container()?,
+            },
+            &container_floors(),
+        )
+        .map_err(|_| local("host_executor_containerd_unavailable"))
+    }
+}
+
+impl ClearNamespace {
+    pub(crate) fn run(self) -> Result<serde_json::Value, Failure> {
+        let settings: Settings =
+            load(&self.config)?.ok_or_else(|| local("host_executor_configuration_missing"))?;
+        let _owner = own_queue(&self.queue)?;
+        let mut runtime = settings.container_runtime()?;
+        let previous = self.previous_journal;
+        match runtime
+            .clear_foreign_namespace(previous)
+            .map_err(engine_unavailable)?
+        {
+            Ok(images) => {
+                tracing::info!(
+                    condition = "host_executor_namespace_cleared",
+                    %previous,
+                    images,
+                    "removed the container namespace a previous executor journal left behind"
+                );
+                Ok(serde_json::json!({"previousJournal": previous, "imagesRemoved": images}))
+            }
+            Err(refusal) => {
+                let condition = clear_refusal_condition(&refusal);
+                tracing::warn!(
+                    condition,
+                    %previous,
+                    ?refusal,
+                    "refused to clear the container namespace; nothing was deleted"
+                );
+                Err(local(condition))
+            }
+        }
+    }
+}
+
 impl Tool {
     fn container(&self) -> Result<containers::VerifiedTool, Failure> {
         containers::VerifiedTool::new(self.path.clone(), self.sha256.clone())
@@ -376,21 +448,9 @@ impl Worker {
     fn build_host(self) -> Result<(Host, File), Failure> {
         let settings: Settings =
             load(&self.config)?.ok_or_else(|| local("host_executor_configuration_missing"))?;
-        private_file::private_state_dir(&self.queue).map_err(engine_unavailable)?;
-        let owner = private_file::open_private(&self.queue.join("supervisor.lock"), true)
-            .map_err(engine_unavailable)?;
-        owner
-            .try_lock()
-            .map_err(|_| local("host_executor_already_owned"))?;
-        let cgroups = containers::CgroupBudget {
-            parent: settings.cgroup_parent.clone(),
-            limits: containers::Limits {
-                cpu_millis: settings.cpu_millis,
-                memory_bytes: settings.memory_bytes,
-                processes: settings.process_limit,
-            },
-        };
-        let restart_cutoffs = cgroups
+        let owner = own_queue(&self.queue)?;
+        let restart_cutoffs = settings
+            .cgroups()
             .contain_on_restart()
             .map_err(|_| local("host_executor_restart_containment_unconfirmed"))?;
         let restart_contained_at =
@@ -414,28 +474,7 @@ impl Worker {
         ] {
             private_file::private_state_dir(dir).map_err(engine_unavailable)?;
         }
-        let organisation =
-            containers::Id::try_from(settings.organisation).map_err(engine_unavailable)?;
-        let runtime = containers::Runtime::open(
-            &settings.runtime_root,
-            containers::ContainerdConfig {
-                organisation,
-                supervisor_key: None,
-                cgroups,
-                image_disk: containers::ImageDiskBudget {
-                    root: settings.image_root.clone(),
-                    max_cache_bytes: settings.image_cache_bytes,
-                    max_image_bytes: settings.image_bytes,
-                },
-                socket: settings.containerd_socket.clone(),
-                version: settings.containerd_version.clone(),
-                ctr: settings.ctr.container()?,
-                shim: settings.shim.container()?,
-                runc: settings.runc.container()?,
-            },
-            &container_floors(),
-        )
-        .map_err(|_| local("host_executor_containerd_unavailable"))?;
+        let runtime = settings.container_runtime()?;
         if !disjoint_workload_range(settings.range.base, settings.range.prefix) {
             return Err(local("host_executor_project_network_range_conflict"));
         }

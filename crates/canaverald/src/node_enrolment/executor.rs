@@ -679,6 +679,55 @@ impl Worker {
     }
 }
 
+/// Removes the organisation's container namespace that a previous executor
+/// journal left behind, with that journal's images. Run it only with the
+/// executor stopped, after `host_executor_namespace_foreign` named the
+/// journal; it refuses while anything else remains in the namespace.
+#[derive(clap::Args)]
+pub(crate) struct ClearNamespace {
+    #[arg(long, env = "CANAVERAL_HOST_EXECUTOR_QUEUE")]
+    queue: PathBuf,
+    #[arg(long)]
+    config: PathBuf,
+    /// The journal UUID that `host_executor_namespace_foreign` logged.
+    #[arg(long)]
+    previous_journal: Uuid,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ClearNamespace {
+    pub(crate) fn run(self) -> Result<serde_json::Value, Failure> {
+        let _ = (self.queue, self.config, self.previous_journal);
+        Err(local("host_executor_requires_linux"))
+    }
+}
+
+/// Takes the executor's queue lock. A running executor holds it, so holding
+/// it also proves the executor stays stopped meanwhile.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn own_queue(queue: &std::path::Path) -> Result<std::fs::File, Failure> {
+    private_file::private_state_dir(queue)
+        .map_err(|_| local("host_executor_engine_unavailable"))?;
+    let owner = private_file::open_private(&queue.join("supervisor.lock"), true)
+        .map_err(|_| local("host_executor_engine_unavailable"))?;
+    owner
+        .try_lock()
+        .map_err(|_| local("host_executor_already_owned"))?;
+    Ok(owner)
+}
+
+/// Names an operator's refused namespace clear. Nothing was deleted.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn clear_refusal_condition(refusal: &canaveral_container::ClearRefusal) -> &'static str {
+    use canaveral_container::ClearRefusal::*;
+    match refusal {
+        LiveJournal => "host_executor_namespace_is_live",
+        Absent => "host_executor_namespace_absent",
+        OtherLabel(_) => "host_executor_namespace_label_mismatch",
+        Present(_) | ReplicasRemain => "host_executor_namespace_not_empty",
+    }
+}
+
 /// A create refused because the organisation's container namespace names
 /// another executor journal, such as one a previous incarnation of this host
 /// left behind. Every create stays refused until an operator clears it.
@@ -706,7 +755,8 @@ pub(super) fn prepare_refusal(
                 condition = NAMESPACE_FOREIGN,
                 %previous,
                 "the organisation's container namespace belongs to another executor journal; \
-                 clear that journal's namespace before this host runs containers"
+                 stop the executor and run `canaverald host-executor-clear-namespace \
+                 --previous-journal <previous>` to remove it"
             );
             NAMESPACE_FOREIGN
         }
@@ -745,6 +795,32 @@ pub(crate) use worker::FixtureControl;
 pub(super) mod tests {
     use super::*;
     use crate::node_enrolment::placement::Executor;
+
+    #[test]
+    fn a_namespace_clear_needs_the_stopped_executor_and_names_each_refusal() {
+        use canaveral_container::ClearRefusal::*;
+        let directory = tempfile::tempdir().unwrap();
+        let queue = directory.path().join("queue");
+        let running = own_queue(&queue).unwrap();
+        assert_eq!(
+            own_queue(&queue).unwrap_err().to_string(),
+            local("host_executor_already_owned").to_string()
+        );
+        drop(running);
+        drop(own_queue(&queue).unwrap());
+        for (refusal, condition) in [
+            (LiveJournal, "host_executor_namespace_is_live"),
+            (Absent, "host_executor_namespace_absent"),
+            (OtherLabel(None), "host_executor_namespace_label_mismatch"),
+            (
+                Present(vec!["task t".into()]),
+                "host_executor_namespace_not_empty",
+            ),
+            (ReplicasRemain, "host_executor_namespace_not_empty"),
+        ] {
+            assert_eq!(clear_refusal_condition(&refusal), condition);
+        }
+    }
 
     #[test]
     fn an_ownership_refusal_names_a_namespace_left_by_another_journal() {
