@@ -23,6 +23,7 @@ coverage:
         tests:
           - canaverald::acme::custody::tests::wrapping_binds_the_installation_account_or_exact_certificate_record
           - canaveral_domain::apply::hostname::keys::tests::account_registration_preserves_the_committed_key_across_retries
+          - canaveral_domain::apply::hostname::order::tests::certificate_delivery_requires_current_identity_grant_and_certificate
           - command_roundtrip::command_roundtrip
           - canaverald-bin::private_file::tests::hostname_wrapping_key_refuses_absent_truncated_and_exposed_files
           - canaveral_domain::apply::hostname::order::tests::challenge_requires_current_acknowledgements_from_every_advertised_node
@@ -35,6 +36,7 @@ coverage:
         tests:
           - canaveral_domain::apply::hostname::order::tests::challenge_requires_current_acknowledgements_from_every_advertised_node
           - canaveral_domain::apply::hostname::order::tests::order_enforces_challenge_deadline_and_abandons_only_resolved_work
+          - canaveral_domain::apply::hostname::order::tests::challenge_refuses_old_identity_and_expired_offer_acknowledgements
           - canaverald::ingress::challenge::tests::challenge_responder_binds_host_address_path_and_live_lease
           - canaverald::acme::tests::lost_finalise_reply_recovers_the_existing_order_before_sending_a_csr
           - canaverald-bin::node_enrolment::control::renewal_tests::hostname_challenge_tests::hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls

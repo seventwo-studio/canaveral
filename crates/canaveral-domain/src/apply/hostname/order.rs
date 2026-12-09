@@ -616,8 +616,12 @@ mod tests {
         applied
     }
 
-    #[test]
-    fn challenge_requires_current_acknowledgements_from_every_advertised_node() {
+    fn challenge_fixture() -> (
+        MemoryTransaction,
+        HostnameClaim,
+        [Node; 3],
+        HostnameChallengeResponse,
+    ) {
         use HostnameOrderUpdate::*;
         let (mut tx, mut claim, _) = fixture();
         let project = claim.route.collection.project().unwrap();
@@ -723,22 +727,36 @@ mod tests {
             Record::HostnameClaim(Box::new(claim.clone())),
         )
         .unwrap();
-        let project_for = |tx: &mut MemoryTransaction, node, clock, revision, acknowledgement| {
-            let mut plan = Plan::new(Applied::Empty);
-            let Ok(grants) = challenge::project(
-                tx,
-                &mut plan,
-                node,
-                clock,
-                clock + 35,
-                revision,
-                acknowledgement,
-            ) else {
-                panic!("challenge projection failed")
-            };
-            apply_plan(tx, plan);
-            grants
+        (tx, claim, [first, second, unrelated], response)
+    }
+
+    fn project_for(
+        tx: &mut MemoryTransaction,
+        node: &Node,
+        clock: Timestamp,
+        revision: Version,
+        acknowledgement: Option<Version>,
+    ) -> Vec<HostnameChallengeGrant> {
+        let mut plan = Plan::new(Applied::Empty);
+        let Ok(grants) = challenge::project(
+            tx,
+            &mut plan,
+            node,
+            clock,
+            clock + 35,
+            revision,
+            acknowledgement,
+        ) else {
+            panic!("challenge projection failed")
         };
+        apply_plan(tx, plan);
+        grants
+    }
+
+    #[test]
+    fn challenge_requires_current_acknowledgements_from_every_advertised_node() {
+        use HostnameOrderUpdate::*;
+        let (mut tx, mut claim, [first, second, unrelated], response) = challenge_fixture();
         assert!(project_for(&mut tx, &unrelated, 10, 1, None).is_empty());
         for host in [&first, &second] {
             let projected = project_for(&mut tx, host, 10, 1, None);
@@ -823,6 +841,135 @@ mod tests {
             deliver(&tx, &first),
             Err(Failure::Rejected(ErrorCode::NotFound))
         ));
+    }
+
+    #[test]
+    fn challenge_refuses_old_identity_and_expired_offer_acknowledgements() {
+        let (mut tx, claim, [mut first, second, _], _) = challenge_fixture();
+        for node in [&first, &second] {
+            project_for(&mut tx, node, 10, 1, None);
+            project_for(&mut tx, node, 11, 2, Some(1));
+        }
+        let challenge_for =
+            |tx: &MemoryTransaction| order(tx, &claim).unwrap().unwrap().challenge.unwrap();
+        let is_acknowledged = |tx: &MemoryTransaction, at| {
+            challenge::acknowledged(tx, &claim, &challenge_for(tx), at).ok()
+        };
+        assert_eq!(is_acknowledged(&tx, 11), Some(true));
+
+        first.cluster.identity.revision += 1;
+        tx.put(
+            RecordKey::Subject(Subject::Object(obj(Collection::Nodes, first.id))),
+            Record::Resource(Resource::Node(first.clone())),
+        )
+        .unwrap();
+        assert_eq!(is_acknowledged(&tx, 11), Some(false));
+        project_for(&mut tx, &first, 11, 3, Some(2));
+        let receipt = |tx: &MemoryTransaction| {
+            challenge_for(tx)
+                .grants
+                .into_iter()
+                .find(|receipt| receipt.node == ingress::actor(&first))
+                .unwrap()
+        };
+        assert_eq!(receipt(&tx).acknowledged_until, 0);
+        assert_eq!(is_acknowledged(&tx, 11), Some(false));
+
+        let offered_until = receipt(&tx).offered_until;
+        project_for(&mut tx, &first, offered_until, 4, Some(3));
+        // An expired offer could only copy an already expired deadline.
+        // Check the receipt as well as the validator's freshness decision.
+        assert_eq!(receipt(&tx).acknowledged_until, 0);
+        assert_eq!(is_acknowledged(&tx, offered_until), Some(false));
+        for node in [&first, &second] {
+            project_for(&mut tx, node, offered_until, 5, None);
+            project_for(&mut tx, node, offered_until + 1, 6, Some(5));
+        }
+        assert_eq!(is_acknowledged(&tx, offered_until + 1), Some(true));
+    }
+
+    #[test]
+    fn certificate_delivery_requires_current_identity_grant_and_certificate() {
+        let (mut tx, mut claim, [first, ..], _) = challenge_fixture();
+        let actor = ingress::actor(&first);
+        let current_revision = first.cluster.identity.revision;
+        let now = 15;
+        maintenance::advance(&mut tx, now).unwrap();
+        let deliver = |tx: &MemoryTransaction, revision| {
+            keys::ingress_certificate(
+                tx,
+                Identity::Node(actor),
+                claim.route,
+                claim.generation,
+                revision,
+            )
+        };
+        let valid = HostnameCertificateLifetime {
+            not_before: now,
+            expires_at: now + 30,
+        };
+        for (case, revision, deadline, lifetime, fenced) in [
+            ("current", current_revision, now + 1, valid, false),
+            ("old identity", current_revision + 1, now + 1, valid, false),
+            ("expired grant", current_revision, now, valid, false),
+            (
+                "future certificate",
+                current_revision,
+                now + 1,
+                HostnameCertificateLifetime {
+                    not_before: now + 1,
+                    ..valid
+                },
+                false,
+            ),
+            (
+                "expired certificate",
+                current_revision,
+                now + 1,
+                HostnameCertificateLifetime {
+                    not_before: now - 1,
+                    expires_at: now,
+                },
+                false,
+            ),
+            ("fenced", current_revision, now + 1, valid, true),
+        ] {
+            claim.nodes[0].grant_deadline = Some(deadline);
+            tx.put(
+                RecordKey::HostnameClaim(claim.route),
+                Record::HostnameClaim(Box::new(claim.clone())),
+            )
+            .unwrap();
+            tx.put(
+                keys::material_key(&claim),
+                Record::HostnameCertificateMaterial(Box::new(HostnameCertificateMaterial {
+                    certificate: HostnameCertificate {
+                        attempt_id: claim.order_attempt.unwrap(),
+                        lifetime,
+                    },
+                    chain_pem: "fixture public chain".into(),
+                    key: wrapped_key(),
+                })),
+            )
+            .unwrap();
+            tx.put(
+                RecordKey::IngressFence(actor),
+                Record::ExecutionRevision(if fenced { claim.generation } else { 0 }),
+            )
+            .unwrap();
+            let result = deliver(&tx, revision);
+            if case == "current" {
+                assert!(matches!(
+                    result,
+                    Ok(View::HostnameIngressCertificate { .. })
+                ));
+            } else {
+                assert!(
+                    matches!(result, Err(Failure::Rejected(ErrorCode::NotFound))),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]
