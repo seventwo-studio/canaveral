@@ -2175,6 +2175,59 @@ mod tests {
     use super::*;
     use crate::node_enrolment::member::{connect, exchange};
 
+    /// The real client against control endpoints that cannot answer: a
+    /// dropped path (bound, never accepting, so TCP completes and TLS never
+    /// does) and a refused one are unreachable, which a host's reads treat
+    /// as in transit. Only a completed TCP connection whose handshake fails
+    /// still points at the trust bundle.
+    #[tokio::test]
+    async fn an_unreachable_control_is_a_network_failure_not_an_untrusted_one() {
+        let actor = NodeActor {
+            node_id: Uuid::from_u128(91),
+            incarnation: 1,
+        };
+        let authority = Authority::generate(actor, Uuid::from_u128(92)).unwrap();
+        let roots = [authority.certificate.clone()];
+        let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let refused = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let garbage = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let garbage_address = garbage.local_addr().unwrap();
+        let answering = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = garbage.accept().await {
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.0 400 Bad Request\r\n\r\n",
+                )
+                .await;
+            }
+        });
+        for (endpoints, name) in [
+            (vec![silent.local_addr().unwrap()], "dropped"),
+            (vec![refused], "refused"),
+            (vec![refused, silent.local_addr().unwrap()], "both"),
+        ] {
+            let error = super::super::member::connect(&endpoints, &roots, None)
+                .await
+                .err();
+            assert!(matches!(error, Some(Failure::Network)), "{name}: {error:?}");
+        }
+        let error = super::super::member::connect(&[garbage_address], &roots, None)
+            .await
+            .err();
+        assert!(
+            matches!(error, Some(Failure::Local(message)) if message.contains("trust bundle")),
+            "{error:?}"
+        );
+        answering.abort();
+    }
+
     #[test]
     fn a_store_cause_is_named_once_per_change_for_each_request_kind() {
         use crate::node_enrolment::mesh::tests::conditions;

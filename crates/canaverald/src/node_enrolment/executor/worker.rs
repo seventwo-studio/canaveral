@@ -874,12 +874,15 @@ impl Host {
                         .lock()
                         .map_err(engine_unavailable)?
                         .begin(project, boot, sent);
-                Ok(async move {
+                // A read past its bound reaches `apply` with this context, so
+                // it counts as failed in transit rather than vanishing.
+                let context = begin.then_some((boot, sent));
+                Ok((context, async move {
                     if !begin {
                         return Ok(None);
                     }
-                    Ok(Some((boot, sent, reader.endpoint_request(work).await)))
-                })
+                    reader.endpoint_request(work).await.map(Some)
+                }))
             },
             move |result| {
                 let Ok(mut publications) = host.publications.lock() else {
@@ -888,7 +891,10 @@ impl Host {
                 if !publications.contains_key(&generation) {
                     return false;
                 }
-                let Ok(Some((boot, sent, result))) = result else {
+                let Ok((Some((boot, sent)), result)) = result else {
+                    return true;
+                };
+                let Some(result) = result.transpose() else {
                     return true;
                 };
                 let Some((_, received)) =
