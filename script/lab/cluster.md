@@ -1207,6 +1207,31 @@ installed in 118 ms, and the direct probe to the exact local backend was
 still not accepted within the wait. Three passes in a row were not
 reached.
 
+## Ingress native case at 993d5a48 (single-machine rehearsal)
+
+This commit rounds the combined gate deadline once and admits against the
+kernel's effective cutoffs. The ingress case ran five times in a row in
+c1 from one test binary, built with two jobs. The plan was three runs,
+then two more if all three passed, because the earlier failure rate was
+one in three.
+
+| Run | Result |
+| --- | --- |
+| 1 (27.4 s) | Pass |
+| 2 (25.3 s) | Pass |
+| 3 (25.8 s) | Pass |
+| 4 (26.4 s) | Pass |
+| 5 (27.1 s) | Pass |
+
+No probe timed out, so the fixture's network dump never ran. The
+worker's timings matched the earlier runs. Attachment preparation took
+197 to 1884 ms, plus one 0 ms re-preparation in each run. Gate
+installation took 104 to 124 ms, with `installed=true` every time. The
+`native.rs` step that failed at 4d90c57c (line 622) and at f4c48ed0
+(line 656) passed all five times. Five passes in a row is evidence
+against the earlier one-in-three rate. It does not prove the race is
+gone, and it covers only this guest on one machine.
+
 ## Guest journal size
 
 Control logs every Raft heartbeat at INFO, about ten lines a second, for
