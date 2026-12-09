@@ -1290,6 +1290,113 @@ permit 83 c3's busybox client. Times are seconds from the cut.
   one from `openraft`, and none in five minutes after it.
 - Afterwards nginx had two Ready replicas and both clients were Ready.
 
+## Control cut, executor stop and a crash at 5cef7ae0 (single-machine rehearsal)
+
+The same three guests on one Mac ran these checks. They are not
+separate-machine acceptance. 5cef7ae0 replaced ce1c50a2 on all three
+guests in place, and ce1c50a2 stays the rollback. It adds two things:
+9b0b42ab resynchronises a report that control refuses as out of
+sequence, and 5cef7ae0 adds the replacement milestone lines. Times
+below come from journal timestamps.
+
+| Check | Result |
+| --- | --- |
+| 40 s cut: c3's names after the path returns | Both withdrawn with `row_absent` 0.4 and 0.5 s after the path returned. Client (permit 88) restored after 3.2 s, nginx (permit 89) after 10.3 s. No `permanent_report_stale` and no `placement_report_resync`, so the resync path did not run |
+| Executor stop for 30 s on c3 | Both old permits were classified `absent` with `reported_as_exit=false`, and no back-off was held. Offer to task start took 7.3 s for the client and 15.1 s for nginx |
+| SIGKILL of c3's nginx main process | Classified `exited` (137, `reported_as_exit=true`) after 0.6 s. Control logged `control_restart_backoff_held` 3.6 s after the kill and never released it. The replica stayed stopped for more than 150 s because the spec says `restartPolicy: never` |
+| Final state | nginx 2/2 Ready after two spec edits (see below), both clients Ready |
+| Store unavailability since the deploy | Five lines on c1 and one on c2, against none after the ce1c50a2 deploy (see below) |
+
+40 s cut. Times are seconds from the cut.
+
+- The gate expired at 17.4 s and HTTP to c2's replica stopped at 19.0 s.
+- The path returned at 40.1 s. The gate reopened at 40.8 s and HTTP
+  returned at 42.1 s.
+- c3's names were withdrawn at 40.5 s (client) and 40.6 s (nginx), both
+  with cause `row_absent`. c3's client got SERVFAIL from 41.3 to 48.5 s.
+- The client's name was restored at 43.3 s and nginx's at 50.4 s. c2's
+  client saw c3's address again at 49.7 s.
+- The member logged `placement_poll_withheld` once. No report was refused,
+  so the 9b0b42ab change was not exercised. The nginx delay matches its
+  readiness being re-established after the lapse: two health-check
+  successes at a 5 s interval. That explanation is an inference; no log
+  line records it.
+
+Executor stop for 30 s on c3: the stop was at 22:23:49.5 and the restart
+at 22:24:19.7. Permit 92 is the client's replacement and permit 93 is
+nginx's.
+
+| Milestone | Client (92) | nginx (93) |
+| --- | --- | --- |
+| Old permit classified `absent` | 22:24:24.0 (permit 88) | 22:24:25.4 (permit 89) |
+| `control_replacement_offered` for cleanup | 26.9 | 28.9 |
+| `control_replacement_offered` for the new permit | 28.9 | 30.9 |
+| `placement_dispatch_received` | 30.08 | 30.93 |
+| `placement_start_handed_off` | 30.18 | 31.03 |
+| `taken` (queued ms) | 30.27 (93) | 31.36 (349) |
+| `authorized` | 30.56 | 31.65 |
+| `images_pulled` | 32.61 | 42.48 |
+| `images_ready` | 33.45 | 43.32 |
+| `created` | 34.41 | 44.25 |
+| `network_attached` | 35.03 | 44.89 |
+| `task_started` | 36.21 | 46.02 |
+| `placement_start_confirmed` | 37.21 | 47.86 |
+| Ready in the service view | Not polled; the client has no health check | Between 57 and 61 (polled every 4 s) |
+
+- Control logs `control_replacement_offered` both when it offers the old
+  permit for cleanup and when it offers the new one
+  (`remote_placement.rs`, the `ready_to_clean` branch). The first line
+  for each service was the cleanup offer. No
+  `control_replacement_reserved` line appeared, because the replacement
+  reused the existing reservation on c3.
+- From the new-permit offer to task start took 7.3 s for the client and
+  15.1 s for nginx. Image work dominates: the `authorized` to
+  `images_pulled` step took 2.0 s for busybox and 10.8 s for nginx.
+  Unpacking took 0.8 s, create about 1 s, network attach 0.6 s and task
+  start 1.1 to 1.2 s.
+- The two tasks started 9.8 s apart, and 8.8 s of that is the nginx pull.
+  Before the pulls, the offers were 2.0 s apart and the dispatches 0.85 s
+  apart. During the restore rollouts below, nginx's pull also took 9.1
+  to 10.8 s alone, on both c2 and c3. So its length comes from the image
+  itself, not from contention.
+- The executor took 4.4 and 5.7 s after its restart to classify the two
+  old permits. Control offered the new permits 4.9 and 5.5 s after that.
+
+SIGKILL of nginx on c3. The kill was at 22:27:19.30, against the nginx
+master process of permit 93.
+
+| Time | Line |
+| --- | --- |
+| +0.59 s | c3: `host_executor_exit_classified`, `result=exited`, `natural_exit=(0, 137)`, `reported_as_exit=true` |
+| +1.21 s | control: committed remote container exit, status 137 |
+| +1.65 s | control: `control_replacement_offered` (cleanup of permit 93) |
+| +3.64 s | control: `control_restart_backoff_held` |
+| +3.65 s | control: `control_replacement_offered` (cleanup again) |
+| Then nothing for 150 s | No release, no dispatch. The service shows `93:stopped:x1`, `r0:placed@c3` and `replica_unready` |
+
+- The hold never ended because the spec says `restartPolicy: never`. For
+  a single-container service, control's `PermanentRestart` record then
+  has no retry time, so `restart_blocked` stays true. That is the
+  specified behaviour, but the log line names it as a restart back-off.
+  `containers.md` defines that line as waiting out 2^exits s plus the
+  10 s margin. A crash test with a timed back-off needs a service with
+  `onFailure` or `always`.
+- `containers.md` says a slot whose restart policy suppressed a
+  replacement reads `pending`. Here the step stayed `placed@c3`.
+- Restoring nginx: resubmitting the same spec only raised the record
+  version (163 to 164) and kept generation 1, so nothing was replaced.
+  Editing the health-check timeout from 3 s to 2 s opened generation 2,
+  and editing it back opened generation 3. Each rollout reached 2/2 Ready
+  in 46 s. The spec is unchanged from before the test.
+
+Store unavailability: since the deploy, control logged
+`control_store_unavailable` once, for a `mesh_plan` request at 22:21:46.4
+with cause `unclassified`. That was 50 s after the cut's path returned.
+c2's mesh worker logged the matching fetch failure. c1's own mesh worker
+logged `mesh plan fetch failed: Store unavailable` at 22:23:50.9,
+22:25:25.8, 22:28:55.8 and 22:29:50.8. The ce1c50a2 sweep found none. No
+effect on serving was visible.
+
 To leave and join again from a clean state, stop the host's units, then
 remove its containerd tasks and containers, the images of the
 organisation's namespace and the namespace itself, before the new
