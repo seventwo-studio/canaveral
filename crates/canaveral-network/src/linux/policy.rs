@@ -25,6 +25,31 @@ pub(crate) fn source(mac: &str, address: Ipv4Addr) -> [String; 2] {
     ]
 }
 
+/// The project's /20 in the routing pool. It holds the project's slice on
+/// every host.
+pub(crate) fn project_prefix(slice: Subnet) -> Subnet {
+    Subnet {
+        base: Ipv4Addr::from(u32::from(slice.base) & !4095),
+        prefix: 20,
+    }
+}
+
+/// Destinations a workload namespace routes through its gateway, beyond its
+/// connected subnet. A routed slice reaches the project's slices on other
+/// hosts through the gateway, whatever its egress; only explicit outbound
+/// egress adds a default route.
+pub(crate) fn guest_routes(subnet: Subnet, egress: Egress) -> Vec<String> {
+    let mut routes = Vec::new();
+    if subnet.routed() {
+        let project = project_prefix(subnet);
+        routes.push(format!("{}/{}", project.base, project.prefix));
+    }
+    if egress == Egress::Outbound {
+        routes.push("default".to_owned());
+    }
+    routes
+}
+
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Port {
     pub endpoint: Endpoint,
@@ -160,9 +185,10 @@ impl Filter<'_> {
         let mut mesh_ingress = String::new();
         let mut mesh_forwarding = String::new();
         if let Some(mesh) = self.mesh {
-            let project = Ipv4Addr::from(u32::from(self.subnet.base) & !4095);
-            mesh_ingress = format!("  iifname \"{mesh}\" ip saddr {project}/20 ip saddr != {subnet} ip daddr {subnet} accept\n");
-            mesh_forwarding = format!("  iifname \"{b}\" oifname \"{mesh}\" ip saddr {subnet} ip daddr {project}/20 ip daddr != {subnet} accept\n  iifname \"{mesh}\" oifname \"{b}\" ip saddr {project}/20 ip saddr != {subnet} ip daddr {subnet} accept\n");
+            let project = project_prefix(self.subnet);
+            let project = format!("{}/{}", project.base, project.prefix);
+            mesh_ingress = format!("  iifname \"{mesh}\" ip saddr {project} ip saddr != {subnet} ip daddr {subnet} accept\n");
+            mesh_forwarding = format!("  iifname \"{b}\" oifname \"{mesh}\" ip saddr {subnet} ip daddr {project} ip daddr != {subnet} accept\n  iifname \"{mesh}\" oifname \"{b}\" ip saddr {project} ip saddr != {subnet} ip daddr {subnet} accept\n");
         }
         writeln!(rules, " chain address_guard {{ type filter hook prerouting priority raw; policy accept;\n{mesh_ingress}  iifname != \"{b}\" ip saddr {subnet} drop\n  iifname != \"{b}\" ip daddr {subnet} drop\n }}").expect("String writes");
         let dns = self.dns_port;
@@ -303,6 +329,34 @@ mod tests {
         assert!(text.contains("oifname \"cv3\" oifname @live ether type ip ether daddr 02:00:00:00:00:03 ip daddr 10.161.0.3 accept"));
         assert!(!text.contains("ether type ip6"));
         assert_eq!(text.matches("\n  drop\n").count(), 4);
+    }
+
+    /// Without the project route a workload on a routed slice has only its
+    /// connected /26, so a connection to another host's replica fails in
+    /// its own namespace before a packet leaves it.
+    #[test]
+    fn routed_workloads_route_the_project_prefix_through_their_gateway() {
+        let routed = Subnet {
+            base: Ipv4Addr::new(10, 128, 16, 64),
+            prefix: 26,
+        };
+        assert_eq!(guest_routes(routed, Egress::None), ["10.128.16.0/20"]);
+        assert_eq!(
+            guest_routes(routed, Egress::Outbound),
+            ["10.128.16.0/20", "default"]
+        );
+        let local = Subnet {
+            base: Ipv4Addr::new(10, 161, 0, 0),
+            prefix: 24,
+        };
+        assert!(guest_routes(local, Egress::None).is_empty());
+        assert_eq!(guest_routes(local, Egress::Outbound), ["default"]);
+        // A /26 outside the routing pool is a local subnet.
+        let pool_shaped = Subnet {
+            base: Ipv4Addr::new(10, 161, 0, 64),
+            prefix: 26,
+        };
+        assert!(guest_routes(pool_shaped, Egress::None).is_empty());
     }
 
     #[test]

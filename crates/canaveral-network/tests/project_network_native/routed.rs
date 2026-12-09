@@ -274,6 +274,31 @@ pub(super) fn run() {
     let a_handle = attach(&mut a, project, &client, 201, a_address);
     let b_handle = attach(&mut b, project, &server, 202, b_address);
     let q_handle = attach(&mut b, other, &foreign, 203, q_address);
+    // With Egress::None a routed workload still routes its project's /20
+    // through its gateway, or a connection to another host's replica fails
+    // in its own namespace before a packet leaves it.
+    for (guest, slice, prefix) in [
+        (&client, a_slice, "10.128.0.0/20"),
+        (&server, b_slice, "10.128.0.0/20"),
+        (&foreign, other_slice, "10.128.16.0/20"),
+    ] {
+        let routes = ip(&["-n", guest.0, "-4", "-j", "route", "show"]);
+        let routes: serde_json::Value = serde_json::from_slice(&routes.stdout).unwrap();
+        let routes: Vec<_> = routes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|route| (route["dst"].as_str().unwrap_or_default(), route["gateway"].as_str()))
+            .collect();
+        let gateway = slice.gateway().to_string();
+        assert!(
+            routes.contains(&(prefix, Some(gateway.as_str()))),
+            "{} lacks {prefix} via {gateway}: {routes:?}",
+            guest.0
+        );
+        assert!(!routes.iter().any(|(dst, _)| *dst == "default"), "{} has a default route", guest.0);
+    }
+    println!("native packet proof: routed workloads route their project prefix through the gateway");
 
     let executable = std::env::current_exe().unwrap();
     let connect = |address: Ipv4Addr| client.command(&executable)

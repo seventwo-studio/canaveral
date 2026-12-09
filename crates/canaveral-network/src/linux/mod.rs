@@ -746,16 +746,17 @@ impl Linux {
         // The guest needs an up interface for its connected route. The
         // host port stays down until the filtering transaction is installed.
         self.guest(target, &["link", "set", "dev", &peer, "up"])?;
-        if endpoint.spec.egress == Egress::Outbound {
+        let gateway = after.subnet.gateway().to_string();
+        for destination in policy::guest_routes(after.subnet, endpoint.spec.egress) {
             self.guest(
                 target,
                 &[
                     "-4",
                     "route",
                     "add",
-                    "default",
+                    &destination,
                     "via",
-                    &after.subnet.gateway().to_string(),
+                    &gateway,
                     "dev",
                     &peer,
                 ],

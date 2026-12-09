@@ -5292,6 +5292,13 @@ coverage:
       - job: core/foundation
         tests: [canaverald-bin::node_enrolment::executor::threads::tests::every_is_due_once_per_period_and_first_at_once]
   - capabilities:
+      - feature:project-network-routed-workload-project-route
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::routed_workloads_route_the_project_prefix_through_their_gateway]
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
+  - capabilities:
       - feature:project-dns-per-source-limit
     checks:
       - job: core/project-network

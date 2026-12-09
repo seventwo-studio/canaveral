@@ -10,7 +10,7 @@ Enrolled Linux hosts can also use committed routed project slices.
 | Ensure | Install the project generation on a subnet selected deterministically from the configured private range. Probe other subnets in a deterministic order when a live project already holds the first choice. |
 | Ensure routed | Install the exact committed /26 and verify the host and mesh ranges before adding the bridge. |
 | Attach | Reserve an address and return a handle bound to the project, assignment and attachment. The Linux consumer supplies an open descriptor for a network namespace that contains only loopback. Outbound attachments need an uplink and timed attachments need at least four seconds remaining at admission. |
-| Attach routed | Install the exact reserved address on the routed slice. This path requires an attachment deadline and permits project traffic only. |
+| Attach routed | Install the exact reserved address on the routed slice. The workload namespace routes the project's /20 through the slice gateway, whatever its egress, so it reaches the project's slices on other hosts; only `Egress::Outbound` adds a default route. This path requires an attachment deadline and permits project traffic only. |
 | Ready | Add or withdraw the service and replica name from the project's `cnv` DNS zone. |
 | Renew deadline | Replace a live attachment's cutoff with a strictly later certified deadline in the same boot. The exact handle and previously installed cutoff bind the change. |
 | Fence | Withdraw all endpoints of the assignment and block their traffic. An optional deadline also fences the endpoints in the kernel. |
@@ -100,6 +100,12 @@ show zero matches before reuse.
 | Over the mesh | Match the WireGuard interface and the project prefix in both directions. On receipt, the raw prerouting guard admits only sources in the project's own /20 outside the local slice, towards the local slice; host addresses and other projects' sources are dropped before routing. The local bridge still requires the live attachment address and MAC. |
 | External egress | Default to `Egress::None`. `Egress::Outbound` can use the configured uplink with NAT. It excludes private, loopback, link-local, carrier NAT, benchmark, multicast and configured node, mesh and control addresses. Return traffic must be tracked and use the same uplink. The product default belongs to the owner. |
 | IPv6 and other Ethernet types | Drop at the bridge guard. This adapter assigns IPv4 addresses. |
+
+Placement does not consider egress. The host executor attaches every
+workload with `Egress::None`, and the service specification has no egress
+requirement to place against. Adding one, with a host egress capability and
+a placement reason for hosts without it, is an owner decision and a format
+change.
 
 Configure the denied list with all additional node, mesh and control-plane
 destinations reachable through the uplink. The threat model includes malformed
