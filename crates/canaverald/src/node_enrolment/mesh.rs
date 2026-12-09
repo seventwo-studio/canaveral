@@ -706,6 +706,13 @@ pub(super) struct PeerStatus {
     direct_path_verified: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     project_prefixes: Vec<canaveral_mesh::ProjectPrefix>,
+    /// The peer's planned mesh endpoint, for the host route check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<SocketAddr>,
+    /// This host has lost the provisioned route to the peer's endpoint.
+    /// The path counts as unverified until an operator restores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    underlay_route_missing: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -716,6 +723,9 @@ pub(super) struct Status {
     peers: Vec<PeerStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kernel_deadline: Option<(Uuid, Duration)>,
+    /// A condition only an operator can clear, by its log name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs_operator: Option<String>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -741,6 +751,7 @@ impl Status {
             gate: GateState::Closed,
             peers: Vec::new(),
             kernel_deadline: None,
+            needs_operator: None,
         }
     }
 }
@@ -971,6 +982,7 @@ pub(super) async fn drive<F, Fut>(
     let mut refresh = tokio::time::interval(STATUS_REFRESH);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut client: Option<worker::Client> = None;
+    let mut underlay = Underlay::default();
     let mut unavailable_logged = false;
     let mut previous_fetch_error = None;
     loop {
@@ -982,7 +994,7 @@ pub(super) async fn drive<F, Fut>(
                     if status.is_err() {
                         client = None;
                     }
-                    write_report(runtime, &canonical_state, status.unwrap_or_else(|_| Status::unavailable()));
+                    write_report(runtime, &canonical_state, status.unwrap_or_else(|_| Status::unavailable()), &mut underlay, endpoint);
                 }
                 continue;
             }
@@ -1024,7 +1036,7 @@ pub(super) async fn drive<F, Fut>(
             let result = loop {
                 tokio::select! {
                     result = &mut fetching => break result,
-                    _ = refresh.tick() => write_report(runtime, &canonical_state, lane.status().await?),
+                    _ = refresh.tick() => write_report(runtime, &canonical_state, lane.status().await?, &mut underlay, endpoint),
                 }
             };
             let fetch_error = match &result {
@@ -1060,11 +1072,21 @@ pub(super) async fn drive<F, Fut>(
             tracing::warn!("mesh_unavailable: local mesh worker or qualification unavailable");
         }
         unavailable_logged = status.condition == Condition::MeshUnavailable;
-        write_report(runtime, &canonical_state, status);
+        write_report(runtime, &canonical_state, status, &mut underlay, endpoint);
     }
 }
 
-fn write_report(runtime: &Path, state: &Path, status: Status) {
+fn write_report(
+    runtime: &Path,
+    state: &Path,
+    mut status: Status,
+    underlay: &mut Underlay,
+    local: SocketAddr,
+) {
+    #[cfg(target_os = "linux")]
+    underlay.check(local, &mut status, host_route, std::time::Instant::now());
+    #[cfg(not(target_os = "linux"))]
+    let _ = (underlay, local, &mut status);
     let report = StatusReport {
         state_directory: state.to_path_buf(),
         observed_at: now(),
@@ -1073,6 +1095,123 @@ fn write_report(runtime: &Path, state: &Path, status: Status) {
     };
     if let Ok(bytes) = serde_json::to_vec(&report) {
         let _ = private_file::write(&runtime.join(STATUS_FILE), &bytes, true);
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+/// Canaveral's own route protocol, which the mesh provisioner gives its
+/// host routes to mesh endpoints.
+const OWNED_ROUTE_PROTOCOL: u8 = 99;
+#[cfg(target_os = "linux")]
+const _: () = assert!(OWNED_ROUTE_PROTOCOL == canaveral_mesh::linux::OWNED_ROUTE_PROTOCOL);
+#[cfg(any(test, target_os = "linux"))]
+const UNDERLAY_ROUTE_MISSING: &str = "mesh_underlay_route_missing";
+
+/// The route a host-namespace lookup matched for one destination.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy)]
+struct HostRoute {
+    prefix: u8,
+    protocol: u8,
+    unicast: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn host_route(destination: std::net::Ipv4Addr) -> std::io::Result<Option<HostRoute>> {
+    Ok(
+        canaveral_mesh::linux::host_route(destination)?.map(|route| HostRoute {
+            prefix: route.prefix,
+            protocol: route.protocol,
+            unicast: route.unicast,
+        }),
+    )
+}
+
+/// The host routes the provisioner installs to the mesh endpoints live in
+/// the daemon's network namespace, outside the worker's view. The kernel
+/// removes them without a route notification when their uplink loses its
+/// last IPv4 address, as when a network manager restarts and renews DHCP,
+/// so the daemon looks them up on every status refresh. A missing route is
+/// a condition only an operator can clear: the daemon may lack the
+/// privilege to add host routes, and the provisioner's state is the
+/// record of what they were.
+#[derive(Default)]
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+struct Underlay {
+    /// Set once this namespace has shown the provisioned route to the
+    /// local endpoint. Until then the routes are not this namespace's to
+    /// check, as for a daemon outside the provisioned host namespace.
+    armed: bool,
+    missing: std::collections::BTreeSet<IpAddr>,
+    reminded: Option<std::time::Instant>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Underlay {
+    fn check(
+        &mut self,
+        local: SocketAddr,
+        status: &mut Status,
+        lookup: impl Fn(std::net::Ipv4Addr) -> std::io::Result<Option<HostRoute>>,
+        now: std::time::Instant,
+    ) {
+        let provisioned = |address: IpAddr| match address {
+            // A failed lookup counts as missing.
+            IpAddr::V4(address) => lookup(address).is_ok_and(|route| {
+                route.is_some_and(|route| {
+                    route.prefix == 32 && route.unicast && route.protocol == OWNED_ROUTE_PROTOCOL
+                })
+            }),
+            // The provisioner routes IPv4 endpoints only.
+            IpAddr::V6(_) => true,
+        };
+        let local_route = provisioned(local.ip());
+        self.armed |= local_route;
+        if !self.armed {
+            return;
+        }
+        let mut missing = std::collections::BTreeSet::new();
+        if !local_route {
+            missing.insert(local.ip());
+        }
+        let mut peers = Vec::new();
+        for peer in &mut status.peers {
+            let Some(endpoint) = peer.endpoint else {
+                continue;
+            };
+            let route = provisioned(endpoint.ip());
+            if !route {
+                missing.insert(endpoint.ip());
+            }
+            if !(route && local_route) {
+                peer.underlay_route_missing = true;
+                peer.direct_path_verified = false;
+                peers.push(peer.node_id);
+            }
+        }
+        if !missing.is_empty() {
+            status.needs_operator = Some(UNDERLAY_ROUTE_MISSING.into());
+            if missing != self.missing
+                || self
+                    .reminded
+                    .is_none_or(|at| now.duration_since(at) >= REPAIR_REMINDER)
+            {
+                tracing::warn!(
+                    condition = UNDERLAY_ROUTE_MISSING,
+                    endpoints = ?missing,
+                    ?peers,
+                    "the host route to a mesh endpoint is missing; rerun the mesh provisioner's prepare command to restore it"
+                );
+                self.reminded = Some(now);
+            }
+        } else if !self.missing.is_empty() {
+            tracing::info!(
+                condition = "mesh_underlay_route_restored",
+                "the host routes to the mesh endpoints are back"
+            );
+            self.reminded = None;
+        }
+        self.missing = missing;
     }
 }
 

@@ -8,6 +8,7 @@ pub(super) const CONTAINERS: &str = "containers.v1.Containers";
 pub(super) const SNAPSHOTS: &str = "snapshots.v1.Snapshots";
 pub(super) const TASKS: &str = "tasks.v1.Tasks";
 pub(super) const IMAGES: &str = "images.v1.Images";
+pub(super) const LEASES: &str = "leases.v1.Leases";
 pub(super) const VERSION: &str = "version.v1.Version";
 
 #[derive(Message)]
@@ -269,6 +270,24 @@ pub(super) struct SnapshotList {
 pub(super) struct Tasks {
     #[prost(message, repeated, tag = "1")]
     pub tasks: Vec<Task>,
+}
+
+#[derive(Message)]
+pub(super) struct Images {
+    #[prost(message, repeated, tag = "1")]
+    pub images: Vec<Image>,
+}
+
+#[derive(Message)]
+pub(super) struct Lease {
+    #[prost(string, tag = "1")]
+    pub id: String,
+}
+
+#[derive(Message)]
+pub(super) struct Leases {
+    #[prost(message, repeated, tag = "1")]
+    pub leases: Vec<Lease>,
 }
 
 #[derive(Message)]

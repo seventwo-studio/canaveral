@@ -275,7 +275,7 @@ async fn hostname_challenge_is_acknowledged_by_both_advertised_nodes_over_mtls()
                 &mut connection,
                 ingress::Request::Snapshot {
                     nonce,
-                    observations: Vec::new(),
+                    observations: IngressObservations::Complete(Default::default()),
                     challenge_ack,
                 },
             )

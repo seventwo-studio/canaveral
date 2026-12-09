@@ -858,6 +858,73 @@ struct Admission {
     ingress_withdrawals: std::sync::Mutex<MemberWindow>,
     placement_attestations: std::sync::Mutex<BTreeMap<Uuid, MeshPlacementAdmission>>,
     mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
+    store_unavailable: StoreUnavailable,
+}
+
+/// Control answered a host's report or mesh plan fetch `Unavailable`. The
+/// cause is read from the store's state at that moment; it is diagnostic only.
+const STORE_UNAVAILABLE: &str = "control_store_unavailable";
+/// Report requests, for `STORE_UNAVAILABLE`.
+const REPORT: &str = "report";
+/// Mesh plan fetches, for `STORE_UNAVAILABLE`.
+const MESH_PLAN: &str = "mesh_plan";
+
+/// Names a store cause once per change for each request kind; any other
+/// answer to that kind ends the stretch.
+#[derive(Default)]
+struct StoreUnavailable(std::sync::Mutex<BTreeMap<&'static str, &'static str>>);
+
+impl StoreUnavailable {
+    /// Returns whether this answer was logged.
+    fn answered(&self, request: &'static str, cause: Option<&'static str>) -> bool {
+        let mut last = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cause) = cause else {
+            last.remove(request);
+            return false;
+        };
+        if last.insert(request, cause) == Some(cause) {
+            return false;
+        }
+        tracing::warn!(
+            condition = STORE_UNAVAILABLE,
+            request,
+            cause,
+            "control's store could not answer a host"
+        );
+        true
+    }
+}
+
+/// The store's own cause, or a refused service clock permit when the store
+/// sees nothing else wrong.
+async fn store_unavailable_cause(store: &SqliteStore, replicated: bool) -> &'static str {
+    let cause = store.unavailable_cause();
+    if cause == canaveral_store::UnavailableCause::Unclassified
+        && replicated
+        && canaverald::control_features::require_ephemeral_clock(store)
+            .await
+            .is_err()
+    {
+        return "clock_unavailable";
+    }
+    cause.name()
+}
+
+async fn note_store_answer(services: Services<'_>, request: &'static str, reply: &Reply) {
+    let cause = if matches!(
+        reply,
+        Reply::Rejected {
+            code: ErrorCode::Unavailable
+        }
+    ) {
+        Some(store_unavailable_cause(services.store, services.replicated).await)
+    } else {
+        None
+    };
+    services.limits.store_unavailable.answered(request, cause);
 }
 
 impl Default for Admission {
@@ -878,6 +945,7 @@ impl Default for Admission {
             ingress_withdrawals: MemberWindow::new(64).into(),
             placement_attestations: std::sync::Mutex::default(),
             mesh_read_back: std::sync::Mutex::default(),
+            store_unavailable: StoreUnavailable::default(),
         }
     }
 }
@@ -1139,6 +1207,7 @@ async fn connection(
         return write_frame(&mut stream, &reply, ingress::REPLY_BYTES).await;
     }
     if let Request::PlacementV1 { request } = request {
+        let report = matches!(request, placement::Request::Report { .. });
         let reply_limit = if matches!(request, placement::Request::ProjectEndpoints { .. }) {
             placement::PROJECT_ENDPOINT_REPLY_BYTES
         } else {
@@ -1156,6 +1225,9 @@ async fn connection(
                 code: ErrorCode::InvalidCredentials,
             },
         };
+        if report {
+            note_store_answer(services, REPORT, &reply).await;
+        }
         return write_frame(&mut stream, &reply, reply_limit).await;
     }
     if let Request::MeshV1 { request } = request {
@@ -1171,6 +1243,7 @@ async fn connection(
                 code: ErrorCode::InvalidCredentials,
             },
         };
+        note_store_answer(services, MESH_PLAN, &reply).await;
         return write_frame(&mut stream, &reply, mesh::REPLY_BYTES).await;
     }
     if let Request::Checkpoint { anchor } = request {
@@ -2138,6 +2211,92 @@ mod renewal_replication_tests;
 mod tests {
     use super::*;
     use crate::node_enrolment::member::{connect, exchange};
+
+    /// The real client against control endpoints that cannot answer: a
+    /// dropped path (bound, never accepting, so TCP completes and TLS never
+    /// does) and a refused one are unreachable, which a host's reads treat
+    /// as in transit. Only a completed TCP connection whose handshake fails
+    /// still points at the trust bundle.
+    #[tokio::test]
+    async fn an_unreachable_control_is_a_network_failure_not_an_untrusted_one() {
+        let actor = NodeActor {
+            node_id: Uuid::from_u128(91),
+            incarnation: 1,
+        };
+        let authority = Authority::generate(actor, Uuid::from_u128(92)).unwrap();
+        let roots = [authority.certificate.clone()];
+        let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let refused = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let garbage = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let garbage_address = garbage.local_addr().unwrap();
+        let answering = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = garbage.accept().await {
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.0 400 Bad Request\r\n\r\n",
+                )
+                .await;
+            }
+        });
+        for (endpoints, name) in [
+            (vec![silent.local_addr().unwrap()], "dropped"),
+            (vec![refused], "refused"),
+            (vec![refused, silent.local_addr().unwrap()], "both"),
+        ] {
+            let error = super::super::member::connect(&endpoints, &roots, None)
+                .await
+                .err();
+            assert!(matches!(error, Some(Failure::Network)), "{name}: {error:?}");
+        }
+        let error = super::super::member::connect(&[garbage_address], &roots, None)
+            .await
+            .err();
+        assert!(
+            matches!(error, Some(Failure::Local(message)) if message.contains("trust bundle")),
+            "{error:?}"
+        );
+        answering.abort();
+    }
+
+    #[test]
+    fn a_store_cause_is_named_once_per_change_for_each_request_kind() {
+        use crate::node_enrolment::mesh::tests::conditions;
+        let named = StoreUnavailable::default();
+        let (_, logged) = conditions(|| {
+            assert!(named.answered(REPORT, Some("writer_busy")));
+            assert!(!named.answered(REPORT, Some("writer_busy")));
+            // Each request kind keeps its own stretch.
+            assert!(named.answered(MESH_PLAN, Some("writer_busy")));
+            assert!(named.answered(REPORT, Some("no_leader")));
+            // Any other answer ends the stretch, so a recurrence is named.
+            assert!(!named.answered(REPORT, None));
+            assert!(named.answered(REPORT, Some("no_leader")));
+        });
+        assert_eq!(
+            logged,
+            vec![("WARN".to_owned(), STORE_UNAVAILABLE.to_owned()); 4]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_service_clock_is_named_when_the_store_sees_nothing_else() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = fixture(directory.path(), &directory.path().join("store.db")).await;
+        assert_eq!(store_unavailable_cause(&store, false).await, "unclassified");
+        // A store that holds no replicated control state refuses the clock
+        // permit a replicated report needs.
+        assert_eq!(
+            store_unavailable_cause(&store, true).await,
+            "clock_unavailable"
+        );
+    }
 
     pub(super) async fn enrol_host(
         store: &SqliteStore,

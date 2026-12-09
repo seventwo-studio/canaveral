@@ -1,5 +1,6 @@
 use super::*;
-use canaverald::ingress::{Clock, Platform};
+use canaverald::ingress::{Clock, Platform, Refusal, Report};
+use std::collections::{BTreeMap, BTreeSet};
 
 // Up to 512 TCP publications plus bounded HTTP-01 grants with explicit addresses.
 pub(super) const REPLY_BYTES: usize = 8 * 1024 * 1024;
@@ -9,7 +10,7 @@ pub(super) const REPLY_BYTES: usize = 8 * 1024 * 1024;
 pub(super) enum Request {
     Snapshot {
         nonce: Uuid,
-        observations: Vec<IngressObservation>,
+        observations: IngressObservations,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         challenge_ack: Option<Version>,
     },
@@ -143,7 +144,7 @@ pub(super) async fn exchange(
 }
 
 const WITHDRAWAL_JOURNAL_VERSION: u8 = 1;
-const WITHDRAWAL_ACK_BUDGET: Duration = Duration::from_millis(250);
+const WITHDRAWAL_ACK_BUDGET: Duration = Duration::from_millis(INGRESS_ACK_BUDGET_MILLIS);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,16 +299,15 @@ where
     P: FnMut(Uuid) -> Probe,
     Probe: std::future::Future<Output = Option<u64>>,
 {
-    use canaverald::ingress::{ChallengeResponder, Engine, Horizon, Refusal};
+    use canaverald::ingress::{ChallengeResponder, Engine, Horizon};
     let engine = Engine::spawn(recipient.actor(), clock.clone(), platform.connector())
         .map_err(|_| local("could not start ingress forwarding reactor"))?;
     let file = directory.join("ingress-withdrawals.json");
     let (mut journal, mut created) = load_withdrawals(&file, recipient)?;
     let descriptor_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
     let mut capacity_refused = false;
-    let mut cadence = Duration::from_millis(700);
-    let mut observations = Vec::new();
-    let mut observation_offset = 0;
+    let mut cadence = Duration::from_millis(INGRESS_FASTEST_REFRESH_MILLIS);
+    let mut observations = IngressObservations::default();
     let mut challenges: Option<ChallengeResponder> = None;
     loop {
         tokio::time::sleep(cadence).await;
@@ -341,9 +341,7 @@ where
         let Some(mut projection) = reply.projection.map(|projection| *projection) else {
             continue;
         };
-        cadence = Duration::from_millis(700.max(5_000_u64.div_ceil(u64::from(
-            projection.limits.node_refreshes_per_five_seconds.max(1),
-        ))));
+        cadence = Duration::from_millis(projection.limits.refresh_interval_millis());
         let permits_capacity = canaverald::ingress::descriptor_budget_allows(
             descriptor_limit,
             projection.limits.node_listeners,
@@ -378,21 +376,13 @@ where
             }
         }
         if capacity_refused {
-            let count = projection.publications.len();
-            if count > 0 {
-                for index in 0..count.min(MAX_INGRESS_OBSERVATIONS) {
-                    let publication =
-                        &projection.publications[(observation_offset + index) % count];
-                    observations.push(IngressObservation {
-                        listener: IngressRetirement {
-                            route: publication.route,
-                            generation: publication.generation,
-                        },
-                        state: IngressRuntimeState::DescriptorLimitInsufficient,
-                    });
-                }
-                observation_offset = (observation_offset + MAX_INGRESS_OBSERVATIONS) % count;
-            }
+            observations =
+                complete_observations(projection.publications.iter().map(|publication| {
+                    (
+                        publication.generation,
+                        IngressRuntimeState::DescriptorLimitInsufficient,
+                    )
+                }));
             continue;
         }
         let Some((probe_boot, probe_start)) = clock.sample() else {
@@ -421,19 +411,10 @@ where
             })
         });
         // Platform preparation can block without extending the old engine horizon.
-        let Ok(prepared) = platform.prepare(&projection, horizon, &bound).await else {
+        let Ok(mut prepared) = platform.prepare(&projection, horizon, &bound).await else {
             continue;
         };
-        observations.extend(
-            prepared
-                .address_in_use
-                .iter()
-                .take(MAX_INGRESS_OBSERVATIONS)
-                .map(|&(route, generation)| IngressObservation {
-                    listener: IngressRetirement { route, generation },
-                    state: IngressRuntimeState::ListenerAddressInUse,
-                }),
-        );
+        let address_in_use = std::mem::take(&mut prepared.address_in_use);
         let responder = ChallengeResponder::from_projection(
             recipient.actor(),
             clock.as_ref(),
@@ -447,43 +428,109 @@ where
             continue;
         };
         challenges = responder;
-        for (listener, reason) in report
-            .refused
-            .into_iter()
-            .take(MAX_INGRESS_OBSERVATIONS - observations.len())
-        {
-            let state = match reason {
-                Refusal::ProjectConnectionShareExhausted => {
-                    IngressRuntimeState::ProjectConnectionShareExhausted
-                }
-                Refusal::NodeConnectionLimitExhausted => {
-                    IngressRuntimeState::NodeConnectionLimitExhausted
-                }
-            };
-            if !observations.iter().any(|entry| entry.listener == listener) {
-                observations.push(IngressObservation { listener, state });
-            }
-        }
-        let count = report.listening.len();
-        if count > 0 {
-            for index in 0..count.min(MAX_INGRESS_OBSERVATIONS - observations.len()) {
-                let listener = report.listening[(observation_offset + index) % count];
-                if !observations.iter().any(|entry| entry.listener == listener) {
-                    observations.push(IngressObservation {
-                        listener,
-                        state: IngressRuntimeState::Listening,
-                    });
-                }
-            }
-            observation_offset = (observation_offset + MAX_INGRESS_OBSERVATIONS) % count;
-        }
+        observations = listener_observations(report, address_in_use);
     }
+}
+
+fn listener_observations(
+    report: Report,
+    address_in_use: BTreeSet<(Object, Version)>,
+) -> IngressObservations {
+    let mut states: BTreeMap<_, _> = report
+        .listening
+        .into_iter()
+        .map(|listener| (listener.generation, IngressRuntimeState::Listening))
+        .collect();
+    for (listener, reason) in report.refused {
+        let state = match reason {
+            Refusal::ProjectConnectionShareExhausted => {
+                IngressRuntimeState::ProjectConnectionShareExhausted
+            }
+            Refusal::NodeConnectionLimitExhausted => {
+                IngressRuntimeState::NodeConnectionLimitExhausted
+            }
+        };
+        states.insert(listener.generation, state);
+    }
+    for (_, generation) in address_in_use {
+        states.insert(generation, IngressRuntimeState::ListenerAddressInUse);
+    }
+    complete_observations(states)
+}
+
+fn complete_observations(
+    states: impl IntoIterator<Item = (Version, IngressRuntimeState)>,
+) -> IngressObservations {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (generation, state) in states {
+        groups.entry(state).or_default().push(generation);
+    }
+    IngressObservations::Complete(groups)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{future::Future, pin::Pin};
+
+    #[test]
+    fn ingress_reports_every_listener_in_one_bounded_request() {
+        let count = u64::from(MAX_INGRESS_LISTENERS_PER_NODE);
+        let route = Object {
+            id: Uuid::from_u128(4),
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(5),
+                    project_id: Uuid::from_u128(6),
+                },
+                resource_kind: PermanentKind::Route,
+            },
+        };
+        let generations: Vec<_> = (u64::MAX - count + 1..=u64::MAX).collect();
+        let report = Report {
+            closed: Vec::new(),
+            listening: generations
+                .iter()
+                .map(|&generation| IngressRetirement {
+                    route: Object {
+                        id: Uuid::from_u128(u128::from(generation)),
+                        ..route
+                    },
+                    generation,
+                })
+                .collect(),
+            bound: Vec::new(),
+            refused: Vec::new(),
+        };
+        let request = super::super::Request::IngressV1 {
+            request: Request::Snapshot {
+                nonce: Uuid::from_u128(1),
+                observations: listener_observations(report, BTreeSet::new()),
+                challenge_ack: Some(u64::MAX),
+            },
+        };
+        let frame = serde_json::to_vec(&request).unwrap();
+        assert!(
+            frame.len() <= REQUEST_LIMIT,
+            "report has {} bytes",
+            frame.len()
+        );
+        let super::super::Request::IngressV1 {
+            request:
+                Request::Snapshot {
+                    observations: IngressObservations::Complete(states),
+                    challenge_ack: Some(u64::MAX),
+                    ..
+                },
+        } = serde_json::from_slice(&frame).unwrap()
+        else {
+            panic!("expected a complete ingress report");
+        };
+        assert_eq!(
+            states,
+            BTreeMap::from([(IngressRuntimeState::Listening, generations)])
+        );
+    }
 
     #[test]
     fn ingress_withdrawal_journal_recovers_and_discards_an_older_incarnation() {
@@ -671,7 +718,7 @@ mod tests {
     async fn ingress_wire_reports_the_failed_reply_stage() {
         let request = Request::Snapshot {
             nonce: Uuid::from_u128(1),
-            observations: Vec::new(),
+            observations: IngressObservations::default(),
             challenge_ack: None,
         };
         let invalid_frames: &[(&[u8], &str)] = &[
@@ -748,7 +795,7 @@ mod tests {
         let body = serde_json::to_value(super::super::Request::IngressV1 {
             request: Request::Snapshot {
                 nonce,
-                observations: Vec::new(),
+                observations: IngressObservations::default(),
                 challenge_ack: None,
             },
         })

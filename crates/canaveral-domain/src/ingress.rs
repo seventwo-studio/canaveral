@@ -1,6 +1,9 @@
 use crate::{NodeActor, Object, ProjectScope, Timestamp, Version};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr},
+};
 use uuid::Uuid;
 
 pub const MAX_INGRESS_BINDS: usize = 32;
@@ -8,7 +11,16 @@ pub const MAX_INGRESS_PORT_RANGES: usize = 64;
 pub const MAX_INGRESS_NODES_PER_ROUTE: usize = 64;
 pub const MAX_INGRESS_LISTENERS_PER_NODE: u16 = 512;
 pub const MAX_INGRESS_ROUTES_PER_PROJECT: u16 = 256;
-pub const MIN_INGRESS_REFRESHES_PER_FIVE_SECONDS: u16 = 4;
+pub const INGRESS_REFRESH_WINDOW_MILLIS: u64 = 5_000;
+pub const INGRESS_FASTEST_REFRESH_MILLIS: u64 = 700;
+pub const INGRESS_OBSERVATION_SECONDS: u64 = 3;
+pub const INGRESS_ACK_BUDGET_MILLIS: u64 = 250;
+
+// Reserve one committed-clock tick and room for acknowledgement and preparation.
+const STATUS_REFRESH_BUDGET_MILLIS: u64 =
+    INGRESS_OBSERVATION_SECONDS * 1_000 - 1_000 - INGRESS_ACK_BUDGET_MILLIS - 500;
+pub const MIN_INGRESS_REFRESHES_PER_FIVE_SECONDS: u16 =
+    INGRESS_REFRESH_WINDOW_MILLIS.div_ceil(STATUS_REFRESH_BUDGET_MILLIS) as u16;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +45,15 @@ pub const MAX_INGRESS_IDLE_SECONDS: u32 = 86_400;
 
 const fn default_idle_seconds() -> u32 {
     60
+}
+
+impl IngressLimits {
+    pub fn refresh_interval_millis(self) -> u64 {
+        INGRESS_FASTEST_REFRESH_MILLIS.max(
+            INGRESS_REFRESH_WINDOW_MILLIS
+                .div_ceil(u64::from(self.node_refreshes_per_five_seconds.max(1))),
+        )
+    }
 }
 
 impl Default for IngressLimits {
@@ -201,7 +222,7 @@ pub struct IngressProjection {
 
 pub const MAX_INGRESS_OBSERVATIONS: usize = 32;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IngressRuntimeState {
     NoReadyReplica,
@@ -228,4 +249,25 @@ pub struct HostnameChallengeGrant {
     pub hostname: String,
     pub addresses: Vec<IpAddr>,
     pub response: crate::HostnameChallengeResponse,
+}
+
+/// A complete observation contains only the installation-wide claim generation
+/// for each route. Grouping by state keeps all 512 reports within one frame.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IngressObservations {
+    Legacy(Vec<IngressObservation>),
+    Complete(BTreeMap<IngressRuntimeState, Vec<Version>>),
+}
+
+impl Default for IngressObservations {
+    fn default() -> Self {
+        Self::Legacy(Vec::new())
+    }
+}
+
+impl From<Vec<IngressObservation>> for IngressObservations {
+    fn from(observations: Vec<IngressObservation>) -> Self {
+        Self::Legacy(observations)
+    }
 }

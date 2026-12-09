@@ -144,7 +144,7 @@ async fn seed_routes(f: &Fixture, withdraw: bool, https: bool) {
         Mutation::IssueIngressProjection {
             node,
             identity_revision: host.cluster.identity.revision,
-            observations: Vec::new(),
+            observations: IngressObservations::default(),
             challenge_ack: None,
         },
         None,

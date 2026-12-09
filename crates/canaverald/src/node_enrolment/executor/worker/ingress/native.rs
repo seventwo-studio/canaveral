@@ -2,6 +2,7 @@ use super::*;
 use canaverald::ingress::Engine;
 use serde_json::Value;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command as Process;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -159,13 +160,14 @@ fn make_network(id: u128) -> network::Network {
 
 fn spec(controller: &Controller, network: network::Network, id: u128) -> network::AttachmentSpec {
     let now = controller.clock().unwrap();
+    let replica = format!("fixture-replica-{id}").try_into().unwrap();
     let id = Uuid::from_u128(id);
     network::AttachmentSpec {
         network,
         attachment: id.try_into().unwrap(),
         assignment: id.try_into().unwrap(),
         service: "fixture-service".to_owned().try_into().unwrap(),
-        replica: "fixture-replica".to_owned().try_into().unwrap(),
+        replica,
         egress: network::Egress::None,
         deadline: Some(network::Deadline {
             millis: NonZeroU64::new(now.millis.get() + 60_000).unwrap(),
@@ -177,7 +179,6 @@ fn spec(controller: &Controller, network: network::Network, id: u128) -> network
 fn attach(
     controller: &mut Controller,
     network: network::Network,
-    subnet: network::Subnet,
     endpoint: Ipv4Addr,
     id: u64,
 ) -> (network::NetNamespace, network::AttachmentHandle) {
@@ -204,23 +205,6 @@ fn attach(
             )
             .unwrap(),
         network::Outcome::Updated,
-    );
-    let data = ip(&guest, &["-j", "link", "show", "type", "veth"]);
-    let links: Vec<Value> = serde_json::from_slice(&data).unwrap();
-    let peer = links[0]["ifname"].as_str().unwrap();
-    let block = Ipv4Addr::from(u32::from(endpoint) & !4095);
-    ip(
-        &guest,
-        &[
-            "-4",
-            "route",
-            "replace",
-            &format!("{block}/20"),
-            "via",
-            &subnet.gateway().to_string(),
-            "dev",
-            peer,
-        ],
     );
     (guest, handle)
 }
@@ -263,6 +247,33 @@ fn direct(target: Target) -> tokio::net::TcpStream {
     tokio::net::TcpStream::from_std(socket).unwrap()
 }
 
+fn dump_probe_state(namespace: &network::NetNamespace, backend: Ipv4Addr) {
+    enter(namespace, move || {
+        let backend = backend.to_string();
+        for (program, args) in [
+            (
+                "/usr/sbin/nft",
+                &["list", "table", "inet", "cnv_ingress"][..],
+            ),
+            ("/usr/sbin/ip", &["-d", "link", "show"][..]),
+            ("/usr/sbin/ip", &["-4", "addr", "show"][..]),
+            ("/usr/sbin/ip", &["-4", "route", "show"][..]),
+            ("/usr/sbin/ip", &["-4", "neigh", "show"][..]),
+            ("/usr/sbin/conntrack", &["-L", "-d", backend.as_str()][..]),
+        ] {
+            match Process::new(program).args(args).output() {
+                Ok(output) => eprintln!(
+                    "{program} {args:?}: {}\n{}{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                ),
+                Err(error) => eprintln!("{program} {args:?}: {error}"),
+            }
+        }
+    });
+}
+
 async fn refused(target: Target) {
     let socket = std::thread::spawn(move || open_socket(&target))
         .join()
@@ -298,15 +309,55 @@ async fn exchange(
     .unwrap()
 }
 
+async fn wait_for_listener(
+    platform: &LinuxPlatform,
+    projection: &IngressProjection,
+    mut snapshot: impl FnMut() -> Horizon,
+    route: Object,
+    permit: Version,
+) -> (Horizon, PreparedPorts) {
+    let lease = snapshot().lease_deadline_nanos;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let horizon = Horizon {
+                lease_deadline_nanos: lease,
+                ..snapshot()
+            };
+            let prepared = platform.prepare(projection, horizon, &[]).await.unwrap();
+            assert!(
+                prepared.address_in_use.is_empty(),
+                "expected the listener address to be free"
+            );
+            // A successful batch can omit a deferred publication. A returned
+            // listener and its exact backend gate confirm admission together.
+            if !prepared.ports.is_empty() && prepared.gates.contains_key(&(route, permit)) {
+                return (horizon, prepared);
+            }
+            tokio::time::sleep(Duration::from_millis(
+                projection.limits.refresh_interval_millis(),
+            ))
+            .await;
+        }
+    })
+    .await
+    .expect("ingress listener never obtained its local backend gate")
+}
+
 #[tokio::test]
 #[ignore = "requires isolated Linux network namespaces, nftables and conntrack"]
 async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() {
     assert_eq!(std::env::var("CNV_INGRESS_FIXTURE").as_deref(), Ok("1"));
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
     let first = network::NetNamespace::ingress().unwrap();
     let second = network::NetNamespace::ingress().unwrap();
     connect_mesh(&first, &second);
-    let local_state = tempfile::tempdir().unwrap();
-    let remote_state = tempfile::tempdir().unwrap();
+    let mut journal = tempfile::Builder::new();
+    journal.permissions(fs::Permissions::from_mode(0o700));
+    let local_state = journal.tempdir().unwrap();
+    let remote_state = journal.tempdir().unwrap();
     let mut local = controller(&first, &local_state.path().canonicalize().unwrap());
     let mut remote = controller(&second, &remote_state.path().canonicalize().unwrap());
     let floors = network_floors();
@@ -328,10 +379,10 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
     let sibling_address = Ipv4Addr::new(10, 128, 0, 4);
     let remote_address = Ipv4Addr::new(10, 128, 0, 66);
     let foreign_address = Ipv4Addr::new(10, 128, 16, 2);
-    let (local_guest, local_handle) = attach(&mut local, project, first_slice, local_address, 11);
-    let (sibling, _) = attach(&mut local, project, first_slice, sibling_address, 12);
-    let (remote_guest, _) = attach(&mut remote, project, second_slice, remote_address, 13);
-    let (foreign_guest, _) = attach(&mut local, foreign, foreign_slice, foreign_address, 14);
+    let (local_guest, local_handle) = attach(&mut local, project, local_address, 11);
+    let (sibling, _) = attach(&mut local, project, sibling_address, 12);
+    let (remote_guest, _) = attach(&mut remote, project, remote_address, 13);
+    let (foreign_guest, _) = attach(&mut local, foreign, foreign_address, 14);
     let gateway = first_slice.gateway();
     let local_listen = listener(&local_guest, local_address);
     let remote_listen = listener(&remote_guest, remote_address);
@@ -392,7 +443,8 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         Horizon {
             boot,
             sent_nanos: sent.0,
-            lease_deadline_nanos: sent.0 + 8_000_000_000,
+            lease_deadline_nanos: sent.0
+                + (INGRESS_GRANT_SECONDS - INGRESS_ACTIVATION_MARGIN_SECONDS) * 1_000_000_000,
         }
     };
     let subject = SubjectId {
@@ -424,7 +476,7 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         node,
         revision: 1,
         clock: 10,
-        grant_deadline: 45,
+        grant_deadline: 10 + INGRESS_GRANT_SECONDS,
         limits: IngressLimits::default(),
         preparations: Vec::new(),
         withdrawals: Vec::new(),
@@ -480,31 +532,6 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
             &ingress_port.0,
         ],
     );
-    let inbound = listener(&ingress, source);
-    let local_guest = Arc::new(local_guest);
-    // Each denied destination has a live listener. These probes bypass the
-    // dialer's target check and exercise the packet gate in both directions.
-    let probes = protected
-        .iter()
-        .map(|listener| {
-            target(
-                ingress.clone(),
-                source,
-                listener.local_addr().unwrap(),
-                local_backend,
-            )
-        })
-        .chain([target(
-            local_guest.clone(),
-            local_address,
-            inbound.local_addr().unwrap(),
-            local_backend,
-        )]);
-    for probe in probes {
-        refused(probe).await;
-    }
-    drop(inbound);
-
     let prefix = canaveral_mesh::ProjectPrefix::try_from(second_slice.base).unwrap();
     let prefixes = BTreeSet::from([(other_node, prefix)]);
     let _prefix_updates =
@@ -526,14 +553,11 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
     assert_eq!(prepared.ports.len(), 1);
     assert!(prepared.address_in_use.is_empty());
     let gate = prepared.gates[&(route, remote_backend.permit)];
-    assert_eq!(
-        gate.accept_until / 1_000_000,
-        (current.sent_nanos + 3_000_000_000) / 1_000_000
-    );
-    assert_eq!(
-        gate.flow_until / 1_000_000,
-        current.lease_deadline_nanos / 1_000_000
-    );
+    let requested_accept = current.sent_nanos + 3_000_000_000;
+    assert!(gate.accept_until <= requested_accept);
+    assert!(requested_accept - gate.accept_until < 1_010_000_000);
+    assert!(gate.flow_until <= current.lease_deadline_nanos);
+    assert!(current.lease_deadline_nanos - gate.flow_until < 1_010_000_000);
     engine
         .reconcile_prepared(current, projection.clone(), prepared)
         .await
@@ -545,6 +569,35 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
             <= u32::from(canaveral_mesh::MESH_MTU) - 40
     );
     copy_response(&mut remote_stream, &mut remote_peer).await;
+
+    let inbound = listener(&ingress, source);
+    let local_guest = Arc::new(local_guest);
+    // Each denied destination has a live listener. These probes bypass the
+    // dialer's target check and exercise the packet gate in both directions.
+    let probes = protected
+        .iter()
+        .map(|listener| {
+            target(
+                ingress.clone(),
+                source,
+                listener.local_addr().unwrap(),
+                local_backend,
+            )
+        })
+        .chain([target(
+            local_guest.clone(),
+            local_address,
+            inbound.local_addr().unwrap(),
+            local_backend,
+        )]);
+    let mut checks = tokio::task::JoinSet::new();
+    for probe in probes {
+        checks.spawn(refused(probe));
+    }
+    while let Some(result) = checks.join_next().await {
+        result.unwrap();
+    }
+    drop(inbound);
 
     let mut kernel_client = direct(target(
         ingress.clone(),
@@ -585,11 +638,13 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
     copy_response(&mut kernel_client, &mut kernel_backend).await;
 
     sleep_until(&clock, gate.flow_until).await;
-    kernel_backend.write_all(b"past cutoff").await.unwrap();
+    let _ = kernel_backend.write_all(b"past cutoff").await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(350), kernel_client.read(&mut [0]))
-            .await
-            .is_err()
+        !matches!(
+            tokio::time::timeout(Duration::from_millis(350), kernel_client.read(&mut [0])).await,
+            Ok(Ok(bytes)) if bytes > 0
+        ),
+        "kernel forwarded payload after the flow cutoff"
     );
     drop(kernel_backend);
     drop(kernel_client);
@@ -602,8 +657,11 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         ));
     }
 
-    let current = horizon();
-    let prepared = platform.prepare(&projection, current, &[]).await.unwrap();
+    // The packet cutoff may round down before the attachment lease expires.
+    sleep_until(&clock, current.lease_deadline_nanos).await;
+    let (current, prepared) =
+        wait_for_listener(&platform, &projection, horizon, route, local_backend.permit).await;
+    let reopened_gate = prepared.gates[&(route, local_backend.permit)];
     drop(prepared);
     assert!(
         veths(&ingress).is_empty(),
@@ -621,10 +679,26 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         )
     };
     let probe = direct(exact());
-    let (accepted, _) = tokio::time::timeout(WAIT, local_listen.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let (accepted, _) = match tokio::time::timeout(WAIT, local_listen.accept()).await {
+        Ok(result) => result.unwrap(),
+        Err(error) => {
+            eprintln!(
+                "probe {:?} to {:?}, socket error {:?}",
+                probe.local_addr(),
+                probe.peer_addr(),
+                probe.take_error()
+            );
+            eprintln!(
+                "reopened gate {reopened_gate:?}, boot-clock sample {:?}",
+                clock.sample_non_decreasing()
+            );
+            eprintln!("ingress namespace:");
+            dump_probe_state(&ingress, local_address);
+            eprintln!("mesh namespace:");
+            dump_probe_state(&first, local_address);
+            panic!("local backend did not accept the post-cutoff probe: {error}");
+        }
+    };
     drop((probe, accepted));
     let mut empty = projection.clone();
     empty.publications[0].project_connections = 0;
@@ -640,8 +714,8 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
 
     // Restore authority briefly so an explicit withdrawal must close a live stream.
     projection.revision += 1;
-    let current = horizon();
-    let prepared = platform.prepare(&projection, current, &[]).await.unwrap();
+    let (current, prepared) =
+        wait_for_listener(&platform, &projection, horizon, route, local_backend.permit).await;
     engine
         .reconcile_prepared(current, projection.clone(), prepared)
         .await
@@ -675,14 +749,62 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
 
     // Keep a second attachment in the journal and fence it before replaying
     // cleanup. This uses the controller's actual network fence path.
-    let mut fenced = empty;
+    let mut fenced = projection;
     fenced.revision += 1;
-    fenced.publications[0].generation += 1;
-    fenced.publications[0].assignment_id = Uuid::from_u128(17);
-    fenced.publications[0].project_connections = 2;
-    let fenced_row = Row::from(&fenced.publications[0]).unwrap();
-    let prepared = restarted.prepare(&fenced, horizon(), &[]).await.unwrap();
+    fenced.withdrawals.clear();
+    let mut publication = empty.publications.pop().unwrap();
+    publication.generation += 1;
+    publication.assignment_id = Uuid::from_u128(17);
+    publication.project_connections = 2;
+    for backend in &mut publication.backends {
+        backend.valid_until += 10;
+    }
+    let fenced_row = Row::from(&publication).unwrap();
+
+    // A cold attachment can take longer than the packet gate's three-second
+    // snapshot window. Prepare it under the lease, then use a fresh snapshot
+    // for admission without extending that lease.
+    fenced.preparations.push(IngressPreparation {
+        listener: fenced_row.retirement,
+        assignment_id: publication.assignment_id,
+        source: publication.source,
+        source_slice_generation: publication.source_slice_generation,
+    });
+    let preparation = horizon();
+    let prepared = restarted.prepare(&fenced, preparation, &[]).await.unwrap();
+    assert!(prepared.ports.is_empty());
+    assert!(
+        restarted
+            .state
+            .lock()
+            .unwrap()
+            .live
+            .get(&key(fenced_row.retirement))
+            .is_some_and(|live| live.activated),
+        "restarted worker could not prepare the new attachment"
+    );
+
+    fenced.revision += 1;
+    fenced.preparations.clear();
+    fenced.publications.push(publication);
+    let admission = Horizon {
+        lease_deadline_nanos: preparation.lease_deadline_nanos,
+        ..horizon()
+    };
+    let prepared = restarted.prepare(&fenced, admission, &[]).await.unwrap();
+    assert!(
+        prepared.address_in_use.is_empty(),
+        "withdrawn listener still occupies its public address"
+    );
+    assert!(
+        prepared.gates.contains_key(&(route, local_backend.permit)),
+        "restarted worker did not install the local backend gate"
+    );
     assert_eq!(prepared.ports.len(), 1);
+    assert_eq!(
+        prepared.ports[0].listener.local_addr().unwrap(),
+        public_address
+    );
     drop(prepared);
     {
         let mut networks = host.networks().unwrap();
@@ -760,14 +882,19 @@ fn veths(namespace: &network::NetNamespace) -> Vec<(String, String)> {
 }
 
 fn assert_ipv4_only(namespace: &network::NetNamespace, port: &str) {
+    let links: Vec<Value> =
+        serde_json::from_slice(&ip(namespace, &["-j", "link", "show", "dev", port])).unwrap();
+    assert!(
+        matches!(links.as_slice(), [link] if link["ifname"] == port),
+        "{port}: {links:?}"
+    );
     let addresses: Vec<Value> =
         serde_json::from_slice(&ip(namespace, &["-j", "-6", "addr", "show", "dev", port])).unwrap();
-    assert_eq!(addresses.len(), 1, "{addresses:?}");
     assert!(
-        addresses[0]["addr_info"]
-            .as_array()
-            .is_some_and(Vec::is_empty),
-        "{addresses:?}"
+        addresses
+            .iter()
+            .all(|entry| entry["addr_info"].as_array().is_none_or(Vec::is_empty)),
+        "{port} has an IPv6 address: {addresses:?}"
     );
     let routes: Vec<Value> =
         serde_json::from_slice(&ip(namespace, &["-j", "-6", "route", "show", "dev", port]))

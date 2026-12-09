@@ -1063,28 +1063,37 @@ pub(super) async fn connect(
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     tokio::time::timeout(DEADLINE, async {
         let mut diagnostic = None;
+        // Whether any endpoint completed TCP and then failed its handshake.
+        // Only then is the trust bundle a plausible cause: an endpoint that
+        // refused, dropped or never answered is unreachable, not untrusted.
+        let mut handshake_failed = false;
         for endpoint in endpoints {
             let result = tokio::time::timeout(Duration::from_secs(4), async {
-                let stream = TcpStream::connect(endpoint)
-                    .await
-                    .map_err(|_| Failure::Network)?;
+                let stream = TcpStream::connect(endpoint).await.map_err(|_| None)?;
                 connector
                     .connect(
-                        ServerName::try_from(SERVER_NAME).map_err(|_| crypto_error())?,
+                        ServerName::try_from(SERVER_NAME).map_err(|_| Some(crypto_error()))?,
                         stream,
                     )
                     .await
-                    .map_err(|error| handshake_error(&error).unwrap_or(Failure::Network))
+                    .map_err(|error| Some(handshake_error(&error).unwrap_or(Failure::Network)))
             })
             .await;
             match result {
                 Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(Failure::Local(message))) => diagnostic = Some(Failure::Local(message)),
-                _ => {}
+                Ok(Err(Some(Failure::Local(message)))) => {
+                    diagnostic = Some(Failure::Local(message));
+                }
+                Ok(Err(Some(_))) => handshake_failed = true,
+                Ok(Err(None)) | Err(_) => {}
             }
         }
         Err(diagnostic.unwrap_or_else(|| {
-            local("could not authenticate a control node with the configured trust bundle")
+            if handshake_failed {
+                local("could not authenticate a control node with the configured trust bundle")
+            } else {
+                Failure::Network
+            }
         }))
     })
     .await
@@ -1333,7 +1342,7 @@ pub(super) async fn contact_placement(
             let remaining_ms = mesh::probe_grant(&probe, controller.node_id)
                 .await
                 .filter(|remaining| *remaining >= 10_000)
-                .ok_or(Failure::Api(ErrorCode::Unavailable))?;
+                .ok_or(Failure::Local(placement::POLL_WITHHELD))?;
             write_frame(
                 &mut stream,
                 &placement::Proof {

@@ -628,7 +628,14 @@ impl LinuxPlatform {
             millis: admission.millis.min(through),
             ..admission
         };
-        let backends = self.gate(row, live, eligible, local, fresh, deadline)?;
+        let started = std::time::Instant::now();
+        let backends = self.gate(row, live, eligible, local, fresh, deadline);
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            installed = backends.is_ok(),
+            "ingress packet gate installation finished"
+        );
+        let (backends, fresh, deadline) = backends?;
         live.gate = Some(InstalledGate {
             backends,
             window: GateWindow {
@@ -645,6 +652,7 @@ impl LinuxPlatform {
         row: Row,
         deadline: network::Deadline,
     ) -> io::Result<()> {
+        let started = std::time::Instant::now();
         state.remember(row)?;
         let row_key = key(row.retirement);
         {
@@ -689,16 +697,20 @@ impl LinuxPlatform {
                     .ensure_ingress(row.network, row.subnet, floors)
                     .map_err(network_error)?;
                 let namespace = Arc::new(network::NetNamespace::ingress().map_err(network_error)?);
-                let name: network::EndpointName = "canaveral-ingress"
+                let attachment = Uuid::new_v4();
+                let service = "canaveral-ingress"
                     .to_owned()
+                    .try_into()
+                    .map_err(network_error)?;
+                let replica = format!("ingress-{}", attachment.simple())
                     .try_into()
                     .map_err(network_error)?;
                 let spec = network::AttachmentSpec {
                     network: row.network,
-                    attachment: Uuid::new_v4().try_into().map_err(network_error)?,
+                    attachment: attachment.try_into().map_err(network_error)?,
                     assignment: row.assignment,
-                    service: name.clone(),
-                    replica: name,
+                    service,
+                    replica,
                     egress: network::Egress::None,
                     deadline: Some(deadline),
                 };
@@ -720,6 +732,10 @@ impl LinuxPlatform {
             self.host.activate_ingress(row)?;
             live.activated = true;
         }
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "ingress attachment preparation finished"
+        );
         Ok(())
     }
 
@@ -731,7 +747,7 @@ impl LinuxPlatform {
         local: &LocalBackends,
         fresh: network::Deadline,
         deadline: network::Deadline,
-    ) -> io::Result<Vec<IngressBackend>> {
+    ) -> io::Result<(Vec<IngressBackend>, network::Deadline, network::Deadline)> {
         let mut network = self.host.networks()?;
         let Networks { controller, floors } = &mut *network;
         let endpoint = controller
@@ -761,7 +777,7 @@ impl LinuxPlatform {
         } else {
             deadline
         };
-        controller
+        let (fresh, deadline) = controller
             .gate_ingress(
                 &endpoint,
                 &live.namespace,
@@ -771,7 +787,7 @@ impl LinuxPlatform {
                 floors,
             )
             .map_err(network_error)?;
-        Ok(admitted)
+        Ok((admitted, fresh, deadline))
     }
 
     fn retire_blocking(&self, retirement: IngressRetirement) -> io::Result<()> {
@@ -965,7 +981,7 @@ fn open_socket(target: &Target) -> io::Result<TcpStream> {
 #[cfg(all(test, feature = "native-host-fixture"))]
 mod native;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-host-fixture"))]
 mod tests {
     use super::*;
 

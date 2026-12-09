@@ -9262,3 +9262,98 @@ async fn loss_history_survives_sigkill_on_either_side_of_durable_boundaries() {
         db.close().await.unwrap();
     }
 }
+
+#[test]
+fn a_startup_timeout_is_named_apart_from_a_refusal() {
+    use crate::{Startup, STARTUP_REFUSED, STARTUP_TIMED_OUT, TASK_OUTLIVED_SHUTDOWN};
+    assert_eq!(super::startup_outcome(Ok(())), Startup::Ready);
+    assert_eq!(
+        super::startup_outcome(Err(std::io::ErrorKind::TimedOut.into())),
+        Startup::TimedOut
+    );
+    // Every refusal reaches the deadline helper wrapped as `Other`.
+    assert_eq!(
+        super::startup_outcome(Err(std::io::Error::other(crate::OpenError::RaftStartup))),
+        Startup::Refused
+    );
+    assert_eq!(STARTUP_TIMED_OUT, "raft_store_startup_timed_out");
+    assert_eq!(STARTUP_REFUSED, "raft_store_startup_refused");
+    assert_eq!(TASK_OUTLIVED_SHUTDOWN, "raft_store_task_outlived_shutdown");
+}
+
+#[tokio::test]
+async fn unavailable_causes_are_named_and_shutdown_releases_its_own_lane_holds() {
+    use crate::UnavailableCause;
+    let clock = Arc::new(TokioClock);
+    let network = MemoryNetwork::new(401, clock);
+    let identity = PeerIdentity {
+        installation_id: Uuid::from_u128(401),
+        node_id: Uuid::from_u128(402),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = ReplicationOptions::new(network.attach(identity).unwrap());
+    options.gate = Arc::new(TestGate::default());
+    let store = SqliteStore::create_replicated(
+        dir.path().join("store.db"),
+        OpenOptions::default(),
+        options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.unavailable_cause(), UnavailableCause::Unclassified);
+
+    // A write that holds the writer past a second names a busy writer, and
+    // keeps naming it for a while after it ends.
+    let (started_tx, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let database = store.database.clone();
+    let held = tokio::spawn(async move {
+        database
+            .run(move |_| {
+                let _ = started_tx.send(());
+                let _ = wait.recv();
+                Ok(())
+            })
+            .await
+    });
+    started.await.unwrap();
+    tokio::time::sleep(crate::database::WRITER_BUSY + Duration::from_millis(50)).await;
+    assert_eq!(store.unavailable_cause(), UnavailableCause::WriterBusy);
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+    assert_eq!(store.unavailable_cause(), UnavailableCause::WriterBusy);
+
+    store.database.mark_gate_fault();
+    assert_eq!(store.unavailable_cause(), UnavailableCause::GateFault);
+
+    // Shutdown lets go of every hold of its own, so only a task that kept
+    // a clone is named.
+    let lane = Arc::downgrade(store.replication.as_ref().unwrap());
+    let holder = store.replication.clone();
+    let _ = store.shutdown().await;
+    assert_eq!(crate::lane_holders(Some(lane.clone())), Some(1));
+    drop(holder);
+    assert_eq!(crate::lane_holders(Some(lane)), None);
+
+    let names: Vec<_> = [
+        UnavailableCause::GateFault,
+        UnavailableCause::RaftStopped,
+        UnavailableCause::WriterBusy,
+        UnavailableCause::NoLeader,
+        UnavailableCause::Unclassified,
+    ]
+    .map(UnavailableCause::name)
+    .into();
+    assert_eq!(
+        names,
+        [
+            "gate_fault",
+            "raft_stopped",
+            "writer_busy",
+            "no_leader",
+            "unclassified"
+        ]
+    );
+}

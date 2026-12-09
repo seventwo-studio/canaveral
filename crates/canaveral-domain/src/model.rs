@@ -559,7 +559,7 @@ pub enum Mutation {
     IssueIngressProjection {
         node: NodeActor,
         identity_revision: Version,
-        observations: Vec<crate::IngressObservation>,
+        observations: crate::IngressObservations,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         challenge_ack: Option<Version>,
     },

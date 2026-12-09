@@ -8,6 +8,8 @@ mod dns_tcp;
 mod flows;
 #[cfg(any(target_os = "linux", test))]
 mod forwarder;
+#[cfg(any(target_os = "linux", test))]
+mod ingress_deadline;
 mod journal;
 #[cfg(any(target_os = "linux", test))]
 #[path = "linux/link.rs"]

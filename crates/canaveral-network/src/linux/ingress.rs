@@ -1,4 +1,5 @@
 use super::*;
+use crate::ingress_deadline::{boot_cutoff, wall_cutoff};
 use std::fmt::Write as _;
 
 const ATTACHMENT_SERVICE: &str = "canaveral-ingress";
@@ -64,7 +65,13 @@ impl Linux {
         destinations: &BTreeSet<SocketAddrV4>,
         fresh: Deadline,
         deadline: Deadline,
-    ) -> Result<(), Error> {
+    ) -> Result<(Deadline, Deadline), Error> {
+        let epoch = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::Engine)
+        };
+        let wall = epoch()?;
         let now = self.now()?;
         let remaining = deadline.millis.get().saturating_sub(now.millis.get());
         let incoming = fresh.millis.get().saturating_sub(now.millis.get());
@@ -77,12 +84,8 @@ impl Linux {
         {
             return Err(Error::Engine);
         }
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| Error::Engine)?
-            .as_secs();
-        let cutoff = epoch.saturating_add(remaining / 1000);
-        let new_cutoff = epoch.saturating_add(incoming / 1000);
+        let cutoff = wall_cutoff(wall, remaining).ok_or(Error::Engine)?;
+        let new_cutoff = wall_cutoff(wall, incoming).ok_or(Error::Engine)?;
         let tables = self.ingress_nft(target, &["-j", "list", "ruleset"], None)?;
         let entries = nft_entries(&tables)?;
         let mut rules = String::new();
@@ -134,7 +137,19 @@ impl Linux {
         {
             return Err(Error::Engine);
         }
-        Ok(())
+        if destinations.is_empty() {
+            return Ok((fresh, deadline));
+        }
+        let boot = self.now()?;
+        let wall = epoch()?;
+        let installed = |requested: Deadline, cutoff| Deadline {
+            clock: requested.clock,
+            millis: requested.millis.min(
+                NonZeroU64::new(boot_cutoff(boot.millis.get(), wall, cutoff))
+                    .unwrap_or(NonZeroU64::MIN),
+            ),
+        };
+        Ok((installed(fresh, new_cutoff), installed(deadline, cutoff)))
     }
 }
 
@@ -277,7 +292,8 @@ impl ProjectNetworks<Linux> {
     }
 
     /// The namespace gate confines traffic even if the proxy attempts the
-    /// wrong port. It is installed before a listener can be handed over.
+    /// wrong port. Return the effective admission and flow cutoffs after
+    /// reading back the installed rules.
     pub fn gate_ingress(
         &mut self,
         endpoint: &Endpoint,
@@ -286,7 +302,7 @@ impl ProjectNetworks<Linux> {
         fresh: Deadline,
         deadline: Deadline,
         floors: &AuthorityFloors,
-    ) -> Result<(), Error> {
+    ) -> Result<(Deadline, Deadline), Error> {
         let network = endpoint.spec.network;
         let found = self.ingress_endpoint(network, endpoint.spec.assignment, floors)?;
         if found.as_ref() != Some(endpoint)

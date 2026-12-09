@@ -8,7 +8,7 @@ pub(super) struct RefreshWindow {
 
 impl RefreshWindow {
     fn admit(&mut self, node: NodeActor, now: Instant, limit: u16) -> bool {
-        let age = Duration::from_secs(5);
+        let age = Duration::from_millis(INGRESS_REFRESH_WINDOW_MILLIS);
         self.requests.retain(|_, times| {
             times
                 .back()

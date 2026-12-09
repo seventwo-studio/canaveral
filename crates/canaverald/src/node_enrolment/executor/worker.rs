@@ -56,6 +56,78 @@ struct Tool {
     sha256: String,
 }
 
+impl Settings {
+    fn cgroups(&self) -> containers::CgroupBudget {
+        containers::CgroupBudget {
+            parent: self.cgroup_parent.clone(),
+            limits: containers::Limits {
+                cpu_millis: self.cpu_millis,
+                memory_bytes: self.memory_bytes,
+                processes: self.process_limit,
+            },
+        }
+    }
+
+    fn container_runtime(&self) -> Result<containers::Runtime, Failure> {
+        let organisation =
+            containers::Id::try_from(self.organisation).map_err(engine_unavailable)?;
+        containers::Runtime::open(
+            &self.runtime_root,
+            containers::ContainerdConfig {
+                organisation,
+                supervisor_key: None,
+                cgroups: self.cgroups(),
+                image_disk: containers::ImageDiskBudget {
+                    root: self.image_root.clone(),
+                    max_cache_bytes: self.image_cache_bytes,
+                    max_image_bytes: self.image_bytes,
+                },
+                socket: self.containerd_socket.clone(),
+                version: self.containerd_version.clone(),
+                ctr: self.ctr.container()?,
+                shim: self.shim.container()?,
+                runc: self.runc.container()?,
+            },
+            &container_floors(),
+        )
+        .map_err(|_| local("host_executor_containerd_unavailable"))
+    }
+}
+
+impl ClearNamespace {
+    pub(crate) fn run(self) -> Result<serde_json::Value, Failure> {
+        let settings: Settings =
+            load(&self.config)?.ok_or_else(|| local("host_executor_configuration_missing"))?;
+        let _owner = own_queue(&self.queue)?;
+        let mut runtime = settings.container_runtime()?;
+        let previous = self.previous_journal;
+        match runtime
+            .clear_foreign_namespace(previous)
+            .map_err(engine_unavailable)?
+        {
+            Ok(images) => {
+                tracing::info!(
+                    condition = "host_executor_namespace_cleared",
+                    %previous,
+                    images,
+                    "removed the container namespace a previous executor journal left behind"
+                );
+                Ok(serde_json::json!({"previousJournal": previous, "imagesRemoved": images}))
+            }
+            Err(refusal) => {
+                let condition = clear_refusal_condition(&refusal);
+                tracing::warn!(
+                    condition,
+                    %previous,
+                    ?refusal,
+                    "refused to clear the container namespace; nothing was deleted"
+                );
+                Err(local(condition))
+            }
+        }
+    }
+}
+
 impl Tool {
     fn container(&self) -> Result<containers::VerifiedTool, Failure> {
         containers::VerifiedTool::new(self.path.clone(), self.sha256.clone())
@@ -143,6 +215,46 @@ struct Publication {
     handle: network::AttachmentHandle,
     local_until: Option<Instant>,
     consumer_refused: bool,
+    /// Whether the resolver has answered for this replica yet, and why it
+    /// stopped if it has, so each change is logged once.
+    local_name: Option<Result<(), project_endpoints::Lapse>>,
+}
+
+const LOCAL_NAME_WITHDRAWN: &str = "host_executor_local_name_withdrawn";
+const LOCAL_NAME_RESTORED: &str = "host_executor_local_name_restored";
+
+impl Publication {
+    /// Logs when the resolver stops or resumes answering for this replica
+    /// while its own task still runs. Nothing is logged before the first
+    /// answer.
+    fn record_local_name(&mut self, now: Result<(), project_endpoints::Lapse>) {
+        let permit = self.work.permit.id;
+        match (self.local_name, now) {
+            (Some(Err(_)), Ok(())) => {
+                tracing::info!(
+                    condition = LOCAL_NAME_RESTORED,
+                    permit,
+                    "local name answered again"
+                );
+            }
+            (Some(Ok(())), Err(lapse)) => tracing::warn!(
+                condition = LOCAL_NAME_WITHDRAWN,
+                cause = lapse.cause(),
+                permit,
+                "local name withdrawn while the task runs"
+            ),
+            (Some(Err(before)), Err(lapse)) if before != lapse => tracing::warn!(
+                condition = LOCAL_NAME_WITHDRAWN,
+                cause = lapse.cause(),
+                permit,
+                "local name still withdrawn for another cause"
+            ),
+            _ => {}
+        }
+        if self.local_name.is_some() || now.is_ok() {
+            self.local_name = Some(now);
+        }
+    }
 }
 
 /// The local fence floor, persisted beside the queue and held in the
@@ -233,31 +345,30 @@ fn published_dns(
         .collection
         .project()?;
     let evidence = projects.by_project.get(&project)?;
-    let slices = &evidence.snapshot(now)?.slices;
-    let mut local = Vec::new();
-    let mut remote = Vec::new();
-    for row in evidence.live(now, service, replica) {
-        let slice = slices
-            .iter()
-            .find(|slice| project_endpoints::owns(slice, row.address))?;
-        if slice.node == node {
-            if let Some(entry) = publications.values().find(|entry| {
-                entry.network == network
-                    && entry.work.object.id == service
-                    && entry.work.replica == row.replica
-                    && entry.work.permit.id == row.permit
-                    && entry.local_until.is_some_and(|until| now < until)
-            }) {
-                local.push(entry.handle);
-            }
-        } else if slice.routed
-            && canaveral_mesh::ProjectPrefix::try_from(slice.base)
-                .is_ok_and(|prefix| installed.contains(&(slice.node, prefix)))
-        {
-            remote.push(row.address);
-        }
-    }
-    Some((local, remote))
+    project_endpoints::resolve(
+        evidence,
+        now,
+        node,
+        service,
+        replica,
+        |row| {
+            publications
+                .values()
+                .find(|entry| {
+                    entry.network == network
+                        && entry.work.object.id == service
+                        && entry.work.replica == row.replica
+                        && entry.work.permit.id == row.permit
+                        && entry.local_until.is_some_and(|until| now < until)
+                })
+                .map(|entry| entry.handle)
+        },
+        |slice| {
+            slice.routed
+                && canaveral_mesh::ProjectPrefix::try_from(slice.base)
+                    .is_ok_and(|prefix| installed.contains(&(slice.node, prefix)))
+        },
+    )
 }
 
 /// Project DNS on a thread of its own. It reads the view the network
@@ -379,21 +490,9 @@ impl Worker {
     fn build_host(self) -> Result<(Host, File), Failure> {
         let settings: Settings =
             load(&self.config)?.ok_or_else(|| local("host_executor_configuration_missing"))?;
-        private_file::private_state_dir(&self.queue).map_err(engine_unavailable)?;
-        let owner = private_file::open_private(&self.queue.join("supervisor.lock"), true)
-            .map_err(engine_unavailable)?;
-        owner
-            .try_lock()
-            .map_err(|_| local("host_executor_already_owned"))?;
-        let cgroups = containers::CgroupBudget {
-            parent: settings.cgroup_parent.clone(),
-            limits: containers::Limits {
-                cpu_millis: settings.cpu_millis,
-                memory_bytes: settings.memory_bytes,
-                processes: settings.process_limit,
-            },
-        };
-        let restart_cutoffs = cgroups
+        let owner = own_queue(&self.queue)?;
+        let restart_cutoffs = settings
+            .cgroups()
             .contain_on_restart()
             .map_err(|_| local("host_executor_restart_containment_unconfirmed"))?;
         let restart_contained_at =
@@ -417,28 +516,7 @@ impl Worker {
         ] {
             private_file::private_state_dir(dir).map_err(engine_unavailable)?;
         }
-        let organisation =
-            containers::Id::try_from(settings.organisation).map_err(engine_unavailable)?;
-        let runtime = containers::Runtime::open(
-            &settings.runtime_root,
-            containers::ContainerdConfig {
-                organisation,
-                supervisor_key: None,
-                cgroups,
-                image_disk: containers::ImageDiskBudget {
-                    root: settings.image_root.clone(),
-                    max_cache_bytes: settings.image_cache_bytes,
-                    max_image_bytes: settings.image_bytes,
-                },
-                socket: settings.containerd_socket.clone(),
-                version: settings.containerd_version.clone(),
-                ctr: settings.ctr.container()?,
-                shim: settings.shim.container()?,
-                runc: settings.runc.container()?,
-            },
-            &container_floors(),
-        )
-        .map_err(|_| local("host_executor_containerd_unavailable"))?;
+        let runtime = settings.container_runtime()?;
         if !disjoint_workload_range(settings.range.base, settings.range.prefix) {
             return Err(local("host_executor_project_network_range_conflict"));
         }
@@ -516,6 +594,7 @@ struct Reaper {
     recovery_after: u64,
     recovery: Option<std::thread::JoinHandle<()>>,
     network_sweep: routed::Sweep,
+    namespace: NamespaceRetirement,
 }
 
 impl Host {
@@ -551,6 +630,15 @@ impl Host {
                 && reaper.recovery.is_none()
                 && reaper.network_sweep.idle()
             {
+                // A host that stops idle, such as one drained before its
+                // removal, does not wait out the settle period.
+                if self
+                    .queue
+                    .queued_intents()
+                    .is_ok_and(|intents| intents.is_empty())
+                {
+                    self.retire_namespace(&mut reaper.namespace);
+                }
                 return Ok(());
             }
             dns.check();
@@ -559,6 +647,15 @@ impl Host {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn retire_namespace(&self, retirement: &mut NamespaceRetirement) {
+        let outcome = self
+            .runtime
+            .lock()
+            .map_err(|_| ())
+            .and_then(|mut runtime| runtime.retire_empty_namespace().map_err(|_| ()));
+        retirement.record(std::time::Instant::now(), outcome);
     }
 
     fn pass(
@@ -612,7 +709,17 @@ impl Host {
         let mut held = BTreeSet::new();
         let mut done = Vec::new();
         let mut recovery = Vec::new();
-        for intent in self.queue.queued_intents()? {
+        let intents = self.queue.queued_intents()?;
+        // With no execution queued or running, nothing can be unpacking
+        // images into the namespace, so this journal's emptied one can go
+        // once the host has stayed idle long enough that no replacement is
+        // on its way.
+        if !intents.is_empty() || !jobs.is_empty() || reaper.recovery.is_some() {
+            reaper.namespace.busy();
+        } else if reaper.namespace.due(std::time::Instant::now()) {
+            self.retire_namespace(&mut reaper.namespace);
+        }
+        for intent in intents {
             let permit = intent.dispatch.work.permit.id;
             let work = intent.dispatch.work;
             if jobs.contains_key(&permit) {
@@ -774,12 +881,15 @@ impl Host {
                         .lock()
                         .map_err(engine_unavailable)?
                         .begin(project, boot, sent);
-                Ok(async move {
+                // A read past its bound reaches `apply` with this context, so
+                // it counts as failed in transit rather than vanishing.
+                let context = begin.then_some((boot, sent));
+                Ok((context, async move {
                     if !begin {
                         return Ok(None);
                     }
-                    Ok(Some((boot, sent, reader.endpoint_request(work).await)))
-                })
+                    reader.endpoint_request(work).await.map(Some)
+                }))
             },
             move |result| {
                 let Ok(mut publications) = host.publications.lock() else {
@@ -788,7 +898,10 @@ impl Host {
                 if !publications.contains_key(&generation) {
                     return false;
                 }
-                let Ok(Some((boot, sent, result))) = result else {
+                let Ok((Some((boot, sent)), result)) = result else {
+                    return true;
+                };
+                let Some(result) = result.transpose() else {
                     return true;
                 };
                 let Some((_, received)) =
@@ -1309,7 +1422,13 @@ impl Host {
             )
             .map_err(engine_unavailable)?;
         if result != containers::Outcome::Applied(containers::Effect::Create) {
-            return Err(local("host_executor_prepare_unconfirmed"));
+            return Err(local(prepare_refusal(&result, || {
+                self.runtime
+                    .lock()
+                    .map_err(engine_unavailable)?
+                    .namespace_claim(driver.execution)
+                    .map_err(engine_unavailable)
+            })));
         }
         let deadline = binding
             .report()
@@ -1405,6 +1524,7 @@ impl Host {
                 handle,
                 local_until: None,
                 consumer_refused: false,
+                local_name: None,
             },
         );
         let reads = self.spawn_endpoint_reads(intent.generation, work)?;
@@ -1554,8 +1674,9 @@ impl Host {
             self.keep_started(intent, boot, observed, due, cutoff, Duration::ZERO)?;
             // The resolver answers for this replica only while this loop
             // keeps seeing the task, and its probes, pass.
+            // ... and never past the attachment's kernel deadline.
             let local_until = match probes.pass(&self.queue, intent) {
-                Ok(()) => probes.publication_expiry(now),
+                Ok(()) => project_endpoints::local_bound(probes.publication_expiry(now), cutoff),
                 Err(error) => {
                     tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
                     None
@@ -1563,6 +1684,15 @@ impl Host {
             };
             if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
                 publication.local_until = local_until;
+                let project = publication.work.object.collection.project();
+                let projects = self.project_reads.lock().map_err(engine_unavailable)?;
+                let evidence = project.and_then(|project| projects.by_project.get(&project));
+                publication.record_local_name(project_endpoints::local_name(
+                    evidence,
+                    now,
+                    publication.work,
+                    local_until,
+                ));
             }
             // The publication outlives this loop, so its reads cannot have ended:
             // without them the replica would serve SERVFAIL until withdrawn.

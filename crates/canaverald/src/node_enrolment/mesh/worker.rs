@@ -546,6 +546,12 @@ mod native {
                                 .flatten()
                                 .copied()
                                 .collect(),
+                            endpoint: running
+                                .verified
+                                .as_ref()
+                                .and_then(|plan| plan.peers.get(&node))
+                                .and_then(|peer| peer.candidate_endpoints.first().copied()),
+                            underlay_route_missing: false,
                         }
                     })
                     .collect()
@@ -565,6 +571,7 @@ mod native {
                 kernel_deadline: running
                     .deadline
                     .map(|deadline| (running.clock.boot_id(), deadline)),
+                needs_operator: None,
             }
         }
 

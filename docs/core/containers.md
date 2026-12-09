@@ -70,6 +70,64 @@ full execution. Tasks inherit their owned container association and OCI
 ownership annotation. An owned container label distinguishes a fresh isolated
 namespace from an execution bound to a project attachment.
 
+A journal never adopts a namespace labelled with another journal's UUID. A
+host removed and joined again opens a fresh journal, so a namespace its
+previous incarnation left behind refuses every create with `Ownership`. The
+executor reads the label, with no effect, and logs the refusal as
+`host_executor_namespace_foreign` with the previous journal's UUID and the
+command that clears it. The host's receipt for the execution carries that
+condition. Placement status shows the generic `remote_executor_refused` until
+a later store format adds a named refusal to the host report. Any other
+ownership refusal is `host_executor_ownership_refused`.
+
+A re-joined host never adopts or cleans that namespace by itself. The labels
+name a journal UUID and a founding execution, not a host incarnation, so the
+host cannot prove from them that the old journal is fenced. A privileged
+restore may still replay that journal, and an executor that was not stopped
+could still write to the namespace. The operator makes that call. With the
+executor stopped, run:
+
+```sh
+canaverald host-executor-clear-namespace \
+  --queue /var/lib/canaveral/host-executor \
+  --config /etc/canaveral/host-executor.json \
+  --previous-journal <uuid from the log>
+```
+
+The command holds the executor's queue lock, so it refuses with
+`host_executor_already_owned` while the executor runs. It opens the live
+journal and refuses, deleting nothing, when:
+
+| Condition | Meaning |
+| --- | --- |
+| `host_executor_namespace_is_live` | The UUID is the live journal's. |
+| `host_executor_namespace_absent` | The organisation has no namespace. |
+| `host_executor_namespace_label_mismatch` | The namespace names another journal, or none. |
+| `host_executor_namespace_not_empty` | A container, task, active snapshot, lease or image another journal labelled remains. The log lists them. |
+
+Otherwise it deletes the images that journal labelled, then the namespace,
+confirms the namespace is gone and logs `host_executor_namespace_cleared`.
+The next create makes a namespace of the live journal's own.
+
+A journal removes its own namespace once it is empty, so a host removed after
+a clean drain leaves nothing behind. The executor tries this only when its
+queue holds no execution and no execution or recovery thread runs, so no
+image preparer can be writing to the namespace, and only once the host has
+stayed that way for 60 s. Any queued execution restarts the period. A
+replacement dispatched after a restart or redeploy, which the lab saw arrive
+5 to 12 s after the old replicas went, therefore finds its images in place
+instead of pulling them again. An executor that stops with an empty queue,
+such as one drained before its host is removed, tries the removal at once. The journal must also
+account for no replica that is not destroyed and no pending operation. The
+same checks as the operator's clear apply: only the journal's own label, and
+no container, task, active snapshot, lease or other journal's image. The
+journal's images go first, then the namespace, and only a confirmed removal
+forgets the founding execution, so a crash in between never leaves a
+namespace the journal would refuse. A refusal or engine error never fails an
+execution: the executor logs `host_executor_namespace_retained` with the
+reason once per changed reason and tries again after 30 s. A removal logs
+`host_executor_namespace_removed`.
+
 The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
 preceding stamp, it can re-dispatch the same operation. A terminal start
@@ -452,6 +510,7 @@ canaverald host-executor --state-dir /var/lib/canaveral/node \
 | Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
 | Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
 | Process | The declared `command` and `args` over the image's `Entrypoint` and `Cmd` give an absolute executable within the argument bounds | `host_executor_process_invalid` |
+| Organisation container namespace | Absent, or labelled with this executor's journal | `host_executor_namespace_foreign` or `host_executor_ownership_refused` |
 | Control membership | Exactly one control voter in the verified checkpoint | `ordinary_renewal_requires_single_voter` |
 
 Every tool entry has a `path` and a hexadecimal `sha256`. The current native
@@ -555,7 +614,20 @@ A full execution set reports `host_executor_execution_capacity`. Known
 pre-launch refusals retain a condition in the local receipt and use
 `executor_refused` in the control report. Control resolves the exact
 unobserved run as absent and releases its permit before offering a fresh one.
-An ambiguous launch stays unknown.
+The service shows the refusal as `remote_executor_refused`, or `no_executor`
+when the host has no executor, naming the replica and the retired permit.
+Each replica shows only its newest refusal, and none once a later permit of
+that replica has reported, so a ready service lists no refusal it has moved
+past.
+An ambiguous launch stays unknown, and control holds the replica's start.
+The condition names what control saw. `execution_launch_unconfirmed` means
+the host accepted the launch but never reported a start.
+`execution_supervision_lost` means the host reported a start and then
+reported unknown, for example after its executor stopped and the receipt
+lapsed. Both offer `observe_again` and `clear_hold` and release the same way.
+A remote start hold recorded before these names existed shows the generic
+`execution_start_indeterminate`, which a local start hold still uses. Control
+renames it on the next change to any of the service's runs.
 
 The host runs the declared named-port TCP probes from a disposable trusted
 thread in the replica's pinned network namespace. A failed probe withdraws
@@ -563,6 +635,11 @@ readiness through the committed report path. The project resolver uses committed
 requires the exact live attachment and a current running sample. A remote
 row needs the corresponding host incarnation and prefix installed on the
 mesh. Its stub listens at the project gateway on port 53 for UDP and TCP.
+The stub runs in the host executor process. While the executor is stopped,
+its workloads get no answers at all and their queries time out. Their
+traffic stays allowed until the kernel attachment deadline, at most one
+90 s lease after the last renewal, and answers return once the restarted
+executor reports again.
 The stub publishes IPv4 A records. An AAAA query for an existing ready
 service returns an empty answer. While no endpoint of an existing service is
 current, both return SERVFAIL, never NXDOMAIN.
@@ -584,10 +661,13 @@ the host's own authority.
 | Host project endpoint read | one snapshot per project per 700 ms, cached at most 3 s | A committed withdrawal reaches DNS in 3 s; no call of the execution loop delays it |
 | Stopped clock | 5 s after the last read that saw it advance | Answers stop when logical time stops |
 | Report cadence | 2 s between scans, 250 ms between requests | Each execution reports in about 3 s alone and at most 7 s with eight |
+| Poll withheld | no mesh grant: no poll, no new dispatch; executing work keeps the report cadence | A closed mesh gate never ends the readiness of work already running |
 | Probe report window | interval + timeout | A probe result is not lost to phase between probes and reports |
 | DNS answer TTL | 0 | No resolver extends an answer |
-| Local DNS bound | 3 s after the loop's last running sample, or the probe lifetime | Lease loss, a failed probe pass or a dead loop stops answers in 3 s |
+| Local DNS bound | 3 s after the loop's last running sample, or the probe lifetime, never past the attachment deadline | Lease loss, a failed probe pass or a dead loop stops answers in 3 s |
+| Control unreachable | own running replicas from the last committed page while reads fail in transit, until the local DNS bound ends; at most 90 s after the last lease renewal | A host cut off from control keeps its own names no longer than its traffic |
 | Attachment deadline | renewed every 4 s from the lease | The kernel cuts traffic without the executor |
+| Executor stopped | no answers until it restarts; traffic until the attachment deadline, at most 90 s | Nothing answers for workloads the host no longer supervises |
 
 A report carries a probe result when one is unreported and inside its window,
 otherwise a running sample. Control counts an accepted probe result as a
@@ -607,6 +687,20 @@ result at most every other report, which holds with at least 5 s of slack up
 to a 5 s cadence, about five executions on one host. More checked containers
 or more executions need a faster report channel. Control admits 32 placement
 requests per node in five seconds; the report loop uses at most 20.
+
+A poll needs a mesh grant: an open gate, a verified direct path to the
+controller and at least 10 s left. Without one the member withholds the
+poll and logs `placement_poll_withheld` once, so nothing new is dispatched
+and the final gate check before a start still applies. Reports need no
+grant. When control answers a report or a mesh plan fetch `unavailable`, it
+logs `control_store_unavailable` with the cause it reads from its store, as
+the cluster contract describes. The member keeps observing the work it has seen executing and sends
+its reports at the same cadence, one sweep per scan, and tries a poll again
+before each sweep. Control still refuses a report from a fenced, removed or
+stale-incarnation host, with a wrong enrolment key, or for a fenced
+execution. The member remembers executing work only in memory, so after a
+restart a poll must deliver it first. A frozen mesh worker therefore ends
+remote answers but not the local readiness of running replicas.
 
 Lease heartbeats have a separate allowance of 36 requests per node in
 five seconds. A normal round against the single voter uses two requests,
@@ -633,6 +727,39 @@ per node per five seconds on a budget separate from placement. The host logs
 `host_executor_endpoint_reads_rate_limited` at warn when it starts receiving
 rate-limit refusals. A lost read keeps the previous bound. Refused authority
 and an unavailable committed clock withdraw the affected snapshot.
+
+#### Local names while control is unreachable
+
+Decision taken on 9 December 2026 by the lead under the owner's standing
+instruction to take the recommended option. It awaits the owner's
+confirmation and is not in the architecture's decision log.
+
+While every endpoint read since the last committed page has failed in
+transit (a network failure, no reachable leader, or control unavailable),
+the host keeps answering from that page for its own replicas only. It
+answers a replica while the supervision loop confirms its task within the
+local DNS bound, 3 s after the loop last saw it, and never past the
+attachment's kernel deadline, at most 90 s after the last lease renewal.
+That is no longer than the replica's traffic is allowed anyway. The page
+answers no other host's replica. Any reply from control ends this at
+once. After a refusal, a rate limit or an unavailable clock the host
+answers only from current evidence, as above. The first page control
+returns governs, so a withdrawal committed during the cut applies on the
+first successful read.
+
+A read with no answer within its 2 s bound failed in transit, as on a path
+that drops packets: the host records it like any other network failure
+instead of letting the page lapse. A control endpoint that refuses or never
+completes a connection is unreachable, not untrusted; only a connection
+whose TLS handshake fails is reported against the trust bundle.
+
+When the resolver stops answering a replica whose task still runs, the
+host logs `host_executor_local_name_withdrawn` at warn, once per change of
+cause: `row_absent` (control's page no longer lists it, its readiness
+lapsed or control withdrew it), `read_failed`, `clock_stalled`, `slow_read`
+(a slow or older read), or `supervision_lapsed` (the loop's bound or the
+attachment deadline ended). It logs `host_executor_local_name_restored` at
+info when answers resume.
 
 The kernel continues to enforce the installed network deadline while the
 supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the

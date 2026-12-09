@@ -116,6 +116,14 @@ nc -z -w 2 "$INGRESS_ADDRESS" "$PUBLIC_PORT"
 
 The project connection cap applies across the installation. Traffic concentrated on one node can reach that node's share first and report `project_connection_share_exhausted`. Retained nodes keep the smaller share during a change. New nodes wait for incompatible grants to expire. A route without a ready replica reports `no_ready_replica`. The operator can change the default 60-second idle timeout with `ingress operator set-limits`, using the document returned by `ingress operator limits`. The supported range is 1 through 86,400 seconds.
 
+The node listener limit defaults to 64 and can be set as high as 512.
+The project route limit defaults to 16 and can be set as high as 256.
+An ingress node reports every listener in each refresh. Control renews the
+node's status for three committed seconds and stores listener states when
+they change. Fewer than four refreshes per node per five seconds gives
+`ingress_refresh_rate_too_low`.
+Update all control nodes before upgrading executors to the complete report format.
+
 ~~~bash
 "${operator[@]}" ingress operator limits \
   | jq '.connectionIdleSeconds = 120' > "$inputs/limits.json"

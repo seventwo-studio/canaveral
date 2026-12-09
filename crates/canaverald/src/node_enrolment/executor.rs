@@ -679,6 +679,172 @@ impl Worker {
     }
 }
 
+/// Removes the organisation's container namespace that a previous executor
+/// journal left behind, with that journal's images. Run it only with the
+/// executor stopped, after `host_executor_namespace_foreign` named the
+/// journal; it refuses while anything else remains in the namespace.
+#[derive(clap::Args)]
+pub(crate) struct ClearNamespace {
+    #[arg(long, env = "CANAVERAL_HOST_EXECUTOR_QUEUE")]
+    queue: PathBuf,
+    #[arg(long)]
+    config: PathBuf,
+    /// The journal UUID that `host_executor_namespace_foreign` logged.
+    #[arg(long)]
+    previous_journal: Uuid,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ClearNamespace {
+    pub(crate) fn run(self) -> Result<serde_json::Value, Failure> {
+        let _ = (self.queue, self.config, self.previous_journal);
+        Err(local("host_executor_requires_linux"))
+    }
+}
+
+/// Takes the executor's queue lock. A running executor holds it, so holding
+/// it also proves the executor stays stopped meanwhile.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn own_queue(queue: &std::path::Path) -> Result<std::fs::File, Failure> {
+    private_file::private_state_dir(queue)
+        .map_err(|_| local("host_executor_engine_unavailable"))?;
+    let owner = private_file::open_private(&queue.join("supervisor.lock"), true)
+        .map_err(|_| local("host_executor_engine_unavailable"))?;
+    owner
+        .try_lock()
+        .map_err(|_| local("host_executor_already_owned"))?;
+    Ok(owner)
+}
+
+/// Names an operator's refused namespace clear. Nothing was deleted.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn clear_refusal_condition(refusal: &canaveral_container::ClearRefusal) -> &'static str {
+    use canaveral_container::ClearRefusal::*;
+    match refusal {
+        LiveJournal => "host_executor_namespace_is_live",
+        Absent => "host_executor_namespace_absent",
+        OtherLabel(_) => "host_executor_namespace_label_mismatch",
+        Present(_) | ReplicasRemain => "host_executor_namespace_not_empty",
+    }
+}
+
+/// This journal's emptied namespace stayed in place; the reason says why.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const NAMESPACE_RETAINED: &str = "host_executor_namespace_retained";
+/// A retained namespace is tried again no sooner than this.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const NAMESPACE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// An idle host keeps its emptied namespace, and the images in it, this long
+/// before removing it. A replacement dispatched after a restart or redeploy
+/// arrives well inside it and finds its images in place.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const NAMESPACE_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Paces the removal of this journal's own namespace once the host has held
+/// no execution for the settle period, and names each changed outcome once. A failure never touches
+/// an execution: the namespace stays and the next idle scan retries.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(super) struct NamespaceRetirement {
+    retry_at: Option<std::time::Instant>,
+    reported: Option<&'static str>,
+    idle_since: Option<std::time::Instant>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl NamespaceRetirement {
+    /// An execution is queued or running, which includes preparing its
+    /// images, so the settle period starts again once the host is idle.
+    pub(super) fn busy(&mut self) {
+        self.idle_since = None;
+    }
+
+    /// Called on each idle scan: whether the host has now been idle for the
+    /// settle period and no retry pause holds.
+    pub(super) fn due(&mut self, now: std::time::Instant) -> bool {
+        let since = *self.idle_since.get_or_insert(now);
+        now >= since + NAMESPACE_SETTLE && self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    /// Records the runtime's answer, or `Err` when it could not be asked.
+    pub(super) fn record(
+        &mut self,
+        now: std::time::Instant,
+        outcome: Result<Option<Result<usize, canaveral_container::ClearRefusal>>, ()>,
+    ) {
+        let (reason, refusal) = match outcome {
+            Ok(None) => {
+                *self = Self::default();
+                return;
+            }
+            Ok(Some(Ok(images))) => {
+                tracing::info!(
+                    condition = "host_executor_namespace_removed",
+                    images,
+                    "removed this journal's emptied container namespace"
+                );
+                *self = Self::default();
+                return;
+            }
+            Ok(Some(Err(refusal))) => (clear_refusal_condition(&refusal), Some(refusal)),
+            Err(()) => ("host_executor_engine_unavailable", None),
+        };
+        if self.reported != Some(reason) {
+            tracing::warn!(
+                condition = NAMESPACE_RETAINED,
+                reason,
+                ?refusal,
+                "kept this journal's emptied container namespace; it is tried again later"
+            );
+            self.reported = Some(reason);
+        }
+        self.retry_at = Some(now + NAMESPACE_RETRY);
+    }
+}
+
+/// A create refused because the organisation's container namespace names
+/// another executor journal, such as one a previous incarnation of this host
+/// left behind. Every create stays refused until an operator clears it.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const NAMESPACE_FOREIGN: &str = "host_executor_namespace_foreign";
+/// Any other ownership refusal on create.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const OWNERSHIP_REFUSED: &str = "host_executor_ownership_refused";
+
+/// Names a create the container runtime did not apply. Only an ownership
+/// refusal reads the namespace label, so the common outcomes cost no engine
+/// call; a failed read still names the ownership refusal.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn prepare_refusal(
+    result: &canaveral_container::Outcome,
+    claim: impl FnOnce() -> Result<canaveral_container::NamespaceClaim, Failure>,
+) -> &'static str {
+    use canaveral_container::{NamespaceClaim, Outcome, Refusal};
+    if *result != Outcome::Refused(Refusal::Ownership) {
+        return "host_executor_prepare_unconfirmed";
+    }
+    match claim() {
+        Ok(NamespaceClaim::OtherJournal(previous)) => {
+            tracing::warn!(
+                condition = NAMESPACE_FOREIGN,
+                %previous,
+                "the organisation's container namespace belongs to another executor journal; \
+                 stop the executor and run `canaverald host-executor-clear-namespace \
+                 --previous-journal <previous>` to remove it"
+            );
+            NAMESPACE_FOREIGN
+        }
+        claim => {
+            tracing::warn!(
+                condition = OWNERSHIP_REFUSED,
+                claim = ?claim.ok(),
+                "the container runtime refused ownership of this execution"
+            );
+            OWNERSHIP_REFUSED
+        }
+    }
+}
+
 #[cfg(test)]
 mod endpoints;
 #[cfg(any(target_os = "linux", test))]
@@ -703,6 +869,127 @@ pub(crate) use worker::FixtureControl;
 pub(super) mod tests {
     use super::*;
     use crate::node_enrolment::placement::Executor;
+
+    #[test]
+    fn a_namespace_clear_needs_the_stopped_executor_and_names_each_refusal() {
+        use canaveral_container::ClearRefusal::*;
+        let directory = tempfile::tempdir().unwrap();
+        let queue = directory.path().join("queue");
+        let running = own_queue(&queue).unwrap();
+        assert_eq!(
+            own_queue(&queue).unwrap_err().to_string(),
+            local("host_executor_already_owned").to_string()
+        );
+        drop(running);
+        drop(own_queue(&queue).unwrap());
+        for (refusal, condition) in [
+            (LiveJournal, "host_executor_namespace_is_live"),
+            (Absent, "host_executor_namespace_absent"),
+            (OtherLabel(None), "host_executor_namespace_label_mismatch"),
+            (
+                Present(vec!["task t".into()]),
+                "host_executor_namespace_not_empty",
+            ),
+            (ReplicasRemain, "host_executor_namespace_not_empty"),
+        ] {
+            assert_eq!(clear_refusal_condition(&refusal), condition);
+        }
+    }
+
+    #[test]
+    fn a_retained_namespace_is_named_once_and_retried_after_a_pause() {
+        use crate::node_enrolment::mesh::tests::conditions;
+        use canaveral_container::ClearRefusal::*;
+        let idle = std::time::Instant::now();
+        let mut retirement = NamespaceRetirement::default();
+        assert!(!retirement.due(idle));
+        let start = idle + NAMESPACE_SETTLE;
+        assert!(retirement.due(start));
+        let (_, logged) = conditions(|| {
+            retirement.record(start, Ok(Some(Err(Present(vec!["lease l".into()])))));
+            retirement.record(start, Ok(Some(Err(Present(vec!["lease l".into()])))));
+        });
+        assert_eq!(logged, [("WARN".to_owned(), NAMESPACE_RETAINED.to_owned())]);
+        assert!(!retirement.due(start + NAMESPACE_RETRY - std::time::Duration::from_millis(1)));
+        assert!(retirement.due(start + NAMESPACE_RETRY));
+        // A changed reason is named again; a removal is named and resets.
+        let (_, logged) = conditions(|| {
+            retirement.record(start, Err(()));
+            retirement.record(start, Ok(Some(Ok(2))));
+            retirement.record(start, Ok(None));
+        });
+        assert_eq!(
+            logged,
+            [
+                ("WARN".to_owned(), NAMESPACE_RETAINED.to_owned()),
+                (
+                    "INFO".to_owned(),
+                    "host_executor_namespace_removed".to_owned()
+                ),
+            ]
+        );
+        // A reset waits out a fresh settle period before the next attempt.
+        assert!(!retirement.due(start));
+        assert!(retirement.due(start + NAMESPACE_SETTLE));
+    }
+
+    #[test]
+    fn a_restart_keeps_the_images_for_a_replacement_dispatched_after_the_old_replicas_go() {
+        let started = std::time::Instant::now();
+        let at = |seconds: u64| started + std::time::Duration::from_secs(seconds);
+        let mut retirement = NamespaceRetirement::default();
+        // Restart containment destroys the old replicas: every scan is busy.
+        retirement.busy();
+        // The queue empties at 9 s; the lab saw the replacement about 5 to
+        // 12 s later. Every idle scan, four a second, keeps the namespace.
+        for quarter in 36..84 {
+            let now = started + std::time::Duration::from_millis(quarter * 250);
+            assert!(!retirement.due(now), "removed at {quarter} quarter seconds");
+        }
+        // The replacement is queued at 21 s, pulls, runs and later leaves.
+        retirement.busy();
+        // Only a full settle period of idleness after that removes it.
+        assert!(!retirement.due(at(300)));
+        assert!(!retirement.due(at(300) + NAMESPACE_SETTLE - std::time::Duration::from_millis(1)));
+        assert!(retirement.due(at(300) + NAMESPACE_SETTLE));
+        // The settle period outlasts a missed report window and a lapsed
+        // mesh grant, the longest a replacement normally takes to arrive.
+        assert!(NAMESPACE_SETTLE >= std::time::Duration::from_secs(25 + 20));
+    }
+
+    #[test]
+    fn an_ownership_refusal_names_a_namespace_left_by_another_journal() {
+        use crate::node_enrolment::mesh::tests::conditions;
+        use canaveral_container::{Effect, NamespaceClaim, Outcome, Refusal};
+        let refused = Outcome::Refused(Refusal::Ownership);
+        let previous = Uuid::from_u128(7);
+        let (named, logged) =
+            conditions(|| prepare_refusal(&refused, || Ok(NamespaceClaim::OtherJournal(previous))));
+        assert_eq!(named, NAMESPACE_FOREIGN);
+        assert_eq!(logged, [("WARN".to_owned(), NAMESPACE_FOREIGN.to_owned())]);
+        for claim in [
+            Ok(NamespaceClaim::ThisJournal),
+            Ok(NamespaceClaim::Absent),
+            Ok(NamespaceClaim::Unlabelled),
+            Err(local("host_executor_engine_unavailable")),
+        ] {
+            let (named, logged) = conditions(|| prepare_refusal(&refused, || claim));
+            assert_eq!(named, OWNERSHIP_REFUSED);
+            assert_eq!(logged, [("WARN".to_owned(), OWNERSHIP_REFUSED.to_owned())]);
+        }
+        // Other outcomes keep their name and never read the namespace.
+        for outcome in [
+            Outcome::Held,
+            Outcome::Refused(Refusal::Capacity),
+            Outcome::Failed(Effect::Create),
+        ] {
+            let (named, logged) = conditions(|| {
+                prepare_refusal(&outcome, || panic!("read the namespace for {outcome:?}"))
+            });
+            assert_eq!(named, "host_executor_prepare_unconfirmed");
+            assert!(logged.is_empty());
+        }
+    }
 
     #[test]
     fn dns_probe_waits_for_the_exact_committed_attachment() {

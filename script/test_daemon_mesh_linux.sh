@@ -22,6 +22,7 @@ b="cnv-daemon-b-$$"
 host_a="cnv-host-a-$$"
 host_b="cnv-host-b-$$"
 router="cnv-router-$$"
+guest="cnv-guest-$$"
 provision="$(dirname "$0")/provision_mesh_linux.sh"
 topology_a=false topology_b=false
 pids=()
@@ -43,7 +44,7 @@ cleanup() {
   if [[ $topology_b == true ]]; then
     prepare_topology teardown "$host_b" "$b" "$member_node" 2 1 192.0.2.6 || { ip netns del "$b"; result=1; }
   fi
-  for ns in "$host_a" "$host_b" "$router"; do ip netns del "$ns" 2>/dev/null || true; done
+  for ns in "$host_a" "$host_b" "$router" "$guest"; do ip netns del "$ns" 2>/dev/null || true; done
   if mountpoint -q "$pins"; then umount "$pins" || result=1; fi
   rm -rf "$scratch"
   exit "$result"
@@ -85,37 +86,6 @@ mount -t bpf -o mode=0700 bpf "$pins"
 touch "$scratch/control.log" "$scratch/member.log"
 printf 'Daemon mesh fixture operator password\n' >"$scratch/password"
 
-"$daemon" --output json serve --state-dir "$control_dir" --runtime-dir "$control_dir/runtime" \
-  --bind 127.0.0.1:0 --replication-bind 127.0.0.1:0 --enrolment-bind 127.0.0.1:0 \
-  --mesh-advertise 198.18.124.1:51820 >"$scratch/control.log" 2>&1 &
-control_pid=$!
-pids+=("$control_pid")
-
-log_address() {
-  jq -Rrj --arg name "$1" 'fromjson? | select(.fields.message == $name) | .fields.address' "$scratch/control.log"
-}
-control_listening() {
-  api=$(log_address 'control role listening')
-  enrolment=$(log_address 'node enrolment listening')
-  [[ -n $api && -n $enrolment && -f $control_dir/operator-setup.token ]]
-}
-wait_for 30 control_listening
-cli() {
-  "$daemon" --output json --api "http://$api" --session-file "$scratch/session.json" "$@"
-}
-cli setup --credential-file "$control_dir/operator-setup.token" --password-file "$scratch/password" \
-  --display-name "Fixture operator" >"$scratch/account"
-account=$(jq -er .id "$scratch/account")
-cli login "$account" --password-file "$scratch/password" >/dev/null
-cli node list >"$scratch/nodes"
-control_node=$(jq -er '.items[0].id' "$scratch/nodes")
-printf '{"control":false,"host":["vm"]}\n' >"$scratch/host-roles"
-cli join-token create --endpoint "$enrolment" --roles-file "$scratch/host-roles" >"$scratch/offer.json"
-jq -er .joinString "$scratch/offer.json" >"$scratch/offer"
-"$daemon" --output json join --state-dir "$member_dir" --offer-file "$scratch/offer" >"$scratch/member"
-installation=$(jq -er .installationId "$scratch/member")
-member_node=$(jq -er .nodeId "$scratch/member")
-
 for ns in "$host_a" "$router" "$host_b"; do
   ip netns add "$ns"
   ip netns exec "$ns" sysctl -qw net.ipv4.ip_forward=1
@@ -137,6 +107,45 @@ mesh_wait_link carrier lan-a -n "$router"
 mesh_wait_link carrier lan-b -n "$router"
 mesh_run ip -n "$router" -4 route add 198.18.124.1/32 via 192.0.2.1 dev lan-a
 mesh_run ip -n "$router" -4 route add 198.18.124.2/32 via 192.0.2.5 dev lan-b
+# Each daemon runs in its host namespace, as on a provisioned host: the
+# host routes to the mesh endpoints are in the namespace the daemon checks.
+# The hosts reach each other's management address through the router.
+management_path() {
+  mesh_run ip -n "$1" -4 route add "$2" via "$3" dev lab0
+}
+management_path "$host_a" 192.0.2.4/30 192.0.2.2
+management_path "$host_b" 192.0.2.0/30 192.0.2.6
+
+ip netns exec "$host_a" "$daemon" --output json serve --state-dir "$control_dir" --runtime-dir "$control_dir/runtime" \
+  --bind 127.0.0.1:0 --replication-bind 127.0.0.1:0 --enrolment-bind 192.0.2.1:0 \
+  --mesh-advertise 198.18.124.1:51820 >"$scratch/control.log" 2>&1 &
+control_pid=$!
+pids+=("$control_pid")
+
+log_address() {
+  jq -Rrj --arg name "$1" 'fromjson? | select(.fields.message == $name) | .fields.address' "$scratch/control.log"
+}
+control_listening() {
+  api=$(log_address 'control role listening')
+  enrolment=$(log_address 'node enrolment listening')
+  [[ -n $api && -n $enrolment && -f $control_dir/operator-setup.token ]]
+}
+wait_for 30 control_listening
+cli() {
+  ip netns exec "$host_a" "$daemon" --output json --api "http://$api" --session-file "$scratch/session.json" "$@"
+}
+cli setup --credential-file "$control_dir/operator-setup.token" --password-file "$scratch/password" \
+  --display-name "Fixture operator" >"$scratch/account"
+account=$(jq -er .id "$scratch/account")
+cli login "$account" --password-file "$scratch/password" >/dev/null
+cli node list >"$scratch/nodes"
+control_node=$(jq -er '.items[0].id' "$scratch/nodes")
+printf '{"control":false,"host":["vm"]}\n' >"$scratch/host-roles"
+cli join-token create --endpoint "$enrolment" --roles-file "$scratch/host-roles" >"$scratch/offer.json"
+jq -er .joinString "$scratch/offer.json" >"$scratch/offer"
+ip netns exec "$host_b" "$daemon" --output json join --state-dir "$member_dir" --offer-file "$scratch/offer" >"$scratch/member"
+installation=$(jq -er .installationId "$scratch/member")
+member_node=$(jq -er .nodeId "$scratch/member")
 
 prepare_topology() {
   local mode=$1 host=$2 namespace=$3 id=$4 number=$5 peer=$6 next_hop=$7
@@ -173,6 +182,31 @@ prepare_topology prepare "$host_b" "$b" "$member_node" 2 1 192.0.2.6
 assert_management_route "$host_a" 192.0.2.2 "$old_a"
 assert_management_route "$host_b" 192.0.2.6 "$old_b"
 echo 'ASSERT ACTUAL_DAEMON_MESH_ROUTED_PROVISION'
+
+# A routed host executor adds project bridges and their host ports to the
+# mesh namespace. A provisioning rerun recognises them by their network
+# labels and still refuses any other link.
+project_hash=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+project_bridge="cb${project_hash:0:12}"
+project_label="canaveral-network:00000000-0000-4000-8000-000000000001:$project_hash"
+ip netns add "$guest"
+mesh_run ip -n "$b" link add "$project_bridge" type bridge
+mesh_run ip -n "$b" link set "$project_bridge" alias "$project_label"
+mesh_run ip -n "$b" link add cv00112233aabb type veth peer name eth0 netns "$guest"
+mesh_run ip -n "$b" link set cv00112233aabb alias "$project_label:fixture"
+mesh_run ip -n "$b" link set cv00112233aabb master "$project_bridge"
+prepare_topology prepare "$host_b" "$b" "$member_node" 2 1 192.0.2.6
+mesh_run ip -n "$b" link add stray0 type dummy
+if prepare_topology prepare "$host_b" "$b" "$member_node" 2 1 192.0.2.6 2>"$scratch/stray.err"; then
+  echo 'Provisioning accepted a foreign link in the mesh namespace' >&2
+  exit 1
+fi
+grep -q 'namespace contains an unowned interface' "$scratch/stray.err"
+mesh_run ip -n "$b" link del stray0
+mesh_run ip -n "$b" link del cv00112233aabb
+mesh_run ip -n "$b" link del "$project_bridge"
+ip netns del "$guest"
+echo 'ASSERT ACTUAL_DAEMON_MESH_PROVISION_PROJECT_LINKS'
 start_worker() {
   local ns=$1 directory=$2
   mkdir "$directory/adapter"
@@ -183,7 +217,7 @@ start_worker() {
 }
 start_worker "$a" "$control_dir"
 start_worker "$b" "$member_dir"
-"$daemon" --output json serve --control false --state-dir "$member_dir" \
+ip netns exec "$host_b" "$daemon" --output json serve --control false --state-dir "$member_dir" \
   --runtime-dir "$member_dir/runtime" --mesh-advertise 198.18.124.2:51820 >"$scratch/member.log" 2>&1 &
 pids+=("$!")
 
@@ -225,6 +259,47 @@ peer_route "$a" "$b_overlay"
 wait_for 40 both_paths
 wait_for 15 ping_peer "$a" "$b_overlay"
 echo 'ASSERT ACTUAL_DAEMON_MESH_WORKER_REPAIR'
+
+# A network manager that restarts and renews DHCP drops and re-adds the
+# uplink address. The kernel then removes every route through the uplink
+# without a route notification, the provisioned host route to the peer
+# among them, and the manager restores only its own routes.
+owned_peer_route() {
+  [[ -n $(ip -n "$host_b" -4 route show exact 198.18.124.1/32 proto 99) ]]
+}
+underlay_missing() {
+  status "$member_dir" | jq -e --arg peer "$control_node" '
+    .mesh.needsOperator == "mesh_underlay_route_missing" and
+    any(.mesh.peers[]; .nodeId == $peer and .underlayRouteMissing and (.directPathVerified | not))' >/dev/null
+}
+underlay_clear() {
+  status "$member_dir" | jq -e '.mesh.needsOperator == null and all(.mesh.peers[]; .underlayRouteMissing | not)' >/dev/null
+}
+daemon_logged() {
+  grep -q "\"condition\":\"$2\"" "$scratch/$1.log"
+}
+owned_peer_route
+mesh_run ip -n "$host_b" addr del 192.0.2.5/30 dev lab0
+mesh_run ip -n "$host_b" addr add 192.0.2.5/30 dev lab0
+management_path "$host_b" 192.0.2.0/30 192.0.2.6
+if owned_peer_route; then
+  echo 'The address flap left the provisioned peer route in place' >&2
+  exit 1
+fi
+wait_for 5 underlay_missing
+wait_for 5 daemon_logged member mesh_underlay_route_missing
+if ping_peer "$b" "$a_overlay"; then
+  echo 'Overlay traffic passed without the underlay route' >&2
+  exit 1
+fi
+# The condition names the operator's fix: rerun the provisioner.
+prepare_topology prepare "$host_b" "$b" "$member_node" 2 1 192.0.2.6
+owned_peer_route
+wait_for 5 underlay_clear
+wait_for 5 daemon_logged member mesh_underlay_route_restored
+wait_for 40 both_paths
+wait_for 15 ping_peer "$b" "$a_overlay"
+echo 'ASSERT ACTUAL_DAEMON_MESH_UNDERLAY_ROUTE_RESTORE'
 
 kill -STOP "$control_pid"
 member_gate_expired() {
