@@ -872,6 +872,17 @@ pub(super) fn prepare(
                 );
             }
         }
+        ReleaseNetworkAddress {
+            project,
+            node,
+            generation,
+            retirement,
+        } => {
+            mutation::current_node(reader, node)?;
+            project_network::release_address(
+                &mut plan, reader, project, node, generation, retirement,
+            )?;
+        }
         ReleaseNetwork {
             project,
             node,

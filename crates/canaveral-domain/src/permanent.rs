@@ -477,7 +477,9 @@ pub enum PlacementBlockReason {
     MeshAdmissionMissing,
     VolumeHostMismatch,
     CapacityHeld,
-    ProjectNetworkExhausted,
+    ProjectNetworkPoolExhausted,
+    ProjectHostSlicesExhausted,
+    ProjectHostAddressesExhausted,
     HostProjectNetworkLimit,
     ProjectNetworkCleanupPending,
     ArchitectureMismatch,
@@ -488,7 +490,7 @@ pub enum PlacementBlockReason {
 }
 
 impl PlacementBlockReason {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::NoEligibleHost,
         Self::TenancyNotDedicated,
         Self::PlatformUnsupported,
@@ -501,7 +503,9 @@ impl PlacementBlockReason {
         Self::MeshAdmissionMissing,
         Self::VolumeHostMismatch,
         Self::CapacityHeld,
-        Self::ProjectNetworkExhausted,
+        Self::ProjectNetworkPoolExhausted,
+        Self::ProjectHostSlicesExhausted,
+        Self::ProjectHostAddressesExhausted,
         Self::HostProjectNetworkLimit,
         Self::ProjectNetworkCleanupPending,
         Self::ArchitectureMismatch,
@@ -525,7 +529,9 @@ impl PlacementBlockReason {
             Self::MeshAdmissionMissing => "mesh_admission_missing",
             Self::VolumeHostMismatch => "volume_host_mismatch",
             Self::CapacityHeld => "capacity_held",
-            Self::ProjectNetworkExhausted => "project_network_exhausted",
+            Self::ProjectNetworkPoolExhausted => "project_network_pool_exhausted",
+            Self::ProjectHostSlicesExhausted => "project_host_slices_exhausted",
+            Self::ProjectHostAddressesExhausted => "project_host_addresses_exhausted",
             Self::HostProjectNetworkLimit => "host_project_network_limit",
             Self::ProjectNetworkCleanupPending => "project_network_cleanup_pending",
             Self::ArchitectureMismatch => "architecture_mismatch",

@@ -2828,8 +2828,8 @@ fn every_placement_block_reason_is_reachable_and_shown() {
         Record::ProjectNetworkSlots((0..=u8::MAX).collect()),
     )
     .unwrap();
-    shows(&tx, ProjectNetworkExhausted);
-    reached.insert(ProjectNetworkExhausted);
+    shows(&tx, ProjectNetworkPoolExhausted);
+    reached.insert(ProjectNetworkPoolExhausted);
     tx.put(RecordKey::ProjectNetworkSlots, Record::Pruned)
         .unwrap();
     tx.put(
@@ -2849,6 +2849,39 @@ fn every_placement_block_reason_is_reachable_and_shown() {
     tx.put(RecordKey::ProjectNetworkHost(HOST.node_id), Record::Pruned)
         .unwrap();
 
+    let fill_slice = |tx: &mut MemoryTransaction, node, assignment| {
+        let mut plan = Plan::new(Applied::Empty);
+        project_network::reserve(&mut plan, tx, scope, node, assignment)
+            .ok()
+            .unwrap();
+        for (key, value) in plan.writes {
+            tx.put(key, value).unwrap();
+        }
+    };
+    let mut full_project = tx.clone();
+    for index in 0..64 {
+        let node = NodeActor {
+            node_id: id(10_000 + index),
+            incarnation: 1,
+        };
+        fill_slice(&mut full_project, node, id(20_000 + index));
+    }
+    shows(&full_project, ProjectHostSlicesExhausted);
+    reached.insert(ProjectHostSlicesExhausted);
+    let mut full_slice = tx.clone();
+    for index in 0..61 {
+        fill_slice(&mut full_slice, HOST, id(30_000 + index));
+    }
+    let network = committed_project_network(&full_slice, scope)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        network.address(HOST, id(30_060)),
+        Some("10.128.0.62".parse().unwrap())
+    );
+    shows(&full_slice, ProjectHostAddressesExhausted);
+    reached.insert(ProjectHostAddressesExhausted);
+
     let mut network_fixture = tx.clone();
     let assignment = permanent_assignment(object, 0);
     let mut plan = Plan::new(Applied::Empty);
@@ -2867,6 +2900,12 @@ fn every_placement_block_reason_is_reachable_and_shown() {
                 replica: 0,
                 generation: 1,
             }),
+        )
+        .unwrap();
+    network_fixture
+        .put(
+            RecordKey::AssignmentRevision(assignment),
+            Record::ExecutionRevision(2),
         )
         .unwrap();
     let mut plan = Plan::new(Applied::Empty);
@@ -3267,4 +3306,138 @@ fn routed_prefixes_follow_committed_reservations_and_exact_cleanup() {
         remote(&mut tx, CONTROL, cleanup),
         Applied::Rejected(ErrorCode::PermanentReportStale)
     );
+}
+
+#[test]
+fn returning_host_must_fence_or_clean_its_old_networks_before_reenrolment() {
+    let (mut tx, object, _) = status_fixture(&[HOST], 1);
+    let project = object.collection.project().unwrap();
+    assert_eq!(reserve_replica(&mut tx, object, 0), HOST);
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                3,
+                None,
+                Mutation::Unassign {
+                    node: HOST,
+                    workload_id: permanent_assignment(object, 0),
+                    expected_revision: revision,
+                }
+            )
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+    let network = committed_project_network(&tx, project).unwrap().unwrap();
+    let slice = network.slices().next().unwrap();
+    assert!(slice.empty);
+    let additional = ProjectScope {
+        project_id: id(99_500),
+        ..project
+    };
+    let mut plan = Plan::new(Applied::Empty);
+    assert!(project_network::reserve(&mut plan, &tx, additional, HOST, id(99_504)).is_ok());
+    for (key, value) in plan.writes {
+        tx.put(key, value).unwrap();
+    }
+    assert_eq!(committed_host_networks(&tx, HOST.node_id).unwrap().len(), 2);
+
+    let operator = Actor::Session(verifier(1));
+    let host = fixture_node(&tx, HOST);
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                operator,
+                4,
+                Some(host.version),
+                Mutation::RemoveNode {
+                    node: HOST,
+                    force: false,
+                }
+            )
+        ),
+        Applied::Empty
+    );
+    let token = verifier(95);
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                operator,
+                5,
+                None,
+                Mutation::CreateJoinToken {
+                    id: id(99_501),
+                    verifier: token,
+                    ttl_seconds: None,
+                    name: None,
+                    roles: None,
+                }
+            )
+        ),
+        Applied::Resource(_)
+    ));
+    let enrol = Mutation::EnrolNode {
+        node_id: HOST.node_id,
+        previous_incarnation: Some(HOST.incarnation),
+        name: "Returning host".into(),
+        inventory: host.inventory,
+        mesh_public_key: "replacement-key".into(),
+        enrolment_public_key: None,
+        endpoints: vec![],
+    };
+    assert_eq!(
+        run(&mut tx, command(Actor::Join(token), 6, None, enrol.clone())),
+        Applied::Rejected(ErrorCode::NodeHasReservations)
+    );
+    let returning = NodeActor {
+        incarnation: HOST.incarnation + 1,
+        ..HOST
+    };
+    let release = |node| RemotePlacement::ReleaseNetwork {
+        project,
+        node,
+        generation: slice.generation,
+    };
+    assert_eq!(
+        remote(&mut tx, CONTROL, release(returning)),
+        Applied::Rejected(ErrorCode::StaleIncarnation)
+    );
+    assert!(committed_project_network(&tx, project).unwrap().is_some());
+    fence(&mut tx, 7, HOST);
+    assert!(committed_host_networks(&tx, HOST.node_id)
+        .unwrap()
+        .is_empty());
+    assert!(committed_project_network(&tx, project).unwrap().is_none());
+    assert!(committed_project_network(&tx, additional)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        remote(&mut tx, CONTROL, release(HOST)),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    assert!(matches!(
+        run(&mut tx, command(Actor::Join(token), 8, None, enrol)),
+        Applied::Resource(Resource::Node(_))
+    ));
+    assert_eq!(
+        remote(&mut tx, CONTROL, release(HOST)),
+        Applied::Rejected(ErrorCode::StaleIncarnation)
+    );
+
+    // Reuse the freed project block for an unrelated project.
+    let other = ProjectScope {
+        project_id: id(99_502),
+        ..project
+    };
+    let mut plan = Plan::new(Applied::Empty);
+    assert!(project_network::reserve(&mut plan, &tx, other, SECOND, id(99_503)).is_ok());
+    for (key, value) in plan.writes {
+        tx.put(key, value).unwrap();
+    }
+    let replacement = committed_project_network(&tx, other).unwrap().unwrap();
+    assert_eq!(replacement.slices().next().unwrap().base, slice.base);
 }

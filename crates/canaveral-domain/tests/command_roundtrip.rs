@@ -164,6 +164,12 @@ fn samples() -> Golden {
             object: remote_service,
             replica: 0,
         }),
+        remote(RemotePlacement::ReleaseNetworkAddress {
+            project: remote_service.collection.project().unwrap(),
+            node: remote_node,
+            generation: 1,
+            retirement: 2,
+        }),
         remote(RemotePlacement::ReleaseNetwork {
             project: remote_service.collection.project().unwrap(),
             node: remote_node,
@@ -1432,7 +1438,10 @@ fn command_roundtrip() {
         if !action.is_null() {
             assert_eq!(
                 serde_json::from_value::<PredecessorStep>(action.clone()).is_err(),
-                matches!(action["step"].as_str(), Some("release" | "release_network"))
+                matches!(
+                    action["step"].as_str(),
+                    Some("release" | "release_network" | "release_network_address")
+                )
             );
         }
         let result = &command["command"]["mutation"]["action"]["progress"]["result"];

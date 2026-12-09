@@ -350,7 +350,9 @@ vocabulary:
 | `host_draining` | The host is draining. |
 | `host_not_enrolled` | The host has no enrolment key. |
 | `mesh_admission_missing` | No unexpired committed mesh admission for the host's current incarnation and identity. |
-| `project_network_exhausted` | The cluster project pool, project host slices or the host slice addresses are exhausted. |
+| `project_network_pool_exhausted` | The installation has allocated all 256 project prefixes. |
+| `project_host_slices_exhausted` | The project has allocated all 64 host slices. |
+| `project_host_addresses_exhausted` | The host slice has reserved all 61 workload addresses. |
 | `host_project_network_limit` | The host already holds eight project slices. |
 | `project_network_cleanup_pending` | The prior host slice is awaiting confirmed removal. |
 | `volume_host_mismatch` | The slot's volume lives on another host. |

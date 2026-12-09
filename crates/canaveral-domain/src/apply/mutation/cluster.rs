@@ -601,7 +601,10 @@ pub(super) fn prepare(
                 {
                     return Err(ErrorCode::InvalidCredentials.into());
                 }
-                if !ledger.reservations.is_empty() || !ledger.volume_copies.is_empty() {
+                if !ledger.reservations.is_empty()
+                    || !ledger.volume_copies.is_empty()
+                    || !committed_host_networks(reader, *node_id)?.is_empty()
+                {
                     return Err(ErrorCode::NodeHasReservations.into());
                 }
                 ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;

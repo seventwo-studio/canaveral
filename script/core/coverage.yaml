@@ -114,6 +114,9 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::placement_status_names_the_host_and_clears_once_placed
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::every_placement_block_reason_is_reachable_and_shown
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::routed_prefixes_follow_committed_reservations_and_exact_cleanup
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::returning_host_must_fence_or_clean_its_old_networks_before_reenrolment
+          - canaveral_domain::apply::project_network::tests::all_project_host_slices_are_disjoint_and_inside_the_pool
+          - canaveral_domain::apply::project_network::tests::retired_address_is_quarantined_until_exact_acknowledgement
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::the_shown_reason_is_the_furthest_progress_and_other_tenants_stay_hidden
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::placement_status_is_a_pure_function_of_committed_state
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::resolver_pending_is_gone_from_new_and_stored_services
