@@ -42,7 +42,18 @@ impl<S: Store + 'static> Host<S> {
         listener: TcpListener,
         shutdown: watch::Receiver<()>,
     ) -> std::io::Result<()> {
-        self.serve_lane(|| listener.accept(), shutdown, data::ALPN)
+        struct Listening<'a>(&'a AtomicBool);
+        impl Drop for Listening<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        if self.data_listening.swap(true, Ordering::AcqRel) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let _listening = Listening(&self.data_listening);
+        self.clone()
+            .serve_lane(|| listener.accept(), shutdown, data::ALPN)
             .await
     }
 
@@ -171,6 +182,17 @@ impl<S: Store + 'static> Client<S> {
         Ok(self)
     }
 
+    pub(crate) fn has_data_endpoint(&self, target: NodeActor) -> bool {
+        self.data_endpoint
+            .as_ref()
+            .and_then(|endpoint| endpoint(target))
+            .is_some()
+    }
+
+    pub(crate) fn has_data_route(&self) -> bool {
+        self.data_endpoint.is_some()
+    }
+
     /// Forward one existing file operation. Socket loss after sending an
     /// operation means the result is unknown to this caller.
     pub async fn invoke_transfer(
@@ -193,6 +215,8 @@ impl<S: Store + 'static> Client<S> {
                 _ => Err(Refusal::Protocol.into()),
             };
         }
+        let publication = call.request.operation == contract::Operation::FilesUpload
+            && matches!(call.request.args(), Ok(contract::Upload::Finish(_)));
         let address = self
             .data_endpoint
             .as_ref()
@@ -214,14 +238,14 @@ impl<S: Store + 'static> Client<S> {
         write_frame(lane.transport()?, &request_header).await?;
         let expiry = Instant::now() + CONTROL_TIMEOUT;
         let mut sent = false;
-        tokio::time::timeout_at(expiry, async {
+        let outcome = tokio::time::timeout_at(expiry, async {
             let chunk = match read_frame(lane.transport()?).await? {
                 DataResponse::Ready { chunk_bytes }
                     if (1..=lane.chunk_bytes()).contains(&chunk_bytes) =>
                 {
                     chunk_bytes
                 }
-                DataResponse::Refused { reason } => return Err(reason.into()),
+                DataResponse::Refused { reason } => return Err(transfer_refusal(reason)),
                 _ => return Err(Refusal::Protocol.into()),
             };
             sent = true;
@@ -233,19 +257,33 @@ impl<S: Store + 'static> Client<S> {
                         receive_message(&mut lane, bytes, chunk, expiry).await?;
                     result
                 }
-                DataResponse::Refused { reason } => Err(reason.into()),
+                DataResponse::Refused { reason } => Err(transfer_refusal(reason)),
                 _ => Err(Refusal::Protocol.into()),
             }
         })
         .await
-        .unwrap_or(Err(ErrorCode::CapabilityUnavailable))
-        .map_err(|error| {
-            if sent && error == ErrorCode::CapabilityUnavailable {
-                ErrorCode::CapabilityChannelLost
-            } else {
-                error
+        .unwrap_or(Err(ErrorCode::CapabilityUnavailable));
+        match outcome {
+            Ok(contract::Reply::Unknown | contract::Reply::Error(contract::Error::Unknown))
+                if publication =>
+            {
+                Err(ErrorCode::CapabilityPublishUncertain)
             }
-        })
+            Err(ErrorCode::CapabilityUnavailable | ErrorCode::CapabilityChannelLost)
+                if sent && publication =>
+            {
+                Err(ErrorCode::CapabilityPublishUncertain)
+            }
+            Err(ErrorCode::CapabilityUnavailable) if sent => Err(ErrorCode::CapabilityChannelLost),
+            result => result,
+        }
+    }
+}
+
+fn transfer_refusal(refusal: Refusal) -> ErrorCode {
+    match refusal {
+        Refusal::WrongExecution | Refusal::StaleIncarnation => ErrorCode::CapabilityChannelLost,
+        error => error.into(),
     }
 }
 

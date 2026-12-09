@@ -61,6 +61,8 @@ pub trait TargetConnector: Send + Sync {
     fn connect(&self, target: LeaseTarget) -> CapabilityFuture<'_, AgentConnection>;
 
     /// The live private agent attachment for a platform-managed execution.
+    /// The supervisor must provide an execution-private staging parent on
+    /// the workspace filesystem before exposing this attachment.
     fn managed_agent_generation(&self, _target: LeaseTarget) -> Option<NonZeroU64> {
         None
     }

@@ -806,6 +806,7 @@ errors! {
     CapabilityBusy => ("capability_busy", 429, "Target capability session at capacity"),
     CapabilityLeaseEnded => ("capability_lease_ended", 410, "Capability lease ended"),
     CapabilityChannelLost => ("capability_channel_lost", 503, "Target capability channel lost"),
+    CapabilityPublishUncertain => ("capability_publish_uncertain", 503, "Capability upload publication is uncertain"),
     CapabilityInvalidPath => ("invalid_path", 400, "Invalid capability path"),
     CapabilityPermissionDenied => ("permission_denied", 403, "Capability permission denied"),
     CapabilityConflict => ("conflict", 409, "Capability state conflict"),

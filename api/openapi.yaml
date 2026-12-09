@@ -2979,7 +2979,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, ephemeral_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost, lease_key_claim_raced]
+                    enum: [unavailable, ephemeral_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost, capability_publish_uncertain, lease_key_claim_raced]
     Problem502:
       description: Target capability I/O failed
       content:
@@ -3627,6 +3627,7 @@ components:
         - capability_busy
         - capability_lease_ended
         - capability_channel_lost
+        - capability_publish_uncertain
         - ssh_host_key_changed
         - invalid_path
         - permission_denied

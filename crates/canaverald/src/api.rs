@@ -46,6 +46,7 @@ pub(crate) struct State<S> {
     pub capability_sockets: Arc<capabilities::SocketAdmission>,
     pub capability_clock: Arc<crate::capability_host::ClockProgress>,
     pub capability_node: Option<NodeActor>,
+    pub capability_remote_files: bool,
     pub config: ApiConfig,
     pub sealer: Sealer,
     pub dummy: PasswordHash,
@@ -378,6 +379,9 @@ async fn build_state_with_connector<S: Store + 'static>(
     };
     let capability_clock = local.clock.clone();
     let node = local.node;
+    let capability_remote_files = remote
+        .as_ref()
+        .is_some_and(|client| client.has_data_route());
     let capabilities = Arc::new(crate::capability_host::remote::RoutingHop { local, remote });
     Ok(Arc::new(State {
         store,
@@ -385,6 +389,7 @@ async fn build_state_with_connector<S: Store + 'static>(
         capability_sockets: Arc::default(),
         capability_clock,
         capability_node: node,
+        capability_remote_files,
         diagnostics,
         config,
         dummy,

@@ -17,10 +17,15 @@ fn main() -> std::process::ExitCode {
         let target = args.next()?.to_str()?.parse().ok()?;
         let mut channel = None;
         let mut managed = None;
+        let mut staging = None;
         for arg in args {
             let arg = arg.to_str()?;
             if let Some(fd) = arg.strip_prefix("broker:") {
                 if channel.replace(fd.parse::<i32>().ok()?).is_some() {
+                    return None;
+                }
+            } else if let Some(path) = arg.strip_prefix("managed-stage-parent:") {
+                if path.is_empty() || staging.replace(std::path::PathBuf::from(path)).is_some() {
                     return None;
                 }
             } else {
@@ -33,15 +38,20 @@ fn main() -> std::process::ExitCode {
 
         // The supervisor cannot feed an old incarnation back as a launch argument.
         let generation = uuid::Uuid::new_v4().as_u64_pair().1;
-        let mut agent = match managed {
-            None => Agent::new(&root, uid, gid, target, generation).ok()?,
+        let mut agent = match (staging, managed) {
+            (None, None) => Agent::new(&root, uid, gid, target, generation).ok()?,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Some(bytes) => {
-                Agent::with_managed_transfer_limit(&root, uid, gid, target, generation, bytes)
-                    .ok()?
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Some(_) => return None,
+            (Some(path), bytes) => Agent::with_managed_transfer_limit(
+                &root,
+                &path,
+                uid,
+                gid,
+                target,
+                generation,
+                bytes.unwrap_or_else(|| canaveral_capability::Limits::default().transfer_bytes),
+            )
+            .ok()?,
+            _ => return None,
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -97,7 +107,7 @@ fn main() -> std::process::ExitCode {
     }
 
     run().unwrap_or_else(|| {
-        eprintln!("agent requires ROOT UID GID TARGET with optional broker:FD and managed-transfer-bytes:BYTES");
+        eprintln!("agent requires ROOT UID GID TARGET with optional broker:FD, managed-stage-parent:PATH and managed-transfer-bytes:BYTES");
         std::process::ExitCode::FAILURE
     })
 }

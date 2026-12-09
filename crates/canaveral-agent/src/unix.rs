@@ -35,6 +35,7 @@ impl Agent {
     /// only. The supervisor must reserve staging capacity for this attachment.
     pub fn with_managed_transfer_limit(
         root: &OsPath,
+        staging_parent: &OsPath,
         uid: u32,
         gid: u32,
         target: Uuid,
@@ -43,6 +44,7 @@ impl Agent {
     ) -> Result<Self> {
         let transfer_limits = managed_limits(bytes)?;
         let mut agent = Self::new(root, uid, gid, target, generation)?;
+        agent.files = Files::with_managed_staging(root, staging_parent)?;
         agent.advertisement.limits.transfer_bytes = bytes;
         agent.managed_transfer_limits = Some(transfer_limits);
         Ok(agent)
@@ -359,9 +361,17 @@ mod tests {
         let gid = rustix::process::getgid().as_raw();
         let target = Uuid::from_u128(1);
         let mut stock = Agent::new(root.path(), uid, gid, target, 1).unwrap();
-        let mut opted_in =
-            Agent::with_managed_transfer_limit(root.path(), uid, gid, target, 2, MAX_MANAGED_BYTES)
-                .unwrap();
+        let staging = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut opted_in = Agent::with_managed_transfer_limit(
+            root.path(),
+            staging.path(),
+            uid,
+            gid,
+            target,
+            2,
+            MAX_MANAGED_BYTES,
+        )
+        .unwrap();
         let begin = Request::new(
             Operation::FilesUpload,
             Some(1),

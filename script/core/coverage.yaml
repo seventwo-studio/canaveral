@@ -2464,3 +2464,16 @@ coverage:
           - canaverald::capability_host::remote::retained::tests::retained_transfers_count_against_staging_after_the_request_finishes
           - canaverald::capability_host::remote::retained::tests::publish_retries_return_only_evidence_or_uncertainty
           - canaverald::capability_host::remote::tests::separate_data_listener_forwards_both_file_directions_on_one_guest_session
+  - capabilities:
+      - feature:bulk-data-public-route
+      - error:capability_publish_uncertain
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::public_websocket_transfers_large_files_and_reports_uncertain_publish
+  - capabilities:
+      - feature:bulk-data-private-stage-sweep
+    checks:
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::files::managed_stage_tests::managed_stage_sweeps_only_private_files_and_publishes_verified_uploads

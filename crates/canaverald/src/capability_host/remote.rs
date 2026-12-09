@@ -15,7 +15,10 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -266,6 +269,7 @@ pub struct Host<S> {
     data_jobs: Admission,
     retained: Arc<retained::Retained>,
     data: data::DataAdmission,
+    data_listening: AtomicBool,
 }
 
 impl<S: Store + 'static> Host<S> {
@@ -282,6 +286,7 @@ impl<S: Store + 'static> Host<S> {
             data_jobs: Admission::new(limits)?,
             retained: Arc::new(retained::Retained::new(limits, StagingLimits::default())?),
             data: data::DataAdmission::new(data::DataLimits::default())?,
+            data_listening: AtomicBool::new(false),
         })
     }
 
@@ -526,9 +531,20 @@ impl<S: Store + 'static> Host<S> {
                 if !managed_route(&active, Some(generation)) {
                     return Err(Refusal::TargetUnavailable);
                 }
-                // The public unary and WebSocket API do not carry bulk data.
                 let mut advertisement = active.advertisement.clone();
-                advertisement.operations.clear();
+                advertisement.operations.retain(|operation| {
+                    self.data_listening.load(Ordering::Acquire) && active.guest_transfer(*operation)
+                });
+                if let Some(guest) = &active.guest_limits {
+                    let ceiling = self.retained.ceiling();
+                    advertisement.limits.transfer_bytes = guest.transfer_bytes.min(ceiling);
+                    if guest.transfer_bytes > ceiling {
+                        // Snapshot creation can allocate the full advertised guest bound.
+                        advertisement
+                            .operations
+                            .retain(|op| *op != contract::Operation::FilesDownload);
+                    }
+                }
                 Ok(Response::Route(Box::new(TargetAdvertisement {
                     channel: session.channel,
                     advertisement,
@@ -612,7 +628,12 @@ impl<S: Store + 'static> Client<S> {
 
     pub async fn discover(&self, caller: CapabilityCaller) -> Result<TargetAdvertisement> {
         match self.call(caller, Action::Discover).await? {
-            Response::Route(route) => Ok(*route),
+            Response::Route(mut route) => {
+                if !self.has_data_endpoint(caller.target.node) {
+                    route.advertisement.operations.clear();
+                }
+                Ok(*route)
+            }
             _ => Err(Refusal::Protocol),
         }
     }
@@ -712,6 +733,16 @@ pub(crate) struct RoutingHop<S> {
     pub remote: Option<Client<S>>,
 }
 
+impl<S: Store + 'static> RoutingHop<S> {
+    fn remote_for(&self, target: LeaseTarget) -> Option<&Client<S>> {
+        self.remote.as_ref().filter(|_| {
+            self.local
+                .node
+                .is_some_and(|node| node.node_id != target.node.node_id)
+        })
+    }
+}
+
 impl<S: Store + 'static> CapabilityHop for RoutingHop<S> {
     fn advertisement(&self, caller: CapabilityCaller) -> CapabilityFuture<'_, TargetAdvertisement> {
         Box::pin(async move {
@@ -738,6 +769,12 @@ impl<S: Store + 'static> CapabilityHop for RoutingHop<S> {
         caller: CapabilityCaller,
         call: CapabilityCall,
     ) -> CapabilityFuture<'_, contract::Reply> {
+        if let Some(remote) = self
+            .remote_for(caller.target)
+            .filter(|remote| remote.has_data_endpoint(caller.target.node))
+        {
+            return Box::pin(remote.invoke_transfer(caller, call));
+        }
         self.local.invoke(caller, call)
     }
 
@@ -760,6 +797,14 @@ impl<S: Store + 'static> CapabilityHop for RoutingHop<S> {
     }
 
     fn channel_end(&self, caller: CapabilityCaller, channel: Uuid) -> CapabilityFuture<'_, ()> {
+        if self
+            .remote_for(caller.target)
+            .is_some_and(|remote| remote.has_data_endpoint(caller.target.node))
+        {
+            // The API polls the lease independently. A subsequent call discovers
+            // loss of the host's channel through its generation binding.
+            return Box::pin(std::future::pending());
+        }
         self.local.channel_end(caller, channel)
     }
 

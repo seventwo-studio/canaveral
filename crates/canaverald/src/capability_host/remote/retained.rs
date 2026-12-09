@@ -139,6 +139,10 @@ impl Retained {
         })
     }
 
+    pub(super) fn ceiling(&self) -> u64 {
+        self.bytes.per_transfer
+    }
+
     pub(super) fn admit(
         self: &Arc<Self>,
         scope: LeaseScope,

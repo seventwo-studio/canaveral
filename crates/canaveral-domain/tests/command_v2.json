@@ -154,6 +154,7 @@
     {"version":"1","outcome":{"kind":"rejected","value":"capability_busy"}},
     {"version":"1","outcome":{"kind":"rejected","value":"capability_lease_ended"}},
     {"version":"1","outcome":{"kind":"rejected","value":"capability_channel_lost"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"capability_publish_uncertain"}},
     {"version":"1","outcome":{"kind":"rejected","value":"invalid_path"}},
     {"version":"1","outcome":{"kind":"rejected","value":"permission_denied"}},
     {"version":"1","outcome":{"kind":"rejected","value":"conflict"}},

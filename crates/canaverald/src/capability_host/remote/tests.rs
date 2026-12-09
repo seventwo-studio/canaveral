@@ -428,7 +428,13 @@ async fn control_api_discovers_remote_guest_and_prepares_only_file_operations() 
         route.file_transfer_route,
         Some(FileTransferRoute::ManagedAgent)
     );
-    assert!(route.advertisement.operations.is_empty());
+    assert_eq!(
+        route.advertisement.operations,
+        vec![
+            contract::Operation::FilesUpload,
+            contract::Operation::FilesDownload
+        ],
+    );
     assert_eq!(route.channel, local.channel);
     assert_eq!(
         lab.client
@@ -968,21 +974,15 @@ async fn remote_discovery_uses_the_local_session_limit() {
     ));
 }
 
-#[tokio::test]
-async fn separate_data_listener_forwards_both_file_directions_on_one_guest_session() {
+fn large_transfer_actions() -> (
+    Vec<(contract::Request, contract::Reply)>,
+    [contract::Request; 2],
+) {
     use contract::{
-        ByteRange, Bytes, Download, DownloadOpen, DownloadRead, DownloadReady, Empty, Manifest,
-        Operation, Reply, Request, TransferId, TransferPosition, Upload, UploadBegin, UploadChunk,
+        ByteRange, Bytes, Download, DownloadOpen, DownloadRead, DownloadReady, Manifest, Operation,
+        Reply, Request, TransferId, TransferPosition, Upload, UploadBegin, UploadChunk,
     };
 
-    let mut lab = Loopback::start(AdmissionLimits::default()).await;
-    let mut socket = lab.open().await;
-    let binding = lab.guest_hello().await;
-    answer_guest(&mut lab.agent, binding).await;
-    let Response::Route(route) = receive(&mut socket).await else {
-        panic!("expected route");
-    };
-    lab.store.deadline.store(100_000, SeqCst);
     let source = vec![23; 4 * 1024 * 1024 + 1];
     let manifest = Manifest::of(&source);
     let mut actions = vec![(
@@ -1083,6 +1083,21 @@ async fn separate_data_listener_forwards_both_file_directions_on_one_guest_sessi
         )
         .unwrap(),
     ];
+    (actions, control_actions)
+}
+
+#[tokio::test]
+async fn separate_data_listener_forwards_both_file_directions_on_one_guest_session() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let mut socket = lab.open().await;
+    let binding = lab.guest_hello().await;
+    answer_guest(&mut lab.agent, binding).await;
+    let Response::Route(route) = receive(&mut socket).await else {
+        panic!("expected route");
+    };
+    lab.store.deadline.store(100_000, SeqCst);
+    let (actions, control_actions) = large_transfer_actions();
+    use contract::{Empty, Reply};
     let cancellation = Reply::from_result(Ok(Empty {}));
     let (arrived, mut dispatched) = tokio::sync::oneshot::channel();
     let (cut, mut disconnected) = tokio::sync::oneshot::channel();
@@ -1182,5 +1197,202 @@ async fn separate_data_listener_forwards_both_file_directions_on_one_guest_sessi
     .unwrap();
     assert_eq!(lab.guest.connects.load(SeqCst), 1);
     lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn public_websocket_transfers_large_files_and_reports_uncertain_publish() {
+    use contract::{Operation, Reply, Request, TransferId, Upload};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    lab.store.deadline.store(100_000, SeqCst);
+    let mut discovery = lab.open().await;
+    let binding = lab.guest_hello().await;
+    answer_guest(&mut lab.agent, binding).await;
+    assert!(matches!(receive(&mut discovery).await, Response::Route(_)));
+
+    let http = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = http.local_addr().unwrap();
+    let local = LocalCapabilityHop::start(
+        lab.client.store.clone(),
+        CONTROL,
+        Arc::new(RefusingConnector),
+        ChangeSignal::default(),
+        lab.stop.subscribe(),
+    )
+    .await;
+    let router = crate::router_with_capability_channel(
+        ApiConfig {
+            origin: format!("http://{address}"),
+            secure: false,
+            dashboard: None,
+            limits: crate::Limits::default(),
+            change_signal: ChangeSignal::default(),
+        },
+        local,
+        lab.client,
+    )
+    .await
+    .unwrap();
+    let mut stop = lab.stop.subscribe();
+    let api = tokio::spawn(async move {
+        axum::serve(http, router)
+            .with_graceful_shutdown(async move {
+                let _ = stop.changed().await;
+            })
+            .await
+    });
+    let job = lab.caller.target.scope;
+    let base = format!(
+        "{address}/api/v1/organisations/{}/projects/{}/ephemeral-requests/{}/leases/{}",
+        job.project.organisation_id, job.project.project_id, job.request_id, job.lease_id
+    );
+    let authorization = format!("LeaseKey {}", lab.token);
+    let status = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(CAPABILITY_CONNECT_TIMEOUT)
+        .build()
+        .unwrap()
+        .get(format!("http://{base}/capabilities"))
+        .header("Authorization", &authorization)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<TargetAdvertisement>()
+        .await
+        .unwrap();
+    assert_eq!(
+        status.file_transfer_route,
+        Some(FileTransferRoute::ManagedAgent)
+    );
+    assert_eq!(
+        status.advertisement.operations,
+        vec![Operation::FilesUpload, Operation::FilesDownload]
+    );
+
+    let mut upgrade = format!("ws://{base}/capability-stream")
+        .into_client_request()
+        .unwrap();
+    upgrade
+        .headers_mut()
+        .insert("authorization", authorization.parse().unwrap());
+    upgrade.headers_mut().insert(
+        "sec-websocket-protocol",
+        "canaveral.capability.v1".parse().unwrap(),
+    );
+    let (mut socket, _) = timeout(
+        CAPABILITY_CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(upgrade),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let (mut actions, [abort, close]) = large_transfer_actions();
+    let finish = Request::new(
+        Operation::FilesUpload,
+        abort.mutation,
+        Upload::Finish(TransferId { transfer: 1 }),
+    )
+    .unwrap();
+    actions.push((finish.clone(), Reply::Error(contract::Error::Io)));
+    actions.push((close, Reply::from_result(Ok(contract::Empty {}))));
+    let (finished, mut reported) = tokio::sync::oneshot::channel();
+    let client = async {
+        for (request, expected) in actions
+            .iter()
+            .map(|(request, reply)| (request, reply))
+            .chain(std::iter::once((
+                &finish,
+                &Reply::Error(contract::Error::Io),
+            )))
+        {
+            let frame = serde_json::to_string(&CapabilityCall {
+                channel: status.channel,
+                request: request.clone(),
+            })
+            .unwrap();
+            socket.send(Message::Text(frame.into())).await.unwrap();
+            let reply = loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Text(text) => {
+                        break serde_json::from_str::<serde_json::Value>(&text).unwrap()
+                    }
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    other => panic!("unexpected public response: {other:?}"),
+                }
+            };
+            match expected {
+                Reply::Ok(value) => {
+                    assert_eq!(reply, serde_json::json!({"type": "result", "value": value}))
+                }
+                Reply::Error(contract::Error::Io) => {
+                    assert_eq!(reply["type"], "problem");
+                    assert_eq!(reply["problem"]["code"], "capability_publish_uncertain");
+                }
+                _ => panic!("unexpected test fixture reply"),
+            }
+        }
+        finished.send(()).unwrap();
+        let _ = socket.close(None).await;
+    };
+    let guest = async {
+        for (expected, reply) in &actions {
+            let (id, request) = loop {
+                match wire::receive(&mut lab.agent, wire::IO_TIMEOUT)
+                    .await
+                    .unwrap()
+                {
+                    wire::Message::Request { id, request } => break (id, request),
+                    wire::Message::Ping { nonce } => wire::send(
+                        &mut lab.agent,
+                        &wire::Message::Pong { nonce },
+                        wire::IO_TIMEOUT,
+                    )
+                    .await
+                    .unwrap(),
+                    _ => panic!("expected file operation"),
+                }
+            };
+            assert_eq!(&request, expected);
+            wire::send(
+                &mut lab.agent,
+                &wire::Message::Reply {
+                    id,
+                    reply: reply.clone(),
+                },
+                wire::IO_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        }
+        loop {
+            tokio::select! {
+                message = wire::receive(&mut lab.agent, wire::IO_TIMEOUT) => match message.unwrap() {
+                    wire::Message::Ping { nonce } => wire::send(
+                        &mut lab.agent, &wire::Message::Pong { nonce }, wire::IO_TIMEOUT,
+                    ).await.unwrap(),
+                    _ => panic!("a publication retry entered the guest again"),
+                },
+                result = &mut reported => {
+                    result.unwrap();
+                    break;
+                }
+            }
+        }
+    };
+    timeout(Duration::from_secs(60), async {
+        tokio::join!(client, guest);
+    })
+    .await
+    .unwrap();
+    lab.stop.send_replace(());
+    api.await.unwrap().unwrap();
     lab.host.await.unwrap().unwrap();
 }

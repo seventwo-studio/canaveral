@@ -421,8 +421,9 @@ binding is selected as the compatibility provider. The field is absent
 when neither applies. Existing upload and download requests keep their
 current bindings and limits. A remote discovery returns the route and
 channel with an empty public operation list until the bulk transport is
-available. A remote target without a managed route keeps the existing
-`capability_remote` compatibility response.
+available. Once both private listeners are configured, discovery lists
+the usable upload and download operations. A remote target without a
+managed route keeps the existing `capability_remote` response.
 
 `canaveral-capability/1` is an internal TLS ALPN. Each daemon uses its enrolled
 certificate and private key. The control client connects to the supervisor's
@@ -478,12 +479,23 @@ one receive chunk require at most 160 KiB per lane, or 5 MiB across
 32 lanes, excluding decoded application and TLS buffers. An operation
 has a 15-second data exchange deadline. The host checks trust and
 lease authority before receiving the operation and before dispatch,
-then rechecks both and the guest generation before responding. No
-client-visible file operation switches to this relay until end-to-end
-transfer acceptance and orphan cleanup are in place.
+then rechecks both and the guest generation before responding. Clients use
+the existing `canaveral.capability.v1` WebSocket and the advertised channel
+for all managed upload and download steps.
 
-An opted-in Linux or macOS guest supervisor can supply
-`managed-transfer-bytes:BYTES` at agent launch, up to 2 GiB. Without
+A Linux or macOS guest supervisor opts in by supplying
+`managed-stage-parent:PATH` at agent launch. The parent must be outside
+and inaccessible to the workload filesystem view, on the same filesystem
+as the workspace, and exclusive to this execution. The agent creates a
+mode-0700 `.canaveral-transfer-staging` directory, locks it before sweeping,
+and reserves the name from managed file paths. It sweeps only the contents
+of that pinned private directory at startup and when the channel ends.
+The existing path policy refuses mounts and cross-filesystem destinations.
+A filesystem that cannot atomically rename or link from the private stage
+does not qualify for the managed route. A supervisor must withhold the
+managed attachment when it cannot supply this confinement.
+
+The supervisor can also supply `managed-transfer-bytes:BYTES` up to 2 GiB. Without
 that argument the existing 64 MiB limit applies. The agent advertises
 the chosen transfer limit. Ordinary file reads and writes keep their
 existing limit. The managed route must reserve staging capacity for
@@ -518,8 +530,10 @@ when that private connection closes.
 Upload abort and download close use an additive control message over
 the existing control listener and need no data queue slot. An admitted
 publication owns its outcome even if the request socket closes. A
-matching retry returns the observed result or the internal unknown
-outcome. It does not dispatch the publish a second time. Publication
+matching retry returns the observed result. A lost result without evidence
+returns `capability_publish_uncertain` as a problem frame and leaves the
+socket open. A matching retry checks the existing outcome without sending
+the publish a second time. Publication
 receipts and reservations end with the host or agent execution.
 
 TLS verifies the current CA bundle,
