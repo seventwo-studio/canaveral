@@ -243,7 +243,7 @@ async fn refused(target: Target) {
     let socket = std::thread::spawn(move || open_socket(&target))
         .join()
         .unwrap();
-    let Ok(socket) = socket else { return };
+    let socket = socket.expect("connect probe must create and bind a socket");
     let stream = tokio::net::TcpStream::from_std(socket).unwrap();
     if let Ok(Ok(())) = tokio::time::timeout(Duration::from_millis(350), stream.writable()).await {
         assert!(
@@ -473,6 +473,7 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
             ),
         );
     }
+    let local_backend = backends[0];
     let engine = Engine::spawn(node, clock, dialer).unwrap();
     let mut projection = IngressProjection {
         version: INGRESS_PROJECTION_VERSION,
@@ -529,6 +530,23 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
             .unwrap();
         assert!(matches!(read, Ok(0) | Err(_)));
     }
+    local
+        .gate_ingress(
+            &endpoint,
+            &ingress,
+            &BTreeSet::new(),
+            deadlines,
+            deadlines,
+            &floors,
+        )
+        .unwrap();
+    refused(target(
+        ingress.clone(),
+        source,
+        local_listen.local_addr().unwrap(),
+        local_backend,
+    ))
+    .await;
     assert!(local
         .detach_ingress(
             project,

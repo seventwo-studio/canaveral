@@ -36,7 +36,6 @@ pub(super) fn start(host: &Host) -> Result<Option<Task>, Failure> {
     let runtime_dir = settings.mesh_runtime.clone();
     let host = host.clone();
     let subject = host.queue.subject;
-    let platform = Arc::new(LinuxPlatform::open(host.clone())?);
     let (stop, closed) = oneshot::channel();
     let thread = threads::spawn("host-ingress", move || {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -49,10 +48,12 @@ pub(super) fn start(host: &Host) -> Result<Option<Task>, Failure> {
         runtime.block_on(async {
             tokio::select! {
                 _ = closed => {},
-                _ = crate::node_enrolment::ingress::drive(
+                _ = async {
+                    let platform = retry_start(|| LinuxPlatform::open(host.clone())).await;
+                    crate::node_enrolment::ingress::drive(
                     &host.queue.root,
                     subject,
-                    Some(platform),
+                    Some(Arc::new(platform)),
                     |controller| std::future::ready(mesh::runtime_grant(&runtime_dir, &host.state_dir, controller)),
                     |request| async {
                         let state = host.member()?;
@@ -62,7 +63,8 @@ pub(super) fn start(host: &Host) -> Result<Option<Task>, Failure> {
                         }
                         member::contact_ingress(&state, &key, request).await
                     },
-                ) => {},
+                ).await
+                } => {},
             }
         });
     })
@@ -71,6 +73,48 @@ pub(super) fn start(host: &Host) -> Result<Option<Task>, Failure> {
         stop: Some(stop),
         thread: Some(thread),
     }))
+}
+
+async fn retry_start<T>(mut open: impl FnMut() -> Result<T, Failure>) -> T {
+    loop {
+        match open() {
+            Ok(platform) => return platform,
+            Err(error) => tracing::warn!(
+                condition = "ingress_platform_start_failed", %error, "ingress startup will retry"
+            ),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Supervisor {
+    task: Option<Task>,
+    retry_at: Option<std::time::Instant>,
+}
+
+impl Supervisor {
+    pub(super) fn poll(&mut self, host: &Host) {
+        let now = std::time::Instant::now();
+        if !host.settings.ingress
+            || self.task.as_ref().is_some_and(|task| {
+                task.thread
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_finished())
+            })
+            || self.retry_at.is_some_and(|retry| retry > now)
+        {
+            return;
+        }
+        self.task.take();
+        self.retry_at = Some(now + Duration::from_secs(2));
+        match start(host) {
+            Ok(task) => self.task = task,
+            Err(error) => tracing::warn!(
+                condition = "ingress_platform_start_failed", %error, "ingress startup will retry"
+            ),
+        }
+    }
 }
 
 type Key = (Object, Version);
@@ -129,6 +173,13 @@ impl Row {
     }
 }
 
+fn next_obsolete(rows: impl Iterator<Item = Row>, after: Option<Key>) -> Option<Row> {
+    rows.min_by_key(|row| {
+        let candidate = key(row.retirement);
+        (after.is_some_and(|after| candidate <= after), candidate)
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -158,6 +209,7 @@ struct State {
     journal: Journal,
     live: BTreeMap<Key, Live>,
     next: usize,
+    cleanup_after: Option<Key>,
 }
 
 impl State {
@@ -250,6 +302,7 @@ impl LinuxPlatform {
                 journal,
                 live: BTreeMap::new(),
                 next: 0,
+                cleanup_after: None,
             })),
         })
     }
@@ -270,7 +323,7 @@ impl LinuxPlatform {
             .journal
             .rows
             .iter()
-            .find(|row| {
+            .filter(|row| {
                 !projection
                     .preparations
                     .iter()
@@ -281,7 +334,8 @@ impl LinuxPlatform {
                     })
             })
             .copied();
-        if let Some(row) = obsolete {
+        if let Some(row) = next_obsolete(obsolete, state.cleanup_after) {
+            state.cleanup_after = Some(key(row.retirement));
             // The reactor has already restricted its listeners to this projection.
             // Clean one old row per refresh without waiting on other projects.
             let _ = self.remove_attachment(&mut state, row);
@@ -365,7 +419,25 @@ impl LinuxPlatform {
                 })
                 .collect();
             let row_key = key(row.retirement);
-            if may_update && !eligible.is_empty() && publication.project_connections != 0 {
+            if eligible.is_empty() || publication.project_connections == 0 {
+                if let Some(live) = state.live.get_mut(&row_key) {
+                    if live
+                        .gate
+                        .as_ref()
+                        .is_some_and(|gate| !gate.backends.is_empty())
+                    {
+                        match self.gate(row, live, &[], &local, gate_deadline, attachment_deadline)
+                        {
+                            Ok(_) => live.gate = None,
+                            Err(error) => {
+                                tracing::debug!(kind = ?error.kind(), "ingress empty gate update deferred")
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if may_update {
                 // All backend tuples for this namespace are replaced together.
                 if let Err(error) = self.refresh_gate(
                     &mut state,
@@ -654,6 +726,11 @@ impl LinuxPlatform {
             admitted.push(*backend);
             destinations.insert(SocketAddrV4::new(backend.address, backend.port));
         }
+        let deadline = if destinations.is_empty() {
+            endpoint.spec.deadline.ok_or_else(unavailable)?
+        } else {
+            deadline
+        };
         controller
             .gate_ingress(
                 &endpoint,
@@ -855,3 +932,57 @@ fn open_socket(target: &Target) -> io::Result<TcpStream> {
 
 #[cfg(all(test, feature = "native-host-fixture"))]
 mod native;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "run by the Linux executor fixture job"]
+    async fn ingress_platform_retries_startup_after_a_local_failure() {
+        let mut calls = 0;
+        let opened = retry_start(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(local("invalid ingress attachment journal"))
+            } else {
+                Ok(7)
+            }
+        })
+        .await;
+        assert_eq!((calls, opened), (2, 7));
+    }
+
+    #[test]
+    #[ignore = "run by the Linux executor fixture job"]
+    fn obsolete_ingress_cleanup_rotates_past_a_held_row() {
+        let row = |id| {
+            Row::new(
+                IngressRetirement {
+                    route: Object {
+                        id: Uuid::from_u128(id),
+                        collection: Collection::Permanent {
+                            project: ProjectScope {
+                                organisation_id: Uuid::from_u128(1),
+                                project_id: Uuid::from_u128(2),
+                            },
+                            resource_kind: PermanentKind::Route,
+                        },
+                    },
+                    generation: 1,
+                },
+                Uuid::from_u128(id),
+                "10.128.0.2".parse().unwrap(),
+                1,
+            )
+            .unwrap()
+        };
+        let held = row(10);
+        let ready = row(11);
+        assert!(next_obsolete([ready, held].into_iter(), None) == Some(held));
+        assert!(
+            next_obsolete([ready, held].into_iter(), Some(key(held.retirement))) == Some(ready)
+        );
+        assert!(next_obsolete([held].into_iter(), Some(key(ready.retirement))) == Some(held));
+    }
+}

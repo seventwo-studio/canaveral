@@ -338,14 +338,26 @@ pub(super) fn reserve(
     node: NodeActor,
     assignment: Uuid,
 ) -> Decision<(Ipv4Addr, Version)> {
+    reserve_with_error(plan, reader, project, node, assignment, |_| {
+        ErrorCode::NoEligibleNode
+    })
+}
+
+pub(super) fn reserve_with_error(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    project: ProjectScope,
+    node: NodeActor,
+    assignment: Uuid,
+    refusal: impl FnOnce(PlacementBlockReason) -> ErrorCode,
+) -> Decision<(Ipv4Addr, Version)> {
     let network_key = RecordKey::ProjectNetwork(project);
     let mut network = match plan.get(reader, &network_key)? {
         Some(Record::ProjectNetwork(network)) => Some(network),
         None => None,
         _ => return Err(StoreError::Corrupt.into()),
     };
-    let allocation = allocation(reader, network.as_ref(), node, assignment)?
-        .map_err(|_| ErrorCode::NoEligibleNode)?;
+    let allocation = allocation(reader, network.as_ref(), node, assignment)?.map_err(refusal)?;
     let (host_slot, offset) = match allocation {
         Allocation::Existing { host_slot, offset } => (host_slot, offset),
         Allocation::NewSlice {

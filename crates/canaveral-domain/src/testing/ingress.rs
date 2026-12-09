@@ -321,8 +321,9 @@ pub async fn ingress_conformance_at_checkpoint<F, Fut>(
         Applied::Rejected(ErrorCode::IngressNodeUnavailable)
     );
 
+    let before_platform = command(at, owner, 681, None, publish(route));
     assert_eq!(
-        send(store, at, owner, 681, None, publish(route)).await,
+        propose(store, before_platform.clone()).await,
         Applied::Rejected(ErrorCode::IngressPlatformUnavailable)
     );
     assert!(matches!(
@@ -341,6 +342,10 @@ pub async fn ingress_conformance_at_checkpoint<F, Fut>(
         .await,
         Applied::IngressProjection(_)
     ));
+    assert_eq!(
+        propose(store, before_platform).await,
+        Applied::Rejected(ErrorCode::IngressPlatformUnavailable)
+    );
     let addr_two = "192.0.2.2".parse().unwrap();
     assert_eq!(
         send(store, at, operator, 667, None, allow(vec![addr, addr_two])).await,
@@ -764,6 +769,6 @@ pub async fn ingress_conformance_at_checkpoint<F, Fut>(
     // Empty project slices still hold their addresses until network cleanup.
     assert_eq!(
         send(store, at, owner, 632, None, publish(contender)).await,
-        Applied::Rejected(ErrorCode::IngressAttachmentUnavailable)
+        Applied::Rejected(ErrorCode::ProjectNetworkCleanupPending)
     );
 }

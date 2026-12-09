@@ -40,3 +40,5 @@ sudo -n env CNV_INGRESS_FIXTURE=1 unshare --net -- sh -ec '
   fi
   exec "$1" --exact "$2" --ignored --nocapture
 ' fixture "$test_bin" "$ingress_case"
+
+"$test_bin" node_enrolment::executor::worker::ingress::tests:: --ignored

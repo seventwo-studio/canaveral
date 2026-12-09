@@ -32,6 +32,13 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::executor::worker::ingress::native::routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse
   - capabilities:
+      - feature:ingress-executor-retry-and-fair-cleanup
+    checks:
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::executor::worker::ingress::tests::ingress_platform_retries_startup_after_a_local_failure
+          - canaverald-bin::node_enrolment::executor::worker::ingress::tests::obsolete_ingress_cleanup_rotates_past_a_held_row
+  - capabilities:
       - command:IssueIngressProjection
       - feature:ingress-exact-ready-backend-projection
       - feature:ingress-global-project-connection-shares
@@ -88,6 +95,11 @@ coverage:
       - error:ingress_route_limit
       - error:ingress_listener_limit
       - error:ingress_attachment_unavailable
+      - error:host_project_network_limit
+      - error:project_host_addresses_exhausted
+      - error:project_host_slices_exhausted
+      - error:project_network_pool_exhausted
+      - error:project_network_cleanup_pending
       - error:ingress_node_unavailable
       - error:ingress_platform_unavailable
       - error:ingress_withdrawal_pending

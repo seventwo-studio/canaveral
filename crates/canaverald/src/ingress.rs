@@ -38,11 +38,14 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(20);
 const BUFFER_BYTES: usize = 16 * 1024;
 const ACCEPT_QUEUE: usize = 64;
 
-/// Reserve one descriptor per listener and two per forwarded connection.
+/// Reserve two descriptors per listener slot for the socket and its namespace.
+/// Forwarded connections also use one socket at each end.
 pub fn descriptor_budget_allows(limit: Option<u64>, listeners: u16, connections: u16) -> bool {
-    const CONTROL_RESERVE: u64 = 64;
-    let demand =
-        CONTROL_RESERVE + ACCEPT_QUEUE as u64 + u64::from(listeners) + 2 * u64::from(connections);
+    const EXECUTOR_RESERVE: u64 = 1_024;
+    let demand = EXECUTOR_RESERVE
+        + ACCEPT_QUEUE as u64
+        + 2 * u64::from(listeners)
+        + 2 * u64::from(connections);
     limit.is_none_or(|limit| demand <= limit)
 }
 

@@ -51,7 +51,7 @@ node_version=$(jq -er '.version' "$inputs/node.json")
 
 Both setters replace their list. Repeat `--address` or `--range` to retain other entries. The API refuses wildcard, loopback, mesh and project-network listener addresses.
 
-On the ingress host, add `ingress: true` to the [routed host executor configuration](../../crates/canaverald/README.md#provision-a-routed-namespace-on-each-linux-host). The same executor owns the workload and ingress bridges, including on a node that serves ingress alone. Keep the executor and the mesh worker on the same host and point both at the same project guard file. Start the executor in the host network namespace. Set its open-file limit to cover two descriptors per configured connection, the configured listeners, and 128 descriptors for the accept queue and other work. The default configuration needs at least 16,576 descriptors.
+On the ingress host, add `ingress: true` to the [routed host executor configuration](../../crates/canaverald/README.md#provision-a-routed-namespace-on-each-linux-host). The same executor owns the workload and ingress bridges, including on a node that serves ingress alone. Keep the executor and the mesh worker on the same host and point both at the same project guard file. Start the executor in the host network namespace. Set its open-file limit to cover two descriptors per configured connection, two per listener slot for its socket and namespace, and 1,088 for the accept queue and executor. The default configuration needs at least 17,600 descriptors.
 
 ~~~bash
 : "${STATE:?set the existing daemon state path}"
@@ -68,12 +68,12 @@ mv -T -- "$next" "$config"
 SH
 
 sudo bash -eu -s -- "$STATE" "$QUEUE" "$EXECUTOR_CONFIG" <<'SH'
-ulimit -n 16576
+ulimit -n 17600
 exec canaverald host-executor --state-dir "$1" --queue "$2" --config "$3"
 SH
 ~~~
 
-For a service-managed executor, set the service's open-file limit and restart its existing unit in place of the foreground command. The API returns `ingress_platform_unavailable` until the executor first reports to control. Retry after the worker starts with the same operation ID and body. If the route reports `descriptor_limit_insufficient`, raise the open-file limit or lower the configured node connection and listener limits.
+For a service-managed executor, set the service's open-file limit and restart its existing unit in place of the foreground command. The API returns `ingress_platform_unavailable` until the executor first reports to control. Retry after the worker starts with a new operation ID and the same body. If the route reports `descriptor_limit_insufficient`, raise the open-file limit or lower the configured node connection and listener limits.
 
 ## Create and publish the route
 
@@ -122,7 +122,14 @@ The project connection cap applies across the installation. Traffic concentrated
 "${operator[@]}" ingress operator set-limits "$inputs/limits.json"
 ~~~
 
+A drain or role removal withdraws that node's binding. If it was the last
+binding, the route can report `node_binding_withdrawn` while the old claim
+clears. Once the claim is inert, publish again to create a fresh binding.
+For a route that still serves through other nodes, withdraw the remaining
+claim before publishing the replacement set of nodes.
+
 ## Withdraw the publication
+
 
 Use the publication's claim generation for withdrawal. The route resource generation was used to publish. Control holds the port and attachment until it receives proof that the listener and connections are closed, or until a confirmed fence and grant expiry establish that proof.
 

@@ -345,7 +345,7 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
     );
 }
 
-fn held_ingress_claim() -> (MemoryTransaction, Object) {
+fn held_ingress_claim() -> (MemoryTransaction, Object, Actor) {
     let (mut tx, service, owner, _) = fixture_with_hosts(&[HOST, SECOND], 2, None);
     let project = service.collection.project().unwrap();
     let route = object(project, PermanentKind::Route, 10_900);
@@ -438,12 +438,12 @@ fn held_ingress_claim() -> (MemoryTransaction, Object) {
         .unwrap();
     }
 
-    (tx, route)
+    (tx, route, owner)
 }
 
 #[test]
 fn committed_clock_releases_fenced_ingress_claims_only_after_each_grant() {
-    let (mut tx, route) = held_ingress_claim();
+    let (mut tx, route, _) = held_ingress_claim();
     let project = route.collection.project().unwrap();
     let fence_at_clock = |tx: &mut MemoryTransaction, node, sequence| {
         let expected_revision = fixture_node(tx, node).cluster.ledger_revision;
@@ -494,6 +494,29 @@ fn committed_clock_releases_fenced_ingress_claims_only_after_each_grant() {
         .address(HOST, source_assignment);
     assert!(before.is_some());
     fence_at_clock(&mut tx, HOST, 10_910);
+    let unfence = |tx: &mut MemoryTransaction, sequence| {
+        let expected_revision = fixture_node(tx, HOST).cluster.ledger_revision;
+        at_committed_clock(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                sequence,
+                None,
+                Mutation::SetPlacementHold {
+                    node: HOST,
+                    expected_revision,
+                    hold: PlacementHold {
+                        fenced: false,
+                        draining: false,
+                    },
+                },
+            ),
+        )
+    };
+    assert_eq!(
+        unfence(&mut tx, 10_914),
+        Applied::Rejected(ErrorCode::IngressWithdrawalPending)
+    );
     let held = committed_project_network(&tx, project).unwrap().unwrap();
     assert_eq!(held.address(HOST, source_assignment), before);
     assert!(
@@ -510,6 +533,10 @@ fn committed_clock_releases_fenced_ingress_claims_only_after_each_grant() {
     );
     tick(&mut tx);
     assert_eq!(tx.get(&RecordKey::IngressNode(HOST)).unwrap(), None);
+    assert!(matches!(
+        unfence(&mut tx, 10_915),
+        Applied::Resource(Resource::Node(_))
+    ));
     assert!(committed_project_network(&tx, project)
         .unwrap()
         .unwrap()
@@ -534,7 +561,7 @@ fn committed_clock_releases_fenced_ingress_claims_only_after_each_grant() {
 
 #[test]
 fn authenticated_ineligible_ingress_node_receives_and_acknowledges_withdrawal() {
-    let (mut tx, route) = held_ingress_claim();
+    let (mut tx, route, owner) = held_ingress_claim();
     let mut node = fixture_node(&tx, HOST);
     node.cluster.placement.draining = true;
     put_node(&mut tx, node);
@@ -554,6 +581,15 @@ fn authenticated_ineligible_ingress_node_receives_and_acknowledges_withdrawal() 
     let restored = projected(&mut tx, HOST, Vec::new());
     assert!(restored.publications.is_empty());
     assert_eq!(restored.withdrawals, [withdrawal]);
+    let View::IngressStatus(status) = read_as(
+        &tx,
+        owner,
+        QueryKind::Ingress(IngressQuery::Publication { route }),
+    )
+    .unwrap() else {
+        panic!("expected publication status");
+    };
+    assert_eq!(status.reason, IngressReason::NodeBindingWithdrawn);
     assert_eq!(
         at_committed_clock(
             &mut tx,
@@ -580,7 +616,7 @@ fn authenticated_ineligible_ingress_node_receives_and_acknowledges_withdrawal() 
 
 #[test]
 fn ingress_only_node_prepares_before_receiving_a_routed_publication() {
-    let (mut tx, route) = held_ingress_claim();
+    let (mut tx, route, _) = held_ingress_claim();
     let project = route.collection.project().unwrap();
     let mut host = fixture_node(&tx, HOST);
     host.cluster.roles.host = [HostRole::Ingress].into();

@@ -401,13 +401,13 @@ fn status(
         reason
     } else if !delegated(reader, value.project, claim.port)? {
         IngressReason::DelegationRevoked
-    } else if !backend_exists(reader, value.project, &spec.backend)? {
-        IngressReason::BackendUnresolved
     } else {
         let mut available = false;
         let mut allowed = false;
+        let mut withdrawn = false;
         for binding in &claim.attachments {
-            if binding.withdrawn {
+            if binding.withdrawn || binding.withdrawal_requested {
+                withdrawn = true;
                 continue;
             }
             let Some(Resource::Node(node)) =
@@ -421,10 +421,14 @@ fn status(
                 allowed |= binding.addresses.iter().all(|ip| allow.contains(ip));
             }
         }
-        if !available {
+        if !available && withdrawn {
+            IngressReason::NodeBindingWithdrawn
+        } else if !available {
             IngressReason::NodeUnavailable
         } else if !allowed {
             IngressReason::BindAddressRevoked
+        } else if !backend_exists(reader, value.project, &spec.backend)? {
+            IngressReason::BackendUnresolved
         } else {
             if let Some(observed) = projection::observed_reason(reader, &claim)? {
                 observed
@@ -475,6 +479,21 @@ fn save_claim(plan: &mut Plan, claim: IngressClaim) {
         RecordKey::IngressClaim(claim.route),
         Record::IngressClaim(Box::new(claim)),
     );
+}
+
+fn attachment_error(reason: PlacementBlockReason) -> ErrorCode {
+    match reason {
+        PlacementBlockReason::HostProjectNetworkLimit => ErrorCode::HostProjectNetworkLimit,
+        PlacementBlockReason::ProjectHostAddressesExhausted => {
+            ErrorCode::ProjectHostAddressesExhausted
+        }
+        PlacementBlockReason::ProjectHostSlicesExhausted => ErrorCode::ProjectHostSlicesExhausted,
+        PlacementBlockReason::ProjectNetworkPoolExhausted => ErrorCode::ProjectNetworkPoolExhausted,
+        PlacementBlockReason::ProjectNetworkCleanupPending => {
+            ErrorCode::ProjectNetworkCleanupPending
+        }
+        _ => ErrorCode::IngressAttachmentUnavailable,
+    }
 }
 
 fn publish(
@@ -586,14 +605,14 @@ fn publish(
                 .try_into()
                 .expect("fixed length"),
         );
-        let (address, slice_generation) =
-            project_network::reserve(&mut plan, reader, project, node_actor, assignment_id)
-                .map_err(|error| match error {
-                    Failure::Rejected(ErrorCode::NoEligibleNode) => {
-                        Failure::Rejected(ErrorCode::IngressAttachmentUnavailable)
-                    }
-                    other => other,
-                })?;
+        let (address, slice_generation) = project_network::reserve_with_error(
+            &mut plan,
+            reader,
+            project,
+            node_actor,
+            assignment_id,
+            attachment_error,
+        )?;
         attachments.push(IngressAttachment {
             node: node_actor,
             addresses: bind.addresses.clone(),

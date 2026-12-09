@@ -109,6 +109,7 @@ pub enum IngressReason {
     BackendUnresolved,
     NoReadyReplica,
     NodeUnavailable,
+    NodeBindingWithdrawn,
     BindAddressRevoked,
     DelegationRevoked,
     WithdrawalPending,

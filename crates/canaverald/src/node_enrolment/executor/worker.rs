@@ -520,7 +520,7 @@ struct Reaper {
 
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
-        let _ingress = ingress::start(self)?;
+        let mut ingress = ingress::Supervisor::default();
         // Stopped when the loop returns, on every path.
         let mut dns = start_dns(
             self.dns.clone(),
@@ -535,6 +535,9 @@ impl Host {
         let mut reaper = Reaper::default();
         loop {
             let stopping = finished();
+            if !stopping {
+                ingress.poll(self);
+            }
             if std::time::Instant::now() >= next_scan {
                 if let Err(error) = self.pass(&mut jobs, stopping, &mut reaper) {
                     tracing::warn!(condition = "host_executor_queue_scan_failed", %error, "container queue held");

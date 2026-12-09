@@ -977,6 +977,12 @@ pub(super) fn prepare(
             {
                 return Err(ErrorCode::NodeNotActive.into());
             }
+            if value.cluster.placement.fenced
+                && !hold.fenced
+                && !ingress::claimed_assignments(reader, *node)?.is_empty()
+            {
+                return Err(ErrorCode::IngressWithdrawalPending.into());
+            }
             if value.cluster.placement == *hold {
                 return Ok(Plan::new(Applied::Empty));
             }
