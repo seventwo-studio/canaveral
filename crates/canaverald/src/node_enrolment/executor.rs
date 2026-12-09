@@ -734,21 +734,36 @@ pub(super) const NAMESPACE_RETAINED: &str = "host_executor_namespace_retained";
 /// A retained namespace is tried again no sooner than this.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const NAMESPACE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// An idle host keeps its emptied namespace, and the images in it, this long
+/// before removing it. A replacement dispatched after a restart or redeploy
+/// arrives well inside it and finds its images in place.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const NAMESPACE_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Paces the removal of this journal's own namespace once the host holds no
-/// execution, and names each changed outcome once. A failure never touches
+/// Paces the removal of this journal's own namespace once the host has held
+/// no execution for the settle period, and names each changed outcome once. A failure never touches
 /// an execution: the namespace stays and the next idle scan retries.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 pub(super) struct NamespaceRetirement {
     retry_at: Option<std::time::Instant>,
     reported: Option<&'static str>,
+    idle_since: Option<std::time::Instant>,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl NamespaceRetirement {
-    pub(super) fn due(&self, now: std::time::Instant) -> bool {
-        self.retry_at.is_none_or(|at| now >= at)
+    /// An execution is queued or running, which includes preparing its
+    /// images, so the settle period starts again once the host is idle.
+    pub(super) fn busy(&mut self) {
+        self.idle_since = None;
+    }
+
+    /// Called on each idle scan: whether the host has now been idle for the
+    /// settle period and no retry pause holds.
+    pub(super) fn due(&mut self, now: std::time::Instant) -> bool {
+        let since = *self.idle_since.get_or_insert(now);
+        now >= since + NAMESPACE_SETTLE && self.retry_at.is_none_or(|at| now >= at)
     }
 
     /// Records the runtime's answer, or `Err` when it could not be asked.
@@ -885,8 +900,10 @@ pub(super) mod tests {
     fn a_retained_namespace_is_named_once_and_retried_after_a_pause() {
         use crate::node_enrolment::mesh::tests::conditions;
         use canaveral_container::ClearRefusal::*;
-        let start = std::time::Instant::now();
+        let idle = std::time::Instant::now();
         let mut retirement = NamespaceRetirement::default();
+        assert!(!retirement.due(idle));
+        let start = idle + NAMESPACE_SETTLE;
         assert!(retirement.due(start));
         let (_, logged) = conditions(|| {
             retirement.record(start, Ok(Some(Err(Present(vec!["lease l".into()])))));
@@ -911,7 +928,33 @@ pub(super) mod tests {
                 ),
             ]
         );
-        assert!(retirement.due(start));
+        // A reset waits out a fresh settle period before the next attempt.
+        assert!(!retirement.due(start));
+        assert!(retirement.due(start + NAMESPACE_SETTLE));
+    }
+
+    #[test]
+    fn a_restart_keeps_the_images_for_a_replacement_dispatched_after_the_old_replicas_go() {
+        let started = std::time::Instant::now();
+        let at = |seconds: u64| started + std::time::Duration::from_secs(seconds);
+        let mut retirement = NamespaceRetirement::default();
+        // Restart containment destroys the old replicas: every scan is busy.
+        retirement.busy();
+        // The queue empties at 9 s; the lab saw the replacement about 5 to
+        // 12 s later. Every idle scan, four a second, keeps the namespace.
+        for quarter in 36..84 {
+            let now = started + std::time::Duration::from_millis(quarter * 250);
+            assert!(!retirement.due(now), "removed at {quarter} quarter seconds");
+        }
+        // The replacement is queued at 21 s, pulls, runs and later leaves.
+        retirement.busy();
+        // Only a full settle period of idleness after that removes it.
+        assert!(!retirement.due(at(300)));
+        assert!(!retirement.due(at(300) + NAMESPACE_SETTLE - std::time::Duration::from_millis(1)));
+        assert!(retirement.due(at(300) + NAMESPACE_SETTLE));
+        // The settle period outlasts a missed report window and a lapsed
+        // mesh grant, the longest a replacement normally takes to arrive.
+        assert!(NAMESPACE_SETTLE >= std::time::Duration::from_secs(25 + 20));
     }
 
     #[test]

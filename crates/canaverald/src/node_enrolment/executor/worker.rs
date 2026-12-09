@@ -215,6 +215,46 @@ struct Publication {
     handle: network::AttachmentHandle,
     local_until: Option<Instant>,
     consumer_refused: bool,
+    /// Whether the resolver has answered for this replica yet, and why it
+    /// stopped if it has, so each change is logged once.
+    local_name: Option<Result<(), project_endpoints::Lapse>>,
+}
+
+const LOCAL_NAME_WITHDRAWN: &str = "host_executor_local_name_withdrawn";
+const LOCAL_NAME_RESTORED: &str = "host_executor_local_name_restored";
+
+impl Publication {
+    /// Logs when the resolver stops or resumes answering for this replica
+    /// while its own task still runs. Nothing is logged before the first
+    /// answer.
+    fn record_local_name(&mut self, now: Result<(), project_endpoints::Lapse>) {
+        let permit = self.work.permit.id;
+        match (self.local_name, now) {
+            (Some(Err(_)), Ok(())) => {
+                tracing::info!(
+                    condition = LOCAL_NAME_RESTORED,
+                    permit,
+                    "local name answered again"
+                );
+            }
+            (Some(Ok(())), Err(lapse)) => tracing::warn!(
+                condition = LOCAL_NAME_WITHDRAWN,
+                cause = lapse.cause(),
+                permit,
+                "local name withdrawn while the task runs"
+            ),
+            (Some(Err(before)), Err(lapse)) if before != lapse => tracing::warn!(
+                condition = LOCAL_NAME_WITHDRAWN,
+                cause = lapse.cause(),
+                permit,
+                "local name still withdrawn for another cause"
+            ),
+            _ => {}
+        }
+        if self.local_name.is_some() || now.is_ok() {
+            self.local_name = Some(now);
+        }
+    }
 }
 
 /// The local fence floor, persisted beside the queue and held in the
@@ -305,31 +345,30 @@ fn published_dns(
         .collection
         .project()?;
     let evidence = projects.by_project.get(&project)?;
-    let slices = &evidence.snapshot(now)?.slices;
-    let mut local = Vec::new();
-    let mut remote = Vec::new();
-    for row in evidence.live(now, service, replica) {
-        let slice = slices
-            .iter()
-            .find(|slice| project_endpoints::owns(slice, row.address))?;
-        if slice.node == node {
-            if let Some(entry) = publications.values().find(|entry| {
-                entry.network == network
-                    && entry.work.object.id == service
-                    && entry.work.replica == row.replica
-                    && entry.work.permit.id == row.permit
-                    && entry.local_until.is_some_and(|until| now < until)
-            }) {
-                local.push(entry.handle);
-            }
-        } else if slice.routed
-            && canaveral_mesh::ProjectPrefix::try_from(slice.base)
-                .is_ok_and(|prefix| installed.contains(&(slice.node, prefix)))
-        {
-            remote.push(row.address);
-        }
-    }
-    Some((local, remote))
+    project_endpoints::resolve(
+        evidence,
+        now,
+        node,
+        service,
+        replica,
+        |row| {
+            publications
+                .values()
+                .find(|entry| {
+                    entry.network == network
+                        && entry.work.object.id == service
+                        && entry.work.replica == row.replica
+                        && entry.work.permit.id == row.permit
+                        && entry.local_until.is_some_and(|until| now < until)
+                })
+                .map(|entry| entry.handle)
+        },
+        |slice| {
+            slice.routed
+                && canaveral_mesh::ProjectPrefix::try_from(slice.base)
+                    .is_ok_and(|prefix| installed.contains(&(slice.node, prefix)))
+        },
+    )
 }
 
 /// Project DNS on a thread of its own. It reads the view the network
@@ -591,6 +630,15 @@ impl Host {
                 && reaper.recovery.is_none()
                 && reaper.network_sweep.idle()
             {
+                // A host that stops idle, such as one drained before its
+                // removal, does not wait out the settle period.
+                if self
+                    .queue
+                    .queued_intents()
+                    .is_ok_and(|intents| intents.is_empty())
+                {
+                    self.retire_namespace(&mut reaper.namespace);
+                }
                 return Ok(());
             }
             dns.check();
@@ -599,6 +647,15 @@ impl Host {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn retire_namespace(&self, retirement: &mut NamespaceRetirement) {
+        let outcome = self
+            .runtime
+            .lock()
+            .map_err(|_| ())
+            .and_then(|mut runtime| runtime.retire_empty_namespace().map_err(|_| ()));
+        retirement.record(std::time::Instant::now(), outcome);
     }
 
     fn pass(
@@ -654,19 +711,13 @@ impl Host {
         let mut recovery = Vec::new();
         let intents = self.queue.queued_intents()?;
         // With no execution queued or running, nothing can be unpacking
-        // images into the namespace, so this journal's emptied one can go.
-        let now = std::time::Instant::now();
-        if intents.is_empty()
-            && jobs.is_empty()
-            && reaper.recovery.is_none()
-            && reaper.namespace.due(now)
-        {
-            let outcome = self
-                .runtime
-                .lock()
-                .map_err(|_| ())
-                .and_then(|mut runtime| runtime.retire_empty_namespace().map_err(|_| ()));
-            reaper.namespace.record(now, outcome);
+        // images into the namespace, so this journal's emptied one can go
+        // once the host has stayed idle long enough that no replacement is
+        // on its way.
+        if !intents.is_empty() || !jobs.is_empty() || reaper.recovery.is_some() {
+            reaper.namespace.busy();
+        } else if reaper.namespace.due(std::time::Instant::now()) {
+            self.retire_namespace(&mut reaper.namespace);
         }
         for intent in intents {
             let permit = intent.dispatch.work.permit.id;
@@ -1467,6 +1518,7 @@ impl Host {
                 handle,
                 local_until: None,
                 consumer_refused: false,
+                local_name: None,
             },
         );
         let reads = self.spawn_endpoint_reads(intent.generation, work)?;
@@ -1616,8 +1668,9 @@ impl Host {
             self.keep_started(intent, boot, observed, due, cutoff, Duration::ZERO)?;
             // The resolver answers for this replica only while this loop
             // keeps seeing the task, and its probes, pass.
+            // ... and never past the attachment's kernel deadline.
             let local_until = match probes.pass(&self.queue, intent) {
-                Ok(()) => probes.publication_expiry(now),
+                Ok(()) => project_endpoints::local_bound(probes.publication_expiry(now), cutoff),
                 Err(error) => {
                     tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
                     None
@@ -1625,6 +1678,15 @@ impl Host {
             };
             if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
                 publication.local_until = local_until;
+                let project = publication.work.object.collection.project();
+                let projects = self.project_reads.lock().map_err(engine_unavailable)?;
+                let evidence = project.and_then(|project| projects.by_project.get(&project));
+                publication.record_local_name(project_endpoints::local_name(
+                    evidence,
+                    now,
+                    publication.work,
+                    local_until,
+                ));
             }
             // The publication outlives this loop, so its reads cannot have ended:
             // without them the replica would serve SERVFAIL until withdrawn.
