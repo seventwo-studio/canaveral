@@ -657,6 +657,15 @@ eight executions can each start two rounds in one window. The allowance
 also leaves two rounds for the ordinary supervisor mailbox. Endpoint reads,
 placement reports and inventory do not spend this allowance.
 
+When a client attachment commits, its first lookup for an already
+published, continuously Ready service is eligible on the next 20 ms DNS
+poll. The native fixture allows 250 ms for that first reply to cover local
+packet delivery and scheduling. A service that has just turned Ready
+still needs a fresh endpoint evidence read. Reads start on a 700 ms
+cadence, with a 2 s bound per read. An older read can still be in flight
+when readiness commits. The resolver can return SERVFAIL until it has
+current evidence.
+
 Each replica reads only its own rows, in one request: the cursor starts
 after the previous replica, and a service has at most 64 ports, one page.
 Control admits 64 endpoint reads per node in five seconds, which eight
@@ -1034,10 +1043,12 @@ SERVFAIL and each gap in DNS polling. DNS is polled on its own thread from
 the published network view, so a project attachment renewal holding the
 network controller no longer opens such a gap.
 A third resolver runs from the server's namespace for the client's whole life
-and cleanup and logs to a file the fixture reads. Every one of its lookups
-must get a reply, never NXDOMAIN, and at most one address, and the lookups
-must continue until the client's execution is pruned. SERVFAIL is allowed,
-because the server is deliberately unready for a while after its one GET.
+and cleanup and logs to a file the fixture reads. Every lookup must yield
+the same IPv4 address or SERVFAIL. The watcher sleeps 250 ms after each
+reply. After the client's committed exit, the fixture requires observations
+no more than two watcher periods apart, through at least two seconds after
+the execution is pruned. SERVFAIL is expected while the server is
+deliberately unready after its one GET.
 The client's attach, fence and detach are member-level, so they never
 silence the server; before that change, the client's cleanup fence silenced
 the whole project for 0.85 to 2 s.

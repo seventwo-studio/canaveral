@@ -349,6 +349,13 @@ coverage:
       - job: core/container-native
         tests: [canaveral_container::native::cgroup::containment_requests_kill_even_when_freeze_fails]
   - capabilities:
+      - feature:host-executor-first-dns-answer-after-attachment-commit
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::node_enrolment::executor::tests::dns_probe_waits_for_the_exact_committed_attachment]
+      - job: core/host-executor-native
+        tests: [canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end]
+  - capabilities:
       - feature:host-executor-concurrent-project-workloads
       - feature:host-executor-probed-http-200-through-project-dns
       - feature:host-executor-probe-withdrawal-without-restart
@@ -356,6 +363,7 @@ coverage:
       - feature:host-executor-watchdog-with-parked-executor
       - feature:host-executor-restart-containment-without-containerd
       - feature:host-executor-committed-client-exit-prunes
+      - feature:host-executor-project-dns-after-client-prune
       - feature:host-executor-sustained-project-dns-resolution
     checks:
       - job: core/host-executor-native
