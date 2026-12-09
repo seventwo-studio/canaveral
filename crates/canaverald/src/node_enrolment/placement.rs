@@ -214,6 +214,10 @@ pub(super) struct Member {
     /// When each launch this member has not yet seen running was
     /// received, for the launch milestones only.
     launches: BTreeMap<u64, std::time::Instant>,
+    /// Whether the pending report last failed for want of a connection to
+    /// control. It is retried at the next scan step, so it reaches control
+    /// within a step of the path coming back rather than after a full pause.
+    report_unreached: bool,
 }
 
 impl Member {
@@ -247,19 +251,22 @@ impl Member {
             out_of_sequence: BTreeSet::new(),
             resync: None,
             launches: BTreeMap::new(),
+            report_unreached: false,
         })
     }
 
     /// How long to wait before the next pass: a short step while a scan is
     /// under way (a report to send, more dispatches to poll or more executing
-    /// work to observe while polls are withheld), otherwise and after any
+    /// work to observe while polls are withheld, or a pending report that
+    /// last failed for want of a connection), otherwise and after any other
     /// failure a full pause.
     pub(super) fn next_pause(&self, passed: bool) -> Duration {
+        let report = matches!(self.journal.active, Some(Stage::Report { .. }));
         let mid_scan = self.after.is_some()
             || self.resync.is_some()
             || (self.withheld && self.sweep.is_some())
-            || matches!(self.journal.active, Some(Stage::Report { .. }));
-        if passed && mid_scan {
+            || report;
+        if (passed && mid_scan) || (!passed && report && self.report_unreached) {
             SCAN_STEP
         } else {
             SCAN_PAUSE
@@ -336,7 +343,9 @@ impl Member {
     {
         let subject = self.journal.subject;
         if let Some(Stage::Report { progress }) = self.journal.active {
-            match send_report(subject, progress, probe, exchange).await {
+            let sent = send_report(subject, progress, probe, exchange).await;
+            self.report_unreached = matches!(sent, Err(Failure::Network));
+            match sent {
                 Ok(()) => {
                     if let Some(executor) = executor {
                         acknowledge_terminal(executor, progress)?;
@@ -1414,6 +1423,73 @@ mod tests {
             };
             member.pass(&probe, None, &mut poll).await.unwrap();
         }
+    }
+
+    /// A report that fails for want of a connection to control is retried
+    /// at the next scan step, so after a cut it reaches control within a
+    /// step of the path coming back instead of up to a full pause later.
+    /// An answer from control, such as unavailable or rate limited, still
+    /// waits a full pause, and no step sends more than one request.
+    #[tokio::test]
+    async fn an_unreached_report_is_retried_at_the_next_scan_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let progress = RemoteProgress {
+            work: dispatch().work,
+            sequence: 2,
+            result: RemoteResult::Started,
+        };
+        let (probe, _) = mesh::probe_channel();
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        member
+            .set(Journal {
+                active: Some(Stage::Report { progress }),
+                ..member.journal
+            })
+            .unwrap();
+        for transient in [ErrorCode::Unavailable, ErrorCode::RateLimited] {
+            let mut answer = |_, _: mesh::Probe| ready(Err(Failure::Api(transient)));
+            assert!(member.pass(&probe, None, &mut answer).await.is_err());
+            assert_eq!(member.next_pause(false), SCAN_PAUSE);
+        }
+
+        // Control is unreachable until 40 s, then accepts the report.
+        let clock = Cell::new(Duration::ZERO);
+        let restored = Duration::from_secs(40);
+        let attempts = RefCell::new(Vec::new());
+        let mut exchange = |request, _: mesh::Probe| {
+            let Request::Report {
+                nonce,
+                progress: sent,
+            } = request
+            else {
+                panic!("a pending report goes first");
+            };
+            assert_eq!(sent, progress);
+            attempts.borrow_mut().push(clock.get());
+            ready(if clock.get() < restored {
+                Err(Failure::Network)
+            } else {
+                Ok(Reply::Reported {
+                    nonce,
+                    recipient: subject,
+                    progress,
+                })
+            })
+        };
+        while member.journal.active.is_some() {
+            let passed = member.pass(&probe, None, &mut exchange).await.is_ok();
+            assert!(passed || matches!(member.journal.active, Some(Stage::Report { .. })));
+            clock.set(clock.get() + member.next_pause(passed));
+        }
+        let attempts = attempts.into_inner();
+        let accepted = *attempts.last().unwrap();
+        assert!(accepted >= restored && accepted < restored + SCAN_STEP);
+        assert!(attempts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] == SCAN_STEP));
+        // Twenty requests per five seconds, within a node's placement limit.
+        assert_eq!(attempts.len(), 161);
     }
 
     #[tokio::test]

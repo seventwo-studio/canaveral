@@ -717,6 +717,22 @@ it after the mesh grant returns. A second refusal before any report is
 accepted drops the work from the member's memory until a poll delivers it
 with control's progress, as before.
 
+A pending report that fails for want of a connection to control is retried
+at the next scan step, 250 ms later, instead of after the 2 s pause. It
+therefore reaches control within a step of the path returning. An answer
+from control, such as `unavailable` or a rate limit, still waits the full
+pause. Each step sends one request, which stays within the placement
+allowance.
+
+Known bound and open owner question: after a control cut longer than the
+observation deadline, control resets a health-checked replica's probe
+count when the replica's running observation returns. That replica's name
+therefore returns only after one accepted running report and then
+`success_threshold` accepted passing probe reports. A replica without a
+health check returns with the running report. The option not taken would
+credit a fresh passing probe that arrives together with the first
+post-lapse running sample. The lead has put this question to the owner.
+
 Lease heartbeats have a separate allowance of 36 requests per node in
 five seconds. A normal round against the single voter uses two requests,
 a term probe and a submission. At the four-second execution cadence,

@@ -512,6 +512,12 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::reports_of_executing_work_need_standing_not_a_mesh_grant
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:host-member-retries-an-unreached-report-at-the-next-scan-step
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::an_unreached_report_is_retried_at_the_next_scan_step
+  - capabilities:
       - feature:host-member-resynchronises-an-out-of-sequence-report-without-a-mesh-grant
     checks:
       - job: core/foundation
