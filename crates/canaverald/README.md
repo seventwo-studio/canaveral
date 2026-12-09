@@ -488,7 +488,7 @@ interface. Watch for these warning conditions:
 | Condition | Meaning |
 | --- | --- |
 | `mesh_enforcement_diverged` | Installed peers or routes differ from the journal; admission is fenced. |
-| `mesh_enforcement_repair_failed` | Reinstalling the journaled projection failed; admission stays fenced and the next check retries. A conflicting foreign route needs an operator. |
+| `mesh_enforcement_repair_failed` | Reinstalling the journaled projection failed; admission stays fenced and retries back off from 2 s to 30 s; a newer plan ends the repair. A conflicting foreign route needs an operator. |
 | `mesh_enforcement_repaired` | The journaled projection is back and verified; admission resumes on the next fresh grant. |
 | `mesh_route_notifications_unavailable` | Route change notifications stopped; checks continue every three seconds. |
 

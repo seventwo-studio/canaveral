@@ -30,6 +30,11 @@ fn worker_error(stage: &'static str, error: &canaveral_mesh::MeshError) {
 }
 #[cfg(any(test, target_os = "linux"))]
 const GRANT_DURATION: Duration = Duration::from_secs(20);
+/// First wait after a failed repair; it doubles per consecutive failure.
+#[cfg(any(test, target_os = "linux"))]
+const REPAIR_RETRY_FIRST: Duration = Duration::from_secs(2);
+#[cfg(any(test, target_os = "linux"))]
+const REPAIR_RETRY_MAX: Duration = Duration::from_secs(30);
 const KEY_FILE: &str = "mesh-key.json";
 const STATUS_FILE: &str = "mesh-status.json";
 const CONTACT_INTERVAL: Duration = Duration::from_secs(5);
@@ -449,6 +454,15 @@ struct Running<A, C, S> {
     observed_revision: Option<u64>,
     deadline: Option<Duration>,
     challenge: Option<(Uuid, Duration)>,
+    retry: RepairRetry,
+}
+
+/// Spacing of repair attempts after consecutive failures.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct RepairRetry {
+    failures: u32,
+    not_before: Option<Duration>,
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -478,7 +492,9 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
                 && plan.project_prefixes == previous.project_prefixes
         });
         if !can_renew {
-            if self.observed_revision == Some(plan.revision) {
+            // A renewal observes a revision without reserving it, so only the
+            // durable floor (never the observed revision) makes a plan stale.
+            if self.floor.is_some_and(|floor| plan.revision <= floor) {
                 return Err(unavailable());
             }
             self.close()?;
@@ -492,6 +508,8 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
                 .map_err(|_| unavailable())?;
             self.applied = Some(applied.revision);
             self.verified = Some(plan.clone());
+            // A newer plan replaces any repair in progress.
+            self.retry = RepairRetry::default();
         }
         self.observed_revision = Some(plan.revision);
         let stamp = self.mesh.enforced().ok_or_else(unavailable)?;
@@ -509,6 +527,12 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
     }
 
     fn reconcile(&mut self) -> bool {
+        let now = self.clock.now();
+        // After a failed repair the mesh holds no live projection to check,
+        // so waiting out the backoff skips only the retry itself.
+        if self.retry.not_before.is_some_and(|at| now < at) {
+            return false;
+        }
         let result = self.mesh.reconcile(|error| {
             tracing::warn!(
                 condition = "mesh_enforcement_diverged",
@@ -516,22 +540,38 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
                 "mesh read-back differs from journal"
             );
         });
-        if matches!(result, Ok(false)) {
-            return false;
-        }
-        self.deadline = None;
-        self.challenge = None;
         match result {
-            Ok(_) => tracing::warn!(
-                condition = "mesh_enforcement_repaired",
-                "mesh projection restored and verified, awaiting fresh admission"
-            ),
-            // The gate stays closed; the next check retries the repair.
-            Err(error) => tracing::warn!(
-                condition = "mesh_enforcement_repair_failed",
-                ?error,
-                "mesh projection repair failed, admission stays closed"
-            ),
+            Ok(false) => {
+                self.retry = RepairRetry::default();
+                return false;
+            }
+            Ok(true) => {
+                self.retry = RepairRetry::default();
+                self.deadline = None;
+                // The restored revision needs a grant requested after repair.
+                self.challenge = None;
+                tracing::warn!(
+                    condition = "mesh_enforcement_repaired",
+                    "mesh projection restored and verified, awaiting fresh admission"
+                );
+            }
+            // The gate stays closed. An outstanding challenge stays valid: only
+            // a plan above the durable floor can answer it while the repair is
+            // pending, and that plan replaces the repair.
+            Err(error) => {
+                self.deadline = None;
+                self.retry.failures = self.retry.failures.saturating_add(1);
+                let wait = REPAIR_RETRY_FIRST
+                    .saturating_mul(1 << (self.retry.failures - 1).min(4))
+                    .min(REPAIR_RETRY_MAX);
+                self.retry.not_before = now.checked_add(wait);
+                tracing::warn!(
+                    condition = "mesh_enforcement_repair_failed",
+                    ?error,
+                    retry_in_s = wait.as_secs(),
+                    "mesh projection repair failed, admission stays closed"
+                );
+            }
         }
         true
     }

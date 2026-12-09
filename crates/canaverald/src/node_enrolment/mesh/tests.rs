@@ -3,7 +3,7 @@ use canaveral_mesh::{
     memory::{Fault, MemoryAdapter, MemoryHandle, OverlayPacket},
     FileRevisionStore, InterfaceConfig, RevisionState,
 };
-use std::{cell::Cell, io, os::unix::fs::MetadataExt};
+use std::{cell::Cell, io, os::unix::fs::MetadataExt, rc::Rc};
 
 #[derive(Clone, Copy)]
 struct Clock<'a>(&'a Cell<Duration>);
@@ -28,7 +28,7 @@ enum Cut {
 
 struct Journal {
     disk: FileRevisionStore,
-    cut: Option<Cut>,
+    cut: Rc<Cell<Option<Cut>>>,
 }
 
 impl RevisionStore for Journal {
@@ -39,7 +39,7 @@ impl RevisionStore for Journal {
     fn save(&mut self, state: RevisionState) -> io::Result<()> {
         let ack = state.applied == state.floor;
         self.disk.save(state)?;
-        if self.cut
+        if self.cut.get()
             == Some(if ack {
                 Cut::AfterAcknowledge
             } else {
@@ -55,6 +55,7 @@ impl RevisionStore for Journal {
 pub(in crate::node_enrolment) struct Machine<'a> {
     running: Running<MemoryAdapter<Clock<'a>>, Clock<'a>, Journal>,
     data: MemoryHandle<Clock<'a>>,
+    cut: Rc<Cell<Option<Cut>>>,
 }
 
 impl<'a> Machine<'a> {
@@ -80,6 +81,7 @@ impl<'a> Machine<'a> {
             installation: subject.installation_id,
             epoch: EPOCH,
         };
+        let cut = Rc::new(Cell::new(cut));
         let mut disk = if first {
             FileRevisionStore::initialize(directory, scope, subject.node_id)
         } else {
@@ -91,7 +93,10 @@ impl<'a> Machine<'a> {
         let mesh = Mesh::new(
             adapter,
             clock,
-            || Ok(Journal { disk, cut }),
+            {
+                let cut = cut.clone();
+                move || Ok(Journal { disk, cut })
+            },
             InterfaceConfig {
                 scope,
                 node: subject.node_id,
@@ -104,6 +109,7 @@ impl<'a> Machine<'a> {
         .unwrap();
         Self {
             data,
+            cut,
             running: Running {
                 mesh,
                 clock,
@@ -114,6 +120,7 @@ impl<'a> Machine<'a> {
                 observed_revision: None,
                 deadline: None,
                 challenge: None,
+                retry: RepairRetry::default(),
             },
         }
     }
@@ -312,6 +319,10 @@ fn repaired_mesh_waits_for_a_fresh_grant_at_the_same_revision() {
     assert!(!machine.packet(peer, [31; 32], 9));
 
     let in_flight = plan(local, 10, machine.running.challenge());
+    // The retry waits out the first backoff.
+    let (changed, events) = conditions(|| machine.running.reconcile());
+    assert!(!changed && events.is_empty());
+    time.set(Duration::from_secs(3) + REPAIR_RETRY_FIRST);
     let (changed, events) = conditions(|| machine.running.reconcile());
     assert!(changed);
     // The divergence was reported once, when found.
@@ -334,6 +345,103 @@ fn repaired_mesh_waits_for_a_fresh_grant_at_the_same_revision() {
     let fresh = plan(local, 10, machine.running.challenge());
     assert_eq!(machine.receive(fresh).unwrap().revision, 10);
     assert_eq!(machine.running.deadline, Some(time.get() + GRANT_DURATION));
+    assert!(machine.packet(peer, [31; 32], 9));
+}
+
+#[test]
+fn repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let peer = Uuid::from_u128(3);
+    let first = plan(local, 10, machine.running.challenge());
+    machine.receive(first).unwrap();
+    let failed = [(
+        "WARN".to_owned(),
+        "mesh_enforcement_repair_failed".to_owned(),
+    )];
+
+    machine.data.drift_routes();
+    machine.data.inject(Fault::Reject);
+    assert!(machine.running.reconcile());
+    // The authority's answer to this challenge arrives after more retries.
+    let pending = machine.running.challenge();
+
+    // Each failure doubles the wait before the next attempt.
+    let mut at = Duration::from_secs(3);
+    for wait in [REPAIR_RETRY_FIRST, REPAIR_RETRY_FIRST * 2] {
+        time.set(at + wait - Duration::from_millis(1));
+        let (changed, events) = conditions(|| machine.running.reconcile());
+        assert!(!changed && events.is_empty(), "{wait:?}");
+        at += wait;
+        time.set(at);
+        machine.data.inject(Fault::Reject);
+        let (changed, events) = conditions(|| machine.running.reconcile());
+        assert!(changed);
+        assert_eq!(events, failed);
+    }
+    assert!(!machine.packet(peer, [31; 32], 9));
+
+    // A newer plan answers the challenge issued before the failed retries.
+    assert_eq!(
+        machine.receive(plan(local, 11, pending)).unwrap().revision,
+        11
+    );
+    assert!(machine.packet(peer, [31; 32], 9));
+
+    // The newer plan ended the backoff: the next divergence is checked now.
+    machine.data.drift_routes();
+    machine.data.inject(Fault::Reject);
+    let (changed, events) = conditions(|| machine.running.reconcile());
+    assert!(changed);
+    assert_eq!(events.len(), 2);
+}
+
+#[test]
+fn a_journal_fault_during_repair_admits_an_observed_revision_above_the_floor() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let peer = Uuid::from_u128(3);
+    let first = plan(local, 10, machine.running.challenge());
+    machine.receive(first).unwrap();
+    // Revision 11 renews the unchanged plan without reserving it.
+    time.set(Duration::from_secs(5));
+    let renewal = plan(local, 11, machine.running.challenge());
+    let renewed = machine.receive(renewal).unwrap();
+    assert_eq!(renewed.revision, 10);
+    assert_eq!(machine.running.observed_revision, Some(11));
+    assert_eq!(machine.running.floor, Some(10));
+
+    // Recording the repair intent has an uncertain outcome.
+    machine.data.drift_routes();
+    machine.cut.set(Some(Cut::AfterAcknowledge));
+    let (changed, events) = conditions(|| machine.running.reconcile());
+    assert!(changed);
+    assert_eq!(
+        events,
+        [
+            ("WARN", "mesh_enforcement_diverged"),
+            ("WARN", "mesh_enforcement_repair_failed")
+        ]
+        .map(|(level, condition)| (level.to_owned(), condition.to_owned()))
+    );
+    machine.cut.set(None);
+    assert_eq!(machine.running.mesh.enforced(), None);
+    assert!(!machine.packet(peer, [31; 32], 9));
+
+    // The confirmed revision cannot reopen, even after the backoff.
+    time.set(Duration::from_secs(5) + REPAIR_RETRY_FIRST);
+    assert!(!machine.running.reconcile());
+    let stale = plan(local, 10, machine.running.challenge());
+    assert!(machine.receive(stale).is_err());
+    assert!(!machine.packet(peer, [31; 32], 9));
+    // Revision 11 was observed but never reserved, so it is above the floor.
+    let next = plan(local, 11, machine.running.challenge());
+    assert_eq!(machine.receive(next).unwrap().revision, 11);
+    assert_eq!(machine.running.floor, Some(11));
     assert!(machine.packet(peer, [31; 32], 9));
 }
 

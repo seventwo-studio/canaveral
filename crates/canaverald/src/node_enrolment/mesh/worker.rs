@@ -299,6 +299,7 @@ mod native {
             observed_revision: None,
             deadline: None,
             challenge: None,
+            retry: RepairRetry::default(),
         };
         Ok((running, Probes::bind(address, &interface)?))
     }
@@ -325,15 +326,16 @@ mod native {
                 tokio::pin!(next);
                 loop {
                     tokio::select! {
+                        // A ready frame (such as a newer plan) is served before a
+                        // due check, and the periodic check before notifications and
+                        // probe datagrams so neither can postpone it.
+                        biased;
                         call = &mut next => break call?,
-                        result = paths.socket.recv_from(&mut datagram) => {
-                            if let Ok((17, source)) = result {
-                                if let Err(error) = paths.reply(running, source, &datagram[..17]) {
-                                    if !paths.reconcile(running) {
-                                        return Err(error);
-                                    }
-                                }
-                            }
+                        _ = poll.tick() => {
+                            last_audit = Some(tokio::time::Instant::now());
+                            deferred = None;
+                            paths.reconcile(running);
+                            paths.poll(running)?;
                         }
                         hint = route_hint(paths.routes.as_ref()) => match hint {
                             Ok(true) => {
@@ -364,11 +366,14 @@ mod native {
                             deferred = None;
                             paths.reconcile(running);
                         }
-                        _ = poll.tick() => {
-                            last_audit = Some(tokio::time::Instant::now());
-                            deferred = None;
-                            paths.reconcile(running);
-                            paths.poll(running)?;
+                        result = paths.socket.recv_from(&mut datagram) => {
+                            if let Ok((17, source)) = result {
+                                if let Err(error) = paths.reply(running, source, &datagram[..17]) {
+                                    if !paths.reconcile(running) {
+                                        return Err(error);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -458,13 +458,23 @@ fences admission. It records the repair intent, reinstalls the exact peer and
 route projection from the journal, reads it back and records completion. It
 logs `mesh_enforcement_repaired` at warning level after confirming the repair.
 A failed reinstall logs `mesh_enforcement_repair_failed` at warning level, keeps
-admission fenced and retries on the next check. Repair reinstalls only the
+admission fenced and retries after a wait that starts at two seconds and
+doubles per consecutive failure up to 30 seconds; checks fall on the
+three-second tick, so a retry can come up to one tick later. A newer
+authenticated plan ends the repair and the wait at once: a challenge issued
+before a failed retry stays valid, because only a plan above the durable
+floor can answer it while the repair is pending. A successful repair
+invalidates that challenge. The worker serves a ready request before a due
+check. Repair still runs on the worker's request loop, so one attempt,
+bounded by the netlink timeout, can delay a reply. Repair reinstalls only the
 projection the journal recorded for the confirmed revision; a peer or route
 the journal lacks is removed, never kept.
 It clears previous path observations, and admission requires a fresh authenticated
 grant. The same committed revision can serve that grant after a successful repair
 in the running worker. A restart or uncertain journal write requires authority
-above the durable floor. A conflicting foreign route needs operator reconciliation.
+above the durable floor. A revision the worker only observed by renewing an
+unchanged plan was never reserved, so it is above that floor. A conflicting
+foreign route needs operator reconciliation.
 The managed release hook drops new packets while fenced. Frames already past it
 can still arrive at the uplink.
 
