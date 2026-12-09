@@ -1,8 +1,6 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const ACTIVE_EXECUTIONS: usize = 8;
-
 pub(super) fn dispatch_refusal(
     active: usize,
     held: &BTreeSet<Uuid>,

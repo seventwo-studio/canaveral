@@ -142,6 +142,24 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::control::tests::two_hosts_pull_durable_service_placement_over_mtls
   - capabilities:
+      - feature:remote-placement-pending-image-resolution
+    checks:
+      - job: core/foundation
+        tests: [canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::image_resolution_pending_and_failure_follow_the_committed_generation]
+  - capabilities:
+      - feature:host-executor-reserved-renewal-request-budget
+    checks:
+      - job: core/foundation
+        tests: [canaverald-bin::node_enrolment::control::tests::renewal_budget_covers_a_full_host_and_is_separate_from_reads_and_reports]
+  - capabilities:
+      - feature:container-stop-tolerates-shim-exit-race
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::stop_task::tests::fenced_task_can_disappear_while_its_shim_is_exiting
+          - canaveral_container::stop_task::tests::stop_needs_task_absence_and_an_empty_cgroup
+          - canaveral_container::stop_task::tests::stop_signals_only_tasks_that_are_still_owned
+  - capabilities:
       - feature:host-executor-committed-dns-expiry
       - feature:host-executor-durable-probe-order
       - feature:host-executor-definitive-prelaunch-refusal

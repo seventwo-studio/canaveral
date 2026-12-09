@@ -173,6 +173,7 @@ fn reserve_replica(tx: &mut MemoryTransaction, object: Object, replica: u16) -> 
     else {
         panic!("no placement: {:?}", placement(tx, object, replica));
     };
+    let generation = permanent::row(tx, object).ok().unwrap().generation;
     assert!(matches!(
         remote(
             tx,
@@ -180,7 +181,7 @@ fn reserve_replica(tx: &mut MemoryTransaction, object: Object, replica: u16) -> 
             RemotePlacement::Reserve {
                 object,
                 replica,
-                generation: 1,
+                generation,
                 node,
                 ledger_revision: expected_revision,
             }
@@ -2682,14 +2683,87 @@ fn placement_status_names_the_host_and_clears_once_placed() {
     ));
     assert_eq!(edited.generation, 2);
     assert!(edited.replica_steps.is_empty());
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING, PENDING]);
+}
+
+#[test]
+fn image_resolution_pending_and_failure_follow_the_committed_generation() {
+    let (mut tx, object, owner, desired) = fixture_with_service();
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(blocked_condition(&shown(&tx, owner, object)), None);
+
+    let failed = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: None,
+        },
+    ));
     assert_eq!(
         steps(&tx, owner, object),
-        [
-            PENDING,
-            PENDING,
-            blocked(PlacementBlockReason::ImagesUnresolved)
-        ]
+        [blocked(PlacementBlockReason::ImagesUnresolved); 2]
     );
+
+    let PermanentConfig::Service(mut spec) = desired.workload else {
+        unreachable!();
+    };
+    spec.containers[0].command = Some(vec!["/bin/true".into()]);
+    let edited = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            2,
+            Some(failed.version),
+            patch_spec(
+                object,
+                serde_json::json!({"workload":{"config":{"containers":spec.containers}}}),
+            ),
+        ),
+    ));
+    assert_eq!(edited.generation, 2);
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(blocked_condition(&shown(&tx, owner, object)), None);
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: None
+            }
+        ),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 2,
+            images: None,
+        },
+    ));
+    assert_eq!(
+        steps(&tx, owner, object),
+        [blocked(PlacementBlockReason::ImagesUnresolved); 2]
+    );
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 2,
+            images: Some(images()),
+        },
+    ));
+    attest(&mut tx, HOST);
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(reserve_replica(&mut tx, object, 0), HOST);
+    assert_eq!(steps(&tx, owner, object)[0], placed(HOST));
 }
 
 #[test]
@@ -2868,6 +2942,16 @@ fn every_placement_block_reason_is_reachable_and_shown() {
     .unwrap();
     tx.put(RecordKey::PinnedServiceImages(object), Record::Pruned)
         .unwrap();
+    assert_eq!(steps(&tx, owner, object), [PENDING]);
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: None,
+        },
+    ));
     shows(&tx, ImagesUnresolved);
     reached.insert(ImagesUnresolved);
 

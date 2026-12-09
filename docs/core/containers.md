@@ -326,7 +326,7 @@ responses carry the stored record without it.
 
 | `state` | Meaning |
 | --- | --- |
-| `pending` | Not yet decided. A host qualifies and control has not reserved it, or the slot is not control's to place now: it still holds a reservation of an older generation, its restart policy has suppressed a replacement, or it has failover protection. |
+| `pending` | Not yet decided. The current generation awaits its first confirmed image-resolution outcome, a host qualifies and control has not reserved it, or the slot is not control's to place now: it still holds a reservation of an older generation, its restart policy has suppressed a replacement, or it has failover protection. |
 | `placed` | The slot holds a reservation for the current generation on `nodeId`. |
 | `blocked` | Committed state leaves no host for the slot; `reason` says why. |
 
@@ -338,7 +338,7 @@ vocabulary:
 | `reason` | Cause |
 | --- | --- |
 | `image_source_not_allowed` | Project policy does not allow registry images. |
-| `images_unresolved` | The current generation's images are not pinned yet. |
+| `images_unresolved` | The current generation has no image pin and control has committed `registry_resolution_unconfirmed` after a failed or refused resolution. A new generation clears the failure. Project policy that disallows registry images uses `image_source_not_allowed`. |
 | `volume_unavailable` | An attached volume is not ready or is held by another writer. |
 | `no_eligible_host` | No host dedicated to the organisation, and no shared container host, exists. |
 | `tenancy_not_dedicated` | A container host is shared, not dedicated to the organisation. |
@@ -592,6 +592,13 @@ result at most every other report, which holds with at least 5 s of slack up
 to a 5 s cadence, about five executions on one host. More checked containers
 or more executions need a faster report channel. Control admits 32 placement
 requests per node in five seconds; the report loop uses at most 20.
+
+Lease heartbeats have a separate allowance of 36 requests per node in
+five seconds. A normal round against the single voter uses two requests,
+a term probe and a submission. At the four-second execution cadence,
+eight executions can each start two rounds in one window. The allowance
+also leaves two rounds for the ordinary supervisor mailbox. Endpoint reads,
+placement reports and inventory do not spend this allowance.
 
 Each replica reads only its own rows, in one request: the cursor starts
 after the previous replica, and a service has at most 64 ports, one page.
