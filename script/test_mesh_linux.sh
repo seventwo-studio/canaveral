@@ -3,6 +3,12 @@
 
 expect_reconnect() {
   local rebuilt_ns=$1 rebuilt_address=$2 peer_ns=$3 peer_address=$4
+  # Fixture 2 runs on one grant from its last start while later stages wait
+  # out fixture 1 deadlines. Renew it so a slow run cannot let it lapse and
+  # drop the replies this check needs.
+  if [[ -n ${renew_fixture_2:-} ]]; then
+    gate_applied 2 60000
+  fi
   # The rebuilt side has no session. The unchanged side can still send with
   # its old session until WireGuard's roughly 15-second new-handshake timer fires.
   expect_ping "$rebuilt_ns" "$peer_address" && expect_ping "$peer_ns" "$rebuilt_address"
@@ -579,6 +585,7 @@ start "$b" 2 33
 command_to 2 "apply 2 1 $key_a" '^OK apply 2$'
 command_to 2 'path 1' '^OK path$'
 command_to 2 'gate 2 60000' '^OK gate '
+renew_fixture_2=1
 expect_reconnect "$b" 10.123.42.2 "$a" 10.123.42.1
 
 if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
