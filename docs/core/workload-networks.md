@@ -369,9 +369,11 @@ other mode already confirmed is acknowledged without being observed again.
 
 To switch a host:
 
-1. Remove, or move to other hosts, every service replica placed on it.
-   There is no operator drain hold for hosts yet. A replica that stays
-   keeps its network, and step 3 names it.
+1. Remove, or move to other hosts, every service replica placed on it,
+   and [withdraw](ingress.md#withdraw-the-publication) every ingress
+   publication bound to it. There is no operator drain hold for hosts yet.
+   A replica or ingress attachment that stays keeps its network, and
+   step 3 names it.
 2. Keep the executor running in its current mode while its cleanup sweep
    removes each empty network. A committed retirement waits three seconds
    before its cleanup. If the host stops before control acknowledges a

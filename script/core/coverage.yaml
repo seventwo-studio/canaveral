@@ -26,6 +26,7 @@ coverage:
           - http::ingress_cases::publication_rechecks_permission_before_replay
   - capabilities:
       - feature:ingress-native-packet-isolation-and-withdrawal
+      - feature:ingress-attachment-passes-the-mesh-route-check
     checks:
       - job: core/host-executor-native
         tests:

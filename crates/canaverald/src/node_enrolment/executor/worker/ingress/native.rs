@@ -310,6 +310,23 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         routes.is_empty(),
         "unexpected link-local route in the mesh namespace: {routes:?}"
     );
+    // The mesh worker's own route check, which closes the gate on any
+    // unicast route around the tunnel, passes with the ingress port.
+    enter(&first, || {
+        canaveral_mesh::linux::check_namespace_routes(MESH, None)
+    })
+    .unwrap();
+    // The private attachment side is IPv4-only as well; only loopback
+    // keeps ::1.
+    let data = ip(&ingress, &["-j", "-6", "addr", "show"]);
+    let addresses: Vec<Value> = serde_json::from_slice(&data).unwrap();
+    assert!(
+        addresses
+            .iter()
+            .filter(|link| link["ifname"] != "lo")
+            .all(|link| link["addr_info"].as_array().is_none_or(Vec::is_empty)),
+        "IPv6 address in the ingress namespace: {addresses:?}"
+    );
 
     let local_address = Ipv4Addr::new(10, 128, 0, 3);
     let sibling_address = Ipv4Addr::new(10, 128, 0, 4);
