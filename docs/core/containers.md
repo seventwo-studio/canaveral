@@ -656,6 +656,7 @@ the host's own authority.
 | Host project endpoint read | one snapshot per project per 700 ms, cached at most 3 s | A committed withdrawal reaches DNS in 3 s; no call of the execution loop delays it |
 | Stopped clock | 5 s after the last read that saw it advance | Answers stop when logical time stops |
 | Report cadence | 2 s between scans, 250 ms between requests | Each execution reports in about 3 s alone and at most 7 s with eight |
+| Poll withheld | no mesh grant: no poll, no new dispatch; executing work keeps the report cadence | A closed mesh gate never ends the readiness of work already running |
 | Probe report window | interval + timeout | A probe result is not lost to phase between probes and reports |
 | DNS answer TTL | 0 | No resolver extends an answer |
 | Local DNS bound | 3 s after the loop's last running sample, or the probe lifetime | Lease loss, a failed probe pass or a dead loop stops answers in 3 s |
@@ -680,6 +681,18 @@ result at most every other report, which holds with at least 5 s of slack up
 to a 5 s cadence, about five executions on one host. More checked containers
 or more executions need a faster report channel. Control admits 32 placement
 requests per node in five seconds; the report loop uses at most 20.
+
+A poll needs a mesh grant: an open gate, a verified direct path to the
+controller and at least 10 s left. Without one the member withholds the
+poll and logs `placement_poll_withheld` once, so nothing new is dispatched
+and the final gate check before a start still applies. Reports need no
+grant. The member keeps observing the work it has seen executing and sends
+its reports at the same cadence, one sweep per scan, and tries a poll again
+before each sweep. Control still refuses a report from a fenced, removed or
+stale-incarnation host, with a wrong enrolment key, or for a fenced
+execution. The member remembers executing work only in memory, so after a
+restart a poll must deliver it first. A frozen mesh worker therefore ends
+remote answers but not the local readiness of running replicas.
 
 Lease heartbeats have a separate allowance of 36 requests per node in
 five seconds. A normal round against the single voter uses two requests,

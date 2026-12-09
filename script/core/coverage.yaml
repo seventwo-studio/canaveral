@@ -480,6 +480,14 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::placement::tests::every_running_execution_reports_within_seven_seconds_inside_its_budget
   - capabilities:
+      - feature:host-member-reports-executing-work-while-polls-are-withheld
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::a_withheld_poll_starts_nothing_but_executing_work_keeps_reporting
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::reports_of_executing_work_need_standing_not_a_mesh_grant
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
       - cli:host-executor
       - feature:host-executor-exact-durable-handoff
       - feature:host-executor-observation-freshness

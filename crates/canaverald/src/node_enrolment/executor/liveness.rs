@@ -274,18 +274,23 @@ mod tests {
             include_str!("threads.rs"),
             include_str!("../host_executor_native.rs"),
             include_str!("../member.rs"),
+            include_str!("../placement.rs"),
+            include_str!("endpoints.rs"),
+            include_str!("project_endpoints.rs"),
         ];
         // Only production code counts, not the literals these tests pin.
         let sources = sources.map(|source| source.split("mod tests {").next().unwrap());
         let mut names = std::collections::BTreeSet::new();
-        let mut rest = runbook;
-        while let Some(start) = rest.find("host_executor_") {
-            let tail = &rest[start..];
-            let end = tail
-                .find(|c: char| !(c.is_ascii_lowercase() || c == '_'))
-                .unwrap_or(tail.len());
-            names.insert(&tail[..end]);
-            rest = &tail[end..];
+        for prefix in ["host_executor_", "placement_poll_"] {
+            let mut rest = runbook;
+            while let Some(start) = rest.find(prefix) {
+                let tail = &rest[start..];
+                let end = tail
+                    .find(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+                    .unwrap_or(tail.len());
+                names.insert(&tail[..end]);
+                rest = &tail[end..];
+            }
         }
         assert!(names.len() >= 20, "{names:?}");
         for name in names {
