@@ -307,11 +307,16 @@ impl Loopback {
             .unwrap();
         let endpoint = listener.local_addr().unwrap();
         let host = Arc::new(host);
+        let data_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let data_endpoint = data_listener.local_addr().unwrap();
+        let data = host.clone().serve_data(data_listener, shutdown.clone());
         let mut failures = failures.into_iter().peekable();
-        let host = if failures.peek().is_none() {
-            tokio::spawn(host.serve(listener, shutdown))
-        } else {
-            tokio::spawn(async move {
+        let control = async move {
+            if failures.peek().is_none() {
+                host.serve(listener, shutdown).await
+            } else {
                 host.serve_accepting(
                     || {
                         let failure = failures.next();
@@ -326,11 +331,19 @@ impl Loopback {
                     shutdown,
                 )
                 .await
-            })
+            }
         };
+        let host = tokio::spawn(async move {
+            tokio::try_join!(control, data)?;
+            Ok(())
+        });
         let client = Client::new(control_store, control_leaf, move |node| {
             (node == HOST).then_some(endpoint)
-        });
+        })
+        .with_data_endpoint(data::DataLimits::default(), move |node| {
+            (node == HOST).then_some(data_endpoint)
+        })
+        .unwrap();
         Self {
             client,
             local,
@@ -953,4 +966,91 @@ async fn remote_discovery_uses_the_local_session_limit() {
         .await,
         Err(Refusal::NodeLimit)
     ));
+}
+
+#[tokio::test]
+async fn separate_data_listener_forwards_both_file_directions_on_one_guest_session() {
+    use contract::{
+        ByteRange, Bytes, Download, DownloadRead, Operation, Reply, Request, TransferPosition,
+        Upload, UploadChunk,
+    };
+
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let mut socket = lab.open().await;
+    let binding = lab.guest_hello().await;
+    answer_guest(&mut lab.agent, binding).await;
+    let Response::Route(route) = receive(&mut socket).await else {
+        panic!("expected route");
+    };
+    let bytes = Bytes::new(vec![23; contract::CHUNK_BYTES]).unwrap();
+    let up = Request::new(
+        Operation::FilesUpload,
+        Some(1),
+        Upload::Chunk(UploadChunk {
+            transfer: 1,
+            offset: 0,
+            data: bytes.clone(),
+        }),
+    )
+    .unwrap();
+    let down = Request::new(
+        Operation::FilesDownload,
+        None,
+        Download::Read(DownloadRead {
+            transfer: 2,
+            offset: 0,
+            limit: contract::CHUNK_BYTES as u32,
+        }),
+    )
+    .unwrap();
+    let up_reply = Reply::from_result(Ok(TransferPosition {
+        transfer: 1,
+        offset: contract::CHUNK_BYTES as u64,
+    }));
+    let down_reply = Reply::from_result(Ok(ByteRange {
+        offset: 0,
+        data: bytes,
+        eof: true,
+    }));
+    let client = async {
+        for (request, expected) in [
+            (up.clone(), up_reply.clone()),
+            (down.clone(), down_reply.clone()),
+        ] {
+            let call = CapabilityCall {
+                channel: route.channel,
+                request,
+            };
+            assert_eq!(
+                lab.client.invoke_transfer(lab.caller, call).await,
+                Ok(expected)
+            );
+        }
+    };
+    let guest = async {
+        for (expected, reply) in [(&up, &up_reply), (&down, &down_reply)] {
+            let wire::Message::Request { id, request } =
+                wire::receive(&mut lab.agent, wire::IO_TIMEOUT)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected file operation");
+            };
+            assert_eq!(&request, expected);
+            wire::send(
+                &mut lab.agent,
+                &wire::Message::Reply {
+                    id,
+                    reply: reply.clone(),
+                },
+                wire::IO_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    tokio::join!(client, guest);
+    assert_eq!(lab.guest.connects.load(SeqCst), 1);
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
 }

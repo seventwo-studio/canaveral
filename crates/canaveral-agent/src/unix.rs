@@ -11,12 +11,15 @@ use std::path::Path as OsPath;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+const MAX_MANAGED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 pub struct Agent {
     target: Uuid,
     generation: u64,
     files: Files,
     processes: Processes,
     advertisement: Advertisement,
+    managed_transfer_limits: Option<Limits>,
     receipts: BTreeMap<u64, (String, Reply)>,
     watermark: u64,
 }
@@ -26,6 +29,23 @@ impl Agent {
     /// No elevation or identity change is performed by capability requests.
     pub fn new(root: &OsPath, uid: u32, gid: u32, target: Uuid, generation: u64) -> Result<Self> {
         Self::with_limits(root, uid, gid, target, generation, Limits::default())
+    }
+
+    /// Opt in to a larger manifest bound for the managed transfer operations
+    /// only. The supervisor must reserve staging capacity for this attachment.
+    pub fn with_managed_transfer_limit(
+        root: &OsPath,
+        uid: u32,
+        gid: u32,
+        target: Uuid,
+        generation: u64,
+        bytes: u64,
+    ) -> Result<Self> {
+        let transfer_limits = managed_limits(bytes)?;
+        let mut agent = Self::new(root, uid, gid, target, generation)?;
+        agent.advertisement.limits.transfer_bytes = bytes;
+        agent.managed_transfer_limits = Some(transfer_limits);
+        Ok(agent)
     }
 
     pub fn with_limits(
@@ -63,6 +83,7 @@ impl Agent {
                     ..limits
                 },
             },
+            managed_transfer_limits: None,
             receipts: BTreeMap::new(),
             watermark: 0,
         })
@@ -71,6 +92,7 @@ impl Agent {
     fn call(&mut self, request: &Request, id: u64) -> Result<Value> {
         use Operation::*;
         let limits = &self.advertisement.limits;
+        let transfer_limits = self.managed_transfer_limits.as_ref().unwrap_or(limits);
         let files = &mut self.files;
         let processes = &mut self.processes;
         match request.operation {
@@ -78,8 +100,8 @@ impl Agent {
             FilesStat => json(files.stat(&request.args::<Path>()?.path)?),
             FilesRead => json(files.read(request.args()?, limits)?),
             FilesWrite => json(files.write(request.args()?, limits)?),
-            FilesUpload => files.upload(request.args()?, id, limits),
-            FilesDownload => files.download(request.args()?, id, limits),
+            FilesUpload => files.upload(request.args()?, id, transfer_limits),
+            FilesDownload => files.download(request.args()?, id, transfer_limits),
             FilesMkdir => json(files.mkdir(request.args()?)?),
             FilesDelete => json(files.delete(&request.args::<Path>()?.path)?),
             CommandsRun => {
@@ -135,6 +157,17 @@ impl Agent {
         }
         Ok(reply)
     }
+}
+
+fn managed_limits(bytes: u64) -> Result<Limits> {
+    if !(1..=MAX_MANAGED_BYTES).contains(&bytes) {
+        return Err(Error::LimitExceeded);
+    }
+    Ok(Limits {
+        file_bytes: bytes,
+        transfer_bytes: bytes,
+        ..Limits::default()
+    })
 }
 
 fn valid_limits(limits: &Limits) -> bool {
@@ -308,5 +341,58 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(served, Err(wire::Fault::Disconnected));
+    }
+
+    #[test]
+    fn managed_transfer_bound_is_explicit_and_does_not_change_default_limits() {
+        let baseline = Limits::default();
+        assert_eq!(baseline.transfer_bytes, 64 * 1024 * 1024);
+        let managed = managed_limits(MAX_MANAGED_BYTES).unwrap();
+        assert_eq!(managed.transfer_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(managed.file_bytes, managed.transfer_bytes);
+        assert_eq!(managed.chunk_bytes, baseline.chunk_bytes);
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        let target = Uuid::from_u128(1);
+        let mut stock = Agent::new(root.path(), uid, gid, target, 1).unwrap();
+        let mut opted_in =
+            Agent::with_managed_transfer_limit(root.path(), uid, gid, target, 2, MAX_MANAGED_BYTES)
+                .unwrap();
+        let begin = Request::new(
+            Operation::FilesUpload,
+            Some(1),
+            Upload::Begin(UploadBegin {
+                path: "large-file".into(),
+                manifest: Manifest {
+                    bytes: baseline.transfer_bytes + 1,
+                    sha256: "0".repeat(64),
+                },
+                replace: false,
+                mode: 0o600,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            stock.invoke(begin.clone()),
+            Reply::Error(Error::LimitExceeded)
+        );
+        assert_eq!(
+            opted_in.advertisement().limits.file_bytes,
+            baseline.file_bytes
+        );
+        assert_eq!(
+            opted_in.advertisement().limits.transfer_bytes,
+            MAX_MANAGED_BYTES
+        );
+        let receipt = opted_in.invoke(begin).decode::<TransferPosition>().unwrap();
+        assert_eq!((receipt.transfer, receipt.offset), (1, 0));
+        assert!(!root.path().join("large-file").exists());
+        assert!(!valid_limits(&managed));
+        assert_eq!(managed_limits(0), Err(Error::LimitExceeded));
+        assert_eq!(
+            managed_limits(MAX_MANAGED_BYTES + 1),
+            Err(Error::LimitExceeded)
+        );
     }
 }

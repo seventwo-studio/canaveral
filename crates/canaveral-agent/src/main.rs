@@ -15,24 +15,43 @@ fn main() -> std::process::ExitCode {
         let uid = args.next()?.to_str()?.parse().ok()?;
         let gid = args.next()?.to_str()?.parse().ok()?;
         let target = args.next()?.to_str()?.parse().ok()?;
-        let channel = args.next();
-        if args.next().is_some() {
-            return None;
+        let mut channel = None;
+        let mut managed = None;
+        for arg in args {
+            let arg = arg.to_str()?;
+            if let Some(fd) = arg.strip_prefix("broker:") {
+                if channel.replace(fd.parse::<i32>().ok()?).is_some() {
+                    return None;
+                }
+            } else {
+                let bytes = arg.strip_prefix("managed-transfer-bytes:")?;
+                if managed.replace(bytes.parse::<u64>().ok()?).is_some() {
+                    return None;
+                }
+            }
         }
 
         // The supervisor cannot feed an old incarnation back as a launch argument.
         let generation = uuid::Uuid::new_v4().as_u64_pair().1;
-        let mut agent = Agent::new(&root, uid, gid, target, generation).ok()?;
+        let mut agent = match managed {
+            None => Agent::new(&root, uid, gid, target, generation).ok()?,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Some(bytes) => {
+                Agent::with_managed_transfer_limit(&root, uid, gid, target, generation, bytes)
+                    .ok()?
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Some(_) => return None,
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .ok()?;
-        let result = if let Some(channel) = channel {
-            let fd = channel.to_str()?.strip_prefix("broker:")?;
+        let result = if let Some(fd) = channel {
             #[cfg(unix)]
             {
-                let broker = inherited_broker(fd.parse().ok()?)?;
+                let broker = inherited_broker(fd)?;
                 runtime.block_on(canaveral_agent::serve_broker(
                     &mut agent,
                     broker,
@@ -78,7 +97,7 @@ fn main() -> std::process::ExitCode {
     }
 
     run().unwrap_or_else(|| {
-        eprintln!("agent requires ROOT UID GID TARGET and an optional broker:FD");
+        eprintln!("agent requires ROOT UID GID TARGET with optional broker:FD and managed-transfer-bytes:BYTES");
         std::process::ExitCode::FAILURE
     })
 }

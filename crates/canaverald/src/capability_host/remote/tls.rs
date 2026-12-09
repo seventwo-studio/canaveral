@@ -16,7 +16,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-const ALPN: &[u8] = b"canaveral-capability/1";
+pub(super) const ALPN: &[u8] = b"canaveral-capability/1";
 
 /// The leaf and private key issued for this daemon during node enrolment.
 pub struct NodeCredentials {
@@ -29,19 +29,29 @@ impl NodeCredentials {
         Self { leaf, key }
     }
 
-    pub(super) fn server(&self, cluster: &Cluster) -> Result<ServerConfig> {
+    pub(super) fn server(&self, cluster: &Cluster, protocol: &[u8]) -> Result<ServerConfig> {
         let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| Refusal::Unavailable)?
             .with_client_cert_verifier(cluster.client_verifier()?)
             .with_single_cert(vec![self.leaf.clone()], self.key.clone_key())
             .map_err(|_| Refusal::Unavailable)?;
-        config.alpn_protocols.push(ALPN.to_vec());
+        config.alpn_protocols.push(protocol.to_vec());
         config.send_tls13_tickets = 0;
         Ok(config)
     }
 
+    #[cfg(test)]
     pub(super) fn client(&self, cluster: Cluster, target: NodeActor) -> Result<ClientConfig> {
+        self.client_for(cluster, target, ALPN)
+    }
+
+    pub(super) fn client_for(
+        &self,
+        cluster: Cluster,
+        target: NodeActor,
+        protocol: &[u8],
+    ) -> Result<ClientConfig> {
         let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| Refusal::Unavailable)?
@@ -49,7 +59,7 @@ impl NodeCredentials {
             .with_custom_certificate_verifier(Arc::new(HostVerifier { cluster, target }))
             .with_client_auth_cert(vec![self.leaf.clone()], self.key.clone_key())
             .map_err(|_| Refusal::Unavailable)?;
-        config.alpn_protocols.push(ALPN.to_vec());
+        config.alpn_protocols.push(protocol.to_vec());
         config.resumption = Resumption::disabled();
         Ok(config)
     }
@@ -58,8 +68,9 @@ impl NodeCredentials {
 pub(super) fn peer<'a>(
     negotiated: Option<&[u8]>,
     certificates: Option<&'a [CertificateDer<'static>]>,
+    expected: &[u8],
 ) -> Result<&'a [CertificateDer<'static>]> {
-    if negotiated != Some(ALPN) {
+    if negotiated != Some(expected) {
         return Err(Refusal::Protocol);
     }
     certificates

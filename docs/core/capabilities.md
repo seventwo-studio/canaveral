@@ -466,9 +466,28 @@ buffer per receiving stream and 1 MiB across the node at the defaults.
 TLS, socket buffers and application buffers are separate. A sender
 borrows its existing chunk and the framing makes no copy. The pool
 rejects an additional stream immediately and uses none of the control
-connection slots. This slice defines and tests framing and credit. The
-subsequent transfer integration binds the data connection to the host
-and guest session and applies accounting to retained transfers.
+connection slots.
+
+The daemon supervisor can bind the data ALPN to a second private
+listener and supply its address to the enrolled client. One connection
+relays one upload or download operation on the existing discovered
+channel. The connection negotiates the smaller configured chunk size.
+It carries at most 128 KiB of encoded request or reply assembled in
+credit-controlled chunks. At the defaults, the encoded message and
+one receive chunk require at most 160 KiB per lane, or 5 MiB across
+32 lanes, excluding decoded application and TLS buffers. An operation
+has a 15-second data exchange deadline. The host checks trust and
+lease authority before receiving the operation and before dispatch,
+then rechecks both and the guest generation before responding. No
+client-visible file operation switches to this relay until retained
+session accounting and publication receipts are wired.
+
+An opted-in Linux or macOS guest supervisor can supply
+`managed-transfer-bytes:BYTES` at agent launch, up to 2 GiB. Without
+that argument the existing 64 MiB limit applies. The agent advertises
+the chosen transfer limit. Ordinary file reads and writes keep their
+existing limit. The managed route must reserve staging capacity for
+the advertised limit before accepting transfer work.
 
 The host refuses immediately with `job_limit`, `target_limit` or
 `node_limit` after authority verification when the corresponding admission
@@ -493,8 +512,14 @@ both the control router and receiving host service. They share the guest
 session registry and its admission limits. The fixture uses two loopback
 endpoints and independent authority views. The default CLI on this branch requires a host supervisor
 with a private mesh listener, enrolled node credentials and an
-authoritative lease reader before it can enable remote discovery. No
-cluster records or state format changes are needed for the protocol.
+authoritative lease reader before it can enable remote discovery.
+Native assembly needs both mesh-private addresses keyed by enrolled host
+incarnation, current enrolled leaf/key custody on both daemons, a shared
+`LocalCapabilityHop` with the supervisor's generation-pinned private guest
+attachment, and host-side linearizable lease and trust reads with a
+progressing committed ephemeral clock and change notifications. The
+existing replicated SQLite clock gate remains in force. No cluster
+records or state format changes are needed for the protocol.
 
 ## Lifecycle
 

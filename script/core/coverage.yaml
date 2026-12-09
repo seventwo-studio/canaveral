@@ -2442,3 +2442,15 @@ coverage:
           - canaverald::capability_host::remote::data::tests::each_chunk_uses_fresh_credit_at_the_confirmed_offset
           - canaverald::capability_host::remote::data::tests::malformed_header_is_refused_before_payload_read
           - canaverald::capability_host::remote::data::tests::stalled_data_does_not_consume_control_credit_or_slots
+  - capabilities:
+      - feature:bulk-data-enrolled-file-relay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::separate_data_listener_forwards_both_file_directions_on_one_guest_session
+  - capabilities:
+      - feature:bulk-guest-configured-byte-bound
+    checks:
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::unix::tests::managed_transfer_bound_is_explicit_and_does_not_change_default_limits

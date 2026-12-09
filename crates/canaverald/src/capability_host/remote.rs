@@ -28,6 +28,7 @@ use tokio::{
 use uuid::Uuid;
 
 pub mod data;
+mod relay;
 mod tls;
 pub use super::LocalCapabilityHop;
 pub use tls::NodeCredentials;
@@ -247,6 +248,8 @@ pub struct Host<S> {
     node: NodeActor,
     credentials: NodeCredentials,
     admission: Admission,
+    data_jobs: Admission,
+    data: data::DataAdmission,
 }
 
 impl<S: Store + 'static> Host<S> {
@@ -260,6 +263,8 @@ impl<S: Store + 'static> Host<S> {
             hop,
             credentials,
             admission: Admission::new(limits)?,
+            data_jobs: Admission::new(limits)?,
+            data: data::DataAdmission::new(data::DataLimits::default())?,
         })
     }
 
@@ -274,11 +279,28 @@ impl<S: Store + 'static> Host<S> {
     async fn serve_accepting<F>(
         self: Arc<Self>,
         mut accept: impl FnMut() -> F,
-        mut shutdown: watch::Receiver<()>,
+        shutdown: watch::Receiver<()>,
     ) -> std::io::Result<()>
     where
         F: std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
     {
+        self.serve_lane(&mut accept, shutdown, tls::ALPN).await
+    }
+
+    async fn serve_lane<F>(
+        self: Arc<Self>,
+        mut accept: impl FnMut() -> F,
+        mut shutdown: watch::Receiver<()>,
+        protocol: &'static [u8],
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+    {
+        let limit = if protocol == data::ALPN {
+            self.data.stream_limit()
+        } else {
+            MAX_CONNECTIONS
+        };
         let mut retry_at = tokio::time::Instant::now();
         let mut connections = JoinSet::new();
         loop {
@@ -290,9 +312,15 @@ impl<S: Store + 'static> Host<S> {
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 (socket, _) = crate::transport::accept_resilient(&mut accept, &mut retry_at) => {
-                    if connections.len() < MAX_CONNECTIONS {
+                    if connections.len() < limit {
                         let host = Arc::clone(&self);
-                        connections.spawn(async move { let _ = host.connection(socket).await; });
+                                                connections.spawn(async move {
+                            let _ = if protocol == data::ALPN {
+                                host.data_connection(socket).await
+                            } else {
+                                host.connection(socket).await
+                            };
+                        });
                     }
                 }
             }
@@ -300,18 +328,7 @@ impl<S: Store + 'static> Host<S> {
     }
 
     async fn connection(&self, socket: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
-        let cluster = tls::Cluster::load(&*self.hop.store).await?;
-        cluster.host(self.node)?;
-        let acceptor =
-            tokio_rustls::TlsAcceptor::from(Arc::new(self.credentials.server(&cluster)?));
-        let stream = timeout(CAPABILITY_CONNECT_TIMEOUT, acceptor.accept(socket))
-            .await
-            .map_err(|_| Refusal::Unavailable)?
-            .map_err(|_| Refusal::ControlAuthorityRevoked)?;
-        let session = stream.get_ref().1;
-        let peer = tls::peer(session.alpn_protocol(), session.peer_certificates())?.to_vec();
-        // Authenticate before accepting a lease proof from this connection.
-        tls::Cluster::load(&*self.hop.store).await?.control(&peer)?;
+        let (stream, peer) = self.accept_peer(socket, tls::ALPN).await?;
         let (mut reader, mut writer) = tokio::io::split(stream);
         let open: Open = timeout(CAPABILITY_CONNECT_TIMEOUT, read_frame(&mut reader))
             .await
@@ -331,6 +348,34 @@ impl<S: Store + 'static> Host<S> {
             .await
             .map_err(|_| Refusal::Unavailable)?
             .map_err(|_| Refusal::Unavailable)
+    }
+
+    async fn accept_peer<T: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        socket: T,
+        protocol: &[u8],
+    ) -> Result<(
+        tokio_rustls::server::TlsStream<T>,
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+    )> {
+        let cluster = tls::Cluster::load(&*self.hop.store).await?;
+        cluster.host(self.node)?;
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(Arc::new(self.credentials.server(&cluster, protocol)?));
+        let stream = timeout(CAPABILITY_CONNECT_TIMEOUT, acceptor.accept(socket))
+            .await
+            .map_err(|_| Refusal::Unavailable)?
+            .map_err(|_| Refusal::ControlAuthorityRevoked)?;
+        let session = stream.get_ref().1;
+        let peer = tls::peer(
+            session.alpn_protocol(),
+            session.peer_certificates(),
+            protocol,
+        )?
+        .to_vec();
+        // Authenticate before accepting a lease proof from this connection.
+        tls::Cluster::load(&*self.hop.store).await?.control(&peer)?;
+        Ok((stream, peer))
     }
 
     async fn validate(
@@ -476,12 +521,16 @@ impl<S: Store + 'static> Host<S> {
     }
 }
 
+type ResolveEndpoint = Arc<dyn Fn(NodeActor) -> Option<SocketAddr> + Send + Sync>;
+
 /// A control daemon's capability client. The mesh supervisor resolves each
 /// enrolled host incarnation to its private capability endpoint.
 pub struct Client<S> {
     store: Arc<S>,
     credentials: NodeCredentials,
-    endpoint: Arc<dyn Fn(NodeActor) -> Option<SocketAddr> + Send + Sync>,
+    endpoint: ResolveEndpoint,
+    data_endpoint: Option<ResolveEndpoint>,
+    data: data::DataAdmission,
 }
 
 impl<S: Store + 'static> Client<S> {
@@ -494,6 +543,8 @@ impl<S: Store + 'static> Client<S> {
             store,
             credentials,
             endpoint: Arc::new(endpoint),
+            data_endpoint: None,
+            data: data::DataAdmission::default(),
         }
     }
 
@@ -523,11 +574,21 @@ impl<S: Store + 'static> Client<S> {
         &self,
         target: NodeActor,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let address = (self.endpoint)(target).ok_or(Refusal::TargetUnavailable)?;
+        self.connect_to(target, address, tls::ALPN).await
+    }
+
+    async fn connect_to(
+        &self,
+        target: NodeActor,
+        address: SocketAddr,
+        protocol: &[u8],
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let cluster = tls::Cluster::load(&*self.store).await?;
         cluster.host(target)?;
-        let address = (self.endpoint)(target).ok_or(Refusal::TargetUnavailable)?;
-        let connector =
-            tokio_rustls::TlsConnector::from(Arc::new(self.credentials.client(cluster, target)?));
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(
+            self.credentials.client_for(cluster, target, protocol)?,
+        ));
         timeout(CAPABILITY_CONNECT_TIMEOUT, async {
             let socket = TcpStream::connect(address)
                 .await
@@ -538,10 +599,13 @@ impl<S: Store + 'static> Client<S> {
                 .await
                 .map_err(|_| Refusal::Unavailable)?;
             let session = stream.get_ref().1;
-            let (leaf, intermediates) =
-                tls::peer(session.alpn_protocol(), session.peer_certificates())?
-                    .split_first()
-                    .ok_or(Refusal::TargetUnavailable)?;
+            let (leaf, intermediates) = tls::peer(
+                session.alpn_protocol(),
+                session.peer_certificates(),
+                protocol,
+            )?
+            .split_first()
+            .ok_or(Refusal::TargetUnavailable)?;
             tls::Cluster::load(&*self.store)
                 .await?
                 .verify_host(

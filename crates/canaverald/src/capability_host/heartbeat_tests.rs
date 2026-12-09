@@ -181,6 +181,7 @@ fn call(send: &mpsc::Sender<Pending>) -> oneshot::Receiver<CapabilityResult<Repl
     let (reply, result) = oneshot::channel();
     assert!(send
         .try_send(Pending {
+            managed_generation: None,
             request: Request::new(
                 contract::Operation::FilesStat,
                 None,

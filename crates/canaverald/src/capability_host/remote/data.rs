@@ -37,10 +37,24 @@ impl Default for DataLimits {
 /// do not use this pool.
 pub struct DataAdmission {
     slots: Arc<Semaphore>,
+    stream_limit: usize,
     chunk_bytes: u32,
 }
 
+impl Default for DataAdmission {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(MAX_NODE_STREAMS)),
+            stream_limit: MAX_NODE_STREAMS,
+            chunk_bytes: CHUNK_BYTES as u32,
+        }
+    }
+}
+
 impl DataAdmission {
+    pub(super) fn stream_limit(&self) -> usize {
+        self.stream_limit
+    }
     pub fn new(limits: DataLimits) -> Result<Self> {
         if !(1..=MAX_NODE_STREAMS).contains(&limits.streams) {
             return Err(Refusal::NodeLimit);
@@ -50,6 +64,7 @@ impl DataAdmission {
         }
         Ok(Self {
             slots: Arc::new(Semaphore::new(limits.streams)),
+            stream_limit: limits.streams,
             chunk_bytes: limits.chunk_bytes as u32,
         })
     }
@@ -109,6 +124,21 @@ impl Window {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> DataLane<S> {
+    pub(super) fn chunk_bytes(&self) -> u32 {
+        self.chunk_bytes
+    }
+
+    pub(super) fn transport(&mut self) -> Result<&mut S> {
+        self.stream.as_mut().ok_or(Refusal::Protocol)
+    }
+
+    pub(super) async fn write_control(&mut self, frame: &impl serde::Serialize) -> Result<()> {
+        let mut stream = self.stream.take().ok_or(Refusal::Protocol)?;
+        super::write_frame(&mut stream, frame).await?;
+        self.stream = Some(stream);
+        Ok(())
+    }
+
     /// Grant up to one chunk at the application's confirmed offset.
     pub async fn receive(
         &mut self,

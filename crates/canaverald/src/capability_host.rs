@@ -326,6 +326,7 @@ pub(crate) async fn revalidate(
 }
 
 struct Pending {
+    managed_generation: Option<NonZeroU64>,
     request: Request,
     reply: oneshot::Sender<CapabilityResult<Reply>>,
     queue_slot: OwnedSemaphorePermit,
@@ -479,6 +480,53 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
             sessions: Arc::default(),
             advertisements: AdvertisementAdmission::default(),
         }
+    }
+
+    fn invoke_ordered(
+        &self,
+        caller: CapabilityCaller,
+        call: CapabilityCall,
+        managed_generation: Option<NonZeroU64>,
+    ) -> CapabilityFuture<'_, Reply> {
+        Box::pin(async move {
+            self.check(caller).await?;
+            let mut session = self.session(caller, Some(call.channel))?;
+            let advertisement = session.ready().await?;
+            if let Some(generation) = managed_generation {
+                if advertisement.guest_generation != Some(generation)
+                    || !advertisement.guest_transfer(call.request.operation)
+                {
+                    return Err(ErrorCode::CapabilityChannelLost);
+                }
+            }
+            if advertisement.provider(call.request.operation).is_none() {
+                return Ok(Reply::Error(contract::Error::CapabilityUnsupported));
+            }
+            if call.request.operation.capability() == contract::Capability::Network
+                || call.request.operation == contract::Operation::DisplayFrames
+            {
+                return Err(ErrorCode::UpgradeRequired);
+            }
+            call.request.validate_arguments().map_err(contract_error)?;
+            let queue_slot = session.reserve_call()?;
+            let (reply, result) = oneshot::channel();
+            match session.calls.try_send(Pending {
+                managed_generation,
+                request: call.request,
+                reply,
+                queue_slot,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => return Err(ErrorCode::CapabilityBusy),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err(session.failure().await),
+            }
+            let reply = match result.await {
+                Ok(reply) => reply?,
+                Err(_) => return Err(session.failure().await),
+            };
+            revalidate(&*self.store, &self.clock, caller).await?;
+            Ok(reply)
+        })
     }
 
     async fn check(&self, caller: CapabilityCaller) -> CapabilityResult<()> {
@@ -666,37 +714,7 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
         caller: CapabilityCaller,
         call: CapabilityCall,
     ) -> CapabilityFuture<'_, Reply> {
-        Box::pin(async move {
-            self.check(caller).await?;
-            let mut session = self.session(caller, Some(call.channel))?;
-            let advertisement = session.ready().await?;
-            if advertisement.provider(call.request.operation).is_none() {
-                return Ok(Reply::Error(contract::Error::CapabilityUnsupported));
-            }
-            if call.request.operation.capability() == contract::Capability::Network
-                || call.request.operation == contract::Operation::DisplayFrames
-            {
-                return Err(ErrorCode::UpgradeRequired);
-            }
-            call.request.validate_arguments().map_err(contract_error)?;
-            let queue_slot = session.reserve_call()?;
-            let (reply, result) = oneshot::channel();
-            match session.calls.try_send(Pending {
-                request: call.request,
-                reply,
-                queue_slot,
-            }) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => return Err(ErrorCode::CapabilityBusy),
-                Err(mpsc::error::TrySendError::Closed(_)) => return Err(session.failure().await),
-            }
-            let reply = match result.await {
-                Ok(reply) => reply?,
-                Err(_) => return Err(session.failure().await),
-            };
-            revalidate(&*self.store, &self.clock, caller).await?;
-            Ok(reply)
-        })
+        self.invoke_ordered(caller, call, None)
     }
 
     fn channel_end(&self, caller: CapabilityCaller, channel: Uuid) -> CapabilityFuture<'_, ()> {
@@ -986,6 +1004,7 @@ async fn run(
                         reply: owner,
                         request,
                         queue_slot,
+                        ..
                     } = call;
                     drop(queue_slot);
                     if owner.is_closed() {
@@ -1070,6 +1089,14 @@ async fn run(
                         }
                     }
                     let Work::Call(call) = work else { return None };
+                    if call.managed_generation.is_some_and(|generation| {
+                        connector.managed_agent_generation(caller.target) != Some(generation)
+                    }) {
+                        if let Some(work) = waiting.take() {
+                            work.fail(ErrorCode::CapabilityChannelLost);
+                        }
+                        continue;
+                    }
                     if active.has_host() {
                         replay = receipts.check(&call.request);
                         if replay.is_some() {
@@ -1111,6 +1138,7 @@ async fn run(
             reply: owner,
             request,
             queue_slot,
+            ..
         } = match work {
             Work::Call(call) => call,
             Work::Network(open) => {
