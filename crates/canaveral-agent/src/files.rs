@@ -353,6 +353,11 @@ impl Files {
             .retain(|_, transfer| transfer.lifetime.live(now));
     }
 
+    pub fn clear_transfers(&mut self) {
+        self.uploads.clear();
+        self.downloads.clear();
+    }
+
     fn admit(&self, limits: &Limits) -> Result<Lifetime> {
         if self.uploads.len() + self.downloads.len() >= limits.concurrent_transfers as usize {
             return Err(Error::LimitExceeded);

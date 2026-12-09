@@ -31,6 +31,11 @@ impl<S: Store + 'static> Host<S> {
         Ok(self)
     }
 
+    pub fn with_staging_limits(mut self, limits: StagingLimits) -> Result<Self> {
+        self.retained = Arc::new(retained::Retained::new(self.data_jobs.limits, limits)?);
+        Ok(self)
+    }
+
     /// The caller binds a second, mesh-private listener for data traffic.
     pub async fn serve_data(
         self: Arc<Self>,
@@ -42,7 +47,7 @@ impl<S: Store + 'static> Host<S> {
     }
 
     pub(super) async fn data_connection(
-        &self,
+        self: &Arc<Self>,
         socket: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
         let (stream, peer) = self.accept_peer(socket, data::ALPN).await?;
@@ -82,7 +87,7 @@ impl<S: Store + 'static> Host<S> {
     }
 
     async fn relay(
-        &self,
+        self: &Arc<Self>,
         peer: &[Peer],
         open: &Open,
         bytes: usize,
@@ -118,10 +123,27 @@ impl<S: Store + 'static> Host<S> {
             target: open.target,
             verifier: open.verifier,
         };
-        let reply = self
+        let mut session = self
             .hop
-            .invoke_ordered(caller, call, Some(generation))
-            .await;
+            .session(caller, Some(channel))
+            .map_err(|_| Refusal::WrongExecution)?;
+        let active = session
+            .ready()
+            .await
+            .map_err(|_| Refusal::TargetUnavailable)?;
+        let limits = active
+            .guest_limits
+            .as_ref()
+            .ok_or(Refusal::TargetUnavailable)?;
+        let reply = match self.retained.admit(caller.target.scope, &call, limits) {
+            Ok(retained::AdmissionResult::Reply(reply)) => Ok(reply),
+            Err(error) => Err(error),
+            Ok(retained::AdmissionResult::Forward(mut transfer)) => {
+                let hop = self.hop.clone();
+                transfer.watch(self.clone(), peer.to_vec(), caller, generation);
+                transfer.invoke(hop, caller, call, generation).await
+            }
+        };
         self.validate(peer, open).await?;
         self.check_generation(open.target, generation)?;
         let reply = encode(&reply)?;
@@ -165,6 +187,12 @@ impl<S: Store + 'static> Client<S> {
         call.request
             .validate_arguments()
             .map_err(super::super::contract_error)?;
+        if let Some(action) = cancel_action(&call) {
+            return match self.call(caller, action).await? {
+                Response::Transfer(outcome) => outcome,
+                _ => Err(Refusal::Protocol.into()),
+            };
+        }
         let address = self
             .data_endpoint
             .as_ref()
@@ -219,6 +247,27 @@ impl<S: Store + 'static> Client<S> {
             }
         })
     }
+}
+
+fn cancel_action(call: &CapabilityCall) -> Option<Action> {
+    use contract::{Download, Operation, Upload};
+    let (download, id) = match call.request.operation {
+        Operation::FilesUpload => match call.request.args().ok()? {
+            Upload::Abort(id) => (false, id),
+            _ => return None,
+        },
+        Operation::FilesDownload => match call.request.args().ok()? {
+            Download::Close(id) => (true, id),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Action::CancelFiles {
+        channel: call.channel,
+        download,
+        transfer: id.transfer,
+        mutation: call.request.mutation?,
+    })
 }
 
 fn check_length(bytes: usize) -> Result<()> {

@@ -355,6 +355,7 @@ struct Session {
     queue_slots: Arc<Semaphore>,
     network: network::Outbound,
     display_progress: Arc<Notify>,
+    revoke: Arc<Notify>,
     state: watch::Receiver<SessionState>,
 }
 
@@ -568,6 +569,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
         let (network, opens, lane) = network::channels();
         let (status, state) = watch::channel(SessionState::Connecting);
         let display_progress = Arc::new(Notify::new());
+        let revoke = Arc::new(Notify::new());
         let session = Session {
             channel,
             verifier: caller.verifier,
@@ -576,6 +578,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
             queue_slots: Arc::new(Semaphore::new(CAPABILITY_QUEUE_DEPTH)),
             network,
             display_progress: display_progress.clone(),
+            revoke: revoke.clone(),
             state,
         };
         sessions.insert(scope, session.clone());
@@ -602,6 +605,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
                 let exit = tokio::select! {
                     biased;
                     error = &mut monitor => SessionExit::End(error),
+                    () = revoke.notified() => SessionExit::End(ErrorCode::CapabilityChannelLost),
                     lifecycle = next_lifecycle(&fence, lifecycle.as_ref(), lifecycle_calls) => lifecycle,
                     error = run(
                         &fence,

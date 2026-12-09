@@ -29,6 +29,8 @@ use uuid::Uuid;
 
 pub mod data;
 mod relay;
+mod retained;
+pub use retained::StagingLimits;
 mod tls;
 pub use super::LocalCapabilityHop;
 pub use tls::NodeCredentials;
@@ -52,6 +54,9 @@ pub enum Refusal {
     JobLimit,
     TargetLimit,
     NodeLimit,
+    TransferBytes,
+    TargetBytes,
+    NodeBytes,
     Cancelled,
     Protocol,
     Unavailable,
@@ -64,6 +69,9 @@ impl From<Refusal> for ErrorCode {
             Refusal::Lease(_) => Self::CapabilityLeaseEnded,
             Refusal::UnsupportedOperation => Self::CapabilityUnsupported,
             Refusal::JobLimit | Refusal::TargetLimit | Refusal::NodeLimit => Self::CapabilityBusy,
+            Refusal::TransferBytes | Refusal::TargetBytes | Refusal::NodeBytes => {
+                Self::CapabilityLimitExceeded
+            }
             Refusal::Cancelled => Self::CapabilityCancelled,
             _ => Self::CapabilityUnavailable,
         }
@@ -161,6 +169,12 @@ enum Action {
         channel: Uuid,
         operation: contract::Operation,
     },
+    CancelFiles {
+        channel: Uuid,
+        download: bool,
+        transfer: u64,
+        mutation: u64,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -192,6 +206,7 @@ enum Control {
 )]
 enum Response {
     Route(Box<TargetAdvertisement>),
+    Transfer(super::CapabilityResult<contract::Reply>),
     Prepared,
     Refused(Refusal),
     Pong(u64),
@@ -249,6 +264,7 @@ pub struct Host<S> {
     credentials: NodeCredentials,
     admission: Admission,
     data_jobs: Admission,
+    retained: Arc<retained::Retained>,
     data: data::DataAdmission,
 }
 
@@ -264,6 +280,7 @@ impl<S: Store + 'static> Host<S> {
             credentials,
             admission: Admission::new(limits)?,
             data_jobs: Admission::new(limits)?,
+            retained: Arc::new(retained::Retained::new(limits, StagingLimits::default())?),
             data: data::DataAdmission::new(data::DataLimits::default())?,
         })
     }
@@ -439,7 +456,11 @@ impl<S: Store + 'static> Host<S> {
     ) -> Result<Response> {
         let dispatch = async {
             self.validate(peer, &open).await?;
-            let _slot = self.admission.take(open.target.scope)?;
+            let _slot = if matches!(open.action, Action::CancelFiles { .. }) {
+                None
+            } else {
+                Some(self.admission.take(open.target.scope)?)
+            };
             let generation = self
                 .hop
                 .connector
@@ -483,6 +504,7 @@ impl<S: Store + 'static> Host<S> {
                 }
                 Some(channel)
             }
+            Action::CancelFiles { channel, .. } => Some(channel),
         };
         // Pin the generation negotiated by the existing ordered guest session.
         let mut session = self.hop.session(caller, channel).map_err(|error| {
@@ -515,6 +537,46 @@ impl<S: Store + 'static> Host<S> {
             }
             Action::Prepare { operation, .. } if active.guest_transfer(operation) => {
                 Ok(Response::Prepared)
+            }
+            Action::CancelFiles {
+                channel,
+                download,
+                transfer,
+                mutation,
+            } => {
+                use contract::{Download, Operation, Request, TransferId, Upload};
+                let id = TransferId { transfer };
+                let request = if download {
+                    Request::new(
+                        Operation::FilesDownload,
+                        Some(mutation),
+                        Download::Close(id),
+                    )
+                } else {
+                    Request::new(Operation::FilesUpload, Some(mutation), Upload::Abort(id))
+                }
+                .map_err(|_| Refusal::Protocol)?;
+                if !active.guest_transfer(request.operation) {
+                    return Err(Refusal::UnsupportedOperation);
+                }
+                let call = CapabilityCall { channel, request };
+                let outcome = match self.retained.admit(
+                    caller.target.scope,
+                    &call,
+                    active
+                        .guest_limits
+                        .as_ref()
+                        .ok_or(Refusal::TargetUnavailable)?,
+                ) {
+                    Ok(retained::AdmissionResult::Forward(transfer)) => {
+                        transfer
+                            .invoke(self.hop.clone(), caller, call, generation)
+                            .await
+                    }
+                    Ok(retained::AdmissionResult::Reply(reply)) => Ok(reply),
+                    Err(error) => Err(error),
+                };
+                Ok(Response::Transfer(outcome))
             }
             Action::Prepare { .. } => Err(Refusal::UnsupportedOperation),
         }

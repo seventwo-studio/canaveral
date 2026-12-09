@@ -164,6 +164,7 @@ impl ProviderBindings {
             providers,
             lifecycle,
             guest_generation: None,
+            guest_limits: guest.map(|offer| offer.limits.clone()),
         })
     }
 }
@@ -172,6 +173,7 @@ pub(super) struct ActiveProviders {
     pub(super) advertisement: Advertisement,
     pub(super) lifecycle: bool,
     pub(super) guest_generation: Option<NonZeroU64>,
+    pub(super) guest_limits: Option<Limits>,
     providers: ProviderBindings,
 }
 

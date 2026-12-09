@@ -479,8 +479,8 @@ one receive chunk require at most 160 KiB per lane, or 5 MiB across
 has a 15-second data exchange deadline. The host checks trust and
 lease authority before receiving the operation and before dispatch,
 then rechecks both and the guest generation before responding. No
-client-visible file operation switches to this relay until retained
-session accounting and publication receipts are wired.
+client-visible file operation switches to this relay until end-to-end
+transfer acceptance and orphan cleanup are in place.
 
 An opted-in Linux or macOS guest supervisor can supply
 `managed-transfer-bytes:BYTES` at agent launch, up to 2 GiB. Without
@@ -500,8 +500,29 @@ connection. They take no additional job slot. Keep the listener
 mesh-private. An unauthenticated connection can occupy one of the 64
 slots for the five-second TLS handshake deadline.
 
-These limits count outstanding requests. Part 2 must separately bound
-retained host-side transfer sessions. TLS verifies the current CA bundle,
+The host also counts retained transfer sessions against the same numeric
+per-lease, per-target and per-node limits, with separate staging byte
+budgets. The default `StagingLimits` reserve up to 2 GiB per transfer,
+4 GiB per target request and 8 GiB per receiving node. Upload admission
+charges the manifest length. Download admission reserves the entire
+guest-advertised transfer ceiling until the guest reports the size of
+its pinned snapshot. Configure the guest ceiling within the host's
+staging limits. The guest owns the stage and the host keeps an in-memory
+reservation while the execution and channel remain live, including
+between data connections. A successful close or publish releases the
+reservation. Each retained session rechecks its authority and generation
+every second. Expiry or lost authority closes the pinned guest channel
+and releases its reservations. An opted-in agent discards its staging
+when that private connection closes.
+
+Upload abort and download close use an additive control message over
+the existing control listener and need no data queue slot. An admitted
+publication owns its outcome even if the request socket closes. A
+matching retry returns the observed result or the internal unknown
+outcome. It does not dispatch the publish a second time. Publication
+receipts and reservations end with the host or agent execution.
+
+TLS verifies the current CA bundle,
 enrolled public key and node incarnation. The certificate fingerprint and
 issuer recorded at activation under D34 are historical and are not pinned.
 Pinning current issuer or fingerprint would require a durable renewal

@@ -2454,3 +2454,13 @@ coverage:
       - job: core/capability-agent
         tests:
           - canaveral_agent::unix::tests::managed_transfer_bound_is_explicit_and_does_not_change_default_limits
+  - capabilities:
+      - feature:bulk-data-retained-staging-admission
+      - feature:bulk-data-uncertain-publication-receipts
+      - feature:bulk-data-control-cancellation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::retained::tests::retained_transfers_count_against_staging_after_the_request_finishes
+          - canaverald::capability_host::remote::retained::tests::publish_retries_return_only_evidence_or_uncertainty
+          - canaverald::capability_host::remote::tests::separate_data_listener_forwards_both_file_directions_on_one_guest_session

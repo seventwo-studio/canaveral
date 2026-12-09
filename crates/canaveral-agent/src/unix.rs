@@ -225,6 +225,9 @@ impl ServedTarget for Agent {
     }
 
     fn disconnected(&mut self) {
+        if self.managed_transfer_limits.is_some() {
+            self.files.clear_transfers();
+        }
         self.processes.detach(&self.advertisement.limits);
     }
 
@@ -387,6 +390,20 @@ mod tests {
         );
         let receipt = opted_in.invoke(begin).decode::<TransferPosition>().unwrap();
         assert_eq!((receipt.transfer, receipt.offset), (1, 0));
+        let status = Request::new(
+            Operation::FilesUpload,
+            None,
+            Upload::Status(TransferId {
+                transfer: receipt.transfer,
+            }),
+        )
+        .unwrap();
+        assert!(opted_in
+            .invoke(status.clone())
+            .decode::<TransferPosition>()
+            .is_ok());
+        opted_in.disconnected();
+        assert_eq!(opted_in.invoke(status), Reply::Error(Error::NotFound));
         assert!(!root.path().join("large-file").exists());
         assert!(!valid_limits(&managed));
         assert_eq!(managed_limits(0), Err(Error::LimitExceeded));

@@ -971,8 +971,8 @@ async fn remote_discovery_uses_the_local_session_limit() {
 #[tokio::test]
 async fn separate_data_listener_forwards_both_file_directions_on_one_guest_session() {
     use contract::{
-        ByteRange, Bytes, Download, DownloadRead, Operation, Reply, Request, TransferPosition,
-        Upload, UploadChunk,
+        ByteRange, Bytes, Download, DownloadOpen, DownloadRead, DownloadReady, Empty, Manifest,
+        Operation, Reply, Request, TransferId, TransferPosition, Upload, UploadBegin, UploadChunk,
     };
 
     let mut lab = Loopback::start(AdmissionLimits::default()).await;
@@ -982,60 +982,186 @@ async fn separate_data_listener_forwards_both_file_directions_on_one_guest_sessi
     let Response::Route(route) = receive(&mut socket).await else {
         panic!("expected route");
     };
-    let bytes = Bytes::new(vec![23; contract::CHUNK_BYTES]).unwrap();
-    let up = Request::new(
-        Operation::FilesUpload,
-        Some(1),
-        Upload::Chunk(UploadChunk {
+    lab.store.deadline.store(100_000, SeqCst);
+    let source = vec![23; 4 * 1024 * 1024 + 1];
+    let manifest = Manifest::of(&source);
+    let mut actions = vec![(
+        Request::new(
+            Operation::FilesUpload,
+            Some(1),
+            Upload::Begin(UploadBegin {
+                path: "upload".into(),
+                manifest: manifest.clone(),
+                replace: false,
+                mode: 0o600,
+            }),
+        )
+        .unwrap(),
+        Reply::from_result(Ok(TransferPosition {
             transfer: 1,
             offset: 0,
-            data: bytes.clone(),
-        }),
-    )
-    .unwrap();
-    let down = Request::new(
-        Operation::FilesDownload,
-        None,
-        Download::Read(DownloadRead {
-            transfer: 2,
-            offset: 0,
-            limit: contract::CHUNK_BYTES as u32,
-        }),
-    )
-    .unwrap();
-    let up_reply = Reply::from_result(Ok(TransferPosition {
-        transfer: 1,
-        offset: contract::CHUNK_BYTES as u64,
-    }));
-    let down_reply = Reply::from_result(Ok(ByteRange {
-        offset: 0,
-        data: bytes,
-        eof: true,
-    }));
+        })),
+    )];
+    let mut mutation = 1;
+    let mut offset = 0;
+    for bytes in source.chunks(contract::CHUNK_BYTES) {
+        mutation += 1;
+        let chunk = UploadChunk {
+            transfer: 1,
+            offset,
+            data: Bytes::new(bytes.to_vec()).unwrap(),
+        };
+        offset += bytes.len() as u64;
+        let position = Reply::from_result(Ok(TransferPosition {
+            transfer: 1,
+            offset,
+        }));
+        actions.push((
+            Request::new(Operation::FilesUpload, Some(mutation), Upload::Chunk(chunk)).unwrap(),
+            position.clone(),
+        ));
+        if mutation == 2 {
+            actions.push((
+                Request::new(
+                    Operation::FilesUpload,
+                    None,
+                    Upload::Status(TransferId { transfer: 1 }),
+                )
+                .unwrap(),
+                position,
+            ));
+        }
+    }
+    mutation += 1;
+    let download = mutation;
+    actions.push((
+        Request::new(
+            Operation::FilesDownload,
+            Some(download),
+            Download::Open(DownloadOpen {
+                path: "download".into(),
+            }),
+        )
+        .unwrap(),
+        Reply::from_result(Ok(DownloadReady {
+            transfer: download,
+            manifest,
+        })),
+    ));
+    let mut offset = 0;
+    for bytes in source.chunks(contract::CHUNK_BYTES) {
+        actions.push((
+            Request::new(
+                Operation::FilesDownload,
+                None,
+                Download::Read(DownloadRead {
+                    transfer: download,
+                    offset,
+                    limit: contract::CHUNK_BYTES as u32,
+                }),
+            )
+            .unwrap(),
+            Reply::from_result(Ok(ByteRange {
+                offset,
+                data: Bytes::new(bytes.to_vec()).unwrap(),
+                eof: offset + bytes.len() as u64 == source.len() as u64,
+            })),
+        ));
+        offset += bytes.len() as u64;
+    }
+    let control_actions = [
+        Request::new(
+            Operation::FilesUpload,
+            Some(mutation + 1),
+            Upload::Abort(TransferId { transfer: 1 }),
+        )
+        .unwrap(),
+        Request::new(
+            Operation::FilesDownload,
+            Some(mutation + 2),
+            Download::Close(TransferId { transfer: download }),
+        )
+        .unwrap(),
+    ];
+    let cancellation = Reply::from_result(Ok(Empty {}));
+    let (arrived, mut dispatched) = tokio::sync::oneshot::channel();
+    let (cut, mut disconnected) = tokio::sync::oneshot::channel();
     let client = async {
-        for (request, expected) in [
-            (up.clone(), up_reply.clone()),
-            (down.clone(), down_reply.clone()),
-        ] {
+        let mut cut = Some(cut);
+        for (index, (request, expected)) in actions.iter().enumerate() {
+            let call = || CapabilityCall {
+                channel: route.channel,
+                request: request.clone(),
+            };
+            if index == 1 {
+                let mut pending = Box::pin(lab.client.invoke_transfer(lab.caller, call()));
+                tokio::select! {
+                    result = &mut pending => panic!("reply before the socket cut: {result:?}"),
+                    result = &mut dispatched => result.unwrap(),
+                }
+                drop(pending);
+                cut.take().unwrap().send(()).unwrap();
+                continue;
+            }
+            let result = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+                loop {
+                    let result = lab.client.invoke_transfer(lab.caller, call()).await;
+                    if index != 2 || result != Err(ErrorCode::CapabilityBusy) {
+                        break result;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.as_ref(), Ok(expected));
+        }
+        let _data = (0..data::MAX_NODE_STREAMS)
+            .map(|_| lab.client.data.open(tokio::io::duplex(16).0).unwrap())
+            .collect::<Vec<_>>();
+        for request in &control_actions {
             let call = CapabilityCall {
                 channel: route.channel,
-                request,
+                request: request.clone(),
             };
             assert_eq!(
-                lab.client.invoke_transfer(lab.caller, call).await,
-                Ok(expected)
+                lab.client.invoke_transfer(lab.caller, call).await.as_ref(),
+                Ok(&cancellation)
             );
         }
     };
     let guest = async {
-        for (expected, reply) in [(&up, &up_reply), (&down, &down_reply)] {
-            let wire::Message::Request { id, request } =
-                wire::receive(&mut lab.agent, wire::IO_TIMEOUT)
+        let mut arrived = Some(arrived);
+        for (index, (expected, reply)) in actions
+            .iter()
+            .map(|(expected, reply)| (expected, reply))
+            .chain(
+                control_actions
+                    .iter()
+                    .map(|request| (request, &cancellation)),
+            )
+            .enumerate()
+        {
+            let (id, request) = loop {
+                match wire::receive(&mut lab.agent, wire::IO_TIMEOUT)
                     .await
                     .unwrap()
-            else {
-                panic!("expected file operation");
+                {
+                    wire::Message::Request { id, request } => break (id, request),
+                    wire::Message::Ping { nonce } => wire::send(
+                        &mut lab.agent,
+                        &wire::Message::Pong { nonce },
+                        wire::IO_TIMEOUT,
+                    )
+                    .await
+                    .unwrap(),
+                    _ => panic!("expected file operation"),
+                }
             };
+            if index == 1 {
+                arrived.take().unwrap().send(()).unwrap();
+                (&mut disconnected).await.unwrap();
+            }
             assert_eq!(&request, expected);
             wire::send(
                 &mut lab.agent,
@@ -1049,7 +1175,11 @@ async fn separate_data_listener_forwards_both_file_directions_on_one_guest_sessi
             .unwrap();
         }
     };
-    tokio::join!(client, guest);
+    timeout(Duration::from_secs(60), async {
+        tokio::join!(client, guest);
+    })
+    .await
+    .unwrap();
     assert_eq!(lab.guest.connects.load(SeqCst), 1);
     lab.stop.send_replace(());
     lab.host.await.unwrap().unwrap();
