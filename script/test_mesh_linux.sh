@@ -581,11 +581,31 @@ command_to 2 'path 1' '^OK path$'
 command_to 2 'gate 2 60000' '^OK gate '
 expect_reconnect "$b" 10.123.42.2 "$a" 10.123.42.1
 
+if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
+  stage "deleted and re-metriced peer routes repair under a closed gate"
+  ip -n "$a" route del 10.123.42.2/32 dev mesh-wg proto 99
+  ip -n "$a" route del 10.123.42.3/32 dev mesh-wg proto 99
+  ip -n "$a" route add 10.123.42.3/32 dev mesh-wg proto 99 metric 47
+  command_to 1 'repair 4' '^OK repair 4$'
+  assert_closed_wire repaired-routes
+  command_to 1 'path 2' '^OK path$'
+  gate_applied 1 60000
+  expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+fi
+
 stage "out-of-band widened native allowed prefix fails read-back"
 rotated_base64=$(printf '%s' "$key_rotated" | xxd -r -p | base64 -w0)
 ip netns exec "$a" wg set mesh-wg peer "$rotated_base64" allowed-ips 10.123.42.0/24
 # Check for leakage caused by a new probe after the live renewal has failed closed.
 assert_drift_fence
+if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
+  stage "widened AllowedIPs repair at the same revision"
+  command_to 1 'repair 4' '^OK repair 4$'
+  assert_closed_wire repaired-allowed-ips
+  command_to 1 'path 2' '^OK path$'
+  gate_applied 1 60000
+  expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+fi
 command_to 1 "apply 5 2 $key_rotated 3 $key_spare" '^OK apply 5$'
 command_to 1 'path 2' '^OK path$'
 gate_applied 1 60000

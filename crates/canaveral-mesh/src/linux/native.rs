@@ -484,11 +484,17 @@ impl LinuxAdapter {
             // revokes session keys. Transit qdiscs retain their old tags.
             let index = self.index()?;
             let peers = self.peers()?;
+            let expected = self.expected.as_ref().ok_or_else(wire::malformed)?;
             self.wg_replace(
                 index,
-                peers
-                    .iter()
-                    .map(|(key, peer)| (key, &peer.addresses, &peer.projects, peer.endpoint)),
+                expected.peers.iter().map(|(key, peer)| {
+                    (
+                        key,
+                        &peer.allowed_addresses,
+                        &peer.project_prefixes,
+                        peers.get(key).and_then(|current| current.endpoint),
+                    )
+                }),
             )?;
         }
         let listeners: Vec<_> = self.relay_sockets.keys().copied().collect();
@@ -574,17 +580,17 @@ impl LinuxAdapter {
     fn reconcile_routes(
         &self,
         index: u32,
-        desired: &BTreeSet<wire::TunnelRoute>,
+        desired: &BTreeSet<wire::KernelRoute>,
     ) -> io::Result<()> {
         let current = overlay_routes(index, &self.overlay_addresses)?;
         let frames: Vec<_> = current
             .difference(desired)
-            .map(|destination| (wire::DEL_ROUTE, 0, wire::route_request(index, *destination)))
+            .map(|route| (wire::DEL_ROUTE, 0, route.delete_request(index)))
             .chain(desired.difference(&current).map(|destination| {
                 (
                     wire::NEW_ROUTE,
                     wire::CREATE_EXCLUSIVE,
-                    wire::route_request(index, *destination),
+                    wire::route_request(index, destination.target),
                 )
             }))
             .collect();
@@ -675,7 +681,7 @@ impl Adapter for LinuxAdapter {
             // cannot be reused until a new committed plan is verified.
             let overlay_only = overlay_routes(index, &self.overlay_addresses)?
                 .into_iter()
-                .filter(|route| matches!(route, wire::TunnelRoute::Host(_)))
+                .filter(|route| matches!(route.target, wire::TunnelRoute::Host(_)))
                 .collect();
             self.reconcile_routes(index, &overlay_only)?;
             self.device = Some((
@@ -733,6 +739,8 @@ impl Adapter for LinuxAdapter {
             ));
         }
         self.close()?;
+        self.gate.verify()?;
+        self.check_transport()?;
         let index = self.index()?;
         self.gate.stamp(None)?;
         self.wg_replace(
@@ -748,6 +756,7 @@ impl Adapter for LinuxAdapter {
             .flat_map(|peer| {
                 wire::TunnelRoute::all(&peer.allowed_addresses, &peer.project_prefixes)
             })
+            .map(wire::KernelRoute::expected)
             .collect();
         self.reconcile_routes(index, &addresses)?;
         self.gate.stamp(Some(enforcement.stamp))?;
@@ -781,10 +790,11 @@ impl Adapter for LinuxAdapter {
             .flat_map(|peer| {
                 wire::TunnelRoute::all(&peer.allowed_addresses, &peer.project_prefixes)
             })
+            .map(wire::KernelRoute::expected)
             .collect();
         if overlay_routes(index, &self.overlay_addresses)? != desired {
             return Err(io::Error::other(
-                "Linux WireGuard host routes differ from allowed addresses",
+                "Linux WireGuard routes differ from allowed prefixes",
             ));
         }
         Ok(Some(Enforcement { stamp, peers }))
@@ -823,12 +833,17 @@ impl Adapter for LinuxAdapter {
                 self.wg(&wire::set_endpoint(index, &peer.public_key, endpoint))?;
             } else {
                 self.close()?;
+                let expected = self
+                    .expected
+                    .as_ref()
+                    .and_then(|expected| expected.peers.get(&peer.public_key))
+                    .ok_or_else(|| invalid("unknown journaled WireGuard peer"))?;
                 self.wg(&wire::remove_peer(index, &peer.public_key))?;
                 self.wg(&wire::set_peer(
                     index,
                     &peer.public_key,
-                    &current.addresses,
-                    &current.projects,
+                    &expected.allowed_addresses,
+                    &expected.project_prefixes,
                     None,
                 ))?;
                 self.flush_local()?;
@@ -1209,12 +1224,12 @@ fn interface_addresses(index: u32) -> io::Result<BTreeMap<IpAddr, u8>> {
 fn overlay_routes(
     index: u32,
     addresses: &BTreeSet<IpAddr>,
-) -> io::Result<BTreeSet<wire::TunnelRoute>> {
+) -> io::Result<BTreeSet<wire::KernelRoute>> {
     let mut routes = BTreeSet::new();
     for data in netlink::route()?.request(wire::GET_ROUTE, wire::DUMP, &[0; 12])? {
         if let Some(address) = wire::overlay_route(&data, index, addresses)? {
             if !routes.insert(address) {
-                return Err(invalid("duplicate Linux WireGuard host route"));
+                return Err(invalid("duplicate Linux WireGuard route"));
             }
         }
     }

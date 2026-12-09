@@ -243,6 +243,100 @@ fn plan_binding_replay_and_deadline_keep_the_gate_closed() {
     assert!(machine.packet(peer, [31; 32], 9));
 }
 
+/// Runs `run` under a JSON subscriber and returns the level and condition of
+/// each event that names one.
+fn conditions<T>(run: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
+    #[derive(Clone, Default)]
+    struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    let value = tracing::subscriber::with_default(subscriber, run);
+    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let events = text
+        .lines()
+        .filter_map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).ok()?;
+            Some((
+                event["level"].as_str()?.to_owned(),
+                event["fields"]["condition"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    (value, events)
+}
+
+#[test]
+fn repaired_mesh_waits_for_a_fresh_grant_at_the_same_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let peer = Uuid::from_u128(3);
+    let first = plan(local, 10, machine.running.challenge());
+    machine.receive(first.clone()).unwrap();
+    assert!(machine.packet(peer, [31; 32], 9));
+
+    machine.data.drift_routes();
+    machine.data.inject(Fault::Reject);
+    let (changed, events) = conditions(|| machine.running.reconcile());
+    assert!(changed);
+    assert_eq!(
+        events,
+        [
+            ("WARN", "mesh_enforcement_diverged"),
+            ("WARN", "mesh_enforcement_repair_failed")
+        ]
+        .map(|(level, condition)| (level.to_owned(), condition.to_owned()))
+    );
+    assert_eq!(machine.running.mesh.enforced(), None);
+    assert_eq!(machine.running.deadline, None);
+    let before_repair = plan(local, 10, machine.running.challenge());
+    assert!(machine.receive(before_repair.clone()).is_err());
+    assert!(!machine.packet(peer, [31; 32], 9));
+
+    let in_flight = plan(local, 10, machine.running.challenge());
+    let (changed, events) = conditions(|| machine.running.reconcile());
+    assert!(changed);
+    // The divergence was reported once, when found.
+    assert_eq!(
+        events,
+        [("WARN".to_owned(), "mesh_enforcement_repaired".to_owned())]
+    );
+    let (changed, events) = conditions(|| machine.running.reconcile());
+    assert!(!changed && events.is_empty());
+    assert_eq!(machine.running.mesh.enforced().unwrap().revision, 10);
+    assert_eq!(machine.running.deadline, None);
+    assert!(!machine.packet(peer, [31; 32], 9));
+    assert!(machine.receive(in_flight).is_err());
+    assert!(machine.receive(before_repair).is_err());
+    assert!(machine.receive(first).is_err());
+    assert_eq!(machine.running.floor, Some(10));
+    assert_eq!(machine.running.applied, Some(10));
+
+    time.set(Duration::from_secs(8));
+    let fresh = plan(local, 10, machine.running.challenge());
+    assert_eq!(machine.receive(fresh).unwrap().revision, 10);
+    assert_eq!(machine.running.deadline, Some(time.get() + GRANT_DURATION));
+    assert!(machine.packet(peer, [31; 32], 9));
+}
+
 #[test]
 fn journal_cuts_require_a_new_revision_before_reopening() {
     for cut in [

@@ -56,6 +56,7 @@ struct State {
     fault: Option<Fault>,
     last_relay: Option<RelayedPacket>,
     bad_readback: bool,
+    route_drift: bool,
 }
 
 pub struct MemoryAdapter<C> {
@@ -90,6 +91,16 @@ impl<C: ContinuousClock + Clone> MemoryHandle<C> {
 
     pub fn snapshot(&self) -> Option<Enforcement> {
         self.state.borrow().native.clone()
+    }
+
+    pub fn edit_native(&self, edit: impl FnOnce(&mut Enforcement)) {
+        if let Some(native) = &mut self.state.borrow_mut().native {
+            edit(native);
+        }
+    }
+
+    pub fn drift_routes(&self) {
+        self.state.borrow_mut().route_drift = true;
     }
 
     pub fn reconnect(&self) -> MemoryAdapter<C> {
@@ -237,6 +248,9 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
 
     fn read_back(&self) -> io::Result<Option<Enforcement>> {
         let state = self.handle.state.borrow();
+        if state.route_drift {
+            return Err(io::Error::other("simulated route drift"));
+        }
         let mut native = state.native.clone();
         if state.bad_readback {
             if let Some(native) = &mut native {
@@ -375,6 +389,7 @@ impl<C> MemoryAdapter<C> {
         state.paths.clear();
         state.stats.clear();
         state.bad_readback = bad_readback;
+        state.route_drift = false;
         Ok(())
     }
 }

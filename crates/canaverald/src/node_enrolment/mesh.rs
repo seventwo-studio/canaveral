@@ -495,6 +495,7 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
         }
         self.observed_revision = Some(plan.revision);
         let stamp = self.mesh.enforced().ok_or_else(unavailable)?;
+        self.deadline = None;
         self.mesh
             .set_gate(Some(Gate {
                 epoch: plan.epoch,
@@ -505,6 +506,34 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
             .map_err(|_| unavailable())?;
         self.deadline = Some(deadline);
         Ok(stamp)
+    }
+
+    fn reconcile(&mut self) -> bool {
+        let result = self.mesh.reconcile(|error| {
+            tracing::warn!(
+                condition = "mesh_enforcement_diverged",
+                ?error,
+                "mesh read-back differs from journal"
+            );
+        });
+        if matches!(result, Ok(false)) {
+            return false;
+        }
+        self.deadline = None;
+        self.challenge = None;
+        match result {
+            Ok(_) => tracing::warn!(
+                condition = "mesh_enforcement_repaired",
+                "mesh projection restored and verified, awaiting fresh admission"
+            ),
+            // The gate stays closed; the next check retries the repair.
+            Err(error) => tracing::warn!(
+                condition = "mesh_enforcement_repair_failed",
+                ?error,
+                "mesh projection repair failed, admission stays closed"
+            ),
+        }
+        true
     }
 
     fn close(&mut self) -> Result<(), Failure> {

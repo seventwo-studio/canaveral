@@ -142,7 +142,7 @@ impl Worker {
 mod native {
     use super::*;
     use canaveral_mesh::{
-        linux::{LinuxAdapter, LinuxClock, LinuxConfig},
+        linux::{LinuxAdapter, LinuxClock, LinuxConfig, RouteChanges},
         FileRevisionStore, InterfaceConfig, Path as MeshPath, PathEvidence, DIRECT_FRESHNESS,
     };
     use std::{
@@ -153,6 +153,7 @@ mod native {
     use tokio::net::{UdpSocket, UnixListener};
 
     const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+    const ROUTE_HINT_INTERVAL: Duration = Duration::from_millis(500);
 
     fn io_error(stage: &'static str, error: io::Error) -> Failure {
         tracing::warn!(stage, %error, "mesh worker error");
@@ -310,6 +311,11 @@ mod native {
     ) -> Result<(), Failure> {
         let mut poll = tokio::time::interval(PROBE_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Route notifications prompt a check at most once per
+        // ROUTE_HINT_INTERVAL; one that arrives sooner is deferred to the end
+        // of that interval, never dropped.
+        let mut last_audit: Option<tokio::time::Instant> = None;
+        let mut deferred: Option<tokio::time::Instant> = None;
         let mut datagram = [0; 18];
         loop {
             // Read a frame to completion in a single future. Admission expiry
@@ -322,10 +328,48 @@ mod native {
                         call = &mut next => break call?,
                         result = paths.socket.recv_from(&mut datagram) => {
                             if let Ok((17, source)) = result {
-                                paths.reply(running, source, &datagram[..17])?;
+                                if let Err(error) = paths.reply(running, source, &datagram[..17]) {
+                                    if !paths.reconcile(running) {
+                                        return Err(error);
+                                    }
+                                }
                             }
                         }
-                        _ = poll.tick() => paths.poll(running)?,
+                        hint = route_hint(paths.routes.as_ref()) => match hint {
+                            Ok(true) => {
+                                let now = tokio::time::Instant::now();
+                                match last_audit.map(|last| last + ROUTE_HINT_INTERVAL) {
+                                    Some(next) if now < next => deferred = Some(next),
+                                    _ => {
+                                        last_audit = Some(now);
+                                        deferred = None;
+                                        paths.reconcile(running);
+                                    }
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                // Checks continue on the periodic tick.
+                                tracing::warn!(
+                                    condition = "mesh_route_notifications_unavailable",
+                                    %error,
+                                    "mesh route notifications stopped; checking every {} s",
+                                    PROBE_INTERVAL.as_secs()
+                                );
+                                paths.routes = None;
+                            }
+                        },
+                        () = audit_at(deferred) => {
+                            last_audit = Some(tokio::time::Instant::now());
+                            deferred = None;
+                            paths.reconcile(running);
+                        }
+                        _ = poll.tick() => {
+                            last_audit = Some(tokio::time::Instant::now());
+                            deferred = None;
+                            paths.reconcile(running);
+                            paths.poll(running)?;
+                        }
                     }
                 }
             };
@@ -358,7 +402,23 @@ mod native {
                 }
                 Call::Status => paths.status(running).into(),
             };
-            write_frame(stream, &response, REPLY_BYTES).await?;
+            tokio::time::timeout(PROBE_INTERVAL, write_frame(stream, &response, REPLY_BYTES))
+                .await
+                .map_err(|_| unavailable())??;
+        }
+    }
+
+    async fn audit_at(at: Option<tokio::time::Instant>) {
+        match at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn route_hint(routes: Option<&RouteChanges>) -> io::Result<bool> {
+        match routes {
+            Some(routes) => routes.wait().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -387,6 +447,7 @@ mod native {
     struct Probes {
         socket: UdpSocket,
         awaiting: BTreeMap<Uuid, Probe>,
+        routes: Option<RouteChanges>,
     }
 
     impl Probes {
@@ -402,9 +463,20 @@ mod native {
                 .map_err(|error| io_error("bind UDP probe to overlay address", error))?;
             socket.set_nonblocking(true).map_err(|_| unavailable())?;
             let socket = UdpSocket::from_std(socket.into()).map_err(|_| unavailable())?;
+            let routes = RouteChanges::bind(interface)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        condition = "mesh_route_notifications_unavailable",
+                        %error,
+                        "mesh route notifications unavailable; checking every {} s",
+                        PROBE_INTERVAL.as_secs()
+                    );
+                })
+                .ok();
             Ok(Self {
                 socket,
                 awaiting: BTreeMap::new(),
+                routes,
             })
         }
 
@@ -464,7 +536,22 @@ mod native {
             }
         }
 
+        fn reconcile(&mut self, running: &mut NativeMesh) -> bool {
+            let changed = running.reconcile();
+            if changed {
+                self.awaiting.clear();
+            }
+            changed
+        }
+
         fn poll(&mut self, running: &mut NativeMesh) -> Result<(), Failure> {
+            match self.poll_paths(running) {
+                Err(_) if self.reconcile(running) => Ok(()),
+                result => result,
+            }
+        }
+
+        fn poll_paths(&mut self, running: &mut NativeMesh) -> Result<(), Failure> {
             let now = running.clock.now();
             let Some(stamp) = running.mesh.enforced() else {
                 self.awaiting.clear();

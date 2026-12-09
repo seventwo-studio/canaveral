@@ -345,16 +345,12 @@ fn revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change() {
     }
     {
         let mut journal = FileRevisionStore::open(directory.path()).unwrap();
-        assert_eq!(
-            journal.load().unwrap(),
-            RevisionState {
-                scope: scope(),
-                node: id(1),
-                floor: Some(6),
-                applied: Some(4),
-                rotations: BTreeMap::new(),
-            }
-        );
+        let recorded = journal.load().unwrap();
+        assert_eq!(recorded.scope, scope());
+        assert_eq!(recorded.node, id(1));
+        assert_eq!(recorded.floor, Some(6));
+        assert_eq!(recorded.applied, Some(4));
+        assert!(recorded.rotations.is_empty());
         let (adapter, _) = MemoryAdapter::new(clock.clone());
         let mut mesh =
             Mesh::new(adapter, clock.clone(), || Ok(journal), config(1, scope())).unwrap();
@@ -389,6 +385,120 @@ fn revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change() {
         Mesh::new(adapter, clock, || Ok(journal), config(1, scope())),
         Err(MeshError::WrongScope)
     ));
+}
+
+#[test]
+fn repairs_only_the_confirmed_projection_and_requires_a_fresh_gate() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 1);
+    let remote = peer(2, address(2));
+    let remote_key = remote.identity.public_key;
+    let project =
+        ProjectPrefix::try_from("10.128.0.64".parse::<std::net::Ipv4Addr>().unwrap()).unwrap();
+    let mut desired = plan(1, [remote.clone()]);
+    desired.project_prefixes.insert(id(2), [project].into());
+    let stamp = mesh.apply(desired).unwrap();
+    let expected = wire.snapshot().unwrap();
+    let packet = packet(remote.identity, 1);
+
+    for edit_route in [true, false] {
+        mesh.set_gate(Some(gate(1, 100))).unwrap();
+        let queued = wire.queue_overlay(packet).unwrap();
+        assert!(!mesh
+            .reconcile(|_| panic!("healthy state diverged"))
+            .unwrap());
+        assert!(wire.release_queued(queued));
+        if edit_route {
+            wire.drift_routes();
+        } else {
+            wire.edit_native(|installed| {
+                let peer = installed.peers.get_mut(&remote_key).unwrap();
+                peer.project_prefixes.clear();
+                peer.allowed_addresses.insert(overlay(3));
+                let extra = peer.clone();
+                installed.peers.insert([3; 32], extra);
+            });
+        }
+        let mut alerts = 0;
+        let data = wire.clone();
+        wire.inject(Fault::PartialSuccess(Box::new(move || {
+            assert!(!data.release_overlay(packet));
+        })));
+        assert!(matches!(
+            mesh.reconcile(|_| alerts += 1),
+            Err(MeshError::ReadBackMismatch)
+        ));
+        assert_eq!(mesh.enforced(), None);
+        mesh.set_gate(Some(gate(1, 100))).unwrap();
+        assert!(!wire.release_overlay(packet));
+        assert!(mesh.reconcile(|_| alerts += 1).unwrap());
+        assert_eq!(alerts, 1);
+        assert_eq!(mesh.enforced(), Some(stamp));
+        assert_eq!(wire.snapshot(), Some(expected.clone()));
+        assert!(!wire.release_overlay(packet));
+        // The gate offered while repair was pending admits nothing after it.
+        assert!(matches!(
+            mesh.stage_direct_probe(id(2), address(2)),
+            Err(MeshError::InvalidEvidence)
+        ));
+        mesh.set_gate(Some(gate(1, 100))).unwrap();
+        assert!(wire.release_overlay(packet));
+        assert!(!wire.release_queued(queued));
+    }
+}
+
+#[test]
+fn repair_journal_uncertainty_requires_new_authority() {
+    struct FailingRepairStore(TestStore, Rc<Cell<Option<usize>>>);
+
+    impl RevisionStore for FailingRepairStore {
+        fn load(&mut self) -> io::Result<RevisionState> {
+            self.0.load()
+        }
+
+        fn save(&mut self, state: RevisionState) -> io::Result<()> {
+            self.0.save(state)?;
+            match self.1.get() {
+                Some(1) => {
+                    self.1.set(None);
+                    Err(io::Error::other("uncertain repair journal write"))
+                }
+                Some(remaining) => {
+                    self.1.set(Some(remaining - 1));
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        }
+    }
+
+    for cut in [1, 2] {
+        let clock = Clock::default();
+        let (adapter, wire) = MemoryAdapter::new(clock.clone());
+        let fault = Rc::new(Cell::new(None));
+        let store = FailingRepairStore(
+            TestStore(RevisionState::empty(scope(), id(1))),
+            fault.clone(),
+        );
+        let mut mesh = Mesh::new(adapter, clock, || Ok(store), config(1, scope())).unwrap();
+        let remote = peer(2, address(2));
+        let desired = plan(1, [remote.clone()]);
+        mesh.apply(desired.clone()).unwrap();
+        mesh.set_gate(Some(gate(1, 100))).unwrap();
+        wire.edit_native(|projection| projection.peers.clear());
+        fault.set(Some(cut));
+        assert!(matches!(mesh.reconcile(|_| {}), Err(MeshError::Journal(_))));
+        assert_eq!(wire.snapshot().unwrap().peers.is_empty(), cut == 1);
+        assert!(!mesh
+            .reconcile(|_| panic!("retry after uncertain write"))
+            .unwrap());
+        assert!(matches!(mesh.apply(desired), Err(MeshError::StaleRevision)));
+        mesh.set_gate(Some(gate(1, 100))).unwrap();
+        assert!(!wire.release_overlay(packet(remote.identity, 1)));
+        mesh.apply(plan(2, [remote.clone()])).unwrap();
+        mesh.set_gate(Some(gate(2, 100))).unwrap();
+        assert!(wire.release_overlay(packet(remote.identity, 2)));
+    }
 }
 
 #[test]
