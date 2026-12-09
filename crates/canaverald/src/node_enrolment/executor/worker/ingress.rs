@@ -628,7 +628,14 @@ impl LinuxPlatform {
             millis: admission.millis.min(through),
             ..admission
         };
-        let backends = self.gate(row, live, eligible, local, fresh, deadline)?;
+        let started = std::time::Instant::now();
+        let backends = self.gate(row, live, eligible, local, fresh, deadline);
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            installed = backends.is_ok(),
+            "ingress packet gate installation finished"
+        );
+        let backends = backends?;
         live.gate = Some(InstalledGate {
             backends,
             window: GateWindow {
@@ -645,6 +652,7 @@ impl LinuxPlatform {
         row: Row,
         deadline: network::Deadline,
     ) -> io::Result<()> {
+        let started = std::time::Instant::now();
         state.remember(row)?;
         let row_key = key(row.retirement);
         {
@@ -724,6 +732,10 @@ impl LinuxPlatform {
             self.host.activate_ingress(row)?;
             live.activated = true;
         }
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "ingress attachment preparation finished"
+        );
         Ok(())
     }
 

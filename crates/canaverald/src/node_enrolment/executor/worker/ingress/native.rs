@@ -282,6 +282,40 @@ async fn exchange(
     .unwrap()
 }
 
+async fn wait_for_listener(
+    platform: &LinuxPlatform,
+    projection: &IngressProjection,
+    mut snapshot: impl FnMut() -> Horizon,
+    route: Object,
+    permit: Version,
+) -> (Horizon, PreparedPorts) {
+    let lease = snapshot().lease_deadline_nanos;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let horizon = Horizon {
+                lease_deadline_nanos: lease,
+                ..snapshot()
+            };
+            let prepared = platform.prepare(projection, horizon, &[]).await.unwrap();
+            assert!(
+                prepared.address_in_use.is_empty(),
+                "expected the listener address to be free"
+            );
+            // A successful batch can omit a deferred publication. A returned
+            // listener and its exact backend gate confirm admission together.
+            if !prepared.ports.is_empty() && prepared.gates.contains_key(&(route, permit)) {
+                return (horizon, prepared);
+            }
+            tokio::time::sleep(Duration::from_millis(
+                projection.limits.refresh_interval_millis(),
+            ))
+            .await;
+        }
+    })
+    .await
+    .expect("ingress listener never obtained its local backend gate")
+}
+
 #[tokio::test]
 #[ignore = "requires isolated Linux network namespaces, nftables and conntrack"]
 async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() {
@@ -598,8 +632,8 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         ));
     }
 
-    let current = horizon();
-    let prepared = platform.prepare(&projection, current, &[]).await.unwrap();
+    let (current, prepared) =
+        wait_for_listener(&platform, &projection, horizon, route, local_backend.permit).await;
     drop(prepared);
     assert!(
         veths(&ingress).is_empty(),
@@ -636,8 +670,8 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
 
     // Restore authority briefly so an explicit withdrawal must close a live stream.
     projection.revision += 1;
-    let current = horizon();
-    let prepared = platform.prepare(&projection, current, &[]).await.unwrap();
+    let (current, prepared) =
+        wait_for_listener(&platform, &projection, horizon, route, local_backend.permit).await;
     engine
         .reconcile_prepared(current, projection.clone(), prepared)
         .await
