@@ -864,6 +864,81 @@ container host by the first-node steps; c2 and c3 were unchanged.
   inventory contact failures as `could not authenticate a control node
   with the configured trust bundle`, although nothing was listening.
 
+## Result at 8d4053b0 (single-machine rehearsal)
+
+The same three guests on one Mac ran this result too. It is not
+separate-machine acceptance. A new installation was formed: c1 runs
+control, and c2 and c3 left and joined again from a clean state with the
+8d4053b0 binary. Both hosts run routed project networks behind the mesh
+namespace, with a /26 slice per host in a /20 per project.
+
+- The first placements on the re-joined hosts were refused on both hosts
+  as `host_executor_prepare_unconfirmed`. The container journal recorded
+  `Refused: Ownership`: the organisation's containerd namespace still
+  carried the `canaveral.journal` label of the executor state from before
+  the re-join. Neither the executor log nor control named the reason.
+  After its images were removed and the namespace was deleted, the next
+  placement was Ready. The completed clean-state step is below.
+- A host switched from local to routed after its last project was
+  deleted placed the same project again, Ready in 31 seconds, with its
+  mesh gate open. Project links generated no IPv6 address.
+- Single host: nginx Ready in 33 seconds. Queried every 250 ms for two
+  minutes, project DNS answered 480 of 480 and HTTP returned 200. A
+  busybox client fetched the page and control committed `exit_status 0`.
+  Deletes took 6 to 13 seconds.
+- Two replicas, one on c2 and one on c3, were Ready in 35 seconds. A
+  busybox client on each host resolved both addresses with its own host's
+  replica first, and fetched `HTTP/1.1 200 OK` from the other host's
+  replica. Captures on both hosts show the flow on `cnvwg0` and the
+  WireGuard packets between the two endpoints.
+- A second project's client got SERVFAIL for the first project's name and
+  `Network unreachable` for its addresses: its task network routes only
+  its own project's /20. A capture in the mesh namespace showed no frame
+  towards the other project. From a project task, the host and peer
+  addresses, mesh endpoints and control ports were unreachable; SYNs to
+  the project gateway's TCP 22 and to another host's project resolver got
+  no reply. Only port 53 on the task's own gateway answered.
+- Scaling from two replicas to one: the other host's client stopped
+  receiving the removed replica's address 0.58 seconds after the edit,
+  and the removed replica's own host 0.12 seconds after it.
+- Stopping c3's supervisor: c2's client stopped receiving c3's address
+  5.4 seconds later. c3's own workloads got no DNS answers until the
+  supervisor started again, because the supervisor serves the project
+  resolver. When it started 90 seconds later, it contained both c3 tasks
+  and control placed them again; c3's address returned to c2's answers
+  35 seconds after the restart.
+- Deleting a project's only workload on a host removed that host's
+  slice: its bridge, route, nftables tables and conntrack entries within
+  7 seconds, and the peer's route and `AllowedIPs` entry by the time the
+  delete finished. Two unreplied UDP entries on the peer expired on their
+  normal timeout instead of being flushed.
+- Closing a host's gate by deleting one mesh route: the worker logged
+  `mesh_enforcement_diverged`, repaired the route and logged
+  `mesh_enforcement_repaired`. Remote answers stopped 0.32 seconds after
+  the deletion and returned 2.1 seconds after it. Stopping the mesh
+  worker with SIGSTOP ended remote answers in 1.8 seconds; 10 seconds
+  later the member logged `mesh_unavailable` and the resolver returned
+  SERVFAIL for local names too, until the worker continued.
+- `systemctl restart systemd-networkd` on c2 removed both peer routes
+  with or without the `networkd.conf.d` drop-in from the README. networkd
+  drops and re-adds the DHCP address on start, and the kernel deletes
+  every route through that subnet. No condition was logged, the gate
+  stayed open with unverified paths, and cross-host traffic stayed down
+  until the routes were added by hand. `provision_mesh_linux.sh prepare`
+  refused to check the topology (`namespace contains an unowned
+  interface`) because the routed project bridges live in the mesh
+  namespace. With `KeepConfiguration=dhcp` in a drop-in for the uplink's
+  `.network` file as well as the README drop-in, the restart interrupted
+  nothing; either setting alone did not.
+
+To leave and join again from a clean state, stop the host's units, then
+remove its containerd tasks and containers, the images of the
+organisation's namespace and the namespace itself, before the new
+executor starts. Add both networkd drop-ins on every host.
+`project-probe.sh` uses the first task listening on 8080 in the
+organisation's namespace, so run it while only the project under test
+has such a task.
+
 Remove the client and server through Canaveral after verification. Check
 that the task, namespace, veth, rules and DNS answer are gone before
 releasing the guest runtime and stopping the guests. Retain the guests
