@@ -248,7 +248,11 @@ including cleanup holds.
 
 Use a disjoint configured local range. The executor rejects an overlapping
 range, underlay, overlay address or unexpected host route with
-`host_executor_project_network_range_conflict`. The mesh namespace must
+`host_executor_project_network_range_conflict`. Route ownership is read with
+`ip -N` (numeric protocol and type, iproute2 from 2019 onwards; Ubuntu 24.04
+and Debian 12 ship 6.1), because the names in `/etc/iproute2` are host
+aliases: Ubuntu names the mesh route protocol 99 `openr`. An `ip` without
+`-N` fails the read, and a route reported by name is never treated as owned. The mesh namespace must
 use the Linux layout in [the mesh contract](mesh.md#linux-adapter). Follow the
 [host preparation commands](../../crates/canaverald/README.md#provision-a-routed-namespace-on-each-linux-host)
 to create the namespace and set its IPv4 forwarding and bridge netfilter settings.

@@ -5280,7 +5280,7 @@ coverage:
           - canaveral_mesh::linux::wire::tests::project_route_accepts_only_the_owned_bridge_gateway_and_wire_prefix
       - job: core/project-network
         tests:
-          - canaveral_network::range::routed_pool_accepts_owned_prefixes_and_rejects_foreign_routes_and_addresses
+          - canaveral_network::range::tests::routed_pool_accepts_owned_prefixes_and_rejects_foreign_routes_and_addresses
 
   - capabilities:
       - network-command:Ensure
@@ -5502,9 +5502,16 @@ coverage:
       - feature:project-network-local-range-disjointness
     checks:
       - job: core/project-network
-        tests: [canaveral_network::range::rejects_denied_addresses_routes_and_uplink_subnets]
+        tests: [canaveral_network::range::tests::rejects_denied_addresses_routes_and_uplink_subnets]
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]
+  - capabilities:
+      - feature:project-network-numeric-route-read-back
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::range::tests::route_ownership_reads_numbers_and_never_trusts_host_aliases]
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
   - capabilities:
       - feature:project-network-refuses-invalid-identity-and-authority
     checks:

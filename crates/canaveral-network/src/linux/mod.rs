@@ -1208,7 +1208,7 @@ impl Engine for Linux {
                 }
             }
         }
-        let routes = self.ip(&["-j", "-4", "route", "show", "table", "all"])?;
+        let routes = self.ip(&crate::range::ROUTE_LIST)?;
         crate::range::check(
             Range {
                 base: first.subnet.base,
@@ -1243,7 +1243,7 @@ impl Engine for Linux {
                 known.insert(names.bridge, inventory.subnet);
             }
         }
-        let routes = self.ip(&["-j", "-4", "route", "show", "table", "all"])?;
+        let routes = self.ip(&crate::range::ROUTE_LIST)?;
         let addresses = self.ip(&["-j", "-4", "addr", "show"])?;
         crate::range::check(range, &self.config.denied, &known, &routes, &addresses)
     }
@@ -1273,10 +1273,7 @@ impl Engine for Linux {
             "",
             &[],
             &BTreeMap::new(),
-            &self
-                .config
-                .ip
-                .run(&["-j", "-4", "route", "show", "table", "all"], None)?,
+            &self.config.ip.run(&crate::range::ROUTE_LIST, None)?,
             &self.config.ip.run(&["-j", "-4", "addr", "show"], None)?,
         )?;
         crate::range::check_project_pool(
@@ -1284,7 +1281,7 @@ impl Engine for Linux {
             &routed.interface,
             &self.config.denied,
             &known,
-            &self.ip(&["-j", "-4", "route", "show", "table", "all"])?,
+            &self.ip(&crate::range::ROUTE_LIST)?,
             &self.ip(&["-j", "-4", "addr", "show"])?,
         )?;
         routed.install_guard(self)
