@@ -426,6 +426,7 @@ async fn ingress_tcp_retains_a_flow_on_an_unvisited_gate_without_extending_it() 
     let prepared = |ports| PreparedPorts {
         ports,
         gates: [((route, 1), gate)].into(),
+        address_in_use: BTreeSet::new(),
     };
     engine
         .reconcile_prepared(
@@ -460,4 +461,50 @@ async fn ingress_tcp_retains_a_flow_on_an_unvisited_gate_without_extending_it() 
     assert_eq!(&buffer, b"held");
     clock.time.store(gate.flow_until, Ordering::Relaxed);
     closed_stream(&mut client).await;
+}
+
+#[test]
+fn public_ingress_bind_refuses_wildcard_loopback_and_mapped_loopback() {
+    for address in [
+        "0.0.0.0:0",
+        "[::]:0",
+        "127.0.0.1:0",
+        "[::1]:0",
+        "[::ffff:127.0.0.1]:0",
+    ] {
+        assert_eq!(
+            bind_public(address.parse().unwrap()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+}
+
+#[tokio::test]
+async fn ingress_tcp_installed_listener_recovers_from_a_transient_accept_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, route, clock, horizon, mut projection) = fixture(address.port());
+    projection.publications[0].backends[0].port = backend.local_addr().unwrap().port();
+    let engine = Engine::spawn_inner(node, clock, Arc::new(TestConnector), true).unwrap();
+    engine
+        .reconcile(
+            horizon,
+            projection,
+            vec![BoundPort {
+                route,
+                generation: 1,
+                listener,
+            }],
+        )
+        .await
+        .unwrap();
+    let (mut client, mut upstream) = pair(address, &backend).await;
+    upstream.write_all(b"ok").await.unwrap();
+    let mut buffer = [0; 2];
+    tokio::time::timeout(LIMIT, client.read_exact(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer, b"ok");
 }

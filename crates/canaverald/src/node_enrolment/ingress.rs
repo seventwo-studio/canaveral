@@ -1,4 +1,5 @@
 use super::*;
+use canaverald::ingress::{Clock, Platform};
 
 // 512 publications with up to 32 backend permits and explicit addresses.
 pub(super) const REPLY_BYTES: usize = 6 * 1024 * 1024;
@@ -79,6 +80,7 @@ pub(super) async fn exchange(
 }
 
 const WITHDRAWAL_JOURNAL_VERSION: u8 = 1;
+const WITHDRAWAL_ACK_BUDGET: Duration = Duration::from_millis(250);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,9 +125,9 @@ fn load_withdrawals(file: &Path, recipient: SubjectId) -> Result<(Withdrawals, b
 pub(super) async fn drive<F, Fut, P, Probe>(
     directory: &Path,
     recipient: SubjectId,
-    platform: Option<Arc<dyn canaverald::ingress::Platform>>,
-    mut probe: P,
-    mut contact: F,
+    platform: Option<Arc<dyn Platform>>,
+    probe: P,
+    contact: F,
 ) where
     F: FnMut(Request) -> Fut,
     Fut: std::future::Future<Output = Result<Reply, Failure>>,
@@ -135,17 +137,46 @@ pub(super) async fn drive<F, Fut, P, Probe>(
     let Some(platform) = platform else {
         return std::future::pending::<()>().await;
     };
+    drive_platform(
+        directory,
+        recipient,
+        platform,
+        || canaveral_supervisor::BootClock::open().map(|clock| Arc::new(clock) as Arc<dyn Clock>),
+        probe,
+        contact,
+    )
+    .await;
+}
+
+async fn drive_platform<F, Fut, P, Probe>(
+    directory: &Path,
+    recipient: SubjectId,
+    platform: Arc<dyn Platform>,
+    open_clock: impl Fn() -> Option<Arc<dyn Clock>>,
+    mut probe: P,
+    mut contact: F,
+) where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Reply, Failure>>,
+    P: FnMut(Uuid) -> Probe,
+    Probe: std::future::Future<Output = Option<u64>>,
+{
     let mut retry = Duration::from_millis(700);
     loop {
-        if let Err(error) = run(
-            directory,
-            recipient,
-            platform.clone(),
-            &mut probe,
-            &mut contact,
-        )
-        .await
-        {
+        let result = if let Some(clock) = open_clock() {
+            run(
+                directory,
+                recipient,
+                platform.clone(),
+                clock,
+                &mut probe,
+                &mut contact,
+            )
+            .await
+        } else {
+            Err(crypto_error())
+        };
+        if let Err(error) = result {
             tracing::warn!(condition = %error, "ingress reconciliation will retry after closing forwarding");
         }
         tokio::time::sleep(retry).await;
@@ -153,10 +184,48 @@ pub(super) async fn drive<F, Fut, P, Probe>(
     }
 }
 
+async fn flush_withdrawal_acks<F, Fut>(
+    file: &Path,
+    journal: &mut Withdrawals,
+    contact: &mut F,
+) -> Result<(), Failure>
+where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Reply, Failure>>,
+{
+    let ack_until = tokio::time::Instant::now() + WITHDRAWAL_ACK_BUDGET;
+    for _ in 0..8 {
+        let Some(&withdrawal) = journal.pending.first() else {
+            break;
+        };
+        let Ok(result) = tokio::time::timeout_at(
+            ack_until,
+            contact(Request::Withdrawn {
+                nonce: Uuid::new_v4(),
+                withdrawal,
+            }),
+        )
+        .await
+        else {
+            break;
+        };
+        if !matches!(
+            result,
+            Ok(_) | Err(Failure::Api(ErrorCode::IngressClaimStale))
+        ) {
+            break;
+        }
+        journal.pending.remove(0);
+        save(file, journal, true).map_err(|_| journal_error())?;
+    }
+    Ok(())
+}
+
 async fn run<F, Fut, P, Probe>(
     directory: &Path,
     recipient: SubjectId,
-    platform: Arc<dyn canaverald::ingress::Platform>,
+    platform: Arc<dyn Platform>,
+    clock: Arc<dyn Clock>,
     mut probe: P,
     contact: &mut F,
 ) -> Result<(), Failure>
@@ -167,7 +236,6 @@ where
     Probe: std::future::Future<Output = Option<u64>>,
 {
     use canaverald::ingress::{Engine, Horizon, Refusal};
-    let clock = Arc::new(canaveral_supervisor::BootClock::open().ok_or_else(crypto_error)?);
     let engine = Engine::spawn(recipient.actor(), clock.clone(), platform.connector())
         .map_err(|_| local("could not start ingress forwarding reactor"))?;
     let file = directory.join("ingress-withdrawals.json");
@@ -179,25 +247,8 @@ where
     let mut observation_offset = 0;
     loop {
         tokio::time::sleep(cadence).await;
-        for _ in 0..8 {
-            let Some(&withdrawal) = journal.pending.first() else {
-                break;
-            };
-            let result = contact(Request::Withdrawn {
-                nonce: Uuid::new_v4(),
-                withdrawal,
-            })
-            .await;
-            if !matches!(
-                result,
-                Ok(_) | Err(Failure::Api(ErrorCode::IngressClaimStale))
-            ) {
-                break;
-            }
-            journal.pending.remove(0);
-            save(&file, &journal, true).map_err(|_| journal_error())?;
-        }
-        let Some((boot, sent)) = clock.sample_non_decreasing() else {
+        flush_withdrawal_acks(&file, &mut journal, contact).await?;
+        let Some((boot, sent)) = clock.sample() else {
             continue;
         };
         let request = Request::Snapshot {
@@ -240,7 +291,7 @@ where
         if capacity_refused {
             projection.limits.node_connections = 0;
         }
-        let Ok(report) = engine.restrict(boot, sent.0, projection.clone()).await else {
+        let Ok(report) = engine.restrict(boot, sent, projection.clone()).await else {
             continue;
         };
         let bound = report.bound;
@@ -275,7 +326,7 @@ where
             }
             continue;
         }
-        let Some((probe_boot, probe_start)) = clock.sample_non_decreasing() else {
+        let Some((probe_boot, probe_start)) = clock.sample() else {
             continue;
         };
         let Some(remaining) = probe(reply.controller.node_id).await else {
@@ -284,15 +335,14 @@ where
         if probe_boot != boot || remaining < INGRESS_ACTIVATION_MARGIN_SECONDS * 1000 {
             continue;
         }
-        let Some(lease_deadline_nanos) = probe_start
-            .0
-            .checked_add(remaining.saturating_mul(1_000_000))
+        let Some(lease_deadline_nanos) =
+            probe_start.checked_add(remaining.saturating_mul(1_000_000))
         else {
             continue;
         };
         let horizon = Horizon {
             boot,
-            sent_nanos: sent.0,
+            sent_nanos: sent,
             lease_deadline_nanos,
         };
         projection.publications.retain(|publication| {
@@ -305,13 +355,27 @@ where
         let Ok(prepared) = platform.prepare(&projection, horizon, &bound).await else {
             continue;
         };
+        observations.extend(
+            prepared
+                .address_in_use
+                .iter()
+                .take(MAX_INGRESS_OBSERVATIONS)
+                .map(|&(route, generation)| IngressObservation {
+                    listener: IngressRetirement { route, generation },
+                    state: IngressRuntimeState::ListenerAddressInUse,
+                }),
+        );
         let Ok(report) = engine
             .reconcile_prepared(horizon, projection, prepared)
             .await
         else {
             continue;
         };
-        for (listener, reason) in report.refused.into_iter().take(MAX_INGRESS_OBSERVATIONS) {
+        for (listener, reason) in report
+            .refused
+            .into_iter()
+            .take(MAX_INGRESS_OBSERVATIONS - observations.len())
+        {
             let state = match reason {
                 Refusal::ProjectConnectionShareExhausted => {
                     IngressRuntimeState::ProjectConnectionShareExhausted
@@ -320,7 +384,9 @@ where
                     IngressRuntimeState::NodeConnectionLimitExhausted
                 }
             };
-            observations.push(IngressObservation { listener, state });
+            if !observations.iter().any(|entry| entry.listener == listener) {
+                observations.push(IngressObservation { listener, state });
+            }
         }
         let count = report.listening.len();
         if count > 0 {
@@ -341,6 +407,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{future::Future, pin::Pin};
 
     #[test]
     fn ingress_withdrawal_journal_recovers_and_discards_an_older_incarnation() {
@@ -387,6 +454,141 @@ mod tests {
         assert!(present && replaced.pending.is_empty());
         assert_eq!(replaced.recipient, recipient);
         assert!(load_withdrawals(&file, old).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ingress_withdrawal_acks_share_one_refresh_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("withdrawals.json");
+        let recipient = SubjectId {
+            installation_id: Uuid::from_u128(1),
+            node_id: Uuid::from_u128(2),
+            incarnation: 1,
+        };
+        let route = Object {
+            id: Uuid::from_u128(4),
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(5),
+                    project_id: Uuid::from_u128(6),
+                },
+                resource_kind: PermanentKind::Route,
+            },
+        };
+        let pending: Vec<_> = (1..=8)
+            .map(|generation| IngressRetirement { route, generation })
+            .collect();
+        let mut journal = Withdrawals {
+            version: WITHDRAWAL_JOURNAL_VERSION,
+            recipient,
+            pending: pending.clone(),
+        };
+        save(&file, &journal, false).unwrap();
+        let start = tokio::time::Instant::now();
+        flush_withdrawal_acks(&file, &mut journal, &mut |_| async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Err(Failure::Api(ErrorCode::IngressClaimStale))
+        })
+        .await
+        .unwrap();
+        assert_eq!(start.elapsed(), WITHDRAWAL_ACK_BUDGET);
+        assert_eq!(journal.pending, pending[2..]);
+        assert_eq!(
+            load_withdrawals(&file, recipient).unwrap().0.pending,
+            pending[2..]
+        );
+    }
+
+    struct TestClock;
+
+    impl Clock for TestClock {
+        fn sample(&self) -> Option<(Uuid, u64)> {
+            Some((Uuid::from_u128(1), 1))
+        }
+    }
+
+    struct TestPlatform;
+
+    impl canaverald::ingress::Connector for TestPlatform {
+        fn connect<'a>(
+            &'a self,
+            _: &'a IngressPublication,
+            _: IngressBackend,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<tokio::net::TcpStream>> + Send + 'a>>
+        {
+            unreachable!("no ingress routes to dial in this test")
+        }
+    }
+
+    impl canaverald::ingress::Platform for TestPlatform {
+        fn connector(&self) -> Arc<dyn canaverald::ingress::Connector> {
+            Arc::new(Self)
+        }
+
+        fn prepare<'a>(
+            &'a self,
+            _: &'a IngressProjection,
+            _: canaverald::ingress::Horizon,
+            _: &'a [canaverald::ingress::BoundAddress],
+        ) -> Pin<
+            Box<
+                dyn Future<Output = std::io::Result<canaverald::ingress::PreparedPorts>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            unreachable!("the fixture stops at the snapshot request")
+        }
+
+        fn withdrawn(
+            &self,
+            _: IngressRetirement,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+            unreachable!("no ingress routes to withdraw in this test")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ingress_driver_retries_after_a_withdrawal_journal_io_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("ingress-withdrawals.json");
+        std::fs::create_dir(&file).unwrap();
+        let recipient = SubjectId {
+            installation_id: Uuid::from_u128(1),
+            node_id: Uuid::from_u128(2),
+            incarnation: 1,
+        };
+        let (observed, mut contacted) = tokio::sync::mpsc::unbounded_channel();
+        let driving = drive_platform(
+            directory.path(),
+            recipient,
+            Arc::new(TestPlatform),
+            || Some(Arc::new(TestClock)),
+            |_| std::future::ready(None),
+            |request| {
+                assert!(matches!(request, Request::Snapshot { .. }));
+                observed.send(()).unwrap();
+                std::future::ready(Err(Failure::Network))
+            },
+        );
+        let verify = async {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), contacted.recv())
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_dir(&file).unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(6), contacted.recv())
+                    .await
+                    .unwrap(),
+                Some(())
+            );
+        };
+        tokio::select! {
+            _ = driving => panic!("ingress driver exited"),
+            _ = verify => {}
+        }
     }
 
     #[tokio::test]

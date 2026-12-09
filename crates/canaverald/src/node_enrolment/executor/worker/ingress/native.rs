@@ -1,6 +1,7 @@
 use super::*;
 use canaverald::ingress::Engine;
 use serde_json::Value;
+use std::net::TcpListener;
 use std::process::Command as Process;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -91,7 +92,8 @@ fn connect_mesh(local: &network::NetNamespace, remote: &network::NetNamespace) {
             &["link", "set", name, "name", MESH, "addrgenmode", "none"],
         );
         ip(host, &["-4", "addr", "add", address, "dev", MESH]);
-        ip(host, &["link", "set", MESH, "up"]);
+        let mtu = canaveral_mesh::MESH_MTU.to_string();
+        ip(host, &["link", "set", MESH, "mtu", &mtu, "up"]);
         ip(
             host,
             &[
@@ -178,7 +180,7 @@ fn attach(
     subnet: network::Subnet,
     endpoint: Ipv4Addr,
     id: u64,
-) -> network::NetNamespace {
+) -> (network::NetNamespace, network::AttachmentHandle) {
     let guest = network::NetNamespace::ingress().unwrap();
     let attachment = controller
         .execute(
@@ -188,7 +190,21 @@ fn attach(
             &network_floors(),
         )
         .unwrap();
-    assert!(matches!(attachment, network::Outcome::Attached(_, address) if address == endpoint));
+    let network::Outcome::Attached(handle, address) = attachment else {
+        panic!("expected attachment: {attachment:?}");
+    };
+    assert_eq!(address, endpoint);
+    assert_eq!(
+        controller
+            .execute(
+                NonZeroU64::new(id + 100).unwrap(),
+                network::Command::Ready(handle, true),
+                None,
+                &network_floors(),
+            )
+            .unwrap(),
+        network::Outcome::Updated,
+    );
     let data = ip(&guest, &["-j", "link", "show", "type", "veth"]);
     let links: Vec<Value> = serde_json::from_slice(&data).unwrap();
     let peer = links[0]["ifname"].as_str().unwrap();
@@ -206,7 +222,7 @@ fn attach(
             peer,
         ],
     );
-    guest
+    (guest, handle)
 }
 
 fn subnet(base: [u8; 4]) -> network::Subnet {
@@ -239,13 +255,22 @@ fn target(
     }
 }
 
+fn direct(target: Target) -> tokio::net::TcpStream {
+    let socket = std::thread::spawn(move || open_socket(&target))
+        .join()
+        .unwrap()
+        .unwrap();
+    tokio::net::TcpStream::from_std(socket).unwrap()
+}
+
 async fn refused(target: Target) {
     let socket = std::thread::spawn(move || open_socket(&target))
         .join()
         .unwrap();
     let socket = socket.expect("connect probe must create and bind a socket");
     let stream = tokio::net::TcpStream::from_std(socket).unwrap();
-    if let Ok(Ok(())) = tokio::time::timeout(Duration::from_millis(350), stream.writable()).await {
+    if let Ok(ready) = tokio::time::timeout(Duration::from_millis(350), stream.writable()).await {
+        ready.expect("connect probe must poll its socket");
         assert!(
             stream.take_error().unwrap().is_some(),
             "ungranted backend accepted TCP"
@@ -298,62 +323,16 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         .ensure_ingress(foreign, foreign_slice, &floors)
         .unwrap();
 
-    let ingress = Arc::new(network::NetNamespace::ingress().unwrap());
     let source = Ipv4Addr::new(10, 128, 0, 2);
-    let ingress_spec = spec(&local, project, 10);
-    local
-        .attach_ingress(ingress_spec.clone(), source, &ingress, &floors)
-        .unwrap();
-    let data = ip(&first, &["-j", "-6", "route", "show", "scope", "link"]);
-    let routes: Vec<Value> = serde_json::from_slice(&data).unwrap();
-    assert!(
-        routes.is_empty(),
-        "unexpected link-local route in the mesh namespace: {routes:?}"
-    );
-    // The mesh worker's own route check, which closes the gate on any
-    // unicast route around the tunnel, passes with the ingress port.
-    enter(&first, || {
-        canaveral_mesh::linux::check_namespace_routes(MESH, None)
-    })
-    .unwrap();
-    // The private attachment side is IPv4-only as well; only loopback
-    // keeps ::1.
-    let data = ip(&ingress, &["-j", "-6", "addr", "show"]);
-    let addresses: Vec<Value> = serde_json::from_slice(&data).unwrap();
-    assert!(
-        addresses
-            .iter()
-            .filter(|link| link["ifname"] != "lo")
-            .all(|link| link["addr_info"].as_array().is_none_or(Vec::is_empty)),
-        "IPv6 address in the ingress namespace: {addresses:?}"
-    );
-
     let local_address = Ipv4Addr::new(10, 128, 0, 3);
     let sibling_address = Ipv4Addr::new(10, 128, 0, 4);
     let remote_address = Ipv4Addr::new(10, 128, 0, 66);
     let foreign_address = Ipv4Addr::new(10, 128, 16, 2);
-    let local_guest = attach(&mut local, project, first_slice, local_address, 11);
-    let sibling = attach(&mut local, project, first_slice, sibling_address, 12);
-    let remote_guest = attach(&mut remote, project, second_slice, remote_address, 13);
-    let foreign_guest = attach(&mut local, foreign, foreign_slice, foreign_address, 14);
+    let (local_guest, local_handle) = attach(&mut local, project, first_slice, local_address, 11);
+    let (sibling, _) = attach(&mut local, project, first_slice, sibling_address, 12);
+    let (remote_guest, _) = attach(&mut remote, project, second_slice, remote_address, 13);
+    let (foreign_guest, _) = attach(&mut local, foreign, foreign_slice, foreign_address, 14);
     let gateway = first_slice.gateway();
-    let data = ip(&ingress, &["-j", "link", "show", "type", "veth"]);
-    let links: Vec<Value> = serde_json::from_slice(&data).unwrap();
-    let peer = links[0]["ifname"].as_str().unwrap();
-    ip(
-        &ingress,
-        &[
-            "-4",
-            "route",
-            "add",
-            &format!("{foreign_address}/32"),
-            "via",
-            &gateway.to_string(),
-            "dev",
-            peer,
-        ],
-    );
-
     let local_listen = listener(&local_guest, local_address);
     let remote_listen = listener(&remote_guest, remote_address);
     let protected = [
@@ -362,8 +341,12 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         listener(&foreign_guest, foreign_address),
         listener(&first, gateway),
     ];
-    let public = TcpListener::bind("127.0.0.1:0").unwrap();
-    let public_address = public.local_addr().unwrap();
+    run(
+        "/usr/sbin/ip",
+        &["addr", "add", "192.0.2.27/32", "dev", "lo"],
+    );
+    let occupied = bind_public("192.0.2.27:0".parse().unwrap()).unwrap();
+    let public_address = occupied.local_addr().unwrap();
     let node = NodeActor {
         node_id: Uuid::from_u128(1),
         incarnation: 1,
@@ -403,78 +386,39 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         }
     })
     .collect();
-    let endpoint = local
-        .ingress_endpoint(project, ingress_spec.assignment, &floors)
-        .unwrap()
-        .unwrap();
-    let deadlines = endpoint.spec.deadline.unwrap();
-    local
-        .gate_ingress(
-            &endpoint,
-            &ingress,
-            &backends
-                .iter()
-                .map(|backend| SocketAddrV4::new(backend.address, backend.port))
-                .collect(),
-            deadlines,
-            deadlines,
-            &floors,
-        )
-        .unwrap();
-
-    // These probes bypass the userspace target check to exercise the kernel
-    // policy in the private attachment itself. Each target has a live listener.
-    tokio::join!(
-        refused(target(
-            ingress.clone(),
-            source,
-            protected[0].local_addr().unwrap(),
-            backends[0]
-        )),
-        refused(target(
-            ingress.clone(),
-            source,
-            protected[1].local_addr().unwrap(),
-            backends[0]
-        )),
-        refused(target(
-            ingress.clone(),
-            source,
-            protected[2].local_addr().unwrap(),
-            backends[0]
-        )),
-        refused(target(
-            ingress.clone(),
-            source,
-            protected[3].local_addr().unwrap(),
-            backends[0]
-        )),
-    );
     let clock = Arc::new(BootClock::open().unwrap());
-    let (boot, sent) = clock.sample_non_decreasing().unwrap();
-    let horizon = Horizon {
-        boot,
-        sent_nanos: sent.0,
-        lease_deadline_nanos: sent.0 + 15_000_000_000,
+    let horizon = || {
+        let (boot, sent) = clock.sample_non_decreasing().unwrap();
+        Horizon {
+            boot,
+            sent_nanos: sent.0,
+            lease_deadline_nanos: sent.0 + 8_000_000_000,
+        }
     };
-    let dialer = Arc::new(Dialer::open().unwrap());
+    let subject = SubjectId {
+        installation_id: Uuid::from_u128(1),
+        node_id: node.node_id,
+        incarnation: node.incarnation,
+    };
+    let state = tempfile::tempdir().unwrap();
+    let host = Arc::new(FixtureHost {
+        queue: Queue::test_queue(state.path().join("queue"), subject),
+        networks: Mutex::new(Networks {
+            controller: local,
+            floors: floors.clone(),
+        }),
+        remote: Arc::new(threads::Fresh::new(threads::MESH_PREFIX_FRESHNESS)),
+        local: BTreeMap::from([((project, backends[0].permit), local_handle)]),
+    });
+    let platform = LinuxPlatform::open(host.clone()).unwrap();
     let retirement = IngressRetirement {
         route,
         generation: 1,
     };
-    for backend in &backends {
-        dialer.targets.lock().unwrap().insert(
-            (key(retirement), backend.permit),
-            target(
-                ingress.clone(),
-                source,
-                SocketAddr::new(backend.address.into(), backend.port),
-                *backend,
-            ),
-        );
-    }
+    let assignment_id = Uuid::from_u128(10);
     let local_backend = backends[0];
-    let engine = Engine::spawn(node, clock, dialer).unwrap();
+    let remote_backend = backends[1];
+    let engine = Engine::spawn(node, clock.clone(), platform.connector()).unwrap();
     let mut projection = IngressProjection {
         version: INGRESS_PROJECTION_VERSION,
         node,
@@ -489,57 +433,145 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
             generation: 1,
             port: public_address.port(),
             addresses: vec![public_address.ip()],
-            assignment_id: Uuid::from(ingress_spec.assignment),
+            assignment_id,
             source,
             source_slice_generation: 1,
             project_connections: 2,
             backends,
         }],
     };
+    let before = platform
+        .prepare_blocking(&projection, horizon(), &[])
+        .unwrap();
+    assert!(before.ports.is_empty());
+    assert!(before.address_in_use.contains(&key(retirement)));
+    assert!(before.gates.contains_key(&(route, local_backend.permit)));
+    assert!(!before.gates.contains_key(&(route, remote_backend.permit)));
+
+    let ingress = platform.state.lock().unwrap().live[&key(retirement)]
+        .namespace
+        .clone();
+    let links = veths(&ingress);
+    assert_eq!(links.len(), 1);
+    let ingress_port = &links[0];
+    assert!(!ingress_port.1.is_empty());
+    let mesh_port = veths(&first)
+        .into_iter()
+        .find(|port| port.1 == ingress_port.1)
+        .expect("matching ingress port in mesh namespace");
+    assert_ipv4_only(&ingress, &ingress_port.0);
+    assert_ipv4_only(&first, &mesh_port.0);
+    enter(&first, || {
+        canaveral_mesh::linux::check_namespace_routes(MESH, None)
+    })
+    .unwrap();
+
+    ip(
+        &ingress,
+        &[
+            "-4",
+            "route",
+            "add",
+            &format!("{foreign_address}/32"),
+            "via",
+            &gateway.to_string(),
+            "dev",
+            &ingress_port.0,
+        ],
+    );
+    let inbound = listener(&ingress, source);
+    let local_guest = Arc::new(local_guest);
+    // Each denied destination has a live listener. These probes bypass the
+    // dialer's target check and exercise the packet gate in both directions.
+    let probes = protected
+        .iter()
+        .map(|listener| {
+            target(
+                ingress.clone(),
+                source,
+                listener.local_addr().unwrap(),
+                local_backend,
+            )
+        })
+        .chain([target(
+            local_guest.clone(),
+            local_address,
+            inbound.local_addr().unwrap(),
+            local_backend,
+        )]);
+    for probe in probes {
+        refused(probe).await;
+    }
+    drop(inbound);
+
+    let prefix = canaveral_mesh::ProjectPrefix::try_from(second_slice.base).unwrap();
+    let prefixes = BTreeSet::from([(other_node, prefix)]);
+    let _prefix_updates =
+        threads::refreshing(&threads::MESH_PREFIXES, host.remote.clone(), move || {
+            prefixes.clone()
+        })
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while host.remote_prefixes().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    drop(occupied);
+    let current = horizon();
+    let prepared = platform.prepare(&projection, current, &[]).await.unwrap();
+    assert_eq!(prepared.ports.len(), 1);
+    assert!(prepared.address_in_use.is_empty());
+    let gate = prepared.gates[&(route, remote_backend.permit)];
+    assert_eq!(
+        gate.accept_until / 1_000_000,
+        (current.sent_nanos + 3_000_000_000) / 1_000_000
+    );
+    assert_eq!(
+        gate.flow_until / 1_000_000,
+        current.lease_deadline_nanos / 1_000_000
+    );
     engine
-        .reconcile(
-            horizon,
-            projection.clone(),
-            vec![BoundPort {
-                route,
-                generation: 1,
-                listener: public,
-            }],
-        )
+        .reconcile_prepared(current, projection.clone(), prepared)
         .await
         .unwrap();
-    let (mut local_stream, _local_backend) = exchange(public_address, &local_listen).await;
-    let (mut remote_stream, _remote_backend) = exchange(public_address, &remote_listen).await;
+    let (mut local_stream, _local_backend_stream) = exchange(public_address, &local_listen).await;
+    let (mut remote_stream, mut remote_peer) = exchange(public_address, &remote_listen).await;
+    assert!(
+        socket2::SockRef::from(&remote_peer).tcp_mss().unwrap()
+            <= u32::from(canaveral_mesh::MESH_MTU) - 40
+    );
+    copy_response(&mut remote_stream, &mut remote_peer).await;
+
+    let mut kernel_client = direct(target(
+        ingress.clone(),
+        source,
+        local_listen.local_addr().unwrap(),
+        local_backend,
+    ));
+    let (mut kernel_backend, _) = tokio::time::timeout(WAIT, local_listen.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    copy_response(&mut kernel_client, &mut kernel_backend).await;
 
     let replacement = network::NetNamespace::ingress().unwrap();
-    let next = spec(&local, project, 16);
-    assert!(local
-        .attach_ingress(next.clone(), source, &replacement, &floors)
-        .is_err());
-    assert!(!local
-        .cleanup_slice(project, first_slice, Some(source), &floors)
-        .unwrap());
-    projection.revision += 1;
-    projection.publications.clear();
-    projection.withdrawals.push(retirement);
-    let closed = engine.restrict(boot, sent.0, projection).await.unwrap();
-    assert_eq!(closed.closed, [retirement]);
-    for stream in [&mut local_stream, &mut remote_stream] {
-        let read = tokio::time::timeout(WAIT, stream.read(&mut [0]))
-            .await
-            .unwrap();
-        assert!(matches!(read, Ok(0) | Err(_)));
-    }
-    local
-        .gate_ingress(
-            &endpoint,
-            &ingress,
-            &BTreeSet::new(),
-            deadlines,
-            deadlines,
-            &floors,
-        )
-        .unwrap();
+    let next = {
+        let mut networks = host.networks().unwrap();
+        let Networks { controller, floors } = &mut *networks;
+        let next = spec(controller, project, 16);
+        assert!(controller
+            .attach_ingress(next.clone(), source, &replacement, floors)
+            .is_err());
+        assert!(!controller
+            .cleanup_slice(project, first_slice, Some(source), floors)
+            .unwrap());
+        next
+    };
+
+    sleep_until(&clock, gate.accept_until).await;
     refused(target(
         ingress.clone(),
         source,
@@ -547,16 +579,220 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
         local_backend,
     ))
     .await;
-    assert!(local
-        .detach_ingress(
-            project,
-            first_slice,
-            ingress_spec.assignment,
+    copy_response(&mut remote_stream, &mut remote_peer).await;
+
+    copy_response(&mut kernel_client, &mut kernel_backend).await;
+
+    sleep_until(&clock, gate.flow_until).await;
+    kernel_backend.write_all(b"past cutoff").await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(350), kernel_client.read(&mut [0]))
+            .await
+            .is_err()
+    );
+    drop(kernel_backend);
+    drop(kernel_client);
+    for stream in [&mut local_stream, &mut remote_stream] {
+        assert!(matches!(
+            tokio::time::timeout(WAIT, stream.read(&mut [0]))
+                .await
+                .unwrap(),
+            Ok(0) | Err(_)
+        ));
+    }
+
+    let current = horizon();
+    let prepared = platform.prepare(&projection, current, &[]).await.unwrap();
+    drop(prepared);
+    assert!(
+        veths(&ingress).is_empty(),
+        "expired namespace kept a routed port"
+    );
+    let ingress = platform.state.lock().unwrap().live[&key(retirement)]
+        .namespace
+        .clone();
+    let exact = || {
+        target(
+            ingress.clone(),
             source,
-            &floors
+            local_listen.local_addr().unwrap(),
+            local_backend,
         )
-        .unwrap());
-    local
-        .attach_ingress(next, source, &replacement, &floors)
+    };
+    let probe = direct(exact());
+    let (accepted, _) = tokio::time::timeout(WAIT, local_listen.accept())
+        .await
+        .unwrap()
         .unwrap();
+    drop((probe, accepted));
+    let mut empty = projection.clone();
+    empty.publications[0].project_connections = 0;
+    let refused_ports = platform.prepare(&empty, current, &[]).await.unwrap();
+    assert!(refused_ports.gates.is_empty());
+    refused(exact()).await;
+
+    projection.clock += 10;
+    projection.grant_deadline += 10;
+    for backend in &mut projection.publications[0].backends {
+        backend.valid_until += 10;
+    }
+
+    // Restore authority briefly so an explicit withdrawal must close a live stream.
+    projection.revision += 1;
+    let current = horizon();
+    let prepared = platform.prepare(&projection, current, &[]).await.unwrap();
+    engine
+        .reconcile_prepared(current, projection.clone(), prepared)
+        .await
+        .unwrap();
+    let (mut active, _active_peer) = exchange(public_address, &local_listen).await;
+    projection.revision += 1;
+    projection.publications.clear();
+    projection.withdrawals.push(retirement);
+    let (_, sent) = clock.sample_non_decreasing().unwrap();
+    let closed = engine
+        .restrict(current.boot, sent.0, projection.clone())
+        .await
+        .unwrap();
+    assert_eq!(closed.closed, [retirement]);
+    assert!(matches!(
+        tokio::time::timeout(WAIT, active.read(&mut [0]))
+            .await
+            .unwrap(),
+        Ok(0) | Err(_)
+    ));
+
+    // Holding the old namespace open leaves kernel state for the restarted worker to clear.
+    drop(platform);
+    let restarted = LinuxPlatform::open(host.clone()).unwrap();
+    assert_eq!(restarted.state.lock().unwrap().journal.rows.len(), 1);
+    restarted
+        .prepare_blocking(&projection, horizon(), &[])
+        .unwrap();
+    assert!(restarted.state.lock().unwrap().journal.rows.is_empty());
+    assert!(veths(&ingress).is_empty());
+
+    // Keep a second attachment in the journal and fence it before replaying
+    // cleanup. This uses the controller's actual network fence path.
+    let mut fenced = empty;
+    fenced.revision += 1;
+    fenced.publications[0].generation += 1;
+    fenced.publications[0].assignment_id = Uuid::from_u128(17);
+    fenced.publications[0].project_connections = 2;
+    let fenced_row = Row::from(&fenced.publications[0]).unwrap();
+    let prepared = restarted.prepare(&fenced, horizon(), &[]).await.unwrap();
+    assert_eq!(prepared.ports.len(), 1);
+    drop(prepared);
+    {
+        let mut networks = host.networks().unwrap();
+        let Networks { controller, floors } = &mut *networks;
+        assert_eq!(
+            controller
+                .execute(
+                    NonZeroU64::new(200).unwrap(),
+                    network::Command::Fence(project, fenced_row.assignment),
+                    None,
+                    floors,
+                )
+                .unwrap(),
+            network::Outcome::Fenced,
+        );
+        assert!(!controller
+            .cleanup_slice(project, first_slice, Some(source), floors)
+            .unwrap());
+    }
+    restarted.retire_blocking(fenced_row.retirement).unwrap();
+    assert!(restarted.state.lock().unwrap().journal.rows.is_empty());
+
+    let mut networks = host.networks().unwrap();
+    let Networks { controller, floors } = &mut *networks;
+    controller
+        .attach_ingress(next, source, &replacement, floors)
+        .unwrap();
+}
+
+struct FixtureHost {
+    queue: Queue,
+    networks: Mutex<Networks>,
+    remote: routed::Installed,
+    local: LocalBackends,
+}
+
+impl IngressHost for FixtureHost {
+    fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    fn networks(&self) -> io::Result<std::sync::MutexGuard<'_, Networks>> {
+        self.networks.lock().map_err(|_| unavailable())
+    }
+
+    fn installed_prefixes(&self) -> &routed::Installed {
+        &self.remote
+    }
+
+    fn local_backends(&self, _: Instant) -> io::Result<LocalBackends> {
+        Ok(self.local.clone())
+    }
+
+    fn activate_ingress(&self, row: Row) -> io::Result<()> {
+        self.networks()?
+            .controller
+            .routed_boundary(row.subnet)
+            .map_err(network_error)?;
+        Ok(())
+    }
+}
+
+fn veths(namespace: &network::NetNamespace) -> Vec<(String, String)> {
+    let data = ip(namespace, &["-j", "link", "show", "type", "veth"]);
+    serde_json::from_slice::<Vec<Value>>(&data)
+        .unwrap()
+        .into_iter()
+        .map(|link| {
+            (
+                link["ifname"].as_str().unwrap().to_owned(),
+                link["ifalias"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn assert_ipv4_only(namespace: &network::NetNamespace, port: &str) {
+    let addresses: Vec<Value> =
+        serde_json::from_slice(&ip(namespace, &["-j", "-6", "addr", "show", "dev", port])).unwrap();
+    assert_eq!(addresses.len(), 1, "{addresses:?}");
+    assert!(
+        addresses[0]["addr_info"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "{addresses:?}"
+    );
+    let routes: Vec<Value> =
+        serde_json::from_slice(&ip(namespace, &["-j", "-6", "route", "show", "dev", port]))
+            .unwrap();
+    assert!(routes.is_empty(), "{routes:?}");
+}
+
+async fn sleep_until(clock: &BootClock, nanos: u64) {
+    let (_, now) = clock.sample_non_decreasing().unwrap();
+    tokio::time::sleep(
+        Duration::from_nanos(nanos.saturating_sub(now.0)) + Duration::from_millis(30),
+    )
+    .await;
+}
+
+async fn copy_response(client: &mut tokio::net::TcpStream, backend: &mut tokio::net::TcpStream) {
+    let payload: Vec<_> = (0..=u8::MAX).cycle().take(16384).collect();
+    let mut received = vec![0; payload.len()];
+    tokio::time::timeout(WAIT, async {
+        tokio::try_join!(
+            backend.write_all(&payload),
+            client.read_exact(&mut received)
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(received, payload);
 }

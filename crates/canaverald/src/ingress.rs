@@ -72,6 +72,30 @@ pub trait Connector: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>>;
 }
 
+/// Refuse unsafe socket addresses locally even if a projection includes one.
+pub fn bind_public(address: SocketAddr) -> io::Result<std::net::TcpListener> {
+    let ip = address.ip().to_canonical();
+    if ip.is_unspecified() || ip.is_loopback() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(address),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        // A listener must be able to return after a grant lapses while
+        // previously closed connections still have TCP state.
+        socket.set_reuse_address(true)?;
+        socket.bind(&address.into())?;
+        socket.listen(128)?;
+        Ok(socket.into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::net::TcpListener::bind(address)
+}
+
 /// A listener already installed and read back by the packet gate.
 pub struct BoundPort {
     pub route: Object,
@@ -101,6 +125,7 @@ pub trait Platform: Send + Sync + 'static {
 pub struct PreparedPorts {
     pub ports: Vec<BoundPort>,
     pub gates: BTreeMap<(Object, u64), GateWindow>,
+    pub address_in_use: BTreeSet<(Object, u64)>,
 }
 
 /// Local boot-clock cutoffs of a successfully installed packet gate.
@@ -152,13 +177,37 @@ impl Engine {
         clock: Arc<dyn Clock>,
         connector: Arc<dyn Connector>,
     ) -> io::Result<Self> {
+        Self::spawn_inner(
+            node,
+            clock,
+            connector,
+            #[cfg(test)]
+            false,
+        )
+    }
+
+    fn spawn_inner(
+        node: NodeActor,
+        clock: Arc<dyn Clock>,
+        connector: Arc<dyn Connector>,
+        #[cfg(test)] fail_first_accept: bool,
+    ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let (sender, receiver) = mpsc::channel(1);
         let thread = std::thread::Builder::new()
             .name("canaveral-ingress".into())
-            .spawn(move || runtime.block_on(reactor::run(node, clock, connector, receiver)))?;
+            .spawn(move || {
+                runtime.block_on(reactor::run(
+                    node,
+                    clock,
+                    connector,
+                    receiver,
+                    #[cfg(test)]
+                    fail_first_accept,
+                ))
+            })?;
         Ok(Self {
             commands: Some(sender),
             thread: Some(thread),

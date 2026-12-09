@@ -9,6 +9,13 @@ pub(super) fn is_ingress(endpoint: &Endpoint) -> bool {
     endpoint.spec.service.as_str() == ATTACHMENT_SERVICE
 }
 
+impl Subnet {
+    /// Whether a routed project slice and an address share a project prefix.
+    pub fn routed_project_contains(self, address: Ipv4Addr) -> bool {
+        self.routed() && policy::project_prefix(self).contains(address)
+    }
+}
+
 impl NetNamespace {
     /// Keep a private ingress namespace alive with its descriptor. No mount
     /// or process pins it after an executor crash.
@@ -290,7 +297,13 @@ impl ProjectNetworks<Linux> {
                 .is_none_or(|held| held.clock != deadline.clock || held.millis < deadline.millis)
             || destinations.iter().any(|destination| {
                 destination.port() == 0
-                    || u32::from(*destination.ip()) >> 12 != u32::from(endpoint.address) >> 12
+                    || !self
+                        .state
+                        .projects
+                        .get(&network.project)
+                        .is_some_and(|project| {
+                            project.subnet.routed_project_contains(*destination.ip())
+                        })
                     || *destination.ip() == endpoint.address
             })
         {
@@ -306,7 +319,7 @@ impl ProjectNetworks<Linux> {
         {
             return Err(Error::Engine);
         }
-        let peer = format!("vp{}", &port.name[2..]);
+        let peer = peer_name(&port);
         let links: Vec<Link> = serde_json::from_slice(
             &self
                 .engine

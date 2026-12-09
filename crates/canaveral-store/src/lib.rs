@@ -593,6 +593,23 @@ impl SqliteStore {
 }
 
 impl SqliteStore {
+    pub async fn ingress_fence_maintenance_issue(&self) -> StorageResult<Option<u64>> {
+        self.database
+            .snapshot(|rows| {
+                match canaveral_domain::Reader::get(
+                    rows,
+                    &canaveral_domain::RecordKey::IngressFenceMaintenanceIssue,
+                )? {
+                    None => Ok(None),
+                    Some(canaveral_domain::Record::ExecutionRevision(position)) => {
+                        Ok(Some(position))
+                    }
+                    _ => Err(StoreError::Corrupt),
+                }
+            })
+            .await
+    }
+
     pub async fn ingress_limits(&self) -> StorageResult<canaveral_domain::IngressLimits> {
         self.database
             .snapshot(|rows| canaveral_domain::ingress_limits(rows))

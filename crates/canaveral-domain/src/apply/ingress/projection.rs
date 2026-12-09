@@ -351,6 +351,9 @@ pub(super) fn observed_reason(
         match observation.state {
             IngressRuntimeState::Listening => available = true,
             IngressRuntimeState::NoReadyReplica => no_ready = true,
+            IngressRuntimeState::ListenerAddressInUse => {
+                return Ok(Some(IngressReason::ListenerAddressInUse))
+            }
             IngressRuntimeState::DescriptorLimitInsufficient => {
                 return Ok(Some(IngressReason::DescriptorLimitInsufficient))
             }

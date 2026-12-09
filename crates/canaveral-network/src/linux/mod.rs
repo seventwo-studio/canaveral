@@ -263,6 +263,10 @@ fn creation_mac(hash: &str) -> String {
     )
 }
 
+fn peer_name(port: &Port) -> String {
+    format!("vp{}", &port.name[2..])
+}
+
 fn port_creation_mac(endpoint: &Endpoint) -> String {
     creation_mac(&format!(
         "{:x}",
@@ -703,7 +707,7 @@ impl Linux {
         self.admit(&endpoint.spec, target)
             .map_err(|_| Error::Engine)?;
         let port = names.port(endpoint);
-        let peer = format!("vp{}", &port.name[2..]);
+        let peer = peer_name(&port);
         let links = self.links()?;
         if links
             .iter()
@@ -867,7 +871,7 @@ impl Linux {
             }
             self.ip(&["link", "delete", "dev", &port.name])?;
         }
-        let peer = format!("vp{}", &port.name[2..]);
+        let peer = peer_name(&port);
         if self.links()?.iter().any(|link| {
             link.ifname == port.name
                 || link.ifname == peer
@@ -909,7 +913,7 @@ impl Linux {
                     PortReadBack::AllowAbsent => false,
                     PortReadBack::Require(handle) => endpoint.handle == handle,
                 };
-                let peer = format!("vp{}", &port.name[2..]);
+                let peer = peer_name(&port);
                 if required || links.iter().any(|link| link.ifname == peer) {
                     return Ok(false);
                 }

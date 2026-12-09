@@ -19,6 +19,8 @@ struct Working {
     restricted_revision: u64,
     control_progress: Option<(u64, u64)>,
     accepted: mpsc::Sender<(ListenerKey, TcpStream)>,
+    #[cfg(test)]
+    fail_first_accept: bool,
 }
 
 pub(super) async fn run(
@@ -26,6 +28,7 @@ pub(super) async fn run(
     clock: Arc<dyn Clock>,
     connector: Arc<dyn Connector>,
     mut updates: mpsc::Receiver<Update>,
+    #[cfg(test)] fail_first_accept: bool,
 ) {
     let (policy, _) = watch::channel(None);
     let (accepted, mut accepts) = mpsc::channel(ACCEPT_QUEUE);
@@ -42,6 +45,8 @@ pub(super) async fn run(
         restricted_revision: 0,
         control_progress: None,
         accepted,
+        #[cfg(test)]
+        fail_first_accept,
     };
     let mut sweep = tokio::time::interval(WATCH_INTERVAL);
     loop {
@@ -162,9 +167,23 @@ impl Working {
         self.prune(&policy, accepts).await;
         for (key, listener) in new_ports {
             let accepted = self.accepted.clone();
+            #[cfg(test)]
+            let mut fail = self.fail_first_accept;
             let task = tokio::spawn(async move {
                 loop {
-                    let (stream, _) = accept_with_backoff(|| listener.accept()).await;
+                    let (stream, _) = accept_with_backoff(|| {
+                        let listener = &listener;
+                        #[cfg(test)]
+                        let inject = std::mem::take(&mut fail);
+                        async move {
+                            #[cfg(test)]
+                            if inject {
+                                return Err(io::Error::from_raw_os_error(libc::EMFILE));
+                            }
+                            listener.accept().await
+                        }
+                    })
+                    .await;
                     if accepted.try_send((key, stream)).is_err() {
                         tokio::task::yield_now().await;
                     }

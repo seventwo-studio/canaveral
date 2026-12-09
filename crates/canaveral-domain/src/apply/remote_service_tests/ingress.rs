@@ -140,55 +140,16 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
             ),
         ),
     ));
-    let address = "192.0.2.1".parse().unwrap();
-    let mut attachments = Vec::new();
-    for (index, node) in [HOST, SECOND].into_iter().enumerate() {
-        let assignment_id = id(10_810 + index as u128);
-        let mut plan = Plan::new(Applied::Empty);
-        let (source, slice_generation) =
-            project_network::reserve(&mut plan, &tx, project, node, assignment_id)
-                .unwrap_or_else(|_| panic!("reserve ingress source"));
-        for (key, value) in plan.writes {
-            tx.put(key, value).unwrap();
-        }
+    let address = "192.0.2.11".parse().unwrap();
+    let second_address = "192.0.2.12".parse().unwrap();
+    for node in [HOST, SECOND] {
+        assert!(projected(&mut tx, node, Vec::new()).publications.is_empty());
         tx.put(
             RecordKey::IngressAddresses(node),
-            Record::IngressAddresses(vec![address]),
+            Record::IngressAddresses(vec![address, second_address]),
         )
         .unwrap();
-        tx.put(
-            RecordKey::IngressNode(node),
-            Record::IngressRoutes(vec![route]),
-        )
-        .unwrap();
-        attachments.push(IngressAttachment {
-            node,
-            addresses: vec![address],
-            assignment_id,
-            address: source,
-            slice_generation,
-            grant_deadline: None,
-            withdrawal_requested: false,
-            withdrawn: false,
-        });
     }
-    tx.put(
-        RecordKey::IngressClaim(route),
-        Record::IngressClaim(Box::new(IngressClaim {
-            route,
-            route_generation: 1,
-            generation: 1,
-            port: 9000,
-            withdrawal_reason: None,
-            attachments,
-        })),
-    )
-    .unwrap();
-    tx.put(
-        RecordKey::IngressProject(project),
-        Record::IngressRoutes(vec![route]),
-    )
-    .unwrap();
     tx.put(
         RecordKey::IngressDelegation(project),
         Record::IngressDelegation(vec![IngressPortRange {
@@ -197,6 +158,77 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
         }]),
     )
     .unwrap();
+    let members = Collection::ProjectMembers { project };
+    let View::Page(members_view) = read_as(
+        &tx,
+        owner,
+        QueryKind::List {
+            collection: members,
+            after: None,
+            limit: 1,
+        },
+    )
+    .unwrap() else {
+        panic!("expected project membership");
+    };
+    let Resource::ProjectMember(member) = &members_view.items[0] else {
+        panic!("expected project owner");
+    };
+    assert_eq!(
+        at_committed_clock(
+            &mut tx,
+            command(
+                owner,
+                31,
+                None,
+                Mutation::SetIngressPermission {
+                    member: obj(members, member.id),
+                    allowed: true,
+                }
+            )
+        ),
+        Applied::Empty,
+    );
+    let result = at_committed_clock(
+        &mut tx,
+        command(
+            owner,
+            32,
+            None,
+            Mutation::PublishIngress {
+                route,
+                route_generation: 1,
+                binds: vec![
+                    IngressBind {
+                        node_id: SECOND.node_id,
+                        addresses: vec![second_address],
+                    },
+                    IngressBind {
+                        node_id: HOST.node_id,
+                        addresses: vec![second_address, address],
+                    },
+                ],
+            },
+        ),
+    );
+    let Applied::IngressStatus(status) = result else {
+        panic!("expected publication: {result:?}");
+    };
+    let generation = status.claim_generation.unwrap();
+    let Some(Record::IngressClaim(claim)) = tx.get(&RecordKey::IngressClaim(route)).unwrap() else {
+        panic!("expected persisted publication");
+    };
+    assert_eq!(
+        claim
+            .attachments
+            .iter()
+            .map(|attachment| (attachment.node, attachment.addresses.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (HOST, [address, second_address].as_slice()),
+            (SECOND, [second_address].as_slice())
+        ]
+    );
     assert_eq!(
         at_committed_clock(
             &mut tx,
@@ -264,10 +296,7 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
         &mut tx,
         HOST,
         vec![IngressObservation {
-            listener: IngressRetirement {
-                route,
-                generation: 1,
-            },
+            listener: IngressRetirement { route, generation },
             state: IngressRuntimeState::ProjectConnectionShareExhausted,
         }],
     );
@@ -275,6 +304,18 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
     assert_eq!(
         shown(&tx, owner, service).ingress_routes[0].reason,
         IngressReason::ProjectConnectionShareExhausted
+    );
+    projected(
+        &mut tx,
+        HOST,
+        vec![IngressObservation {
+            listener: IngressRetirement { route, generation },
+            state: IngressRuntimeState::ListenerAddressInUse,
+        }],
+    );
+    assert_eq!(
+        shown(&tx, owner, service).ingress_routes[0].reason,
+        IngressReason::ListenerAddressInUse,
     );
     let withdrawn = backends[1];
     let key = fixture_node(&tx, withdrawn.node())
@@ -320,10 +361,7 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
         &mut tx,
         HOST,
         vec![IngressObservation {
-            listener: IngressRetirement {
-                route,
-                generation: 1,
-            },
+            listener: IngressRetirement { route, generation },
             state: IngressRuntimeState::Listening,
         }],
     );

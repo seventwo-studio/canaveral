@@ -833,7 +833,14 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
             }
             Err(Failure::Rejected(ErrorCode::IngressClaimStale)) => {}
             Err(Failure::Store(error)) => return Err(error),
-            Err(Failure::Rejected(_)) => return Err(StoreError::Corrupt),
+            Err(Failure::Rejected(_)) => {
+                // Surface the skipped entry to the clock driver without advancing
+                // this claim's authority or failing later maintenance entries.
+                tx.put(
+                    RecordKey::IngressFenceMaintenanceIssue,
+                    Record::ExecutionRevision(queue.head + 1),
+                )?;
+            }
         }
         tx.put(key, Record::Pruned)?;
         queue.head += 1;
@@ -1096,6 +1103,35 @@ mod tests {
             7,
             clock + 10
         )));
+        let listener = IngressRetirement {
+            route,
+            generation: 7,
+        };
+        tx.put(
+            RecordKey::IngressFenceEntry(0),
+            Record::IngressFenceEntry {
+                listener,
+                node,
+                deadline: clock,
+            },
+        )
+        .unwrap();
+        tx.put(
+            RecordKey::IngressFenceQueue,
+            Record::Maintenance(Maintenance {
+                head: 0,
+                tail: 1,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        maintain(&mut tx, clock).unwrap();
+        assert_eq!(fence_queue(&tx).unwrap().head, 1);
+        assert!(super::claim(&tx, route).unwrap().is_some());
+        assert_eq!(
+            tx.get(&RecordKey::IngressFenceMaintenanceIssue).unwrap(),
+            Some(Record::ExecutionRevision(1)),
+        );
         tx.put(RecordKey::IngressFence(node), Record::ExecutionRevision(7))
             .unwrap();
         assert!(matches_withdrawal_hold(confirm(

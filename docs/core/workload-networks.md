@@ -292,6 +292,13 @@ A confirmed fence stops routing the old slice. The ingress source address
 stays reserved until its grant expires or control receives exact withdrawal
 proof, even when the publication can no longer be served.
 
+Ingress gate rules combine a Linux set timeout with an absolute
+`meta time` cutoff. Set timeouts bound forwarding while the kernel is awake
+and still expire if wall time moves backwards. The wall cutoff covers
+suspend, when jiffies can stop. This combination assumes wall time is
+maintained across suspend. The Rust reactor separately checks Linux
+`CLOCK_BOOTTIME`, which includes suspend, against its grant deadline.
+
 ## Routed Linux hosts
 
 Control allocates a /20 from `10.128.0.0/12` for each active project, up to 256.

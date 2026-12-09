@@ -561,6 +561,7 @@ pub(crate) async fn drive_clock(
     signal: Option<&canaverald::ChangeSignal>,
 ) {
     let mut authority = clock_authority(store, replicated).await;
+    let mut last_ingress_issue = None;
     let mut previous = tokio::time::Instant::now();
     loop {
         tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
@@ -601,6 +602,16 @@ pub(crate) async fn drive_clock(
             }
             ClockAuthority::Replicated(authority) => {
                 let _ = store.propose_leader_command(authority, command).await;
+            }
+        }
+        if let Ok(Some(position)) = store.ingress_fence_maintenance_issue().await {
+            if last_ingress_issue != Some(position) {
+                last_ingress_issue = Some(position);
+                tracing::warn!(
+                    condition = "ingress_fence_release_rejected",
+                    position,
+                    "committed clock skipped an ingress withdrawal without release proof"
+                );
             }
         }
         if let (Some(signal), Ok(Ok(after))) = (signal, store.read(query).await) {

@@ -1,12 +1,12 @@
 use super::*;
 use canaverald::ingress::{
-    same_backend, BoundAddress, BoundPort, Connector, GateWindow, Horizon, Platform, PreparedPorts,
-    MAX_SNAPSHOT_AGE,
+    bind_public, same_backend, BoundAddress, BoundPort, Connector, GateWindow, Horizon, Platform,
+    PreparedPorts, MAX_SNAPSHOT_AGE,
 };
 use rustix::thread::{move_into_link_name_space, LinkNameSpaceType};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{SocketAddr, SocketAddrV4, TcpStream};
 use std::os::fd::AsFd;
 use tokio::sync::{mpsc, oneshot};
 
@@ -49,7 +49,7 @@ pub(super) fn start(host: &Host) -> Result<Option<Task>, Failure> {
             tokio::select! {
                 _ = closed => {},
                 _ = async {
-                    let platform = retry_start(|| LinuxPlatform::open(host.clone())).await;
+                    let platform = retry_start(|| LinuxPlatform::open(Arc::new(host.clone()))).await;
                     crate::node_enrolment::ingress::drive(
                     &host.queue.root,
                     subject,
@@ -253,9 +253,102 @@ impl State {
     }
 }
 
+type LocalBackends = BTreeMap<(network::Network, Version), network::AttachmentHandle>;
+
+trait IngressHost: Send + Sync {
+    fn queue(&self) -> &Queue;
+    fn networks(&self) -> io::Result<std::sync::MutexGuard<'_, Networks>>;
+    fn installed_prefixes(&self) -> &routed::Installed;
+
+    fn remote_prefixes(&self) -> routed::Prefixes {
+        // Discovery and ingress use the same fail-closed freshness signal.
+        self.installed_prefixes()
+            .read(std::time::Instant::now(), |installed| {
+                installed.cloned().unwrap_or_default()
+            })
+    }
+    fn local_backends(&self, observed_at: Instant) -> io::Result<LocalBackends>;
+    fn activate_ingress(&self, row: Row) -> io::Result<()>;
+}
+
+impl IngressHost for Host {
+    fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    fn networks(&self) -> io::Result<std::sync::MutexGuard<'_, Networks>> {
+        Host::networks(self).map_err(|_| unavailable())
+    }
+
+    fn installed_prefixes(&self) -> &routed::Installed {
+        &self.mesh_prefixes
+    }
+
+    fn local_backends(&self, observed_at: Instant) -> io::Result<LocalBackends> {
+        Ok(self
+            .publications()
+            .map_err(|_| unavailable())?
+            .values()
+            .filter(|entry| {
+                !entry.consumer_refused
+                    && entry.local_until.is_some_and(|until| observed_at < until)
+            })
+            .map(|entry| ((entry.network, entry.work.permit.id), entry.handle))
+            .collect())
+    }
+
+    fn activate_ingress(&self, row: Row) -> io::Result<()> {
+        let settings = self.settings.routed_network.as_ref().ok_or_else(invalid)?;
+        let (boot, identity) = self
+            .networks()
+            .map_err(|_| unavailable())?
+            .controller
+            .routed_boundary(row.subnet)
+            .map_err(network_error)?;
+        save(
+            &settings.project_guard,
+            &mesh::ProjectGuard {
+                boot,
+                device: identity.device,
+                inode: identity.inode,
+            },
+            true,
+        )
+        .map_err(|_| unavailable())?;
+        let project = row
+            .retirement
+            .route
+            .collection
+            .project()
+            .ok_or_else(invalid)?;
+        let generation = row.network.generation.get();
+        let (networks, _) = self
+            .network_sync(
+                Some(placement::NetworkChange::Activate {
+                    project,
+                    generation,
+                    range_base: self.settings.range.base,
+                    range_prefix: self.settings.range.prefix,
+                }),
+                None,
+            )
+            .map_err(|_| unavailable())?;
+        if !networks.iter().any(|entry| {
+            entry.project == project
+                && entry.slice.routed
+                && entry.slice.generation == generation
+                && entry.slice.base == row.subnet.base
+                && entry.slice.node == self.queue.subject.actor()
+        }) {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct LinuxPlatform {
-    host: Host,
+    host: Arc<dyn IngressHost>,
     state: Arc<Mutex<State>>,
     dialer: Arc<Dialer>,
 }
@@ -273,9 +366,9 @@ fn network_error(_: network::Error) -> io::Error {
 }
 
 impl LinuxPlatform {
-    fn open(host: Host) -> Result<Self, Failure> {
-        let path = host.queue.root.join("ingress-attachments.json");
-        let recipient = host.queue.subject;
+    fn open(host: Arc<dyn IngressHost>) -> Result<Self, Failure> {
+        let path = host.queue().root.join("ingress-attachments.json");
+        let recipient = host.queue().subject;
         let mut journal = load::<Journal>(&path)?.unwrap_or(Journal {
             recipient,
             rows: Vec::new(),
@@ -313,7 +406,7 @@ impl LinuxPlatform {
         horizon: Horizon,
         already_bound: &[BoundAddress],
     ) -> io::Result<PreparedPorts> {
-        if projection.node != self.host.queue.subject.actor() {
+        if projection.node != self.host.queue().subject.actor() {
             return Err(invalid());
         }
         let (attachment_deadline, gate_deadline) =
@@ -354,31 +447,11 @@ impl LinuxPlatform {
         let count = projection.publications.len();
         let mut ports = Vec::new();
         let mut gates = BTreeMap::new();
+        let mut address_in_use = BTreeSet::new();
         let mut targets = BTreeMap::new();
-        if self.host.settings.routed_network.is_none() {
-            return Err(invalid());
-        }
-        // The prefixes DNS answers from: a refresh that stops goes stale
-        // within MESH_PREFIX_FRESHNESS and then no remote backend is
-        // reachable, so ingress and discovery fail closed together.
-        let remote = self
-            .host
-            .mesh_prefixes
-            .read(std::time::Instant::now(), |installed| {
-                installed.cloned().unwrap_or_default()
-            });
-        let observed_at = self.host.queue.sample().ok_or_else(unavailable)?.1;
-        let local: BTreeMap<_, _> = self
-            .host
-            .publications()
-            .map_err(|_| unavailable())?
-            .values()
-            .filter(|entry| {
-                !entry.consumer_refused
-                    && entry.local_until.is_some_and(|until| observed_at < until)
-            })
-            .map(|entry| ((entry.network, entry.work.permit.id), entry.handle))
-            .collect();
+        let remote = self.host.remote_prefixes();
+        let observed_at = self.host.queue().sample().ok_or_else(unavailable)?.1;
+        let local = self.host.local_backends(observed_at)?;
         // Batch a bounded number of namespace transactions per snapshot. A
         // visit is independent of whether the rest of the batch admits flows.
         let batch = usize::from(projection.limits.node_listeners);
@@ -388,7 +461,7 @@ impl LinuxPlatform {
             let publication = &projection.publications[index];
             let may_update = offset == visited
                 && visited < batch
-                && self.host.queue.sample().is_some_and(|(boot, now)| {
+                && self.host.queue().sample().is_some_and(|(boot, now)| {
                     boot == horizon.boot && now.0 / 1_000_000 + 1_000 < gate_deadline.millis.get()
                 });
             if may_update {
@@ -407,7 +480,7 @@ impl LinuxPlatform {
                     backend.port != 0
                         && subnet.routed()
                         && subnet.usable(backend.address)
-                        && u32::from(backend.address) >> 12 == u32::from(row.source) >> 12
+                        && row.subnet.routed_project_contains(backend.address)
                         && if backend.node == projection.node {
                             subnet == row.subnet
                                 && backend.slice_generation == row.network.generation.get()
@@ -458,7 +531,7 @@ impl LinuxPlatform {
             let Some(installed) = live.gate.as_ref() else {
                 continue;
             };
-            let Some((boot, now)) = self.host.queue.sample() else {
+            let Some((boot, now)) = self.host.queue().sample() else {
                 continue;
             };
             if boot != horizon.boot || publication.project_connections == 0 {
@@ -494,12 +567,18 @@ impl LinuxPlatform {
                 {
                     continue;
                 }
-                if let Ok(listener) = TcpListener::bind(address) {
-                    ports.push(BoundPort {
+                match bind_public(address) {
+                    Ok(listener) => ports.push(BoundPort {
                         route: publication.route,
                         generation: publication.generation,
                         listener,
-                    });
+                    }),
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                        address_in_use.insert(row_key);
+                    }
+                    Err(error) => {
+                        tracing::debug!(kind = ?error.kind(), "ingress listener bind refused")
+                    }
                 }
             }
         }
@@ -507,7 +586,11 @@ impl LinuxPlatform {
             state.next = (state.next + visited.max(1)) % count;
         }
         *self.dialer.targets.lock().map_err(|_| unavailable())? = targets;
-        Ok(PreparedPorts { ports, gates })
+        Ok(PreparedPorts {
+            ports,
+            gates,
+            address_in_use,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -516,7 +599,7 @@ impl LinuxPlatform {
         state: &mut State,
         row: Row,
         eligible: &[IngressBackend],
-        local: &BTreeMap<(network::Network, Version), network::AttachmentHandle>,
+        local: &LocalBackends,
         clock: Timestamp,
         horizon: Horizon,
         attachment: network::Deadline,
@@ -565,20 +648,22 @@ impl LinuxPlatform {
         state.remember(row)?;
         let row_key = key(row.retirement);
         {
-            let mut network = self.host.networks().map_err(|_| unavailable())?;
+            let mut network = self.host.networks()?;
             let Networks { controller, floors } = &mut *network;
             let endpoint = controller
                 .ingress_endpoint(row.network, row.assignment, floors)
                 .map_err(network_error)?;
             let live = state.live.contains_key(&row_key);
+            let now = controller.clock().map_err(network_error)?;
             let reuse = live
                 && endpoint.as_ref().is_some_and(|endpoint| {
                     endpoint.address == row.source
                         && endpoint.state == network::EndpointState::Attached
-                        && endpoint
-                            .spec
-                            .deadline
-                            .is_some_and(|previous| previous.clock == deadline.clock)
+                        && endpoint.spec.deadline.is_some_and(|previous| {
+                            previous.clock == deadline.clock
+                                && previous.clock == now.clock
+                                && previous.millis > now.millis
+                        })
                 });
             if reuse {
                 let endpoint = endpoint.expect("ingress endpoint checked");
@@ -632,63 +717,8 @@ impl LinuxPlatform {
         }
         let live = state.live.get_mut(&row_key).ok_or_else(unavailable)?;
         if !live.activated {
-            self.activate(row)?;
+            self.host.activate_ingress(row)?;
             live.activated = true;
-        }
-        Ok(())
-    }
-
-    fn activate(&self, row: Row) -> io::Result<()> {
-        let settings = self
-            .host
-            .settings
-            .routed_network
-            .as_ref()
-            .ok_or_else(invalid)?;
-        let (boot, identity) = self
-            .host
-            .networks()
-            .map_err(|_| unavailable())?
-            .controller
-            .routed_boundary(row.subnet)
-            .map_err(network_error)?;
-        save(
-            &settings.project_guard,
-            &mesh::ProjectGuard {
-                boot,
-                device: identity.device,
-                inode: identity.inode,
-            },
-            true,
-        )
-        .map_err(|_| unavailable())?;
-        let project = row
-            .retirement
-            .route
-            .collection
-            .project()
-            .ok_or_else(invalid)?;
-        let generation = row.network.generation.get();
-        let (networks, _) = self
-            .host
-            .network_sync(
-                Some(placement::NetworkChange::Activate {
-                    project,
-                    generation,
-                    range_base: self.host.settings.range.base,
-                    range_prefix: self.host.settings.range.prefix,
-                }),
-                None,
-            )
-            .map_err(|_| unavailable())?;
-        if !networks.iter().any(|entry| {
-            entry.project == project
-                && entry.slice.routed
-                && entry.slice.generation == generation
-                && entry.slice.base == row.subnet.base
-                && entry.slice.node == self.host.queue.subject.actor()
-        }) {
-            return Err(unavailable());
         }
         Ok(())
     }
@@ -698,11 +728,11 @@ impl LinuxPlatform {
         row: Row,
         live: &Live,
         eligible: &[IngressBackend],
-        local: &BTreeMap<(network::Network, Version), network::AttachmentHandle>,
+        local: &LocalBackends,
         fresh: network::Deadline,
         deadline: network::Deadline,
     ) -> io::Result<Vec<IngressBackend>> {
-        let mut network = self.host.networks().map_err(|_| unavailable())?;
+        let mut network = self.host.networks()?;
         let Networks { controller, floors } = &mut *network;
         let endpoint = controller
             .ingress_endpoint(row.network, row.assignment, floors)
@@ -711,7 +741,7 @@ impl LinuxPlatform {
         let mut admitted = Vec::new();
         let mut destinations = BTreeSet::new();
         for backend in eligible {
-            if backend.node == self.host.queue.subject.actor()
+            if backend.node == self.host.queue().subject.actor()
                 && !controller
                     .ingress_local_backend(
                         row.network,
@@ -768,7 +798,7 @@ impl LinuxPlatform {
             .retain(|(candidate, _), _| *candidate != row_key);
         state.live.remove(&row_key);
         {
-            let mut network = self.host.networks().map_err(|_| unavailable())?;
+            let mut network = self.host.networks()?;
             let Networks { controller, floors } = &mut *network;
             if !controller
                 .detach_ingress(row.network, row.subnet, row.assignment, row.source, floors)
@@ -921,6 +951,8 @@ fn open_socket(target: &Target) -> io::Result<TcpStream> {
     move_into_link_name_space(namespace.as_fd(), Some(LinkNameSpaceType::Network))?;
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_nonblocking(true)?;
+    // Advertise a receive MSS that fits the mesh MTU over IPv4/TCP.
+    socket.set_tcp_mss(u32::from(canaveral_mesh::MESH_MTU) - 40)?;
     socket.bind(&SocketAddr::V4(SocketAddrV4::new(target.source, 0)).into())?;
     match socket.connect(&SocketAddr::V4(target.peer).into()) {
         Ok(()) => {}

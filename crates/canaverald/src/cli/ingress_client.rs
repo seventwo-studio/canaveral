@@ -3,7 +3,11 @@ use canaveral_domain::{IngressBind, IngressLimits, IngressPortRange};
 use clap::{Args, Subcommand};
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, net::IpAddr, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    path::PathBuf,
+};
 use uuid::Uuid;
 
 #[derive(Clone, Args)]
@@ -227,13 +231,16 @@ impl Project {
                 generation,
                 binds,
             } => {
-                let mut by_node = BTreeMap::<_, Vec<_>>::new();
+                let mut by_node = BTreeMap::<_, BTreeSet<_>>::new();
                 for (node, address) in binds {
-                    by_node.entry(node).or_default().push(address);
+                    by_node.entry(node).or_default().insert(address);
                 }
                 let binds: Vec<_> = by_node
                     .into_iter()
-                    .map(|(node_id, addresses)| IngressBind { node_id, addresses })
+                    .map(|(node_id, addresses)| IngressBind {
+                        node_id,
+                        addresses: addresses.into_iter().collect(),
+                    })
                     .collect();
                 Request::put(
                     publication(route),
@@ -364,6 +371,10 @@ mod tests {
             &format!("{node}@192.0.2.1"),
             "--bind",
             &format!("{node}@2001:db8::1"),
+            "--bind",
+            &format!("{node}@192.0.2.1"),
+            "--bind",
+            &format!("{route}@192.0.2.3"),
         ]);
         assert_eq!(
             (request.method, request.path),
@@ -372,7 +383,7 @@ mod tests {
         assert_eq!(
             request.body,
             Some(
-                json!({"routeGeneration":7,"binds":[{"nodeId":node,"addresses":["192.0.2.1","2001:db8::1"]}]})
+                json!({"routeGeneration":7,"binds":[{"nodeId":route,"addresses":["192.0.2.3"]},{"nodeId":node,"addresses":["192.0.2.1","2001:db8::1"]}]})
             )
         );
         assert_eq!(request.version, None);

@@ -27,6 +27,8 @@ coverage:
   - capabilities:
       - feature:ingress-native-packet-isolation-and-withdrawal
       - feature:ingress-attachment-passes-the-mesh-route-check
+      - feature:ingress-native-deadline-and-recovery
+      - feature:ingress-remote-mesh-mss
     checks:
       - job: core/host-executor-native
         tests:
@@ -52,6 +54,7 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::authenticated_ineligible_ingress_node_receives_and_acknowledges_withdrawal
           - canaveral_domain::apply::ingress::budget::tests::project_share_division_is_deterministic_and_conserves_capacity
           - canaveral_domain::apply::ingress::budget::tests::retained_ingress_shares_conserve_capacity_across_layout_and_cap_changes
+          - canaveral_domain::apply::ingress::budget::tests::live_ingress_grants_conserve_the_committed_cap_across_small_histories
           - command_roundtrip::command_roundtrip
           - canaverald-bin::node_enrolment::ingress::tests::ingress_wire_binds_version_nonce_controller_and_exact_recipient
           - canaverald-bin::node_enrolment::ingress::tests::ingress_wire_reports_the_failed_reply_stage
@@ -59,6 +62,7 @@ coverage:
   - capabilities:
       - feature:ingress-tcp-forwarding-deadline-and-budgets
       - feature:ingress-refresh-admission
+      - feature:ingress-ack-refresh-budget-and-io-retry
     checks:
       - job: core/foundation
         tests:
@@ -70,7 +74,11 @@ coverage:
           - canaverald::ingress::tests::ingress_tcp_uses_the_configured_idle_timeout
           - canaverald::ingress::tests::ingress_descriptor_budget_counts_both_stream_ends_and_listeners
           - canaverald::ingress::tests::ingress_accept_recovers_after_transient_socket_errors
+          - canaverald::ingress::tests::ingress_tcp_installed_listener_recovers_from_a_transient_accept_error
+          - canaverald::ingress::tests::public_ingress_bind_refuses_wildcard_loopback_and_mapped_loopback
           - canaverald-bin::node_enrolment::ingress::tests::ingress_withdrawal_journal_recovers_and_discards_an_older_incarnation
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_withdrawal_acks_share_one_refresh_budget
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_driver_retries_after_a_withdrawal_journal_io_error
           - canaverald-bin::node_enrolment::control::ingress_control::tests::refresh_limit_is_rolling_configurable_and_node_scoped
   - capabilities:
       - feature:tcp-ingress-publication-authority

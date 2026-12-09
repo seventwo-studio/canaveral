@@ -723,6 +723,10 @@ pub async fn ingress_conformance_at_checkpoint<F, Fut>(
         Applied::Empty
     );
     assert_eq!(
+        send(store, at, owner, 683, None, publish(route)).await,
+        Applied::Rejected(ErrorCode::IngressWithdrawalPending)
+    );
+    assert_eq!(
         send(store, at, owner, 630, None, publish(contender)).await,
         Applied::Rejected(ErrorCode::IngressPortTaken)
     );

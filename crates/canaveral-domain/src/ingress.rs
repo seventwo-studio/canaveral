@@ -117,6 +117,7 @@ pub enum IngressReason {
     NodeConnectionLimitExhausted,
     ConnectionSharePending,
     DescriptorLimitInsufficient,
+    ListenerAddressInUse,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -203,6 +204,7 @@ pub const MAX_INGRESS_OBSERVATIONS: usize = 32;
 pub enum IngressRuntimeState {
     NoReadyReplica,
     DescriptorLimitInsufficient,
+    ListenerAddressInUse,
     Listening,
     ProjectConnectionShareExhausted,
     NodeConnectionLimitExhausted,

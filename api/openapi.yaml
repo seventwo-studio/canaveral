@@ -4824,7 +4824,7 @@ components:
         projectConnections: {type: integer, minimum: 1, maximum: 65535}
         nodeListeners: {type: integer, minimum: 1, maximum: 512}
         nodeConnections: {type: integer, minimum: 1, maximum: 65535}
-        nodeRefreshesPerFiveSeconds: {type: integer, minimum: 4, maximum: 512}
+        nodeRefreshesPerFiveSeconds: {type: integer, minimum: 0, maximum: 512, description: Values below four are refused with ingress_refresh_rate_too_low.}
         connectionIdleSeconds: {type: integer, minimum: 1, maximum: 86400, default: 60}
     IngressAddress:
       type: string
@@ -4884,7 +4884,7 @@ components:
             - {$ref: '#/components/schemas/Version'}
             - {type: 'null'}
         state: {enum: [inert, pending, serving, withdrawing]}
-        reason: {enum: [publication_required, listener_pending, backend_unresolved, no_ready_replica, node_unavailable, node_binding_withdrawn, bind_address_revoked, delegation_revoked, withdrawal_pending, serving, project_connection_share_exhausted, node_connection_limit_exhausted, connection_share_pending, descriptor_limit_insufficient]}
+        reason: {enum: [publication_required, listener_pending, backend_unresolved, no_ready_replica, node_unavailable, node_binding_withdrawn, bind_address_revoked, delegation_revoked, withdrawal_pending, serving, project_connection_share_exhausted, node_connection_limit_exhausted, connection_share_pending, descriptor_limit_insufficient, listener_address_in_use]}
     ServiceResource:
       type: object
       required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]

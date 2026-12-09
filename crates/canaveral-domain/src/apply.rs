@@ -44,6 +44,7 @@ pub enum RecordKey {
     IngressFence(NodeActor),
     IngressFenceQueue,
     IngressFenceEntry(u64),
+    IngressFenceMaintenanceIssue,
     IngressProjectionRevision(NodeActor),
     IngressBudget(ProjectScope),
     IngressObservation(Object, NodeActor),

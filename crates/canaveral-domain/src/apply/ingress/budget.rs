@@ -269,6 +269,66 @@ mod tests {
     }
 
     #[test]
+    fn live_ingress_grants_conserve_the_committed_cap_across_small_histories() {
+        // Include a new incarnation of the lowest node. Its predecessor can
+        // continue using a partitioned grant until its own deadline.
+        let actors = [(1, 1), (1, 2), (2, 1), (3, 1)].map(|(id, incarnation)| NodeActor {
+            node_id: Uuid::from_u128(id),
+            incarnation,
+        });
+        let changes: Vec<_> = (0..1 << actors.len())
+            .flat_map(|mask| {
+                let nodes: Vec<_> = actors
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, actor)| (mask & (1 << i) != 0).then_some(actor))
+                    .collect();
+                [2, 5, 8]
+                    .into_iter()
+                    .map(move |limit| (nodes.clone(), limit))
+            })
+            .collect();
+        for (first, first_limit) in &changes {
+            for (next, limit) in &changes {
+                for (last, last_limit) in &changes {
+                    for gap in [1, 4, 6] {
+                        let mut budget = IngressBudget::new(first.clone(), *first_limit, 5);
+                        let mut live: Vec<_> = first
+                            .iter()
+                            .map(|&actor| (actor, share(first, *first_limit, actor).unwrap(), 5))
+                            .collect();
+                        for (at, nodes, limit) in [
+                            (1, next, *limit),
+                            (1 + gap, last, *last_limit),
+                            (6 + gap, last, *last_limit),
+                        ] {
+                            live.retain(|&(_, _, expires)| at < expires);
+                            for actor in actors {
+                                if let Some(amount) =
+                                    budget.grant(nodes.clone(), limit, actor, at, at + 5)
+                                {
+                                    live.push((actor, amount, at + 5));
+                                }
+                                let worst_case: u16 = actors
+                                    .into_iter()
+                                    .map(|actor| {
+                                        live.iter()
+                                            .filter(|(holder, _, _)| *holder == actor)
+                                            .map(|&(_, amount, _)| amount)
+                                            .max()
+                                            .unwrap_or_default()
+                                    })
+                                    .sum();
+                                assert!(worst_case <= budget.limit, "{live:?}, {budget:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn project_share_division_is_deterministic_and_conserves_capacity() {
         let node = |i| NodeActor {
             node_id: Uuid::from_u128(i),
