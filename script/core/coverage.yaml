@@ -150,6 +150,12 @@ coverage:
   - capabilities:
       - feature:committed-project-endpoint-snapshot
       - feature:project-endpoint-read-budget
+      - feature:project-endpoint-caller-binding
+      - feature:project-member-address-caller-binding
+      - query:ProjectEndpoints
+      - membership-op:read_project_endpoints
+      - membership-op:host_project_networks
+      - membership-op:mesh_project_slices
     checks:
       - job: core/foundation
         tests:
@@ -158,6 +164,7 @@ coverage:
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::budget_is_shared_across_execution_handover_and_project_churn
           - canaveral_store::replication::tests::project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::duplicate_replicas_and_ambiguous_slices_fail_closed
+          - canaverald-bin::node_enrolment::control::renewal_tests::project_endpoint_reads_run_as_the_authenticated_host
   - capabilities:
       - feature:project-dns-local-first-rotation
       - feature:project-dns-bounded-tcp-fallback
@@ -5263,6 +5270,13 @@ coverage:
       - network-command:EnsureRouted
       - network-command:AttachRouted
     checks:
+      - job: core/project-network-native
+        tests: [project_network_native::two_host_project_packets]
+  - capabilities:
+      - feature:project-mesh-receive-policy
+    checks:
+      - job: core/project-network
+        tests: [canaveral_network::policy::tests::mesh_rules_bind_both_directions_to_the_project_and_local_slice]
       - job: core/project-network-native
         tests: [project_network_native::two_host_project_packets]
   - capabilities:

@@ -4843,20 +4843,57 @@ async fn project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
         },
     };
     let result = local
-        .read_project_endpoints(revision, consumer)
+        .read_project_endpoints(revision, node, consumer)
         .await
         .unwrap();
     assert!(matches!(
         result,
         Err(ErrorCode::NotFound | ErrorCode::InvalidCredentials)
     ));
+    // The read runs as the caller, not as the consumer's node.
+    let other = NodeActor {
+        node_id: Uuid::from_u128(78),
+        incarnation: 1,
+    };
+    assert_eq!(
+        local
+            .read_project_endpoints(revision, other, consumer)
+            .await
+            .unwrap(),
+        Err(ErrorCode::PermanentReportAuthority)
+    );
     let wrong = Revision {
         index: revision.index + 1,
         ..revision
     };
     assert_eq!(
-        local.read_project_endpoints(wrong, consumer).await.unwrap(),
+        local
+            .read_project_endpoints(wrong, node, consumer)
+            .await
+            .unwrap(),
         Err(ErrorCode::ServiceClockUnavailable)
+    );
+
+    // The mesh's project slices are read only at the applied position the
+    // plan was built from; host networks pass through for the caller.
+    let applied = local
+        .applied_control_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .applied
+        .index;
+    assert!(matches!(
+        local.mesh_project_slices(applied + 1, node).await,
+        Err(StoreError::Unavailable)
+    ));
+    assert_eq!(local.mesh_project_slices(applied, node).await.unwrap(), []);
+    assert_eq!(
+        local
+            .host_project_networks(node, Some(consumer))
+            .await
+            .unwrap(),
+        (vec![], None)
     );
 
     group.stage_test_learner(0).await;
@@ -4869,7 +4906,7 @@ async fn project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
         .membership;
     assert_eq!(
         local
-            .read_project_endpoints(with_learner, consumer)
+            .read_project_endpoints(with_learner, node, consumer)
             .await
             .unwrap(),
         Err(ErrorCode::ServiceClockUnavailable)

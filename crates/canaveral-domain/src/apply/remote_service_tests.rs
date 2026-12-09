@@ -3489,6 +3489,14 @@ fn project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_
     }
     let consumer = dispatch(&tx, HOST, None).0.unwrap().work;
     let project = object.collection.project().unwrap();
+    // A host learns its own member's address, never another host's.
+    assert!(crate::project_member_address(&tx, HOST, consumer)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        crate::project_member_address(&tx, SECOND, consumer).unwrap(),
+        None
+    );
     let mut stale = consumer;
     stale.permit.id += 50;
     let query = |consumer| QueryKind::ProjectEndpoints { consumer };
@@ -3498,7 +3506,7 @@ fn project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_
     );
     assert_eq!(
         read_as(&tx, Actor::Node(SECOND), query(consumer)),
-        Err(ErrorCode::NotFound)
+        Err(ErrorCode::PermanentReportAuthority)
     );
     assert_eq!(
         read_as(&tx, Actor::Node(HOST), query(stale)),

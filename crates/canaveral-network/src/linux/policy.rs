@@ -236,6 +236,42 @@ mod tests {
         .render(true)
     }
 
+    /// The exact mesh rules of a routed slice: mesh ingress and forwarding
+    /// admit only the project's own /20 from outside the local slice, towards
+    /// the slice, and the local slice only towards the rest of the /20.
+    #[test]
+    fn mesh_rules_bind_both_directions_to_the_project_and_local_slice() {
+        let text = Filter {
+            name: "cbtest",
+            owner: "fixture",
+            subnet: Subnet {
+                base: Ipv4Addr::new(10, 128, 16, 64),
+                prefix: 26,
+            },
+            uplink: "",
+            denied: &[],
+            dns_port: 53,
+            mesh: Some("cnvwg0"),
+            ports: &[],
+            now: clock(1000),
+            wall: 1_800_000_000,
+        }
+        .render(false);
+        assert!(text.contains(concat!(
+            "chain address_guard { type filter hook prerouting priority raw; policy accept;\n",
+            "  iifname \"cnvwg0\" ip saddr 10.128.16.0/20 ip saddr != 10.128.16.64/26 ip daddr 10.128.16.64/26 accept\n",
+            "  iifname != \"cbtest\" ip saddr 10.128.16.64/26 drop\n",
+            "  iifname != \"cbtest\" ip daddr 10.128.16.64/26 drop\n",
+        )));
+        assert!(text.contains(concat!(
+            "chain forward_guard { type filter hook forward priority -100; policy accept;\n",
+            "  iifname \"cbtest\" oifname \"cnvwg0\" ip saddr 10.128.16.64/26 ip daddr 10.128.16.0/20 ip daddr != 10.128.16.64/26 accept\n",
+            "  iifname \"cnvwg0\" oifname \"cbtest\" ip saddr 10.128.16.0/20 ip saddr != 10.128.16.64/26 ip daddr 10.128.16.64/26 accept\n",
+        )));
+        // Nothing else admits the mesh link: no input, egress or NAT rule.
+        assert_eq!(text.matches("\"cnvwg0\"").count(), 3);
+    }
+
     #[test]
     fn bridge_guards_bind_ingress_source_and_forward_destination() {
         let text = render(&[port(2, Egress::None, None), port(3, Egress::None, None)]);

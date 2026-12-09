@@ -5,6 +5,7 @@ use std::net::{TcpListener, TcpStream};
 const FIRST: &str = "cnv-host-a";
 const SECOND: &str = "cnv-host-b";
 const LINK: &str = "mesh-fixture";
+const TRANSIT: &str = "mesh-transit";
 
 pub(super) fn listen_tcp(address: &str) {
     let listener = TcpListener::bind((address, UDP)).unwrap();
@@ -52,6 +53,136 @@ fn host(name: &'static str) -> Guest {
         .output().unwrap();
     assert!(output.status.success());
     host
+}
+
+fn connect_transit(host: &Guest, suffix: &str, address: &str) {
+    let peer = format!("transit-{suffix}");
+    ip(&[
+        "link", "add", &peer, "type", "veth", "peer", "name", LINK, "netns", host.0,
+    ]);
+    ip(&["link", "set", &peer, "master", TRANSIT]);
+    ip(&["link", "set", &peer, "up"]);
+    ip(&["-n", host.0, "addr", "add", address, "dev", LINK]);
+    ip(&["-n", host.0, "link", "set", LINK, "up"]);
+}
+
+fn nft(host: &Guest, args: &[&str]) -> Vec<u8> {
+    let output = host
+        .command(Path::new("/usr/sbin/nft"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "nft {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn ingress_counters(host: &Guest, chain: &str) -> Vec<u64> {
+    let output = nft(
+        host,
+        &["-j", "list", "chain", "inet", "fixture_receive", chain],
+    );
+    serde_json::from_slice::<serde_json::Value>(&output).unwrap()["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["rule"]["expr"].as_array())
+        .flatten()
+        .filter_map(|expression| expression["counter"]["packets"].as_u64())
+        .collect()
+}
+
+/// Packets that reach the receiving host's mesh link from a third sender:
+/// one from project Q (an address of its /20 outside this host's Q slice),
+/// one from a host address and one from another host's P slice, all towards
+/// a P replica. Counters on both sides of the production raw prerouting guard
+/// show that only the P packet passes it, so a later forward drop cannot
+/// hide a missing ingress check, and the P packet reaches the replica.
+fn verify_mesh_ingress(second: &Guest, server: &Guest, destination: Ipv4Addr) {
+    let injector = Guest::new("cnv-routed-inject");
+    let host_source = Ipv4Addr::new(198, 18, 1, 3);
+    let foreign_source = Ipv4Addr::new(10, 128, 16, 67);
+    let project_source = Ipv4Addr::new(10, 128, 0, 8);
+    connect_transit(&injector, "inject", "198.18.1.3/29");
+    for source in [foreign_source, project_source] {
+        ip(&[
+            "-n",
+            injector.0,
+            "addr",
+            "add",
+            &format!("{source}/32"),
+            "dev",
+            LINK,
+        ]);
+    }
+    ip(&[
+        "-n",
+        injector.0,
+        "route",
+        "add",
+        &format!("{destination}/32"),
+        "via",
+        "198.18.1.2",
+        "dev",
+        LINK,
+    ]);
+
+    nft(second, &["add", "table", "inet", "fixture_receive"]);
+    for (chain, priority) in [("before", -301), ("after", -299)] {
+        nft(
+            second,
+            &[
+                "add",
+                "chain",
+                "inet",
+                "fixture_receive",
+                chain,
+                &format!("{{ type filter hook prerouting priority {priority}; policy accept; }}"),
+            ],
+        );
+        for source in [foreign_source, host_source, project_source] {
+            nft(
+                second,
+                &[
+                    "add",
+                    "rule",
+                    "inet",
+                    "fixture_receive",
+                    chain,
+                    "iifname",
+                    &format!("\"{LINK}\""),
+                    "ip",
+                    "saddr",
+                    &source.to_string(),
+                    "ip",
+                    "daddr",
+                    &destination.to_string(),
+                    "udp",
+                    "dport",
+                    &UDP.to_string(),
+                    "counter",
+                ],
+            );
+        }
+    }
+    let mut receiver = listen(Some(server), destination.into());
+    for source in [foreign_source, host_source, project_source] {
+        send(&injector, source.into(), destination.into());
+    }
+    assert_eq!(receiver.wait().unwrap().code(), Some(42));
+    // Each packet crosses two veth pairs and a bridge in softirq context:
+    // wait, bounded, until the guard has seen all three.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ingress_counters(second, "before") != [1, 1, 1] {
+        assert!(Instant::now() < deadline, "mesh ingress packets not seen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ingress_counters(second, "after"), [0, 0, 1]);
+    nft(second, &["delete", "table", "inet", "fixture_receive"]);
+    ip(&["link", "del", "transit-inject"]);
 }
 
 fn controller(host: &Guest) -> (tempfile::TempDir, Lab) {
@@ -112,13 +243,10 @@ fn attach(
 pub(super) fn run() {
     let first = host(FIRST);
     let second = host(SECOND);
-    ip(&["link", "add", "transit-a", "type", "veth", "peer", "name", "transit-b"]);
-    for (host, name, transit) in [(FIRST, "transit-a", "198.18.1.1/30"), (SECOND, "transit-b", "198.18.1.2/30")] {
-        ip(&["link", "set", name, "netns", host]);
-        ip(&["-n", host, "link", "set", name, "name", LINK]);
-        ip(&["-n", host, "addr", "add", transit, "dev", LINK]);
-        ip(&["-n", host, "link", "set", LINK, "up"]);
-    }
+    ip(&["link", "add", TRANSIT, "type", "bridge"]);
+    ip(&["link", "set", TRANSIT, "up"]);
+    connect_transit(&first, "a", "198.18.1.1/29");
+    connect_transit(&second, "b", "198.18.1.2/29");
 
     let (_journal_a, mut a) = controller(&first);
     let (_journal_b, mut b) = controller(&second);
@@ -159,6 +287,7 @@ pub(super) fn run() {
     other_endpoint.wait().unwrap();
     assert!(!client.ping(b_slice.gateway()));
     assert!(!client.ping("198.18.1.2"));
+    verify_mesh_ingress(&second, &server, b_address);
 
     let resolver = a.driver.dns_server();
     let name = "routed.cnv";
@@ -189,4 +318,5 @@ pub(super) fn run() {
     assert!(a.driver.cleanup_routed(project, a_slice, None, &a.floors).unwrap());
     assert!(b.driver.cleanup_routed(project, b_slice, None, &b.floors).unwrap());
     assert!(b.driver.cleanup_routed(other, other_slice, None, &b.floors).unwrap());
+    ip(&["link", "del", TRANSIT]);
 }

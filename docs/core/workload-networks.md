@@ -97,7 +97,7 @@ show zero matches before reuse.
 | Between members | Allow IPv4 and ARP between owned ports of the same bridge. The source must match the port's assigned IPv4 and MAC. ARP must carry the same sender IPv4 and MAC. Forwarded IPv4 must also match the destination port's IPv4 and MAC. |
 | To the node | Permit UDP and TCP DNS to the assigned project gateway port from its own bridge. Drop other local traffic, including control listeners. |
 | Between projects | Drop routed and bridged traffic across project boundaries. |
-| Over the mesh | Match the WireGuard interface and the project prefix in both directions. The local bridge still requires the live attachment address and MAC. |
+| Over the mesh | Match the WireGuard interface and the project prefix in both directions. On receipt, the raw prerouting guard admits only sources in the project's own /20 outside the local slice, towards the local slice; host addresses and other projects' sources are dropped before routing. The local bridge still requires the live attachment address and MAC. |
 | External egress | Default to `Egress::None`. `Egress::Outbound` can use the configured uplink with NAT. It excludes private, loopback, link-local, carrier NAT, benchmark, multicast and configured node, mesh and control addresses. Return traffic must be tracked and use the same uplink. The product default belongs to the owner. |
 | IPv6 and other Ethernet types | Drop at the bridge guard. This adapter assigns IPv4 addresses. |
 
@@ -174,7 +174,7 @@ name evicts the lexicographically first entry from that attachment's table.
 
 A continuously healthy replica resolves continuously, and an answer never
 outlives the grant from control. The worker requests project snapshots at
-most every 700 ms, independently of supervision, renewals and fence reads. The resolver serves a read until the earliest
+most every 700 ms, independently of supervision, renewals and fence reads. Control runs each read as the host that authenticated it, and the domain refuses a consumer that is not one of that host's executions. The resolver serves a read until the earliest
 of three bounds, all counted from the read's send time on the boot clock:
 the send time plus three seconds, five seconds after the last read that
 saw the clock advance, and the send time plus `validUntil - clock` minus the

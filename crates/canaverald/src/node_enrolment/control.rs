@@ -1491,12 +1491,14 @@ async fn placement_reply(
             }
         }
         placement::Request::ProjectEndpoints { nonce, consumer } => {
-            if nonce.is_nil() || consumer.node() != subject.actor() {
+            if nonce.is_nil() {
                 return Err(Failure::Api(ErrorCode::PermanentReportAuthority));
             }
             let roster = project_roster.ok_or_else(crypto_error)?;
+            // The read runs as the authenticated host: the domain refuses a
+            // consumer that is not one of its own executions.
             let snapshot = store
-                .read_project_endpoints(roster, consumer)
+                .read_project_endpoints(roster, subject.actor(), consumer)
                 .await
                 .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
                 .map_err(Failure::Api)?;
