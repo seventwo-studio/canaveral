@@ -92,6 +92,22 @@ pub enum Outcome {
     Refused(Refusal),
 }
 
+/// Which journal the organisation's engine namespace names, read without any
+/// effect to explain an [`Refusal::Ownership`] refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NamespaceClaim {
+    /// The organisation has no engine namespace.
+    Absent,
+    /// The namespace names this journal.
+    ThisJournal,
+    /// The namespace names another journal, such as one a previous
+    /// incarnation of this host left behind. Every create is refused until
+    /// an operator clears it.
+    OtherJournal(uuid::Uuid),
+    /// The namespace exists without a readable journal label.
+    Unlabelled,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Refusal {
     InvalidSpec,

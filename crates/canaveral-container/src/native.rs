@@ -207,6 +207,28 @@ impl Engine for Native {
         self.executor.block_on(self.inspect(target))
     }
 
+    fn namespace_claim(
+        &mut self,
+        root: uuid::Uuid,
+        execution: crate::Execution,
+    ) -> Result<crate::NamespaceClaim, Error> {
+        use crate::NamespaceClaim::*;
+        let org = execution.namespace();
+        let namespace = self.executor.block_on(self.namespace(&org))?;
+        Ok(match namespace {
+            None => Absent,
+            Some(namespace) => match namespace
+                .labels
+                .get(ROOT)
+                .and_then(|label| label.parse::<uuid::Uuid>().ok())
+            {
+                Some(label) if label == root => ThisJournal,
+                Some(label) => OtherJournal(label),
+                None => Unlabelled,
+            },
+        })
+    }
+
     fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error> {
         self.executor.block_on(async {
             use std::io::ErrorKind;

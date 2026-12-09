@@ -307,9 +307,9 @@ mod linux {
         let floors =
             AuthorityFloors::new(None, BTreeMap::new(), Default::default(), BTreeMap::new());
         let cgroup = PathBuf::from(std::fs::read_to_string(root.join("cgroup")).unwrap().trim());
-        let open = || {
+        let open_at = |journal: &Path| {
             Containerd::open(
-                &root.join("journal"),
+                journal,
                 ContainerdConfig {
                     organisation: id(1),
                     supervisor_key: None,
@@ -339,6 +339,7 @@ mod linux {
             )
             .unwrap()
         };
+        let open = || open_at(&root.join("journal"));
         let request = |operation, generation| Request {
             operation: n(operation),
             execution: Execution {
@@ -721,6 +722,25 @@ mod linux {
                 .unwrap(),
             Outcome::CachePruned
         );
+        // A fresh journal against the same engine, as on a re-joined host,
+        // reads the namespace the first journal labelled as another journal's.
+        assert_eq!(
+            runtime.namespace_claim(request(1206, 3).execution).unwrap(),
+            NamespaceClaim::ThisJournal
+        );
+        drop(runtime);
+        let rejoined = root.join("journal-rejoined");
+        let _ = std::fs::remove_dir_all(&rejoined);
+        std::fs::create_dir(&rejoined).unwrap();
+        std::fs::set_permissions(&rejoined, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut fresh = open_at(&rejoined);
+        assert!(matches!(
+            fresh.namespace_claim(request(1206, 3).execution).unwrap(),
+            NamespaceClaim::OtherJournal(_)
+        ));
+        drop(fresh);
+        std::fs::remove_dir_all(&rejoined).unwrap();
+        println!("a fresh journal reads the namespace as another journal's");
         println!("native task joined its pinned namespace with its read-only resolver");
         println!("Real containerd and runc ran the pinned OCI fixture; task, cgroup stop proof and owned cache cleanup passed");
     }

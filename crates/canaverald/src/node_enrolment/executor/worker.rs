@@ -1302,7 +1302,13 @@ impl Host {
             )
             .map_err(engine_unavailable)?;
         if result != containers::Outcome::Applied(containers::Effect::Create) {
-            return Err(local("host_executor_prepare_unconfirmed"));
+            return Err(local(prepare_refusal(&result, || {
+                self.runtime
+                    .lock()
+                    .map_err(engine_unavailable)?
+                    .namespace_claim(driver.execution)
+                    .map_err(engine_unavailable)
+            })));
         }
         let deadline = binding
             .report()

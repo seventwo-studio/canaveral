@@ -70,6 +70,15 @@ full execution. Tasks inherit their owned container association and OCI
 ownership annotation. An owned container label distinguishes a fresh isolated
 namespace from an execution bound to a project attachment.
 
+A journal never adopts a namespace labelled with another journal's UUID. A
+host removed and joined again opens a fresh journal, so a namespace its
+previous incarnation left behind refuses every create with `Ownership`. The
+executor reads the label, with no effect, and logs the refusal as
+`host_executor_namespace_foreign` with the previous journal's UUID. The
+host's receipt for the execution carries that condition, while control still
+reports the generic `remote_executor_refused`. Any other ownership refusal is
+`host_executor_ownership_refused`.
+
 The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
 preceding stamp, it can re-dispatch the same operation. A terminal start
@@ -452,6 +461,7 @@ canaverald host-executor --state-dir /var/lib/canaveral/node \
 | Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
 | Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
 | Process | The declared `command` and `args` over the image's `Entrypoint` and `Cmd` give an absolute executable within the argument bounds | `host_executor_process_invalid` |
+| Organisation container namespace | Absent, or labelled with this executor's journal | `host_executor_namespace_foreign` or `host_executor_ownership_refused` |
 | Control membership | Exactly one control voter in the verified checkpoint | `ordinary_renewal_requires_single_voter` |
 
 Every tool entry has a `path` and a hexadecimal `sha256`. The current native

@@ -679,6 +679,48 @@ impl Worker {
     }
 }
 
+/// A create refused because the organisation's container namespace names
+/// another executor journal, such as one a previous incarnation of this host
+/// left behind. Every create stays refused until an operator clears it.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const NAMESPACE_FOREIGN: &str = "host_executor_namespace_foreign";
+/// Any other ownership refusal on create.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const OWNERSHIP_REFUSED: &str = "host_executor_ownership_refused";
+
+/// Names a create the container runtime did not apply. Only an ownership
+/// refusal reads the namespace label, so the common outcomes cost no engine
+/// call; a failed read still names the ownership refusal.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn prepare_refusal(
+    result: &canaveral_container::Outcome,
+    claim: impl FnOnce() -> Result<canaveral_container::NamespaceClaim, Failure>,
+) -> &'static str {
+    use canaveral_container::{NamespaceClaim, Outcome, Refusal};
+    if *result != Outcome::Refused(Refusal::Ownership) {
+        return "host_executor_prepare_unconfirmed";
+    }
+    match claim() {
+        Ok(NamespaceClaim::OtherJournal(previous)) => {
+            tracing::warn!(
+                condition = NAMESPACE_FOREIGN,
+                %previous,
+                "the organisation's container namespace belongs to another executor journal; \
+                 clear that journal's namespace before this host runs containers"
+            );
+            NAMESPACE_FOREIGN
+        }
+        claim => {
+            tracing::warn!(
+                condition = OWNERSHIP_REFUSED,
+                claim = ?claim.ok(),
+                "the container runtime refused ownership of this execution"
+            );
+            OWNERSHIP_REFUSED
+        }
+    }
+}
+
 #[cfg(test)]
 mod endpoints;
 #[cfg(any(target_os = "linux", test))]
@@ -703,6 +745,40 @@ pub(crate) use worker::FixtureControl;
 pub(super) mod tests {
     use super::*;
     use crate::node_enrolment::placement::Executor;
+
+    #[test]
+    fn an_ownership_refusal_names_a_namespace_left_by_another_journal() {
+        use crate::node_enrolment::mesh::tests::conditions;
+        use canaveral_container::{Effect, NamespaceClaim, Outcome, Refusal};
+        let refused = Outcome::Refused(Refusal::Ownership);
+        let previous = Uuid::from_u128(7);
+        let (named, logged) =
+            conditions(|| prepare_refusal(&refused, || Ok(NamespaceClaim::OtherJournal(previous))));
+        assert_eq!(named, NAMESPACE_FOREIGN);
+        assert_eq!(logged, [("WARN".to_owned(), NAMESPACE_FOREIGN.to_owned())]);
+        for claim in [
+            Ok(NamespaceClaim::ThisJournal),
+            Ok(NamespaceClaim::Absent),
+            Ok(NamespaceClaim::Unlabelled),
+            Err(local("host_executor_engine_unavailable")),
+        ] {
+            let (named, logged) = conditions(|| prepare_refusal(&refused, || claim));
+            assert_eq!(named, OWNERSHIP_REFUSED);
+            assert_eq!(logged, [("WARN".to_owned(), OWNERSHIP_REFUSED.to_owned())]);
+        }
+        // Other outcomes keep their name and never read the namespace.
+        for outcome in [
+            Outcome::Held,
+            Outcome::Refused(Refusal::Capacity),
+            Outcome::Failed(Effect::Create),
+        ] {
+            let (named, logged) = conditions(|| {
+                prepare_refusal(&outcome, || panic!("read the namespace for {outcome:?}"))
+            });
+            assert_eq!(named, "host_executor_prepare_unconfirmed");
+            assert!(logged.is_empty());
+        }
+    }
 
     #[test]
     fn dns_probe_waits_for_the_exact_committed_attachment() {

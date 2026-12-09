@@ -252,7 +252,7 @@ fn plan_binding_replay_and_deadline_keep_the_gate_closed() {
 
 /// Runs `run` under a JSON subscriber and returns the level and condition of
 /// each event that names one.
-fn conditions<T>(run: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
+pub(crate) fn conditions<T>(run: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
     #[derive(Clone, Default)]
     struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 

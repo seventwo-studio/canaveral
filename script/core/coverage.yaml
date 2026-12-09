@@ -660,6 +660,18 @@ coverage:
         tests:
           - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
   - capabilities:
+      - feature:host-executor-names-a-foreign-namespace
+      - container-operation:Runtime.namespace_claim
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::an_ownership_refusal_names_a_namespace_left_by_another_journal
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::a_namespace_left_by_another_journal_is_named_and_refuses_create
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
       - feature:linux-mesh-provisioning-restores-owned-routes
       - feature:linux-mesh-provisioning-accepts-project-links
     checks:
