@@ -17,6 +17,61 @@ use std::{
 use uuid::Uuid;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+/// A replica's next execution waits out the restart back-off that control
+/// records for an exit it counts. Logged once when this controller first
+/// finds the slot held, and once with the held time when it no longer is.
+/// Containment after a host executor restart reports `absent`, not an
+/// exit, so it should never appear here.
+pub(crate) const RESTART_BACKOFF_HELD: &str = "control_restart_backoff_held";
+pub(crate) const RESTART_BACKOFF_RELEASED: &str = "control_restart_backoff_released";
+/// Control reserved a host for a replica, then offered it a permit: the
+/// start of the replacement path the host milestones continue.
+pub(crate) const REPLACEMENT_RESERVED: &str = "control_replacement_reserved";
+pub(crate) const REPLACEMENT_OFFERED: &str = "control_replacement_offered";
+
+/// Slots this controller found held by the restart back-off, with when it
+/// first did.
+#[derive(Default)]
+struct BackoffHolds(BTreeMap<(Object, u16), std::time::Instant>);
+
+#[derive(Debug, PartialEq)]
+enum BackoffChange {
+    Held,
+    Released(Duration),
+}
+
+impl BackoffHolds {
+    /// The change to log for this slot, once per change.
+    fn note(
+        &mut self,
+        slot: (Object, u16),
+        blocked: bool,
+        now: std::time::Instant,
+    ) -> Option<BackoffChange> {
+        if !blocked {
+            return self
+                .0
+                .remove(&slot)
+                .map(|since| BackoffChange::Released(now.saturating_duration_since(since)));
+        }
+        if self.0.contains_key(&slot) {
+            return None;
+        }
+        self.0.insert(slot, now);
+        Some(BackoffChange::Held)
+    }
+}
+
+fn log_offer(object: Object, replica: u16, node: NodeActor, generation: Version) {
+    tracing::info!(
+        condition = REPLACEMENT_OFFERED,
+        service = %object.id,
+        replica,
+        node = %node.node_id,
+        generation,
+        "offered a replica permit to its reserved host"
+    );
+}
 
 pub(crate) fn boot_time() -> Result<PlacementTime, Failure> {
     let (boot, elapsed) = canaveral_supervisor::BootClock::open()
@@ -219,6 +274,7 @@ pub(crate) struct PlacementReconciler {
     controller: NodeActor,
     after: Option<Uuid>,
     current: Option<(Object, u16, u16, Option<u16>)>,
+    backoff: BackoffHolds,
 }
 
 impl PlacementReconciler {
@@ -227,6 +283,7 @@ impl PlacementReconciler {
             controller,
             after: None,
             current: None,
+            backoff: BackoffHolds::default(),
         }
     }
 
@@ -326,6 +383,33 @@ impl PlacementReconciler {
                             && run.hold.is_none()))
             })
         };
+        if !deleting && !scaling_down {
+            let change = self.backoff.note(
+                (object, replica),
+                view.restart_blocked,
+                std::time::Instant::now(),
+            );
+            match change {
+                Some(BackoffChange::Held) => tracing::info!(
+                    condition = RESTART_BACKOFF_HELD,
+                    service = %object.id,
+                    replica,
+                    generation = resource.generation,
+                    "replica's next execution held by the restart back-off"
+                ),
+                Some(BackoffChange::Released(held)) => tracing::info!(
+                    condition = RESTART_BACKOFF_RELEASED,
+                    service = %object.id,
+                    replica,
+                    generation = resource.generation,
+                    held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+                    "restart back-off over; the replica may be offered again"
+                ),
+                None => {}
+            }
+        } else {
+            self.backoff.0.remove(&(object, replica));
+        }
         if deleting || scaling_down {
             // Renewal is withdrawn. A possibly running permit waits for
             // the host's ordered report before reconciliation can release it.
@@ -365,6 +449,7 @@ impl PlacementReconciler {
                     signal,
                 )
                 .await?;
+                log_offer(object, replica, permit.node, permit.generation);
             }
             return Ok(true);
         }
@@ -453,7 +538,24 @@ impl PlacementReconciler {
         } else {
             return Ok(true);
         };
+        let milestone = match &action {
+            RemotePlacement::Offer { node, .. } => Some((REPLACEMENT_OFFERED, *node)),
+            RemotePlacement::Reserve { node, .. } => Some((REPLACEMENT_RESERVED, *node)),
+            _ => None,
+        };
         submit(store, replicated, self.controller, action, signal).await?;
+        match milestone {
+            Some((REPLACEMENT_OFFERED, node)) => log_offer(object, replica, node, generation),
+            Some((_, node)) => tracing::info!(
+                condition = REPLACEMENT_RESERVED,
+                service = %object.id,
+                replica,
+                node = %node.node_id,
+                generation,
+                "reserved a host for a replica"
+            ),
+            None => {}
+        }
         Ok(true)
     }
 }
@@ -486,6 +588,47 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot held by the restart back-off is logged once when the hold is
+    /// first seen and once, with the held time, when it ends; other slots
+    /// and repeated scans log nothing.
+    #[test]
+    fn a_restart_backoff_hold_is_logged_once_when_held_and_once_when_released() {
+        let object = |id| Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(2),
+                    project_id: Uuid::from_u128(3),
+                },
+                resource_kind: PermanentKind::Service,
+            },
+            id: Uuid::from_u128(id),
+        };
+        let start = std::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut holds = BackoffHolds::default();
+        assert_eq!(holds.note((object(4), 0), false, at(0)), None);
+        assert_eq!(
+            holds.note((object(4), 0), true, at(1)),
+            Some(BackoffChange::Held)
+        );
+        assert_eq!(holds.note((object(4), 0), true, at(3)), None);
+        assert_eq!(
+            holds.note((object(4), 1), true, at(3)),
+            Some(BackoffChange::Held)
+        );
+        assert_eq!(
+            holds.note((object(4), 0), false, at(13)),
+            Some(BackoffChange::Released(Duration::from_secs(12)))
+        );
+        assert_eq!(holds.note((object(4), 0), false, at(15)), None);
+        assert_eq!(holds.note((object(5), 1), false, at(15)), None);
+        assert_eq!(
+            holds.note((object(4), 1), false, at(16)),
+            Some(BackoffChange::Released(Duration::from_secs(13)))
+        );
+        assert!(holds.0.is_empty());
+    }
 
     #[test]
     fn visits_highest_retiring_slot_before_desired_replicas() {

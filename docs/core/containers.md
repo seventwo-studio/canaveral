@@ -1101,6 +1101,29 @@ Control rejects new exit reports for a fenced permit. For a retired lease
 whose permit still accepts cleanup, a new exit report records absence
 without applying exit-based restart policy.
 
+The following INFO lines trace a replacement from control's placement to
+the running task. Like the store diagnostics in the cluster contract, they
+only name what happened; none changes an outcome. Times are milliseconds
+on the logging process's own clock, so compare across processes by
+journal timestamp.
+
+| Condition | Process | When | Fields |
+|---|---|---|---|
+| `host_executor_exit_classified` | host executor | An execution's end is reported. `exited` is a natural exit, which control counts toward the restart back-off. `absent` is a proven stop, for example containment after an executor restart, which it does not count. `refused` means nothing started. | `permit`, `result`, `reported_as_exit`, `recovering`, `natural_exit`, `refusal` |
+| `control_restart_backoff_held` | control | The replica's next execution waits out the restart back-off (2^exits s plus the 10 s issuer margin). Logged once per hold. | `service`, `replica`, `generation` |
+| `control_restart_backoff_released` | control | That hold ended. | `service`, `replica`, `generation`, `held_ms` |
+| `control_replacement_reserved` | control | Control reserved a host for the replica. | `service`, `replica`, `node`, `generation` |
+| `control_replacement_offered` | control | Control offered the reserved host a permit. | `service`, `replica`, `node`, `generation` |
+| `placement_dispatch_received` | member | A poll delivered work to start. | `service`, `replica`, `permit`, `since_received_ms` |
+| `placement_start_handed_off` | member | The executor took the dispatch. Its `result` is normally `unknown`, because the worker launches after the handoff, so control shows `execution_launch_unconfirmed` until the running report. | `permit`, `result`, `since_received_ms` |
+| `host_executor_launch_phase` | host executor | The worker reached a launch phase: `taken` (with `queued_ms`), then `authorized`, `images_pulled`, `images_ready`, `created`, `network_attached` and `task_started`. | `permit`, `phase`, `queued_ms` or `since_taken_ms` |
+| `placement_start_confirmed` | member | Control acknowledged the first running report. | `permit`, `sequence`, `since_received_ms` |
+
+A deliberate stop of the host executor should show `absent` with
+`reported_as_exit=false` and no `control_restart_backoff_held` for that
+replica. An `exited` line from that stop would mean containment was
+counted as a crash.
+
 Editing a running service's command, arguments or image withdraws the old
 permit's renewal. Control keeps receiving cleanup reports for that permit
 and waits for the host to confirm absence before replacing its replica.

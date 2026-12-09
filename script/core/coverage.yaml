@@ -520,6 +520,15 @@ coverage:
           - canaverald-bin::node_enrolment::executor::probes::tests::a_report_control_did_not_commit_is_followed_by_a_running_sample
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:replacement-milestones-are-named
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::remote_placement::tests::a_restart_backoff_hold_is_logged_once_when_held_and_once_when_released
+          - canaverald-bin::node_enrolment::placement::tests::launch_milestones_track_a_start_until_its_first_running_report
+          - canaverald-bin::node_enrolment::executor::recovery::tests::only_a_natural_exit_is_classified_as_an_exit
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
       - feature:host-keeps-own-local-names-while-control-is-unreachable
     checks:
       - job: core/foundation

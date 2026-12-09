@@ -29,6 +29,14 @@ pub(super) const POLL_WITHHELD: &str = "placement_poll_withheld";
 /// acknowledged. A second refusal before an accepted report drops the work
 /// until a poll delivers it again.
 pub(super) const REPORT_RESYNC: &str = "placement_report_resync";
+/// Launch milestones on the member: a poll delivered work to start, the
+/// executor took the dispatch (its `result` is normally `unknown`, because
+/// the worker launches after the handoff), and control acknowledged the
+/// first running report. Each carries the milliseconds since the dispatch
+/// was received.
+pub(super) const DISPATCH_RECEIVED: &str = "placement_dispatch_received";
+pub(super) const START_HANDED_OFF: &str = "placement_start_handed_off";
+pub(super) const START_CONFIRMED: &str = "placement_start_confirmed";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -203,6 +211,9 @@ pub(super) struct Member {
     out_of_sequence: BTreeSet<u64>,
     /// The executing permit to observe again before anything else.
     resync: Option<u64>,
+    /// When each launch this member has not yet seen running was
+    /// received, for the launch milestones only.
+    launches: BTreeMap<u64, std::time::Instant>,
 }
 
 impl Member {
@@ -235,6 +246,7 @@ impl Member {
             sweep: None,
             out_of_sequence: BTreeSet::new(),
             resync: None,
+            launches: BTreeMap::new(),
         })
     }
 
@@ -385,6 +397,7 @@ impl Member {
             let scanned = std::mem::take(&mut self.scanned);
             if std::mem::take(&mut self.scan_complete) {
                 self.executing.retain(|permit, _| scanned.contains(permit));
+                self.launches.retain(|permit, _| scanned.contains(permit));
             }
         }
         let nonce = Uuid::new_v4();
@@ -488,6 +501,18 @@ impl Member {
             _ => return Ok(()),
         };
         if start {
+            let received = *self
+                .launches
+                .entry(work.permit.id)
+                .or_insert_with(std::time::Instant::now);
+            tracing::info!(
+                condition = DISPATCH_RECEIVED,
+                service = %work.object.id,
+                replica = work.replica,
+                permit = work.permit.id,
+                since_received_ms = elapsed_ms(received),
+                "dispatch received to start"
+            );
             self.set(Journal {
                 revision,
                 active: Some(Stage::Prepared { work }),
@@ -502,6 +527,7 @@ impl Member {
                 Ok(()) => {}
                 Err(Failure::Api(code)) if definitive_report_refusal(code) => {
                     log_report_refusal(accepted, code);
+                    self.launches.remove(&work.permit.id);
                     self.forget_observation(work)?;
                     self.set(Journal {
                         active: None,
@@ -552,6 +578,15 @@ impl Member {
         if result == RemoteResult::Accepted {
             return Err(local("executor returned an invalid result"));
         }
+        if start {
+            tracing::info!(
+                condition = START_HANDED_OFF,
+                permit = work.permit.id,
+                ?result,
+                since_received_ms = self.launches.get(&work.permit.id).map(|at| elapsed_ms(*at)),
+                "dispatch handed to the executor"
+            );
+        }
         if executor.is_some() {
             self.executing.insert(work.permit.id, (*dispatch).clone());
         }
@@ -587,10 +622,22 @@ impl Member {
     fn acknowledged(&mut self, progress: RemoteProgress) {
         let permit = progress.work.permit.id;
         self.out_of_sequence.remove(&permit);
+        if progress.result == RemoteResult::Started {
+            if let Some(received) = self.launches.remove(&permit) {
+                tracing::info!(
+                    condition = START_CONFIRMED,
+                    permit,
+                    sequence = progress.sequence,
+                    since_received_ms = elapsed_ms(received),
+                    "control acknowledged the first running report"
+                );
+            }
+        }
         if matches!(
             progress.result,
             RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent
         ) {
+            self.launches.remove(&permit);
             self.executing.remove(&permit);
         } else if let Some(dispatch) = self
             .executing
@@ -683,6 +730,10 @@ fn definitive_report_refusal(code: ErrorCode) -> bool {
             | ErrorCode::Forbidden
             | ErrorCode::InvalidRequest
     )
+}
+
+fn elapsed_ms(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn log_report_refusal(progress: RemoteProgress, code: ErrorCode) {
@@ -1908,5 +1959,62 @@ mod tests {
                     .all(|(_, sent, _)| sent != progress));
             }
         }
+    }
+
+    /// The launch milestones time a start from the poll that delivered it
+    /// to control's acknowledgement of its first running report, and keep
+    /// nothing for that permit afterwards.
+    #[tokio::test]
+    async fn launch_milestones_track_a_start_until_its_first_running_report() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let fresh = dispatch();
+        let permit = fresh.work.permit.id;
+        let executor = FakeExecutor::new(RemoteResult::Started);
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let reports = RefCell::new(Vec::<RemoteProgress>::new());
+        let mut exchange = |request, _: mesh::Probe| {
+            ready(match request {
+                Request::Poll { nonce, after } => Ok(Reply::Dispatch {
+                    nonce,
+                    controller: control(),
+                    recipient: subject,
+                    epoch: EPOCH,
+                    revision: 10,
+                    dispatch: after.is_none().then(|| Box::new(fresh.clone())),
+                    next_after: None,
+                }),
+                Request::Report { nonce, progress } => {
+                    reports.borrow_mut().push(progress);
+                    Ok(Reply::Reported {
+                        nonce,
+                        recipient: subject,
+                        progress,
+                    })
+                }
+                _ => panic!("member loop sent an executor request"),
+            })
+        };
+        let (probe, mut probes) = mesh::probe_channel();
+        let (result, ()) = tokio::join!(
+            member.pass(&probe, Some(&executor), &mut exchange),
+            probing(&probe, &mut probes),
+        );
+        result.unwrap();
+        assert_eq!(executor.starts.load(Ordering::SeqCst), 1);
+        assert!(member.launches.contains_key(&permit));
+        member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .unwrap();
+        let reports = reports.borrow();
+        assert_eq!(
+            reports
+                .iter()
+                .map(|progress| progress.result)
+                .collect::<Vec<_>>(),
+            [RemoteResult::Accepted, RemoteResult::Started]
+        );
+        assert!(member.launches.is_empty());
     }
 }
