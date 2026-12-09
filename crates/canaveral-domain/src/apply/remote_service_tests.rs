@@ -3554,6 +3554,7 @@ fn project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_
                 address,
                 slice_generation,
                 grant_deadline: None,
+                withdrawal_requested: false,
                 withdrawn: false,
             }],
         })),

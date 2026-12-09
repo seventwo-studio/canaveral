@@ -41,6 +41,8 @@ pub enum RecordKey {
     IngressNode(NodeActor),
     IngressSequence,
     IngressFence(NodeActor),
+    IngressFenceQueue,
+    IngressFenceEntry(u64),
     IngressProjectionRevision(NodeActor),
     IngressBudget(ProjectScope),
     IngressObservation(Object, NodeActor),
@@ -221,6 +223,11 @@ pub enum Record {
     IngressDelegation(Vec<IngressPortRange>),
     IngressClaim(Box<IngressClaim>),
     IngressRoutes(Vec<Object>),
+    IngressFenceEntry {
+        listener: IngressRetirement,
+        node: NodeActor,
+        deadline: Timestamp,
+    },
     IngressPermission,
     MeshPlacementAdmission(MeshPlacementAdmission),
     ProjectNetworkSlots(Vec<u8>),
@@ -922,7 +929,8 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
 pub(crate) fn advance_fixture_clock(tx: &mut impl Transaction, at: Timestamp) -> StorageResult<()> {
     let at = at.max(maintenance::clock(tx)?.at);
     maintenance::advance(tx, at)?;
-    ephemeral::maintain(tx, at)
+    ephemeral::maintain(tx, at)?;
+    ingress::maintain(tx, at)
 }
 
 pub fn apply(
@@ -948,6 +956,7 @@ pub fn apply(
                 let next = at.saturating_add(u64::from(elapsed_seconds));
                 maintenance::advance(tx, next)?;
                 ephemeral::maintain(tx, next)?;
+                ingress::maintain(tx, next)?;
             }
             Applied::Empty
         };

@@ -921,6 +921,9 @@ pub(super) fn prepare(
                 Subject::Object(object),
                 bumped(Resource::ProjectMember(value))?,
             );
+            if *role == ProjectRole::Viewer {
+                plan.put(RecordKey::IngressPermission(object), Record::Pruned);
+            }
             if changed {
                 touch_project_member(reader, &mut plan, *project, membership)?;
             }

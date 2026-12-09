@@ -34,10 +34,17 @@ mod tests;
 
 pub const MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WATCH_INTERVAL: Duration = Duration::from_millis(20);
 const BUFFER_BYTES: usize = 16 * 1024;
 const ACCEPT_QUEUE: usize = 64;
+
+/// Reserve one descriptor per listener and two per forwarded connection.
+pub fn descriptor_budget_allows(limit: Option<u64>, listeners: u16, connections: u16) -> bool {
+    const CONTROL_RESERVE: u64 = 64;
+    let demand =
+        CONTROL_RESERVE + ACCEPT_QUEUE as u64 + u64::from(listeners) + 2 * u64::from(connections);
+    limit.is_none_or(|limit| demand <= limit)
+}
 
 /// An independent, suspend-counting clock for forwarding and deadline tests.
 pub trait Clock: Send + Sync + 'static {
@@ -253,9 +260,11 @@ struct StreamKey {
 struct Policy {
     boot: Uuid,
     deadline: u64,
+    fresh_until: u64,
     sent: u64,
     control_clock: u64,
     node_limit: u16,
+    idle_timeout: u64,
     publications: BTreeMap<Object, IngressPublication>,
 }
 
@@ -276,12 +285,17 @@ impl Policy {
             .ok_or_else(invalid)?;
         let deadline = horizon
             .sent_nanos
-            .checked_add(nanos(MAX_SNAPSHOT_AGE.min(Duration::from_secs(lifetime))))
+            .checked_add(nanos(Duration::from_secs(lifetime)))
             .ok_or_else(invalid)?
             .min(horizon.lease_deadline_nanos);
+        let fresh_until = horizon
+            .sent_nanos
+            .checked_add(nanos(MAX_SNAPSHOT_AGE))
+            .ok_or_else(invalid)?
+            .min(deadline);
         if boot != horizon.boot
             || now < horizon.sent_nanos
-            || now >= deadline
+            || now >= fresh_until
             || projection.version != INGRESS_PROJECTION_VERSION
             || projection.node != node
             || projection.revision == 0
@@ -338,9 +352,13 @@ impl Policy {
         Ok(Self {
             boot,
             deadline,
+            fresh_until,
             sent: horizon.sent_nanos,
             control_clock: projection.clock,
             node_limit: projection.limits.node_connections,
+            idle_timeout: nanos(Duration::from_secs(u64::from(
+                projection.limits.connection_idle_seconds,
+            ))),
             publications,
         })
     }
@@ -349,6 +367,12 @@ impl Policy {
         clock
             .sample()
             .is_some_and(|(boot, now)| self.boot == boot && self.sent <= now && now < self.deadline)
+    }
+
+    fn fresh(&self, clock: &dyn Clock) -> bool {
+        clock.sample().is_some_and(|(boot, now)| {
+            self.boot == boot && self.sent <= now && now < self.fresh_until
+        })
     }
 
     fn permits(&self, clock: &dyn Clock, key: StreamKey) -> bool {

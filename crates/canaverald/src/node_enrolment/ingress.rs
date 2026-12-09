@@ -78,11 +78,46 @@ pub(super) async fn exchange(
         })
 }
 
+const WITHDRAWAL_JOURNAL_VERSION: u8 = 1;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Withdrawals {
+    #[serde(default)]
+    version: u8,
     recipient: SubjectId,
     pending: Vec<IngressRetirement>,
+}
+
+fn journal_error() -> Failure {
+    local("ingress_withdrawal_journal_unavailable")
+}
+
+fn load_withdrawals(file: &Path, recipient: SubjectId) -> Result<(Withdrawals, bool), Failure> {
+    let empty = Withdrawals {
+        version: WITHDRAWAL_JOURNAL_VERSION,
+        recipient,
+        pending: Vec::new(),
+    };
+    let Some(mut journal) = load::<Withdrawals>(file).map_err(|_| journal_error())? else {
+        return Ok((empty, false));
+    };
+    if journal.version > WITHDRAWAL_JOURNAL_VERSION
+        || journal.pending.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE)
+        || journal.recipient.installation_id != recipient.installation_id
+        || journal.recipient.node_id != recipient.node_id
+        || journal.recipient.incarnation > recipient.incarnation
+    {
+        return Err(journal_error());
+    }
+    if journal.recipient.incarnation < recipient.incarnation {
+        journal = empty;
+        save(file, &journal, true).map_err(|_| journal_error())?;
+    } else if journal.version == 0 {
+        journal.version = WITHDRAWAL_JOURNAL_VERSION;
+        save(file, &journal, true).map_err(|_| journal_error())?;
+    }
+    Ok((journal, true))
 }
 
 pub(super) async fn drive<F, Fut>(
@@ -98,11 +133,22 @@ pub(super) async fn drive<F, Fut>(
     let Some(platform) = platform else {
         return std::future::pending::<()>().await;
     };
-    let result = run(directory, recipient, platform, probe, &mut contact).await;
-    if result.is_err() {
-        tracing::error!("ingress reconciliation stopped and forwarding closed");
+    let mut retry = Duration::from_millis(700);
+    loop {
+        if let Err(error) = run(
+            directory,
+            recipient,
+            platform.clone(),
+            probe.clone(),
+            &mut contact,
+        )
+        .await
+        {
+            tracing::warn!(condition = %error, "ingress reconciliation will retry after closing forwarding");
+        }
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(Duration::from_secs(5));
     }
-    std::future::pending::<()>().await;
 }
 
 async fn run<F, Fut>(
@@ -121,17 +167,9 @@ where
     let engine = Engine::spawn(recipient.actor(), clock.clone(), platform.connector())
         .map_err(|_| local("could not start ingress forwarding reactor"))?;
     let file = directory.join("ingress-withdrawals.json");
-    let stored = load::<Withdrawals>(&file)?;
-    let mut created = stored.is_some();
-    let mut journal = stored.unwrap_or(Withdrawals {
-        recipient,
-        pending: Vec::new(),
-    });
-    if journal.recipient != recipient
-        || journal.pending.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE)
-    {
-        return Err(crypto_error());
-    }
+    let (mut journal, mut created) = load_withdrawals(&file, recipient)?;
+    let descriptor_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let mut capacity_refused = false;
     let mut cadence = Duration::from_millis(700);
     let mut observations = Vec::new();
     let mut observation_offset = 0;
@@ -153,7 +191,7 @@ where
                 break;
             }
             journal.pending.remove(0);
-            save(&file, &journal, true)?;
+            save(&file, &journal, true).map_err(|_| journal_error())?;
         }
         let Some((boot, sent)) = clock.sample_non_decreasing() else {
             continue;
@@ -183,6 +221,21 @@ where
         cadence = Duration::from_millis(700.max(5_000_u64.div_ceil(u64::from(
             projection.limits.node_refreshes_per_five_seconds.max(1),
         ))));
+        let permits_capacity = canaverald::ingress::descriptor_budget_allows(
+            descriptor_limit,
+            projection.limits.node_listeners,
+            projection.limits.node_connections,
+        );
+        if !permits_capacity && !capacity_refused {
+            tracing::warn!(
+                condition = "ingress_descriptor_limit_insufficient",
+                "ingress listener capacity refused"
+            );
+        }
+        capacity_refused = !permits_capacity;
+        if capacity_refused {
+            projection.limits.node_connections = 0;
+        }
         let Ok(report) = engine.restrict(boot, sent.0, projection.clone()).await else {
             continue;
         };
@@ -196,9 +249,27 @@ where
             }
             if platform.withdrawn(withdrawal).await.is_ok() {
                 journal.pending.push(withdrawal);
-                save(&file, &journal, created)?;
+                save(&file, &journal, created).map_err(|_| journal_error())?;
                 created = true;
             }
+        }
+        if capacity_refused {
+            let count = projection.publications.len();
+            if count > 0 {
+                for index in 0..count.min(MAX_INGRESS_OBSERVATIONS) {
+                    let publication =
+                        &projection.publications[(observation_offset + index) % count];
+                    observations.push(IngressObservation {
+                        listener: IngressRetirement {
+                            route: publication.route,
+                            generation: publication.generation,
+                        },
+                        state: IngressRuntimeState::DescriptorLimitInsufficient,
+                    });
+                }
+                observation_offset = (observation_offset + MAX_INGRESS_OBSERVATIONS) % count;
+            }
+            continue;
         }
         let Some((probe_boot, probe_start)) = clock.sample_non_decreasing() else {
             continue;
@@ -282,6 +353,53 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ingress_withdrawal_journal_recovers_and_discards_an_older_incarnation() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("withdrawals.json");
+        let recipient = SubjectId {
+            installation_id: Uuid::from_u128(1),
+            node_id: Uuid::from_u128(2),
+            incarnation: 2,
+        };
+        let old = SubjectId {
+            incarnation: 1,
+            ..recipient
+        };
+        let withdrawal = IngressRetirement {
+            route: Object {
+                id: Uuid::from_u128(4),
+                collection: Collection::Permanent {
+                    project: ProjectScope {
+                        organisation_id: Uuid::from_u128(5),
+                        project_id: Uuid::from_u128(6),
+                    },
+                    resource_kind: PermanentKind::Route,
+                },
+            },
+            generation: 1,
+        };
+        let previous = Withdrawals {
+            version: 0,
+            recipient: old,
+            pending: vec![withdrawal],
+        };
+        private_file::write_durable(&file, b"broken", false).unwrap();
+        assert!(matches!(
+            load_withdrawals(&file, recipient),
+            Err(Failure::Local("ingress_withdrawal_journal_unavailable"))
+        ));
+        save(&file, &previous, true).unwrap();
+        let (recovered, present) = load_withdrawals(&file, old).unwrap();
+        assert!(present);
+        assert_eq!(recovered.pending, [withdrawal]);
+        assert_eq!(recovered.version, WITHDRAWAL_JOURNAL_VERSION);
+        let (replaced, present) = load_withdrawals(&file, recipient).unwrap();
+        assert!(present && replaced.pending.is_empty());
+        assert_eq!(replaced.recipient, recipient);
+        assert!(load_withdrawals(&file, old).is_err());
+    }
 
     #[tokio::test]
     async fn ingress_wire_reports_the_failed_reply_stage() {

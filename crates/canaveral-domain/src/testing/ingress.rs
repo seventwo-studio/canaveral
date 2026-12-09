@@ -2,6 +2,17 @@ use super::*;
 
 /// Run the publication command contract against a fresh memory or SQLite store.
 pub async fn ingress_conformance(store: &impl Store, at: Timestamp) {
+    ingress_conformance_at_checkpoint(store, at, |_| async {}).await;
+}
+
+pub async fn ingress_conformance_at_checkpoint<F, Fut>(
+    store: &impl Store,
+    at: Timestamp,
+    checkpoint: F,
+) where
+    F: FnOnce(Object) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let bootstrap = setup(at, 501);
     let node = NodeActor {
         node_id: id(1),
@@ -310,7 +321,25 @@ pub async fn ingress_conformance(store: &impl Store, at: Timestamp) {
         Applied::Rejected(ErrorCode::IngressNodeUnavailable)
     );
 
-    let publish_operation = command(at, owner, 617, None, publish(route));
+    let addr_two = "192.0.2.2".parse().unwrap();
+    assert_eq!(
+        send(store, at, operator, 667, None, allow(vec![addr, addr_two])).await,
+        Applied::Empty
+    );
+    let publish_operation = command(
+        at,
+        owner,
+        617,
+        None,
+        Mutation::PublishIngress {
+            route,
+            route_generation: 1,
+            binds: vec![IngressBind {
+                node_id: node.node_id,
+                addresses: vec![addr_two, addr],
+            }],
+        },
+    );
     let result = propose(store, publish_operation.clone()).await;
     let Applied::IngressStatus(ref publication) = result else {
         panic!("expected accepted publication: {result:?}")
@@ -318,10 +347,130 @@ pub async fn ingress_conformance(store: &impl Store, at: Timestamp) {
     let generation = publication.claim_generation.unwrap();
     assert_eq!(publication.reason, IngressReason::ListenerPending);
     assert_eq!(propose(store, publish_operation.clone()).await, result);
+    checkpoint(route).await;
+    assert_eq!(
+        send(
+            store,
+            at,
+            Actor::Node(node),
+            662,
+            None,
+            Mutation::ConfirmIngressWithdrawal {
+                route,
+                node,
+                generation,
+                identity_revision: Some(0)
+            }
+        )
+        .await,
+        Applied::Rejected(ErrorCode::IngressWithdrawalPending)
+    );
+    for (seq, mutation) in [
+        (
+            663,
+            Mutation::EditPermanent {
+                object: route,
+                patch: serde_json::json!({"name":"changed"}),
+                manager: PermanentManager::Direct,
+            },
+        ),
+        (664, Mutation::DeletePermanent { object: route }),
+    ] {
+        assert_eq!(
+            send(store, at, owner, seq, Some(1), mutation).await,
+            Applied::Rejected(ErrorCode::IngressWithdrawalPending)
+        );
+    }
+    assert_eq!(
+        send(store, at, owner, 665, None, publish(route)).await,
+        Applied::Rejected(ErrorCode::IngressAlreadyPublished)
+    );
     assert_eq!(
         send(store, at, owner, 618, None, publish(contender)).await,
         Applied::Rejected(ErrorCode::IngressPortTaken)
     );
+    let invitation = setup(at, 670);
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            670,
+            None,
+            Mutation::CreateOrganisationMember {
+                organisation_id: org,
+                member_id: id(2),
+                role: OrganisationRole::Member,
+                setup: invitation.clone(),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::OrganisationMember(_))
+    ));
+    let publisher = sign_in(store, at, &invitation, 671).await;
+    let project_member = Object {
+        collection: Collection::ProjectMembers { project },
+        id: id(2),
+    };
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            673,
+            None,
+            Mutation::CreateProjectMember {
+                project,
+                member_id: project_member.id,
+                organisation_member_id: id(2),
+                role: ProjectRole::Member,
+            }
+        )
+        .await,
+        Applied::Resource(Resource::ProjectMember(_))
+    ));
+    assert_eq!(
+        send(
+            store,
+            at,
+            owner,
+            674,
+            None,
+            Mutation::SetIngressPermission {
+                member: project_member,
+                allowed: true,
+            }
+        )
+        .await,
+        Applied::Empty
+    );
+    assert_eq!(
+        send(store, at, publisher, 675, None, publish(contender)).await,
+        Applied::Rejected(ErrorCode::IngressPortTaken)
+    );
+    for (seq, version, role) in [(676, 1, ProjectRole::Viewer), (677, 2, ProjectRole::Member)] {
+        assert!(matches!(
+            send(
+                store,
+                at,
+                owner,
+                seq,
+                Some(version),
+                Mutation::EditProjectMember {
+                    project,
+                    member_id: project_member.id,
+                    role
+                }
+            )
+            .await,
+            Applied::Resource(Resource::ProjectMember(_))
+        ));
+    }
+    assert_eq!(
+        send(store, at, publisher, 678, None, publish(contender)).await,
+        Applied::Rejected(ErrorCode::Forbidden)
+    );
+
     let View::Page(members) = read(
         store,
         at,
@@ -386,6 +535,42 @@ pub async fn ingress_conformance(store: &impl Store, at: Timestamp) {
         send(store, at, owner, 656, None, publish(other_route)).await,
         Applied::Rejected(ErrorCode::IngressPortTaken)
     );
+    assert_eq!(
+        send(
+            store,
+            at,
+            operator,
+            666,
+            None,
+            Mutation::SetIngressLimits {
+                limits: IngressLimits {
+                    node_refreshes_per_five_seconds: MIN_INGRESS_REFRESHES_PER_FIVE_SECONDS - 1,
+                    ..IngressLimits::default()
+                },
+            }
+        )
+        .await,
+        Applied::Rejected(ErrorCode::IngressRefreshRateTooLow)
+    );
+    for (seq, idle) in [(679, 0), (680, MAX_INGRESS_IDLE_SECONDS + 1)] {
+        assert_eq!(
+            send(
+                store,
+                at,
+                operator,
+                seq,
+                None,
+                Mutation::SetIngressLimits {
+                    limits: IngressLimits {
+                        connection_idle_seconds: idle,
+                        ..IngressLimits::default()
+                    },
+                }
+            )
+            .await,
+            Applied::Rejected(ErrorCode::IngressInvalid)
+        );
+    }
     let caps = |project_routes, node_listeners| Mutation::SetIngressLimits {
         limits: IngressLimits {
             project_routes,

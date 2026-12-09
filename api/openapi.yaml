@@ -4107,7 +4107,7 @@ components:
                   status:
                     const: 400
                   code:
-                    enum: [ingress_invalid, ingress_wildcard_address, ingress_loopback_address, ingress_mesh_address, ingress_project_address, ingress_address_denied, invalid_request, volume_size_invalid]
+                    enum: [ingress_invalid, ingress_refresh_rate_too_low, ingress_wildcard_address, ingress_loopback_address, ingress_mesh_address, ingress_project_address, ingress_address_denied, invalid_request, volume_size_invalid]
     Problem401:
       description: Authentication required or credentials invalid
       content:
@@ -4179,7 +4179,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [ingress_port_taken, ingress_route_limit, ingress_listener_limit, ingress_attachment_unavailable, ingress_node_unavailable, ingress_withdrawal_pending, ingress_claim_stale, operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale]
+                    enum: [ingress_already_published, ingress_port_taken, ingress_route_limit, ingress_listener_limit, ingress_attachment_unavailable, ingress_node_unavailable, ingress_withdrawal_pending, ingress_claim_stale, operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale]
     Problem410:
       description: Cursor expired
       content:
@@ -4824,7 +4824,8 @@ components:
         projectConnections: {type: integer, minimum: 1, maximum: 65535}
         nodeListeners: {type: integer, minimum: 1, maximum: 512}
         nodeConnections: {type: integer, minimum: 1, maximum: 65535}
-        nodeRefreshesPerFiveSeconds: {type: integer, minimum: 1, maximum: 512}
+        nodeRefreshesPerFiveSeconds: {type: integer, minimum: 4, maximum: 512}
+        connectionIdleSeconds: {type: integer, minimum: 1, maximum: 86400, default: 60}
     IngressAddress:
       type: string
       description: Exact IPv4 or IPv6 listener address. Wildcard, loopback and project or mesh addresses are excluded.
@@ -4883,7 +4884,7 @@ components:
             - {$ref: '#/components/schemas/Version'}
             - {type: 'null'}
         state: {enum: [inert, pending, serving, withdrawing]}
-        reason: {enum: [publication_required, listener_pending, backend_unresolved, node_unavailable, bind_address_revoked, delegation_revoked, withdrawal_pending, serving, project_connection_share_exhausted, node_connection_limit_exhausted, connection_share_pending]}
+        reason: {enum: [publication_required, listener_pending, backend_unresolved, no_ready_replica, node_unavailable, bind_address_revoked, delegation_revoked, withdrawal_pending, serving, project_connection_share_exhausted, node_connection_limit_exhausted, connection_share_pending, descriptor_limit_insufficient]}
     ServiceResource:
       type: object
       required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
@@ -5665,6 +5666,8 @@ components:
       type: string
       enum:
         - ingress_invalid
+        - ingress_already_published
+        - ingress_refresh_rate_too_low
         - ingress_wildcard_address
         - ingress_loopback_address
         - ingress_mesh_address

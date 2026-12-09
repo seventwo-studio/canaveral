@@ -1058,6 +1058,8 @@ errors! {
     EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
     EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
+    IngressRefreshRateTooLow => ("ingress_refresh_rate_too_low", 400, "Ingress requires at least four refreshes per node per five seconds"),
+    IngressAlreadyPublished => ("ingress_already_published", 409, "The route already has a TCP publication"),
     IngressInvalid => ("ingress_invalid", 400, "Invalid TCP publication"),
     IngressWildcardAddress => ("ingress_wildcard_address", 400, "A wildcard cannot be a listener address"),
     IngressLoopbackAddress => ("ingress_loopback_address", 400, "A loopback address cannot be a listener address"),

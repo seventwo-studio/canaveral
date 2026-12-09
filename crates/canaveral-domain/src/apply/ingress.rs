@@ -353,11 +353,6 @@ fn status(
         reason
     } else if !delegated(reader, value.project, claim.port)? {
         IngressReason::DelegationRevoked
-    } else if match budget_transition {
-        Some(pending) => pending,
-        None => budget::transitioning(reader, value.project)?,
-    } {
-        IngressReason::ConnectionSharePending
     } else if !backend_exists(reader, value.project, &spec.backend)? {
         IngressReason::BackendUnresolved
     } else {
@@ -383,7 +378,16 @@ fn status(
         } else if !allowed {
             IngressReason::BindAddressRevoked
         } else {
-            projection::observed_reason(reader, &claim)?.unwrap_or(IngressReason::ListenerPending)
+            if let Some(observed) = projection::observed_reason(reader, &claim)? {
+                observed
+            } else if match budget_transition {
+                Some(pending) => pending,
+                None => budget::transitioning(reader, value.project)?,
+            } {
+                IngressReason::ConnectionSharePending
+            } else {
+                IngressReason::ListenerPending
+            }
         }
     };
     Ok(status_with(&claim, reason))
@@ -432,6 +436,8 @@ fn publish(
     expected_generation: Version,
 ) -> Decision<Plan> {
     let project = route_project(route)?;
+    let mut binds = binds.to_vec();
+    binds.sort_unstable_by_key(|bind| bind.node_id);
     let value = permanent::row(reader, route)?;
     if value.generation != expected_generation {
         return Err(ErrorCode::IngressClaimStale.into());
@@ -453,7 +459,14 @@ fn publish(
     {
         return Err(ErrorCode::IngressInvalid.into());
     }
-    require_unclaimed(reader, route)?;
+    if let Some(claim) = claim(reader, route)? {
+        return Err(if claim.withdrawal_reason.is_some() {
+            ErrorCode::IngressWithdrawalPending
+        } else {
+            ErrorCode::IngressAlreadyPublished
+        }
+        .into());
+    }
     if !delegated(reader, project, port)? {
         return Err(ErrorCode::IngressPortNotDelegated.into());
     }
@@ -472,7 +485,8 @@ fn publish(
         .ok_or(StoreError::Corrupt)?;
     let mut plan = Plan::new(Applied::Empty);
     let mut attachments = Vec::new();
-    for bind in binds {
+    for mut bind in binds {
+        bind.addresses.sort_unstable();
         let Some(Resource::Node(node)) =
             object_resource(reader, obj(Collection::Nodes, bind.node_id))?
         else {
@@ -533,6 +547,7 @@ fn publish(
             address,
             slice_generation,
             grant_deadline: None,
+            withdrawal_requested: false,
             withdrawn: false,
         });
         current.push(route);
@@ -588,6 +603,7 @@ fn confirm(
             return Err(ErrorCode::IngressWithdrawalPending.into());
         }
     } else if claim.withdrawal_reason.is_none()
+        && !attachment.withdrawal_requested
         && !matches!(reader.get(&RecordKey::IngressFence(node))?, Some(Record::ExecutionRevision(through)) if through >= generation)
     {
         return Err(ErrorCode::IngressWithdrawalPending.into());
@@ -633,13 +649,99 @@ fn confirm(
 }
 
 pub(super) fn fence(plan: &mut Plan, reader: &impl Reader, node: NodeActor) -> StorageResult<()> {
-    if reader.get(&RecordKey::IngressNode(node))?.is_none() {
+    let current = routes(
+        reader,
+        &RecordKey::IngressNode(node),
+        MAX_INGRESS_LISTENERS_PER_NODE,
+    )?;
+    if current.is_empty() {
+        return Ok(());
+    }
+    let through = sequence(reader)?;
+    if reader.get(&RecordKey::IngressFence(node))? == Some(Record::ExecutionRevision(through)) {
         return Ok(());
     }
     plan.put(
         RecordKey::IngressFence(node),
-        Record::ExecutionRevision(sequence(reader)?),
+        Record::ExecutionRevision(through),
     );
+    let mut queue = fence_queue(reader)?;
+    for route in current {
+        let claim = claim(reader, route)?.ok_or(StoreError::Corrupt)?;
+        let attachment = claim
+            .attachments
+            .iter()
+            .find(|attachment| attachment.node == node && !attachment.withdrawn)
+            .ok_or(StoreError::Corrupt)?;
+        plan.put(
+            RecordKey::IngressFenceEntry(queue.tail),
+            Record::IngressFenceEntry {
+                listener: IngressRetirement {
+                    route,
+                    generation: claim.generation,
+                },
+                node,
+                deadline: attachment.grant_deadline.unwrap_or_default(),
+            },
+        );
+        queue.tail = queue.tail.checked_add(1).ok_or(StoreError::Corrupt)?;
+    }
+    plan.put(RecordKey::IngressFenceQueue, Record::Maintenance(queue));
+    Ok(())
+}
+
+fn fence_queue(reader: &impl Reader) -> StorageResult<Maintenance> {
+    match reader.get(&RecordKey::IngressFenceQueue)? {
+        None => Ok(Maintenance::default()),
+        Some(Record::Maintenance(queue)) if queue.head <= queue.tail => Ok(queue),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+/// A committed clock tick releases a bounded batch of fenced claims. An
+/// unexpired head can delay later entries by at most one grant horizon.
+pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResult<()> {
+    let mut queue = fence_queue(tx)?;
+    let before = queue.head;
+    for _ in 0..maintenance::PRUNE_LIMIT {
+        if queue.head == queue.tail {
+            break;
+        }
+        let key = RecordKey::IngressFenceEntry(queue.head);
+        let Some(Record::IngressFenceEntry {
+            listener,
+            node,
+            deadline,
+        }) = tx.get(&key)?
+        else {
+            return Err(StoreError::Corrupt);
+        };
+        if deadline > at {
+            break;
+        }
+        match confirm(
+            tx,
+            Identity::Internal,
+            listener.route,
+            node,
+            listener.generation,
+            at,
+        ) {
+            Ok(plan) => {
+                for (key, value) in plan.writes {
+                    tx.put(key, value)?;
+                }
+            }
+            Err(Failure::Rejected(ErrorCode::IngressClaimStale)) => {}
+            Err(Failure::Store(error)) => return Err(error),
+            Err(Failure::Rejected(_)) => return Err(StoreError::Corrupt),
+        }
+        tx.put(key, Record::Pruned)?;
+        queue.head += 1;
+    }
+    if before != queue.head {
+        tx.put(RecordKey::IngressFenceQueue, Record::Maintenance(queue))?;
+    }
     Ok(())
 }
 
@@ -658,11 +760,15 @@ pub(super) fn prepare(
             return projection::issue(reader, identity, *node, *identity_revision, observations);
         }
         Mutation::SetIngressLimits { limits } => {
+            if limits.node_refreshes_per_five_seconds < MIN_INGRESS_REFRESHES_PER_FIVE_SECONDS {
+                return Err(ErrorCode::IngressRefreshRateTooLow.into());
+            }
             if !(1..=MAX_INGRESS_ROUTES_PER_PROJECT).contains(&limits.project_routes)
                 || !(1..=MAX_INGRESS_LISTENERS_PER_NODE).contains(&limits.node_listeners)
                 || limits.project_connections == 0
                 || limits.node_connections == 0
-                || !(1..=512).contains(&limits.node_refreshes_per_five_seconds)
+                || limits.node_refreshes_per_five_seconds > 512
+                || !(1..=MAX_INGRESS_IDLE_SECONDS).contains(&limits.connection_idle_seconds)
             {
                 return Err(ErrorCode::IngressInvalid.into());
             }
@@ -854,6 +960,7 @@ mod tests {
                 address: "10.128.0.2".parse().unwrap(),
                 slice_generation: 1,
                 grant_deadline: Some(clock + 10),
+                withdrawal_requested: false,
                 withdrawn: false,
             }],
         };

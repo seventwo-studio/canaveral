@@ -3496,3 +3496,90 @@ async fn ordinary_clock_proposals_are_standalone_only() {
     );
     replica.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn ingress_records_survive_snapshot_install() {
+    let directory = tempdir().unwrap();
+    let id = Uuid::from_u128(1);
+    let source = SqliteStore::create(
+        directory.path().join("ingress-source.db"),
+        OpenOptions {
+            installation_id: Some(id),
+            node_id: Some(id),
+        },
+    )
+    .await
+    .unwrap();
+    let source_ref = &source;
+    canaveral_domain::testing::ingress_conformance_at_checkpoint(
+        source_ref,
+        AT,
+        |route| async move {
+            let project = route.collection.project().unwrap();
+            let marker = StoreMarker {
+                node_id: Uuid::new_v4(),
+                ..source_ref.marker()
+            };
+            source_ref
+                .raft
+                .add_learner(
+                    marker.node_id,
+                    crate::raft::Member::new(marker.node_id),
+                    false,
+                )
+                .await
+                .unwrap();
+            let mut image = snapshot::build(&source_ref.database).await.unwrap();
+            let receiver_dir = tempdir().unwrap();
+            let restored = SqliteStore::create_empty_member(
+                receiver_dir.path().join("ingress-restored.db"),
+                marker,
+            )
+            .await
+            .unwrap();
+            snapshot::install(
+                &restored.database,
+                image.meta.clone(),
+                copy_snapshot(&mut image.snapshot),
+            )
+            .await
+            .unwrap();
+            let keys = [
+                RecordKey::IngressClaim(route),
+                RecordKey::IngressNode(canaveral_domain::NodeActor {
+                    node_id: id,
+                    incarnation: 1,
+                }),
+                RecordKey::IngressPort(9000),
+                RecordKey::IngressProject(project),
+                RecordKey::IngressDelegation(project),
+                RecordKey::ProjectNetwork(project),
+            ];
+            for key in keys {
+                let from_source = source_ref
+                    .database
+                    .snapshot({
+                        let key = key.clone();
+                        move |rows| rows.get(&key)
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    from_source.is_some(),
+                    "expected an ingress record for {key:?}"
+                );
+                let from_snapshot = restored
+                    .database
+                    .snapshot(move |rows| rows.get(&key))
+                    .await
+                    .unwrap();
+                assert_eq!(from_snapshot, from_source);
+            }
+            let mut rebuilt = snapshot::build(&restored.database).await.unwrap();
+            assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
+            restored.shutdown().await.unwrap();
+        },
+    )
+    .await;
+    source.shutdown().await.unwrap();
+}

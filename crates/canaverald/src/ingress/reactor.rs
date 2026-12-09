@@ -78,6 +78,8 @@ impl Working {
         if let Some(policy) = policy {
             if !policy.live(self.clock.as_ref()) {
                 self.stop().await;
+            } else if !policy.fresh(self.clock.as_ref()) {
+                self.stop_listeners().await;
             }
         }
         self.flows.retain(|flow| !flow.task.is_finished());
@@ -86,13 +88,17 @@ impl Working {
 
     async fn stop(&mut self) {
         self.policy.send_replace(None);
-        for (_, task) in std::mem::take(&mut self.listeners) {
-            finish(task).await;
-        }
+        self.stop_listeners().await;
         for flow in self.flows.drain(..) {
             finish(flow.task).await;
         }
         self.next.clear();
+    }
+
+    async fn stop_listeners(&mut self) {
+        for (_, task) in std::mem::take(&mut self.listeners) {
+            finish(task).await;
+        }
     }
 
     async fn replace(
@@ -153,7 +159,8 @@ impl Working {
         for (key, listener) in new_ports {
             let accepted = self.accepted.clone();
             let task = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
+                loop {
+                    let (stream, _) = accept_with_backoff(|| listener.accept()).await;
                     if accepted.try_send((key, stream)).is_err() {
                         tokio::task::yield_now().await;
                     }
@@ -193,6 +200,7 @@ impl Working {
         if let Some(current) = current {
             let mut policy = (*current).clone();
             policy.node_limit = policy.node_limit.min(allowed.node_limit);
+            policy.idle_timeout = policy.idle_timeout.min(allowed.idle_timeout);
             policy.publications.retain(|route, publication| {
                 let Some(new) = allowed.publications.get(route) else {
                     return false;
@@ -309,7 +317,7 @@ impl Working {
         let Some(policy) = self.policy.borrow().clone() else {
             return;
         };
-        if !self.listeners.contains_key(&listener) || !policy.live(self.clock.as_ref()) {
+        if !self.listeners.contains_key(&listener) || !policy.fresh(self.clock.as_ref()) {
             return;
         }
         let Some(publication) = policy.publications.get(&listener.route) else {
@@ -377,6 +385,21 @@ impl Working {
     }
 }
 
+pub(super) async fn accept_with_backoff<T, F, Fut>(mut accept: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+{
+    let mut delay = Duration::from_millis(10);
+    loop {
+        if let Ok(result) = accept().await {
+            return result;
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_millis(250));
+    }
+}
+
 async fn finish(task: JoinHandle<()>) {
     task.abort();
     let _ = task.await;
@@ -405,9 +428,11 @@ async fn serve(
         let mut tick = tokio::time::interval(WATCH_INTERVAL);
         loop {
             let (_, now) = clock.sample().ok_or_else(closed)?;
-            if !open()
-                || now.saturating_sub(activity.load(Ordering::Relaxed)) >= nanos(IDLE_TIMEOUT)
-            {
+            let idle_timeout = watch
+                .borrow()
+                .as_ref()
+                .map_or(0, |policy| policy.idle_timeout);
+            if !open() || now.saturating_sub(activity.load(Ordering::Relaxed)) >= idle_timeout {
                 return Err(closed());
             }
             tick.tick().await;

@@ -168,6 +168,7 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
             address: source,
             slice_generation,
             grant_deadline: None,
+            withdrawal_requested: false,
             withdrawn: false,
         });
     }
@@ -315,11 +316,21 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
     let mut other = fixture_node(&tx, SECOND);
     other.cluster.roles.host.remove(&HostRole::Ingress);
     put_node(&mut tx, other);
-    let paused = projected(&mut tx, HOST, Vec::new());
-    assert!(paused.publications.is_empty());
+    let continuing = projected(
+        &mut tx,
+        HOST,
+        vec![IngressObservation {
+            listener: IngressRetirement {
+                route,
+                generation: 1,
+            },
+            state: IngressRuntimeState::Listening,
+        }],
+    );
+    assert_eq!(continuing.publications[0].project_connections, 512);
     assert_eq!(
         shown(&tx, owner, service).ingress_routes[0].reason,
-        IngressReason::ConnectionSharePending
+        IngressReason::Serving
     );
     let mut clock = maintenance::clock(&tx).unwrap();
     clock.at = healthy.grant_deadline;
@@ -327,4 +338,177 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
         .unwrap();
     let rebalanced = projected(&mut tx, HOST, Vec::new());
     assert_eq!(rebalanced.publications[0].project_connections, 1024);
+    assert!(rebalanced.publications[0].backends.is_empty());
+    assert_eq!(
+        shown(&tx, owner, service).ingress_routes[0].reason,
+        IngressReason::NoReadyReplica
+    );
+}
+
+fn held_ingress_claim() -> (MemoryTransaction, Object) {
+    let (mut tx, service, _, _) = fixture_with_hosts(&[HOST, SECOND], 2, None);
+    let project = service.collection.project().unwrap();
+    let route = object(project, PermanentKind::Route, 10_900);
+    let before = maintenance::clock(&tx).unwrap().at;
+    let attachments = [HOST, SECOND]
+        .into_iter()
+        .enumerate()
+        .map(|(index, node)| IngressAttachment {
+            node,
+            addresses: vec!["192.0.2.1".parse().unwrap()],
+            assignment_id: id(10_901 + index as u128),
+            address: "10.128.0.2".parse().unwrap(),
+            slice_generation: 1,
+            grant_deadline: Some(before + 2 + index as u64),
+            withdrawal_requested: false,
+            withdrawn: false,
+        })
+        .collect();
+    tx.put(
+        RecordKey::IngressClaim(route),
+        Record::IngressClaim(Box::new(IngressClaim {
+            route,
+            route_generation: 1,
+            generation: 1,
+            port: 9000,
+            withdrawal_reason: None,
+            attachments,
+        })),
+    )
+    .unwrap();
+    tx.put(RecordKey::IngressSequence, Record::ExecutionRevision(1))
+        .unwrap();
+    tx.put(
+        RecordKey::IngressProject(project),
+        Record::IngressRoutes(vec![route]),
+    )
+    .unwrap();
+    tx.put(RecordKey::IngressPort(9000), Record::PermanentObject(route))
+        .unwrap();
+    for node in [HOST, SECOND] {
+        tx.put(
+            RecordKey::IngressNode(node),
+            Record::IngressRoutes(vec![route]),
+        )
+        .unwrap();
+    }
+
+    (tx, route)
+}
+
+#[test]
+fn committed_clock_releases_fenced_ingress_claims_only_after_each_grant() {
+    let (mut tx, route) = held_ingress_claim();
+    let project = route.collection.project().unwrap();
+    let fence_at_clock = |tx: &mut MemoryTransaction, node, sequence| {
+        let expected_revision = fixture_node(tx, node).cluster.ledger_revision;
+        assert!(matches!(
+            at_committed_clock(
+                tx,
+                command(
+                    Actor::Node(CONTROL),
+                    sequence,
+                    None,
+                    Mutation::SetPlacementHold {
+                        node,
+                        expected_revision,
+                        hold: PlacementHold {
+                            fenced: true,
+                            draining: false
+                        },
+                    },
+                )
+            ),
+            Applied::Resource(Resource::Node(_))
+        ));
+    };
+    let tick = |tx: &mut MemoryTransaction| {
+        let expected_at = maintenance::clock(tx).unwrap().at;
+        assert_eq!(
+            apply(
+                tx,
+                Command::V2(CommandV2 {
+                    actor: Actor::Internal,
+                    at: 0,
+                    operation: None,
+                    if_match: None,
+                    mutation: Mutation::AdvanceClock {
+                        expected_at,
+                        elapsed_seconds: 1
+                    },
+                })
+            )
+            .unwrap(),
+            Outcome::V1(Applied::Empty)
+        );
+    };
+    fence_at_clock(&mut tx, HOST, 10_910);
+    tick(&mut tx);
+    assert_eq!(
+        tx.get(&RecordKey::IngressNode(HOST)).unwrap(),
+        Some(Record::IngressRoutes(vec![route]))
+    );
+    tick(&mut tx);
+    assert_eq!(tx.get(&RecordKey::IngressNode(HOST)).unwrap(), None);
+    assert_eq!(
+        tx.get(&RecordKey::IngressPort(9000)).unwrap(),
+        Some(Record::PermanentObject(route))
+    );
+    tick(&mut tx);
+    assert_eq!(
+        tx.get(&RecordKey::IngressNode(SECOND)).unwrap(),
+        Some(Record::IngressRoutes(vec![route]))
+    );
+    fence_at_clock(&mut tx, SECOND, 10_911);
+    tick(&mut tx);
+    assert_eq!(tx.get(&RecordKey::IngressNode(SECOND)).unwrap(), None);
+    assert_eq!(tx.get(&RecordKey::IngressClaim(route)).unwrap(), None);
+    assert_eq!(tx.get(&RecordKey::IngressProject(project)).unwrap(), None);
+    assert_eq!(tx.get(&RecordKey::IngressPort(9000)).unwrap(), None);
+}
+
+#[test]
+fn authenticated_ineligible_ingress_node_receives_and_acknowledges_withdrawal() {
+    let (mut tx, route) = held_ingress_claim();
+    let mut node = fixture_node(&tx, HOST);
+    node.cluster.placement.draining = true;
+    put_node(&mut tx, node);
+
+    let withdrawal = IngressRetirement {
+        route,
+        generation: 1,
+    };
+    let projection = projected(&mut tx, HOST, Vec::new());
+    assert!(projection.publications.is_empty());
+    assert_eq!(projection.withdrawals, [withdrawal]);
+
+    let mut node = fixture_node(&tx, HOST);
+    node.cluster.placement.draining = false;
+    let identity_revision = node.cluster.identity.revision;
+    put_node(&mut tx, node);
+    let restored = projected(&mut tx, HOST, Vec::new());
+    assert!(restored.publications.is_empty());
+    assert_eq!(restored.withdrawals, [withdrawal]);
+    assert_eq!(
+        at_committed_clock(
+            &mut tx,
+            command(
+                Actor::Node(HOST),
+                10_912,
+                None,
+                Mutation::ConfirmIngressWithdrawal {
+                    route,
+                    node: HOST,
+                    generation: 1,
+                    identity_revision: Some(identity_revision),
+                }
+            )
+        ),
+        Applied::Empty
+    );
+    assert_eq!(tx.get(&RecordKey::IngressNode(HOST)).unwrap(), None);
+    assert_eq!(
+        tx.get(&RecordKey::IngressNode(SECOND)).unwrap(),
+        Some(Record::IngressRoutes(vec![route]))
+    );
 }

@@ -14,13 +14,7 @@ pub(super) fn issue(
         return Err(ErrorCode::InvalidRequest.into());
     }
     let host = mutation::current_node(reader, node)?;
-    if host.cluster.identity.revision != identity_revision
-        || host.cluster.state != NodeState::Active
-        || !host.cluster.roles.host.contains(&HostRole::Ingress)
-        || host.inventory.platform != HostPlatform::Linux
-        || host.cluster.placement.fenced
-        || host.cluster.placement.draining
-    {
+    if host.cluster.identity.revision != identity_revision {
         return Err(ErrorCode::IngressNodeUnavailable.into());
     }
     let limits = limits(reader)?;
@@ -44,22 +38,34 @@ pub(super) fn issue(
         MAX_INGRESS_LISTENERS_PER_NODE,
     )? {
         let project = route_project(route)?;
-        let claim = claim(reader, route)?.ok_or(StoreError::Corrupt)?;
+        let mut claim = claim(reader, route)?.ok_or(StoreError::Corrupt)?;
         let attachment = claim
             .attachments
-            .iter()
+            .iter_mut()
             .find(|candidate| candidate.node == node && !candidate.withdrawn)
             .ok_or(StoreError::Corrupt)?;
-        if claim.withdrawal_reason.is_some() || claim.generation <= fence {
+        if claim.withdrawal_reason.is_some()
+            || claim.generation <= fence
+            || attachment.withdrawal_requested
+        {
             withdrawals.push(IngressRetirement {
                 route,
                 generation: claim.generation,
             });
             continue;
         }
-        if !eligible(&host, project)
-            || !organisation(reader, project.organisation_id)?
-                .is_some_and(|org| org.state == OrganisationState::Active)
+        if !eligible(&host, project) {
+            attachment.withdrawal_requested = true;
+            withdrawals.push(IngressRetirement {
+                route,
+                generation: claim.generation,
+            });
+            save_claim(&mut plan, claim);
+            plan.put(RecordKey::IngressObservation(route, node), Record::Pruned);
+            continue;
+        }
+        if !organisation(reader, project.organisation_id)?
+            .is_some_and(|org| org.state == OrganisationState::Active)
             || !delegated(reader, project, claim.port)?
             || !attachment.addresses.iter().all(|ip| allowed.contains(ip))
         {
@@ -87,6 +93,27 @@ pub(super) fn issue(
             continue;
         }
         let backends = backends(reader, project, &spec.backend, &network, clock)?;
+        let key = RecordKey::IngressObservation(route, node);
+        if backends.is_empty() {
+            plan.put(
+                key,
+                Record::IngressObservation {
+                    observation: IngressObservation {
+                        listener: IngressRetirement {
+                            route,
+                            generation: claim.generation,
+                        },
+                        state: IngressRuntimeState::NoReadyReplica,
+                    },
+                    until: clock.saturating_add(3),
+                },
+            );
+        } else if matches!(reader.get(&key)?, Some(Record::IngressObservation { observation, .. })
+            if observation.state == IngressRuntimeState::NoReadyReplica)
+            && !plan.writes.iter().any(|(written, _)| *written == key)
+        {
+            plan.put(key, Record::Pruned);
+        }
         let publication = IngressPublication {
             route,
             generation: claim.generation,
@@ -238,6 +265,9 @@ fn report_observations(
     observations: &[IngressObservation],
 ) -> Decision<()> {
     for &observation in observations {
+        if observation.state == IngressRuntimeState::NoReadyReplica {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
         let IngressRetirement { route, generation } = observation.listener;
         let Some(claim) = claim(reader, route)? else {
             continue;
@@ -270,7 +300,12 @@ pub(super) fn observed_reason(
 ) -> Decision<Option<IngressReason>> {
     let now = maintenance::clock(reader)?.at;
     let mut available = false;
-    for attachment in claim.attachments.iter().filter(|row| !row.withdrawn) {
+    let mut no_ready = false;
+    for attachment in claim
+        .attachments
+        .iter()
+        .filter(|row| !row.withdrawn && !row.withdrawal_requested)
+    {
         if matches!(reader.get(&RecordKey::IngressFence(attachment.node))?,
             Some(Record::ExecutionRevision(through)) if through >= claim.generation)
         {
@@ -286,6 +321,10 @@ pub(super) fn observed_reason(
         }
         match observation.state {
             IngressRuntimeState::Listening => available = true,
+            IngressRuntimeState::NoReadyReplica => no_ready = true,
+            IngressRuntimeState::DescriptorLimitInsufficient => {
+                return Ok(Some(IngressReason::DescriptorLimitInsufficient))
+            }
             IngressRuntimeState::ProjectConnectionShareExhausted => {
                 return Ok(Some(IngressReason::ProjectConnectionShareExhausted))
             }
@@ -294,5 +333,7 @@ pub(super) fn observed_reason(
             }
         }
     }
-    Ok(available.then_some(IngressReason::Serving))
+    Ok(available
+        .then_some(IngressReason::Serving)
+        .or_else(|| no_ready.then_some(IngressReason::NoReadyReplica)))
 }

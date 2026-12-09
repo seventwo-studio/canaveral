@@ -1,27 +1,120 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// An allocation stays reserved for its last issued grant, even when a node
-/// disappears from the desired layout.
+/// The original layout stays reserved up to its last full grant. Reduced
+/// continuation grants are tracked separately and never renew that layout.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IngressBudget {
     pub nodes: Vec<NodeActor>,
     pub limit: u16,
     pub expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    continuations: Vec<Continuation>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Continuation {
+    node: NodeActor,
+    share: u16,
+    expires_at: Timestamp,
 }
 
 impl IngressBudget {
+    fn new(nodes: Vec<NodeActor>, limit: u16, expires_at: Timestamp) -> Self {
+        Self {
+            nodes,
+            limit,
+            expires_at,
+            continuations: Vec::new(),
+        }
+    }
+
     fn share(&self, node: NodeActor) -> Option<u16> {
-        let index = self.nodes.binary_search(&node).ok()?;
-        let count = u16::try_from(self.nodes.len()).ok()?;
-        let each = self.limit / count;
-        Some(each + if index == 0 { self.limit % count } else { 0 })
+        share(&self.nodes, self.limit, node)
+    }
+
+    fn can_install(&self, desired: &[NodeActor], limit: u16, clock: Timestamp) -> bool {
+        clock >= self.expires_at
+            && self.continuations.iter().all(|grant| {
+                grant.expires_at <= clock
+                    || grant.share <= share(desired, limit, grant.node).unwrap_or_default()
+            })
+    }
+
+    fn grant(
+        &mut self,
+        desired: Vec<NodeActor>,
+        limit: u16,
+        node: NodeActor,
+        clock: Timestamp,
+        expires_at: Timestamp,
+    ) -> Option<u16> {
+        self.continuations.retain(|grant| clock < grant.expires_at);
+        if self.nodes == desired && self.limit == limit {
+            // Every continuation was at most its original share.
+            self.expires_at = self.expires_at.max(expires_at).max(
+                self.continuations
+                    .iter()
+                    .map(|grant| grant.expires_at)
+                    .max()
+                    .unwrap_or_default(),
+            );
+            self.continuations.clear();
+            return self.share(node);
+        }
+        if self.can_install(&desired, limit, clock) {
+            let carry = self
+                .continuations
+                .iter()
+                .map(|grant| grant.expires_at)
+                .max()
+                .unwrap_or_default();
+            *self = Self::new(desired, limit, expires_at.max(carry));
+            return self.share(node);
+        }
+
+        // A removed holder may still be partitioned. Clamp every continuation
+        // to what that exact holder already had, even across repeated changes.
+        let held = if clock < self.expires_at {
+            self.share(node)
+        } else {
+            self.continuations
+                .iter()
+                .filter(|grant| grant.node == node)
+                .map(|grant| grant.share)
+                .max()
+        }?;
+        let amount = held.min(share(&desired, limit, node)?);
+        if amount > 0 {
+            // One entry per holder and committed second suffices. A smaller
+            // grant at a later second cannot prolong a larger old share.
+            if let Some(grant) = self
+                .continuations
+                .iter_mut()
+                .find(|grant| grant.node == node && grant.expires_at == expires_at)
+            {
+                grant.share = grant.share.max(amount);
+            } else {
+                self.continuations.push(Continuation {
+                    node,
+                    share: amount,
+                    expires_at,
+                });
+            }
+        }
+        Some(amount)
     }
 }
 
-/// All routes in the project use the same split. A withdrawal or limit
-/// change stops extending the old layout. New grants wait out its deadline.
+fn share(nodes: &[NodeActor], limit: u16, node: NodeActor) -> Option<u16> {
+    let index = nodes.binary_search(&node).ok()?;
+    let count = u16::try_from(nodes.len()).ok()?;
+    let each = limit / count;
+    Some(each + if index == 0 { limit % count } else { 0 })
+}
+
 pub(super) fn shares(
     reader: &impl Reader,
     node: NodeActor,
@@ -36,22 +129,12 @@ pub(super) fn shares(
         let nodes = participants(reader, project)?;
         let key = RecordKey::IngressBudget(project);
         let mut budget = match reader.get(&key)? {
-            Some(Record::IngressBudget(current)) if clock < current.expires_at => {
-                if current.limit != limit || current.nodes != nodes {
-                    continue;
-                }
-                current
-            }
-            Some(Record::IngressBudget(_)) | None => IngressBudget {
-                nodes,
-                limit,
-                expires_at,
-            },
+            Some(Record::IngressBudget(current)) => current,
+            None => IngressBudget::new(nodes.clone(), limit, expires_at),
             _ => return Err(StoreError::Corrupt.into()),
         };
-        if let Some(share) = budget.share(node) {
-            shares.insert(project, share);
-            budget.expires_at = budget.expires_at.max(expires_at);
+        if let Some(amount) = budget.grant(nodes, limit, node, clock, expires_at) {
+            shares.insert(project, amount);
             plan.put(key, Record::IngressBudget(budget));
         }
     }
@@ -74,7 +157,7 @@ fn participants(reader: &impl Reader, project: ProjectScope) -> Decision<Vec<Nod
         for attachment in claim
             .attachments
             .iter()
-            .filter(|attachment| !attachment.withdrawn)
+            .filter(|attachment| !attachment.withdrawn && !attachment.withdrawal_requested)
         {
             let node = attachment.node;
             if nodes.contains(&node) || unavailable.contains(&node) {
@@ -117,9 +200,10 @@ pub(super) fn transitioning(reader: &impl Reader, project: ProjectScope) -> Deci
     else {
         return Ok(false);
     };
-    Ok(maintenance::clock(reader)?.at < budget.expires_at
-        && (budget.limit != limits(reader)?.project_connections
-            || budget.nodes != participants(reader, project)?))
+    let limit = limits(reader)?.project_connections;
+    let desired = participants(reader, project)?;
+    Ok((budget.limit != limit || budget.nodes != desired)
+        && !budget.can_install(&desired, limit, maintenance::clock(reader)?.at))
 }
 
 #[cfg(test)]
@@ -127,16 +211,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retained_ingress_shares_conserve_capacity_across_layout_and_cap_changes() {
+        let node = |i| NodeActor {
+            node_id: Uuid::from_u128(i),
+            incarnation: 1,
+        };
+        let a = node(1);
+        let b = node(2);
+        let c = node(3);
+        for (desired, cap, first, second, next) in [
+            (vec![a, b, c], 120, Some(40), Some(40), Some(40)),
+            (vec![a], 120, Some(60), None, None),
+            (vec![a, b], 160, Some(60), Some(60), None),
+            (vec![a, b], 80, Some(40), Some(40), None),
+        ] {
+            let old_limit = 120;
+            let old_expires = 35;
+            let mut budget = IngressBudget::new(vec![a, b], old_limit, old_expires);
+            for (actor, expected) in [(a, first), (b, second), (c, None)] {
+                let got = budget.grant(desired.clone(), cap, actor, 10, 45);
+                assert_eq!(got, expected);
+                assert_eq!(budget.expires_at, old_expires);
+                assert!(got.unwrap_or_default() <= budget.share(actor).unwrap_or_default());
+            }
+            // Both old holders can use their last full grant until expiry.
+            assert_eq!(
+                budget.share(a).unwrap() + budget.share(b).unwrap(),
+                old_limit
+            );
+            for (actor, expected) in [
+                (a, share(&desired, cap, a)),
+                (b, share(&desired, cap, b)),
+                (c, next),
+            ] {
+                assert_eq!(
+                    budget.grant(desired.clone(), cap, actor, old_expires, 70),
+                    expected
+                );
+            }
+            assert_eq!(
+                [a, b, c]
+                    .into_iter()
+                    .map(|actor| budget.share(actor).unwrap_or_default())
+                    .sum::<u16>(),
+                cap
+            );
+        }
+
+        // A second transition removes a holder whose continuation outlived
+        // the original grant. Another holder stays at its already held share.
+        let mut budget = IngressBudget::new(vec![a, b], 120, 35);
+        assert_eq!(budget.grant(vec![a, b, c], 120, b, 10, 45), Some(40));
+        assert_eq!(budget.grant(vec![a, b, c], 120, a, 11, 46), Some(40));
+        assert_eq!(budget.grant(vec![a, c], 120, a, 35, 70), Some(40));
+        assert_eq!(budget.grant(vec![a, c], 120, c, 35, 70), None);
+        assert_eq!(budget.grant(vec![a, c], 120, c, 45, 80), Some(60));
+    }
+
+    #[test]
     fn project_share_division_is_deterministic_and_conserves_capacity() {
         let node = |i| NodeActor {
             node_id: Uuid::from_u128(i),
             incarnation: 1,
         };
-        let mut budget = IngressBudget {
-            nodes: vec![node(1), node(2), node(9)],
-            limit: 1024,
-            expires_at: 20,
-        };
+        let mut budget = IngressBudget::new(vec![node(1), node(2), node(9)], 1024, 20);
         assert_eq!(budget.share(node(1)), Some(342));
         assert_eq!(budget.share(node(2)), Some(341));
         assert_eq!(budget.share(node(9)), Some(341));

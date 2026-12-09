@@ -8,6 +8,7 @@ pub const MAX_INGRESS_PORT_RANGES: usize = 64;
 pub const MAX_INGRESS_NODES_PER_ROUTE: usize = 64;
 pub const MAX_INGRESS_LISTENERS_PER_NODE: u16 = 512;
 pub const MAX_INGRESS_ROUTES_PER_PROJECT: u16 = 256;
+pub const MIN_INGRESS_REFRESHES_PER_FIVE_SECONDS: u16 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +25,14 @@ pub struct IngressLimits {
     pub node_listeners: u16,
     pub node_connections: u16,
     pub node_refreshes_per_five_seconds: u16,
+    #[serde(default = "default_idle_seconds")]
+    pub connection_idle_seconds: u32,
+}
+
+pub const MAX_INGRESS_IDLE_SECONDS: u32 = 86_400;
+
+const fn default_idle_seconds() -> u32 {
+    60
 }
 
 impl Default for IngressLimits {
@@ -34,6 +43,7 @@ impl Default for IngressLimits {
             node_listeners: 64,
             node_connections: 8_192,
             node_refreshes_per_five_seconds: 64,
+            connection_idle_seconds: default_idle_seconds(),
         }
     }
 }
@@ -55,6 +65,8 @@ pub struct IngressAttachment {
     pub slice_generation: Version,
     // Any grant issued for this listener must first extend this watermark.
     pub grant_deadline: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawal_requested: bool,
     pub withdrawn: bool,
 }
 
@@ -95,6 +107,7 @@ pub enum IngressReason {
     ListenerPending,
     Serving,
     BackendUnresolved,
+    NoReadyReplica,
     NodeUnavailable,
     BindAddressRevoked,
     DelegationRevoked,
@@ -102,6 +115,7 @@ pub enum IngressReason {
     ProjectConnectionShareExhausted,
     NodeConnectionLimitExhausted,
     ConnectionSharePending,
+    DescriptorLimitInsufficient,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -173,6 +187,8 @@ pub const MAX_INGRESS_OBSERVATIONS: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IngressRuntimeState {
+    NoReadyReplica,
+    DescriptorLimitInsufficient,
     Listening,
     ProjectConnectionShareExhausted,
     NodeConnectionLimitExhausted,

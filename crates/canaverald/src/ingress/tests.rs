@@ -303,3 +303,107 @@ async fn ingress_tcp_enforces_node_limit_and_joins_streams_before_withdrawal_pro
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn ingress_tcp_freshness_stops_new_connections_and_preserves_a_granted_stream() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, route, clock, mut horizon, mut projection) = fixture(address.port());
+    let flow = &mut projection.publications[0].backends[0];
+    flow.port = backend.local_addr().unwrap().port();
+    flow.valid_until = projection.grant_deadline;
+    horizon.lease_deadline_nanos = BEGIN + nanos(Duration::from_secs(8));
+    let engine = Engine::spawn(node, clock.clone(), Arc::new(TestConnector)).unwrap();
+    engine
+        .reconcile(
+            horizon,
+            projection,
+            vec![BoundPort {
+                route,
+                generation: 1,
+                listener,
+            }],
+        )
+        .await
+        .unwrap();
+    let (mut client, mut upstream) = pair(address, &backend).await;
+    clock
+        .time
+        .store(BEGIN + nanos(MAX_SNAPSHOT_AGE), Ordering::Relaxed);
+    tokio::time::timeout(LIMIT, async {
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    upstream.write_all(b"held").await.unwrap();
+    let mut buffer = [0; 4];
+    tokio::time::timeout(LIMIT, client.read_exact(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer, b"held");
+    clock
+        .time
+        .store(horizon.lease_deadline_nanos, Ordering::Relaxed);
+    closed_stream(&mut client).await;
+}
+
+#[test]
+fn ingress_descriptor_budget_counts_both_stream_ends_and_listeners() {
+    assert!(!descriptor_budget_allows(Some(149), 2, 10));
+    assert!(descriptor_budget_allows(Some(150), 2, 10));
+    assert!(!descriptor_budget_allows(Some(150), 3, 10));
+    assert!(descriptor_budget_allows(None, 512, u16::MAX));
+}
+
+#[tokio::test]
+async fn ingress_accept_recovers_after_transient_socket_errors() {
+    let mut calls = 0;
+    let value = tokio::time::timeout(
+        LIMIT,
+        reactor::accept_with_backoff(|| {
+            calls += 1;
+            std::future::ready(match calls {
+                1 => Err(io::Error::from_raw_os_error(libc::EMFILE)),
+                2 => Err(io::ErrorKind::ConnectionAborted.into()),
+                _ => Ok(9),
+            })
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!((calls, value), (3, 9));
+}
+
+#[tokio::test]
+async fn ingress_tcp_uses_the_configured_idle_timeout() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, route, clock, mut horizon, mut projection) = fixture(address.port());
+    projection.publications[0].backends[0].port = backend.local_addr().unwrap().port();
+    projection.limits.connection_idle_seconds = 1;
+    horizon.lease_deadline_nanos = BEGIN + nanos(Duration::from_secs(8));
+    let engine = Engine::spawn(node, clock.clone(), Arc::new(TestConnector)).unwrap();
+    engine
+        .reconcile(
+            horizon,
+            projection,
+            vec![BoundPort {
+                route,
+                generation: 1,
+                listener,
+            }],
+        )
+        .await
+        .unwrap();
+    let (mut client, _upstream) = pair(address, &backend).await;
+    clock
+        .time
+        .store(BEGIN + nanos(Duration::from_secs(1)), Ordering::Relaxed);
+    closed_stream(&mut client).await;
+}

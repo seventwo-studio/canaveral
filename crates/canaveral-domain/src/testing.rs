@@ -5,7 +5,7 @@ use crate::*;
 use uuid::Uuid;
 
 mod ingress;
-pub use ingress::ingress_conformance;
+pub use ingress::{ingress_conformance, ingress_conformance_at_checkpoint};
 
 const AT: Timestamp = 1_000;
 

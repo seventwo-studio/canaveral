@@ -15,6 +15,7 @@ pub const MAX_HOST_PROJECT_NETWORKS: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct ProjectNetwork {
     slot: u8,
+    #[serde(deserialize_with = "numbered_slots")]
     slices: BTreeMap<u8, Slice>,
 }
 
@@ -26,8 +27,33 @@ struct Slice {
     members: BTreeMap<Uuid, u8>,
     #[serde(default)]
     routed: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "numbered_slots"
+    )]
     retired: BTreeMap<u8, Version>,
+}
+
+// Snapshot rows are tagged envelopes. Their buffered maps retain JSON
+// object keys as strings, including keys serialized from numeric slots.
+fn numbered_slots<'de, D, V>(decoder: D) -> Result<BTreeMap<u8, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    BTreeMap::<String, V>::deserialize(decoder)?
+        .into_iter()
+        .map(|(key, value)| {
+            let slot = key.parse::<u8>().map_err(serde::de::Error::custom)?;
+            if slot.to_string() != key {
+                return Err(serde::de::Error::custom(
+                    "noncanonical project network slot",
+                ));
+            }
+            Ok((slot, value))
+        })
+        .collect()
 }
 
 /// A generation binds authority and cleanup to one incarnation of a slice.
