@@ -965,7 +965,7 @@ fn open_socket(target: &Target) -> io::Result<TcpStream> {
 #[cfg(all(test, feature = "native-host-fixture"))]
 mod native;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-host-fixture"))]
 mod tests {
     use super::*;
 

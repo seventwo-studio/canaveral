@@ -2,6 +2,7 @@ use super::*;
 use canaverald::ingress::Engine;
 use serde_json::Value;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command as Process;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -305,8 +306,10 @@ async fn routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse() 
     let first = network::NetNamespace::ingress().unwrap();
     let second = network::NetNamespace::ingress().unwrap();
     connect_mesh(&first, &second);
-    let local_state = tempfile::tempdir().unwrap();
-    let remote_state = tempfile::tempdir().unwrap();
+    let mut journal = tempfile::Builder::new();
+    journal.permissions(fs::Permissions::from_mode(0o700));
+    let local_state = journal.tempdir().unwrap();
+    let remote_state = journal.tempdir().unwrap();
     let mut local = controller(&first, &local_state.path().canonicalize().unwrap());
     let mut remote = controller(&second, &remote_state.path().canonicalize().unwrap());
     let floors = network_floors();
