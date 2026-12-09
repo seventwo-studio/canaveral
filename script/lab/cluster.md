@@ -939,6 +939,83 @@ namespace, with a /26 slice per host in a /20 per project.
   logged and traffic stayed down until the routes were added by hand;
   with both drop-ins, nothing was interrupted.
 
+## Result at 28c086b9: phase 6 acceptance (single-machine rehearsal)
+
+The same three guests on one Mac ran this result. It is not
+separate-machine acceptance. 28c086b9 contains 17e5ebc1, which adds the
+underlay route check, and it replaced 55526783 on all three guests in
+place. All gates reopened with both paths and the two replicas were
+Ready 35 seconds after the host restarts.
+
+| Check | Head | Result |
+| --- | --- | --- |
+| Routed project networks: a /26 slice per host, no IPv6 on project links | 8d4053b0 | Pass |
+| Cross-host names and HTTP between replicas on c2 and c3 over `cnvwg0` | 8d4053b0 | Pass |
+| Project isolation: other projects, host, peers, endpoints and control unreachable; only the task's own gateway port 53 answers | 8d4053b0 | Pass |
+| Scale-down withdraws the removed replica's name (0.58 s remote, 0.12 s local) | 8d4053b0 | Pass |
+| Last workload on a host removes its slice locally and on the peer | 8d4053b0 | Pass |
+| Mesh route deleted: diverged, repaired, remote names back in 2.1 s | 8d4053b0 | Pass |
+| Linux mesh wire fixture (`test_mesh_linux.sh`) | 28c086b9 | Pass |
+| Daemon mesh script, eight asserts including `ACTUAL_DAEMON_MESH_PROVISION_PROJECT_LINKS` and `ACTUAL_DAEMON_MESH_UNDERLAY_ROUTE_RESTORE`; `core/linux-mesh-wire` coverage check | 28c086b9 | Pass |
+| networkd restart without drop-ins: `mesh_underlay_route_missing` logged and in status, remote names stop, gate stays open | 28c086b9 | Pass |
+| `provision_mesh_linux.sh prepare` restores the routes with project bridges present; `mesh_underlay_route_restored` logged | 28c086b9 | Pass |
+| networkd restart with both drop-ins: no interruption, no condition | 28c086b9 | Pass |
+
+- networkd restart on c2 without the drop-ins, run twice. Both peer
+  routes went. The member logged `mesh_underlay_route_missing` for both
+  endpoints and peers 0.08 and 0.39 seconds after the restart. Local
+  status showed `needsOperator: mesh_underlay_route_missing` and both
+  peers `underlayRouteMissing` with no verified path by the next poll,
+  0.30 and 0.47 seconds after it. c2's client stopped receiving c3's
+  replica address 0.30 and 0.50 seconds after the restart. Every gate
+  stayed open, and c1 and c3 kept their verified path to each other.
+  c1 and c3 marked c2 unverified 16.8 and 18.2 seconds after the
+  restart, and c3's client stopped receiving c2's address at 18.3
+  seconds.
+- Recovery: `prepare` ran 25.2 and 25.5 seconds after the restart and
+  exited 0 with the project bridges present. The member logged
+  `mesh_underlay_route_restored` 0.36 and 0.39 seconds after `prepare`
+  started, and `needsOperator` cleared at the next poll. HTTP from c2's
+  client to c3's replica returned 1.8 and 3.2 seconds after `prepare`
+  started; both answers were back in every client 3.6 and 5.2 seconds
+  after it.
+- Observation: during the episode c2's own client also lost the name of
+  c2's healthy local replica. It got SERVFAIL from 23.8 and 27.9 seconds
+  after the restart (in the second run, 9.7 seconds after c3 marked c2
+  unverified) until 2.1 and 3.5 seconds after `prepare` started, and the
+  local address came back 1.5 and 1.6 seconds after the remote one. The local
+  resolver serves a name only while control's committed endpoint
+  evidence is current, and no log line names the lapse.
+- With both drop-ins on c2, `systemctl restart systemd-networkd`
+  re-acquired the DHCP address and changed nothing: for 75 seconds
+  every sample on c1, c2 and c3 showed both answers, HTTP 200, all paths
+  verified and no condition, and the three peer routes stayed.
+- The mesh wire fixture failed once at 17e5ebc1 in the stage
+  "restarted adapter stays closed through apply and path selection": no
+  echo reply over the overlay to 10.123.42.2, with no handshake on the
+  fixture's peers. It passed at 55526783, 7ab446c2 and 28c086b9, so it
+  is recorded as an intermittent failure without a
+  cause.
+
+The two drop-ins on each host:
+
+```ini
+# /etc/systemd/networkd.conf.d/canaveral-mesh.conf
+[Network]
+ManageForeignRoutes=no
+ManageForeignRoutingPolicyRules=no
+```
+
+```ini
+# /etc/systemd/network/<uplink .network file name>.network.d/keep-dhcp.conf
+# (10-netplan-eth0.network.d in these guests)
+[Network]
+KeepConfiguration=dhcp
+```
+
+Without them, rerun `provision_mesh_linux.sh prepare` with the host's
+original arguments after networkd restarts.
+
 To leave and join again from a clean state, stop the host's units, then
 remove its containerd tasks and containers, the images of the
 organisation's namespace and the namespace itself, before the new
@@ -952,6 +1029,8 @@ that the task, namespace, veth, rules and DNS answer are gone before
 releasing the guest runtime and stopping the guests. Retain the guests
 for the next rehearsal.
 
-Retained guests fill their 15 GiB disks. Before a build, remove an
-inactive `/opt/canaveral-lab/target/debug/incremental` directory when no
-`cargo` or `rustc` process is running.
+Retained guests fill their 15 GiB disks. Before a build, remove the
+inactive `/opt/canaveral-lab/target` directory when no `cargo` or
+`rustc` process is running; removing only `debug/incremental` left too
+little space to link the mesh wire test and the daemon in one target.
+Move a kept binary out of the target with `mv` rather than copying it.
