@@ -479,7 +479,9 @@ transfer ID for every operation. It processes one operation at a time
 and negotiates the smaller configured chunk size. A new lane can resume
 the transfer at its confirmed offset after a connection loss. The host
 closes an idle lane after 30 seconds. The client retires cached lanes
-before that and can reclaim an idle lane to admit a different transfer.
+before that, and can evict an idle lane to retry admission once when a
+connection to the same host is refused. It verifies the cached host
+certificate against current trust before reuse.
 
 A lane carries at most 128 KiB of encoded request or reply assembled in
 credit-controlled chunks. At the defaults, the encoded message and one
@@ -489,8 +491,11 @@ ordinary version 2 operations have a 15-second deadline. Version 2
 allows 120 seconds of guest work for upload Finish and download Open,
 with a 135-second relay reply budget. The guest continues to process
 heartbeats and cancellation frames during that work. Long operations
-need a guest agent with the blocking worker. A lost publication reply
-still uses the receipt for its original channel.
+need a guest agent with the blocking worker. During Finish or Open,
+other guest calls on that lease wait on the ordered queue. A large
+Finish against a version 1 peer can time out and return
+`capability_publish_uncertain`. A matching retry returns the
+publication receipt for the original channel when evidence is available.
 
 The host checks trust and committed lease authority before dispatch,
 then rechecks both and the guest generation before responding. An
@@ -500,7 +505,9 @@ closed after five seconds. The host stops sending transfer data within
 11 seconds once revocation is visible to an authoritative read. That
 allows five seconds for a check already in flight, one polling interval
 and five seconds for the next check. Bytes already sent can still
-arrive. Clients use the existing `canaveral.capability.v1` WebSocket
+arrive. A transient authority read failure closes the data lane and
+preserves the guest session. Confirmed authority loss revokes the guest
+session and retires its staging. Clients use the existing `canaveral.capability.v1` WebSocket
 and the advertised channel for every managed transfer step.
 
 A Linux or macOS guest supervisor opts in by supplying

@@ -2450,6 +2450,8 @@ coverage:
         tests:
           - canaverald::capability_host::remote::tests::separate_data_listener_forwards_both_file_directions_on_one_guest_session
           - canaverald::capability_host::remote::tests::reusable_data_lane_stops_on_change_and_poll_during_credit_wait
+          - canaverald::capability_host::remote::tests::cached_lane_refuses_host_removed_from_client_trust
+          - canaverald::capability_host::remote::tests::full_host_pool_can_reclaim_an_idle_reusable_lane
           - canaverald::capability_host::remote::tests::reusable_relay_completes_slow_snapshot_from_real_agent
   - capabilities:
       - feature:bulk-guest-configured-byte-bound
@@ -2468,6 +2470,9 @@ coverage:
         tests:
           - canaverald::capability_host::remote::retained::tests::retained_transfers_count_against_staging_after_the_request_finishes
           - canaverald::capability_host::remote::retained::tests::publish_retries_return_only_evidence_or_uncertainty
+          - canaverald::capability_host::remote::retained::tests::publish_without_a_reservation_or_receipt_is_uncertain
+          - canaverald::capability_host::remote::tests::transient_bulk_failure_preserves_guest_until_authority_is_revoked
+          - canaverald::capability_host::remote::tests::host_expires_one_upload_without_interrupting_a_siblings_chunk
           - canaverald::capability_host::remote::retained::tests::retiring_a_publication_preserves_evidence_across_sessions_and_leases
           - canaverald::capability_host::remote::retained::tests::expired_reservation_does_not_retire_an_active_sibling
           - canaverald::capability_host::remote::tests::publish_retry_after_guest_disconnect_remains_uncertain

@@ -191,6 +191,27 @@ impl Retained {
             .any(|key| key.scope == scope)
     }
 
+    #[cfg(test)]
+    pub(super) fn has_upload(&self, scope: LeaseScope, id: u64) -> bool {
+        self.records
+            .lock()
+            .unwrap()
+            .transfers
+            .keys()
+            .any(|key| key.scope == scope && key.transfer == id && !key.download)
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_upload(&self, scope: LeaseScope, id: u64) {
+        let mut records = self.records.lock().unwrap();
+        let (_, row) = records
+            .transfers
+            .iter_mut()
+            .find(|(key, _)| key.scope == scope && key.transfer == id && !key.download)
+            .expect("active upload");
+        row.idle_until = Instant::now();
+    }
+
     pub(super) fn ceiling(&self) -> u64 {
         self.bytes.per_transfer
     }
@@ -418,7 +439,10 @@ impl TransferCall {
                     tick.tick().await;
                     if host.hop.connector.managed_agent_generation(caller.target)
                         != Some(generation)
-                        || host.validate(&peer, &open).await.is_err()
+                        || host
+                            .validate_data_authority(&peer, &open)
+                            .await
+                            .is_err_and(Refusal::revokes_session)
                     {
                         return true;
                     }
@@ -711,6 +735,17 @@ mod tests {
         assert!(matches!(
             registry.admit(job, &begin(3, 8), &limits(), NonZeroU64::MIN),
             Ok(AdmissionResult::Forward(_))
+        ));
+    }
+
+    #[test]
+    fn publish_without_a_reservation_or_receipt_is_uncertain() {
+        let registry =
+            Arc::new(Retained::new(AdmissionLimits::default(), StagingLimits::default()).unwrap());
+        let finish = upload(2, Upload::Finish(TransferId { transfer: 1 }));
+        assert!(matches!(
+            registry.admit(scope(4, 10), &finish, &limits(), NonZeroU64::MIN),
+            Ok(AdmissionResult::Reply(Reply::Unknown))
         ));
     }
 

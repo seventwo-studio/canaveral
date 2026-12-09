@@ -123,6 +123,8 @@ struct State {
     revoke_after_read: AtomicBool,
     deadline: AtomicU64,
     bulk_reads: AtomicU64,
+    bulk_unavailable: AtomicBool,
+    unavailable_bulk_reads: AtomicU64,
     checking: Notify,
     release: Notify,
 }
@@ -138,6 +140,8 @@ impl State {
             revoke_after_read: AtomicBool::new(false),
             deadline: AtomicU64::new(1000),
             bulk_reads: AtomicU64::new(0),
+            bulk_unavailable: false.into(),
+            unavailable_bulk_reads: 0.into(),
             checking: Notify::new(),
             release: Notify::new(),
         }
@@ -172,6 +176,10 @@ impl Store for State {
             } => {
                 assert_eq!(control, CONTROL);
                 self.bulk_reads.fetch_add(1, SeqCst);
+                if self.bulk_unavailable.load(SeqCst) {
+                    self.unavailable_bulk_reads.fetch_add(1, SeqCst);
+                    return Ok(Err(ErrorCode::Unavailable));
+                }
                 if self.hold.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)) == Ok(1) {
                     self.checking.notify_one();
                     self.release.notified().await;
@@ -1460,12 +1468,20 @@ fn upload_call(channel: Uuid, mutation: Option<u64>, step: contract::Upload) -> 
 }
 
 fn begin_upload(channel: Uuid, id: u64) -> (CapabilityCall, contract::Reply) {
+    begin_upload_with_bytes(channel, id, b"")
+}
+
+fn begin_upload_with_bytes(
+    channel: Uuid,
+    id: u64,
+    contents: &[u8],
+) -> (CapabilityCall, contract::Reply) {
     let call = upload_call(
         channel,
         Some(id),
         contract::Upload::Begin(contract::UploadBegin {
             path: format!("file-{id}"),
-            manifest: contract::Manifest::of(b""),
+            manifest: contract::Manifest::of(contents),
             replace: false,
             mode: 0o600,
         }),
@@ -1762,8 +1778,164 @@ async fn stalled_host_data_listener_keeps_control_slots_available() {
 }
 
 #[tokio::test]
+async fn transient_bulk_failure_preserves_guest_until_authority_is_revoked() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let channel = lab.open_files().await;
+    let (begin, position) = begin_upload(channel, 1);
+    answer_transfer(&mut lab, begin.clone(), position.clone()).await;
+    let mut session = lab.local.session(lab.caller, Some(channel)).unwrap();
+    let mut lane = lab.client.take_cached_lane(lab.caller, &begin).unwrap();
+
+    lab.store.bulk_unavailable.store(true, SeqCst);
+    lab.changes.notify();
+    assert!(timeout(
+        CAPABILITY_CONNECT_TIMEOUT,
+        lane.transport().unwrap().read_u8()
+    )
+    .await
+    .unwrap()
+    .is_err());
+    drop(lane);
+    // The data lane has closed. Leave the failure active through an
+    // independent retained-transfer check before trying the same session.
+    timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+        let mut poll = interval(Duration::from_millis(10));
+        while lab.store.unavailable_bulk_reads.load(SeqCst) < 2 {
+            poll.tick().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(lab.service.retained.has_upload(lab.caller.target.scope, 1));
+    lab.store.bulk_unavailable.store(false, SeqCst);
+    let status = upload_call(
+        channel,
+        None,
+        contract::Upload::Status(contract::TransferId { transfer: 1 }),
+    );
+    answer_transfer(&mut lab, status, position).await;
+
+    // Expire only the authoritative bulk proof. The coarse local lookup
+    // still returns the lease, so this must close via the bulk checks.
+    lab.store.deadline.store(0, SeqCst);
+    lab.changes.notify();
+    timeout(CAPABILITY_CONNECT_TIMEOUT, session.failure())
+        .await
+        .unwrap();
+    wait_for_staging_release(&lab.service.retained, lab.caller.target.scope).await;
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn host_expires_one_upload_without_interrupting_a_siblings_chunk() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let channel = lab.open_files().await;
+    for id in [1, 2] {
+        let (begin, position) = begin_upload_with_bytes(channel, id, b"x");
+        answer_transfer(&mut lab, begin, position).await;
+    }
+    let scope = lab.caller.target.scope;
+    assert!(lab.service.retained.has_upload(scope, 1));
+    assert!(lab.service.retained.has_upload(scope, 2));
+    lab.service.retained.expire_upload(scope, 1);
+    timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+        let mut poll = interval(Duration::from_millis(10));
+        while lab.service.retained.has_upload(scope, 1) {
+            poll.tick().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(lab.service.retained.has_upload(scope, 2));
+
+    let chunk = upload_call(
+        channel,
+        Some(3),
+        contract::Upload::Chunk(contract::UploadChunk {
+            transfer: 2,
+            offset: 0,
+            data: contract::Bytes::new(b"x".to_vec()).unwrap(),
+        }),
+    );
+    answer_transfer(
+        &mut lab,
+        chunk,
+        contract::Reply::from_result(Ok(contract::TransferPosition {
+            transfer: 2,
+            offset: 1,
+        })),
+    )
+    .await;
+    assert_eq!(lab.guest.connects.load(SeqCst), 1);
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cached_lane_refuses_host_removed_from_client_trust() {
+    let mut lab = Loopback::start(AdmissionLimits::default()).await;
+    let channel = lab.open_files().await;
+    let (begin, position) = begin_upload(channel, 1);
+    answer_transfer(&mut lab, begin.clone(), position).await;
+    assert!(lab.client.cached_address(lab.caller, &begin).is_some());
+    {
+        let mut nodes = lab.client.store.nodes.lock().unwrap();
+        // The host record remains active, but its cached leaf uses the old key.
+        nodes[1].cluster.identity.enrolment_public_key =
+            nodes[2].cluster.identity.enrolment_public_key.clone();
+    }
+    assert!(tls::Cluster::load(&*lab.client.store)
+        .await
+        .unwrap()
+        .host(HOST)
+        .is_ok());
+    let status = upload_call(
+        channel,
+        None,
+        contract::Upload::Status(contract::TransferId { transfer: 1 }),
+    );
+    assert_eq!(
+        timeout(
+            CAPABILITY_CONNECT_TIMEOUT,
+            lab.client.invoke_transfer(lab.caller, status)
+        )
+        .await
+        .unwrap(),
+        Err(ErrorCode::CapabilityUnavailable),
+    );
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn full_host_pool_can_reclaim_an_idle_reusable_lane() {
+    let mut lab = Loopback::start_with_data_limits(
+        AdmissionLimits::default(),
+        [],
+        data::DataLimits {
+            streams: 1,
+            ..data::DataLimits::default()
+        },
+    )
+    .await;
+    let channel = lab.open_files().await;
+    let (first, position) = begin_upload(channel, 1);
+    answer_transfer(&mut lab, first.clone(), position).await;
+    assert!(lab.client.cached_address(lab.caller, &first).is_some());
+
+    let (second, position) = begin_upload(channel, 2);
+    answer_transfer(&mut lab, second.clone(), position).await;
+    assert!(lab.client.cached_address(lab.caller, &first).is_none());
+    assert!(lab.client.cached_address(lab.caller, &second).is_some());
+    assert!(lab.service.retained.has_upload(lab.caller.target.scope, 1));
+    lab.stop.send_replace(());
+    lab.host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn reusable_data_lane_stops_on_change_and_poll_during_credit_wait() {
-    for notify in [true, false] {
+    for (notify, unavailable) in [(true, false), (false, false), (true, true)] {
         let (nodes, client_leaf, host_leaf) = credentials();
         let kind = CredentialKind::LeaseKey;
         let token = kind.generate().unwrap();
@@ -1822,7 +1994,13 @@ async fn reusable_data_lane_stops_on_change_and_poll_during_credit_wait() {
         client.read_exact(&mut credit).await.unwrap();
         assert_eq!(credit[11], 1);
 
-        store.deadline.store(0, SeqCst);
+        let expected = if unavailable {
+            store.bulk_unavailable.store(true, SeqCst);
+            Refusal::Unavailable
+        } else {
+            store.deadline.store(0, SeqCst);
+            Refusal::Lease(BulkLeaseRefusal::Expired)
+        };
         if notify {
             changes.notify();
         }
@@ -1830,7 +2008,7 @@ async fn reusable_data_lane_stops_on_change_and_poll_during_credit_wait() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stopped, Err(Refusal::Lease(BulkLeaseRefusal::Expired)));
+        assert_eq!(stopped, Err(expected));
         assert!(client.read_u8().await.is_err());
     }
 }

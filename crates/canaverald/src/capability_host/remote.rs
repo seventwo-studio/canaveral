@@ -65,6 +65,21 @@ pub enum Refusal {
     Unavailable,
 }
 
+impl Refusal {
+    fn revokes_session(self) -> bool {
+        matches!(
+            self,
+            Self::Lease(_)
+                | Self::StaleIncarnation
+                | Self::ControlAuthorityRevoked
+                | Self::WrongExecution
+                | Self::Fenced
+                // The data authority check uses this when the host leaf loses trust.
+                | Self::TargetUnavailable
+        )
+    }
+}
+
 impl From<Refusal> for ErrorCode {
     fn from(refusal: Refusal) -> Self {
         match refusal {
@@ -709,31 +724,45 @@ impl<S: Store + 'static> Client<S> {
                 .connect(name, socket)
                 .await
                 .map_err(|_| Refusal::Unavailable)?;
-            let session = stream.get_ref().1;
-            let (leaf, intermediates) = tls::peer(
-                session.alpn_protocol(),
-                session.peer_certificates(),
-                if protocol == data::REUSE_ALPN && session.alpn_protocol() == Some(data::ALPN) {
-                    data::ALPN
-                } else {
-                    protocol
-                },
-            )?
-            .split_first()
-            .ok_or(Refusal::TargetUnavailable)?;
-            tls::Cluster::load(&*self.store)
-                .await?
-                .verify_host(
-                    target,
-                    leaf,
-                    intermediates,
-                    rustls::pki_types::UnixTime::now(),
-                )
-                .map_err(|_| Refusal::TargetUnavailable)?;
+            let expected = if protocol == data::REUSE_ALPN
+                && stream.get_ref().1.alpn_protocol() == Some(data::ALPN)
+            {
+                data::ALPN
+            } else {
+                protocol
+            };
+            self.verify_connected_host(target, &stream, expected)
+                .await?;
             Ok(stream)
         })
         .await
         .map_err(|_| Refusal::Unavailable)?
+    }
+
+    async fn verify_connected_host(
+        &self,
+        target: NodeActor,
+        stream: &tokio_rustls::client::TlsStream<TcpStream>,
+        protocol: &[u8],
+    ) -> Result<()> {
+        let session = stream.get_ref().1;
+        let (leaf, intermediates) = tls::peer(
+            session.alpn_protocol(),
+            session.peer_certificates(),
+            protocol,
+        )?
+        .split_first()
+        .ok_or(Refusal::TargetUnavailable)?;
+        let cluster = tls::Cluster::load(&*self.store).await?;
+        cluster.host(target)?;
+        cluster
+            .verify_host(
+                target,
+                leaf,
+                intermediates,
+                rustls::pki_types::UnixTime::now(),
+            )
+            .map_err(|_| Refusal::TargetUnavailable)
     }
 
     async fn call(&self, caller: CapabilityCaller, action: Action) -> Result<Response> {

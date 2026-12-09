@@ -98,7 +98,7 @@ impl Agent {
     fn call(&mut self, request: &Request, id: u64) -> Result<Value> {
         use Operation::*;
         let limits = &self.advertisement.limits;
-        let transfer_limits = limits;
+        let transfer_limits = self.managed_transfer_limits.as_ref().unwrap_or(limits);
         let files = &mut self.files;
         let processes = &mut self.processes;
         match request.operation {
@@ -450,79 +450,89 @@ mod tests {
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();
         let target = Uuid::from_u128(1);
-        let mut stock = Agent::new(root.path(), uid, gid, target, 1).unwrap();
-        let staging = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let configured = DEFAULT_MANAGED_TRANSFER_BYTES / 2;
-        let mut opted_in = Agent::with_managed_transfer_limit(
-            root.path(),
-            staging.path(),
-            uid,
-            gid,
-            target,
-            2,
-            configured,
-        )
-        .unwrap();
-        let begin = Request::new(
-            Operation::FilesUpload,
-            Some(1),
-            Upload::Begin(UploadBegin {
-                path: "large-file".into(),
-                manifest: Manifest {
-                    bytes: baseline.transfer_bytes + 1,
-                    sha256: "0".repeat(64),
-                },
-                replace: false,
-                mode: 0o600,
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            stock.invoke(begin.clone()),
-            Reply::Error(Error::LimitExceeded)
-        );
-        assert_eq!(
-            opted_in.advertisement().limits.file_bytes,
-            baseline.file_bytes
-        );
-        assert_eq!(opted_in.advertisement().limits.transfer_bytes, configured);
-        assert!(!stock.advertisement().managed_staging);
-        assert!(opted_in.advertisement().managed_staging);
-        assert_eq!(opted_in.invoke(begin), Reply::Error(Error::LimitExceeded));
-        let within_bound = Request::new(
-            Operation::FilesUpload,
-            Some(2),
-            Upload::Begin(UploadBegin {
-                path: "large-file".into(),
-                manifest: Manifest {
-                    bytes: configured,
-                    sha256: "0".repeat(64),
-                },
-                replace: false,
-                mode: 0o600,
-            }),
-        )
-        .unwrap();
-        let receipt = opted_in
-            .invoke(within_bound)
-            .decode::<TransferPosition>()
+        for configured in [
+            DEFAULT_MANAGED_TRANSFER_BYTES / 2,
+            2 * DEFAULT_MANAGED_TRANSFER_BYTES,
+        ] {
+            let mut stock = Agent::new(root.path(), uid, gid, target, 1).unwrap();
+            let staging = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut opted_in = Agent::with_managed_transfer_limit(
+                root.path(),
+                staging.path(),
+                uid,
+                gid,
+                target,
+                2,
+                configured,
+            )
             .unwrap();
-        assert_eq!((receipt.transfer, receipt.offset), (2, 0));
-        let status = Request::new(
-            Operation::FilesUpload,
-            None,
-            Upload::Status(TransferId {
-                transfer: receipt.transfer,
-            }),
-        )
-        .unwrap();
-        assert!(opted_in
-            .invoke(status.clone())
-            .decode::<TransferPosition>()
-            .is_ok());
-        opted_in.disconnected();
-        assert_eq!(opted_in.invoke(status), Reply::Error(Error::NotFound));
-        assert!(!root.path().join("large-file").exists());
+            let begin = Request::new(
+                Operation::FilesUpload,
+                Some(1),
+                Upload::Begin(UploadBegin {
+                    path: "large-file".into(),
+                    manifest: Manifest {
+                        bytes: baseline.transfer_bytes.max(configured) + 1,
+                        sha256: "0".repeat(64),
+                    },
+                    replace: false,
+                    mode: 0o600,
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                stock.invoke(begin.clone()),
+                Reply::Error(Error::LimitExceeded)
+            );
+            assert_eq!(
+                opted_in.advertisement().limits.file_bytes,
+                baseline.file_bytes
+            );
+            assert_eq!(opted_in.advertisement().limits.transfer_bytes, configured);
+            assert!(!stock.advertisement().managed_staging);
+            assert!(opted_in.advertisement().managed_staging);
+            assert_eq!(opted_in.invoke(begin), Reply::Error(Error::LimitExceeded));
+            let within_bound = Request::new(
+                Operation::FilesUpload,
+                Some(2),
+                Upload::Begin(UploadBegin {
+                    path: "large-file".into(),
+                    manifest: Manifest {
+                        bytes: configured,
+                        sha256: "0".repeat(64),
+                    },
+                    replace: false,
+                    mode: 0o600,
+                }),
+            )
+            .unwrap();
+            if configured > baseline.transfer_bytes {
+                assert_eq!(
+                    stock.invoke(within_bound.clone()),
+                    Reply::Error(Error::LimitExceeded)
+                );
+            }
+            let receipt = opted_in
+                .invoke(within_bound)
+                .decode::<TransferPosition>()
+                .unwrap();
+            assert_eq!((receipt.transfer, receipt.offset), (2, 0));
+            let status = Request::new(
+                Operation::FilesUpload,
+                None,
+                Upload::Status(TransferId {
+                    transfer: receipt.transfer,
+                }),
+            )
+            .unwrap();
+            assert!(opted_in
+                .invoke(status.clone())
+                .decode::<TransferPosition>()
+                .is_ok());
+            opted_in.disconnected();
+            assert_eq!(opted_in.invoke(status), Reply::Error(Error::NotFound));
+            assert!(!root.path().join("large-file").exists());
+        }
 
         assert_eq!(managed_limits(0), Err(Error::LimitExceeded));
         assert_eq!(

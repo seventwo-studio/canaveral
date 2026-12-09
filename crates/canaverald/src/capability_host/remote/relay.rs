@@ -163,11 +163,13 @@ impl<S: Store + 'static> Host<S> {
                     refusal = self.monitor_data(&peer, &open, generation) => {
                         if reusable {
                             // Drop immediately. A partial exchange must not delay revocation.
-                            if let Ok(session) = self.hop.session(
-                                CapabilityCaller { target: open.target, verifier: open.verifier },
-                                Some(channel),
-                            ) {
-                                session.revoke.notify_one();
+                            if refusal.revokes_session() {
+                                if let Ok(session) = self.hop.session(
+                                    CapabilityCaller { target: open.target, verifier: open.verifier },
+                                    Some(channel),
+                                ) {
+                                    session.revoke.notify_one();
+                                }
                             }
                             return Err(refusal);
                         }
@@ -187,6 +189,16 @@ impl<S: Store + 'static> Host<S> {
         result
     }
 
+    pub(super) async fn validate_data_authority(&self, peer: &[Peer], open: &Open) -> Result<()> {
+        timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+            let cluster = tls::Cluster::load(&*self.hop.store).await?;
+            self.credentials.verify_current_host(&cluster, self.node)?;
+            self.validate_in(&cluster, peer, open).await
+        })
+        .await
+        .unwrap_or(Err(Refusal::Unavailable))
+    }
+
     async fn monitor_data(&self, peer: &[Peer], open: &Open, generation: NonZeroU64) -> Refusal {
         let mut changes = self.hop.changes.subscribe();
         let mut poll = interval(CAPABILITY_REVOCATION_POLL);
@@ -197,13 +209,7 @@ impl<S: Store + 'static> Host<S> {
                 _ = poll.tick() => {}
                 _ = changes.changed() => {}
             }
-            let result = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
-                let cluster = tls::Cluster::load(&*self.hop.store).await?;
-                self.credentials.verify_current_host(&cluster, self.node)?;
-                self.validate_in(&cluster, peer, open).await
-            })
-            .await
-            .unwrap_or(Err(Refusal::Unavailable));
+            let result = self.validate_data_authority(peer, open).await;
             if let Err(refusal) =
                 result.and_then(|()| self.check_generation(open.target, generation))
             {
@@ -434,16 +440,6 @@ impl<S: Store + 'static> Client<S> {
         let cached = lanes.idle.remove(&key).filter(|cached| {
             cached.caller.target == caller.target && cached.caller.verifier.matches(caller.verifier)
         });
-        if cached.is_none() && !self.data.available() {
-            let oldest = lanes
-                .idle
-                .iter()
-                .min_by_key(|(_, lane)| lane.used)
-                .map(|(key, _)| *key);
-            if let Some(oldest) = oldest {
-                lanes.idle.remove(&oldest);
-            }
-        }
         Ok((
             CheckedOut {
                 lanes: &self.data_lanes,
@@ -453,14 +449,55 @@ impl<S: Store + 'static> Client<S> {
         ))
     }
 
+    async fn evict_idle_lane(&self, target: Option<NodeActor>) -> bool {
+        let evicted = {
+            let Ok(mut lanes) = self.data_lanes.lock() else {
+                return false;
+            };
+            let oldest = lanes
+                .idle
+                .iter()
+                .filter(|(_, cached)| target.is_none_or(|node| node == cached.caller.target.node))
+                .min_by_key(|(_, cached)| cached.used)
+                .map(|(key, _)| *key);
+            oldest.and_then(|key| lanes.idle.remove(&key))
+        };
+        let Some(mut cached) = evicted else {
+            return false;
+        };
+        if let Ok(stream) = cached.lane.transport() {
+            // Wait for the peer to release its slot before trying to reconnect.
+            let _ = timeout(CAPABILITY_CONNECT_TIMEOUT, async {
+                stream.shutdown().await?;
+                let mut buffer = [0; FRAME_BYTES];
+                while stream.read(&mut buffer).await? != 0 {}
+                Ok::<_, std::io::Error>(())
+            })
+            .await;
+        }
+        true
+    }
+
     async fn data_lane(
         &self,
         caller: CapabilityCaller,
         address: SocketAddr,
     ) -> super::super::CapabilityResult<(ClientLane, bool)> {
-        let stream = self
-            .connect_to(caller.target.node, address, data::REUSE_ALPN)
-            .await?;
+        let target = caller.target.node;
+        if !self.data.available() {
+            if !self.evict_idle_lane(Some(target)).await {
+                self.evict_idle_lane(None).await;
+            }
+            if !self.data.available() {
+                return Err(Refusal::NodeLimit.into());
+            }
+        }
+        let stream = match self.connect_to(target, address, data::REUSE_ALPN).await {
+            Err(Refusal::Unavailable) if self.evict_idle_lane(Some(target)).await => {
+                self.connect_to(target, address, data::REUSE_ALPN).await?
+            }
+            result => result?,
+        };
         let reusable = stream.get_ref().1.alpn_protocol() == Some(data::REUSE_ALPN);
         Ok((self.data.open(stream)?, reusable))
     }
@@ -503,7 +540,11 @@ impl<S: Store + 'static> Client<S> {
         let (_in_use, cached) = self.checkout(key, caller)?;
         let had_cached = cached.is_some();
         let (mut lane, mut reusable) = match cached {
-            Some(lane) => (lane, true),
+            Some(mut lane) => {
+                self.verify_connected_host(caller.target.node, lane.transport()?, data::REUSE_ALPN)
+                    .await?;
+                (lane, true)
+            }
             None => self.data_lane(caller, address).await?,
         };
         let mut exchange = begin_exchange(&mut lane, caller, &call, request.len()).await;
