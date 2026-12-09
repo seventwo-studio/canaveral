@@ -70,6 +70,11 @@ fn controller(host: &Guest) -> (tempfile::TempDir, Lab) {
         LINK.into(),
     ).unwrap();
     let journal = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        journal.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let floors = AuthorityFloors::new(None, Default::default(), Default::default(), Default::default(), Default::default());
     let driver = ProjectNetworks::open(
         &journal.path().canonicalize().unwrap(),
