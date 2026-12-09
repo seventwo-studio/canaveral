@@ -956,9 +956,7 @@ impl PermanentSpec {
             PermanentConfig::Route(route) => {
                 let listener = match &route.listener {
                     RouteListener::Https { hostname } => {
-                        hostname.len() <= 253
-                            && hostname.contains('.')
-                            && hostname.split('.').all(label)
+                        crate::canonical_hostname(hostname).is_ok()
                     }
                     RouteListener::Tcp { port } => *port != 0,
                 };

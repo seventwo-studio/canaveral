@@ -1616,3 +1616,26 @@ enum PredecessorBinding {
     Vm,
     Container { work: serde_json::Value },
 }
+
+#[test]
+fn hostname_verification_command_golden() {
+    let json = concat!(
+        r#"{"version":"2","command":{"actor":{"kind":"internal"},"at":100,"operation":null,"ifMatch":null,"mutation":{"kind":"refresh_hostname_proof","route":{"collection":{"kind":"permanent","project":{"organisationId":"00000000-0000-0000-0000-000000000001","projectId":"00000000-0000-0000-0000-000000000002"},"resourceKind":"route"},"id":"00000000-0000-0000-0000-000000000003"},"#,
+        r#""verification":{"generation":7,"result":"matched","observedAt":99,"verifier":{"nodeId":"00000000-0000-0000-0000-000000000004","incarnation":2}},"ownershipEpoch":5}}}"#,
+    );
+    let command: Command = serde_json::from_str(json).unwrap();
+    let Command::V2(ref envelope) = command;
+    assert!(matches!(
+        envelope.mutation,
+        Mutation::RefreshHostnameProof {
+            verification: HostnameVerification {
+                result: HostnameProofResult::Matched,
+                generation: 7,
+                ..
+            },
+            ownership_epoch: 5,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&command).unwrap(), json);
+}

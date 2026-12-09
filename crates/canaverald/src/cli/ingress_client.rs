@@ -1,5 +1,7 @@
 use super::{permanent, Api, Failure};
-use canaveral_domain::{IngressBind, IngressLimits, IngressPortRange};
+use canaveral_domain::{
+    HostnameLimits, IngressBind, IngressLimits, IngressPortRange, SharedWebListeners,
+};
 use clap::{Args, Subcommand};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -43,6 +45,20 @@ pub(super) enum Command {
 
 #[derive(Subcommand)]
 pub(super) enum Operator {
+    HostnameLimits,
+    SetHostnameLimits {
+        settings: PathBuf,
+    },
+    SharedWebListeners {
+        node: Uuid,
+    },
+    SetSharedWebListeners {
+        node: Uuid,
+        #[arg(long = "address")]
+        addresses: Vec<IpAddr>,
+        #[arg(long = "port", value_parser = clap::value_parser!(u16))]
+        ports: Vec<u16>,
+    },
     Limits,
     SetLimits {
         settings: PathBuf,
@@ -69,6 +85,8 @@ pub(super) enum Operator {
 
 #[derive(Subcommand)]
 pub(super) enum Project {
+    #[command(subcommand)]
+    Hostname(Hostname),
     Permission {
         member: Uuid,
     },
@@ -92,6 +110,33 @@ pub(super) enum Project {
     Withdraw {
         route: Uuid,
         /// Generation of the publication claim.
+        #[arg(long)]
+        generation: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum Hostname {
+    Claim {
+        route: Uuid,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long = "node", required = true)]
+        nodes: Vec<Uuid>,
+    },
+    Txt {
+        route: Uuid,
+    },
+    Verify {
+        route: Uuid,
+        #[arg(long)]
+        generation: u64,
+    },
+    Status {
+        route: Uuid,
+    },
+    Withdraw {
+        route: Uuid,
         #[arg(long)]
         generation: u64,
     },
@@ -168,15 +213,28 @@ impl Request {
 
 impl Command {
     pub(super) async fn run(self, api: &Api) -> Result<Value, Failure> {
+        let txt = matches!(
+            &self,
+            Self::Project {
+                command: Project::Hostname(Hostname::Txt { .. }),
+                ..
+            }
+        );
         let request = self.request()?;
-        api.call(
-            request.method,
-            &request.path,
-            request.body,
-            request.version,
-            true,
-        )
-        .await
+        let value = api
+            .call(
+                request.method,
+                &request.path,
+                request.body,
+                request.version,
+                true,
+            )
+            .await?;
+        if txt {
+            Ok(json!({ "name": value["hostname"], "type": "TXT", "value": value["txtValue"] }))
+        } else {
+            Ok(value)
+        }
     }
 
     fn request(self) -> Result<Request, Failure> {
@@ -191,6 +249,24 @@ impl Operator {
     fn request(self) -> Result<Request, Failure> {
         const LIMITS: &str = "/installation/ingress-limits";
         Ok(match self {
+            Self::HostnameLimits => Request::get("/installation/hostname-limits".into()),
+            Self::SetHostnameLimits { settings } => {
+                let body = permanent::read_spec(&settings)?;
+                serde_json::from_value::<HostnameLimits>(body.clone())
+                    .map_err(|_| super::local("invalid hostname limits document"))?;
+                Request::put("/installation/hostname-limits".into(), body)
+            }
+            Self::SharedWebListeners { node } => {
+                Request::get(format!("/nodes/{node}/shared-web-listeners"))
+            }
+            Self::SetSharedWebListeners {
+                node,
+                addresses,
+                ports,
+            } => Request::put(
+                format!("/nodes/{node}/shared-web-listeners"),
+                json!(SharedWebListeners { addresses, ports }),
+            ),
             Self::Limits => Request::get(LIMITS.into()),
             Self::SetLimits { settings } => {
                 let body = permanent::read_spec(&settings)?;
@@ -220,6 +296,7 @@ impl Project {
         let permission = |member| format!("{base}/members/{member}/ingress-permission");
         let publication = |route| format!("{base}/routes/{route}/publication");
         match self {
+            Self::Hostname(command) => command.request(scope),
             Self::Permission { member } => Request::get(permission(member)),
             Self::Grant { member } => Request::put(permission(member), json!({ "allowed": true })),
             Self::Revoke { member } => {
@@ -257,6 +334,35 @@ impl Project {
     }
 }
 
+impl Hostname {
+    fn request(self, scope: &Scope) -> Request {
+        let path = |route| format!("{}/routes/{route}/hostname", scope.path());
+        match self {
+            Self::Claim {
+                route,
+                generation,
+                nodes,
+            } => Request::put(
+                path(route),
+                json!({ "routeGeneration": generation, "nodes": nodes }),
+            ),
+            Self::Txt { route } | Self::Status { route } => Request::get(path(route)),
+            Self::Verify { route, generation } => Request {
+                method: Method::POST,
+                path: format!("{}/verification", path(route)),
+                body: None,
+                version: Some(generation),
+            },
+            Self::Withdraw { route, generation } => Request {
+                method: Method::DELETE,
+                path: path(route),
+                body: None,
+                version: Some(generation),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +377,73 @@ mod tests {
             panic!("expected an ingress client command");
         };
         command.request().unwrap()
+    }
+
+    #[test]
+    fn hostname_client_uses_only_public_http_resources() {
+        let org = "00000000-0000-0000-0000-000000000001";
+        let project = "00000000-0000-0000-0000-000000000002";
+        let route = "00000000-0000-0000-0000-000000000003";
+        let node = "00000000-0000-0000-0000-000000000004";
+        let base = format!("/organisations/{org}/projects/{project}/routes/{route}/hostname");
+        let project_command = |mut args: Vec<&str>| {
+            let mut prefix = vec![
+                "ingress",
+                "project",
+                "--organisation",
+                org,
+                "--project",
+                project,
+                "hostname",
+            ];
+            prefix.append(&mut args);
+            parse(&prefix)
+        };
+        let claim = project_command(vec!["claim", route, "--generation", "7", "--node", node]);
+        assert_eq!((claim.method, claim.path), (Method::PUT, base.clone()));
+        assert_eq!(
+            claim.body,
+            Some(json!({"routeGeneration":7,"nodes":[node]}))
+        );
+        for verb in ["txt", "status"] {
+            let request = project_command(vec![verb, route]);
+            assert_eq!((request.method, request.path), (Method::GET, base.clone()));
+        }
+        let verify = project_command(vec!["verify", route, "--generation", "8"]);
+        assert_eq!(
+            (verify.method, verify.path, verify.version),
+            (Method::POST, format!("{base}/verification"), Some(8))
+        );
+        let withdraw = project_command(vec!["withdraw", route, "--generation", "8"]);
+        assert_eq!(
+            (withdraw.method, withdraw.path, withdraw.version),
+            (Method::DELETE, base, Some(8))
+        );
+        let reserve = parse(&[
+            "ingress",
+            "operator",
+            "set-shared-web-listeners",
+            node,
+            "--address",
+            "192.0.2.1",
+            "--port",
+            "443",
+        ]);
+        assert_eq!(
+            (reserve.method, reserve.path),
+            (Method::PUT, format!("/nodes/{node}/shared-web-listeners"))
+        );
+        assert_eq!(
+            reserve.body,
+            Some(json!({"addresses":["192.0.2.1"],"ports":[443]}))
+        );
+        for verb in ["hostname-limits", "shared-web-listeners"] {
+            let mut command = vec!["ingress", "operator", verb];
+            if verb == "shared-web-listeners" {
+                command.push(node);
+            }
+            assert_eq!(parse(&command).method, Method::GET);
+        }
     }
 
     #[test]

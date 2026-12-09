@@ -1691,6 +1691,278 @@ paths:
         "429": {$ref: '#/components/responses/Problem429'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
+  /installation/hostname-limits:
+    get:
+      operationId: getHostnameLimits
+      x-domain-binding: "QueryKind::Hostname(Limits)"
+      summary: Read hostname limits
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HostnameLimits'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setHostnameLimits
+      x-domain-binding: "Mutation::SetHostnameLimits"
+      summary: Set hostname limits
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HostnameLimits'}
+      responses:
+        "204": {description: Accepted}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /nodes/{nodeId}/shared-web-listeners:
+    parameters:
+      - {in: path, name: nodeId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+    get:
+      operationId: getSharedWebListeners
+      x-domain-binding: "QueryKind::Hostname(SharedListeners)"
+      summary: Read shared web listener reservations
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SharedWebListeners'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setSharedWebListeners
+      x-domain-binding: "Mutation::SetSharedWebListeners"
+      summary: Reserve shared web listeners on a node
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SharedWebListeners'}
+      responses:
+        "204": {description: Accepted}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname:
+    parameters:
+      - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+    get:
+      operationId: getHostname
+      x-domain-binding: "QueryKind::Hostname(Status)"
+      summary: Read the hostname claim and DNS challenge
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HostnameStatus'}
+          headers:
+            ETag:
+              required: true
+              description: Hostname claim generation.
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: claimHostname
+      x-domain-binding: "Mutation::ClaimHostname"
+      summary: Claim the exact hostname of an HTTPS route
+      x-authorization:
+        - action: publish_ingress
+          actors: [project_owner, member]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ClaimHostname'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HostnameStatus'}
+          headers:
+            ETag:
+              required: true
+              description: Hostname claim generation.
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    delete:
+      operationId: withdrawHostname
+      x-domain-binding: "Mutation::WithdrawHostname"
+      summary: Withdraw the hostname claim
+      x-authorization:
+        - action: publish_ingress
+          actors: [project_owner, member]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+        - {$ref: '#/components/parameters/IfMatch'}
+      responses:
+        "204": {description: Accepted}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "412": {$ref: '#/components/responses/Problem412'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname/verification:
+    parameters:
+      - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+    post:
+      operationId: verifyHostname
+      x-domain-binding: "Mutation::VerifyHostname"
+      summary: Check the absolute TXT record and commit the verification result
+      x-authorization:
+        - action: publish_ingress
+          actors: [project_owner, member]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+        - {$ref: '#/components/parameters/IfMatch'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HostnameStatus'}
+          headers:
+            ETag:
+              required: true
+              description: Hostname claim generation.
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "412": {$ref: '#/components/responses/Problem412'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
   /installation/ingress-limits:
     get:
       operationId: getIngressLimits
@@ -4107,7 +4379,7 @@ components:
                   status:
                     const: 400
                   code:
-                    enum: [ingress_invalid, ingress_refresh_rate_too_low, ingress_wildcard_address, ingress_loopback_address, ingress_mesh_address, ingress_project_address, ingress_address_denied, invalid_request, volume_size_invalid]
+                    enum: [hostname_invalid, ingress_invalid, ingress_refresh_rate_too_low, ingress_wildcard_address, ingress_loopback_address, ingress_mesh_address, ingress_project_address, ingress_address_denied, invalid_request, volume_size_invalid]
     Problem401:
       description: Authentication required or credentials invalid
       content:
@@ -4179,7 +4451,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [ingress_already_published, ingress_port_taken, ingress_route_limit, ingress_listener_limit, ingress_attachment_unavailable, host_project_network_limit, project_host_addresses_exhausted, project_host_slices_exhausted, project_network_pool_exhausted, project_network_cleanup_pending, ingress_node_unavailable, ingress_platform_unavailable, ingress_withdrawal_pending, ingress_claim_stale, operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale]
+                    enum: [hostname_already_claimed, hostname_unavailable, hostname_proof_stale, hostname_limit, hostname_connection_limit, hostname_project_order_limit, hostname_installation_order_limit, hostname_order_pending, shared_web_listener_required, shared_web_listener_in_use, ingress_already_published, ingress_port_taken, ingress_route_limit, ingress_listener_limit, ingress_attachment_unavailable, host_project_network_limit, project_host_addresses_exhausted, project_host_slices_exhausted, project_network_pool_exhausted, project_network_cleanup_pending, ingress_node_unavailable, ingress_platform_unavailable, ingress_withdrawal_pending, ingress_claim_stale, operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale]
     Problem410:
       description: Cursor expired
       content:
@@ -4492,7 +4764,7 @@ components:
               required: [ kind, hostname ]
               properties:
                 kind: { const: https }
-                hostname: { type: string, minLength: 3, maxLength: 253 }
+                hostname: { type: string, minLength: 3, maxLength: 1024, description: An exact DNS name. Input is limited to 1024 UTF-8 bytes and the canonical IDNA name to 253 bytes. }
             - type: object
               required: [ kind, port ]
               properties:
@@ -4815,6 +5087,62 @@ components:
       properties:
         spec: { $ref: "#/components/schemas/ServiceSpec" }
         manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    HostnameLimits:
+      type: object
+      additionalProperties: false
+      required: [projectHostnames, hostnameConnectionsPerNode, projectOrdersPerDay, installationOrdersPerDay]
+      properties:
+        projectHostnames: {type: integer, minimum: 1, maximum: 256, default: 16}
+        hostnameConnectionsPerNode: {type: integer, minimum: 1, maximum: 65535, default: 256}
+        projectOrdersPerDay: {type: integer, minimum: 1, maximum: 1024, default: 4}
+        installationOrdersPerDay: {type: integer, minimum: 1, maximum: 1024, default: 20}
+    SharedWebListeners:
+      type: object
+      additionalProperties: false
+      required: [addresses, ports]
+      properties:
+        addresses: {type: array, maxItems: 32, uniqueItems: true, items: {$ref: '#/components/schemas/IngressAddress'}}
+        ports: {type: array, maxItems: 2, uniqueItems: true, items: {enum: [80, 443]}}
+    ClaimHostname:
+      type: object
+      additionalProperties: false
+      required: [routeGeneration, nodes]
+      properties:
+        routeGeneration: {$ref: '#/components/schemas/Version'}
+        nodes: {type: array, minItems: 1, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
+    HostnameState:
+      enum: [pending, verified, active, withdrawing, released]
+    HostnameVerification:
+      type: object
+      additionalProperties: false
+      required: [generation, observedAt, verifier, result]
+      properties:
+        generation: {$ref: '#/components/schemas/Version'}
+        observedAt: {$ref: '#/components/schemas/Timestamp'}
+        verifier:
+          type: object
+          additionalProperties: false
+          required: [nodeId, incarnation]
+          properties:
+            nodeId: {$ref: '#/components/schemas/Id'}
+            incarnation: {$ref: '#/components/schemas/Version'}
+        result: {enum: [matched, token_missing, lookup_failed, lookup_timed_out, answer_limit_exceeded, invalid_answer, hostname_unavailable]}
+    HostnameStatus:
+      type: object
+      additionalProperties: false
+      required: [routeId, hostname, generation, state, verification, txtValue, nodes, readyNodes]
+      properties:
+        routeId: {$ref: '#/components/schemas/Id'}
+        hostname: {type: string, maxLength: 253, description: Canonical absolute DNS name without the trailing dot.}
+        generation: {$ref: '#/components/schemas/Version'}
+        state: {$ref: '#/components/schemas/HostnameState'}
+        verification:
+          anyOf:
+            - {$ref: '#/components/schemas/HostnameVerification'}
+            - {type: 'null'}
+        txtValue: {type: string, pattern: '^canaveral-v1=[A-Za-z0-9_-]{43}$'}
+        nodes: {type: array, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
+        readyNodes: {type: array, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
     IngressLimits:
       type: object
       additionalProperties: false
@@ -5665,6 +5993,17 @@ components:
     ErrorCode:
       type: string
       enum:
+        - hostname_invalid
+        - hostname_already_claimed
+        - hostname_unavailable
+        - hostname_proof_stale
+        - hostname_limit
+        - hostname_connection_limit
+        - hostname_project_order_limit
+        - hostname_installation_order_limit
+        - hostname_order_pending
+        - shared_web_listener_required
+        - shared_web_listener_in_use
         - ingress_invalid
         - ingress_already_published
         - ingress_refresh_rate_too_low

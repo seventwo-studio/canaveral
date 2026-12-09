@@ -150,3 +150,83 @@ done
 jq -e 'select(.state == "inert")' <<<"$publication"
 "${owner[@]}" ingress project "${scope[@]}" revoke "$PUBLISHER_MEMBER_ID"
 ~~~
+
+## Claim a hostname
+
+The hostname workflow reserves web ports, records the project claim, and
+verifies DNS control. This slice stops at `verified` in the public API.
+Certificate orders, key delivery and HTTPS forwarding belong to the serving
+slice.
+
+Create a public route with the `https` listener and the named TCP port of a
+service in the same project. Canaveral uses the lower-case IDNA name, without
+the trailing dot. IP literals, single labels, wildcards, and names in the
+internal `.cnv` zone are refused.
+
+From the operator client, reserve the shared web ports on each advertised
+ingress node. The exact addresses must already appear on the node's ingress
+allowlist. This replaces the node's reservation, so include all its shared
+addresses and ports. An existing TCP claim prevents a reservation for its
+port. Once reserved on any node, that port is unavailable to new TCP claims
+across the installation.
+
+~~~bash
+"${operator[@]}" ingress operator set-shared-web-listeners "$INGRESS_NODE_ID" \
+  --address "$INGRESS_ADDRESS" --port 80 --port 443
+"${operator[@]}" ingress operator hostname-limits
+~~~
+
+Grant the publisher the same permission used for TCP publication. Use the
+HTTPS route's resource generation when claiming. Repeat `--node` to name
+additional serving nodes. Every named node needs a shared port 443 reservation.
+
+~~~bash
+"${publisher[@]}" ingress project "${scope[@]}" hostname claim "$ROUTE_ID" \
+  --generation "$route_generation" --node "$INGRESS_NODE_ID"
+"${publisher[@]}" ingress project "${scope[@]}" hostname txt "$ROUTE_ID"
+~~~
+
+Publish the returned TXT record at the exact name shown. The value is public
+proof data specific to this installation, project, hostname and claim
+generation. A pending claim consumes project capacity. Other projects may
+claim the same name until proof succeeds. Verify with the claim generation
+after the TXT record is visible to the control node's system-configured
+recursive resolver.
+
+~~~bash
+claim_generation=$(
+  "${publisher[@]}" ingress project "${scope[@]}" hostname status "$ROUTE_ID" \
+    | jq -er '.generation'
+)
+"${publisher[@]}" ingress project "${scope[@]}" hostname verify "$ROUTE_ID" \
+  --generation "$claim_generation"
+~~~
+
+The response records the result, observation time and verifier. A mismatched
+value reports `token_missing`. Lookup failure, timeout, invalid answer and
+answer limit exhaustion each have their own result. Publish the TXT record
+directly at the claimed name. Use a fresh operation ID for a fresh observation.
+A replay returns the original committed result. The first matching proof
+wins. A competing claim reports `hostname_unavailable` without identifying
+the holder.
+
+The operator can adjust the defaults with `set-hostname-limits`. A project's
+16 hostname slots share its TCP route budget. A withdrawing claim keeps its
+slot until release. The serving limit defaults to 256 connections per
+hostname per ingress node, within the project and node limits. The control
+store tracks up to four new certificate order attempts per project and 20
+per installation per rolling 24 hours by default. Each new order consumes a
+fresh matching verification.
+
+~~~bash
+"${publisher[@]}" ingress project "${scope[@]}" hostname withdraw "$ROUTE_ID" \
+  --generation "$claim_generation"
+"${publisher[@]}" ingress project "${scope[@]}" hostname status "$ROUTE_ID"
+~~~
+
+When serving authority has been granted, the old project keeps the name until
+each node proves withdrawal for the exact claim and node incarnation, or
+control confirms fencing and the last grant expires. An unresolved certificate
+order also keeps the claim held. A claim that never received a serving grant
+and has no unresolved order can release in the withdrawal commit. A different
+project must complete a fresh DNS lookup after release to acquire the name.

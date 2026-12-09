@@ -84,6 +84,30 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             })
         }
+        SetHostnameLimits { .. } => (SET_HOSTNAME_LIMITS, Target::Installation, &[]),
+        SetSharedWebListeners { ref node_id, .. } => (
+            SET_SHARED_WEB_LISTENERS,
+            Target::Installation,
+            std::slice::from_ref(node_id),
+        ),
+        ClaimHostname { route, .. } => return ingress::route_access(route, CLAIM_HOSTNAME),
+        VerifyHostname { route, .. } => return ingress::route_access(route, VERIFY_HOSTNAME),
+        RefreshHostnameProof { route, .. } => {
+            return permanent::internal_path(route, "hostname-refresh-proof")
+        }
+        WithdrawHostname { route } => return ingress::route_access(route, WITHDRAW_HOSTNAME),
+        AuthorizeHostnameServing { route, .. } => {
+            return permanent::internal_path(route, "hostname-serving")
+        }
+        ObserveHostnameNode { route, .. } => {
+            return permanent::internal_path(route, "hostname-observe")
+        }
+        BeginHostnameOrder { route, .. } => {
+            return permanent::internal_path(route, "hostname-begin-order")
+        }
+        FinishHostnameOrder { route, .. } => {
+            return permanent::internal_path(route, "hostname-finish-order")
+        }
         SetIngressLimits { .. } => (SET_INGRESS_LIMITS, Target::Installation, &[]),
         SetIngressAddresses { ref node_id, .. } => {
             (SET_INGRESS_ADDRESSES, Target::Installation, &[*node_id])
@@ -426,6 +450,16 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::SetHostnameLimits { .. }
+        | Mutation::SetSharedWebListeners { .. }
+        | Mutation::ClaimHostname { .. }
+        | Mutation::VerifyHostname { .. }
+        | Mutation::RefreshHostnameProof { .. }
+        | Mutation::WithdrawHostname { .. }
+        | Mutation::AuthorizeHostnameServing { .. }
+        | Mutation::ObserveHostnameNode { .. }
+        | Mutation::BeginHostnameOrder { .. }
+        | Mutation::FinishHostnameOrder { .. } => hostname::prepare(reader, identity, command),
         Mutation::IssueIngressProjection { .. }
         | Mutation::SetIngressLimits { .. }
         | Mutation::SetIngressAddresses { .. }

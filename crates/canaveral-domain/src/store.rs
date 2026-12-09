@@ -99,6 +99,7 @@ pub struct Query {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryKind {
     Ingress(crate::IngressQuery),
+    Hostname(crate::HostnameQuery),
     ServicePlacement {
         object: Object,
         replica: u16,
@@ -241,6 +242,14 @@ pub enum View {
     IngressDelegation(Vec<crate::IngressPortRange>),
     IngressPermission(bool),
     IngressStatus(crate::IngressStatus),
+    HostnameLimits(crate::HostnameLimits),
+    HostnameStatus(Box<crate::HostnameStatus>),
+    HostnameChallenge {
+        status: Box<crate::HostnameStatus>,
+        ownership_epoch: crate::Version,
+        observed_at: Timestamp,
+    },
+    SharedWebListeners(crate::SharedWebListeners),
     ServicePlacement {
         images_pinned: bool,
         registry_allowed: bool,

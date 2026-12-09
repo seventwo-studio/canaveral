@@ -491,6 +491,8 @@ async fn foreign_or_newer_store_refused() {
         (31, database::RAFT_FORMAT),
         (32, 29),
         (database::SCHEMA_VERSION, 29),
+        (33, 30),
+        (database::SCHEMA_VERSION, 30),
         (32, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 1),
@@ -3318,6 +3320,7 @@ async fn formats_refuse_both_format_seven_layouts_before_replay() {
         (28, 25, true),
         (29, 26, true),
         (30, 27, true),
+        (33, 30, true),
         (22, 18, true),
         (15, 11, true),
     ] {
@@ -3497,12 +3500,68 @@ async fn ordinary_clock_proposals_are_standalone_only() {
     replica.shutdown().await.unwrap();
 }
 
+async fn assert_snapshot_restores(source: &SqliteStore, keys: impl IntoIterator<Item = RecordKey>) {
+    use std::io::{Read, Seek};
+    let marker = StoreMarker {
+        node_id: Uuid::new_v4(),
+        ..source.marker()
+    };
+    source
+        .raft
+        .add_learner(
+            marker.node_id,
+            crate::raft::Member::new(marker.node_id),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut image = snapshot::build(&source.database).await.unwrap();
+    image.snapshot.rewind().unwrap();
+    let mut magic = [0; 8];
+    image.snapshot.read_exact(&mut magic).unwrap();
+    assert_eq!(&magic, b"CNVSNP26");
+    let dir = tempdir().unwrap();
+    let restored = SqliteStore::create_empty_member(dir.path().join("restored.db"), marker)
+        .await
+        .unwrap();
+    snapshot::install(
+        &restored.database,
+        image.meta.clone(),
+        copy_snapshot(&mut image.snapshot),
+    )
+    .await
+    .unwrap();
+    for key in keys {
+        let expected = source
+            .database
+            .snapshot({
+                let key = key.clone();
+                move |rows| rows.get(&key)
+            })
+            .await
+            .unwrap();
+        assert!(
+            expected.is_some(),
+            "expected a committed record for {key:?}"
+        );
+        let actual = restored
+            .database
+            .snapshot(move |rows| rows.get(&key))
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+    let mut rebuilt = snapshot::build(&restored.database).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
+    restored.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn ingress_records_survive_snapshot_install() {
-    let directory = tempdir().unwrap();
+    let dir = tempdir().unwrap();
     let id = Uuid::from_u128(1);
     let source = SqliteStore::create(
-        directory.path().join("ingress-source.db"),
+        dir.path().join("store.db"),
         OpenOptions {
             installation_id: Some(id),
             node_id: Some(id),
@@ -3516,70 +3575,61 @@ async fn ingress_records_survive_snapshot_install() {
         AT,
         |route| async move {
             let project = route.collection.project().unwrap();
-            let marker = StoreMarker {
-                node_id: Uuid::new_v4(),
-                ..source_ref.marker()
-            };
-            source_ref
-                .raft
-                .add_learner(
-                    marker.node_id,
-                    crate::raft::Member::new(marker.node_id),
-                    false,
-                )
-                .await
-                .unwrap();
-            let mut image = snapshot::build(&source_ref.database).await.unwrap();
-            let receiver_dir = tempdir().unwrap();
-            let restored = SqliteStore::create_empty_member(
-                receiver_dir.path().join("ingress-restored.db"),
-                marker,
+            assert_snapshot_restores(
+                source_ref,
+                [
+                    RecordKey::IngressClaim(route),
+                    RecordKey::IngressNode(canaveral_domain::NodeActor {
+                        node_id: id,
+                        incarnation: 1,
+                    }),
+                    RecordKey::IngressPort(9000),
+                    RecordKey::IngressProject(project),
+                    RecordKey::IngressDelegation(project),
+                    RecordKey::ProjectNetwork(project),
+                ],
             )
-            .await
-            .unwrap();
-            snapshot::install(
-                &restored.database,
-                image.meta.clone(),
-                copy_snapshot(&mut image.snapshot),
-            )
-            .await
-            .unwrap();
-            let keys = [
-                RecordKey::IngressClaim(route),
-                RecordKey::IngressNode(canaveral_domain::NodeActor {
+            .await;
+        },
+    )
+    .await;
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hostname_records_survive_snapshot_install() {
+    let dir = tempdir().unwrap();
+    let id = Uuid::from_u128(1);
+    let source = SqliteStore::create(
+        dir.path().join("store.db"),
+        OpenOptions {
+            installation_id: Some(id),
+            node_id: Some(id),
+        },
+    )
+    .await
+    .unwrap();
+    canaveral_domain::testing::hostname_conformance(&source, AT, async |route| {
+        let project = route.collection.project().unwrap();
+        assert_snapshot_restores(
+            &source,
+            [
+                RecordKey::HostnameClaim(route),
+                RecordKey::HostnameOwner("app.example.com".into()),
+                RecordKey::NodeHostnames(canaveral_domain::NodeActor {
                     node_id: id,
                     incarnation: 1,
                 }),
-                RecordKey::IngressPort(9000),
-                RecordKey::IngressProject(project),
-                RecordKey::IngressDelegation(project),
-                RecordKey::ProjectNetwork(project),
-            ];
-            for key in keys {
-                let from_source = source_ref
-                    .database
-                    .snapshot({
-                        let key = key.clone();
-                        move |rows| rows.get(&key)
-                    })
-                    .await
-                    .unwrap();
-                assert!(
-                    from_source.is_some(),
-                    "expected an ingress record for {key:?}"
-                );
-                let from_snapshot = restored
-                    .database
-                    .snapshot(move |rows| rows.get(&key))
-                    .await
-                    .unwrap();
-                assert_eq!(from_snapshot, from_source);
-            }
-            let mut rebuilt = snapshot::build(&restored.database).await.unwrap();
-            assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
-            restored.shutdown().await.unwrap();
-        },
-    )
+                RecordKey::ProjectHostnames(project),
+                RecordKey::SharedWebListeners(id),
+                RecordKey::SharedWebPort(443),
+                RecordKey::HostnameOrders(Some(project)),
+                RecordKey::HostnameOrders(None),
+                RecordKey::HostnameLimits,
+            ],
+        )
+        .await;
+    })
     .await;
     source.shutdown().await.unwrap();
 }

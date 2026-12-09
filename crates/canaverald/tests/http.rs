@@ -27,12 +27,14 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+#[path = "http/hostname.rs"]
+mod hostname_cases;
 #[path = "http/ingress.rs"]
 mod ingress_cases;
 
 const PASSWORD: &str = "canaveral test credential password sentinel";
 const PROTOCOL: &str = "canaveral.watch.v1";
-const METHODS: &[&str] = &["get", "put", "patch", "delete"];
+const METHODS: &[&str] = &["get", "put", "post", "patch", "delete"];
 
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
@@ -274,6 +276,18 @@ impl Server {
 
     async fn start_with<S: Store + 'static>(store: Arc<S>, config: ListenConfig) -> Self {
         let listener = BoundListener::bind(config).await.unwrap();
+        let diagnostics = Self::fixture_diagnostics(
+            store.as_ref(),
+            Arc::new(hostname_cases::TxtFixture::default()),
+        )
+        .await;
+        Self::launch(listener, store, Some(diagnostics))
+    }
+
+    async fn fixture_diagnostics<S: Store>(
+        store: &S,
+        hostname_resolver: Arc<dyn canaverald::HostnameTxtResolver>,
+    ) -> Diagnostics<S> {
         let node = store
             .read(Query {
                 actor: Actor::Internal,
@@ -289,8 +303,9 @@ impl Server {
         let View::Resource(Resource::Node(node)) = node else {
             panic!("no local fixture node")
         };
-        let diagnostics = Diagnostics {
+        Diagnostics {
             node_id: node.id,
+            hostname_resolver,
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
             join_material: None,
@@ -333,8 +348,7 @@ impl Server {
                     })
                 })
             },
-        };
-        Self::launch(listener, store, Some(diagnostics))
+        }
     }
 
     fn launch<S: Store + 'static>(
@@ -1567,6 +1581,18 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
+        "setHostnameLimits" => Some(json!(HostnameLimits::default())),
+        "setSharedWebListeners" => {
+            Some(json!({"addresses": [ingress_cases::ADDRESS], "ports": [80, 443]}))
+        }
+        "claimHostname" => {
+            ids.insert("resourceId", ingress_cases::actor_route(actor));
+            Some(json!({"routeGeneration":1, "nodes":[f.node]}))
+        }
+        "verifyHostname" => {
+            ids.insert("resourceId", ingress_cases::actor_route(actor));
+            None
+        }
         "setIngressLimits" => Some(json!(IngressLimits::default())),
         "setIngressAddresses" => Some(json!({"addresses": [ingress_cases::ADDRESS]})),
         "setIngressDelegation" => Some(json!({"ranges": [{"first":9000,"last":9100}]})),
@@ -2059,10 +2085,24 @@ async fn tenant_matrix() {
         }
         let name = operation["operationId"].as_str().unwrap();
         let ingress = matches!(name, "publishIngress" | "withdrawIngress");
-        let mut f = Fixture::build_with_ingress(ingress).await;
+        let hostname = matches!(
+            name,
+            "setSharedWebListeners"
+                | "claimHostname"
+                | "getHostname"
+                | "verifyHostname"
+                | "withdrawHostname"
+        );
+        let mut f = Fixture::build_with_ingress(ingress || hostname).await;
         let kind = permanent_kind(template);
         if ingress {
             ingress_cases::seed(&f, name == "withdrawIngress").await;
+        } else if hostname {
+            ingress_cases::seed_hostnames(
+                &f,
+                matches!(name, "getHostname" | "verifyHostname" | "withdrawHostname"),
+            )
+            .await;
         } else if let Some(kind) = kind {
             seed_permanent_matrix(&mut f, kind).await;
         }
@@ -2203,6 +2243,22 @@ async fn tenant_matrix() {
                         watch_refusal(&mut stream, refusal).await;
                     }
                     continue;
+                }
+                if name == "verifyHostname" {
+                    case.version = Some(1);
+                    if is_allowed(actor) {
+                        let current = server
+                            .send(
+                                Method::GET,
+                                case.path.strip_suffix("/verification").unwrap(),
+                                f.auth("project_owner"),
+                                None,
+                                None,
+                            )
+                            .await;
+                        current.assert_status(200);
+                        case.version = current.json()["generation"].as_u64();
+                    }
                 }
                 if matches!(method, Method::PATCH | Method::DELETE) && name != "signOut" {
                     // Confirm the current version independently using the correct

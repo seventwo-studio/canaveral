@@ -229,15 +229,15 @@ prove that the two reported capacities can be reserved safely together.
 ### Store and replication formats
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 33, and Raft format is 30.
+version 1. SQLite schema and state format are both 34, and Raft format is 31.
 The merged tree combines permanent resources, volumes, the ephemeral queue
 and committed clock with the protected execution ledger, keyed renewal
 confirmations, loss-prefix holds, service replica health and retirement,
 and remote service placement, image pins and progress, container admissions
 bound to the launch digest, declared service commands, proven absence and
 committed project network allocations, ingress delegations and claims, and ingress attachment reservations.
-Replication uses snapshot magic `CNVSNP25`, frame magic `CNVN` and TLS ALPN
-`canaveral-store/23`.
+Replication uses snapshot magic `CNVSNP26`, frame magic `CNVP` and TLS ALPN
+`canaveral-store/24`.
 
 Predecessor identities require fresh state and a uniform protocol across
 the cluster:
@@ -257,6 +257,7 @@ the cluster:
 | Joined container supervisor admission | 30 / 27 | `CNVSNP22` | `CNVK` | `canaveral-store/20` |
 | Container supervisor execution, commands and absence | 31 / 28 | `CNVSNP23` | `CNVL` | `canaveral-store/21` |
 | Routed project networks | 32 / 29 | `CNVSNP24` | `CNVM` | `canaveral-store/22` |
+| Public TCP ingress | 33 / 30 | `CNVSNP25` | `CNVN` | `canaveral-store/23` |
 
 The version 1 ingress exchange uses the enrolled-node mutual TLS listener.
 Projection responses echo the nonce and bind the controller and recipient

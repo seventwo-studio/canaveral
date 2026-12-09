@@ -12,6 +12,7 @@ testing = []
 argon2 = { version = "0.5.3", features = ["zeroize"] }
 base64 = "0.22.1"
 getrandom = "0.4"
+idna = "1.1.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10.9"

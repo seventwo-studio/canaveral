@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod ephemeral;
+mod hostname;
 mod ingress;
 mod maintenance;
 mod mutation;
@@ -31,6 +32,15 @@ pub(crate) use remote_service::committed_container_work;
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
+    HostnameLimits,
+    SharedWebListeners(Uuid),
+    SharedWebPort(u16),
+    HostnameClaim(Object),
+    HostnameOwner(String),
+    HostnameEpoch(String),
+    ProjectHostnames(ProjectScope),
+    NodeHostnames(NodeActor),
+    HostnameOrders(Option<ProjectScope>),
     IngressLimits,
     IngressAddresses(NodeActor),
     IngressPlatform(NodeActor),
@@ -215,6 +225,10 @@ pub struct SetupRecord {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
+    HostnameLimits(HostnameLimits),
+    SharedWebListeners(NodeActor, SharedWebListeners),
+    HostnameClaim(Box<HostnameClaim>),
+    HostnameOrderTimes(Vec<Timestamp>),
     IngressLimits(IngressLimits),
     IngressBudget(ingress::IngressBudget),
     IngressObservation {
@@ -1000,6 +1014,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }
         _ => {}
     }
+    hostname::guard(tx, identity, &command.mutation)?;
     ingress::guard(tx, identity, &command.mutation)?;
     ephemeral::guard(tx, identity, &command.mutation)?;
     permanent::guard(tx, identity, &command.mutation)?;
@@ -1291,6 +1306,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
     let at = maintenance::clock(reader)?.at;
     let identity = identify(reader, query.actor, at)?;
     let value = match query.kind {
+        QueryKind::Hostname(query) => hostname::read(reader, identity, query)?,
         QueryKind::Ingress(query) => ingress::read(reader, identity, query)?,
         QueryKind::Get(Subject::Installation) => {
             check(

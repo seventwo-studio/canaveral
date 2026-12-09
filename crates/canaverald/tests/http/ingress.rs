@@ -65,6 +65,45 @@ fn member(project: ProjectScope, id: Uuid) -> Object {
 }
 
 pub(super) async fn seed(f: &Fixture, withdraw: bool) {
+    seed_routes(f, withdraw, false).await;
+}
+
+pub(super) async fn seed_hostnames(f: &Fixture, claim: bool) {
+    seed_routes(f, false, true).await;
+    proposal(
+        &f.s,
+        f.operator,
+        Mutation::SetSharedWebListeners {
+            node_id: f.node,
+            listeners: SharedWebListeners {
+                addresses: vec![ADDRESS.parse().unwrap()],
+                ports: vec![80, 443],
+            },
+        },
+        None,
+        time(),
+    )
+    .await;
+    if claim {
+        let owner = session_actor(f.auth("project_owner"));
+        for number in [995, 996, 997] {
+            proposal(
+                &f.s,
+                owner,
+                Mutation::ClaimHostname {
+                    route: object(f.project, PermanentKind::Route, id(number)),
+                    route_generation: 1,
+                    nodes: vec![f.node],
+                },
+                None,
+                time(),
+            )
+            .await;
+        }
+    }
+}
+
+async fn seed_routes(f: &Fixture, withdraw: bool, https: bool) {
     let owner = session_actor(f.auth("project_owner"));
     let View::Resource(Resource::Node(host)) =
         f.s.read(Query {
@@ -157,7 +196,13 @@ pub(super) async fn seed(f: &Fixture, withdraw: bool) {
         let route = object(f.project, PermanentKind::Route, id(number));
         let mut spec = permanent_spec(PermanentKind::Route);
         spec.workload = PermanentConfig::Route(RouteSpec {
-            listener: RouteListener::Tcp { port },
+            listener: if https {
+                RouteListener::Https {
+                    hostname: format!("app-{number}.example.com"),
+                }
+            } else {
+                RouteListener::Tcp { port }
+            },
             backend: RouteBackend::Service {
                 service_id: service.id,
                 port: "http".into(),

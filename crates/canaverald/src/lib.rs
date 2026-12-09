@@ -21,7 +21,9 @@ mod transport;
 mod watch;
 pub mod workload_host;
 
-pub use api::{router, ApiConfig, API_ROUTES};
+pub use api::{
+    router, router_with_diagnostics, ApiConfig, HostnameTxtResolver, TxtLookup, API_ROUTES,
+};
 pub use dashboard::embedded_digest;
 pub use diagnostics::{ControlSetReport, Diagnostics, UnconfirmedMember};
 pub use host::{initialise, initialise_durable, inventory, Bootstrap, NodeIdentity};

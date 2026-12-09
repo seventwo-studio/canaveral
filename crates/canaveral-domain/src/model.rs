@@ -492,6 +492,54 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    SetHostnameLimits {
+        limits: crate::HostnameLimits,
+    },
+    SetSharedWebListeners {
+        node_id: Uuid,
+        listeners: crate::SharedWebListeners,
+    },
+    ClaimHostname {
+        route: Object,
+        route_generation: Version,
+        nodes: Vec<Uuid>,
+    },
+    VerifyHostname {
+        route: Object,
+        verification: Option<crate::HostnameVerification>,
+        ownership_epoch: Version,
+    },
+    RefreshHostnameProof {
+        route: Object,
+        verification: crate::HostnameVerification,
+        ownership_epoch: Version,
+    },
+    WithdrawHostname {
+        route: Object,
+    },
+    AuthorizeHostnameServing {
+        route: Object,
+        generation: Version,
+        node: NodeActor,
+        deadline: Timestamp,
+    },
+    ObserveHostnameNode {
+        route: Object,
+        generation: Version,
+        node: NodeActor,
+        identity_revision: Option<Version>,
+        withdrawn: bool,
+    },
+    BeginHostnameOrder {
+        route: Object,
+        generation: Version,
+        attempt_id: Uuid,
+    },
+    FinishHostnameOrder {
+        route: Object,
+        generation: Version,
+        attempt_id: Uuid,
+    },
     IssueIngressProjection {
         node: NodeActor,
         identity_revision: Version,
@@ -933,6 +981,7 @@ pub enum Command {
 pub enum Applied {
     IngressProjection(Box<crate::IngressProjection>),
     IngressStatus(crate::IngressStatus),
+    HostnameStatus(Box<crate::HostnameStatus>),
     Resource(Resource),
     Session(Session),
     EphemeralNotices(Vec<crate::EphemeralNotice>),
@@ -1079,6 +1128,17 @@ errors! {
     IngressPlatformUnavailable => ("ingress_platform_unavailable", 409, "The ingress node has no live forwarding platform"),
     IngressNodeUnavailable => ("ingress_node_unavailable", 409, "Ingress node is unavailable"),
     IngressWithdrawalPending => ("ingress_withdrawal_pending", 409, "Listener withdrawal has not been proved"),
+    HostnameInvalid => ("hostname_invalid", 400, "Invalid ingress hostname or web listener configuration"),
+    HostnameAlreadyClaimed => ("hostname_already_claimed", 409, "The route or project already has a claim for this hostname"),
+    HostnameUnavailable => ("hostname_unavailable", 409, "The hostname is unavailable"),
+    HostnameProofStale => ("hostname_proof_stale", 409, "Fresh DNS proof for this hostname generation is required"),
+    HostnameLimit => ("hostname_limit", 409, "Project hostname limit reached"),
+    HostnameConnectionLimit => ("hostname_connection_limit", 409, "Hostname connection limit exceeds the project or node connection limit"),
+    HostnameProjectOrderLimit => ("hostname_project_order_limit", 409, "Project hostname order limit reached"),
+    HostnameInstallationOrderLimit => ("hostname_installation_order_limit", 409, "Installation hostname order limit reached"),
+    HostnameOrderPending => ("hostname_order_pending", 409, "A hostname order attempt is unresolved"),
+    SharedWebListenerRequired => ("shared_web_listener_required", 409, "The node needs a shared HTTPS listener reservation"),
+    SharedWebListenerInUse => ("shared_web_listener_in_use", 409, "The shared web listener reservation is in use"),
     IngressClaimStale => ("ingress_claim_stale", 409, "Publication generation changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),

@@ -1633,6 +1633,16 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::FinishEphemeralPreemption { .. }
         | Mutation::FailEphemeral { .. }
         | Mutation::RemotePlacement { .. }
+        | Mutation::SetHostnameLimits { .. }
+        | Mutation::SetSharedWebListeners { .. }
+        | Mutation::ClaimHostname { .. }
+        | Mutation::VerifyHostname { .. }
+        | Mutation::RefreshHostnameProof { .. }
+        | Mutation::WithdrawHostname { .. }
+        | Mutation::AuthorizeHostnameServing { .. }
+        | Mutation::ObserveHostnameNode { .. }
+        | Mutation::BeginHostnameOrder { .. }
+        | Mutation::FinishHostnameOrder { .. }
         | Mutation::IssueIngressProjection { .. }
         | Mutation::SetIngressLimits { .. }
         | Mutation::SetIngressAddresses { .. }

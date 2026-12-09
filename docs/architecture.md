@@ -549,6 +549,15 @@ cap takes effect once those grants fit the new split. Uneven traffic can
 exhaust an individual node's share while another node still has room. The
 route reports that refusal to the project.
 
+A public HTTPS route reserves a name when control verifies the project's
+generation-bound DNS TXT record (D53). Pending claims consume capacity in
+their own project. All verified names share the operator's reserved web
+listeners on allowlisted addresses (D54). Each name has one managed
+certificate order for its selected ingress nodes. Control rechecks DNS
+before ordering or renewing, commits order attempts against rolling limits,
+and encrypts private keys before committing them (D55–D58). The CLI uses
+the public HTTP API (D59).
+
 The ingress engine and the first tunnel provider are
 [adopted defaults](#adopted-defaults) (A3).
 
@@ -1075,3 +1084,11 @@ it differed from the offered options.
 | D49 | Ingress budgets (9 December 2026) | By default allow 16 published routes and 1,024 concurrent connections per project, 64 listeners and 8,192 concurrent connections per ingress node, and bound projection refreshes. The operator can adjust these limits. Refusals name the exhausted limit. The lead interprets the project cap as installation-wide. Commit equal shares across each project’s ingress nodes, and give the lowest node ID the remainder. During changes, retained nodes continue at the smaller of the old and new shares. New nodes wait for incompatible grants to expire. A reduced project cap takes effect after outstanding grants fit the new split. |
 | D51 | Ingress formats (9 December 2026) | Advance SQLite schema and state to 33, Raft format to 30, snapshot magic to `CNVSNP25`, frame magic to `CNVN` and TLS ALPN to `canaveral-store/23`. Refuse incompatible formats in both directions. Version and authenticate the ingress projection separately. Advance the network checkpoint only if its persisted intents change. |
 | D52 | TCP ingress lifetimes (9 December 2026) | Admit new connections for up to three seconds after a fresh projection. Existing connections can continue to the earlier of the node lease or grant deadline less the 11-second margin. Withdrawn backends stop immediately. Require at least four refreshes per node per five seconds. The operator sets a connection idle timeout of 1 through 86,400 seconds, with a default of 60 seconds. Per-route idle timeout control remains an open owner decision. |
+| D53 | Hostname proof (9 December 2026) | A project proves control of an exact hostname with a DNS TXT value bound to the installation, project, name and claim generation. Pending claims use project capacity. The first accepted proof makes the name exclusive. Recheck DNS before every new certificate order, including renewal. Transfer requires confirmed withdrawal and proof observed after that withdrawal. |
+| D54 | Shared web ports (9 December 2026) | The operator reserves ports 80 and 443 on exact allowlisted ingress addresses. Verified names share those listeners. Reserving either port excludes new plain TCP claims installation-wide and respects existing TCP claims. |
+| D55 | Certificate scope (9 December 2026) | The platform manages exact-name certificates. Wildcards and uploaded certificates are outside this release. |
+| D56 | Certificate key custody (9 December 2026) | Encrypt certificate private keys before committing them to the control store. Plaintext key material stays out of commands, receipts, logs, snapshots and public replies. |
+| D57 | Hostname limits (9 December 2026) | Default to 16 pending or live hostnames per project within its route budget, 256 connections per hostname per ingress node within the existing connection limits, and four new-order attempts per project and 20 per installation per rolling day. The operator can adjust the limits and each refusal names the limit. Commit order attempts before performing them. |
+| D58 | Multi-node hostname service (9 December 2026) | Keep one order for each hostname and explicitly record its serving nodes. Every advertised node answers the same challenge, receives the same certificate and acknowledges readiness. Acknowledge withdrawal for the exact claim generation and node incarnation, or prove fencing and grant expiry. |
+| D59 | Hostname CLI (9 December 2026) | The CLI operates through the public HTTP API. |
+| D60 | Hostname store format (9 December 2026) | Advance SQLite schema and state to 34, Raft format to 31, snapshot magic to `CNVSNP26`, frame magic to `CNVP` and TLS ALPN to `canaveral-store/24`. Refuse incompatible formats in both directions. The TCP ingress projection keeps its own version. |

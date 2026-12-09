@@ -6,7 +6,7 @@ mod projection;
 pub(super) use budget::cleanup as cleanup_budget;
 pub use budget::IngressBudget;
 
-fn route_project(route: Object) -> Decision<ProjectScope> {
+pub(super) fn route_project(route: Object) -> Decision<ProjectScope> {
     match route.collection {
         Collection::Permanent {
             project,
@@ -47,7 +47,7 @@ pub(super) fn member_access(member: Object) -> Decision<mutation::Access> {
     })
 }
 
-fn check_publish(
+pub(super) fn check_publish(
     reader: &impl Reader,
     identity: Identity,
     route: Object,
@@ -108,7 +108,7 @@ pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutatio
 }
 
 pub(super) fn require_unclaimed(reader: &impl Reader, route: Object) -> Decision<()> {
-    if claim(reader, route)?.is_some() {
+    if claim(reader, route)?.is_some() || hostname::holds_route(reader, route)? {
         return Err(ErrorCode::IngressWithdrawalPending.into());
     }
     Ok(())
@@ -122,7 +122,7 @@ pub(in crate::apply) fn limits(reader: &impl Reader) -> StorageResult<IngressLim
     }
 }
 
-fn addresses(reader: &impl Reader, node: NodeActor) -> StorageResult<Vec<IpAddr>> {
+pub(super) fn addresses(reader: &impl Reader, node: NodeActor) -> StorageResult<Vec<IpAddr>> {
     match reader.get(&RecordKey::IngressAddresses(node))? {
         Some(Record::IngressAddresses(value)) => Ok(value),
         None => Ok(Vec::new()),
@@ -160,7 +160,11 @@ fn claim(reader: &impl Reader, route: Object) -> StorageResult<Option<IngressCla
     }
 }
 
-fn routes(reader: &impl Reader, key: &RecordKey, limit: u16) -> StorageResult<Vec<Object>> {
+pub(super) fn routes(
+    reader: &impl Reader,
+    key: &RecordKey,
+    limit: u16,
+) -> StorageResult<Vec<Object>> {
     match reader.get(key)? {
         Some(Record::IngressRoutes(value)) if value.len() <= usize::from(limit) => Ok(value),
         None => Ok(Vec::new()),
@@ -176,21 +180,21 @@ fn write_routes(plan: &mut Plan, key: RecordKey, routes: Vec<Object>) {
     }
 }
 
-fn get_node(reader: &impl Reader, node_id: Uuid) -> Decision<Node> {
+pub(super) fn get_node(reader: &impl Reader, node_id: Uuid) -> Decision<Node> {
     let Resource::Node(node) = required(reader, obj(Collection::Nodes, node_id))? else {
         return Err(StoreError::Corrupt.into());
     };
     Ok(node)
 }
 
-fn actor(node: &Node) -> NodeActor {
+pub(super) fn actor(node: &Node) -> NodeActor {
     NodeActor {
         node_id: node.id,
         incarnation: node.cluster.incarnation,
     }
 }
 
-fn live_host(node: &Node) -> bool {
+pub(super) fn live_host(node: &Node) -> bool {
     node.inventory.platform == HostPlatform::Linux
         && node.cluster.state == NodeState::Active
         && node.cluster.roles.host.contains(&HostRole::Ingress)
@@ -198,7 +202,7 @@ fn live_host(node: &Node) -> bool {
         && !node.cluster.placement.draining
 }
 
-fn eligible(node: &Node, project: ProjectScope) -> bool {
+pub(super) fn eligible(node: &Node, project: ProjectScope) -> bool {
     live_host(node)
         && node
             .cluster
@@ -250,7 +254,7 @@ pub(super) fn may_activate_slice(
     Ok(false)
 }
 
-fn validate_address(reader: &impl Reader, address: IpAddr) -> Decision<()> {
+pub(super) fn validate_address(reader: &impl Reader, address: IpAddr) -> Decision<()> {
     if address.is_unspecified() {
         return Err(ErrorCode::IngressWildcardAddress.into());
     }
@@ -347,7 +351,7 @@ pub(super) fn read(
     }
 }
 
-fn backend_exists(
+pub(super) fn backend_exists(
     reader: &impl Reader,
     project: ProjectScope,
     backend: &RouteBackend,
@@ -466,7 +470,7 @@ fn status_with(claim: &IngressClaim, reason: IngressReason) -> IngressStatus {
     }
 }
 
-fn sequence(reader: &impl Reader) -> StorageResult<Version> {
+pub(super) fn sequence(reader: &impl Reader) -> StorageResult<Version> {
     match reader.get(&RecordKey::IngressSequence)? {
         Some(Record::ExecutionRevision(value)) => Ok(value),
         None => Ok(0),
@@ -494,6 +498,24 @@ fn attachment_error(reason: PlacementBlockReason) -> ErrorCode {
         }
         _ => ErrorCode::IngressAttachmentUnavailable,
     }
+}
+
+pub(super) fn tcp_listener_count(reader: &impl Reader, node: NodeActor) -> StorageResult<usize> {
+    let mut listeners = 0;
+    for route in routes(
+        reader,
+        &RecordKey::IngressNode(node),
+        MAX_INGRESS_LISTENERS_PER_NODE,
+    )? {
+        let publication = claim(reader, route)?.ok_or(StoreError::Corrupt)?;
+        let attachment = publication
+            .attachments
+            .iter()
+            .find(|attachment| attachment.node == node && !attachment.withdrawn)
+            .ok_or(StoreError::Corrupt)?;
+        listeners += attachment.addresses.len();
+    }
+    Ok(listeners)
 }
 
 fn publish(
@@ -537,13 +559,16 @@ fn publish(
     if !delegated(reader, project, port)? {
         return Err(ErrorCode::IngressPortNotDelegated.into());
     }
-    if reader.get(&RecordKey::IngressPort(port))?.is_some() {
+    if reader.get(&RecordKey::IngressPort(port))?.is_some() || hostname::shared_port(reader, port)?
+    {
         return Err(ErrorCode::IngressPortTaken.into());
     }
     let limits = limits(reader)?;
     let project_key = RecordKey::IngressProject(project);
     let mut project_routes = routes(reader, &project_key, MAX_INGRESS_ROUTES_PER_PROJECT)?;
-    if project_routes.len() >= usize::from(limits.project_routes) {
+    if project_routes.len() + hostname::project_count(reader, project)?
+        >= usize::from(limits.project_routes)
+    {
         return Err(ErrorCode::IngressRouteLimit.into());
     }
     let generation = sequence(reader)?
@@ -584,16 +609,8 @@ fn publish(
         }
         let key = RecordKey::IngressNode(node_actor);
         let mut current = routes(reader, &key, MAX_INGRESS_LISTENERS_PER_NODE)?;
-        let mut listeners = 0;
-        for &object in &current {
-            let claim = claim(reader, object)?.ok_or(StoreError::Corrupt)?;
-            let attachment = claim
-                .attachments
-                .iter()
-                .find(|attachment| attachment.node == node_actor && !attachment.withdrawn)
-                .ok_or(StoreError::Corrupt)?;
-            listeners += attachment.addresses.len();
-        }
+        let listeners =
+            hostname::listener_count(reader, node_actor)? + tcp_listener_count(reader, node_actor)?;
         if listeners + bind.addresses.len() > usize::from(limits.node_listeners) {
             return Err(ErrorCode::IngressListenerLimit.into());
         }
@@ -655,7 +672,9 @@ fn confirm(
     at: Timestamp,
 ) -> Decision<Plan> {
     let project = route_project(route)?;
-    let mut claim = claim(reader, route)?.ok_or(ErrorCode::IngressClaimStale)?;
+    let Some(mut claim) = claim(reader, route)? else {
+        return hostname::confirm(reader, identity, route, node, generation);
+    };
     if claim.generation != generation {
         return Err(ErrorCode::IngressClaimStale.into());
     }
@@ -753,7 +772,7 @@ pub(super) fn fence(plan: &mut Plan, reader: &impl Reader, node: NodeActor) -> S
         &RecordKey::IngressNode(node),
         MAX_INGRESS_LISTENERS_PER_NODE,
     )?;
-    if current.is_empty() {
+    if current.is_empty() && !hostname::has_node_grants(reader, node)? {
         return Ok(());
     }
     let through = sequence(reader)?;
@@ -892,6 +911,7 @@ pub(super) fn prepare(
             addresses.sort_unstable();
             addresses.dedup();
             let node = actor(&node);
+            hostname::guard_addresses(reader, node, &addresses)?;
             let key = RecordKey::IngressNode(node);
             for route in routes(reader, &key, MAX_INGRESS_LISTENERS_PER_NODE)? {
                 let mut claim = claim(reader, route)?.ok_or(StoreError::Corrupt)?;

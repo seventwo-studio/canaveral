@@ -4,6 +4,8 @@
 use crate::*;
 use uuid::Uuid;
 
+mod hostname;
+pub use hostname::hostname_conformance;
 mod ingress;
 pub use ingress::{ingress_conformance, ingress_conformance_at_checkpoint};
 
@@ -2934,6 +2936,15 @@ mod tests {
                 Poll::Pending => thread::park(),
             }
         }
+    }
+
+    #[test]
+    fn memory_store_hostnames_conform() {
+        block_on(hostname_conformance(
+            &MemoryStore::default(),
+            10,
+            async |_| {},
+        ));
     }
 
     #[test]
