@@ -7,10 +7,97 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
+use tokio::io::{unix::AsyncFd, Interest};
 
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH_BYTES: usize = 24 * 1024;
 const BATCH_ACKS: usize = 64;
+
+/// Multicast notifications are hints only. The worker verifies by unicast dump.
+pub struct RouteChanges {
+    fd: AsyncFd<OwnedFd>,
+    index: u32,
+}
+
+impl RouteChanges {
+    pub fn bind(interface: &str) -> io::Result<Self> {
+        let index = link(interface)?.ok_or(io::ErrorKind::NotFound)?.index;
+        // SAFETY: socket returns a new descriptor on success.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was created above and is uniquely owned.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: sockaddr_nl accepts zero initialization and bind copies it.
+        let mut subscription: libc::sockaddr_nl = unsafe { zeroed() };
+        subscription.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        subscription.nl_groups = libc::RTMGRP_IPV4_ROUTE as u32 | libc::RTMGRP_IPV6_ROUTE as u32;
+        result(unsafe {
+            libc::bind(
+                fd.as_raw_fd(),
+                (&raw const subscription).cast(),
+                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        })?;
+        // SAFETY: AsyncFd owns this nonblocking descriptor and its identity
+        // stays fixed until AsyncFd deregisters and closes it.
+        let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
+        Ok(Self { fd, index })
+    }
+
+    pub async fn wait(&self) -> io::Result<bool> {
+        self.fd
+            .async_io(Interest::READABLE, |fd| self.read(fd))
+            .await
+    }
+
+    fn read(&self, fd: &OwnedFd) -> io::Result<bool> {
+        let mut buffer = [0u8; 8192];
+        // SAFETY: the receive buffer is writable for its entire length.
+        let bytes = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_TRUNC,
+            )
+        };
+        if bytes < 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENOBUFS) {
+                Ok(true)
+            } else {
+                Err(error)
+            };
+        }
+        if bytes as usize > buffer.len() {
+            return Ok(true);
+        }
+        Ok(
+            wire::messages(&buffer[..bytes as usize]).map_or(true, |messages| {
+                messages.into_iter().any(|message| {
+                    matches!(message.kind, wire::NEW_ROUTE | wire::DEL_ROUTE)
+                        && wire::attrs(message.data.get(12..).unwrap_or_default()).map_or(
+                            true,
+                            |fields| {
+                                fields.iter().any(|field| {
+                                    field.0 == 4
+                                        && wire::u32_at(field.1, 0).ok() == Some(self.index)
+                                })
+                            },
+                        )
+                })
+            }),
+        )
+    }
+}
 
 pub struct Socket {
     fd: OwnedFd,

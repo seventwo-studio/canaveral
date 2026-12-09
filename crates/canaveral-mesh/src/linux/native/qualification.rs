@@ -395,6 +395,16 @@ fn linux_wire_fixture() {
                 mesh.set_gate(None).unwrap();
                 println!("OK close");
             }
+            ["repair", revision] => {
+                let revision: u64 = revision.parse().unwrap();
+                let mut detected = false;
+                assert!(mesh.reconcile(|_| detected = true).unwrap());
+                assert!(detected);
+                assert_eq!(mesh.enforced().unwrap().revision, revision);
+                assert_eq!(mesh.adapter.gate.state().unwrap().deadline, 0);
+                assert!(!mesh.reconcile(|_| panic!("continued drift")).unwrap());
+                println!("OK repair {revision}");
+            }
             ["pause-renewal"] => {
                 mesh.adapter.gate.pause_renewal.set(true);
                 println!("OK pause-renewal");

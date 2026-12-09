@@ -31,12 +31,12 @@ snapshots by `(epoch, revision)`. A mesh instance serves one installation and
 epoch. It rejects a foreign plan and any revision at or below its durable
 floor. Invalid and stale inputs leave the live configuration alone. Plans
 bind node IDs and incarnations to unique keys and non-overlapping exact
-overlay IPs (IPv4 /32 or IPv6 /128). They identify the candidate endpoints and
-whether a peer can be reached through a relay. Workload-network route
-distribution belongs to a later layer.
+overlay IPs (IPv4 /32 or IPv6 /128). They identify the candidate endpoints,
+whether a peer can be reached through a relay and each committed project slice
+it owns.
 
-The apply order is close the gate, durably reserve the revision, atomically
-replace the peer set, read back and compare the enforced state, and durably
+The apply order is close the gate, durably reserve the revision and its native
+projection, atomically replace the peer set, read back and compare the enforced state, and durably
 record the confirmed revision. Only then can paths and a still-current gate
 be restored and an acknowledgement returned. Closing the gate invalidates
 packets awaiting release under its former configuration. Initial startup and
@@ -47,14 +47,14 @@ can reconcile the outcome. The adapter may stage individual updates in
 private while the gate is closed. It must expose only a complete old or new
 revision and read back `Enforcement`. It contains the stamp read from the
 native gate and peers keyed by their actual WireGuard public keys. Each entry
-contains the allowed addresses and any configured inbound grace, with its old
-key and deadline. Adapter inputs contain this same projection. Installation
+contains the allowed addresses, routed project slices and any configured inbound
+grace, with its old key and deadline. Adapter inputs contain this same projection. Installation
 identity, node IDs, incarnations, endpoint candidates and relay permissions
 stay in mesh control. The adapter must keep the enforced stamp readable while
 admission is closed and consult the native gate and tunnel for read-back.
-Read-back must reject every native allowed prefix other than /32 or /128
-before projecting it to an address. A widened prefix cannot be represented
-as its first address.
+Read-back accepts exact /32 and /128 overlay addresses and aligned /26 project slices
+from the project pool. It preserves the prefix length so a wider route cannot pass
+as an exact address.
 Path updates must preserve verified admissions and may change only the
 endpoint for the named identity.
 
@@ -90,8 +90,10 @@ removed peers and restarts.
 ### Durable state
 
 The file store keeps the installation, local node, most recent epoch, highest
-reserved revision, last confirmed revision, and local rotation records. The
-CMR2 format checksums the header and complete payload with CRC-32. The
+reserved revision, last confirmed revision, local rotation records and the
+reserved native projection with its repair intent. Earlier CMR2 records omit
+the projection and remain readable. CMR2 checksums the header and complete
+payload with CRC-32. The
 stable lock file carries no data. Provisioning and reopening are explicit
 operations in a node-owned private directory. Missing, invalid or locked
 state fails closed. An interrupted provision needs reconciliation of the
@@ -439,15 +441,33 @@ removing native peers and their sessions, rebuilding the complete key and
 host-prefix set in bounded netlink batches, and publishing its stamp. Read-back
 compares the native device identity, listen port, disabled fwmark, preshared
 keys and persistent keepalive, the allowed addresses and exact overlay routes.
-`apply` and grant updates detect out-of-band changes through these reads.
-An external peer edit can take effect under the previous grant until the
-adapter detects the drift and fences it, or until that grant expires. Read-back
-does not bound the number of packets or the detection latency during that
-interval. On a failed grant update the adapter detaches the permit links, clears
-the deadline and advances the generation before returning the error. From
-that fence onward, the managed release hook admits zero new packets until
-the adapter verifies a repaired configuration and grants fresh admission.
-Frames already past the managed release hook can still arrive at the uplink.
+`apply` and grant updates check for out-of-band changes through these reads.
+The Linux mesh worker also checks every three seconds while serving the local
+authority connection. IPv4 and IPv6 rtnetlink notifications for its WireGuard
+routes can trigger an earlier check, at most once per 500 ms; a notification
+sooner than that defers the check to the end of the 500 ms, so none is lost.
+If notifications stop, the worker logs `mesh_route_notifications_unavailable`
+at warning level and keeps the three-second check.
+Notifications only prompt a read-back. The periodic check also catches WireGuard
+peer changes and missed route notifications. These are polling intervals. A
+stalled worker or netlink operation can delay detection until the native grant
+expires.
+
+On divergence the worker logs `mesh_enforcement_diverged` at warning level and
+fences admission. It records the repair intent, reinstalls the exact peer and
+route projection from the journal, reads it back and records completion. It
+logs `mesh_enforcement_repaired` at warning level after confirming the repair.
+A failed reinstall logs `mesh_enforcement_repair_failed` at warning level, keeps
+admission fenced and retries on the next check. Repair reinstalls only the
+projection the journal recorded for the confirmed revision; a peer or route
+the journal lacks is removed, never kept.
+It clears previous path observations, and admission requires a fresh authenticated
+grant. The same committed revision can serve that grant after a successful repair
+in the running worker. A restart or uncertain journal write requires authority
+above the durable floor. A conflicting foreign route needs operator reconciliation.
+The managed release hook drops new packets while fenced. Frames already past it
+can still arrive at the uplink.
+
 An independent endpoint read reports each peer's one roaming endpoint. Path
 installation confirms the chosen endpoint, and WireGuard can update it on
 authenticated traffic.
@@ -492,6 +512,11 @@ performs after every install, before admission reopens.
 The required mesh-control matrix also runs the pure netlink codec
 and instruction tests on Ubuntu, macOS and Windows. The hosted runner
 cannot establish physical suspend behavior or downstream NIC buffering.
+Use the native mesh fixture to qualify route-deletion notification, periodic
+detection of AllowedIPs changes, exact route and peer restoration, and packet
+fencing through repair. Exercise a peer host route and a remote project /26 on
+the routed two-host setup. Confirm that forwarding resumes after a fresh grant
+and test a network-manager restart with preservation configured.
 For trial 3, put an authorized physical Linux test node to sleep with
 nonexpired queued traffic, wake it after the boot-clock deadline, and
 capture beyond the release boundary before and after fresh admission.

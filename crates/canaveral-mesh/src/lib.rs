@@ -31,6 +31,8 @@ pub type Tick = Duration;
 
 pub const MAX_PEERS: usize = 1024;
 pub const MAX_ADDRESSES: usize = 32;
+/// Project slices one peer may route.
+pub const MAX_PROJECT_PREFIXES: usize = 8;
 pub const MAX_ENDPOINTS: usize = 16;
 pub const MAX_ROTATION_OVERLAP: Duration = Duration::from_secs(30);
 /// Inner packet MTU of the overlay interface on every platform, so a packet one
@@ -107,13 +109,13 @@ pub struct Rotation {
     pub max_overlap: Duration,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Grace {
     pub previous_key: PublicKey,
     pub deadline: Tick,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EnforcedPeer {
     pub allowed_addresses: BTreeSet<IpAddr>,
     pub project_prefixes: BTreeSet<ProjectPrefix>,
@@ -221,7 +223,7 @@ pub trait Adapter {
     /// or expired grant must invalidate queued admissions before opening again.
     fn set_gate(&mut self, gate: Option<Gate>) -> io::Result<()>;
     fn install(&mut self, enforcement: &Enforcement) -> io::Result<()>;
-    /// Reject any native allowed prefix other than an IPv4 /32 or IPv6 /128.
+    /// Read the native projection, including the exact overlay and project routes.
     fn read_back(&self) -> io::Result<Option<Enforcement>>;
     fn peer_stats(&self, peer: PeerIdentity) -> io::Result<Option<PeerStats>>;
     fn kernel_endpoints(&self) -> io::Result<BTreeMap<PublicKey, Option<SocketAddr>>>;
@@ -278,9 +280,15 @@ pub struct Mesh<A, C, S> {
     local_addresses: BTreeSet<IpAddr>,
     state: RevisionState,
     verified: Option<PeerPlan>,
+    repair: Option<Repair>,
     relay_generations: BTreeMap<NodeId, u64>,
     gate: Option<Gate>,
     paths: BTreeMap<NodeId, path::Selection>,
+}
+
+struct Repair {
+    plan: PeerPlan,
+    cause: Option<MeshError>,
 }
 
 impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
@@ -321,6 +329,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             local_addresses: config.overlay_addresses,
             state,
             verified: None,
+            repair: None,
             relay_generations: BTreeMap::new(),
             gate: None,
             paths: BTreeMap::new(),
@@ -338,26 +347,24 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         let gate = self.gate.take();
         // Take live authority away before any mutation whose outcome could be uncertain.
         let previous = self.verified.take();
+        self.repair = None;
         let paths = std::mem::take(&mut self.paths);
         self.adapter.set_gate(None).map_err(MeshError::Adapter)?;
         self.state.floor = Some(plan.revision);
         self.state.rotations = rotations;
+        self.state.projection = Some(journal::Projection {
+            peers: enforcement
+                .peers
+                .iter()
+                .map(|(&key, peer)| (key, peer.clone()))
+                .collect(),
+            repairing: false,
+        });
         // Keep the reservation in memory on an uncertain save as well.
         self.store
             .save(self.state.clone())
             .map_err(MeshError::Journal)?;
-        self.adapter
-            .install(&enforcement)
-            .map_err(MeshError::Adapter)?;
-        if self
-            .adapter
-            .read_back()
-            .map_err(MeshError::Adapter)?
-            .as_ref()
-            != Some(&enforcement)
-        {
-            return Err(MeshError::ReadBackMismatch);
-        }
+        self.install_projection(&enforcement)?;
         self.state.applied = Some(plan.revision);
         self.store
             .save(self.state.clone())
@@ -405,6 +412,95 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         Ok(stamp)
     }
 
+    fn check_projection(&self, expected: &Enforcement) -> Result<(), MeshError> {
+        if self
+            .adapter
+            .read_back()
+            .map_err(MeshError::Adapter)?
+            .as_ref()
+            == Some(expected)
+        {
+            Ok(())
+        } else {
+            Err(MeshError::ReadBackMismatch)
+        }
+    }
+
+    fn install_projection(&mut self, enforcement: &Enforcement) -> Result<(), MeshError> {
+        self.adapter
+            .install(enforcement)
+            .map_err(MeshError::Adapter)?;
+        self.check_projection(enforcement)
+    }
+
+    fn recorded_projection(&self, stamp: AppliedRevision) -> Result<Enforcement, MeshError> {
+        let projection = self
+            .state
+            .projection
+            .as_ref()
+            .filter(|_| {
+                self.state.floor == Some(stamp.revision) && self.state.applied == self.state.floor
+            })
+            .ok_or(MeshError::ReadBackMismatch)?;
+        Ok(Enforcement {
+            stamp,
+            peers: projection.peers.iter().cloned().collect(),
+        })
+    }
+
+    fn check_live_projection(&self) -> Result<(), MeshError> {
+        self.verified.as_ref().map_or(Ok(()), |plan| {
+            self.check_projection(&self.recorded_projection(plan.stamp())?)
+        })
+    }
+
+    fn begin_repair(&mut self, cause: MeshError) {
+        if let Some(plan) = self.verified.take() {
+            self.repair = Some(Repair {
+                plan,
+                cause: Some(cause),
+            });
+        }
+        self.gate = None;
+        self.paths.clear();
+    }
+
+    /// Repair the last confirmed projection of this running instance.
+    /// The caller must obtain a fresh grant before restoring admission.
+    pub fn reconcile(&mut self, diverged: impl FnOnce(&MeshError)) -> Result<bool, MeshError> {
+        if let Err(cause) = self.check_live_projection() {
+            self.begin_repair(cause);
+        }
+        let Some(repair) = &mut self.repair else {
+            return Ok(false);
+        };
+        let stamp = repair.plan.stamp();
+        let fenced = self.adapter.set_gate(None).map_err(MeshError::Adapter);
+        if let Some(cause) = repair.cause.take() {
+            diverged(&cause);
+        }
+        fenced?;
+        let enforcement = self.recorded_projection(stamp)?;
+        self.save_repair(true)?;
+        self.install_projection(&enforcement)?;
+        self.save_repair(false)?;
+        self.verified = self.repair.take().map(|repair| repair.plan);
+        Ok(true)
+    }
+
+    fn save_repair(&mut self, repairing: bool) -> Result<(), MeshError> {
+        let projection = self.state.projection.as_mut().expect("recorded projection");
+        if projection.repairing != repairing {
+            projection.repairing = repairing;
+            if let Err(error) = self.store.save(self.state.clone()) {
+                // A failed journal write requires authority above the floor.
+                self.repair = None;
+                return Err(MeshError::Journal(error));
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_gate(&mut self, gate: Option<Gate>) -> Result<(), MeshError> {
         if gate.is_some_and(|gate| gate.epoch != self.scope.epoch) {
             return Err(MeshError::WrongScope);
@@ -414,11 +510,10 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             .adapter
             .set_gate(gate.filter(|_| self.verified.is_some()))
         {
-            self.verified = None;
-            self.paths.clear();
+            self.invalidate_native();
             return Err(MeshError::Adapter(error));
         }
-        self.gate = gate;
+        self.gate = gate.filter(|_| self.repair.is_none());
         Ok(())
     }
 
@@ -452,6 +547,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
 
     pub fn uninstall(&mut self) -> Result<(), MeshError> {
         self.verified = None;
+        self.repair = None;
         self.gate = None;
         self.paths.clear();
         self.adapter.uninstall().map_err(MeshError::Adapter)
@@ -526,7 +622,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             Some(_) => Err(MeshError::InvalidEvidence),
             None => {
                 if let Err(error) = self.adapter.set_path(peer.identity, Some(path)) {
-                    self.invalidate()?;
+                    self.fence_failed_path()?;
                     return Err(MeshError::Adapter(error));
                 }
                 Ok(())
@@ -545,7 +641,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         let path = selection.choose(now);
         if path != selection.current() {
             if let Err(error) = self.adapter.set_path(identity, path) {
-                self.invalidate()?;
+                self.fence_failed_path()?;
                 return Err(MeshError::Adapter(error));
             }
             selection.commit(now, path);
@@ -566,7 +662,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         let mut prefixes = BTreeSet::new();
         for (node, slices) in &plan.project_prefixes {
             if !plan.peers.contains_key(node)
-                || slices.len() > 8
+                || slices.len() > MAX_PROJECT_PREFIXES
                 || slices.iter().any(|slice| !prefixes.insert(*slice))
             {
                 return Err(MeshError::InvalidPlan);
@@ -698,8 +794,24 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         Ok((enforcement, rotations))
     }
 
+    fn fence_failed_path(&mut self) -> Result<(), MeshError> {
+        self.set_gate(None)?;
+        self.invalidate_native();
+        Ok(())
+    }
+
+    fn invalidate_native(&mut self) {
+        if let Err(cause) = self.check_live_projection() {
+            self.begin_repair(cause);
+        } else {
+            self.verified = None;
+            self.paths.clear();
+        }
+    }
+
     fn invalidate(&mut self) -> Result<(), MeshError> {
         self.verified = None;
+        self.repair = None;
         self.paths.clear();
         self.set_gate(None)
     }

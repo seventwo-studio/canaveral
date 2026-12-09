@@ -614,11 +614,14 @@ coverage:
       - feature:daemon-mesh-request-binding-and-replay
       - feature:daemon-mesh-journal-floor-and-acknowledgement
       - feature:daemon-mesh-boot-local-admission
+      - feature:daemon-mesh-repair-admission
+      - feature:daemon-mesh-repair-conditions
     checks:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::mesh::tests::plan_binding_replay_and_deadline_keep_the_gate_closed
           - canaverald-bin::node_enrolment::mesh::tests::journal_cuts_require_a_new_revision_before_reopening
+          - canaverald-bin::node_enrolment::mesh::tests::repaired_mesh_waits_for_a_fresh_grant_at_the_same_revision
   - capabilities:
       - mesh-operation:Mesh.stage_direct_probe
       - mesh-operation:Mesh.selected_path
@@ -4965,6 +4968,19 @@ coverage:
       - job: core/mesh-control
         tests:
           - mesh::marks_only_live_read_back_as_applied
+  - capabilities:
+      - mesh-operation:Mesh.reconcile
+      - feature:mesh-journaled-projection-repair
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::repairs_only_the_confirmed_projection_and_requires_a_fresh_gate
+          - mesh::repair_journal_uncertainty_requires_new_authority
+          - canaveral_mesh::journal::tests::projection_is_fixed_per_floor_and_repair_needs_a_confirmed_floor
+          - canaveral_mesh::linux::wire::tests::keeps_mutated_owned_route_metric_for_exact_removal
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
           - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
   - capabilities:
       - trait:Adapter.peer_stats
@@ -5312,9 +5328,14 @@ coverage:
   - capabilities:
       - network-error:ModeChanged
       - feature:project-network-mode-change-requires-drain
+      - feature:project-network-slice-generation-in-both-modes
+      - feature:project-network-journal-directed-slice-cleanup
     checks:
       - job: core/project-network
-        tests: [canaveral_network::tests::a_mode_change_is_refused_until_the_host_is_drained]
+        tests:
+          - canaveral_network::tests::a_mode_change_is_refused_until_the_host_is_drained
+          - canaveral_network::tests::a_drained_host_switches_mode_and_takes_the_same_project_again
+          - canaveral_network::tests::a_local_removal_is_acknowledged_after_a_switch_to_routed
   - capabilities:
       - feature:host-executor-mesh-prefix-refresh-timer
     checks:

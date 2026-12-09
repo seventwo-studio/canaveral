@@ -407,6 +407,8 @@ pub trait Engine {
     fn routed(&self) -> bool {
         false
     }
+    /// Remove tracked flows to or from one address before it is reused.
+    fn drain_address(&self, address: Ipv4Addr) -> Result<(), Error>;
 }
 
 /// A future mesh adapter can install current endpoints or withdraw an
@@ -1505,6 +1507,115 @@ impl<E: Engine> ProjectNetworks<E> {
             }
         }
         Ok(())
+    }
+
+    /// Clean a quarantined address or retire the exact empty network of a
+    /// slice control has retired. Control commits only routed slices; the
+    /// journal decides how the host network behind one is cleaned:
+    ///
+    /// - a routed network must hold that exact slice;
+    /// - a local network of the same generation is the slice's local
+    ///   network and is cleaned by its own subnet, and the slice's routed
+    ///   address never backed it;
+    /// - a removed network of the other mode was confirmed gone by the
+    ///   engine that owned it, which this engine cannot observe;
+    /// - a removed or newer record of another generation means this
+    ///   generation is no longer installed.
+    ///
+    /// The operation has a journaled terminal state and needs no caller
+    /// receipt, so repeated confirmed sweep passes cost no receipt slots.
+    pub fn cleanup_slice(
+        &mut self,
+        network: Network,
+        subnet: Subnet,
+        address: Option<Ipv4Addr>,
+        floors: &AuthorityFloors,
+    ) -> Result<bool, Error> {
+        self.refresh(floors)?;
+        if self.authority_held || self.state.pending.contains_key(&network.project) {
+            return Ok(false);
+        }
+        let known = self
+            .state
+            .projects
+            .get(&network.project)
+            .filter(|known| {
+                known.network == network
+                    || !(known.removed || known.network.generation > network.generation)
+            })
+            .cloned();
+        if let Some(known) = &known {
+            if known.network != network
+                || known.held
+                || (known.subnet.routed() && known.subnet != subnet)
+            {
+                return Ok(false);
+            }
+        }
+        let local = known.as_ref().is_some_and(|known| !known.subnet.routed());
+        if let Some(address) = address {
+            if local {
+                return Ok(true);
+            }
+            if !subnet.usable(address)
+                || known.as_ref().is_some_and(|known| {
+                    known
+                        .endpoints
+                        .values()
+                        .any(|endpoint| endpoint.address == address)
+                })
+            {
+                return Ok(false);
+            }
+            self.engine.drain_address(address)?;
+            return Ok(true);
+        }
+        if let Some(project) = known.as_ref().filter(|project| !project.removed) {
+            if !project.endpoints.is_empty() {
+                return Ok(false);
+            }
+            let (effect, committed, success) = self
+                .plan(&Command::Remove(network), None, None, self.engine.now()?)
+                .map_err(|_| Error::Engine)?;
+            let before = self.before(network.project);
+            let after = committed.installed();
+            self.state.pending.insert(
+                network.project,
+                Pending {
+                    id: None,
+                    effect: effect.clone(),
+                    committed,
+                    success,
+                },
+            );
+            self.save()?;
+            self.dispatch()?;
+            if self
+                .engine
+                .apply(self.state.root, &effect, before.as_ref(), &after, None)?
+                != Confirmation::Confirmed
+            {
+                return Ok(false);
+            }
+            self.complete(network.project)?;
+            return Ok(true);
+        }
+        if known
+            .as_ref()
+            .is_some_and(|known| known.subnet.routed() != self.engine.routed())
+        {
+            return Ok(true);
+        }
+        let subnet = known.map_or(subnet, |known| known.subnet);
+        self.engine.gone(
+            self.state.root,
+            &[Inventory {
+                network,
+                subnet,
+                held: false,
+                endpoints: Vec::new(),
+            }],
+        )
     }
 
     fn complete(&mut self, project: ProjectId) -> Result<Outcome, Error> {

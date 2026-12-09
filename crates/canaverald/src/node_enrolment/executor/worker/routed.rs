@@ -261,29 +261,19 @@ impl Host {
                 .project_id
                 .try_into()
                 .map_err(engine_unavailable)?;
-            let routed = self.settings.routed_network.is_some();
+            // Both modes name a host network by its slice generation, so
+            // the journal record, not the current mode, decides the cleanup.
             let id = network::Network {
                 project,
-                generation: if routed {
-                    NonZeroU64::new(key.generation).ok_or_else(crypto_error)?
-                } else {
-                    NonZeroU64::MIN
-                },
+                generation: NonZeroU64::new(key.generation).ok_or_else(crypto_error)?,
             };
             let (subnet, address) = visible[&key];
             let clean = {
                 let mut managed = self.networks()?;
                 let Networks { controller, floors } = &mut *managed;
-                if routed {
-                    controller.cleanup_routed(id, subnet, address, floors)
-                } else if address.is_none() {
-                    controller.cleanup_local_project(id, floors)
-                } else {
-                    // A legacy local address is from the disjoint local
-                    // pool, so it has never backed this routed address.
-                    Ok(true)
-                }
-                .map_err(engine_unavailable)?
+                controller
+                    .cleanup_slice(id, subnet, address, floors)
+                    .map_err(engine_unavailable)?
             };
             if clean {
                 self.network_sync(

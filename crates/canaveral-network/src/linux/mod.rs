@@ -919,6 +919,13 @@ impl Linux {
 }
 
 impl Engine for Linux {
+    fn drain_address(&self, address: Ipv4Addr) -> Result<(), Error> {
+        self.drain_flows(Subnet {
+            base: address,
+            prefix: 32,
+        })
+    }
+
     type Target = NetNamespace;
 
     fn target_identity(&self, target: &NetNamespace) -> Result<TargetIdentity, Error> {
@@ -1319,105 +1326,6 @@ fn boottime(boot: Uuid) -> Result<Deadline, Error> {
 impl ProjectNetworks<Linux> {
     pub fn clock(&self) -> Result<Deadline, Error> {
         self.engine.now()
-    }
-
-    pub fn cleanup_local_project(
-        &mut self,
-        network: Network,
-        floors: &AuthorityFloors,
-    ) -> Result<bool, Error> {
-        self.refresh(floors)?;
-        if self.authority_held || self.state.pending.contains_key(&network.project) {
-            return Ok(false);
-        }
-        let Some(subnet) = self
-            .state
-            .projects
-            .get(&network.project)
-            .filter(|project| project.network == network)
-            .map(|project| project.subnet)
-        else {
-            return Ok(true);
-        };
-        self.cleanup_routed(network, subnet, None, floors)
-    }
-
-    /// Clean a quarantined address or retire the exact empty routed slice.
-    /// This operation has a journaled terminal state and needs no caller
-    /// receipt, so subsequent confirmed sweep passes cost no receipt slots.
-    pub fn cleanup_routed(
-        &mut self,
-        network: Network,
-        subnet: Subnet,
-        address: Option<Ipv4Addr>,
-        floors: &AuthorityFloors,
-    ) -> Result<bool, Error> {
-        self.refresh(floors)?;
-        if self.authority_held || self.state.pending.contains_key(&network.project) {
-            return Ok(false);
-        }
-        let known = self.state.projects.get(&network.project);
-        if known
-            .is_some_and(|known| known.network != network || known.subnet != subnet || known.held)
-        {
-            return Ok(false);
-        }
-        if let Some(address) = address {
-            if !subnet.usable(address)
-                || known.is_some_and(|known| {
-                    known
-                        .endpoints
-                        .values()
-                        .any(|endpoint| endpoint.address == address)
-                })
-            {
-                return Ok(false);
-            }
-            self.engine.drain_flows(Subnet {
-                base: address,
-                prefix: 32,
-            })?;
-            return Ok(true);
-        }
-        if let Some(project) = known.filter(|project| !project.removed) {
-            if !project.endpoints.is_empty() {
-                return Ok(false);
-            }
-            let (effect, committed, success) = self
-                .plan(&Command::Remove(network), None, None, self.engine.now()?)
-                .map_err(|_| Error::Engine)?;
-            let before = self.before(network.project);
-            let after = committed.installed();
-            self.state.pending.insert(
-                network.project,
-                Pending {
-                    id: None,
-                    effect: effect.clone(),
-                    committed,
-                    success,
-                },
-            );
-            self.save()?;
-            self.dispatch()?;
-            if self
-                .engine
-                .apply(self.state.root, &effect, before.as_ref(), &after, None)?
-                != Confirmation::Confirmed
-            {
-                return Ok(false);
-            }
-            self.complete(network.project)?;
-            return Ok(true);
-        }
-        self.engine.gone(
-            self.state.root,
-            &[Inventory {
-                network,
-                subnet,
-                held: false,
-                endpoints: Vec::new(),
-            }],
-        )
     }
 
     /// Verify and refresh the containment guard even when reusing an existing

@@ -449,6 +449,49 @@ the permanent local-ingress deny hook before raising the gate veth pair.
 The routed WireGuard address lives on the inside bridge. Advertise the
 dedicated address and port.
 
+Configure the host network manager to leave Canaveral's mesh and project
+interfaces and their foreign routes and routing rules under Canaveral ownership.
+For systemd-networkd, exclude those interfaces from matching `.network` files
+or match them with `Unmanaged=yes` in the `[Link]` section. Set these
+manager-wide options in a `networkd.conf.d` drop-in wherever networkd runs
+in a namespace with Canaveral-managed routes or rules.
+
+~~~ini
+[Network]
+ManageForeignRoutes=no
+ManageForeignRoutingPolicyRules=no
+~~~
+
+These settings preserve foreign routes and rules across networkd restarts.
+Repeated deletion fences the mesh while the worker repairs the routes and
+obtains a fresh grant.
+[networkd.conf](https://www.freedesktop.org/software/systemd/man/latest/networkd.conf.html)
+[systemd.network](https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html)
+
+For NetworkManager, mark the same interfaces unmanaged in a
+`NetworkManager.conf.d` drop-in in each namespace it runs in. Project
+bridges are named `cb` and their ports `cv`, each followed by 12 hex
+digits. Add the mesh WireGuard interface and the host veth to the outside
+bridge by the names you provisioned.
+
+~~~ini
+[keyfile]
+unmanaged-devices=interface-name:cb*;interface-name:cv*;interface-name:<wireguard>;interface-name:<host-veth>
+~~~
+
+[NetworkManager.conf](https://networkmanager.dev/docs/api/latest/NetworkManager.conf.html)
+
+The worker checks the installed WireGuard peers and routes against its
+journal every three seconds and soon after a route change on its WireGuard
+interface. Watch for these warning conditions:
+
+| Condition | Meaning |
+| --- | --- |
+| `mesh_enforcement_diverged` | Installed peers or routes differ from the journal; admission is fenced. |
+| `mesh_enforcement_repair_failed` | Reinstalling the journaled projection failed; admission stays fenced and the next check retries. A conflicting foreign route needs an operator. |
+| `mesh_enforcement_repaired` | The journaled projection is back and verified; admission resumes on the next fresh grant. |
+| `mesh_route_notifications_unavailable` | Route change notifications stopped; checks continue every three seconds. |
+
 The three-guest example assumes the management addresses are on-link.
 Use the guests' actual management IPs for the three `LAN` values. Reserve
 `198.18.124.1` through `198.18.124.3` for the isolated lab and
