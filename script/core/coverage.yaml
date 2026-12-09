@@ -538,6 +538,8 @@ coverage:
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_attachment_deadline_ends_a_cut_off_name
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_dead_supervision_loop_ends_a_cut_off_name_within_three_seconds
           - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_read_control_never_answers_keeps_the_own_name_past_the_page_window
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_own_name_holds_until_the_first_read_into_a_blackhole_is_recorded
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::only_a_read_sent_while_the_page_was_current_holds_it
           - canaverald-bin::node_enrolment::control::tests::an_unreachable_control_is_a_network_failure_not_an_untrusted_one
           - canaverald-bin::node_enrolment::executor::threads::tests::endpoint_reads_complete_on_a_plain_thread_under_their_bound
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor

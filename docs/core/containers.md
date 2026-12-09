@@ -764,7 +764,12 @@ first successful read.
 
 A read with no answer within its 2 s bound failed in transit, as on a path
 that drops packets: the host records it like any other network failure
-instead of letting the page lapse. A control endpoint that refuses or never
+instead of letting the page lapse. Until a read sent while the page was
+current is answered or recorded as failed, the page also keeps answering
+the host's own replicas, for at most that bound plus one read period:
+control has not answered since the page either, so the page cannot lapse
+in the gap before the first failed read is recorded. A read sent after the
+page lapsed holds nothing, and any answer ends the hold. A control endpoint that refuses or never
 completes a connection is unreachable, not untrusted; only a connection
 whose TLS handshake fails is reported against the trust bundle.
 
