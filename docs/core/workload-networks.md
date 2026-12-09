@@ -249,8 +249,9 @@ including cleanup holds.
 Use a disjoint configured local range. The executor rejects an overlapping
 range, underlay, overlay address or unexpected host route with
 `host_executor_project_network_range_conflict`. The mesh namespace must
-use the Linux layout in [the mesh contract](mesh.md#linux-adapter). Enable
-IPv4 forwarding and turn off bridge IPv4 netfilter compatibility there.
+use the Linux layout in [the mesh contract](mesh.md#linux-adapter). Follow the
+[host preparation commands](../../crates/canaverald/README.md#provision-a-routed-namespace-on-each-linux-host)
+to create the namespace and set its IPv4 forwarding and bridge netfilter settings.
 Keep the executor process, control TLS and image pulls in their original
 namespace. The executor networking tools enter the provisioned mesh
 namespace, and its DNS sockets bind there.
@@ -262,11 +263,13 @@ Set the optional `routedNetwork` object in the executor settings.
 | `namespace` | Absolute path to the configured native mesh network namespace. |
 | `interface` | WireGuard interface name in that namespace. |
 | `meshRuntime` | Private directory holding the enrolment daemon's live mesh status. |
-| `projectGuard` | Private readiness file shared with the mesh worker. Pass the same path to the mesh worker's `--project-guard`. |
+| `projectGuard` | Absolute path to a readiness file under a mode-0700 directory owned by the shared executor and mesh-worker UID. Use the same path for the worker's `--project-guard`. |
 
-The executor installs the owned guard and checks its read-back before it
-confirms the local prefix. The mesh worker checks the readiness file's boot
-and namespace identity before accepting project prefixes. Its route check
+The executor installs the network guard, checks its read-back and writes the
+mode-0600 readiness file before it confirms the local prefix. The operator
+creates the parent directory. The mesh worker requires the file to match the
+current boot and namespace before accepting project prefixes. Omitting
+`--project-guard` leaves project prefixes disabled. The worker's route check
 allows only the project bridge's exact connected route. Both the mesh
 admission gate and the project packet filter must allow traffic. The executor
 only returns remote addresses for read-back prefixes on a verified mesh path.

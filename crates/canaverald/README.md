@@ -469,7 +469,8 @@ The dry run reports the forwarding setting and visible nftables and
 legacy iptables forward-chain policies. Review the complete rules with
 `sudo nft list ruleset` and `sudo iptables-legacy-save` where available. Pass
 `--acknowledge-host-forwarding` after reviewing the policy.
-The script leaves sysctls and firewall rules as configured.
+The provisioner creates the named network namespace and its links. It
+leaves sysctls and firewall rules as configured.
 
 ~~~bash
 # Use 1 for the control, 2 and 3 for the joined hosts.
@@ -480,9 +481,11 @@ LAN=(unused 192.0.2.11 192.0.2.12 192.0.2.13)
 : "${STATE:?set the existing daemon state directory}"
 : "${RUNTIME:?set the existing daemon runtime directory}"
 
+MESH_NS=cnv-mesh
+PROJECT_GUARD="$RUNTIME/mesh-project/ready.json"
 endpoint="198.18.124.$THIS"
 provision=(
-  --namespace cnv-mesh --host-link cnv-mesh-host
+  --namespace "$MESH_NS" --host-link cnv-mesh-host
   --installation "$INSTALLATION" --node "$NODE"
   --endpoint "$endpoint" --gateway 169.254.241.1
 )
@@ -491,8 +494,16 @@ for peer in 1 2 3; do
     provision+=(--peer "198.18.124.$peer=${LAN[$peer]}")
   fi
 done
+# Run after installing the host forwarding policy described above.
+sudo sysctl -w net.ipv4.ip_forward=1
 sudo bash script/provision_mesh_linux.sh prepare --dry-run "${provision[@]}"
 sudo bash script/provision_mesh_linux.sh prepare --acknowledge-host-forwarding "${provision[@]}"
+sudo ip netns exec "$MESH_NS" sh -eu -c '
+  sysctl -w net.ipv4.ip_forward=1
+  if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]; then
+    sysctl -w net.bridge.bridge-nf-call-iptables=0
+  fi
+'
 ~~~
 
 Use the installation and node UUIDs from the enrolment output or operator
@@ -504,14 +515,22 @@ or host link without a matching ownership marker.
 For a lab where the daemons run as root, run the following in a separate
 session on each guest. For a service-account daemon, run the worker under
 that same UID with the mesh capabilities and private paths described above.
+Use absolute state and runtime paths. The mesh worker and routed host
+executor share the same UID and guard path. The executor creates the
+mode-0600 guard file after it verifies the routed boundary, with the current
+boot and network namespace identity. Create only its mode-0700 parent
+directory. A mesh worker started without `--project-guard` cannot accept
+project prefixes.
 
 ~~~bash
-sudo install -d -m 0700 "$STATE/mesh-adapter" "$RUNTIME/mesh-bpffs"
+sudo install -d -m 0700 "$STATE/mesh-adapter" "$RUNTIME/mesh-bpffs" \
+  "$(dirname "$PROJECT_GUARD")"
 mountpoint -q "$RUNTIME/mesh-bpffs" ||
   sudo mount -t bpf -o mode=0700 bpf "$RUNTIME/mesh-bpffs"
-sudo ip netns exec cnv-mesh canaverald mesh-worker \
+sudo ip netns exec "$MESH_NS" canaverald mesh-worker \
   --socket "$RUNTIME/mesh.sock" --bpffs "$RUNTIME/mesh-bpffs" \
   --adapter-runtime "$STATE/mesh-adapter" \
+  --project-guard "$PROJECT_GUARD" \
   --inside g-in --outside g-out --underlay mesh-lan
 ~~~
 
@@ -523,6 +542,35 @@ Wait for the gate to open and both other members to show
 `directPathVerified: true`. Test overlay traffic with
 `sudo ip netns exec cnv-mesh ping -6 PEER_OVERLAY_ADDRESS`, using the
 peer address from local status.
+
+On a routed container host, add the following object to the existing host
+executor configuration before starting the executor. Keep the executor
+process in the host namespace. The `namespace` path tells its networking
+tools which namespace to enter. The commands below use the root-owned lab
+configuration. If `--mesh-interface` is set, set `MESH_INTERFACE` to that name.
+
+~~~bash
+: "${EXECUTOR_CONFIG:?set the existing executor configuration path}"
+: "${QUEUE:?set the existing executor queue directory}"
+MESH_INTERFACE=cnvwg0
+sudo bash -eu -s -- "$EXECUTOR_CONFIG" "/run/netns/$MESH_NS" \
+  "$MESH_INTERFACE" "$RUNTIME" "$PROJECT_GUARD" <<'SH'
+umask 077
+config=$1
+next=$(mktemp "$(dirname "$config")/.executor.XXXXXXXX")
+trap 'rm -f -- "$next"' EXIT
+jq --arg ns "$2" --arg interface "$3" --arg runtime "$4" --arg guard "$5" \
+  '.routedNetwork = {namespace:$ns,interface:$interface,meshRuntime:$runtime,projectGuard:$guard}' \
+  "$config" > "$next"
+mv -T -- "$next" "$config"
+SH
+
+sudo canaverald host-executor --state-dir "$STATE" --queue "$QUEUE" \
+  --config "$EXECUTOR_CONFIG"
+~~~
+
+For an executor managed by a service, restart its existing unit in place
+of the foreground `host-executor` command.
 
 The hosted `core/foundation` job tests plan fetches over mTLS in
 [`mesh_plans_follow_committed_rotation_and_removal_over_mtls`](src/node_enrolment/control.rs).
