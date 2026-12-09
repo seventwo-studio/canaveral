@@ -870,7 +870,15 @@ pub(super) fn prepare(
             let retiring = permanent::retiring_replica(reader, object, &value)? == Some(replica);
             let superseded = value.state == PermanentState::Desired
                 && reservation.is_some_and(|held| held.generation < value.generation);
-            if !retiring && (!(deleting || superseded) || replica >= value.spec.replica_count()) {
+            // The restart policy declined another execution at this
+            // generation, so nothing will reuse the host's reservation.
+            let suppressed = value.state == PermanentState::Desired
+                && reservation.is_some_and(|held| held.generation == value.generation)
+                && permanent::restart_suppressed(reader, object, replica, value.generation)?;
+            if !retiring
+                && (!(deleting || superseded || suppressed)
+                    || replica >= value.spec.replica_count())
+            {
                 return Err(ErrorCode::PermanentReportStale.into());
             }
             // Unassign can accept committed stop evidence with a permit

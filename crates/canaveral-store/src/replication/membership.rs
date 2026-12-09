@@ -413,20 +413,23 @@ impl SqliteStore {
             .await
     }
 
+    /// The node's routed project slices at the applied position a mesh plan
+    /// was built from, or `None` when the store has applied another entry
+    /// since: the caller's plan no longer matches and must be built again.
     pub async fn mesh_project_slices(
         &self,
         expected_applied: u64,
         node: canaveral_domain::NodeActor,
-    ) -> StorageResult<Vec<canaveral_domain::ProjectNetworkSlice>> {
+    ) -> StorageResult<Option<Vec<canaveral_domain::ProjectNetworkSlice>>> {
         self.database
             .snapshot(move |rows| {
                 if rows
                     .applied_membership()?
                     .is_none_or(|(applied, _)| applied.index != expected_applied)
                 {
-                    return Err(StoreError::Unavailable);
+                    return Ok(None);
                 }
-                canaveral_domain::routed_project_slices(rows, node)
+                canaveral_domain::routed_project_slices(rows, node).map(Some)
             })
             .await
     }

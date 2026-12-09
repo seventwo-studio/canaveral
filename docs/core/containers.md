@@ -329,6 +329,26 @@ it can establish an equivalent project access proof and supply verified,
 immutable bytes for local import. The daemon still needs per-project
 staging reservations and admission within the engine's shared disk budget.
 
+Known cost and open owner question: every launch pulls its images in
+full, even when containerd already holds them. The client asks for a
+token, fetches the index, manifest and config, downloads every layer,
+scans it, writes and syncs the OCI archive, and then imports it. Lab runs
+measured about 10 s per launch for `nginx` and about 2 s for `busybox`,
+from authorization to pulled images, with the image already on the host.
+A launch could skip the transfer for an image already held only if all
+three of these hold:
+
+- It fetches the root manifest and the config again by digest, so the
+  registry still serves the image and the config is checked again.
+- A durable local acceptance record exists, keyed by the manifest digest
+  and the scanner and `PullLimits` version, because the scanner's verdict
+  depends on those limits.
+- A containerd lease holds the content from the check until create, so
+  garbage collection cannot remove it in between.
+
+Such a launch would cost roughly the registry round trips. The skip is not
+built; it waits for the owner's decision.
+
 ## Replica placement
 
 Control places a service one replica slot at a time. A host is a candidate
@@ -1092,7 +1112,12 @@ proof that the host cleaned up the whole replica. After retiring the old
 permit, control can offer a replacement with bounded backoff for `always`
 or for a nonzero exit under `on_failure`. A successful exit under
 `on_failure` or any exit under `never` suppresses a replacement at that
-generation.
+generation. Once the old permit is cleaned up, control releases the
+host's reservation for that slot, so the slot reads `pending`, its
+observed replica stays `stopped` and the host's permanent budget is free.
+Only a new generation places it again. The generation changes only when
+the spec changes, so submitting the identical spec again does not restart
+the replica.
 
 ### Container output
 
@@ -1204,8 +1229,10 @@ journal timestamp.
 | `host_executor_exit_classified` | host executor | An execution's end is reported. `exited` is a natural exit, which control counts toward the restart back-off. `absent` is a proven stop, for example containment after an executor restart, which it does not count. `refused` means nothing started. | `permit`, `result`, `reported_as_exit`, `recovering`, `natural_exit`, `refusal` |
 | `control_restart_backoff_held` | control | The replica's next execution waits out the restart back-off (2^exits s plus the 10 s issuer margin). Logged once per hold. | `service`, `replica`, `generation` |
 | `control_restart_backoff_released` | control | That hold ended. | `service`, `replica`, `generation`, `held_ms` |
-| `control_replacement_reserved` | control | Control reserved a host for the replica. | `service`, `replica`, `node`, `generation` |
-| `control_replacement_offered` | control | Control offered the reserved host a permit. | `service`, `replica`, `node`, `generation` |
+| `control_restart_policy_held` | control | The replica's restart policy declined another execution at this generation: any exit under `never`, or a successful exit under `on_failure`. This is not a timed wait. Logged once per hold. | `service`, `replica`, `generation` |
+| `control_restart_policy_released` | control | A new generation or a changed hold ended that hold. | `service`, `replica`, `generation`, `held_ms` |
+| `control_replacement_reserved` | control | Control reserved a host for the replica. A slot that keeps the host's existing reservation, as after a restart back-off or a containment report, has no such line; its start offer says `reservation=kept`. | `service`, `replica`, `node`, `generation` |
+| `control_replacement_offered` | control | Control offered the reserved host a permit. `purpose=cleanup` hands the old permit back for its ordered cleanup; `purpose=start` offers the new permit, with `reservation=new` when this controller reserved the host for it and `reservation=kept` otherwise. | `service`, `replica`, `node`, `generation`, `purpose`, `reservation` |
 | `placement_dispatch_received` | member | A poll delivered work to start. | `service`, `replica`, `permit`, `since_received_ms` |
 | `placement_start_handed_off` | member | The executor took the dispatch. Its `result` is normally `unknown`, because the worker launches after the handoff, so control shows `execution_launch_unconfirmed` until the running report. | `permit`, `result`, `since_received_ms` |
 | `host_executor_launch_phase` | host executor | The worker reached a launch phase: `taken` (with `queued_ms`), then `authorized`, `images_pulled`, `images_ready`, `created`, `network_attached` and `task_started`. | `permit`, `phase`, `queued_ms` or `since_taken_ms` |
@@ -1216,6 +1243,11 @@ A deliberate stop of the host executor should show `absent` with
 replica. An `exited` line from that stop would mean containment was
 counted as a crash.
 
+Control's placement reconciler runs one pass every 2 s. After it hands
+the old permit back for cleanup it looks at the same slot again in that
+pass, at most three times, so the start offer lands in the same pass as
+the cleanup offer. Reserving a host and offering its first permit still
+take one pass each.
 Editing a running service's command, arguments or image withdraws the old
 permit's renewal. Control keeps receiving cleanup reports for that permit
 and waits for the host to confirm absence before replacing its replica.

@@ -360,9 +360,16 @@ a control node.
 | `raft_store_startup_timed_out` | The store did not become ready within its 10 s startup bound. Opening fails as before. | `limit_ms` |
 | `raft_store_startup_refused` | A startup check refused before that bound. Opening fails as before. | `limit_ms` |
 | `raft_store_task_outlived_shutdown` | When `shutdown` returned, something other than the store still held its replication lane, through which it can reach the Raft handle. | `holders` |
-| `control_store_unavailable` | Control answered a host's report or mesh plan fetch `unavailable`. Logged once per change of cause for each request kind; any other answer ends the stretch. | `request` (`report` or `mesh_plan`), `cause` |
+| `control_store_unavailable` | Control answered a host's report or mesh plan fetch `unavailable`, or its own in-process mesh worker's plan fetch failed. Logged once per change of cause for each request kind; any other answer ends the stretch. | `request` (`report`, `mesh_plan` or `local_mesh_plan`), `cause` |
 
-The cause is read from the store's state when control answers, in this order:
+When control failed for a named local reason, that reason is the cause.
+A mesh plan and the node's project slices are read at one applied
+position. When the store applies another entry between the two reads,
+control reads the snapshot again and issues the plan again, up to two
+times within the same fetch. `mesh_plan_position_moved` means the store
+kept moving through every retry; the host then fetches again at its next
+contact. Any other local reason is logged under its own name. Otherwise
+the cause is read from the store's state when control answers, in this order:
 `gate_fault` (a consensus gate refused at persistence and Raft is stopping),
 `raft_stopped`, `writer_busy` (the SQLite writer has been held for at least
 1 s, now or within the last 5 s), `no_leader`, then `clock_unavailable`
