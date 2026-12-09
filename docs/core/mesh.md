@@ -458,7 +458,10 @@ On divergence the worker logs `mesh_enforcement_diverged` at warning level and
 fences admission. It records the repair intent, reinstalls the exact peer and
 route projection from the journal, reads it back and records completion. It
 logs `mesh_enforcement_repaired` at warning level after confirming the repair.
-A failed reinstall logs `mesh_enforcement_repair_failed` at warning level, keeps
+A failed reinstall logs `mesh_enforcement_repair_failed` at warning level once
+per episode, with the consecutive failure count, and again at most once a
+minute while the repair keeps failing; other failed attempts log at debug
+level. A successful repair or a newer plan ends the episode. It keeps
 admission fenced and retries after a wait that starts at two seconds and
 doubles per consecutive failure up to 30 seconds; checks fall on the
 three-second tick, so a retry can come up to one tick later. A newer

@@ -364,11 +364,14 @@ fn repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan() {
 
     machine.data.drift_routes();
     machine.data.inject(Fault::Reject);
-    assert!(machine.running.reconcile());
+    let (changed, events) = conditions(|| machine.running.reconcile());
+    assert!(changed);
+    assert_eq!(events[1..], failed);
     // The authority's answer to this challenge arrives after more retries.
     let pending = machine.running.challenge();
 
-    // Each failure doubles the wait before the next attempt.
+    // Each failure doubles the wait before the next attempt. The episode
+    // was reported on its first failure, so retries report nothing.
     let mut at = Duration::from_secs(3);
     for wait in [REPAIR_RETRY_FIRST, REPAIR_RETRY_FIRST * 2] {
         time.set(at + wait - Duration::from_millis(1));
@@ -379,7 +382,7 @@ fn repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan() {
         machine.data.inject(Fault::Reject);
         let (changed, events) = conditions(|| machine.running.reconcile());
         assert!(changed);
-        assert_eq!(events, failed);
+        assert!(events.is_empty(), "{events:?}");
     }
     assert!(!machine.packet(peer, [31; 32], 9));
 
@@ -398,6 +401,54 @@ fn repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan() {
     assert_eq!(events.len(), 2);
 }
 
+#[test]
+fn repair_failures_are_reported_once_per_episode_with_a_bounded_reminder() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let first = plan(local, 10, machine.running.challenge());
+    machine.receive(first).unwrap();
+    let event = |condition: &str| ("WARN".to_owned(), condition.to_owned());
+    let failed = event("mesh_enforcement_repair_failed");
+
+    machine.data.drift_routes();
+    machine.data.inject(Fault::Reject);
+    let (_, events) = conditions(|| machine.running.reconcile());
+    assert_eq!(events, [event("mesh_enforcement_diverged"), failed.clone()]);
+    // Check every second for ten minutes while each attempt fails.
+    let mut reports = vec![time.get()];
+    let end = time.get() + Duration::from_secs(600);
+    while time.get() < end {
+        time.set(time.get() + Duration::from_secs(1));
+        machine.data.inject(Fault::Reject);
+        let (_, events) = conditions(|| machine.running.reconcile());
+        if !events.is_empty() {
+            assert_eq!(events, std::slice::from_ref(&failed));
+            reports.push(time.get());
+        }
+    }
+    // A reminder follows at least a reminder period after the last report
+    // and no later than the first attempt after it.
+    assert!(reports.len() >= 6, "{reports:?}");
+    for pair in reports.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(
+            (REPAIR_REMINDER..=REPAIR_REMINDER + REPAIR_RETRY_MAX + Duration::from_secs(1))
+                .contains(&gap),
+            "{gap:?}"
+        );
+    }
+
+    // A successful repair ends the episode: the next failure reports at once.
+    time.set(time.get() + REPAIR_RETRY_MAX);
+    let (_, events) = conditions(|| machine.running.reconcile());
+    assert_eq!(events, [event("mesh_enforcement_repaired")]);
+    machine.data.drift_routes();
+    machine.data.inject(Fault::Reject);
+    let (_, events) = conditions(|| machine.running.reconcile());
+    assert_eq!(events, [event("mesh_enforcement_diverged"), failed]);
+}
 #[test]
 fn drift_needing_an_operator_is_reported_once_and_never_rewritten() {
     let temp = tempfile::tempdir().unwrap();

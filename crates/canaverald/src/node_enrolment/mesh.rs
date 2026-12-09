@@ -37,6 +37,9 @@ const GRANT_DURATION: Duration = Duration::from_secs(20);
 const REPAIR_RETRY_FIRST: Duration = Duration::from_secs(2);
 #[cfg(any(test, target_os = "linux"))]
 const REPAIR_RETRY_MAX: Duration = Duration::from_secs(30);
+/// How often a repair that keeps failing is reported again at warning level.
+#[cfg(any(test, target_os = "linux"))]
+const REPAIR_REMINDER: Duration = Duration::from_secs(60);
 const KEY_FILE: &str = "mesh-key.json";
 const STATUS_FILE: &str = "mesh-status.json";
 const CONTACT_INTERVAL: Duration = Duration::from_secs(5);
@@ -528,6 +531,8 @@ struct RepairRetry {
     not_before: Option<Duration>,
     /// The drift needing an operator was reported in this episode.
     needs_operator: bool,
+    /// When this episode's repair failure was last reported.
+    reported: Option<Duration>,
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -648,12 +653,28 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
                     .saturating_mul(1 << (self.retry.failures - 1).min(4))
                     .min(REPAIR_RETRY_MAX);
                 self.retry.not_before = now.checked_add(wait);
-                tracing::warn!(
-                    condition = "mesh_enforcement_repair_failed",
-                    ?error,
-                    retry_in_s = wait.as_secs(),
-                    "mesh projection repair failed, admission stays closed"
-                );
+                // Once per episode, then a reminder while it keeps failing.
+                let remind = self.retry.reported.is_none_or(|at| {
+                    at.checked_add(REPAIR_REMINDER)
+                        .is_some_and(|due| now >= due)
+                });
+                if remind {
+                    self.retry.reported = Some(now);
+                    tracing::warn!(
+                        condition = "mesh_enforcement_repair_failed",
+                        ?error,
+                        failures = self.retry.failures,
+                        retry_in_s = wait.as_secs(),
+                        "mesh projection repair failed, admission stays closed"
+                    );
+                } else {
+                    tracing::debug!(
+                        ?error,
+                        failures = self.retry.failures,
+                        retry_in_s = wait.as_secs(),
+                        "mesh projection repair failed again"
+                    );
+                }
             }
         }
         true
