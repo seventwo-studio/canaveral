@@ -289,6 +289,7 @@ mod tests {
         let prefixes = [
             "host_executor_",
             "placement_poll_",
+            "placement_report_",
             "control_store_",
             "raft_store_",
         ];

@@ -22,6 +22,13 @@ const SCAN_STEP: Duration = Duration::from_millis(250);
 /// poll, so no new work is dispatched, but it keeps observing and reporting
 /// the work already executing on this host.
 pub(super) const POLL_WITHHELD: &str = "placement_poll_withheld";
+/// Control refused a report on executing work as out of sequence, for
+/// example a probe result after the running observation lapsed during a
+/// cut. The member observes that work again at the next scan step, with or
+/// without a mesh grant, and reports from the progress control last
+/// acknowledged. A second refusal before an accepted report drops the work
+/// until a poll delivers it again.
+pub(super) const REPORT_RESYNC: &str = "placement_report_resync";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -191,6 +198,11 @@ pub(super) struct Member {
     /// The last permit observed in the current withheld sweep, if one is
     /// under way.
     sweep: Option<u64>,
+    /// Executing permits whose last report control refused as out of
+    /// sequence and that have had no report accepted since.
+    out_of_sequence: BTreeSet<u64>,
+    /// The executing permit to observe again before anything else.
+    resync: Option<u64>,
 }
 
 impl Member {
@@ -221,6 +233,8 @@ impl Member {
             scan_complete: false,
             withheld: false,
             sweep: None,
+            out_of_sequence: BTreeSet::new(),
+            resync: None,
         })
     }
 
@@ -230,6 +244,7 @@ impl Member {
     /// failure a full pause.
     pub(super) fn next_pause(&self, passed: bool) -> Duration {
         let mid_scan = self.after.is_some()
+            || self.resync.is_some()
             || (self.withheld && self.sweep.is_some())
             || matches!(self.journal.active, Some(Stage::Report { .. }));
         if passed && mid_scan {
@@ -320,7 +335,29 @@ impl Member {
                 Err(Failure::Api(code)) if definitive_report_refusal(code) => {
                     log_report_refusal(progress, code);
                     self.after = None;
-                    self.executing.remove(&progress.work.permit.id);
+                    let permit = progress.work.permit.id;
+                    // The refused report is never sent again, and control
+                    // keeps its sequence check. One fresh observation,
+                    // numbered after the acknowledged progress, gets one
+                    // more chance before the work waits for a poll.
+                    if code == ErrorCode::PermanentReportStale
+                        && self
+                            .executing
+                            .get(&permit)
+                            .is_some_and(|dispatch| dispatch.work == progress.work)
+                        && self.out_of_sequence.insert(permit)
+                    {
+                        tracing::info!(
+                            condition = REPORT_RESYNC,
+                            permit,
+                            sequence = progress.sequence,
+                            "dispatch report out of sequence; observing again from the acknowledged progress"
+                        );
+                        self.resync = Some(permit);
+                    } else {
+                        self.out_of_sequence.remove(&permit);
+                        self.executing.remove(&permit);
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -329,6 +366,15 @@ impl Member {
                 ..self.journal
             })?;
             return Ok(());
+        }
+        if let Some(permit) = self.resync.take() {
+            // A report needs no mesh grant, so this does not wait for one.
+            let dispatch = self.executing.get(&permit).cloned();
+            if let (Some(executor), Some(dispatch), None) =
+                (executor, dispatch, self.journal.active)
+            {
+                return self.observe_executing(executor, &dispatch).await;
+            }
         }
         if self.withheld && self.sweep.is_some() {
             return self.report_executing(executor).await;
@@ -540,6 +586,7 @@ impl Member {
     /// follow it, and terminal work is no longer executing.
     fn acknowledged(&mut self, progress: RemoteProgress) {
         let permit = progress.work.permit.id;
+        self.out_of_sequence.remove(&permit);
         if matches!(
             progress.result,
             RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent
@@ -579,7 +626,17 @@ impl Member {
             .range(permit.saturating_add(1)..)
             .next()
             .map(|_| permit);
-        let result = tokio::time::timeout(DEADLINE, executor.observe(&dispatch))
+        self.observe_executing(executor, &dispatch).await
+    }
+
+    /// Observe one executing dispatch and queue its report, numbered after
+    /// the progress control last acknowledged.
+    async fn observe_executing(
+        &mut self,
+        executor: &dyn Executor,
+        dispatch: &RemoteDispatch,
+    ) -> Result<(), Failure> {
+        let result = tokio::time::timeout(DEADLINE, executor.observe(dispatch))
             .await
             .unwrap_or(RemoteResult::Unknown);
         if result == RemoteResult::Accepted {
@@ -1646,5 +1703,210 @@ mod tests {
         assert_eq!(exited.acknowledgements.load(Ordering::SeqCst), 1);
         assert_eq!(exited.starts.load(Ordering::SeqCst), 0);
         assert!(member.executing.is_empty());
+    }
+
+    /// Follows the host executor's rule in `probes::observed`: it reports a
+    /// probe result while control's last acknowledged progress is a running
+    /// one. The same acknowledged progress observed twice means control
+    /// committed nothing in between, and only a running sample can
+    /// re-establish a lapsed observation.
+    struct ProbingExecutor {
+        seen: std::sync::Mutex<Option<RemoteProgress>>,
+        samples: AtomicUsize,
+    }
+
+    impl Executor for ProbingExecutor {
+        fn start<'a>(
+            &'a self,
+            _: &'a RemoteDispatch,
+        ) -> std::pin::Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
+            Box::pin(ready(RemoteResult::Started))
+        }
+
+        fn observe<'a>(
+            &'a self,
+            dispatch: &'a RemoteDispatch,
+        ) -> std::pin::Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
+            let mut seen = self.seen.lock().unwrap();
+            let running = matches!(
+                dispatch.progress.map(|progress| progress.result),
+                Some(RemoteResult::Started | RemoteResult::Probe { .. })
+            );
+            let result = if !running || *seen == dispatch.progress {
+                RemoteResult::Started
+            } else {
+                let sequence = self.samples.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+                RemoteResult::Probe {
+                    sample: ServiceProbeReport {
+                        version: 1,
+                        container: 0,
+                        sequence,
+                        passed: true,
+                    },
+                }
+            };
+            *seen = dispatch.progress;
+            Box::pin(ready(result))
+        }
+    }
+
+    /// A cut longer than the running grant lapses control's running
+    /// observation, so control refuses the first probe result after it as
+    /// out of sequence. The member observes the work again at the next scan
+    /// step and its running sample is accepted, while polls are still
+    /// withheld for want of a mesh grant: the replica reports again within
+    /// a second of the refusal, not when a poll next delivers it. A report
+    /// that is still out of sequence after that drops the work, and no
+    /// refused report is sent again.
+    #[tokio::test]
+    async fn an_out_of_sequence_report_resynchronises_without_a_mesh_grant() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let mut running = dispatch();
+        running.progress = Some(RemoteProgress {
+            work: running.work,
+            sequence: 2,
+            result: RemoteResult::Started,
+        });
+        let executor = ProbingExecutor {
+            seen: std::sync::Mutex::new(None),
+            samples: 0.into(),
+        };
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let (probe, _probes) = mesh::probe_channel();
+        let clock = Cell::new(Duration::ZERO);
+        let granted = Cell::new(true);
+        let cut = Cell::new(false);
+        // Control's side: the committed progress and whether its running
+        // observation has lapsed.
+        let committed = Cell::new(running.progress);
+        let lapsed = Cell::new(false);
+        let delivered = Cell::new(0);
+        let reports = RefCell::new(Vec::<(Duration, RemoteProgress, bool)>::new());
+        let mut exchange = |request, _: mesh::Probe| {
+            ready(match request {
+                Request::Poll { .. } if !granted.get() => Err(Failure::Local(POLL_WITHHELD)),
+                Request::Poll { nonce, .. } => {
+                    delivered.set(delivered.get() + 1);
+                    let mut dispatch = running.clone();
+                    dispatch.progress = committed.get();
+                    Ok(Reply::Dispatch {
+                        nonce,
+                        controller: control(),
+                        recipient: subject,
+                        epoch: EPOCH,
+                        revision: 10,
+                        dispatch: Some(Box::new(dispatch)),
+                        next_after: None,
+                    })
+                }
+                Request::Report { .. } if cut.get() => Err(Failure::Network),
+                Request::Report { nonce, progress } => {
+                    // The domain's two checks: the next sequence only, and
+                    // no probe result once the running observation lapsed.
+                    let previous = committed.get();
+                    let accepted = previous == Some(progress)
+                        || (progress.sequence == previous.map_or(1, |last| last.sequence + 1)
+                            && !(lapsed.get()
+                                && matches!(progress.result, RemoteResult::Probe { .. })));
+                    reports.borrow_mut().push((clock.get(), progress, accepted));
+                    if !accepted {
+                        Err(Failure::Api(ErrorCode::PermanentReportStale))
+                    } else {
+                        if progress.result == RemoteResult::Started {
+                            lapsed.set(false);
+                        }
+                        committed.set(Some(progress));
+                        Ok(Reply::Reported {
+                            nonce,
+                            recipient: subject,
+                            progress,
+                        })
+                    }
+                }
+                _ => panic!("member loop sent an executor request"),
+            })
+        };
+        macro_rules! advance {
+            ($seconds:expr) => {
+                while clock.get() < Duration::from_secs($seconds) {
+                    let passed = member
+                        .pass(&probe, Some(&executor), &mut exchange)
+                        .await
+                        .is_ok();
+                    clock.set(clock.get() + member.next_pause(passed));
+                }
+            };
+        }
+
+        // The running work is delivered once, then polls are withheld and
+        // probe results keep being accepted.
+        advance!(1);
+        granted.set(false);
+        advance!(10);
+        assert_eq!(delivered.get(), 1);
+        assert!(reports.borrow().iter().all(|(_, _, accepted)| *accepted));
+        assert!(reports
+            .borrow()
+            .iter()
+            .any(|(_, progress, _)| matches!(progress.result, RemoteResult::Probe { .. })));
+
+        // A 40 s cut: reports fail and control's observation lapses.
+        cut.set(true);
+        lapsed.set(true);
+        advance!(50);
+        cut.set(false);
+        let before = reports.borrow().len();
+        advance!(70);
+        let after = reports.borrow()[before..].to_vec();
+        assert_eq!(delivered.get(), 1, "no poll was granted");
+        assert!(
+            after.len() > 2,
+            "reporting stopped after the refusal: {after:?}"
+        );
+        let (refused_at, refused, _) = after[0];
+        assert!(!after[0].2, "the first report after the cut is refused");
+        assert!(matches!(refused.result, RemoteResult::Probe { .. }));
+        let (resumed_at, resumed, accepted) = after[1];
+        assert!(accepted);
+        assert_eq!(resumed.result, RemoteResult::Started);
+        assert_eq!(resumed.sequence, refused.sequence);
+        assert!(
+            resumed_at - refused_at <= Duration::from_secs(1),
+            "{:?}",
+            resumed_at - refused_at
+        );
+        // Reporting then continues at the scan cadence, probes included.
+        assert!(after[1..].iter().all(|(_, _, accepted)| *accepted));
+        assert!(after[2..]
+            .iter()
+            .any(|(_, progress, _)| matches!(progress.result, RemoteResult::Probe { .. })));
+        let mut last = resumed_at;
+        for (at, _, _) in &after[2..] {
+            assert!(*at - last <= Duration::from_secs(7), "{:?}", *at - last);
+            last = *at;
+        }
+
+        // Control holds progress the member never had acknowledged: the
+        // sequence check still refuses its report, the one resync is
+        // refused too, and the work then waits for a poll.
+        let mut ahead = committed.get().unwrap();
+        ahead.sequence += 5;
+        committed.set(Some(ahead));
+        let before = reports.borrow().len();
+        advance!(100);
+        let after = reports.borrow()[before..].to_vec();
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert!(after.iter().all(|(_, _, accepted)| !accepted));
+        assert_eq!(after[1].1.result, RemoteResult::Started);
+        assert!(member.executing.is_empty());
+        let reports = reports.borrow();
+        for (index, (_, progress, accepted)) in reports.iter().enumerate() {
+            if !accepted {
+                assert!(reports[index + 1..]
+                    .iter()
+                    .all(|(_, sent, _)| sent != progress));
+            }
+        }
     }
 }

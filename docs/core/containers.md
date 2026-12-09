@@ -702,6 +702,21 @@ execution. The member remembers executing work only in memory, so after a
 restart a poll must deliver it first. A frozen mesh worker therefore ends
 remote answers but not the local readiness of running replicas.
 
+A cut longer than the running grant lapses control's running observation,
+so control refuses the first probe result after it as out of sequence
+(`permanent_report_stale`). Control's sequence check is unchanged, and the
+member never sends a refused report again. For work it has seen executing,
+the member logs `placement_report_resync` and observes that work again at
+the next scan step, with or without a mesh grant. It numbers the new report
+after the progress control last acknowledged. The executor answers that
+observation with a running sample, because the same acknowledged progress
+seen twice means control committed nothing in between, and the running
+sample re-establishes the observation. The replica therefore reports again
+within about a second of the refusal, instead of when a poll next delivers
+it after the mesh grant returns. A second refusal before any report is
+accepted drops the work from the member's memory until a poll delivers it
+with control's progress, as before.
+
 Lease heartbeats have a separate allowance of 36 requests per node in
 five seconds. A normal round against the single voter uses two requests,
 a term probe and a submission. At the four-second execution cadence,

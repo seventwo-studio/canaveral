@@ -512,6 +512,14 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::reports_of_executing_work_need_standing_not_a_mesh_grant
           - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
   - capabilities:
+      - feature:host-member-resynchronises-an-out-of-sequence-report-without-a-mesh-grant
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::an_out_of_sequence_report_resynchronises_without_a_mesh_grant
+          - canaverald-bin::node_enrolment::executor::probes::tests::a_report_control_did_not_commit_is_followed_by_a_running_sample
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
       - feature:host-keeps-own-local-names-while-control-is-unreachable
     checks:
       - job: core/foundation
