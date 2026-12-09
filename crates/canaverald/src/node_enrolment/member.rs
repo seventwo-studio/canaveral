@@ -1216,6 +1216,17 @@ pub(super) async fn contact_placement(
             placement::Request::ServiceEndpoints { nonce, object, .. } => Some((*nonce, *object)),
             _ => None,
         };
+        let project_endpoints = match &request {
+            placement::Request::ProjectEndpoints { nonce, consumer } => Some((
+                *nonce,
+                consumer
+                    .object
+                    .collection
+                    .project()
+                    .ok_or_else(crypto_error)?,
+            )),
+            _ => None,
+        };
         let poll = match request {
             placement::Request::Poll { nonce, .. } => Some(nonce),
             _ => None,
@@ -1267,7 +1278,12 @@ pub(super) async fn contact_placement(
         } else {
             None
         };
-        match read_frame(&mut stream, placement::REPLY_BYTES).await? {
+        let reply_limit = if project_endpoints.is_some() {
+            placement::PROJECT_ENDPOINT_REPLY_BYTES
+        } else {
+            placement::REPLY_BYTES
+        };
+        match read_frame(&mut stream, reply_limit).await? {
             Reply::PlacementV1 {
                 reply:
                     placement::Reply::Dispatch {
@@ -1335,8 +1351,33 @@ pub(super) async fn contact_placement(
                     page,
                 })
             }
+            Reply::PlacementV1 {
+                reply:
+                    placement::Reply::ProjectEndpoints {
+                        nonce,
+                        controller,
+                        recipient,
+                        snapshot,
+                    },
+            } if project_endpoints == Some((nonce, snapshot.project))
+                && controller == serving
+                && recipient == certificate.subject
+                && snapshot.version == 1
+                && snapshot.slices.len() <= 64
+                && snapshot.endpoints.len() <= 3_904 =>
+            {
+                Ok(placement::Reply::ProjectEndpoints {
+                    nonce,
+                    controller,
+                    recipient,
+                    snapshot,
+                })
+            }
             Reply::PlacementV1 { reply }
-                if claim.is_none() && floor.is_none() && endpoints.is_none() =>
+                if claim.is_none()
+                    && floor.is_none()
+                    && endpoints.is_none()
+                    && project_endpoints.is_none() =>
             {
                 Ok(reply)
             }

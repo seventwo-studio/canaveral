@@ -1,5 +1,8 @@
+mod dns_tcp;
+
 use crate::link::Link;
 use crate::policy::{self, Filter, Port};
+use crate::resolver::{AddressGroups, Rotation};
 use crate::*;
 use std::ffi::{c_int, c_ulong};
 use std::fs::File;
@@ -197,8 +200,9 @@ struct DnsClient {
 
 struct Listener {
     socket: UdpSocket,
-    window: Instant,
-    queries: u8,
+    tcp: dns_tcp::Listener,
+    rotation: Rotation,
+    queries: BTreeMap<AttachmentId, (Instant, u8)>,
 }
 
 #[derive(Clone)]
@@ -540,18 +544,16 @@ impl Linux {
         if let std::collections::btree_map::Entry::Vacant(slot) =
             sockets.resolvers.entry(inventory.network)
         {
-            let socket = UdpSocket::bind(SocketAddrV4::new(
-                inventory.subnet.gateway(),
-                self.config.dns_port,
-            ))
-            .inspect_err(|error| {
+            let address = SocketAddrV4::new(inventory.subnet.gateway(), self.config.dns_port);
+            let socket = UdpSocket::bind(address).inspect_err(|error| {
                 fixture_note(format_args!("resolver bind failed: {:?}", error.kind()))
             })?;
             socket.set_nonblocking(true)?;
             slot.insert(Listener {
                 socket,
-                window: Instant::now(),
-                queries: 0,
+                tcp: dns_tcp::Listener::bind(address)?,
+                rotation: Rotation::default(),
+                queries: BTreeMap::new(),
             });
         }
         Ok(())
@@ -1215,8 +1217,12 @@ impl ProjectNetworks<Linux> {
     /// project. Kernel fencing does not depend on it.
     pub fn poll_dns(&mut self, floors: &AuthorityFloors) -> Result<usize, Error> {
         self.refresh(floors)?;
-        self.dns_server()
-            .poll_using(|view, network, name, now| Some(view.ready(network, name, now)))
+        self.dns_server().poll_using(|view, network, name, now| {
+            Some(AddressGroups {
+                local: view.ready(network, name, now),
+                remote: Vec::new(),
+            })
+        })
     }
 }
 
@@ -1242,14 +1248,34 @@ impl DnsServer {
         &self,
         mut published: impl FnMut(Network, &EndpointName, Deadline) -> Option<Vec<AttachmentHandle>>,
     ) -> Result<usize, Error> {
+        self.poll_project(|network, name, now| Some((published(network, name, now)?, Vec::new())))
+    }
+
+    /// The caller supplies committed addresses in replica order. A local
+    /// address requires its exact live attachment in the network view.
+    pub fn poll_project(
+        &self,
+        mut published: impl FnMut(
+            Network,
+            &EndpointName,
+            Deadline,
+        ) -> Option<(Vec<AttachmentHandle>, Vec<Ipv4Addr>)>,
+    ) -> Result<usize, Error> {
         self.poll_using(|view, network, name, now| {
-            view.committed(network, name, now, &published(network, name, now)?)
+            let (handles, remote) = published(network, name, now)?;
+            let local = view
+                .committed(network, name, now, &handles)
+                .unwrap_or_default();
+            if local.is_empty() && remote.is_empty() {
+                return None;
+            }
+            Some(AddressGroups { local, remote })
         })
     }
 
     fn poll_using(
         &self,
-        mut lookup: impl FnMut(&DnsView, Network, &EndpointName, Deadline) -> Option<Vec<Ipv4Addr>>,
+        mut lookup: impl FnMut(&DnsView, Network, &EndpointName, Deadline) -> Option<AddressGroups>,
     ) -> Result<usize, Error> {
         let mut sockets = self.sockets.lock().map_err(|_| Error::Engine)?;
         let Sockets {
@@ -1272,6 +1298,34 @@ impl DnsServer {
             }
         }
         for (network, listener) in resolvers.iter_mut() {
+            let project = view.project(*network, now);
+            let live = |id| project.is_some_and(|project| project.endpoints.contains_key(&id));
+            listener.rotation.retain(live);
+            listener.queries.retain(|id, _| live(*id));
+            let rotation = &mut listener.rotation;
+            served += listener.tcp.poll(
+                |source| {
+                    view.endpoint(*network, source, now)
+                        .map(|endpoint| endpoint.handle)
+                },
+                |handle, source, query| {
+                    let clock = boottime(self.boot).ok()?;
+                    let endpoint = view.endpoint(*network, source, clock)?;
+                    if endpoint.handle != handle {
+                        return None;
+                    }
+                    match crate::resolver::resolve_tcp(query, |name| {
+                        Some(rotation.order(
+                            handle.attachment(),
+                            name,
+                            lookup(&view, *network, name, clock)?,
+                        ))
+                    }) {
+                        DnsAction::Reply(reply) => Some(reply),
+                        _ => None,
+                    }
+                },
+            );
             let mut query = [0; 513];
             let (length, source) = match listener.socket.recv_from(&mut query) {
                 Ok(value) => value,
@@ -1281,14 +1335,21 @@ impl DnsServer {
             let SocketAddr::V4(source) = source else {
                 continue;
             };
-            if listener.window.elapsed() >= Duration::from_secs(1) {
-                listener.window = Instant::now();
-                listener.queries = 0;
+            let Some(client) = view.endpoint(*network, *source.ip(), now) else {
+                continue;
+            };
+            let client = client.handle.attachment();
+            let counter = listener
+                .queries
+                .entry(client)
+                .or_insert((Instant::now(), 0));
+            if counter.0.elapsed() >= Duration::from_secs(1) {
+                *counter = (Instant::now(), 0);
             }
-            if listener.queries >= 32 {
+            if counter.1 >= 32 {
                 continue;
             }
-            listener.queries += 1;
+            counter.1 += 1;
             let query = &query[..length];
             match view.serve(
                 *network,
@@ -1296,7 +1357,9 @@ impl DnsServer {
                 query,
                 now,
                 self.upstream.is_some(),
-                &mut lookup,
+                |view, network, name, clock| {
+                    Some(rotation.order(client, name, lookup(view, network, name, clock)?))
+                },
             ) {
                 DnsServe::Reply(reply, deadline) => {
                     if deadline.is_none_or(|deadline| {

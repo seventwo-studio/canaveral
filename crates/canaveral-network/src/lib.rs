@@ -1891,14 +1891,18 @@ impl DnsView {
         now: Deadline,
         handles: &[AttachmentHandle],
     ) -> Option<Vec<Ipv4Addr>> {
-        let addresses: Vec<_> = self
-            .project(network, now)?
-            .endpoints
-            .values()
+        let project = self.project(network, now)?;
+        let addresses: Vec<_> = handles
+            .iter()
+            .filter_map(|handle| {
+                project
+                    .endpoints
+                    .get(&handle.attachment())
+                    .filter(|endpoint| endpoint.handle == *handle)
+            })
             .filter(|endpoint| {
                 endpoint.state != EndpointState::Fenced
                     && (&endpoint.spec.service == name || &endpoint.spec.replica == name)
-                    && handles.contains(&endpoint.handle)
                     && endpoint
                         .spec
                         .deadline

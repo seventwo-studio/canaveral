@@ -146,7 +146,7 @@ impl Filter<'_> {
         let subnet = format!("{}/{}", self.subnet.base, self.subnet.prefix);
         writeln!(rules, " chain address_guard {{ type filter hook prerouting priority raw; policy accept;\n  iifname != \"{b}\" ip saddr {subnet} drop\n  iifname != \"{b}\" ip daddr {subnet} drop\n }}").expect("String writes");
         let dns = self.dns_port;
-        writeln!(rules, " chain input_guard {{ type filter hook input priority -100; policy accept;\n  iifname != \"{b}\" ip daddr {gateway} udp dport {dns} drop\n  iifname \"{b}\" ip daddr {gateway} udp dport {dns} accept\n  iifname \"{b}\" drop\n }}").expect("String writes");
+        writeln!(rules, " chain input_guard {{ type filter hook input priority -100; policy accept;\n  iifname != \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} drop\n  iifname \"{b}\" ip daddr {gateway} meta l4proto {{ udp, tcp }} th dport {dns} accept\n  iifname \"{b}\" drop\n }}").expect("String writes");
         writeln!(rules, " chain forward_guard {{ type filter hook forward priority -100; policy accept;\n  iifname \"{b}\" ip daddr @denied drop\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ct state new,established,related accept\n  oifname \"{b}\" iifname \"{uplink}\" ip daddr @outbound ip saddr != @denied ct state established,related accept\n  iifname \"{b}\" drop\n  oifname \"{b}\" drop\n }}").expect("String writes");
         writeln!(rules, " chain snat_egress {{ type nat hook postrouting priority srcnat; policy accept;\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ip daddr != @denied masquerade\n }}\n}}").expect("String writes");
         rules
@@ -245,8 +245,8 @@ mod tests {
     #[test]
     fn routed_guards_allow_only_dns_and_explicit_public_egress() {
         let text = render(&[port(2, Egress::None, None), port(3, Egress::Outbound, None)]);
-        assert!(text.contains("iifname != \"cbtest\" ip daddr 10.161.0.1 udp dport 5353 drop"));
-        assert!(text.contains("iifname \"cbtest\" ip daddr 10.161.0.1 udp dport 5353 accept\n  iifname \"cbtest\" drop"));
+        assert!(text.contains("iifname != \"cbtest\" ip daddr 10.161.0.1 meta l4proto { udp, tcp } th dport 5353 drop"));
+        assert!(text.contains("iifname \"cbtest\" ip daddr 10.161.0.1 meta l4proto { udp, tcp } th dport 5353 accept\n  iifname \"cbtest\" drop"));
         assert!(text.contains("elements = { 10.161.0.3 }; }"));
         assert!(text.contains(", 93.184.216.36 }"));
         assert!(text.contains("iifname \"cbtest\" ip daddr @denied drop"));

@@ -92,6 +92,15 @@ impl ProjectNetwork {
             })
     }
 
+    pub(super) fn assignments(&self) -> impl Iterator<Item = (NodeActor, Uuid)> + '_ {
+        self.slices.values().flat_map(|slice| {
+            slice
+                .members
+                .keys()
+                .map(|&assignment| (slice.node, assignment))
+        })
+    }
+
     pub fn address(&self, node: NodeActor, assignment: Uuid) -> Option<Ipv4Addr> {
         let (slot, slice) = self.slice(node.node_id)?;
         if slice.node != node {

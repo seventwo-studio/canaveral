@@ -1167,3 +1167,25 @@ mod process_tests {
         }
     }
 }
+
+/// Bounded host discovery view, one row per ready replica regardless of port count.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectEndpointSnapshot {
+    pub version: u8,
+    pub project: ProjectScope,
+    pub revision: crate::Cursor,
+    pub clock: Timestamp,
+    pub slices: Vec<crate::ProjectNetworkSlice>,
+    pub endpoints: Vec<ProjectEndpoint>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectEndpoint {
+    pub service_id: Uuid,
+    pub replica: u16,
+    pub permit: Version,
+    pub address: std::net::Ipv4Addr,
+    pub valid_until: Timestamp,
+}

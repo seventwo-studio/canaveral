@@ -70,20 +70,13 @@ pub(super) fn spawn_reads<T, F>(
 where
     F: Future<Output = Result<T, Failure>>,
 {
-    spawn("host-endpoint-reads", move || {
-        let mut next = std::time::Instant::now();
-        loop {
-            let result = read().and_then(|request| bounded(&io, bound, request));
-            if !apply(result) {
-                return;
-            }
-            next += period;
-            let now = std::time::Instant::now();
-            if next < now {
-                next = now;
-            }
-            std::thread::sleep(next - now);
+    spawn("host-endpoint-reads", move || loop {
+        let next = std::time::Instant::now() + period;
+        let result = read().and_then(|request| bounded(&io, bound, request));
+        if !apply(result) {
+            return;
         }
+        std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
     })
 }
 

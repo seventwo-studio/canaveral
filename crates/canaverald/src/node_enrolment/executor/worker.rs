@@ -1,4 +1,4 @@
-use super::{endpoints, liveness, recovery, *};
+use super::{liveness, project_endpoints, recovery, *};
 use canaveral_container::{self as containers, registry, ContainerRuntime};
 use canaveral_network as network;
 use canaveral_supervisor::{self as ss, renewal as wire};
@@ -117,6 +117,7 @@ struct Host {
     /// Serves project DNS on a thread of its own; it never takes `network`.
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
+    project_reads: Arc<Mutex<project_endpoints::Projects>>,
     settings: Arc<Settings>,
     io: Arc<tokio::runtime::Runtime>,
     #[cfg(all(test, feature = "native-host-fixture"))]
@@ -134,7 +135,7 @@ struct Publication {
     network: network::Network,
     work: PermanentWork,
     handle: network::AttachmentHandle,
-    evidence: endpoints::Evidence,
+    local_until: Option<Instant>,
 }
 
 /// The local fence floor, persisted beside the queue and held in the
@@ -188,36 +189,59 @@ impl Networks {
     }
 }
 
-/// The local endpoints whose committed evidence is current for `name`.
+/// Local results also require a live observation of their own task.
 fn published_dns(
     publications: &BTreeMap<Uuid, Publication>,
+    projects: &project_endpoints::Projects,
+    node: NodeActor,
     network: network::Network,
     name: &network::EndpointName,
     clock: network::Deadline,
-) -> Option<Vec<network::AttachmentHandle>> {
+) -> Option<(Vec<network::AttachmentHandle>, Vec<Ipv4Addr>)> {
     let now = Instant(clock.millis.get().saturating_mul(1_000_000));
-    let named = |entry: &&Publication| {
-        let object = entry.work.object.id;
-        entry.network == network
-            && (name.as_str() == format!("svc-{object}")
-                || name.as_str() == format!("svc-{object}-{}", entry.work.replica))
+    let name = name.as_str().strip_prefix("svc-")?;
+    let (service, suffix) = name.split_at_checked(36)?;
+    let service = Uuid::parse_str(service).ok()?;
+    let replica = if suffix.is_empty() {
+        None
+    } else {
+        let ordinal = suffix.strip_prefix('-')?;
+        let replica: u16 = ordinal.parse().ok()?;
+        if ordinal != replica.to_string() {
+            return None;
+        }
+        Some(replica)
     };
-    let handles: Vec<_> = publications
+    let project = publications
         .values()
-        .filter(named)
-        .filter(|entry| entry.evidence.current(now) == Some(true))
-        .map(|entry| entry.handle)
-        .collect();
-    if handles.is_empty() {
-        for entry in publications.values().filter(named) {
-            tracing::debug!(
-                permit = entry.work.permit.id,
-                evidence = ?entry.evidence.current(now),
-                "project DNS answered SERVFAIL"
-            );
+        .find(|entry| entry.network == network)?
+        .work
+        .object
+        .collection
+        .project()?;
+    let evidence = projects.by_project.get(&project)?;
+    let slices = &evidence.snapshot(now)?.slices;
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
+    for row in evidence.live(now, service, replica) {
+        let slice = slices
+            .iter()
+            .find(|slice| project_endpoints::owns(slice, row.address))?;
+        if slice.node == node {
+            if let Some(entry) = publications.values().find(|entry| {
+                entry.network == network
+                    && entry.work.object.id == service
+                    && entry.work.replica == row.replica
+                    && entry.work.permit.id == row.permit
+                    && entry.local_until.is_some_and(|until| now < until)
+            }) {
+                local.push(entry.handle);
+            }
+        } else {
+            remote.push(row.address);
         }
     }
-    endpoints::answer(handles)
+    Some((local, remote))
 }
 
 /// Project DNS on a thread of its own. It reads the view the network
@@ -226,13 +250,16 @@ fn published_dns(
 fn start_dns(
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
+    project_reads: Arc<Mutex<project_endpoints::Projects>>,
+    node: NodeActor,
 ) -> Result<threads::DnsPolling, Failure> {
     let failing = std::sync::atomic::AtomicBool::new(false);
     threads::DnsPolling::start(move || {
         use std::sync::atomic::Ordering;
-        let served = dns.poll_committed(|network, name, clock| {
+        let served = dns.poll_project(|network, name, clock| {
             let publications = publications.lock().ok()?;
-            published_dns(&publications, network, name, clock)
+            let project_reads = project_reads.lock().ok()?;
+            published_dns(&publications, &project_reads, node, network, name, clock)
         });
         match served {
             // Warn once when polling starts failing, and once when it recovers.
@@ -410,6 +437,7 @@ impl Worker {
             restart_contained_at,
             dns: network.dns_server(),
             publications: Arc::default(),
+            project_reads: Arc::default(),
             network: Arc::new(Mutex::new(Networks {
                 controller: network,
                 floors: network_floors,
@@ -435,7 +463,12 @@ struct Reaper {
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
         // Stopped when the loop returns, on every path.
-        let mut dns = start_dns(self.dns.clone(), self.publications.clone())?;
+        let mut dns = start_dns(
+            self.dns.clone(),
+            self.publications.clone(),
+            self.project_reads.clone(),
+            self.queue.subject.actor(),
+        )?;
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
         let mut reaper = Reaper::default();
@@ -640,78 +673,74 @@ impl Host {
         self.publications.lock().map_err(engine_unavailable)
     }
 
-    /// Reads this publication's own endpoint row every
-    /// [`endpoints::READ_PERIOD`] on a thread of its own, so no call the
-    /// supervision loop makes (a renewal, a fence-floor read, waiting for the
-    /// runtime) can delay the evidence the resolver relies on. The thread
-    /// ends once the publication is gone; the supervision loop fails the
-    /// execution if it ends sooner.
+    /// Each execution keeps its own polling thread so a blocked runtime
+    /// operation leaves discovery responsive. A shared schedule admits
+    /// only one read per project each period, including during handover.
     fn spawn_endpoint_reads(
         &self,
         generation: Uuid,
         work: PermanentWork,
-        ports: usize,
     ) -> Result<std::thread::JoinHandle<Option<()>>, Failure> {
         let (reader, host) = (self.clone(), self.clone());
+        let project = work.object.collection.project().ok_or_else(crypto_error)?;
         let mut condition = None;
         threads::spawn_reads(
             self.io.clone(),
-            endpoints::READ_BOUND,
-            endpoints::READ_PERIOD,
-            move || reader.endpoint_request(work),
+            project_endpoints::READ_BOUND,
+            project_endpoints::READ_PERIOD,
+            move || {
+                let reader = reader.clone();
+                let (boot, sent) = reader.queue.sample().ok_or_else(crypto_error)?;
+                let begin = reader
+                    .project_reads
+                    .lock()
+                    .map_err(engine_unavailable)?
+                    .begin(project, boot, sent);
+                Ok(async move {
+                    if !begin {
+                        return Ok(None);
+                    }
+                    Ok(Some((boot, sent, reader.endpoint_request(work).await)))
+                })
+            },
             move |result| {
-                let result = result.and_then(|(page, boot, sent)| {
-                    let (_, received) = host
-                        .queue
-                        .sample()
-                        .filter(|(current, _)| *current == boot)
-                        .ok_or_else(crypto_error)?;
-                    Ok((page, sent, received))
-                });
+                let Ok(publications) = host.publications.lock() else {
+                    return false;
+                };
+                if !publications.contains_key(&generation) {
+                    return false;
+                }
+                let Ok(Some((boot, sent, result))) = result else {
+                    return true;
+                };
+                let Some((_, received)) =
+                    host.queue.sample().filter(|(current, _)| *current == boot)
+                else {
+                    return true;
+                };
                 let degraded = match &result {
                     Err(Failure::Api(ErrorCode::RateLimited)) => {
                         Some("host_executor_endpoint_reads_rate_limited")
                     }
-                    Ok((page, ..)) if !endpoints::own_rows_complete(page, work.replica, ports) => {
-                        Some("host_executor_endpoint_page_overflow")
-                    }
                     _ => None,
                 };
                 if degraded.is_some() && degraded != condition {
-                    tracing::warn!(
-                        condition = degraded,
-                        permit = work.permit.id,
-                        request = "service_endpoints",
-                        path = "placement_v1/service_endpoints",
-                        "endpoint evidence reads degraded"
-                    );
+                    tracing::warn!(condition = degraded, project_id = %project.project_id,
+                        "project endpoint reads rate limited");
                 }
                 condition = degraded;
-                let Ok(mut publications) = host.publications.lock() else {
+                let Ok(mut projects) = host.project_reads.lock() else {
                     return false;
                 };
-                let Some(publication) = publications
-                    .get_mut(&generation)
-                    .filter(|publication| publication.work == work)
-                else {
-                    return false;
-                };
+                projects.by_project.retain(|scope, _| {
+                    publications
+                        .values()
+                        .any(|entry| entry.work.object.collection.project() == Some(*scope))
+                });
+                let evidence = projects.by_project.entry(project).or_default();
                 match result {
-                    // Every row of one replica carries the same
-                    // `validUntil`, so even a partial page is evidence.
-                    Ok((page, sent, received)) => {
-                        publication.evidence.set(work, &page, sent, received)
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            permit = work.permit.id,
-                            request = "service_endpoints",
-                            path = "placement_v1/service_endpoints",
-                            %error,
-                            "endpoint evidence read failed"
-                        );
-                        publication.evidence.failed(&error);
-                    }
+                    Ok(snapshot) => evidence.set(snapshot, sent, received),
+                    Err(error) => evidence.failed(sent, &error),
                 }
                 true
             },
@@ -719,36 +748,28 @@ impl Host {
         .map_err(engine_unavailable)
     }
 
-    /// One request for this replica's own rows: the page starts right after
-    /// the previous replica, so one page always holds them. It returns the
-    /// boot and send time it sampled with the page.
-    fn endpoint_request(
+    async fn endpoint_request(
         &self,
         work: PermanentWork,
-    ) -> Result<
-        impl std::future::Future<Output = Result<(ServiceEndpointPage, Uuid, Instant), Failure>>,
-        Failure,
-    > {
+    ) -> Result<ProjectEndpointSnapshot, Failure> {
         let member = self.member()?;
         let (subject, key) = member.local_identity()?;
         if subject != self.queue.subject {
             return Err(local("host_executor_enrolment_changed"));
         }
-        let (boot, sent) = self.queue.sample().ok_or_else(crypto_error)?;
-        let request = placement::Request::ServiceEndpoints {
+        let request = placement::Request::ProjectEndpoints {
             nonce: Uuid::new_v4(),
             consumer: work,
-            object: work.object,
-            after: endpoints::own_rows_after(work.replica),
         };
-        Ok(async move {
-            let (probe, _unused) = mesh::probe_channel();
-            let reply = member::contact_placement(&member, &key, request, probe).await?;
-            let placement::Reply::Endpoints { page, .. } = reply else {
-                return Err(crypto_error());
-            };
-            Ok((page, boot, sent))
-        })
+        let (probe, _unused) = mesh::probe_channel();
+        let reply = member::contact_placement(&member, &key, request, probe).await?;
+        let placement::Reply::ProjectEndpoints { snapshot, .. } = reply else {
+            return Err(crypto_error());
+        };
+        if !project_endpoints::valid(&snapshot) {
+            return Err(crypto_error());
+        }
+        Ok(snapshot)
     }
 
     fn member(&self) -> Result<member::MemberState, Failure> {
@@ -1258,18 +1279,10 @@ impl Host {
                 network: network_id,
                 work,
                 handle,
-                evidence: endpoints::Evidence::default(),
+                local_until: None,
             },
         );
-        let PermanentConfig::Service(service) = &intent.dispatch.spec.workload else {
-            return Err(local("host_executor_workload_unsupported"));
-        };
-        let ports = service
-            .containers
-            .iter()
-            .map(|container| container.ports.len())
-            .sum();
-        let reads = self.spawn_endpoint_reads(intent.generation, work, ports)?;
+        let reads = self.spawn_endpoint_reads(intent.generation, work)?;
 
         // Fence-floor reads and renewals wait for control on threads of
         // their own: the loop keeps observing the task, so its receipt and
@@ -1424,7 +1437,7 @@ impl Host {
                 }
             };
             if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
-                publication.evidence.local(local_until);
+                publication.local_until = local_until;
             }
             // The publication outlives this loop, so its reads cannot have ended:
             // without them the replica would serve SERVFAIL until withdrawn.

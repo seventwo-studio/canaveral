@@ -3,6 +3,8 @@ use std::future::Future;
 
 pub(super) const REPLY_BYTES: usize = 512 * 1024;
 pub(super) const ENDPOINT_PAGE_SIZE: u16 = 64;
+// Up to 64 host slices and 3,904 ready replicas, one row per replica.
+pub(super) const PROJECT_ENDPOINT_REPLY_BYTES: usize = 1024 * 1024;
 const JOURNAL: &str = "remote-dispatch.json";
 const OBSERVATION_PREFIX: &str = "remote-dispatch-observe-";
 /// The wait between full scans of this node's dispatches.
@@ -32,6 +34,10 @@ pub(super) enum Request {
     FenceFloor {
         nonce: Uuid,
         executions: Vec<Uuid>,
+    },
+    ProjectEndpoints {
+        nonce: Uuid,
+        consumer: PermanentWork,
     },
     ServiceEndpoints {
         nonce: Uuid,
@@ -75,6 +81,12 @@ pub(super) enum Reply {
         controller: NodeActor,
         recipient: SubjectId,
         fenced: Vec<Uuid>,
+    },
+    ProjectEndpoints {
+        nonce: Uuid,
+        controller: NodeActor,
+        recipient: SubjectId,
+        snapshot: ProjectEndpointSnapshot,
     },
     Endpoints {
         nonce: Uuid,
@@ -795,7 +807,8 @@ mod tests {
                 }
                 Request::Authorize { .. }
                 | Request::FenceFloor { .. }
-                | Request::ServiceEndpoints { .. } => {
+                | Request::ServiceEndpoints { .. }
+                | Request::ProjectEndpoints { .. } => {
                     panic!("unexpected lease request")
                 }
             })
@@ -865,7 +878,8 @@ mod tests {
                 ready(match request {
                     Request::Authorize { .. }
                     | Request::FenceFloor { .. }
-                    | Request::ServiceEndpoints { .. } => {
+                    | Request::ServiceEndpoints { .. }
+                    | Request::ProjectEndpoints { .. } => {
                         panic!("placement journal fixture received an executor request")
                     }
                     Request::Poll { nonce, after } => Ok(Reply::Dispatch {
@@ -1018,7 +1032,8 @@ mod tests {
             ready(Ok(match request {
                 Request::Authorize { .. }
                 | Request::FenceFloor { .. }
-                | Request::ServiceEndpoints { .. } => {
+                | Request::ServiceEndpoints { .. }
+                | Request::ProjectEndpoints { .. } => {
                     panic!("placement journal fixture received an executor request")
                 }
                 Request::Poll { nonce, .. } => Reply::Dispatch {
@@ -1153,7 +1168,8 @@ mod tests {
             ready(match request {
                 Request::Authorize { .. }
                 | Request::FenceFloor { .. }
-                | Request::ServiceEndpoints { .. } => {
+                | Request::ServiceEndpoints { .. }
+                | Request::ProjectEndpoints { .. } => {
                     panic!("placement journal fixture received an executor request")
                 }
                 Request::Poll { nonce, .. } => Ok(Reply::Dispatch {

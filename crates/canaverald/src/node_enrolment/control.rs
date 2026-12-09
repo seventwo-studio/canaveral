@@ -141,13 +141,18 @@ async fn cluster_for(store: &SqliteStore, replicated: bool) -> Result<Cluster, F
         return cluster(store).await;
     }
     let unavailable = Failure::Api(ErrorCode::Unavailable);
-    let Some(applied) = store
+    let applied = store
         .read_control_snapshot()
         .await
-        .map_err(|_| unavailable)?
-    else {
-        return Err(Failure::Api(ErrorCode::Unavailable));
-    };
+        .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+        .ok_or(unavailable)?;
+    cluster_from_applied(store, applied).await
+}
+
+async fn cluster_from_applied(
+    store: &SqliteStore,
+    applied: canaveral_store::replication::ControlSnapshot,
+) -> Result<Cluster, Failure> {
     let checkpoint = CheckpointEvidence::committed_trust_evidence(store, applied.membership.into())
         .await
         .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
@@ -1087,6 +1092,11 @@ async fn connection(
         .map_err(|_| crypto_error())?;
     let request = read_frame(&mut stream, REQUEST_LIMIT).await?;
     if let Request::PlacementV1 { request } = request {
+        let reply_limit = if matches!(request, placement::Request::ProjectEndpoints { .. }) {
+            placement::PROJECT_ENDPOINT_REPLY_BYTES
+        } else {
+            placement::REPLY_BYTES
+        };
         let reply = match peer {
             Some(chain) => match placement_reply(&mut stream, services, &chain, request).await {
                 Ok(reply) => Reply::PlacementV1 { reply },
@@ -1099,7 +1109,7 @@ async fn connection(
                 code: ErrorCode::InvalidCredentials,
             },
         };
-        return write_frame(&mut stream, &reply, placement::REPLY_BYTES).await;
+        return write_frame(&mut stream, &reply, reply_limit).await;
     }
     if let Request::MeshV1 { request } = request {
         let reply = match peer {
@@ -1224,10 +1234,27 @@ async fn placement_reply(
     request: placement::Request,
 ) -> Result<placement::Reply, Failure> {
     let store = services.store;
-    let current = cluster_for(store, services.replicated).await?;
+    let project_read = matches!(request, placement::Request::ProjectEndpoints { .. });
+    let (current, project_roster) = if project_read {
+        let unavailable = Failure::Api(ErrorCode::ServiceClockUnavailable);
+        services
+            .renewal_lane
+            .check_membership(store)
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::ServiceClockUnavailable))?;
+        let applied = store
+            .applied_control_snapshot()
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::ServiceClockUnavailable))?
+            .ok_or(unavailable)?;
+        let roster = applied.membership;
+        (cluster_from_applied(store, applied).await?, Some(roster))
+    } else {
+        (cluster_for(store, services.replicated).await?, None)
+    };
     let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
     let (subject, enrolment_key) = current.authenticate(leaf)?;
-    let window = if matches!(request, placement::Request::ServiceEndpoints { .. }) {
+    let window = if project_read || matches!(request, placement::Request::ServiceEndpoints { .. }) {
         &services.limits.endpoints
     } else {
         &services.limits.placement
@@ -1396,6 +1423,23 @@ async fn placement_reply(
                     placement::Reply::SharedContainerHost { nonce: claim.nonce }
                 }
                 Err(error) => return Err(error),
+            }
+        }
+        placement::Request::ProjectEndpoints { nonce, consumer } => {
+            if nonce.is_nil() || consumer.node() != subject.actor() {
+                return Err(Failure::Api(ErrorCode::PermanentReportAuthority));
+            }
+            let roster = project_roster.ok_or_else(crypto_error)?;
+            let snapshot = store
+                .read_project_endpoints(roster, consumer)
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+                .map_err(Failure::Api)?;
+            placement::Reply::ProjectEndpoints {
+                nonce,
+                controller,
+                recipient: subject,
+                snapshot,
             }
         }
         placement::Request::ServiceEndpoints {

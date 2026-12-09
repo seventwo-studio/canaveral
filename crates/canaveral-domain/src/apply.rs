@@ -6,6 +6,7 @@ mod ephemeral;
 mod maintenance;
 mod mutation;
 mod permanent;
+mod project_endpoints;
 mod project_network;
 mod remote_service;
 mod storage;
@@ -1409,6 +1410,9 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 Collection::PermanentReconcile
             };
             View::PermanentScanAfter(reader.next_object_id(collection, after)?)
+        }
+        QueryKind::ProjectEndpoints { consumer } => {
+            project_endpoints::read(reader, identity, consumer)?
         }
         QueryKind::ServiceEndpoints {
             object,

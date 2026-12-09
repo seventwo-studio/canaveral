@@ -62,7 +62,7 @@ fn admitted_by(reader: &impl Reader, node: &Node, clock: u64, gate: Gate) -> Sto
     ))
 }
 
-fn eligible(node: &Node, project: ProjectScope) -> bool {
+pub(super) fn eligible(node: &Node, project: ProjectScope) -> bool {
     node.inventory.platform == HostPlatform::Linux
         && node.cluster.tenancy
             == NodeTenancy::Dedicated {

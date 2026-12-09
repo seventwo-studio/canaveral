@@ -148,6 +148,25 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::control::tests::two_hosts_pull_durable_service_placement_over_mtls
   - capabilities:
+      - feature:committed-project-endpoint-snapshot
+      - feature:project-endpoint-read-budget
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_fenced_member
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::project_evidence_never_extends_a_stalled_or_replayed_snapshot
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::budget_is_shared_across_execution_handover_and_project_churn
+          - canaveral_store::replication::tests::project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::duplicate_replicas_and_ambiguous_slices_fail_closed
+  - capabilities:
+      - feature:project-dns-local-first-rotation
+      - feature:project-dns-bounded-tcp-fallback
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::resolver::rotation::rotates_groups_independently_per_querier_and_name
+          - canaveral_network::resolver::tests::large_service_answers_use_tcp_for_all_32_addresses
+  - capabilities:
       - feature:host-executor-committed-dns-expiry
       - feature:host-executor-durable-probe-order
       - feature:host-executor-definitive-prelaunch-refusal

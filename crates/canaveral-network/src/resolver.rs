@@ -2,7 +2,9 @@ use crate::EndpointName;
 use std::net::Ipv4Addr;
 
 const HEADER: usize = 12;
-const MAX_QUERY: usize = 512;
+pub(crate) const MAX_QUERY: usize = 512;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_TCP_REPLY: usize = 800;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct DnsQuestion {
@@ -109,6 +111,23 @@ pub(crate) fn resolve_checked(
     outbound: bool,
     lookup: impl FnOnce(&EndpointName) -> Option<Vec<Ipv4Addr>>,
 ) -> DnsAction {
+    resolve_with_limit(query, outbound, MAX_QUERY, lookup)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolve_tcp(
+    query: &[u8],
+    lookup: impl FnOnce(&EndpointName) -> Option<Vec<Ipv4Addr>>,
+) -> DnsAction {
+    resolve_with_limit(query, false, MAX_TCP_REPLY, lookup)
+}
+
+fn resolve_with_limit(
+    query: &[u8],
+    outbound: bool,
+    max_reply: usize,
+    lookup: impl FnOnce(&EndpointName) -> Option<Vec<Ipv4Addr>>,
+) -> DnsAction {
     let Some(question) = DnsQuestion::parse(query) else {
         if query.len() < HEADER || query[2] & 0x80 != 0 {
             return DnsAction::Drop;
@@ -141,14 +160,16 @@ pub(crate) fn resolve_checked(
     answer[11] = 0;
     let mut count = 0u16;
     if question.r#type == 1 {
-        for address in addresses
-            .into_iter()
-            .flatten()
-            .take((MAX_QUERY - answer.len()) / 16)
-        {
-            answer.extend([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4]);
-            answer.extend(address.octets());
-            count += 1;
+        if let Some(addresses) = addresses {
+            if addresses.len() > (max_reply - answer.len()) / 16 {
+                answer[2] |= 0x02; // TC: retry over TCP for the full set.
+            } else {
+                for address in addresses {
+                    answer.extend([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4]);
+                    answer.extend(address.octets());
+                    count += 1;
+                }
+            }
         }
     }
     answer[6..8].copy_from_slice(&count.to_be_bytes());
@@ -182,6 +203,30 @@ mod tests {
         bytes.extend(kind.to_be_bytes());
         bytes.extend([0, 1]);
         bytes
+    }
+
+    #[test]
+    fn large_service_answers_use_tcp_for_all_32_addresses() {
+        let query = query(&["svc-01234567-0123-4567-89ab-0123456789ab", "cnv"], 1);
+        let addresses: Vec<_> = (2..34)
+            .map(|host| Ipv4Addr::new(10, 128, 0, host))
+            .collect();
+        let DnsAction::Reply(udp) = resolve(&query, false, |_| addresses.clone()) else {
+            panic!("expected truncation");
+        };
+        assert_eq!(udp[2] & 0x02, 0x02);
+        assert_eq!(&udp[6..8], &[0, 0]);
+        assert!(udp.len() <= MAX_QUERY);
+        let DnsAction::Reply(tcp) = resolve_tcp(&query, |_| Some(addresses.clone())) else {
+            panic!("expected TCP answer");
+        };
+        assert_eq!(tcp[2] & 0x02, 0);
+        assert_eq!(&tcp[6..8], &[0, 32]);
+        assert!(tcp.len() <= MAX_TCP_REPLY);
+        for (record, address) in tcp[query.len()..].as_chunks::<16>().0.iter().zip(addresses) {
+            assert_eq!(record[6..10], [0, 0, 0, 0]);
+            assert_eq!(record[12..], address.octets());
+        }
     }
 
     #[test]
@@ -292,3 +337,91 @@ mod tests {
         );
     }
 }
+
+/// Records supplied in canonical replica order. Rotation never moves a
+/// remote replica ahead of a local replica.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(crate) struct AddressGroups {
+    pub local: Vec<Ipv4Addr>,
+    pub remote: Vec<Ipv4Addr>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod rotation {
+    use super::*;
+    use crate::AttachmentId;
+    use std::collections::BTreeMap;
+
+    pub(crate) const NAMES_PER_CLIENT: usize = 64;
+
+    #[derive(Default)]
+    pub(crate) struct Rotation(BTreeMap<AttachmentId, BTreeMap<EndpointName, usize>>);
+
+    impl Rotation {
+        pub(crate) fn retain(&mut self, live: impl Fn(AttachmentId) -> bool) {
+            self.0.retain(|client, _| live(*client));
+        }
+
+        pub(crate) fn order(
+            &mut self,
+            client: AttachmentId,
+            name: &EndpointName,
+            mut addresses: AddressGroups,
+        ) -> Vec<Ipv4Addr> {
+            let names = self.0.entry(client).or_default();
+            if !names.contains_key(name) && names.len() == NAMES_PER_CLIENT {
+                names.pop_first();
+            }
+            let turn = names.entry(name.clone()).or_default();
+            for group in [&mut addresses.local, &mut addresses.remote] {
+                if !group.is_empty() {
+                    let offset = *turn % group.len();
+                    group.rotate_left(offset);
+                }
+            }
+            *turn = turn.wrapping_add(1);
+            addresses.local.extend(addresses.remote);
+            addresses.local
+        }
+    }
+
+    #[test]
+    fn rotates_groups_independently_per_querier_and_name() {
+        let mut rotation = Rotation::default();
+        let name: EndpointName = String::from("svc-test").try_into().unwrap();
+        let other: EndpointName = String::from("svc-other").try_into().unwrap();
+        let first = uuid::Uuid::from_u128(1).try_into().unwrap();
+        let second = uuid::Uuid::from_u128(2).try_into().unwrap();
+        let addresses = |group: &[u8]| {
+            group
+                .iter()
+                .map(|&last| Ipv4Addr::new(10, 128, 0, last))
+                .collect::<Vec<_>>()
+        };
+        let mut order = |client, name: &EndpointName| {
+            rotation.order(
+                client,
+                name,
+                AddressGroups {
+                    local: addresses(&[2, 3]),
+                    remote: addresses(&[4, 5, 6]),
+                },
+            )
+        };
+        assert_eq!(order(first, &name), addresses(&[2, 3, 4, 5, 6]));
+        assert_eq!(order(first, &name), addresses(&[3, 2, 5, 6, 4]));
+        assert_eq!(order(first, &other), addresses(&[2, 3, 4, 5, 6]));
+        assert_eq!(order(second, &name), addresses(&[2, 3, 4, 5, 6]));
+        assert_eq!(order(first, &name), addresses(&[2, 3, 6, 4, 5]));
+        for index in 0..=NAMES_PER_CLIENT {
+            order(first, &format!("svc-{index}").try_into().unwrap());
+        }
+        assert_eq!(order(second, &name), addresses(&[3, 2, 5, 6, 4]));
+        rotation.retain(|client| client != first);
+        assert_eq!(rotation.0.len(), 1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use rotation::Rotation;

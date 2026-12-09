@@ -413,6 +413,65 @@ impl SqliteStore {
             .await
     }
 
+    /// One scoped local read for the stable, enrolled single-voter executor.
+    /// Regular Store::read follows ReadIndex on every membership.
+    pub async fn read_project_endpoints(
+        &self,
+        expected: Revision,
+        consumer: canaveral_domain::PermanentWork,
+    ) -> canaveral_domain::ReadResult<canaveral_domain::ProjectEndpointSnapshot> {
+        use canaveral_domain::ErrorCode;
+        let unavailable = ErrorCode::ServiceClockUnavailable;
+        let Some(lane) = &self.replication else {
+            return Ok(Err(unavailable));
+        };
+        let _authority = lane.authority.lock().await;
+        if !lane
+            .local_leader()
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+            || lane.allow_local(&[]).await.is_err()
+        {
+            return Ok(Err(unavailable));
+        }
+        let (committed, effective) = lane
+            .memberships()
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        let local = lane.local.node_id;
+        if committed != effective
+            || effective.log_id().map(Revision::from_log_id) != Some(expected)
+            || !matches!(effective.get_joint_config().as_slice(), [sole] if sole.len() == 1 && sole.contains(&local))
+            || effective.nodes().count() != 1
+        {
+            return Ok(Err(unavailable));
+        }
+        self.database
+            .snapshot(move |rows| {
+                let Some((_, applied)) = rows.applied_membership()? else {
+                    return Ok(Err(unavailable));
+                };
+                if applied != effective || rows.control_state()?.pending.is_some() {
+                    return Ok(Err(unavailable));
+                }
+                match read_view(
+                    rows,
+                    Query {
+                        actor: Actor::Node(consumer.node()),
+                        at: 0,
+                        kind: QueryKind::ProjectEndpoints { consumer },
+                    },
+                )? {
+                    Ok(page) => match page.value {
+                        View::ProjectEndpoints(snapshot) => Ok(Ok(snapshot)),
+                        _ => Err(StoreError::Corrupt),
+                    },
+                    Err(error) => Ok(Err(error)),
+                }
+            })
+            .await
+    }
+
     /// A ReadIndex-backed observation for control API and trust proof signing.
     pub async fn read_control_snapshot(&self) -> StorageResult<Option<ControlSnapshot>> {
         self.barrier().await?;

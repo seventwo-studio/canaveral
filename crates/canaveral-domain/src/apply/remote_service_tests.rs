@@ -3441,3 +3441,87 @@ fn returning_host_must_fence_or_clean_its_old_networks_before_reenrolment() {
     let replacement = committed_project_network(&tx, other).unwrap().unwrap();
     assert_eq!(replacement.slices().next().unwrap().base, slice.base);
 }
+
+#[test]
+fn project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_fenced_member() {
+    let (mut tx, object, owner) = status_fixture(&[HOST, SECOND], 2);
+    for replica in 0..2 {
+        let node = place_replica(&mut tx, object, replica);
+        let work = dispatch(&tx, node, None).0.unwrap().work;
+        let key = fixture_node(&tx, node)
+            .cluster
+            .identity
+            .enrolment_public_key
+            .unwrap();
+        for (sequence, result) in [(1, RemoteResult::Accepted), (2, RemoteResult::Started)] {
+            let result = remote(
+                &mut tx,
+                CONTROL,
+                RemotePlacement::Report {
+                    enrolment_key: key.clone(),
+                    progress: RemoteProgress {
+                        work,
+                        sequence,
+                        result,
+                    },
+                },
+            );
+            assert!(!matches!(result, Applied::Rejected(_)), "{result:?}");
+        }
+    }
+    let consumer = dispatch(&tx, HOST, None).0.unwrap().work;
+    let project = object.collection.project().unwrap();
+    let mut stale = consumer;
+    stale.permit.id += 50;
+    let query = |consumer| QueryKind::ProjectEndpoints { consumer };
+    assert_eq!(
+        read_as(&tx, owner, query(consumer)),
+        Err(ErrorCode::Unauthenticated)
+    );
+    assert_eq!(
+        read_as(&tx, Actor::Node(SECOND), query(consumer)),
+        Err(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        read_as(&tx, Actor::Node(HOST), query(stale)),
+        Err(ErrorCode::NotFound)
+    );
+
+    let snapshot =
+        |tx: &MemoryTransaction| match read_as(tx, Actor::Node(HOST), query(consumer)).unwrap() {
+            View::ProjectEndpoints(page) => page,
+            _ => panic!("expected project endpoint view"),
+        };
+    let before = snapshot(&tx);
+    assert_eq!(before.project, project);
+    assert_eq!(before.slices.len(), 2);
+    assert_eq!(
+        before
+            .endpoints
+            .iter()
+            .map(|row| row.replica)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_ne!(before.endpoints[0].address, before.endpoints[1].address);
+
+    let remote_work = dispatch(&tx, SECOND, None).0.unwrap().work;
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                4,
+                None,
+                Mutation::FencePermanentExecution {
+                    object,
+                    replica: remote_work.replica,
+                    permit_id: remote_work.permit.id,
+                }
+            )
+        ),
+        Applied::Empty
+    );
+    let after = snapshot(&tx);
+    assert_eq!(after.endpoints, before.endpoints[..1]);
+}

@@ -4805,6 +4805,79 @@ async fn committed_voter_can_still_forward_a_replicated_session_verifier() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner() {
+    use canaveral_domain::{
+        Collection, ErrorCode, NodeActor, Object, PermanentKind, PermanentProtection,
+        PermanentWork, ProjectScope, ReportPermit,
+    };
+    let mut group = Group::start_group(277, 1, GateMode::Test, true).await;
+    let local = group.node(0);
+    let revision = local
+        .applied_control_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .membership;
+    let node = NodeActor {
+        node_id: group.id(0),
+        incarnation: 1,
+    };
+    let consumer = PermanentWork {
+        object: Object {
+            id: Uuid::from_u128(77),
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(2),
+                    project_id: Uuid::from_u128(3),
+                },
+                resource_kind: PermanentKind::Service,
+            },
+        },
+        replica: 0,
+        permit: ReportPermit {
+            id: 1,
+            reservation_revision: Some(1),
+            protection: PermanentProtection::Local,
+            node,
+            generation: 1,
+        },
+    };
+    let result = local
+        .read_project_endpoints(revision, consumer)
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(ErrorCode::NotFound | ErrorCode::InvalidCredentials)
+    ));
+    let wrong = Revision {
+        index: revision.index + 1,
+        ..revision
+    };
+    assert_eq!(
+        local.read_project_endpoints(wrong, consumer).await.unwrap(),
+        Err(ErrorCode::ServiceClockUnavailable)
+    );
+
+    group.stage_test_learner(0).await;
+    let local = group.node(0);
+    let with_learner = local
+        .applied_control_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .membership;
+    assert_eq!(
+        local
+            .read_project_endpoints(with_learner, consumer)
+            .await
+            .unwrap(),
+        Err(ErrorCode::ServiceClockUnavailable)
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn single_voter_command_requires_the_exact_effective_stable_revision() {
     let mut group = Group::start_group(274, 1, GateMode::Test, true).await;
     let stale = group.node(0).leader_command_authority().await.unwrap();
