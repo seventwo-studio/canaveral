@@ -857,7 +857,8 @@ const MESH_PLAN: &str = "mesh_plan";
 const LOCAL_MESH_PLAN: &str = "local_mesh_plan";
 /// The store applied another entry between the snapshot a mesh plan was
 /// built from and the read of the node's project slices, so the plan no
-/// longer matches and the fetch is answered `Unavailable`.
+/// longer matches. The fetch reads the snapshot again up to
+/// `MESH_POSITION_RETRIES` times before answering `Unavailable`.
 const MESH_POSITION_MOVED: &str = "mesh_plan_position_moved";
 
 /// The precise local reason behind a failure answered `Unavailable`.
@@ -1747,14 +1748,14 @@ async fn mesh_reply(
         request,
     )
     .await?;
-    let mut plan =
-        issue_authenticated_mesh(&current, subject, &key, &services.ca.certificate, request)?;
-    add_mesh_prefixes(
+    let plan = mesh_plan_with_prefixes(
         services.store,
         services.replicated,
-        &current,
+        current,
         subject,
-        &mut plan,
+        |current| {
+            issue_authenticated_mesh(current, subject, &key, &services.ca.certificate, request)
+        },
     )
     .await?;
     if let Some(applied) = request.applied {
@@ -1866,26 +1867,77 @@ fn issue_mesh(
     )
 }
 
-async fn add_mesh_prefixes(
+/// How many times a mesh plan fetch reads the snapshot again when the store
+/// applied another entry between the plan and its project slices.
+const MESH_POSITION_RETRIES: u32 = 2;
+
+/// Issues the node's mesh plan and, on a replicated store, adds its project
+/// slices read at the same applied position.
+async fn mesh_plan_with_prefixes(
     store: &SqliteStore,
     replicated: bool,
-    cluster: &Cluster,
+    current: Cluster,
     subject: SubjectId,
-    plan: &mut mesh::Plan,
-) -> Result<(), Failure> {
-    if replicated {
-        let slices = slices_at_plan_position(
-            store
-                .mesh_project_slices(cluster.mesh_revision, subject.actor())
-                .await,
-        )?;
-        plan.add_project_networks(slices)?;
+    issue: impl Fn(&Cluster) -> Result<mesh::Plan, Failure>,
+) -> Result<mesh::Plan, Failure> {
+    if !replicated {
+        return issue(&current);
     }
-    Ok(())
+    at_one_position(
+        current,
+        |cluster| cluster.mesh_revision,
+        || cluster_for(store, true),
+        issue,
+        |position| store.mesh_project_slices(position, subject.actor()),
+        mesh::Plan::add_project_networks,
+    )
+    .await
+}
+
+/// Issues a plan from `current` and adds the slices read at its applied
+/// position. When the store has moved past that position in between, the
+/// snapshot is read again and the plan issued again, at most
+/// `MESH_POSITION_RETRIES` times, before the fetch is answered
+/// `MESH_POSITION_MOVED`. Every issued plan comes from one snapshot.
+async fn at_one_position<C, P, R, RF, S, SF>(
+    mut current: C,
+    position: impl Fn(&C) -> u64,
+    mut reread: R,
+    issue: impl Fn(&C) -> Result<P, Failure>,
+    mut slices: S,
+    add: impl Fn(&mut P, Vec<canaveral_domain::ProjectNetworkSlice>) -> Result<(), Failure>,
+) -> Result<P, Failure>
+where
+    R: FnMut() -> RF,
+    RF: std::future::Future<Output = Result<C, Failure>>,
+    S: FnMut(u64) -> SF,
+    SF: std::future::Future<
+        Output = Result<
+            Option<Vec<canaveral_domain::ProjectNetworkSlice>>,
+            canaveral_domain::StoreError,
+        >,
+    >,
+{
+    let mut retries = 0;
+    loop {
+        let mut plan = issue(&current)?;
+        match slices_at_plan_position(slices(position(&current)).await) {
+            Ok(found) => {
+                add(&mut plan, found)?;
+                return Ok(plan);
+            }
+            Err(Failure::Local(MESH_POSITION_MOVED)) if retries < MESH_POSITION_RETRIES => {
+                retries += 1;
+                current = reread().await?;
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
 }
 
 /// The slices read at the plan's applied position. A position the store
-/// has moved past is still answered `Unavailable`, under its own cause.
+/// has moved past is answered `Unavailable` under its own cause once the
+/// retries are exhausted.
 fn slices_at_plan_position(
     read: Result<Option<Vec<canaveral_domain::ProjectNetworkSlice>>, canaveral_domain::StoreError>,
 ) -> Result<Vec<canaveral_domain::ProjectNetworkSlice>, Failure> {
@@ -1937,9 +1989,10 @@ pub(crate) async fn run_local_mesh(
                 let current = cluster_for(store, replicated).await?;
                 let current =
                     publish_mesh(store, replicated, signal, current, subject, &request).await?;
-                let mut plan = issue_mesh(&current, subject, &request)?;
-                add_mesh_prefixes(store, replicated, &current, subject, &mut plan).await?;
-                Ok(plan)
+                mesh_plan_with_prefixes(store, replicated, current, subject, |current| {
+                    issue_mesh(current, subject, &request)
+                })
+                .await
             }
             .await;
             named.answered(
@@ -2364,6 +2417,58 @@ mod tests {
         let refused: Result<(), Failure> = Err(Failure::Api(ErrorCode::InvalidCredentials));
         assert_eq!(local_mesh_cause(&store, false, &refused).await, None);
         assert_eq!(local_mesh_cause(&store, false, &Ok(())).await, None);
+    }
+
+    /// An entry applied between a mesh plan's snapshot and its project
+    /// slices no longer fails the fetch: the snapshot is read again and the
+    /// plan issued from it. Only a store that keeps moving through every
+    /// retry is answered `mesh_plan_position_moved`, after three reads.
+    #[tokio::test]
+    async fn a_mesh_plan_is_rebuilt_when_an_entry_lands_between_its_reads() {
+        use std::cell::Cell;
+        // The store's applied position, and how many entries land just
+        // before each slices read.
+        let fetch = |moves: u64| async move {
+            let applied = Cell::new(10_u64);
+            let landing = Cell::new(moves);
+            let issued = Cell::new(Vec::new());
+            let reads = Cell::new(0);
+            let result = at_one_position(
+                applied.get(),
+                |position| *position,
+                || async { Ok::<_, Failure>(applied.get()) },
+                |position: &u64| {
+                    let mut seen = issued.take();
+                    seen.push(*position);
+                    issued.set(seen);
+                    Ok(*position)
+                },
+                |position| {
+                    reads.set(reads.get() + 1);
+                    if landing.get() > 0 {
+                        landing.set(landing.get() - 1);
+                        applied.set(applied.get() + 1);
+                    }
+                    let at = applied.get();
+                    async move { Ok((position == at).then(Vec::new)) }
+                },
+                |_, slices| {
+                    assert!(slices.is_empty());
+                    Ok(())
+                },
+            )
+            .await;
+            (result, issued.take(), reads.get())
+        };
+        assert!(matches!(fetch(0).await, (Ok(10), issued, 1) if issued == [10]));
+        // One entry between the reads: the plan is issued again at the new
+        // position and the fetch succeeds.
+        assert!(matches!(fetch(1).await, (Ok(11), issued, 2) if issued == [10, 11]));
+        assert!(matches!(fetch(2).await, (Ok(12), issued, 3) if issued == [10, 11, 12]));
+        assert!(matches!(
+            fetch(3).await,
+            (Err(Failure::Local(MESH_POSITION_MOVED)), issued, 3) if issued == [10, 11, 12]
+        ));
     }
 
     /// This control node's own mesh worker names its unavailable answers

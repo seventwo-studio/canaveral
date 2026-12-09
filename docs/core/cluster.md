@@ -363,9 +363,11 @@ a control node.
 | `control_store_unavailable` | Control answered a host's report or mesh plan fetch `unavailable`, or its own in-process mesh worker's plan fetch failed. Logged once per change of cause for each request kind; any other answer ends the stretch. | `request` (`report`, `mesh_plan` or `local_mesh_plan`), `cause` |
 
 When control failed for a named local reason, that reason is the cause.
-`mesh_plan_position_moved` means the store applied another entry between
-the snapshot a mesh plan was built from and the read of the node's project
-slices, so the plan no longer matched; the host fetches again at its next
+A mesh plan and the node's project slices are read at one applied
+position. When the store applies another entry between the two reads,
+control reads the snapshot again and issues the plan again, up to two
+times within the same fetch. `mesh_plan_position_moved` means the store
+kept moving through every retry; the host then fetches again at its next
 contact. Any other local reason is logged under its own name. Otherwise
 the cause is read from the store's state when control answers, in this order:
 `gate_fault` (a consensus gate refused at persistence and Raft is stopping),

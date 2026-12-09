@@ -281,6 +281,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::tests::a_moved_mesh_plan_position_is_named
+          - canaverald-bin::node_enrolment::control::tests::a_mesh_plan_is_rebuilt_when_an_entry_lands_between_its_reads
           - canaverald-bin::node_enrolment::control::tests::the_local_mesh_plan_is_named_apart_from_hosts
           - canaveral_store::replication::tests::project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
   - capabilities:
