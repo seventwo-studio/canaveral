@@ -231,7 +231,7 @@ impl Command {
             )
             .await?;
         if txt {
-            Ok(json!({ "name": value["hostname"], "type": "TXT", "value": value["txtValue"] }))
+            Ok(json!({ "name": value["txtName"], "type": "TXT", "value": value["txtValue"] }))
         } else {
             Ok(value)
         }

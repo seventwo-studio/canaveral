@@ -244,8 +244,10 @@ pub enum View {
     IngressStatus(crate::IngressStatus),
     HostnameLimits(crate::HostnameLimits),
     HostnameStatus(Box<crate::HostnameStatus>),
+    HostnameVerificationReplay,
     HostnameChallenge {
         status: Box<crate::HostnameStatus>,
+        cooling_down: bool,
         ownership_epoch: crate::Version,
         observed_at: Timestamp,
     },

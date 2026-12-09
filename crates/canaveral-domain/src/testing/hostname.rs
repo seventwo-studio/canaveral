@@ -3,7 +3,7 @@ use super::*;
 pub async fn hostname_conformance(
     store: &impl Store,
     at: Timestamp,
-    checkpoint: impl AsyncFnOnce(Object),
+    checkpoint: impl AsyncFn(Object, bool),
 ) {
     let setup = setup(at, 501);
     let node = NodeActor {
@@ -305,7 +305,7 @@ pub async fn hostname_conformance(
             Mutation::IssueIngressProjection {
                 node,
                 identity_revision: 0,
-                observations: Vec::new(),
+                observations: Default::default(),
             }
         )
         .await,
@@ -495,6 +495,18 @@ pub async fn hostname_conformance(
         matches!(&verified, Applied::HostnameStatus(status) if status.state == HostnameState::Verified)
     );
     assert_eq!(propose(store, exact).await, verified);
+    assert_eq!(
+        send(
+            store,
+            at,
+            owner_a,
+            775,
+            Some(generation),
+            matched(route_a, generation, proof_at - 1, 0)
+        )
+        .await,
+        rejected(ErrorCode::HostnameProofStale)
+    );
     assert_eq!(propose(store, first).await, pending);
     let verify_b = |seq| {
         send(
@@ -615,7 +627,7 @@ pub async fn hostname_conformance(
         proposed(operator, 769, reserve(vec![])).await,
         rejected(ErrorCode::SharedWebListenerInUse)
     );
-    checkpoint(route_a).await;
+    checkpoint(route_a, false).await;
     assert_eq!(
         send(
             store,
@@ -645,9 +657,9 @@ pub async fn hostname_conformance(
         .await,
         rejected(ErrorCode::IngressClaimStale)
     );
-    assert!(
-        matches!(verify_b(759).await, Applied::HostnameStatus(status)
-        if status.verification.unwrap().result == HostnameProofResult::HostnameUnavailable)
+    assert_eq!(
+        verify_b(759).await,
+        rejected(ErrorCode::HostnameVerificationLimited)
     );
     let ack = command(
         at,
@@ -676,10 +688,32 @@ pub async fn hostname_conformance(
         .await,
         rejected(ErrorCode::HostnameProofStale)
     );
+    checkpoint(route_a, true).await;
     assert_eq!(verify_b(762).await, rejected(ErrorCode::HostnameProofStale));
+    let transferred_at = proof_at + 1 + HOSTNAME_PROOF_MAX_AGE + 1;
+    tick_to(store, transferred_at).await;
+    let View::HostnameChallenge {
+        ownership_epoch, ..
+    } = read(
+        store,
+        at,
+        owner_b,
+        QueryKind::Hostname(HostnameQuery::Verification {
+            route: route_b,
+            operation_id: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("expected verification challenge")
+    };
+    assert_eq!(ownership_epoch, 0);
+    assert_eq!(verify_b(774).await, rejected(ErrorCode::HostnameProofStale));
     assert!(
         matches!(send(store, at, owner_b, 767, Some(pending_b.generation),
-        matched(route_b, pending_b.generation, proof_at, generation)).await,
+        matched(route_b, pending_b.generation, transferred_at, 0)).await,
         Applied::HostnameStatus(status) if status.state == HostnameState::Verified)
     );
 

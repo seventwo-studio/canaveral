@@ -1,11 +1,12 @@
 use super::*;
 use hickory_resolver::{lookup::Lookup, proto::rr::RData, TokioResolver};
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{collections::BTreeSet, future::Future, pin::Pin, time::Duration};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_TXT_RECORDS: usize = 32;
 const MAX_TXT_BYTES: usize = 4096;
 const LOOKUP_SLOTS: usize = 8;
+const PROJECT_LOOKUP_SLOTS: usize = 2;
 
 pub type TxtLookup<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<Vec<u8>>, HostnameProofResult>> + Send + 'a>>;
@@ -75,7 +76,7 @@ fn exact_txt(answers: &Lookup) -> Result<Vec<Vec<u8>>, HostnameProofResult> {
 pub(super) struct Verifier {
     node_id: Uuid,
     resolver: Arc<dyn HostnameTxtResolver>,
-    slots: Semaphore,
+    in_flight: Mutex<BTreeSet<Object>>,
 }
 
 impl Verifier {
@@ -83,8 +84,45 @@ impl Verifier {
         Self {
             node_id,
             resolver,
-            slots: Semaphore::new(LOOKUP_SLOTS),
+            in_flight: Mutex::default(),
         }
+    }
+
+    fn admit(&self, route: Object) -> Result<LookupSlot<'_>, ErrorCode> {
+        let project = route
+            .collection
+            .project()
+            .ok_or(ErrorCode::InvalidRequest)?;
+        let mut routes = self.in_flight.lock().expect("hostname lookup admission");
+        if routes.len() >= LOOKUP_SLOTS
+            || routes
+                .iter()
+                .filter(|other| other.collection.project() == Some(project))
+                .count()
+                >= PROJECT_LOOKUP_SLOTS
+            || !routes.insert(route)
+        {
+            return Err(ErrorCode::HostnameVerificationLimited);
+        }
+        Ok(LookupSlot {
+            verifier: self,
+            route,
+        })
+    }
+}
+
+struct LookupSlot<'a> {
+    verifier: &'a Verifier,
+    route: Object,
+}
+
+impl Drop for LookupSlot<'_> {
+    fn drop(&mut self) {
+        self.verifier
+            .in_flight
+            .lock()
+            .expect("hostname lookup admission")
+            .remove(&self.route);
     }
 }
 
@@ -114,11 +152,15 @@ pub(super) async fn verification<S: Store>(
     actor: Actor,
     route: Object,
     version: Option<Version>,
+    operation_id: Uuid,
 ) -> ApiResult<(Option<HostnameVerification>, Version)> {
     let claim = match state
         .read(
             actor,
-            QueryKind::Hostname(HostnameQuery::Verification { route }),
+            QueryKind::Hostname(HostnameQuery::Verification {
+                route,
+                operation_id: Some(operation_id),
+            }),
         )
         .await
     {
@@ -126,8 +168,12 @@ pub(super) async fn verification<S: Store>(
         Err(error) if error.0 == ErrorCode::NotFound => return Ok((None, 0)),
         Err(error) => return Err(error),
     };
+    if matches!(claim.value, View::HostnameVerificationReplay) {
+        return Ok((None, 0));
+    }
     let View::HostnameChallenge {
         status: claim,
+        cooling_down,
         ownership_epoch,
         observed_at,
     } = claim.value
@@ -142,11 +188,11 @@ pub(super) async fn verification<S: Store>(
     {
         return Ok((None, 0));
     }
+    if cooling_down {
+        return Err(ErrorCode::HostnameVerificationLimited.into());
+    }
     let verifier = &state.hostname_verifier;
-    let _slot = verifier
-        .slots
-        .try_acquire()
-        .map_err(|_| ErrorCode::RateLimited)?;
+    let _slot = verifier.admit(route)?;
     let View::Resource(Resource::Node(local)) = state
         .read(
             Actor::Internal,
@@ -164,7 +210,7 @@ pub(super) async fn verification<S: Store>(
     }
     let result = inspect_txt(
         verifier.resolver.as_ref(),
-        &format!("{}.", claim.hostname),
+        &format!("{}.", claim.txt_name),
         claim.txt_value.as_bytes(),
     )
     .await;
@@ -190,7 +236,7 @@ mod tests {
 
     impl HostnameTxtResolver for Fake {
         fn lookup<'a>(&'a self, name: &'a str) -> TxtLookup<'a> {
-            assert_eq!(name, "app.example.com.");
+            assert_eq!(name, "_canaveral.app.example.com.");
             Box::pin(std::future::ready(self.0.clone()))
         }
     }
@@ -204,6 +250,42 @@ mod tests {
     }
 
     #[test]
+    fn txt_admission_limits_routes_projects_and_total_lookups() {
+        let verifier = Verifier::new(Uuid::nil(), Arc::new(Stalled));
+        let route = |project, id| Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::nil(),
+                    project_id: Uuid::from_u128(project),
+                },
+                resource_kind: PermanentKind::Route,
+            },
+            id: Uuid::from_u128(id),
+        };
+        let first = verifier.admit(route(1, 1)).unwrap();
+        assert_eq!(
+            verifier.admit(route(1, 1)).err(),
+            Some(ErrorCode::HostnameVerificationLimited)
+        );
+        let second = verifier.admit(route(1, 2)).unwrap();
+        assert_eq!(
+            verifier.admit(route(1, 3)).err(),
+            Some(ErrorCode::HostnameVerificationLimited)
+        );
+        let other: Vec<_> = (2..=7)
+            .map(|p| verifier.admit(route(p, 1)).unwrap())
+            .collect();
+        assert_eq!(
+            verifier.admit(route(8, 1)).err(),
+            Some(ErrorCode::HostnameVerificationLimited)
+        );
+        drop(first);
+        assert!(verifier.admit(route(8, 1)).is_ok());
+        drop((second, other));
+        assert!(verifier.admit(route(1, 1)).is_ok());
+    }
+
+    #[test]
     fn txt_adapter_concatenates_exact_owner_strings_and_refuses_aliases() {
         use hickory_resolver::proto::{
             op::Query,
@@ -213,7 +295,7 @@ mod tests {
             },
         };
 
-        let owner = Name::from_ascii("app.example.com.").unwrap();
+        let owner = Name::from_ascii("_canaveral.app.example.com.").unwrap();
         let other = Name::from_ascii("other.example.com.").unwrap();
         let query = || Query::query(owner.clone(), RecordType::TXT);
         let txt = |name| {
@@ -255,12 +337,12 @@ mod tests {
             (Err(InvalidAnswer), InvalidAnswer),
         ] {
             assert_eq!(
-                inspect_txt(&Fake(answers), "app.example.com.", b"expected").await,
+                inspect_txt(&Fake(answers), "_canaveral.app.example.com.", b"expected").await,
                 result
             );
         }
         assert_eq!(
-            inspect_txt(&Stalled, "app.example.com.", b"expected").await,
+            inspect_txt(&Stalled, "_canaveral.app.example.com.", b"expected").await,
             LookupTimedOut
         );
     }

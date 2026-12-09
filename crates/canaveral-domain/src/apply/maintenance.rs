@@ -23,6 +23,10 @@ pub(super) fn quota(budget: ReceiptBudget) -> Option<u16> {
     rename_all_fields = "camelCase"
 )]
 pub enum PruneTarget {
+    HostnameEpoch {
+        hostname: String,
+        generation: Version,
+    },
     Receipt {
         key: ReceiptKey,
         budget: ReceiptBudget,
@@ -59,6 +63,15 @@ pub(super) fn count(reader: &impl Reader, budget: ReceiptBudget) -> StorageResul
 
 fn prune(tx: &mut impl Transaction, target: PruneTarget) -> StorageResult<()> {
     match target {
+        PruneTarget::HostnameEpoch {
+            hostname,
+            generation,
+        } => {
+            let key = RecordKey::HostnameEpoch(hostname);
+            if tx.get(&key)? == Some(Record::ExecutionRevision(generation)) {
+                tx.put(key, Record::Pruned)?;
+            }
+        }
         PruneTarget::Receipt { key, budget } => {
             if quota(budget).is_some() {
                 let previous = count(tx, budget)?
@@ -100,8 +113,9 @@ fn prune(tx: &mut impl Transaction, target: PruneTarget) -> StorageResult<()> {
 
 pub(super) fn advance(tx: &mut impl Transaction, timestamp: Timestamp) -> StorageResult<Timestamp> {
     let at = timestamp;
-    advance_queue(tx, at, false, RECEIPT_REPLAY_WINDOW)?;
-    advance_queue(tx, at, true, SCHEDULER_RECEIPT_WINDOW)?;
+    advance_queue(tx, at, Queue::Ordinary, RECEIPT_REPLAY_WINDOW)?;
+    advance_queue(tx, at, Queue::Scheduler, SCHEDULER_RECEIPT_WINDOW)?;
+    advance_queue(tx, at, Queue::HostnameEpoch, HOSTNAME_PROOF_MAX_AGE + 1)?;
     Ok(at)
 }
 
@@ -113,43 +127,58 @@ fn queue_state(reader: &impl Reader, key: &RecordKey) -> StorageResult<Maintenan
     }
 }
 
-fn queue_key(scheduler: bool, position: u64) -> RecordKey {
-    if scheduler {
-        RecordKey::SchedulerPruneQueue(position)
-    } else {
-        RecordKey::PruneQueue(position)
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Queue {
+    Ordinary,
+    Scheduler,
+    HostnameEpoch,
 }
 
-fn queue_state_key(scheduler: bool) -> RecordKey {
-    if scheduler {
-        RecordKey::SchedulerMaintenance
-    } else {
-        RecordKey::Maintenance
+impl Queue {
+    fn key(self, position: u64) -> RecordKey {
+        match self {
+            Self::Ordinary => RecordKey::PruneQueue(position),
+            Self::Scheduler => RecordKey::SchedulerPruneQueue(position),
+            Self::HostnameEpoch => RecordKey::HostnameEpochPruneQueue(position),
+        }
+    }
+
+    fn state_key(self) -> RecordKey {
+        match self {
+            Self::Ordinary => RecordKey::Maintenance,
+            Self::Scheduler => RecordKey::SchedulerMaintenance,
+            Self::HostnameEpoch => RecordKey::HostnameEpochMaintenance,
+        }
     }
 }
 
 fn advance_queue(
     tx: &mut impl Transaction,
     at: Timestamp,
-    scheduler: bool,
+    queue: Queue,
     window: Timestamp,
 ) -> StorageResult<()> {
-    let state_key = queue_state_key(scheduler);
+    let state_key = queue.state_key();
     let mut state = queue_state(tx, &state_key)?;
     let previous = state.clone();
-    if !scheduler {
+    if queue == Queue::Ordinary {
         state.at = at;
     }
     for _ in 0..PRUNE_LIMIT {
         if state.head == state.tail {
             break;
         }
-        let key = queue_key(scheduler, state.head);
+        let key = queue.key(state.head);
         let Some(Record::PruneEntry { at: issued, target }) = tx.get(&key)? else {
             return Err(StoreError::Corrupt);
         };
-        if issuer_deadline(issued, window).is_none_or(|deadline| at < deadline) {
+        // Epochs compare only committed timestamps. The proof window is inclusive.
+        let deadline = if queue == Queue::HostnameEpoch {
+            issued.checked_add(window)
+        } else {
+            issuer_deadline(issued, window)
+        };
+        if deadline.is_none_or(|deadline| at < deadline) {
             break;
         }
         prune(tx, target)?;
@@ -168,15 +197,19 @@ pub(super) fn schedule(
     at: Timestamp,
 ) -> StorageResult<()> {
     for target in targets {
-        let scheduler = matches!(&target, PruneTarget::Receipt { budget, .. }
-            if !matches!(budget, ReceiptBudget::Ordinary(_)));
-        let state_key = queue_state_key(scheduler);
+        let queue = match &target {
+            PruneTarget::HostnameEpoch { .. } => Queue::HostnameEpoch,
+            PruneTarget::Receipt { budget, .. }
+                if !matches!(budget, ReceiptBudget::Ordinary(_)) =>
+            {
+                Queue::Scheduler
+            }
+            _ => Queue::Ordinary,
+        };
+        let state_key = queue.state_key();
         let mut state = queue_state(tx, &state_key)?;
         let next = state.tail.checked_add(1).ok_or(StoreError::Corrupt)?;
-        tx.put(
-            queue_key(scheduler, state.tail),
-            Record::PruneEntry { at, target },
-        )?;
+        tx.put(queue.key(state.tail), Record::PruneEntry { at, target })?;
         state.tail = next;
         tx.put(state_key, Record::Maintenance(state))?;
     }

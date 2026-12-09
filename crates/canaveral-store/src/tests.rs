@@ -3609,7 +3609,20 @@ async fn hostname_records_survive_snapshot_install() {
     )
     .await
     .unwrap();
-    canaveral_domain::testing::hostname_conformance(&source, AT, async |route| {
+    canaveral_domain::testing::hostname_conformance(&source, AT, async |route, released| {
+        if released {
+            assert_snapshot_restores(
+                &source,
+                [
+                    RecordKey::HostnameClaim(route),
+                    RecordKey::HostnameEpoch("app.example.com".into()),
+                    RecordKey::HostnameEpochMaintenance,
+                    RecordKey::HostnameEpochPruneQueue(0),
+                ],
+            )
+            .await;
+            return;
+        }
         let project = route.collection.project().unwrap();
         assert_snapshot_restores(
             &source,

@@ -653,7 +653,7 @@ async fn dispatch<S: Store + 'static>(
         let route = Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?;
         let actor = credentials.actor;
         let (verification, ownership_epoch) =
-            hostname::verification(&state, actor, route, if_match).await?;
+            hostname::verification(&state, actor, route, if_match, id).await?;
         (
             actor,
             Mutation::VerifyHostname {

@@ -160,8 +160,9 @@ slice.
 
 Create a public route with the `https` listener and the named TCP port of a
 service in the same project. Canaveral uses the lower-case IDNA name, without
-the trailing dot. IP literals, single labels, wildcards, and names in the
-internal `.cnv` zone are refused.
+the trailing dot. IP literals, single labels, wildcards, and names in reserved
+DNS zones are refused, including the installation’s internal `.cnv` zone.
+The canonical name is limited to 242 bytes to leave room for the proof prefix.
 
 From the operator client, reserve the shared web ports on each advertised
 ingress node. The exact addresses must already appear on the node's ingress
@@ -186,7 +187,9 @@ additional serving nodes. Every named node needs a shared port 443 reservation.
 "${publisher[@]}" ingress project "${scope[@]}" hostname txt "$ROUTE_ID"
 ~~~
 
-Publish the returned TXT record at the exact name shown. The value is public
+Publish the returned TXT record at `_canaveral.<hostname>`. For example,
+use `_canaveral.app.example.com` for `app.example.com`. This leaves
+the service name available for a CNAME. The value is public
 proof data specific to this installation, project, hostname and claim
 generation. A pending claim consumes project capacity. Other projects may
 claim the same name until proof succeeds. Verify with the claim generation
@@ -204,11 +207,21 @@ claim_generation=$(
 
 The response records the result, observation time and verifier. A mismatched
 value reports `token_missing`. Lookup failure, timeout, invalid answer and
-answer limit exhaustion each have their own result. Publish the TXT record
-directly at the claimed name. Use a fresh operation ID for a fresh observation.
-A replay returns the original committed result. The first matching proof
+answer limit exhaustion each have their own result. A CNAME at the proof
+record is refused. Canaveral trusts the control node’s recursive resolver
+and performs no DNSSEC validation. A recursive cache can retain a removed
+record until its TTL expires.
+
+A project with publication permission can make control look up a public name
+of its choosing. Each lookup is bounded to three seconds, 32 records and 4,096
+TXT bytes. A control node admits one lookup per route, two per project and
+eight in total. After a nonmatching result commits, the claim waits five
+seconds before another lookup. Exceeding these limits reports `hostname_verification_limited`.
+Use a fresh operation ID for a new observation. A replay returns the
+original committed result without another lookup. The first matching proof
 wins. A competing claim reports `hostname_unavailable` without identifying
-the holder.
+the holder. A verified name whose later proof fails stays held until the
+claim is withdrawn. There is currently no forfeit or operator force-release.
 
 The operator can adjust the defaults with `set-hostname-limits`. A project's
 16 hostname slots share its TCP route budget. A withdrawing claim keeps its

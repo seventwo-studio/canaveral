@@ -956,7 +956,12 @@ impl PermanentSpec {
             PermanentConfig::Route(route) => {
                 let listener = match &route.listener {
                     RouteListener::Https { hostname } => {
-                        crate::canonical_hostname(hostname).is_ok()
+                        match crate::canonical_hostname(hostname) {
+                            Err(ErrorCode::HostnameReserved) => {
+                                return Err(ErrorCode::HostnameReserved)
+                            }
+                            result => result.is_ok(),
+                        }
                     }
                     RouteListener::Tcp { port } => *port != 0,
                 };

@@ -134,6 +134,7 @@ fn status(reader: &impl Reader, claim: &HostnameClaim) -> Decision<Box<HostnameS
         generation: claim.generation,
         state: claim.state,
         verification: claim.verification,
+        txt_name: format!("{HOSTNAME_PROOF_PREFIX}{}", claim.hostname),
         txt_value: hostname_proof_token(
             installation.id,
             ingress::route_project(claim.route)?,
@@ -192,7 +193,7 @@ pub(super) fn read(
             );
             Ok(View::SharedWebListeners(listeners))
         }
-        HostnameQuery::Status { route } | HostnameQuery::Verification { route } => {
+        HostnameQuery::Status { route } | HostnameQuery::Verification { route, .. } => {
             ingress::route_project(route)?;
             if matches!(query, HostnameQuery::Verification { .. }) {
                 if !matches!(identity, Identity::Internal) {
@@ -206,13 +207,34 @@ pub(super) fn read(
                     Target::Object(route),
                 )?;
             }
+            if let (
+                HostnameQuery::Verification {
+                    operation_id: Some(operation_id),
+                    ..
+                },
+                Identity::Person { account, .. },
+            ) = (query, identity)
+            {
+                let access = ingress::route_access(route, VERIFY_HOSTNAME)?;
+                let key = ReceiptKey {
+                    principal: ReceiptPrincipal::Account(account),
+                    method: VERIFY_HOSTNAME.method.to_owned(),
+                    path: access.path,
+                    operation_id,
+                };
+                if reader.get(&RecordKey::Receipt(key))?.is_some() {
+                    return Ok(View::HostnameVerificationReplay);
+                }
+            }
             permanent::row(reader, route)?;
             let claim = claim(reader, route)?.ok_or(ErrorCode::NotFound)?;
             let status = status(reader, &claim)?;
             if matches!(query, HostnameQuery::Verification { .. }) {
+                let observed_at = maintenance::clock(reader)?.at;
                 Ok(View::HostnameChallenge {
                     status,
-                    observed_at: maintenance::clock(reader)?.at,
+                    observed_at,
+                    cooling_down: failed_proof_cooling_down(&claim, observed_at),
                     ownership_epoch: count(reader, &RecordKey::HostnameEpoch(claim.hostname))?,
                 })
             } else {
@@ -435,6 +457,7 @@ fn create(
         verification: None,
         proof_revision: 0,
         ordered_proof_revision: 0,
+        last_failed_proof_at: None,
         order_attempt: None,
     };
     plan.outcome = Applied::HostnameStatus(status(reader, &claim)?);
@@ -449,6 +472,12 @@ fn create(
     );
     save(&mut plan, claim);
     Ok(plan)
+}
+
+fn failed_proof_cooling_down(claim: &HostnameClaim, at: Timestamp) -> bool {
+    claim
+        .last_failed_proof_at
+        .is_some_and(|previous| at.saturating_sub(previous) < HOSTNAME_FAILED_PROOF_INTERVAL)
 }
 
 fn verify(
@@ -493,6 +522,12 @@ fn verify(
             );
             claim.state = HostnameState::Verified;
         }
+    }
+    if proof.result != HostnameProofResult::Matched {
+        if failed_proof_cooling_down(claim, at) {
+            return Err(ErrorCode::HostnameVerificationLimited.into());
+        }
+        claim.last_failed_proof_at = Some(at);
     }
     claim.proof_revision = claim
         .proof_revision
@@ -906,6 +941,7 @@ mod tests {
                     verification: None,
                     proof_revision: 0,
                     ordered_proof_revision: 0,
+                    last_failed_proof_at: None,
                     order_attempt: None,
                 })),
             ),
@@ -1011,6 +1047,7 @@ mod tests {
             verification: None,
             proof_revision: 0,
             ordered_proof_revision: 0,
+            last_failed_proof_at: None,
             order_attempt: None,
         };
         let mut tx = MemoryTransaction::default();
@@ -1057,6 +1094,90 @@ mod tests {
         )
         .is_ok());
         assert_eq!(claim.state, HostnameState::Active);
+    }
+
+    #[test]
+    fn hostname_proof_requires_an_active_control_verifier() {
+        let project = ProjectScope {
+            organisation_id: Uuid::from_u128(1),
+            project_id: Uuid::from_u128(2),
+        };
+        let route = obj(
+            Collection::Permanent {
+                project,
+                resource_kind: PermanentKind::Route,
+            },
+            Uuid::from_u128(3),
+        );
+        let verifier = NodeActor {
+            node_id: Uuid::from_u128(4),
+            incarnation: 1,
+        };
+        let mut tx = MemoryTransaction::default();
+        for (control, state) in [(false, NodeState::Active), (true, NodeState::Joining)] {
+            let mut node = super::super::cluster_tests::node(verifier, control);
+            node.cluster.state = state;
+            tx.put(
+                RecordKey::Subject(Subject::Object(obj(Collection::Nodes, node.id))),
+                Record::Resource(Resource::Node(node)),
+            )
+            .unwrap();
+            let mut claim = HostnameClaim {
+                route,
+                route_generation: 1,
+                hostname: "app.example.com".into(),
+                generation: 7,
+                nodes: Vec::new(),
+                state: HostnameState::Pending,
+                verification: None,
+                last_failed_proof_at: None,
+                proof_revision: 0,
+                ordered_proof_revision: 0,
+                order_attempt: None,
+            };
+            let proof = HostnameVerification {
+                generation: 7,
+                observed_at: 10,
+                verifier,
+                result: HostnameProofResult::Matched,
+            };
+            assert!(matches!(
+                verify(
+                    &tx,
+                    10,
+                    Some(7),
+                    &mut claim,
+                    Some(proof),
+                    0,
+                    &mut Plan::new(Applied::Empty)
+                ),
+                Err(Failure::Rejected(ErrorCode::HostnameProofStale))
+            ));
+        }
+    }
+
+    #[test]
+    fn pruning_a_release_preserves_a_newer_hostname_epoch() {
+        let mut tx = MemoryTransaction::default();
+        let name = "app.example.com";
+        let key = RecordKey::HostnameEpoch(name.into());
+        for (at, generation) in [(10, 7), (15, 8)] {
+            tx.put(key.clone(), Record::ExecutionRevision(generation))
+                .unwrap();
+            maintenance::schedule(
+                &mut tx,
+                vec![PruneTarget::HostnameEpoch {
+                    hostname: name.into(),
+                    generation,
+                }],
+                at,
+            )
+            .unwrap();
+        }
+        maintenance::advance(&mut tx, 15 + HOSTNAME_PROOF_MAX_AGE).unwrap();
+        assert_eq!(tx.get(&key).unwrap(), Some(Record::ExecutionRevision(8)));
+        maintenance::advance(&mut tx, 16 + HOSTNAME_PROOF_MAX_AGE).unwrap();
+        assert_eq!(tx.get(&key).unwrap(), None);
     }
 
     #[test]

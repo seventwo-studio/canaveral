@@ -38,6 +38,8 @@ pub enum RecordKey {
     HostnameClaim(Object),
     HostnameOwner(String),
     HostnameEpoch(String),
+    HostnameEpochMaintenance,
+    HostnameEpochPruneQueue(u64),
     ProjectHostnames(ProjectScope),
     NodeHostnames(NodeActor),
     HostnameOrders(Option<ProjectScope>),
@@ -1138,7 +1140,11 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         Some(Outcome::V1(applied)) => Plan::new(applied),
         None => match prepare(tx, identity, command) {
             Ok(plan) => plan,
-            Err(error @ Failure::Rejected(ErrorCode::RateLimited)) => return Err(error),
+            Err(
+                error @ Failure::Rejected(
+                    ErrorCode::RateLimited | ErrorCode::HostnameVerificationLimited,
+                ),
+            ) => return Err(error),
             Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
             Err(error) => return Err(error),
         },
@@ -1153,6 +1159,12 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     let mut prune_targets = Vec::new();
     for (key, row) in plan.writes {
         match (&key, &row) {
+            (RecordKey::HostnameEpoch(hostname), Record::ExecutionRevision(generation)) => {
+                prune_targets.push(PruneTarget::HostnameEpoch {
+                    hostname: hostname.clone(),
+                    generation: *generation,
+                });
+            }
             (
                 RecordKey::Setup(verifier),
                 Record::Setup(SetupRecord {

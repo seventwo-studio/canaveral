@@ -13,6 +13,7 @@ coverage:
         tests:
           - canaverald::api::hostname::tests::txt_verification_requires_exact_match_and_bounds_dns_answers_and_time
           - canaverald::api::hostname::tests::txt_adapter_concatenates_exact_owner_strings_and_refuses_aliases
+          - canaverald::api::hostname::tests::txt_admission_limits_routes_projects_and_total_lookups
           - http::hostname_cases::hostname_claim_verifies_replays_hides_and_withdraws_via_http
   - capabilities:
       - feature:hostname-claims-and-certification-budgets
@@ -32,6 +33,8 @@ coverage:
       - state:HostnameState.active
       - state:HostnameState.withdrawing
       - state:HostnameState.released
+      - error:hostname_reserved
+      - error:hostname_verification_limited
       - error:hostname_invalid
       - error:hostname_already_claimed
       - error:hostname_unavailable
@@ -49,6 +52,8 @@ coverage:
           - canaveral_domain::testing::tests::memory_store_hostnames_conform
           - canaveral_domain::apply::hostname::tests::hostname_fence_releases_only_the_exact_incarnation_after_its_deadline
           - canaveral_domain::apply::hostname::tests::hostname_order_window_expires_at_exactly_one_day
+          - canaveral_domain::apply::hostname::tests::hostname_proof_requires_an_active_control_verifier
+          - canaveral_domain::apply::hostname::tests::pruning_a_release_preserves_a_newer_hostname_epoch
           - canaveral_domain::apply::hostname::tests::hostname_becomes_active_after_every_selected_node_acknowledges
           - canaveral_store::tests::hostname_records_survive_snapshot_install
   - capabilities:

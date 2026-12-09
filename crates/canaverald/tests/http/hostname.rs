@@ -1,10 +1,14 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct TxtFixture(Mutex<HashMap<String, Vec<Vec<u8>>>>);
+pub(super) struct TxtFixture(
+    Mutex<HashMap<String, Vec<Vec<u8>>>>,
+    std::sync::atomic::AtomicUsize,
+);
 
 impl canaverald::HostnameTxtResolver for TxtFixture {
     fn lookup<'a>(&'a self, name: &'a str) -> canaverald::TxtLookup<'a> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let records = self
             .0
             .lock()
@@ -137,11 +141,13 @@ async fn hostname_claim_verifies_replays_hides_and_withdraws_via_http() {
         .await;
     mismatch.assert_status(200);
     assert_eq!(mismatch.json()["verification"]["result"], "token_missing");
-    let name = format!("{}.", status["hostname"].as_str().unwrap());
+    assert_eq!(status["txtName"], "_canaveral.app-995.example.com");
+    let name = format!("{}.", status["txtName"].as_str().unwrap());
     txt.0.lock().unwrap().insert(
         name,
         vec![status["txtValue"].as_str().unwrap().as_bytes().to_vec()],
     );
+    let requests = txt.1.load(std::sync::atomic::Ordering::Relaxed);
     let replay = server
         .send_id(
             Method::POST,
@@ -153,6 +159,16 @@ async fn hostname_claim_verifies_replays_hides_and_withdraws_via_http() {
         )
         .await;
     assert_eq!(replay.bytes, mismatch.bytes);
+    assert_eq!(txt.1.load(std::sync::atomic::Ordering::Relaxed), requests);
+    server
+        .send(Method::POST, &verify_path, owner, None, Some(generation))
+        .await
+        .code(ErrorCode::HostnameVerificationLimited);
+    assert_eq!(txt.1.load(std::sync::atomic::Ordering::Relaxed), requests);
+    let at = mismatch.json()["verification"]["observedAt"]
+        .as_u64()
+        .unwrap();
+    canaveral_domain::testing::tick_to(f.s.as_ref(), at + HOSTNAME_FAILED_PROOF_INTERVAL).await;
     let verified = server
         .send(Method::POST, &verify_path, owner, None, Some(generation))
         .await;

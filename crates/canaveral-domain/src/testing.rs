@@ -2943,7 +2943,7 @@ mod tests {
         block_on(hostname_conformance(
             &MemoryStore::default(),
             10,
-            async |_| {},
+            async |_, _| {},
         ));
     }
 

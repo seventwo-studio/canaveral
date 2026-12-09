@@ -1927,7 +1927,7 @@ paths:
     post:
       operationId: verifyHostname
       x-domain-binding: "Mutation::VerifyHostname"
-      summary: Check the absolute TXT record and commit the verification result
+      summary: Verify the TXT record at _canaveral.<hostname> and commit the result
       x-authorization:
         - action: publish_ingress
           actors: [project_owner, member]
@@ -4379,7 +4379,7 @@ components:
                   status:
                     const: 400
                   code:
-                    enum: [hostname_invalid, ingress_invalid, ingress_refresh_rate_too_low, ingress_wildcard_address, ingress_loopback_address, ingress_mesh_address, ingress_project_address, ingress_address_denied, invalid_request, volume_size_invalid]
+                    enum: [hostname_reserved, hostname_invalid, ingress_invalid, ingress_refresh_rate_too_low, ingress_wildcard_address, ingress_loopback_address, ingress_mesh_address, ingress_project_address, ingress_address_denied, invalid_request, volume_size_invalid]
     Problem401:
       description: Authentication required or credentials invalid
       content:
@@ -4550,7 +4550,7 @@ components:
                   status:
                     const: 429
                   code:
-                    enum: [receipt_quota_exceeded, rate_limited]
+                    enum: [receipt_quota_exceeded, rate_limited, hostname_verification_limited]
       headers:
         Retry-After:
           schema:
@@ -4764,7 +4764,7 @@ components:
               required: [ kind, hostname ]
               properties:
                 kind: { const: https }
-                hostname: { type: string, minLength: 3, maxLength: 1024, description: An exact DNS name. Input is limited to 1024 UTF-8 bytes and the canonical IDNA name to 253 bytes. }
+                hostname: { type: string, minLength: 3, maxLength: 1024, description: An exact DNS name. Input is limited to 1024 UTF-8 bytes and the canonical IDNA name to 242 bytes. }
             - type: object
               required: [ kind, port ]
               properties:
@@ -5130,16 +5130,17 @@ components:
     HostnameStatus:
       type: object
       additionalProperties: false
-      required: [routeId, hostname, generation, state, verification, txtValue, nodes, readyNodes]
+      required: [routeId, hostname, generation, state, verification, txtName, txtValue, nodes, readyNodes]
       properties:
         routeId: {$ref: '#/components/schemas/Id'}
-        hostname: {type: string, maxLength: 253, description: Canonical absolute DNS name without the trailing dot.}
+        hostname: {type: string, maxLength: 242, description: Canonical absolute DNS name without the trailing dot.}
         generation: {$ref: '#/components/schemas/Version'}
         state: {$ref: '#/components/schemas/HostnameState'}
         verification:
           anyOf:
             - {$ref: '#/components/schemas/HostnameVerification'}
             - {type: 'null'}
+        txtName: {type: string, maxLength: 253, description: Absolute TXT record owner with the _canaveral prefix and without the trailing dot.}
         txtValue: {type: string, pattern: '^canaveral-v1=[A-Za-z0-9_-]{43}$'}
         nodes: {type: array, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
         readyNodes: {type: array, maxItems: 64, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
@@ -5993,6 +5994,8 @@ components:
     ErrorCode:
       type: string
       enum:
+        - hostname_reserved
+        - hostname_verification_limited
         - hostname_invalid
         - hostname_already_claimed
         - hostname_unavailable

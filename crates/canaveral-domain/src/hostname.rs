@@ -4,6 +4,22 @@ use std::net::IpAddr;
 use uuid::Uuid;
 
 pub const HOSTNAME_PROOF_MAX_AGE: u64 = 30;
+pub const HOSTNAME_FAILED_PROOF_INTERVAL: u64 = 5;
+pub const HOSTNAME_PROOF_PREFIX: &str = "_canaveral.";
+pub const MAX_INGRESS_HOSTNAME_BYTES: usize = 253 - HOSTNAME_PROOF_PREFIX.len();
+const RESERVED_ZONES: &[&str] = &[
+    "cnv",
+    "localhost",
+    "invalid",
+    "local",
+    "internal",
+    "home.arpa",
+    "onion",
+    "test",
+    "example",
+    "in-addr.arpa",
+    "ip6.arpa",
+];
 pub const MAX_HOSTNAME_ORDERS_PER_DAY: u16 = 1024;
 
 /// DNS uses absolute names. The project resolver owns the entire .cnv zone.
@@ -22,10 +38,17 @@ pub fn canonical_hostname(name: &str) -> Result<String, ErrorCode> {
         )
         .map_err(|_| invalid)?;
     let name = ascii.strip_suffix('.').unwrap_or(&ascii);
-    if name.len() > 253
+    if RESERVED_ZONES.iter().any(|zone| {
+        name == *zone
+            || name
+                .strip_suffix(zone)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }) {
+        return Err(ErrorCode::HostnameReserved);
+    }
+    if name.len() > MAX_INGRESS_HOSTNAME_BYTES
         || !name.contains('.')
         || name.parse::<IpAddr>().is_ok()
-        || name.ends_with(".cnv")
         || ipv4_number_name(name)
         || name.split('.').any(|label| {
             label.is_empty()
@@ -148,6 +171,8 @@ pub struct HostnameClaim {
     pub verification: Option<HostnameVerification>,
     // Each new order consumes one fresh verification. The order ID pins the
     // external intent until reconciliation resolves its outcome.
+    #[serde(default)]
+    pub last_failed_proof_at: Option<Timestamp>,
     pub proof_revision: Version,
     pub ordered_proof_revision: Version,
     pub order_attempt: Option<Uuid>,
@@ -161,6 +186,7 @@ pub struct HostnameStatus {
     pub generation: Version,
     pub state: HostnameState,
     pub verification: Option<HostnameVerification>,
+    pub txt_name: String,
     pub txt_value: String,
     pub nodes: Vec<Uuid>,
     pub ready_nodes: Vec<Uuid>,
@@ -183,6 +209,7 @@ pub enum HostnameQuery {
     /// Control-side preflight for an authorized DNS lookup.
     Verification {
         route: Object,
+        operation_id: Option<Uuid>,
     },
 }
 
@@ -194,9 +221,9 @@ mod tests {
     fn canonical_hostname_accepts_exact_names_and_refuses_non_dns_inputs() {
         for (input, expected) in [
             ("APP.Example.COM.", "app.example.com"),
-            ("bücher.example", "xn--bcher-kva.example"),
-            ("bücher。example。", "xn--bcher-kva.example"),
-            ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+            ("bücher.example.com", "xn--bcher-kva.example.com"),
+            ("bücher。example。com。", "xn--bcher-kva.example.com"),
+            ("xn--bcher-kva.example.com", "xn--bcher-kva.example.com"),
             ("example.com", "example.com"),
         ] {
             assert_eq!(canonical_hostname(input).unwrap(), expected);
@@ -204,7 +231,7 @@ mod tests {
         for input in [
             "",
             ".",
-            "example",
+            "single",
             "example.com..",
             "127.0.0.1",
             "0x7f.0x1",
@@ -212,8 +239,6 @@ mod tests {
             "[2001:db8::1]",
             "*.example.com",
             "a..com",
-            "a.cnv",
-            "a.b.CNV.",
             "a_b.example",
             "-a.example",
             "a-.example",
@@ -229,14 +254,36 @@ mod tests {
                 "{input}"
             );
         }
+        for name in [
+            "localhost",
+            "a.localhost",
+            "a.invalid",
+            "a.local",
+            "a.internal",
+            "home.arpa",
+            "a.home.arpa",
+            "a.onion",
+            "a.test",
+            "a.example",
+            "example",
+            "1.in-addr.arpa",
+            "1.ip6.arpa",
+            "a.cnv",
+            "a.b.CNV.",
+        ] {
+            assert_eq!(canonical_hostname(name), Err(ErrorCode::HostnameReserved));
+        }
         let max = [
             "x".repeat(63),
             "x".repeat(63),
             "x".repeat(63),
-            "x".repeat(61),
+            "x".repeat(50),
         ]
         .join(".");
-        assert_eq!(canonical_hostname(&max).unwrap().len(), 253);
+        assert_eq!(
+            canonical_hostname(&max).unwrap().len(),
+            MAX_INGRESS_HOSTNAME_BYTES
+        );
         assert!(canonical_hostname(&format!("{max}x")).is_err());
         assert!(canonical_hostname(&format!("{}.example", "x".repeat(64))).is_err());
     }

@@ -90,7 +90,7 @@ fn fixture_issuer() -> ControlCaIssuer {
     }
 }
 
-fn node(actor: NodeActor, control: bool) -> Node {
+pub(super) fn node(actor: NodeActor, control: bool) -> Node {
     Node {
         id: actor.node_id,
         name: "Fixture node".into(),

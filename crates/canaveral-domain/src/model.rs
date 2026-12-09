@@ -1129,6 +1129,8 @@ errors! {
     IngressNodeUnavailable => ("ingress_node_unavailable", 409, "Ingress node is unavailable"),
     IngressWithdrawalPending => ("ingress_withdrawal_pending", 409, "Listener withdrawal has not been proved"),
     HostnameInvalid => ("hostname_invalid", 400, "Invalid ingress hostname or web listener configuration"),
+    HostnameReserved => ("hostname_reserved", 400, "The hostname belongs to a reserved DNS zone"),
+    HostnameVerificationLimited => ("hostname_verification_limited", 429, "Hostname verification is temporarily rate limited"),
     HostnameAlreadyClaimed => ("hostname_already_claimed", 409, "The route or project already has a claim for this hostname"),
     HostnameUnavailable => ("hostname_unavailable", 409, "The hostname is unavailable"),
     HostnameProofStale => ("hostname_proof_stale", 409, "Fresh DNS proof for this hostname generation is required"),

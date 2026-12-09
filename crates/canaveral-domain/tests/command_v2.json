@@ -253,6 +253,8 @@
     {"version":"1","outcome":{"kind":"rejected","value":"ingress_node_unavailable"}},
     {"version":"1","outcome":{"kind":"rejected","value":"ingress_withdrawal_pending"}},
     {"version":"1","outcome":{"kind":"rejected","value":"hostname_invalid"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"hostname_reserved"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"hostname_verification_limited"}},
     {"version":"1","outcome":{"kind":"rejected","value":"hostname_already_claimed"}},
     {"version":"1","outcome":{"kind":"rejected","value":"hostname_unavailable"}},
     {"version":"1","outcome":{"kind":"rejected","value":"hostname_proof_stale"}},

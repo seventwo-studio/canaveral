@@ -92,8 +92,15 @@ impl ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if self.0 == ErrorCode::RateLimited {
-            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        let retry = match self.0 {
+            ErrorCode::RateLimited => Some(60),
+            ErrorCode::HostnameVerificationLimited => {
+                Some(canaveral_domain::HOSTNAME_FAILED_PROOF_INTERVAL)
+            }
+            _ => None,
+        };
+        if let Some(seconds) = retry {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         }
         response
     }
