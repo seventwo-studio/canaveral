@@ -288,13 +288,18 @@ impl LinuxPlatform {
         let mut ports = Vec::new();
         let mut reachable = BTreeSet::new();
         let mut targets = BTreeMap::new();
-        let routed = self
+        if self.host.settings.routed_network.is_none() {
+            return Err(invalid());
+        }
+        // The prefixes DNS answers from: a refresh that stops goes stale
+        // within MESH_PREFIX_FRESHNESS and then no remote backend is
+        // reachable, so ingress and discovery fail closed together.
+        let remote = self
             .host
-            .settings
-            .routed_network
-            .as_ref()
-            .ok_or_else(invalid)?;
-        let remote = mesh::installed_project_prefixes(&routed.mesh_runtime, &self.host.state_dir);
+            .mesh_prefixes
+            .read(std::time::Instant::now(), |installed| {
+                installed.cloned().unwrap_or_default()
+            });
         let observed_at = self.host.queue.sample().ok_or_else(unavailable)?.1;
         let local: BTreeMap<_, _> = self
             .host

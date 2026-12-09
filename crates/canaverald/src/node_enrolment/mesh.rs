@@ -811,21 +811,14 @@ fn installed_project_prefixes_at(
     state: &Path,
     clock: Option<impl ContinuousClock>,
 ) -> BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)> {
-    let report = load::<StatusReport>(&runtime.join(STATUS_FILE))
-        .ok()
-        .flatten();
-    let Some((report, clock)) = report.zip(clock) else {
+    let Some(clock) = clock else {
         return BTreeSet::new();
     };
-    let ahead = |bound: Option<(Uuid, Duration)>| {
-        bound.is_some_and(|(boot, until)| clock.boot_id() == boot && clock.now() < until)
+    let Some(report) = fresh_report(runtime, state, &clock) else {
+        return BTreeSet::new();
     };
-    if !(ahead(report.fresh_until)
-        && ahead(report.status.kernel_deadline)
-        && matches!(report.status.gate, GateState::Open)
-        && state
-            .canonicalize()
-            .is_ok_and(|state| report.state_directory == state))
+    if !(ahead(&clock, report.status.kernel_deadline)
+        && matches!(report.status.gate, GateState::Open))
     {
         return BTreeSet::new();
     }
@@ -851,15 +844,51 @@ pub(crate) fn clear_status(runtime: &Path) -> Result<(), Failure> {
         .map_err(|_| local("could not clear the previous mesh status report"))
 }
 
+/// The report the daemon wrote for this state directory, while its
+/// freshness bound is still ahead on `clock`. A report without one, from
+/// another boot, or from a daemon that stopped refreshing it yields none.
+#[cfg(any(test, target_os = "linux"))]
+fn fresh_report(
+    runtime: &Path,
+    state: &Path,
+    clock: &impl ContinuousClock,
+) -> Option<StatusReport> {
+    let report = load::<StatusReport>(&runtime.join(STATUS_FILE)).ok()??;
+    (ahead(clock, report.fresh_until)
+        && state
+            .canonicalize()
+            .is_ok_and(|state| report.state_directory == state))
+    .then_some(report)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn ahead(clock: &impl ContinuousClock, bound: Option<(Uuid, Duration)>) -> bool {
+    bound.is_some_and(|(boot, until)| clock.boot_id() == boot && clock.now() < until)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn runtime_grant(runtime: &Path, state: &Path, controller: Uuid) -> Option<u64> {
-    let report = load::<StatusReport>(&runtime.join(STATUS_FILE)).ok()??;
-    if now().saturating_sub(report.observed_at) >= CONTACT_INTERVAL.as_secs() + 2
-        || state.canonicalize().ok()? != report.state_directory
-    {
-        return None;
-    }
-    report.status.grant_remaining(controller)
+    runtime_grant_at(
+        runtime,
+        state,
+        controller,
+        &canaveral_mesh::linux::LinuxClock::open().ok()?,
+    )
+}
+
+/// The grant to `controller` in a fresh report. Ingress stops trusting the
+/// report on the same freshness bound as project discovery, so a daemon
+/// that stops refreshing it closes both within `REPORT_FRESHNESS`.
+#[cfg(any(test, target_os = "linux"))]
+fn runtime_grant_at(
+    runtime: &Path,
+    state: &Path,
+    controller: Uuid,
+    clock: &impl ContinuousClock,
+) -> Option<u64> {
+    fresh_report(runtime, state, clock)?
+        .status
+        .grant_remaining_at(controller, clock)
 }
 
 type ProbeRequest = (Uuid, tokio::sync::oneshot::Sender<Option<u64>>);
@@ -880,6 +909,22 @@ pub(super) async fn probe_grant(probe: &Probe, controller: Uuid) -> Option<u64> 
 
 impl Status {
     fn grant_remaining(&self, controller: Uuid) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let clock = canaveral_mesh::linux::LinuxClock::open().ok()?;
+            self.grant_remaining_at(controller, &clock)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = controller;
+            None
+        }
+    }
+
+    /// Milliseconds left of the kernel deadline on `clock`, while the gate
+    /// is open and the controller has a verified direct path.
+    #[cfg(any(test, target_os = "linux"))]
+    fn grant_remaining_at(&self, controller: Uuid, clock: &impl ContinuousClock) -> Option<u64> {
         if !matches!(self.gate, GateState::Open)
             || !self
                 .peers
@@ -888,17 +933,11 @@ impl Status {
         {
             return None;
         }
-        #[cfg(target_os = "linux")]
-        {
-            let (boot, until) = self.kernel_deadline?;
-            let clock = canaveral_mesh::linux::LinuxClock::open().ok()?;
-            if clock.boot_id() != boot {
-                return None;
-            }
-            until.checked_sub(clock.now())?.as_millis().try_into().ok()
+        let (boot, until) = self.kernel_deadline?;
+        if clock.boot_id() != boot {
+            return None;
         }
-        #[cfg(not(target_os = "linux"))]
-        None
+        until.checked_sub(clock.now())?.as_millis().try_into().ok()
     }
 }
 

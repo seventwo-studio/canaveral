@@ -342,7 +342,10 @@ authority, and stamps each report as usable for 1.5 s on the boot clock. A
 report without that bound, past it, from another boot, or past its kernel
 deadline counts as no path. A remote address therefore stops being answered
 within about two seconds of the worker closing its gate, including when a
-repair closes it or a busy worker stops replying. To keep these reads cheap,
+repair closes it or a busy worker stops replying. TCP ingress
+reaches remote backends through the same read and takes its admission
+grant from the same report under the same bound, so remote replicas leave its
+backend set on the same signal. To keep these reads cheap,
 the worker reads WireGuard handshake times for status at most every three
 seconds; the ages it reports are still computed when asked.
 Workloads have no WAN egress through this routed mode.
