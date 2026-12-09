@@ -17,6 +17,12 @@ const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
 /// cannot pass it.
 const STEADY_SECONDS: u64 = 45;
 
+// The observer in host_http.c sleeps for this period after each DNS reply.
+const DNS_WATCH_PERIOD: Duration = Duration::from_millis(250);
+const POST_PRUNE_DNS_WINDOW: Duration = Duration::from_secs(2);
+// Allow a period for the sleep and one for the reply and scheduling.
+const DNS_WATCH_MAX_GAP: Duration = DNS_WATCH_PERIOD.saturating_mul(2);
+
 /// A resolver of one name, run from a member's network namespace with
 /// nsenter, that prints every lookup with its time, outcome and response
 /// code, to the log or to `output`. Task output is not collected, so this is
@@ -75,8 +81,13 @@ fn check_server_dns(log: &str, client_ended: std::time::SystemTime, pruned: std:
             .unwrap()
             .as_secs_f64()
     };
-    let (mut addresses, mut after, mut last) = (std::collections::BTreeSet::new(), 0, 0.0_f64);
-    for line in log.lines() {
+    let mut addresses = std::collections::BTreeSet::new();
+    let mut last_after_exit = seconds(client_ended);
+    for line in log
+        .split_inclusive('\n')
+        .take_while(|line| line.ends_with('\n'))
+    {
+        let line = line.trim_end();
         println!("{line}");
         // server-dns <seconds> #<n> <outcome> rcode=<r> address=<a> took_ms=<t>
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -86,23 +97,30 @@ fn check_server_dns(log: &str, client_ended: std::time::SystemTime, pruned: std:
             fields[3], "silent",
             "project DNS went silent for the server during the client's life or cleanup: {line}"
         );
-        assert_ne!(
-            fields[4], "rcode=3",
-            "NXDOMAIN for the server's name: {line}"
+        assert!(
+            matches!(
+                (fields[3], fields[4]),
+                ("ok", "rcode=0") | ("no-address", "rcode=2")
+            ),
+            "unexpected project DNS reply for the server's name: {line}"
         );
         if fields[3] == "ok" {
             addresses.insert(fields[5].to_owned());
         }
         if at >= seconds(client_ended) {
-            after += 1;
+            assert!(
+                at - last_after_exit <= DNS_WATCH_MAX_GAP.as_secs_f64(),
+                "no DNS observation for {:.3}s after the client ended: {line}",
+                at - last_after_exit
+            );
+            last_after_exit = at;
         }
-        last = last.max(at);
     }
     assert_eq!(addresses.len(), 1, "the server resolved to {addresses:?}");
-    assert!(after >= 8, "only {after} lookups after the client ended");
     assert!(
-        last >= seconds(pruned),
-        "the watcher stopped before the client's cleanup finished"
+        last_after_exit >= seconds(pruned + POST_PRUNE_DNS_WINDOW),
+        "the last DNS observation was {:.3}s after pruning, expected at least {POST_PRUNE_DNS_WINDOW:?}",
+        last_after_exit - seconds(pruned)
     );
 }
 
@@ -1183,7 +1201,8 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         assert!(!queue_path.join(generation.to_string()).exists());
     }
     let pruned = std::time::SystemTime::now();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Leave room for the first completed lookup sent past the window's end.
+    tokio::time::sleep(POST_PRUNE_DNS_WINDOW + DNS_WATCH_MAX_GAP).await;
     drop(server_watch);
     check_server_dns(
         &std::fs::read_to_string(&server_dns).unwrap(),
