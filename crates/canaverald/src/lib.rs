@@ -14,6 +14,7 @@ mod cursor;
 mod dashboard;
 mod diagnostics;
 mod host;
+pub mod ingress;
 mod limits;
 pub mod reconcile;
 mod transport;

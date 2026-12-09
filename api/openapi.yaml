@@ -4882,8 +4882,8 @@ components:
           anyOf:
             - {$ref: '#/components/schemas/Version'}
             - {type: 'null'}
-        state: {enum: [inert, pending, withdrawing]}
-        reason: {enum: [publication_required, listener_pending, backend_unresolved, node_unavailable, bind_address_revoked, delegation_revoked, withdrawal_pending]}
+        state: {enum: [inert, pending, serving, withdrawing]}
+        reason: {enum: [publication_required, listener_pending, backend_unresolved, node_unavailable, bind_address_revoked, delegation_revoked, withdrawal_pending, serving, project_connection_share_exhausted, node_connection_limit_exhausted, connection_share_pending]}
     ServiceResource:
       type: object
       required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]

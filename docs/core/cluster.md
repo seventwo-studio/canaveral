@@ -258,6 +258,16 @@ the cluster:
 | Container supervisor execution, commands and absence | 31 / 28 | `CNVSNP23` | `CNVL` | `canaveral-store/21` |
 | Routed project networks | 32 / 29 | `CNVSNP24` | `CNVM` | `canaveral-store/22` |
 
+The version 1 ingress exchange uses the enrolled-node mutual TLS listener.
+Projection responses echo the nonce and bind the controller and recipient
+incarnations. Control commits each projection allowance before returning it.
+A grant has a nominal 25-second window plus the committed-clock issuer
+margin. The proxy uses the original request's boot-clock sample, a
+three-second freshness bound, an 11-second margin against the grant and
+the mesh lease cutoff. A newer projection can withdraw an exact backend
+permit before new sockets are prepared. The packet adapter must supply
+verified listeners and verified paths from the exact project attachment.
+
 Earlier permanent-line prototypes at 11 / 8, 12 / 9, 13 / 10, 14 / 11,
 15 / 12, 16 / 13, 17 / 14, 19 / 16 and 20 / 17 shared the original
 snapshot and wire magic. Both the standalone and replicated 10 / 7

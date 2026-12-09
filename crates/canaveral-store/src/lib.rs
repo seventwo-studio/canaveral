@@ -592,6 +592,14 @@ impl SqliteStore {
     }
 }
 
+impl SqliteStore {
+    pub async fn ingress_limits(&self) -> StorageResult<canaveral_domain::IngressLimits> {
+        self.database
+            .snapshot(|rows| canaveral_domain::ingress_limits(rows))
+            .await
+    }
+}
+
 impl Store for SqliteStore {
     async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
         if let Some(lane) = &self.replication {

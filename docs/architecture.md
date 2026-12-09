@@ -540,6 +540,14 @@ For installations with no public address, a **tunnel provider** publishes a
 route through an external edge instead. Providers are adapters behind one
 interface.
 
+The project connection cap applies across the installation (D49). The
+control role commits equal per-node shares across a project's ingress nodes.
+The lowest node ID receives the remainder. A lone node receives the entire
+cap. A change to the set of nodes or the cap waits out the superseded shares'
+grant deadline before issuing the new allocation. Uneven traffic can
+exhaust an individual node's share while another node still has room. The
+route reports that refusal to the project.
+
 The ingress engine and the first tunnel provider are
 [adopted defaults](#adopted-defaults) (A3).
 
@@ -1063,5 +1071,5 @@ it differed from the offered options.
 | D46 | Publication authority (9 December 2026) | The operator delegates port ranges to projects and configures exact allowed bind addresses on each ingress node. Project owners grant and revoke publication permission per member. It is independent of ordinary permanent-resource writes. A project claims a port exclusively across the installation and chooses explicit addresses from the node allowlists. Refuse wildcard, loopback, mesh and project-network addresses. |
 | D47 | Ingress backend access (9 December 2026) | Control reserves an attachment on a committed routed project slice for the ingress node. It counts against the node's eight-project limit. Expiring authority allows access to the published service's exact replica permits and named backend port. |
 | D48 | Ingress balancing and withdrawal (9 December 2026) | Rotate new connections over ready, reachable replicas and close each withdrawn replica's existing connections. Stop at the ingress node's lease deadline independently of daemon progress and apply missed revocations before resuming. Release claims after exact acknowledgement bound to node incarnation and claim generation once the listener and connections are closed, or after confirmed fencing and the listener deadline. API deletion or expiry alone releases no claim. |
-| D49 | Ingress budgets (9 December 2026) | By default allow 16 published routes and 1,024 concurrent connections per project, 64 listeners and 8,192 concurrent connections per ingress node, and bound projection refreshes. The operator can adjust these limits. Refusals name the exhausted limit. |
+| D49 | Ingress budgets (9 December 2026) | By default allow 16 published routes and 1,024 concurrent connections per project, 64 listeners and 8,192 concurrent connections per ingress node, and bound projection refreshes. The operator can adjust these limits. Refusals name the exhausted limit. The lead interprets the project cap as installation-wide. Commit equal shares across each project’s ingress nodes, give the lowest node ID the remainder, and wait for old authority to expire before reallocating. |
 | D50 | Ingress formats (9 December 2026) | Advance SQLite schema and state to 33, Raft format to 30, snapshot magic to `CNVSNP25`, frame magic to `CNVN` and TLS ALPN to `canaveral-store/23`. Refuse incompatible formats in both directions. Version and authenticate the ingress projection separately. Advance the network checkpoint only if its persisted intents change. |

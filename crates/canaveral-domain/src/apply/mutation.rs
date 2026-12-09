@@ -76,6 +76,14 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
+        IssueIngressProjection { .. } => {
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            })
+        }
         SetIngressLimits { .. } => (SET_INGRESS_LIMITS, Target::Installation, &[]),
         SetIngressAddresses { ref node_id, .. } => {
             (SET_INGRESS_ADDRESSES, Target::Installation, &[*node_id])
@@ -418,7 +426,8 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
-        Mutation::SetIngressLimits { .. }
+        Mutation::IssueIngressProjection { .. }
+        | Mutation::SetIngressLimits { .. }
         | Mutation::SetIngressAddresses { .. }
         | Mutation::SetIngressDelegation { .. }
         | Mutation::SetIngressPermission { .. }
@@ -1609,6 +1618,7 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
                 plan.delete(owner, version)?;
             }
             plan.put(RecordKey::IngressDelegation(scope), Record::Pruned);
+            ingress::cleanup_budget(&mut plan, scope);
             ephemeral::drop_project(&mut plan, reader, scope)?;
             change_org_count(
                 &mut plan,

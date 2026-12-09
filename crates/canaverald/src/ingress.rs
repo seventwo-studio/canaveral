@@ -1,0 +1,411 @@
+//! An ingress data plane driven by a complete authenticated projection.
+//! The caller prepares packet-gated sockets outside the forwarding reactor.
+
+use canaveral_domain::{
+    Collection, IngressBackend, IngressProjection, IngressPublication, IngressRetirement,
+    NodeActor, Object, PermanentKind, ProjectScope, INGRESS_ACTIVATION_MARGIN_SECONDS,
+    INGRESS_GRANT_SECONDS, INGRESS_PROJECTION_VERSION, MAX_INGRESS_BINDS,
+    MAX_INGRESS_LISTENERS_PER_NODE,
+};
+use canaveral_supervisor::BootClock;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+};
+use uuid::Uuid;
+
+mod reactor;
+#[cfg(test)]
+mod tests;
+
+pub const MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const WATCH_INTERVAL: Duration = Duration::from_millis(20);
+const BUFFER_BYTES: usize = 16 * 1024;
+const ACCEPT_QUEUE: usize = 64;
+
+/// An independent, suspend-counting clock for forwarding and deadline tests.
+pub trait Clock: Send + Sync + 'static {
+    fn sample(&self) -> Option<(Uuid, u64)>;
+}
+
+impl Clock for BootClock {
+    fn sample(&self) -> Option<(Uuid, u64)> {
+        self.sample_non_decreasing()
+            .map(|(boot, now)| (boot, now.0))
+    }
+}
+
+/// The adapter verifies its guard and local attachment or remote path before
+/// handing the reactor a connection. It dials the exact endpoint from the
+/// route's source attachment. Use nonblocking operations in this callback.
+pub trait Connector: Send + Sync + 'static {
+    fn connect<'a>(
+        &'a self,
+        publication: &'a IngressPublication,
+        backend: IngressBackend,
+    ) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>>;
+}
+
+/// A listener already installed and read back by the packet gate.
+pub struct BoundPort {
+    pub route: Object,
+    pub generation: u64,
+    pub listener: std::net::TcpListener,
+}
+
+/// Backend and bind preparation happens outside the forwarding reactor.
+pub trait Platform: Send + Sync + 'static {
+    fn connector(&self) -> Arc<dyn Connector>;
+
+    fn prepare<'a>(
+        &'a self,
+        projection: &'a IngressProjection,
+        horizon: Horizon,
+        already_bound: &'a [BoundAddress],
+    ) -> Pin<Box<dyn Future<Output = io::Result<PreparedPorts>> + Send + 'a>>;
+
+    /// Verify that the exact packet gate and attachment for this retirement
+    /// are closed, including across restart.
+    fn withdrawn(
+        &self,
+        retirement: IngressRetirement,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>;
+}
+
+pub struct PreparedPorts {
+    pub ports: Vec<BoundPort>,
+    pub reachable: BTreeSet<(Object, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BoundAddress {
+    pub listener: IngressRetirement,
+    pub address: SocketAddr,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Horizon {
+    pub boot: Uuid,
+    /// Sampled immediately before dispatching the authenticated request.
+    pub sent_nanos: u64,
+    /// The exact independent node-lease cutoff on this boot clock.
+    pub lease_deadline_nanos: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    ProjectConnectionShareExhausted,
+    NodeConnectionLimitExhausted,
+}
+
+/// Closed listener and stream evidence. The caller must persist a retirement
+/// floor before sending acknowledgements to control.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Report {
+    pub closed: Vec<IngressRetirement>,
+    pub listening: Vec<IngressRetirement>,
+    pub bound: Vec<BoundAddress>,
+    pub refused: Vec<(IngressRetirement, Refusal)>,
+}
+
+pub struct Engine {
+    commands: Option<mpsc::Sender<Update>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn spawn(
+        node: NodeActor,
+        clock: Arc<dyn Clock>,
+        connector: Arc<dyn Connector>,
+    ) -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (sender, receiver) = mpsc::channel(1);
+        let thread = std::thread::Builder::new()
+            .name("canaveral-ingress".into())
+            .spawn(move || runtime.block_on(reactor::run(node, clock, connector, receiver)))?;
+        Ok(Self {
+            commands: Some(sender),
+            thread: Some(thread),
+        })
+    }
+
+    /// The reactor owns accepted streams and sockets from this point. A
+    /// failed or stalled caller cannot extend the current forwarding horizon.
+    pub async fn reconcile(
+        &self,
+        horizon: Horizon,
+        projection: IngressProjection,
+        ports: Vec<BoundPort>,
+    ) -> io::Result<Report> {
+        let (result, reply) = oneshot::channel();
+        self.commands
+            .as_ref()
+            .ok_or_else(closed)?
+            .send(Update::Apply {
+                projection,
+                horizon,
+                ports,
+                result,
+            })
+            .await
+            .map_err(|_| closed())?;
+        reply.await.map_err(|_| closed())?
+    }
+
+    /// Close every socket when the authenticated controller explicitly
+    /// rejects this node's authority.
+    pub async fn suspend(&self) -> io::Result<()> {
+        let (result, reply) = oneshot::channel();
+        self.commands
+            .as_ref()
+            .ok_or_else(closed)?
+            .send(Update::Suspend { result })
+            .await
+            .map_err(|_| closed())?;
+        reply.await.map_err(|_| closed())
+    }
+
+    /// Withdraw missing routes and exact backend permits before preparing any
+    /// new sockets. This call can only remove authority.
+    pub async fn restrict(
+        &self,
+        boot: Uuid,
+        sent_nanos: u64,
+        projection: IngressProjection,
+    ) -> io::Result<Report> {
+        let (result, reply) = oneshot::channel();
+        self.commands
+            .as_ref()
+            .ok_or_else(closed)?
+            .send(Update::Restrict {
+                boot,
+                sent_nanos,
+                projection,
+                result,
+            })
+            .await
+            .map_err(|_| closed())?;
+        reply.await.map_err(|_| closed())?
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.commands.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+enum Update {
+    Suspend {
+        result: oneshot::Sender<()>,
+    },
+    Apply {
+        projection: IngressProjection,
+        horizon: Horizon,
+        ports: Vec<BoundPort>,
+        result: oneshot::Sender<io::Result<Report>>,
+    },
+    Restrict {
+        projection: IngressProjection,
+        boot: Uuid,
+        sent_nanos: u64,
+        result: oneshot::Sender<io::Result<Report>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ListenerKey {
+    route: Object,
+    generation: u64,
+    address: SocketAddr,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StreamKey {
+    route: Object,
+    generation: u64,
+    backend: IngressBackend,
+}
+
+#[derive(Clone)]
+struct Policy {
+    boot: Uuid,
+    deadline: u64,
+    sent: u64,
+    control_clock: u64,
+    node_limit: u16,
+    publications: BTreeMap<Object, IngressPublication>,
+}
+
+impl Policy {
+    fn validated(
+        node: NodeActor,
+        clock: &dyn Clock,
+        horizon: Horizon,
+        projection: IngressProjection,
+    ) -> io::Result<Self> {
+        let (boot, now) = clock.sample().ok_or_else(invalid)?;
+        let headroom = projection
+            .grant_deadline
+            .checked_sub(projection.clock)
+            .ok_or_else(invalid)?;
+        let lifetime = headroom
+            .checked_sub(INGRESS_ACTIVATION_MARGIN_SECONDS)
+            .ok_or_else(invalid)?;
+        let deadline = horizon
+            .sent_nanos
+            .checked_add(nanos(MAX_SNAPSHOT_AGE.min(Duration::from_secs(lifetime))))
+            .ok_or_else(invalid)?
+            .min(horizon.lease_deadline_nanos);
+        if boot != horizon.boot
+            || now < horizon.sent_nanos
+            || now >= deadline
+            || projection.version != INGRESS_PROJECTION_VERSION
+            || projection.node != node
+            || projection.revision == 0
+            || headroom > INGRESS_GRANT_SECONDS + 10
+            || projection.withdrawals.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE)
+            || projection.publications.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE)
+        {
+            return Err(invalid());
+        }
+        let mut publications = BTreeMap::new();
+        let mut scopes = BTreeMap::new();
+        let mut binds = BTreeSet::new();
+        for publication in projection.publications {
+            let project = project(publication.route).ok_or_else(invalid)?;
+            if publication.generation == 0
+                || publication.source_slice_generation == 0
+                || publication.port == 0
+                || publication.addresses.is_empty()
+                || publication.addresses.len() > MAX_INGRESS_BINDS
+                || publication.backends.len() > 32
+                || publication.project_connections > projection.limits.project_connections
+                || scopes
+                    .insert(project, publication.project_connections)
+                    .is_some_and(|share| share != publication.project_connections)
+                || publication
+                    .addresses
+                    .iter()
+                    .any(|ip| !binds.insert(SocketAddr::new(*ip, publication.port)))
+                || publication.backends.iter().any(|backend| {
+                    backend.permit == 0
+                        || backend.port == 0
+                        || backend.slice_generation == 0
+                        || backend.valid_until <= projection.clock
+                })
+                || publications
+                    .insert(publication.route, publication)
+                    .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        if scopes.len() > 8
+            || binds.len() > usize::from(projection.limits.node_listeners)
+            || projection.withdrawals.iter().any(|row| {
+                row.generation == 0
+                    || project(row.route).is_none()
+                    || publications
+                        .get(&row.route)
+                        .is_some_and(|active| active.generation == row.generation)
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            boot,
+            deadline,
+            sent: horizon.sent_nanos,
+            control_clock: projection.clock,
+            node_limit: projection.limits.node_connections,
+            publications,
+        })
+    }
+
+    fn live(&self, clock: &dyn Clock) -> bool {
+        clock
+            .sample()
+            .is_some_and(|(boot, now)| self.boot == boot && self.sent <= now && now < self.deadline)
+    }
+
+    fn permits(&self, clock: &dyn Clock, key: StreamKey) -> bool {
+        self.live(clock)
+            && self.publications.get(&key.route).is_some_and(|plan| {
+                plan.generation == key.generation
+                    && plan.backends.iter().any(|backend| {
+                        same_backend(backend, &key.backend)
+                            && clock.sample().is_some_and(|(_, now)| {
+                                now.saturating_sub(self.sent)
+                                    < nanos(Duration::from_secs(
+                                        backend.valid_until.saturating_sub(self.control_clock),
+                                    ))
+                            })
+                    })
+            })
+    }
+
+    fn listener(&self, key: ListenerKey) -> bool {
+        self.publications.get(&key.route).is_some_and(|plan| {
+            plan.generation == key.generation
+                && plan.port == key.address.port()
+                && plan.addresses.contains(&key.address.ip())
+                && !plan.backends.is_empty()
+                && plan.project_connections != 0
+                && self.node_limit != 0
+        })
+    }
+}
+
+fn project(route: Object) -> Option<ProjectScope> {
+    match route.collection {
+        Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Route,
+        } => Some(project),
+        _ => None,
+    }
+}
+
+fn nanos(duration: Duration) -> u64 {
+    duration.as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn invalid() -> io::Error {
+    io::Error::from(io::ErrorKind::InvalidData)
+}
+
+fn closed() -> io::Error {
+    io::Error::from(io::ErrorKind::BrokenPipe)
+}
+
+fn same_backend(left: &IngressBackend, right: &IngressBackend) -> bool {
+    left.permit == right.permit
+        && left.node == right.node
+        && left.slice_generation == right.slice_generation
+        && left.slice_base == right.slice_base
+        && left.address == right.address
+        && left.port == right.port
+}

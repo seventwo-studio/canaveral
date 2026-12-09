@@ -84,6 +84,7 @@ pub struct IngressStatus {
 pub enum IngressState {
     Inert,
     Pending,
+    Serving,
     Withdrawing,
 }
 
@@ -92,11 +93,15 @@ pub enum IngressState {
 pub enum IngressReason {
     PublicationRequired,
     ListenerPending,
+    Serving,
     BackendUnresolved,
     NodeUnavailable,
     BindAddressRevoked,
     DelegationRevoked,
     WithdrawalPending,
+    ProjectConnectionShareExhausted,
+    NodeConnectionLimitExhausted,
+    ConnectionSharePending,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -111,4 +116,71 @@ pub enum IngressQuery {
     Delegation { project: ProjectScope },
     Permission { member: Object },
     Publication { route: Object },
+}
+
+pub const INGRESS_PROJECTION_VERSION: u8 = 1;
+pub const INGRESS_GRANT_SECONDS: u64 = 25;
+pub const INGRESS_ACTIVATION_MARGIN_SECONDS: u64 = 11;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressBackend {
+    pub permit: Version,
+    pub node: NodeActor,
+    pub slice_generation: Version,
+    pub slice_base: Ipv4Addr,
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub valid_until: Timestamp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressPublication {
+    pub route: Object,
+    pub generation: Version,
+    pub port: u16,
+    pub addresses: Vec<IpAddr>,
+    pub assignment_id: Uuid,
+    pub source: Ipv4Addr,
+    pub source_slice_generation: Version,
+    pub project_connections: u16,
+    pub backends: Vec<IngressBackend>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressRetirement {
+    pub route: Object,
+    pub generation: Version,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressProjection {
+    pub version: u8,
+    pub node: NodeActor,
+    pub revision: Version,
+    pub clock: Timestamp,
+    pub grant_deadline: Timestamp,
+    pub limits: IngressLimits,
+    pub publications: Vec<IngressPublication>,
+    pub withdrawals: Vec<IngressRetirement>,
+}
+
+pub const MAX_INGRESS_OBSERVATIONS: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngressRuntimeState {
+    Listening,
+    ProjectConnectionShareExhausted,
+    NodeConnectionLimitExhausted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressObservation {
+    pub listener: IngressRetirement,
+    pub state: IngressRuntimeState,
 }

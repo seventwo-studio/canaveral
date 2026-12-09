@@ -1,6 +1,11 @@
 use super::*;
 use std::net::{IpAddr, SocketAddr};
 
+mod budget;
+mod projection;
+pub(super) use budget::cleanup as cleanup_budget;
+pub use budget::IngressBudget;
+
 fn route_project(route: Object) -> Decision<ProjectScope> {
     match route.collection {
         Collection::Permanent {
@@ -83,11 +88,18 @@ pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutatio
     match *mutation {
         Mutation::PublishIngress { route, .. } => check_publish(reader, identity, route, false)?,
         Mutation::WithdrawIngress { route } => check_publish(reader, identity, route, true)?,
-        Mutation::ConfirmIngressWithdrawal { node, .. } => match identity {
+        Mutation::ConfirmIngressWithdrawal {
+            node,
+            identity_revision,
+            ..
+        } => match identity {
             Identity::Node(actor) if actor == node => {
-                mutation::current_node(reader, actor)?;
+                let current = mutation::current_node(reader, actor)?;
+                if identity_revision != Some(current.cluster.identity.revision) {
+                    return Err(ErrorCode::IngressClaimStale.into());
+                }
             }
-            Identity::Internal => {}
+            Identity::Internal if identity_revision.is_none() => {}
             _ => return Err(ErrorCode::Forbidden.into()),
         },
         _ => {}
@@ -102,7 +114,7 @@ pub(super) fn require_unclaimed(reader: &impl Reader, route: Object) -> Decision
     Ok(())
 }
 
-fn limits(reader: &impl Reader) -> StorageResult<IngressLimits> {
+pub(in crate::apply) fn limits(reader: &impl Reader) -> StorageResult<IngressLimits> {
     match reader.get(&RecordKey::IngressLimits)? {
         Some(Record::IngressLimits(value)) => Ok(value),
         None => Ok(IngressLimits::default()),
@@ -281,6 +293,7 @@ pub(super) fn read(
                 reader,
                 route,
                 &permanent::row(reader, route)?,
+                None,
             )?))
         }
     }
@@ -319,6 +332,7 @@ fn status(
     reader: &impl Reader,
     route: Object,
     value: &PermanentResource,
+    budget_transition: Option<bool>,
 ) -> Decision<IngressStatus> {
     let PermanentConfig::Route(spec) = &value.spec.workload else {
         return Err(StoreError::Corrupt.into());
@@ -339,6 +353,11 @@ fn status(
         reason
     } else if !delegated(reader, value.project, claim.port)? {
         IngressReason::DelegationRevoked
+    } else if match budget_transition {
+        Some(pending) => pending,
+        None => budget::transitioning(reader, value.project)?,
+    } {
+        IngressReason::ConnectionSharePending
     } else if !backend_exists(reader, value.project, &spec.backend)? {
         IngressReason::BackendUnresolved
     } else {
@@ -364,7 +383,7 @@ fn status(
         } else if !allowed {
             IngressReason::BindAddressRevoked
         } else {
-            IngressReason::ListenerPending
+            projection::observed_reason(reader, &claim)?.unwrap_or(IngressReason::ListenerPending)
         }
     };
     Ok(status_with(&claim, reason))
@@ -377,6 +396,13 @@ fn status_with(claim: &IngressClaim, reason: IngressReason) -> IngressStatus {
         claim_generation: Some(claim.generation),
         state: if claim.withdrawal_reason.is_some() {
             IngressState::Withdrawing
+        } else if matches!(
+            reason,
+            IngressReason::Serving
+                | IngressReason::NodeConnectionLimitExhausted
+                | IngressReason::ProjectConnectionShareExhausted
+        ) {
+            IngressState::Serving
         } else {
             IngressState::Pending
         },
@@ -561,7 +587,9 @@ fn confirm(
         {
             return Err(ErrorCode::IngressWithdrawalPending.into());
         }
-    } else if claim.withdrawal_reason.is_none() {
+    } else if claim.withdrawal_reason.is_none()
+        && !matches!(reader.get(&RecordKey::IngressFence(node))?, Some(Record::ExecutionRevision(through)) if through >= generation)
+    {
         return Err(ErrorCode::IngressWithdrawalPending.into());
     }
     if attachment.withdrawn {
@@ -582,6 +610,7 @@ fn confirm(
     };
     plan.outcome = Applied::Empty;
     attachment.withdrawn = true;
+    plan.put(RecordKey::IngressObservation(route, node), Record::Pruned);
     let key = RecordKey::IngressNode(node);
     let mut current = routes(reader, &key, MAX_INGRESS_LISTENERS_PER_NODE)?;
     current.retain(|candidate| *candidate != route);
@@ -621,6 +650,13 @@ pub(super) fn prepare(
 ) -> Decision<Plan> {
     let mut plan = Plan::new(Applied::Empty);
     match &command.mutation {
+        Mutation::IssueIngressProjection {
+            node,
+            identity_revision,
+            observations,
+        } => {
+            return projection::issue(reader, identity, *node, *identity_revision, observations);
+        }
         Mutation::SetIngressLimits { limits } => {
             if !(1..=MAX_INGRESS_ROUTES_PER_PROJECT).contains(&limits.project_routes)
                 || !(1..=MAX_INGRESS_LISTENERS_PER_NODE).contains(&limits.node_listeners)
@@ -731,6 +767,7 @@ pub(super) fn prepare(
             route,
             node,
             generation,
+            ..
         } => {
             return confirm(reader, identity, *route, *node, *generation, command.at);
         }
@@ -746,13 +783,14 @@ pub(super) fn project_status(
 ) -> Decision<()> {
     match value.spec.kind() {
         PermanentKind::Route => {
-            let publication = status(reader, object, value)?;
+            let publication = status(reader, object, value, None)?;
             if publication.state != IngressState::Inert {
                 value.ingress_routes.push(publication);
             }
         }
         PermanentKind::Service => {
             let key = RecordKey::IngressProject(value.project);
+            let pending = budget::transitioning(reader, value.project)?;
             for route in routes(reader, &key, MAX_INGRESS_ROUTES_PER_PROJECT)? {
                 let route_value = permanent::row(reader, route)?;
                 if matches!(&route_value.spec.workload,
@@ -761,7 +799,7 @@ pub(super) fn project_status(
                 {
                     value
                         .ingress_routes
-                        .push(status(reader, route, &route_value)?);
+                        .push(status(reader, route, &route_value, Some(pending))?);
                 }
             }
             value.ingress_routes.sort_by_key(|route| route.route_id);

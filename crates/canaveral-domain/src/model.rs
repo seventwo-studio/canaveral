@@ -492,6 +492,11 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    IssueIngressProjection {
+        node: NodeActor,
+        identity_revision: Version,
+        observations: Vec<crate::IngressObservation>,
+    },
     SetIngressLimits {
         limits: crate::IngressLimits,
     },
@@ -520,6 +525,7 @@ pub enum Mutation {
     ConfirmIngressWithdrawal {
         route: Object,
         node: NodeActor,
+        identity_revision: Option<Version>,
         generation: Version,
     },
     RemotePlacement {
@@ -925,6 +931,7 @@ pub enum Command {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Applied {
+    IngressProjection(Box<crate::IngressProjection>),
     IngressStatus(crate::IngressStatus),
     Resource(Resource),
     Session(Session),

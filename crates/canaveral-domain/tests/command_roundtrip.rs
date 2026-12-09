@@ -179,9 +179,24 @@ fn samples() -> Golden {
         (session, Mutation::WithdrawIngress { route }),
         (
             Actor::Node(remote_node),
+            Mutation::IssueIngressProjection {
+                node: remote_node,
+                identity_revision: 3,
+                observations: vec![IngressObservation {
+                    listener: IngressRetirement {
+                        route,
+                        generation: 1,
+                    },
+                    state: IngressRuntimeState::ProjectConnectionShareExhausted,
+                }],
+            },
+        ),
+        (
+            Actor::Node(remote_node),
             Mutation::ConfirmIngressWithdrawal {
                 route,
                 node: remote_node,
+                identity_revision: Some(3),
                 generation: 1,
             },
         ),
@@ -1455,6 +1470,10 @@ fn samples() -> Golden {
             Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: issuer_deadline(at, 15).unwrap() }]),
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
+            Applied::IngressProjection(Box::new(IngressProjection {
+                version: 1, node: remote_node, revision: 1, clock: at, grant_deadline: at + 35,
+                limits: IngressLimits::default(), publications: Vec::new(), withdrawals: vec![IngressRetirement { route, generation: 1 }],
+            })),
             Applied::IngressStatus(IngressStatus {
                 route_id: id,
                 port: Some(9000),

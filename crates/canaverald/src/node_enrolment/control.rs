@@ -25,6 +25,7 @@ use tokio::{
 
 const CA_FILE: &str = "control-ca.json";
 
+mod ingress_control;
 #[path = "replica.rs"]
 pub(super) mod replica;
 
@@ -838,6 +839,8 @@ struct Admission {
     placement: std::sync::Mutex<MemberWindow>,
     endpoints: std::sync::Mutex<MemberWindow>,
     network_sync: std::sync::Mutex<MemberWindow>,
+    ingress: std::sync::Mutex<ingress_control::RefreshWindow>,
+    ingress_withdrawals: std::sync::Mutex<MemberWindow>,
     placement_attestations: std::sync::Mutex<BTreeMap<Uuid, MeshPlacementAdmission>>,
     mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
 }
@@ -853,6 +856,8 @@ impl Default for Admission {
             placement: MemberWindow::new(32).into(),
             endpoints: MemberWindow::new(64).into(),
             network_sync: MemberWindow::new(32).into(),
+            ingress: std::sync::Mutex::default(),
+            ingress_withdrawals: MemberWindow::new(64).into(),
             placement_attestations: std::sync::Mutex::default(),
             mesh_read_back: std::sync::Mutex::default(),
         }
@@ -1093,6 +1098,23 @@ async fn connection(
         .export_keying_material([0; 32], EXPORTER, None)
         .map_err(|_| crypto_error())?;
     let request = read_frame(&mut stream, REQUEST_LIMIT).await?;
+    if let Request::IngressV1 { request } = request {
+        let reply = match peer {
+            Some(chain) => {
+                match ingress_control::reply(services, captured, &chain, request).await {
+                    Ok(reply) => Reply::IngressV1 { reply },
+                    Err(Failure::Api(code)) => Reply::Rejected { code },
+                    Err(_) => Reply::Rejected {
+                        code: ErrorCode::Unavailable,
+                    },
+                }
+            }
+            None => Reply::Rejected {
+                code: ErrorCode::InvalidCredentials,
+            },
+        };
+        return write_frame(&mut stream, &reply, ingress::REPLY_BYTES).await;
+    }
     if let Request::PlacementV1 { request } = request {
         let reply_limit = if matches!(request, placement::Request::ProjectEndpoints { .. }) {
             placement::PROJECT_ENDPOINT_REPLY_BYTES

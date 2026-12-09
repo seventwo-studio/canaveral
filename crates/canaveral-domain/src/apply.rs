@@ -15,6 +15,10 @@ pub use maintenance::{
     Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use mutation::{mutation_access, prepare, Plan};
+
+pub fn ingress_limits(reader: &impl Reader) -> StorageResult<IngressLimits> {
+    ingress::limits(reader)
+}
 pub use project_network::{
     committed_host_networks, committed_project_network, disjoint_workload_range,
     host_project_networks, project_member_address, routed_project_slices, HostProjectNetwork,
@@ -37,6 +41,9 @@ pub enum RecordKey {
     IngressNode(NodeActor),
     IngressSequence,
     IngressFence(NodeActor),
+    IngressProjectionRevision(NodeActor),
+    IngressBudget(ProjectScope),
+    IngressObservation(Object, NodeActor),
     MeshPlacementAdmission(Uuid),
     ProjectNetworkSlots,
     ProjectNetwork(ProjectScope),
@@ -205,6 +212,11 @@ pub struct SetupRecord {
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
     IngressLimits(IngressLimits),
+    IngressBudget(ingress::IngressBudget),
+    IngressObservation {
+        observation: IngressObservation,
+        until: Timestamp,
+    },
     IngressAddresses(Vec<std::net::IpAddr>),
     IngressDelegation(Vec<IngressPortRange>),
     IngressClaim(Box<IngressClaim>),
@@ -985,7 +997,9 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     if access.method != Some("INTERNAL")
         && !matches!(
             command.mutation,
-            Mutation::ReportInventory { .. } | Mutation::ConfirmControlSet { .. }
+            Mutation::ReportInventory { .. }
+                | Mutation::ConfirmControlSet { .. }
+                | Mutation::IssueIngressProjection { .. }
         )
         && !matches!(
             (&command.mutation, identity),

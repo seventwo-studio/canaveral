@@ -273,7 +273,7 @@ impl Serve {
             {
                 let monitor = Monitor::start(&state, &runtime)?;
                 return tokio::select! {
-                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh, None, signals.wait()) => result,
+                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh, Default::default(), signals.wait()) => result,
                     _ = monitor.run_member() => Err(local("local status monitor stopped")),
                 };
             }

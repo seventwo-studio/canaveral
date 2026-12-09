@@ -1,6 +1,30 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - command:IssueIngressProjection
+      - feature:ingress-exact-ready-backend-projection
+      - feature:ingress-global-project-connection-shares
+      - feature:ingress-authenticated-projection-wire
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry
+          - canaveral_domain::apply::ingress::budget::tests::project_share_division_is_deterministic_and_conserves_capacity
+          - command_roundtrip::command_roundtrip
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_wire_binds_version_nonce_controller_and_exact_recipient
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_wire_reports_the_failed_reply_stage
+          - canaverald-bin::node_enrolment::control::renewal_tests::ingress_snapshot_uses_authenticated_ingress_node_over_mtls
+  - capabilities:
+      - feature:ingress-tcp-forwarding-deadline-and-budgets
+      - feature:ingress-refresh-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::ingress::tests::ingress_policy_rejects_stale_or_foreign_projection_and_uses_earliest_deadline
+          - canaverald::ingress::tests::ingress_tcp_rotates_exact_backends_and_closes_withdrawn_streams
+          - canaverald::ingress::tests::ingress_tcp_enforces_node_limit_and_joins_streams_before_withdrawal_proof
+          - canaverald-bin::node_enrolment::control::ingress_control::tests::refresh_limit_is_rolling_configurable_and_node_scoped
+  - capabilities:
       - feature:tcp-ingress-publication-authority
       - query:Ingress
       - command:SetIngressLimits

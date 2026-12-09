@@ -461,6 +461,7 @@ pub async fn ingress_conformance(store: &impl Store, at: Timestamp) {
     let confirm = |node, generation| Mutation::ConfirmIngressWithdrawal {
         route,
         node,
+        identity_revision: Some(0),
         generation,
     };
     assert_eq!(
@@ -470,7 +471,12 @@ pub async fn ingress_conformance(store: &impl Store, at: Timestamp) {
             Actor::Internal,
             626,
             None,
-            confirm(node, generation)
+            Mutation::ConfirmIngressWithdrawal {
+                route,
+                node,
+                identity_revision: None,
+                generation
+            }
         )
         .await,
         Applied::Rejected(ErrorCode::IngressWithdrawalPending)
@@ -542,6 +548,7 @@ pub async fn ingress_conformance(store: &impl Store, at: Timestamp) {
             Mutation::ConfirmIngressWithdrawal {
                 route: other_route,
                 node,
+                identity_revision: Some(0),
                 generation: status(other_route).await.claim_generation.unwrap(),
             }
         )

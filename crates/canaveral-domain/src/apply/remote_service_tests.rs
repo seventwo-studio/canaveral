@@ -3733,3 +3733,6 @@ fn project_discovery_reads_a_different_service_on_another_host() {
         "10.128.0.66".parse::<std::net::Ipv4Addr>().unwrap()
     );
 }
+
+#[path = "remote_service_tests/ingress.rs"]
+mod ingress_projection;

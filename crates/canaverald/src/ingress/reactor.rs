@@ -1,0 +1,490 @@
+use super::*;
+
+struct Flow {
+    key: StreamKey,
+    project: ProjectScope,
+    task: JoinHandle<()>,
+}
+
+struct Working {
+    node: NodeActor,
+    clock: Arc<dyn Clock>,
+    connector: Arc<dyn Connector>,
+    policy: watch::Sender<Option<Arc<Policy>>>,
+    listeners: BTreeMap<ListenerKey, JoinHandle<()>>,
+    flows: Vec<Flow>,
+    next: BTreeMap<Object, usize>,
+    refused: BTreeMap<Object, (IngressRetirement, Refusal)>,
+    revision: u64,
+    restricted_revision: u64,
+    control_progress: Option<(u64, u64)>,
+    accepted: mpsc::Sender<(ListenerKey, TcpStream)>,
+}
+
+pub(super) async fn run(
+    node: NodeActor,
+    clock: Arc<dyn Clock>,
+    connector: Arc<dyn Connector>,
+    mut updates: mpsc::Receiver<Update>,
+) {
+    let (policy, _) = watch::channel(None);
+    let (accepted, mut accepts) = mpsc::channel(ACCEPT_QUEUE);
+    let mut current = Working {
+        node,
+        clock,
+        connector,
+        policy,
+        listeners: BTreeMap::new(),
+        flows: Vec::new(),
+        next: BTreeMap::new(),
+        refused: BTreeMap::new(),
+        revision: 0,
+        restricted_revision: 0,
+        control_progress: None,
+        accepted,
+    };
+    let mut sweep = tokio::time::interval(WATCH_INTERVAL);
+    loop {
+        tokio::select! {
+            biased;
+            _ = sweep.tick() => current.sweep().await,
+            update = updates.recv() => {
+                let Some(update) = update else { break };
+                match update {
+                    Update::Suspend { result } => {
+                        current.stop().await;
+                        while let Ok((_, stream)) = accepts.try_recv() { drop(stream); }
+                        let _ = result.send(());
+                    }
+                    Update::Apply { projection, horizon, ports, result } => {
+                        let reply = current.replace(projection, horizon, ports, &mut accepts).await;
+                        let _ = result.send(reply);
+                    }
+                    Update::Restrict { projection, boot, sent_nanos, result } => {
+                        let reply = current.restrict(projection, boot, sent_nanos, &mut accepts).await;
+                        let _ = result.send(reply);
+                    }
+                }
+            }
+            Some((listener, stream)) = accepts.recv() => current.accept(listener, stream),
+        }
+    }
+    current.stop().await;
+}
+
+impl Working {
+    async fn sweep(&mut self) {
+        let policy = self.policy.borrow().clone();
+        if let Some(policy) = policy {
+            if !policy.live(self.clock.as_ref()) {
+                self.stop().await;
+            }
+        }
+        self.flows.retain(|flow| !flow.task.is_finished());
+        self.listeners.retain(|_, task| !task.is_finished());
+    }
+
+    async fn stop(&mut self) {
+        self.policy.send_replace(None);
+        for (_, task) in std::mem::take(&mut self.listeners) {
+            finish(task).await;
+        }
+        for flow in self.flows.drain(..) {
+            finish(flow.task).await;
+        }
+        self.next.clear();
+    }
+
+    async fn replace(
+        &mut self,
+        projection: IngressProjection,
+        horizon: Horizon,
+        ports: Vec<BoundPort>,
+        accepts: &mut mpsc::Receiver<(ListenerKey, TcpStream)>,
+    ) -> io::Result<Report> {
+        if projection.revision <= self.revision || projection.revision < self.restricted_revision {
+            return Err(invalid());
+        }
+        let revision = projection.revision;
+        let logical = projection.clock;
+        let progress = match self.control_progress {
+            Some((last, since)) if logical == last => {
+                if horizon.sent_nanos.saturating_sub(since) >= nanos(MAX_SNAPSHOT_AGE) {
+                    return Err(invalid());
+                }
+                (last, since)
+            }
+            Some((last, _)) if logical < last => return Err(invalid()),
+            _ => (logical, horizon.sent_nanos),
+        };
+        let withdrawals = projection.withdrawals.clone();
+        let policy = Arc::new(Policy::validated(
+            self.node,
+            self.clock.as_ref(),
+            horizon,
+            projection,
+        )?);
+        if ports.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE) {
+            return Err(invalid());
+        }
+        // Validate socket ownership before changing the current policy.
+        let mut new_ports = BTreeMap::new();
+        for port in ports {
+            port.listener.set_nonblocking(true)?;
+            let key = ListenerKey {
+                route: port.route,
+                generation: port.generation,
+                address: port.listener.local_addr()?,
+            };
+            if !policy.listener(key)
+                || self.listeners.contains_key(&key)
+                || new_ports
+                    .insert(key, TcpListener::from_std(port.listener)?)
+                    .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+
+        self.revision = revision;
+        self.control_progress = Some(progress);
+        self.policy.send_replace(Some(Arc::clone(&policy)));
+        self.prune(&policy, accepts).await;
+        for (key, listener) in new_ports {
+            let accepted = self.accepted.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    if accepted.try_send((key, stream)).is_err() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            self.listeners.insert(key, task);
+        }
+        let mut report = self.report(withdrawals);
+        report.refused = std::mem::take(&mut self.refused).into_values().collect();
+        Ok(report)
+    }
+
+    async fn restrict(
+        &mut self,
+        projection: IngressProjection,
+        boot: Uuid,
+        sent_nanos: u64,
+        accepts: &mut mpsc::Receiver<(ListenerKey, TcpStream)>,
+    ) -> io::Result<Report> {
+        let revision = projection.revision;
+        if revision <= self.revision || revision <= self.restricted_revision {
+            return Err(invalid());
+        }
+        let withdrawals = projection.withdrawals.clone();
+        let allowed = Policy::validated(
+            self.node,
+            self.clock.as_ref(),
+            Horizon {
+                boot,
+                sent_nanos,
+                lease_deadline_nanos: u64::MAX,
+            },
+            projection,
+        )?;
+        self.restricted_revision = revision;
+        let current = self.policy.borrow().clone();
+        if let Some(current) = current {
+            let mut policy = (*current).clone();
+            policy.node_limit = policy.node_limit.min(allowed.node_limit);
+            policy.publications.retain(|route, publication| {
+                let Some(new) = allowed.publications.get(route) else {
+                    return false;
+                };
+                if publication.generation != new.generation
+                    || publication.source != new.source
+                    || publication.source_slice_generation != new.source_slice_generation
+                    || publication.assignment_id != new.assignment_id
+                    || publication.port != new.port
+                    || publication.addresses != new.addresses
+                {
+                    return false;
+                }
+                publication.project_connections =
+                    publication.project_connections.min(new.project_connections);
+                publication.backends.retain(|old| {
+                    new.backends
+                        .iter()
+                        .any(|backend| same_backend(old, backend))
+                });
+                !publication.backends.is_empty()
+            });
+            let policy = Arc::new(policy);
+            self.policy.send_replace(Some(Arc::clone(&policy)));
+            self.prune(&policy, accepts).await;
+        } else {
+            while let Ok((_, stream)) = accepts.try_recv() {
+                drop(stream);
+            }
+        }
+        Ok(self.report(withdrawals))
+    }
+
+    async fn prune(
+        &mut self,
+        policy: &Policy,
+        accepts: &mut mpsc::Receiver<(ListenerKey, TcpStream)>,
+    ) {
+        let retired: Vec<_> = self
+            .listeners
+            .keys()
+            .copied()
+            .filter(|key| !policy.listener(*key))
+            .collect();
+        for key in retired {
+            if let Some(task) = self.listeners.remove(&key) {
+                finish(task).await;
+            }
+        }
+        let mut keep = Vec::new();
+        let mut project_counts = BTreeMap::new();
+        for flow in self.flows.drain(..) {
+            let count = project_counts.entry(flow.project).or_insert(0_u16);
+            if !flow.task.is_finished()
+                && policy.permits(self.clock.as_ref(), flow.key)
+                && keep.len() < usize::from(policy.node_limit)
+                && policy
+                    .publications
+                    .get(&flow.key.route)
+                    .is_some_and(|p| *count < p.project_connections)
+            {
+                *count += 1;
+                keep.push(flow);
+            } else {
+                finish(flow.task).await;
+            }
+        }
+        self.flows = keep;
+        // All removed accept tasks have joined. Empty the bounded handoff
+        // queue before reporting any listener and its connections closed.
+        while let Ok((key, stream)) = accepts.try_recv() {
+            self.accept(key, stream);
+        }
+        self.next
+            .retain(|route, _| policy.publications.contains_key(route));
+        self.refused.retain(|route, (retirement, _)| {
+            policy
+                .publications
+                .get(route)
+                .is_some_and(|current| current.generation == retirement.generation)
+        });
+    }
+
+    fn report(&self, withdrawals: Vec<IngressRetirement>) -> Report {
+        let bound = self
+            .listeners
+            .keys()
+            .map(|key| BoundAddress {
+                listener: IngressRetirement {
+                    route: key.route,
+                    generation: key.generation,
+                },
+                address: key.address,
+            })
+            .collect();
+        let listening = self
+            .listeners
+            .keys()
+            .map(|key| (key.route, key.generation))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|(route, generation)| IngressRetirement { route, generation })
+            .collect();
+
+        Report {
+            closed: withdrawals,
+            listening,
+            bound,
+            refused: Vec::new(),
+        }
+    }
+
+    fn accept(&mut self, listener: ListenerKey, stream: TcpStream) {
+        let Some(policy) = self.policy.borrow().clone() else {
+            return;
+        };
+        if !self.listeners.contains_key(&listener) || !policy.live(self.clock.as_ref()) {
+            return;
+        }
+        let Some(publication) = policy.publications.get(&listener.route) else {
+            return;
+        };
+        let Some(project) = project(listener.route) else {
+            return;
+        };
+        let refusal = if self.flows.len() >= usize::from(policy.node_limit) {
+            Some(Refusal::NodeConnectionLimitExhausted)
+        } else if self
+            .flows
+            .iter()
+            .filter(|flow| flow.project == project)
+            .count()
+            >= usize::from(publication.project_connections)
+        {
+            Some(Refusal::ProjectConnectionShareExhausted)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            self.refused.insert(
+                listener.route,
+                (
+                    IngressRetirement {
+                        route: listener.route,
+                        generation: listener.generation,
+                    },
+                    refusal,
+                ),
+            );
+            return;
+        }
+        let index = self.next.entry(listener.route).or_default();
+        let count = publication.backends.len();
+        if count == 0 {
+            return;
+        }
+        let template = StreamKey {
+            route: listener.route,
+            generation: listener.generation,
+            backend: publication.backends[0],
+        };
+        let chosen = (0..count).find_map(|offset| {
+            let trial = (*index + offset) % count;
+            let key = StreamKey {
+                backend: publication.backends[trial],
+                ..template
+            };
+            policy
+                .permits(self.clock.as_ref(), key)
+                .then_some((trial, key))
+        });
+        let Some((trial, key)) = chosen else { return };
+        *index = (trial + 1) % count;
+        let connector = Arc::clone(&self.connector);
+        let clock = Arc::clone(&self.clock);
+        let watch = self.policy.subscribe();
+        let publication = publication.clone();
+        let task = tokio::spawn(async move {
+            let _ = serve(stream, connector, clock, watch, publication, key).await;
+        });
+        self.flows.push(Flow { key, task, project });
+    }
+}
+
+async fn finish(task: JoinHandle<()>) {
+    task.abort();
+    let _ = task.await;
+}
+
+async fn serve(
+    stream: TcpStream,
+    connector: Arc<dyn Connector>,
+    clock: Arc<dyn Clock>,
+    watch: watch::Receiver<Option<Arc<Policy>>>,
+    publication: IngressPublication,
+    key: StreamKey,
+) -> io::Result<()> {
+    let open = || {
+        watch
+            .borrow()
+            .as_ref()
+            .is_some_and(|policy| policy.permits(clock.as_ref(), key))
+    };
+    if !open() {
+        return Err(closed());
+    }
+    let (_, now) = clock.sample().ok_or_else(closed)?;
+    let activity = AtomicU64::new(now);
+    let guard = async {
+        let mut tick = tokio::time::interval(WATCH_INTERVAL);
+        loop {
+            let (_, now) = clock.sample().ok_or_else(closed)?;
+            if !open()
+                || now.saturating_sub(activity.load(Ordering::Relaxed)) >= nanos(IDLE_TIMEOUT)
+            {
+                return Err(closed());
+            }
+            tick.tick().await;
+        }
+    };
+    let forward = async {
+        let backend = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connector.connect(&publication, key.backend),
+        )
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        if backend.peer_addr()? != SocketAddr::new(key.backend.address.into(), key.backend.port)
+            || backend.local_addr()?.ip() != std::net::IpAddr::V4(publication.source)
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let (a_read, a_write) = stream.into_split();
+        let (b_read, b_write) = backend.into_split();
+        tokio::try_join!(
+            relay(a_read, b_write, &open, clock.as_ref(), &activity),
+            relay(b_read, a_write, &open, clock.as_ref(), &activity),
+        )?;
+        Ok(())
+    };
+    let mut changed = watch.clone();
+    let withdrawal = async {
+        loop {
+            changed.changed().await.map_err(|_| closed())?;
+            if !open() {
+                return Err(closed());
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        result = withdrawal => result,
+        result = guard => result,
+        result = forward => result,
+    }
+}
+
+async fn relay(
+    reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    open: &impl Fn() -> bool,
+    clock: &dyn Clock,
+    activity: &AtomicU64,
+) -> io::Result<()> {
+    let mut buf = vec![0; BUFFER_BYTES];
+    loop {
+        reader.readable().await?;
+        if !open() {
+            return Err(closed());
+        }
+        let n = match reader.try_read(&mut buf) {
+            Ok(0) => return writer.shutdown().await,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(error),
+        };
+        let mut remaining = &buf[..n];
+        while !remaining.is_empty() {
+            writer.writable().await?;
+            if !open() {
+                return Err(closed());
+            }
+            match writer.try_write(remaining) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(n) => {
+                    let (_, now) = clock.sample().ok_or_else(closed)?;
+                    activity.fetch_max(now, Ordering::Relaxed);
+                    remaining = &remaining[n..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
