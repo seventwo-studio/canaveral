@@ -1431,6 +1431,7 @@ pub(super) fn publish(
     }));
     value.conditions = projected;
     value.replica_steps.clear();
+    value.ingress_routes.clear();
     let list_key = RecordKey::Subject(Subject::Object(obj(
         Collection::PermanentLive {
             project: value.project,
@@ -1554,6 +1555,7 @@ pub(super) fn prepare(
                 observed: Vec::new(),
                 conditions: Vec::new(),
                 replica_steps: Vec::new(),
+                ingress_routes: Vec::new(),
             },
         )?;
         redact_write(&mut plan, identity);
@@ -1583,6 +1585,14 @@ pub(super) fn prepare(
                 version: value.version,
             }));
         }
+    }
+    if kind == PermanentKind::Route
+        && matches!(
+            command.mutation,
+            EditPermanent { .. } | DeletePermanent { .. }
+        )
+    {
+        ingress::require_unclaimed(reader, object)?;
     }
     match &command.mutation {
         ReportServiceProbe { work, report } => {

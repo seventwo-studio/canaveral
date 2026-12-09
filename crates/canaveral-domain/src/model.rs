@@ -492,6 +492,36 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    SetIngressLimits {
+        limits: crate::IngressLimits,
+    },
+    SetIngressAddresses {
+        node_id: Uuid,
+        addresses: Vec<std::net::IpAddr>,
+    },
+    SetIngressDelegation {
+        project: ProjectScope,
+        ranges: Vec<crate::IngressPortRange>,
+    },
+    SetIngressPermission {
+        member: Object,
+        allowed: bool,
+    },
+    PublishIngress {
+        route: Object,
+        binds: Vec<crate::IngressBind>,
+        route_generation: Version,
+    },
+    WithdrawIngress {
+        route: Object,
+    },
+    /// A node reports a durable retirement floor after closing the listener
+    /// and all its streams. Control may instead apply a confirmed fence.
+    ConfirmIngressWithdrawal {
+        route: Object,
+        node: NodeActor,
+        generation: Version,
+    },
     RemotePlacement {
         controller: NodeActor,
         time: crate::PlacementTime,
@@ -895,6 +925,7 @@ pub enum Command {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Applied {
+    IngressStatus(crate::IngressStatus),
     Resource(Resource),
     Session(Session),
     EphemeralNotices(Vec<crate::EphemeralNotice>),
@@ -1020,6 +1051,20 @@ errors! {
     EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
     EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
+    IngressInvalid => ("ingress_invalid", 400, "Invalid TCP publication"),
+    IngressWildcardAddress => ("ingress_wildcard_address", 400, "A wildcard cannot be a listener address"),
+    IngressLoopbackAddress => ("ingress_loopback_address", 400, "A loopback address cannot be a listener address"),
+    IngressMeshAddress => ("ingress_mesh_address", 400, "A mesh address cannot be a listener address"),
+    IngressProjectAddress => ("ingress_project_address", 400, "A project address cannot be a listener address"),
+    IngressAddressDenied => ("ingress_address_denied", 400, "Listener address is not allowed"),
+    IngressPortNotDelegated => ("ingress_port_not_delegated", 403, "Port is outside the project delegation"),
+    IngressPortTaken => ("ingress_port_taken", 409, "Port is already reserved"),
+    IngressRouteLimit => ("ingress_route_limit", 409, "Project publication limit reached"),
+    IngressListenerLimit => ("ingress_listener_limit", 409, "Ingress node listener limit reached"),
+    IngressAttachmentUnavailable => ("ingress_attachment_unavailable", 409, "Ingress attachment could not be reserved"),
+    IngressNodeUnavailable => ("ingress_node_unavailable", 409, "Ingress node is unavailable"),
+    IngressWithdrawalPending => ("ingress_withdrawal_pending", 409, "Listener withdrawal has not been proved"),
+    IngressClaimStale => ("ingress_claim_stale", 409, "Publication generation changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
     ControlQuorumUnavailable => ("control_quorum_unavailable", 503, "Control quorum unavailable"),

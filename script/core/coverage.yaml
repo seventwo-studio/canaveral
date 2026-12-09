@@ -1,6 +1,65 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:tcp-ingress-publication-authority
+      - query:Ingress
+      - command:SetIngressLimits
+      - command:SetIngressAddresses
+      - command:SetIngressDelegation
+      - command:SetIngressPermission
+      - command:PublishIngress
+      - command:WithdrawIngress
+      - command:ConfirmIngressWithdrawal
+      - error:ingress_invalid
+      - error:ingress_wildcard_address
+      - error:ingress_loopback_address
+      - error:ingress_mesh_address
+      - error:ingress_project_address
+      - error:ingress_address_denied
+      - error:ingress_port_not_delegated
+      - error:ingress_port_taken
+      - error:ingress_route_limit
+      - error:ingress_listener_limit
+      - error:ingress_attachment_unavailable
+      - error:ingress_node_unavailable
+      - error:ingress_withdrawal_pending
+      - error:ingress_claim_stale
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::testing::tests::memory_store_ingress_conforms
+          - canaveral_store::tests::sqlite_store_ingress_conforms
+          - canaveral_domain::apply::ingress::tests::fence_requires_the_exact_claim_and_its_grant_deadline
+          - canaveral_domain::apply::ingress::tests::ingress_allocations_for_multiple_hosts_compose_in_one_transaction
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - api:getIngressLimits
+      - api:setIngressLimits
+      - api:getIngressAddresses
+      - api:setIngressAddresses
+      - api:getIngressDelegation
+      - api:setIngressDelegation
+      - api:getIngressPermission
+      - api:setIngressPermission
+      - api:getIngressPublication
+      - api:publishIngress
+      - api:withdrawIngress
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+          - http::ingress_cases::publication_rechecks_permission_before_replay
+  - capabilities:
+      - feature:ingress-store-format
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::wire::frame_parser_refuses_predecessor_magic_with_valid_header
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+          - canaveral_store::tests::combined_layout_can_snapshot_and_restore
+          - canaveral_store::replication::tests::tls_processes::obsolete_alpn_is_refused_as_a_version_mismatch
+  - capabilities:
       - feature:service-container-command-arguments
       - feature:service-process-shared-argument-rule
     checks:

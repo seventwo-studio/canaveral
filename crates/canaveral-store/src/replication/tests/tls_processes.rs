@@ -988,6 +988,7 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
         b"canaveral-store/19",
         b"canaveral-store/20",
         b"canaveral-store/21",
+        b"canaveral-store/22",
     ];
     for &alpn in predecessors {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);

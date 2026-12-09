@@ -1691,6 +1691,355 @@ paths:
         "429": {$ref: '#/components/responses/Problem429'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
+  /installation/ingress-limits:
+    get:
+      operationId: getIngressLimits
+      x-domain-binding: "QueryKind::Ingress(Limits)"
+      summary: Read ingress limits
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IngressLimits'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setIngressLimits
+      x-domain-binding: "Mutation::SetIngressLimits"
+      summary: Set ingress limits
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/IngressLimits'}
+      responses:
+        "204": {description: Accepted}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /nodes/{nodeId}/ingress-addresses:
+    parameters:
+      - {in: path, name: nodeId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+    get:
+      operationId: getIngressAddresses
+      x-domain-binding: "QueryKind::Ingress(Addresses)"
+      summary: Read ingress addresses
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IngressAddresses'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setIngressAddresses
+      x-domain-binding: "Mutation::SetIngressAddresses"
+      summary: Set ingress addresses
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/IngressAddresses'}
+      responses:
+        "204": {description: Accepted}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ingress-delegation:
+    parameters:
+      - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+    get:
+      operationId: getIngressDelegation
+      x-domain-binding: "QueryKind::Ingress(Delegation)"
+      summary: Read ingress delegation
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IngressDelegation'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setIngressDelegation
+      x-domain-binding: "Mutation::SetIngressDelegation"
+      summary: Set ingress delegation
+      x-authorization:
+        - action: configure_ingress
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/IngressDelegation'}
+      responses:
+        "204": {description: Accepted}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission:
+    parameters:
+      - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - {in: path, name: projectMemberId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+    get:
+      operationId: getIngressPermission
+      x-domain-binding: "QueryKind::Ingress(Permission)"
+      summary: Read ingress permission
+      x-authorization:
+        - action: manage_project_members
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IngressPermission'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setIngressPermission
+      x-domain-binding: "Mutation::SetIngressPermission"
+      summary: Set ingress permission
+      x-authorization:
+        - action: manage_project_members
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/IngressPermission'}
+      responses:
+        "204": {description: Accepted}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication:
+    parameters:
+      - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+    get:
+      operationId: getIngressPublication
+      x-domain-binding: "QueryKind::Ingress(Publication)"
+      summary: Read ingress publication
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IngressStatus'}
+          headers:
+            ETag:
+              required: false
+              description: Publication generation when a claim exists.
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: publishIngress
+      x-domain-binding: "Mutation::PublishIngress"
+      summary: Reserve a TCP publication
+      description: Requires an explicit project member publication grant.
+      x-authorization:
+        - action: publish_ingress
+          actors: [project_owner, member]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/IngressPublish'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IngressStatus'}
+          headers:
+            ETag:
+              description: Publication generation when a claim exists.
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    delete:
+      operationId: withdrawIngress
+      x-domain-binding: "Mutation::WithdrawIngress"
+      summary: Withdraw a TCP publication
+      description: Requires an explicit project member publication grant. A project owner can also withdraw a claim.
+      x-authorization:
+        - action: publish_ingress
+          actors: [project_owner, member]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+        - {$ref: '#/components/parameters/IfMatch'}
+      responses:
+        "204": {description: Accepted}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "412": {$ref: '#/components/responses/Problem412'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
   /installation:
     get:
       operationId: getInstallation
@@ -3758,7 +4107,7 @@ components:
                   status:
                     const: 400
                   code:
-                    enum: [invalid_request, volume_size_invalid]
+                    enum: [ingress_invalid, ingress_wildcard_address, ingress_loopback_address, ingress_mesh_address, ingress_project_address, ingress_address_denied, invalid_request, volume_size_invalid]
     Problem401:
       description: Authentication required or credentials invalid
       content:
@@ -3782,7 +4131,7 @@ components:
                   status:
                     const: 403
                   code:
-                    enum: [forbidden, origin_rejected, certificate_change_forbidden, volume_report_authority]
+                    enum: [ingress_port_not_delegated, forbidden, origin_rejected, certificate_change_forbidden, volume_report_authority]
     Problem404:
       description: Resource not found
       content:
@@ -3830,7 +4179,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale]
+                    enum: [ingress_port_taken, ingress_route_limit, ingress_listener_limit, ingress_attachment_unavailable, ingress_node_unavailable, ingress_withdrawal_pending, ingress_claim_stale, operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale]
     Problem410:
       description: Cursor expired
       content:
@@ -4466,10 +4815,84 @@ components:
       properties:
         spec: { $ref: "#/components/schemas/ServiceSpec" }
         manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    IngressLimits:
+      type: object
+      additionalProperties: false
+      required: [projectRoutes, projectConnections, nodeListeners, nodeConnections, nodeRefreshesPerFiveSeconds]
+      properties:
+        projectRoutes: {type: integer, minimum: 1, maximum: 256}
+        projectConnections: {type: integer, minimum: 1, maximum: 65535}
+        nodeListeners: {type: integer, minimum: 1, maximum: 512}
+        nodeConnections: {type: integer, minimum: 1, maximum: 65535}
+        nodeRefreshesPerFiveSeconds: {type: integer, minimum: 1, maximum: 512}
+    IngressAddress:
+      type: string
+      description: Exact IPv4 or IPv6 listener address. Wildcard, loopback and project or mesh addresses are excluded.
+    IngressAddresses:
+      type: object
+      additionalProperties: false
+      required: [addresses]
+      properties:
+        addresses: {type: array, maxItems: 32, items: {$ref: '#/components/schemas/IngressAddress'}}
+    IngressDelegation:
+      type: object
+      additionalProperties: false
+      required: [ranges]
+      properties:
+        ranges:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            additionalProperties: false
+            required: [first, last]
+            properties:
+              first: {type: integer, minimum: 1, maximum: 65535}
+              last: {type: integer, minimum: 1, maximum: 65535}
+    IngressPermission:
+      type: object
+      additionalProperties: false
+      required: [allowed]
+      properties:
+        allowed: {type: boolean}
+    IngressPublish:
+      type: object
+      additionalProperties: false
+      required: [routeGeneration, binds]
+      properties:
+        routeGeneration: {$ref: '#/components/schemas/Version'}
+        binds:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            type: object
+            additionalProperties: false
+            required: [nodeId, addresses]
+            properties:
+              nodeId: {$ref: '#/components/schemas/Id'}
+              addresses: {type: array, minItems: 1, maxItems: 32, uniqueItems: true, items: {$ref: '#/components/schemas/IngressAddress'}}
+    IngressStatus:
+      type: object
+      required: [routeId, port, claimGeneration, state, reason]
+      properties:
+        routeId: {$ref: '#/components/schemas/Id'}
+        port: {type: [integer, 'null'], minimum: 1, maximum: 65535}
+        claimGeneration:
+          anyOf:
+            - {$ref: '#/components/schemas/Version'}
+            - {type: 'null'}
+        state: {enum: [inert, pending, withdrawing]}
+        reason: {enum: [publication_required, listener_pending, backend_unresolved, node_unavailable, bind_address_revoked, delegation_revoked, withdrawal_pending]}
     ServiceResource:
       type: object
       required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
       properties:
+        ingressRoutes:
+          description: Publication placement and the current reason for withheld traffic on a single-resource read.
+          type: array
+          items: {$ref: '#/components/schemas/IngressStatus'}
+          maxItems: 256
         id: { $ref: "#/components/schemas/Id" }
         project: { $ref: "#/components/schemas/PermanentProjectScope" }
         spec: { $ref: "#/components/schemas/ServiceSpec" }
@@ -4535,6 +4958,11 @@ components:
       type: object
       required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
       properties:
+        ingressRoutes:
+          description: Publication placement and the current reason for withheld traffic on a single-resource read.
+          type: array
+          items: {$ref: '#/components/schemas/IngressStatus'}
+          maxItems: 256
         id: { $ref: "#/components/schemas/Id" }
         project: { $ref: "#/components/schemas/PermanentProjectScope" }
         spec: { $ref: "#/components/schemas/RouteSpec" }
@@ -5236,6 +5664,20 @@ components:
     ErrorCode:
       type: string
       enum:
+        - ingress_invalid
+        - ingress_wildcard_address
+        - ingress_loopback_address
+        - ingress_mesh_address
+        - ingress_project_address
+        - ingress_address_denied
+        - ingress_port_not_delegated
+        - ingress_port_taken
+        - ingress_route_limit
+        - ingress_listener_limit
+        - ingress_attachment_unavailable
+        - ingress_node_unavailable
+        - ingress_withdrawal_pending
+        - ingress_claim_stale
         - volume_size_invalid
         - volume_shrink
         - volume_topology_unsupported

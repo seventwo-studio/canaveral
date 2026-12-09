@@ -218,6 +218,31 @@ pub(crate) fn timed(seconds: Option<u32>, mutation: Mutation) -> Mutation {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngressAddressInput {
+    addresses: Vec<std::net::IpAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngressDelegationInput {
+    ranges: Vec<IngressPortRange>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngressPermissionInput {
+    allowed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct IngressPublishInput {
+    binds: Vec<IngressBind>,
+    route_generation: Version,
+}
+
 pub(super) async fn mutation(
     endpoint: Endpoint,
     method: &Method,
@@ -235,6 +260,47 @@ pub(super) async fn mutation(
             .ok_or(ErrorCode::Internal)
     };
     Ok(match (endpoint, method) {
+        (IngressLimits, &Method::PUT) => Mutation::SetIngressLimits {
+            limits: body(request).await?,
+        },
+        (IngressAddresses, &Method::PUT) => {
+            let mut input: IngressAddressInput = body(request).await?;
+            input.addresses.sort_unstable();
+            Mutation::SetIngressAddresses {
+                node_id: required(ids.node_id)?,
+                addresses: input.addresses,
+            }
+        }
+        (IngressDelegation, &Method::PUT) => {
+            let mut input: IngressDelegationInput = body(request).await?;
+            input.ranges.sort_unstable();
+            Mutation::SetIngressDelegation {
+                project: ids.project()?,
+                ranges: input.ranges,
+            }
+        }
+        (IngressPermission, &Method::PUT) => {
+            let input: IngressPermissionInput = body(request).await?;
+            Mutation::SetIngressPermission {
+                member: Endpoint::ProjectMember.object(&ids)?,
+                allowed: input.allowed,
+            }
+        }
+        (IngressPublication, &Method::PUT) => {
+            let mut input: IngressPublishInput = body(request).await?;
+            input.binds.sort_by_key(|bind| bind.node_id);
+            for bind in &mut input.binds {
+                bind.addresses.sort_unstable();
+            }
+            Mutation::PublishIngress {
+                route: Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?,
+                binds: input.binds,
+                route_generation: input.route_generation,
+            }
+        }
+        (IngressPublication, &Method::DELETE) => Mutation::WithdrawIngress {
+            route: Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?,
+        },
         (ClearVolumeHold, &Method::PUT) | (DiscardVolumeCopy, &Method::PUT) => {
             let input: VolumeRecoveryInput = body(request).await?;
             let object = endpoint.object(&ids)?;

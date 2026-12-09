@@ -1,0 +1,114 @@
+use crate::{NodeActor, Object, ProjectScope, Timestamp, Version};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
+use uuid::Uuid;
+
+pub const MAX_INGRESS_BINDS: usize = 32;
+pub const MAX_INGRESS_PORT_RANGES: usize = 64;
+pub const MAX_INGRESS_NODES_PER_ROUTE: usize = 64;
+pub const MAX_INGRESS_LISTENERS_PER_NODE: u16 = 512;
+pub const MAX_INGRESS_ROUTES_PER_PROJECT: u16 = 256;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngressPortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressLimits {
+    pub project_routes: u16,
+    pub project_connections: u16,
+    pub node_listeners: u16,
+    pub node_connections: u16,
+    pub node_refreshes_per_five_seconds: u16,
+}
+
+impl Default for IngressLimits {
+    fn default() -> Self {
+        Self {
+            project_routes: 16,
+            project_connections: 1_024,
+            node_listeners: 64,
+            node_connections: 8_192,
+            node_refreshes_per_five_seconds: 64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressBind {
+    pub node_id: Uuid,
+    pub addresses: Vec<IpAddr>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressAttachment {
+    pub node: NodeActor,
+    pub addresses: Vec<IpAddr>,
+    pub assignment_id: Uuid,
+    pub address: Ipv4Addr,
+    pub slice_generation: Version,
+    // Any grant issued for this listener must first extend this watermark.
+    pub grant_deadline: Option<Timestamp>,
+    pub withdrawn: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressClaim {
+    pub route: Object,
+    pub route_generation: Version,
+    pub generation: Version,
+    pub port: u16,
+    pub withdrawal_reason: Option<IngressReason>,
+    pub attachments: Vec<IngressAttachment>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressStatus {
+    pub route_id: Uuid,
+    pub port: Option<u16>,
+    pub claim_generation: Option<Version>,
+    pub state: IngressState,
+    pub reason: IngressReason,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngressState {
+    Inert,
+    Pending,
+    Withdrawing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngressReason {
+    PublicationRequired,
+    ListenerPending,
+    BackendUnresolved,
+    NodeUnavailable,
+    BindAddressRevoked,
+    DelegationRevoked,
+    WithdrawalPending,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IngressQuery {
+    Limits,
+    Addresses { node_id: Uuid },
+    Delegation { project: ProjectScope },
+    Permission { member: Object },
+    Publication { route: Object },
+}

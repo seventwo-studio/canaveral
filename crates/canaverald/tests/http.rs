@@ -27,6 +27,9 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+#[path = "http/ingress.rs"]
+mod ingress_cases;
+
 const PASSWORD: &str = "canaveral test credential password sentinel";
 const PROTOCOL: &str = "canaveral.watch.v1";
 const METHODS: &[&str] = &["get", "put", "patch", "delete"];
@@ -180,7 +183,8 @@ impl Reply {
                         &value,
                     );
                 } else {
-                    let optional = (self.status == 412 && name == "ETag")
+                    let optional = spec["required"] == false
+                        || (self.status == 412 && name == "ETag")
                         || name == "Set-Cookie"
                         || (name == "Canaveral-Leader"
                             && self.json()["code"] != "control_leader_required")
@@ -1060,12 +1064,21 @@ async fn key(
 
 impl Fixture {
     async fn build() -> Self {
+        Self::build_with_ingress(false).await
+    }
+
+    async fn build_with_ingress(ingress: bool) -> Self {
         let s = Arc::new(MemoryStore::default());
-        let work = tempfile::tempdir().unwrap();
-        let bootstrap = initialise(&*s, work.path(), "Canaveral", "Node", false)
-            .await
-            .unwrap();
-        let used_setup = bootstrap.setup_credential.unwrap();
+        let used_setup = if ingress {
+            ingress_cases::initialise_linux(&s).await
+        } else {
+            let work = tempfile::tempdir().unwrap();
+            initialise(&*s, work.path(), "Canaveral", "Node", false)
+                .await
+                .unwrap()
+                .setup_credential
+                .unwrap()
+        };
         let operator = person(&s, &used_setup).await;
         let node = s
             .read(Query {
@@ -1554,6 +1567,14 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
+        "setIngressLimits" => Some(json!(IngressLimits::default())),
+        "setIngressAddresses" => Some(json!({"addresses": [ingress_cases::ADDRESS]})),
+        "setIngressDelegation" => Some(json!({"ranges": [{"first":9000,"last":9100}]})),
+        "setIngressPermission" => Some(json!({"allowed":true})),
+        "publishIngress" => {
+            ids.insert("resourceId", ingress_cases::actor_route(actor));
+            Some(ingress_cases::publish_body(f.node))
+        }
         "manageControlMembership" => {
             Some(json!({"action":"withdraw","intentPosition":{"term":1,"index":0,"leader":id(1)}}))
         }
@@ -2036,12 +2057,15 @@ async fn tenant_matrix() {
         if uncovered_operations().contains(operation["operationId"].as_str().unwrap()) {
             continue;
         }
-        let mut f = Fixture::build().await;
+        let name = operation["operationId"].as_str().unwrap();
+        let ingress = matches!(name, "publishIngress" | "withdrawIngress");
+        let mut f = Fixture::build_with_ingress(ingress).await;
         let kind = permanent_kind(template);
-        if let Some(kind) = kind {
+        if ingress {
+            ingress_cases::seed(&f, name == "withdrawIngress").await;
+        } else if let Some(kind) = kind {
             seed_permanent_matrix(&mut f, kind).await;
         }
-        let name = operation["operationId"].as_str().unwrap();
         let volumes = template.contains("/volumes");
         if volumes {
             let owner = session_actor(f.auth("project_owner"));

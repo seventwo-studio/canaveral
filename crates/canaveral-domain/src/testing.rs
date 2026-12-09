@@ -4,6 +4,9 @@
 use crate::*;
 use uuid::Uuid;
 
+mod ingress;
+pub use ingress::ingress_conformance;
+
 const AT: Timestamp = 1_000;
 
 fn id(value: u128) -> Uuid {
@@ -2931,6 +2934,11 @@ mod tests {
                 Poll::Pending => thread::park(),
             }
         }
+    }
+
+    #[test]
+    fn memory_store_ingress_conforms() {
+        block_on(ingress_conformance(&MemoryStore::default(), AT));
     }
 
     #[test]

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod ephemeral;
+mod ingress;
 mod maintenance;
 mod mutation;
 mod permanent;
@@ -26,6 +27,16 @@ pub(crate) use remote_service::committed_container_work;
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
+    IngressLimits,
+    IngressAddresses(NodeActor),
+    IngressDelegation(ProjectScope),
+    IngressPermission(Object),
+    IngressClaim(Object),
+    IngressPort(u16),
+    IngressProject(ProjectScope),
+    IngressNode(NodeActor),
+    IngressSequence,
+    IngressFence(NodeActor),
     MeshPlacementAdmission(Uuid),
     ProjectNetworkSlots,
     ProjectNetwork(ProjectScope),
@@ -193,6 +204,12 @@ pub struct SetupRecord {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
+    IngressLimits(IngressLimits),
+    IngressAddresses(Vec<std::net::IpAddr>),
+    IngressDelegation(Vec<IngressPortRange>),
+    IngressClaim(Box<IngressClaim>),
+    IngressRoutes(Vec<Object>),
+    IngressPermission,
     MeshPlacementAdmission(MeshPlacementAdmission),
     ProjectNetworkSlots(Vec<u8>),
     ProjectNetwork(project_network::ProjectNetwork),
@@ -960,6 +977,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }
         _ => {}
     }
+    ingress::guard(tx, identity, &command.mutation)?;
     ephemeral::guard(tx, identity, &command.mutation)?;
     permanent::guard(tx, identity, &command.mutation)?;
     storage::guard(tx, identity, &command.mutation)?;
@@ -1248,6 +1266,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
     let at = maintenance::clock(reader)?.at;
     let identity = identify(reader, query.actor, at)?;
     let value = match query.kind {
+        QueryKind::Ingress(query) => ingress::read(reader, identity, query)?,
         QueryKind::Get(Subject::Installation) => {
             check(
                 reader,
@@ -1269,6 +1288,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             if let Resource::Permanent(permanent) = &mut value {
                 remote_service::project_status(reader, object, permanent)
                     .map_err(projection_failure)?;
+                ingress::project_status(reader, object, permanent).map_err(projection_failure)?;
             }
             View::Resource(value)
         }

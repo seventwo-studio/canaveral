@@ -121,7 +121,70 @@ fn samples() -> Golden {
             enrolment_key: "fixture-enrolled-public-key".into(),
         })
     };
+    let route = Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Route,
+        },
+        id,
+    };
+    let ingress_member = Object {
+        collection: Collection::ProjectMembers { project },
+        id,
+    };
+    let session = Actor::Session(verifier);
+    let listener_address = "192.0.2.1".parse().unwrap();
     let mutations = [
+        (
+            session,
+            Mutation::SetIngressLimits {
+                limits: IngressLimits::default(),
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressAddresses {
+                node_id: remote_node.node_id,
+                addresses: vec![listener_address],
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressDelegation {
+                project,
+                ranges: vec![IngressPortRange {
+                    first: 9000,
+                    last: 9100,
+                }],
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressPermission {
+                member: ingress_member,
+                allowed: true,
+            },
+        ),
+        (
+            session,
+            Mutation::PublishIngress {
+                route,
+                route_generation: 1,
+                binds: vec![IngressBind {
+                    node_id: remote_node.node_id,
+                    addresses: vec![listener_address],
+                }],
+            },
+        ),
+        (session, Mutation::WithdrawIngress { route }),
+        (
+            Actor::Node(remote_node),
+            Mutation::ConfirmIngressWithdrawal {
+                route,
+                node: remote_node,
+                generation: 1,
+            },
+        ),
         remote(RemotePlacement::AttestMesh {
             node: remote_node,
             identity_revision: 3,
@@ -1249,6 +1312,7 @@ fn samples() -> Golden {
             .into_iter()
             .collect(),
             replica_steps: Vec::new(),
+            ingress_routes: Vec::new(),
         }))
     });
     let resources = [
@@ -1391,6 +1455,13 @@ fn samples() -> Golden {
             Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: issuer_deadline(at, 15).unwrap() }]),
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
+            Applied::IngressStatus(IngressStatus {
+                route_id: id,
+                port: Some(9000),
+                claim_generation: Some(1),
+                state: IngressState::Pending,
+                reason: IngressReason::ListenerPending,
+            }),
             Applied::VolumeDispatch(dispatch),
             Applied::PermanentVersionConflict { version: 2 },
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },

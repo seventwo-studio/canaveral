@@ -1633,6 +1633,13 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::FinishEphemeralPreemption { .. }
         | Mutation::FailEphemeral { .. }
         | Mutation::RemotePlacement { .. }
+        | Mutation::SetIngressLimits { .. }
+        | Mutation::SetIngressAddresses { .. }
+        | Mutation::SetIngressDelegation { .. }
+        | Mutation::SetIngressPermission { .. }
+        | Mutation::PublishIngress { .. }
+        | Mutation::WithdrawIngress { .. }
+        | Mutation::ConfirmIngressWithdrawal { .. }
         | Mutation::DestroyEphemeral { .. } => return None,
     })
 }

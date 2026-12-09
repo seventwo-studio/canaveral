@@ -105,6 +105,11 @@ impl<S: Store> State<S> {
 
 #[derive(Clone, Copy)]
 enum Endpoint {
+    IngressLimits,
+    IngressAddresses,
+    IngressDelegation,
+    IngressPermission,
+    IngressPublication,
     Installation,
     Diagnostics,
     ControlSet,
@@ -181,6 +186,17 @@ macro_rules! routes {
 }
 
 routes! {
+    GET "/installation/ingress-limits" => IngressLimits,
+    PUT "/installation/ingress-limits" => IngressLimits,
+    GET "/nodes/{nodeId}/ingress-addresses" => IngressAddresses,
+    PUT "/nodes/{nodeId}/ingress-addresses" => IngressAddresses,
+    GET "/organisations/{organisationId}/projects/{projectId}/ingress-delegation" => IngressDelegation,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ingress-delegation" => IngressDelegation,
+    GET "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission" => IngressPermission,
+    PUT "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission" => IngressPermission,
+    GET "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication" => IngressPublication,
+    PUT "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication" => IngressPublication,
+    DELETE "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication" => IngressPublication,
     GET "/organisations/{organisationId}/projects/{projectId}/volumes" => Volumes,
     GET "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
     PUT "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
@@ -624,6 +640,13 @@ async fn dispatch<S: Store + 'static>(
         other => (other, None),
     };
     match outcome {
+        Applied::IngressStatus(status) => {
+            let mut response = Json(&status).into_response();
+            if let Some(generation) = status.claim_generation {
+                set_etag(&mut response, generation);
+            }
+            Ok(response)
+        }
         Applied::EphemeralPolicyChanged { waiting, held } => Ok(Json(
             serde_json::json!({ "waitingOverLimit": waiting, "heldOverLimit": held }),
         )
@@ -805,6 +828,19 @@ async fn get<S: Store>(
     query: Option<&str>,
 ) -> ApiResult<Response> {
     let kind = match endpoint {
+        Endpoint::IngressLimits => QueryKind::Ingress(IngressQuery::Limits),
+        Endpoint::IngressAddresses => QueryKind::Ingress(IngressQuery::Addresses {
+            node_id: required(ids.node_id)?,
+        }),
+        Endpoint::IngressDelegation => QueryKind::Ingress(IngressQuery::Delegation {
+            project: ids.project()?,
+        }),
+        Endpoint::IngressPermission => QueryKind::Ingress(IngressQuery::Permission {
+            member: Endpoint::ProjectMember.object(ids)?,
+        }),
+        Endpoint::IngressPublication => QueryKind::Ingress(IngressQuery::Publication {
+            route: Endpoint::PermanentItem(PermanentKind::Route).object(ids)?,
+        }),
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
         Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
@@ -853,6 +889,19 @@ async fn get<S: Store>(
     match state.read(actor, kind).await?.value {
         View::Resource(resource) => {
             timed_resource_response(state, StatusCode::OK, resource, None).await
+        }
+        View::IngressLimits(limits) => Ok(Json(limits).into_response()),
+        View::IngressAddresses(addresses) => {
+            Ok(Json(json!({ "addresses": addresses })).into_response())
+        }
+        View::IngressDelegation(ranges) => Ok(Json(json!({ "ranges": ranges })).into_response()),
+        View::IngressPermission(allowed) => Ok(Json(json!({ "allowed": allowed })).into_response()),
+        View::IngressStatus(status) => {
+            let mut response = Json(&status).into_response();
+            if let Some(generation) = status.claim_generation {
+                set_etag(&mut response, generation);
+            }
+            Ok(response)
         }
         View::Me(me) => Ok(Json(me).into_response()),
         View::VolumeRecovery(status) => Ok(Json(status).into_response()),

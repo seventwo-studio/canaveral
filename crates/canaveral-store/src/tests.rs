@@ -242,6 +242,23 @@ async fn domain_conformance() {
 }
 
 #[tokio::test]
+async fn sqlite_store_ingress_conforms() {
+    let directory = tempdir().unwrap();
+    let id = Uuid::from_u128(1);
+    let store = SqliteStore::create(
+        directory.path().join("store.db"),
+        OpenOptions {
+            installation_id: Some(id),
+            node_id: Some(id),
+        },
+    )
+    .await
+    .unwrap();
+    canaveral_domain::testing::ingress_conformance(&store, AT).await;
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn operator_setup_rotation_is_durable_and_single_use() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
@@ -472,6 +489,9 @@ async fn foreign_or_newer_store_refused() {
         (31, 28),
         (database::SCHEMA_VERSION, 28),
         (31, database::RAFT_FORMAT),
+        (32, 29),
+        (database::SCHEMA_VERSION, 29),
+        (32, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),

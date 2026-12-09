@@ -36,6 +36,8 @@ pub enum Action {
     ReadVolume,
     WriteVolume,
     WritePermanent,
+    PublishIngress,
+    ConfigureIngress,
     ManagePermanent,
     UseEphemeral,
     ManageOrganisationEphemeral,
@@ -98,7 +100,10 @@ pub fn authorise(
     use Action::*;
     use Principal::*;
 
-    if matches!(action, ManageCluster | ReadNode | EditNode) {
+    if matches!(
+        action,
+        ManageCluster | ReadNode | EditNode | ConfigureIngress
+    ) {
         return match principal {
             Session { operator: true, .. } => Ok(()),
             Anonymous | RevokedSession | Setup { .. } => Err(ErrorCode::Unauthenticated),
@@ -174,7 +179,7 @@ pub fn authorise(
                 project: Some(ProjectRole::Owner | ProjectRole::Member),
                 ..
             },
-            UseProject | UseEphemeral | WritePermanent | WriteVolume,
+            UseProject | UseEphemeral | WritePermanent | WriteVolume | PublishIngress,
         ) => true,
         (
             Session {

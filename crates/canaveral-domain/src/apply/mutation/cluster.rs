@@ -1005,6 +1005,7 @@ pub(super) fn prepare(
             if hold.fenced {
                 permanent::fence(&mut plan, reader, *node)?;
                 project_network::fence(&mut plan, reader, *node)?;
+                ingress::fence(&mut plan, reader, *node)?;
             }
             for key in released {
                 let RecordKey::AssignmentNode(workload) = key else {
