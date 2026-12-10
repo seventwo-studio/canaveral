@@ -91,7 +91,8 @@ enum AttachAdmission: Equatable {
     lazy var fence = FenceWatch(notice: { [weak self] in
         Task { @MainActor in await self?.tick() }
     })
-    private var detachUntil: UInt64?
+    /// Set while detached: the end of the grace period for a new attach.
+    private(set) var detachUntil: UInt64?
     private var fifoStarted = false
     private(set) var terminal = false
 
@@ -297,6 +298,8 @@ enum AttachAdmission: Equatable {
         }
     }
 
+    /// The attach channel failed or ended. Detach exactly as on parent loss;
+    /// a helper that is already detached keeps its grace deadline.
     func rejectBrokenAttachment() async {
         if let watchedPID { await parentDied(watchedPID) }
     }

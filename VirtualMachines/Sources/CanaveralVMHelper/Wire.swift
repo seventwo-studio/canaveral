@@ -162,7 +162,16 @@ func serve(_ service: Service, input: FileHandle, output: FileHandle) async {
     } catch {}
 }
 
-struct FIFOWire {
+/// The attach channel as the request loop uses it. Tests substitute a
+/// scripted wire to place an invalidation exactly.
+protocol ControlWire: Sendable {
+    var valid: Bool { get }
+    func request() throws -> Data
+    func reply(_ data: Data) throws
+    func drain()
+}
+
+struct FIFOWire: ControlWire {
     let input: Int32
     let output: Int32
     let identities: [Rendezvous.FIFOIdentity]
@@ -231,7 +240,14 @@ struct FIFOWire {
     }
 }
 
-func serveFIFO(_ service: Service, wire: FIFOWire) async {
+/// Serves attach requests until the FIFOs stop being valid. A malformed,
+/// truncated or stalled frame detaches the current controller, and the loop
+/// keeps serving so it can attach again within the grace period. However the
+/// loop ends, whether the FIFOs became invalid during a request or between
+/// two of them, it leaves through the same detach: the session is cleared,
+/// the guest is paused and the grace period runs, and with no FIFO left to
+/// attach through the helper stops the guest when it ends.
+func serveFIFO(_ service: Service, wire: some ControlWire) async {
     while wire.valid {
         do {
             let request = try wire.request()
@@ -242,5 +258,6 @@ func serveFIFO(_ service: Service, wire: FIFOWire) async {
             wire.drain()
         }
     }
+    await service.rejectBrokenAttachment()
 }
 

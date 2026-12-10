@@ -76,6 +76,54 @@ private func fifoExchange(input: Int32, output: Int32, frame: Data, id: UInt64) 
     }
 }
 
+/// An attach channel whose every step is scripted, so a test can place a
+/// failure or an invalidation exactly: inside a request, or between two.
+private final class ScriptedWire: ControlWire, @unchecked Sendable {
+    enum Step {
+        /// Deliver this frame. With `thenInvalid`, the wire becomes invalid
+        /// right after the reply is written, before the loop checks it again.
+        case frame(thenInvalid: Bool = false, ([Data]) throws -> Data)
+        /// The frame stalls or is truncated; the FIFOs stay valid.
+        case stall
+        /// The FIFOs become invalid while the request is being read.
+        case invalidate
+    }
+
+    private let lock = NSLock()
+    private var steps: [Step]
+    private var current: Step?
+    private var isValid = true
+    private var written: [Data] = []
+
+    init(_ steps: [Step]) { self.steps = steps }
+
+    var replies: [Data] { lock.withLock { written } }
+    var valid: Bool { lock.withLock { isValid } }
+
+    func request() throws -> Data {
+        let (step, replies) = lock.withLock { () -> (Step?, [Data]) in
+            current = steps.isEmpty ? nil : steps.removeFirst()
+            return (current, written)
+        }
+        switch step {
+        case .frame(_, let make): return try make(replies)
+        case .stall: throw WireError.truncated
+        case .invalidate, nil:
+            lock.withLock { isValid = false }
+            throw WireError.truncated
+        }
+    }
+
+    func reply(_ data: Data) throws {
+        lock.withLock {
+            written.append(data)
+            if case .frame(true, _) = current { isValid = false }
+        }
+    }
+
+    func drain() {}
+}
+
 final class ProtocolTests: XCTestCase {
     private func fixture() throws -> [String: [[String: Any]]] {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -372,10 +420,120 @@ final class ProtocolTests: XCTestCase {
         // A used ticket cannot attach again.
         try XCTAssertReply(await attach(first), notOwned)
 
-        // Replacing a FIFO ends the loop and clears the session.
+        // Replacing a FIFO ends the loop and detaches, wherever it lands.
         XCTAssertEqual(unlink(fifos.input), 0)
         await service.fifoTask?.value
         XCTAssertNil(service.session)
+        XCTAssertNotNil(service.detachUntil)
+    }
+
+    /// A helper whose launching parent was lost and which a controller then
+    /// attached over the FIFOs, with a running guest.
+    @MainActor private func attachedHelper() async throws
+        -> (service: Service, guest: StillGuest, session: String, run: [String: Any], root: URL) {
+        let requests = try XCTUnwrap(fixture()["requests"])
+        let configure = try XCTUnwrap(requests[2]["message"] as? [String: Any])
+        let run = try XCTUnwrap((configure["body"] as? [String: Any])?["run"] as? [String: Any])
+        let generation = try XCTUnwrap(UUID(uuidString: try XCTUnwrap(run["generation"] as? String)))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let ticket = UUID()
+        // No FIFOs are recorded, so the helper's own FIFO loop ends at once
+        // and the test drives the loop with a scripted wire instead.
+        let service = Service(rendezvous: Rendezvous(generation: generation, ticket: ticket, boot: UUID(),
+                                                     grace_nanos: 5_000_000_000, fifos: []), directory: root)
+        service.fence = FenceWatch(notice: {}, hardExit: {})
+        let guest = StillGuest()
+        service.stageDisk = { _, _ in FileHandle.nullDevice }
+        service.makeGuest = { _, _, _ in guest }
+        _ = try await service.handle(json(requests[0]))
+        _ = try await service.handle(json(requests[2]))
+        XCTAssertTrue(service.watchParent(getpid()))
+        await service.parentDied(getpid())
+        await service.fifoTask?.value
+        let attached = try await service.handle(json(attachFrame(run: run, ticket: ticket, id: 50)), over: .fifo)
+        let session = try XCTUnwrap(replyMessage(attached)["body"] as? [String: Any])["session"] as? String
+        guest.state = .running
+        XCTAssertNotNil(service.session)
+        XCTAssertNil(service.detachUntil)
+        return (service, guest, try XCTUnwrap(session), run, root)
+    }
+
+    private func attachFrame(run: [String: Any], ticket: UUID, id: Int) throws -> [String: Any] {
+        ["id": id, "message": ["kind": "attach", "body": [
+            "run": run, "ticket": ticket.uuidString.lowercased(), "parent_pid": Int(getpid())
+        ]]]
+    }
+
+    private func replyMessage(_ data: Data) throws -> [String: Any] {
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try XCTUnwrap(reply["message"] as? [String: Any])
+    }
+
+    private func hello(_ session: String, id: Int) throws -> Data {
+        try json(["id": id, "session": session, "message": ["kind": "hello", "body": ["versions": [1]]]])
+    }
+
+    /// The controller is gone, the guest is paused and the grace period runs;
+    /// when it ends unattached, the helper stops the guest.
+    @MainActor private func assertDetached(_ service: Service, _ guest: StillGuest, line: UInt = #line) {
+        XCTAssertNil(service.session, line: line)
+        XCTAssertNotNil(service.detachUntil, line: line)
+        XCTAssertEqual(guest.state, .paused, line: line)
+        XCTAssertFalse(service.fence.permitsResume, line: line)
+    }
+
+    /// The FIFOs become invalid after a reply and before the loop checks
+    /// them again. The loop ends through the same detach as a failed request.
+    @MainActor func testFIFOInvalidatedBetweenRequestsDetachesTheController() async throws {
+        let (service, guest, session, _, root) = try await attachedHelper()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wire = ScriptedWire([.frame(thenInvalid: true) { _ in try self.hello(session, id: 51) }])
+        await serveFIFO(service, wire: wire)
+        XCTAssertEqual(try wire.replies.map { try replyMessage($0)["kind"] as? String }, ["hello"])
+        assertDetached(service, guest)
+    }
+
+    /// The FIFOs become invalid while a request is being read.
+    @MainActor func testFIFOInvalidatedInsideARequestDetachesTheController() async throws {
+        let (service, guest, session, _, root) = try await attachedHelper()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wire = ScriptedWire([.frame { _ in try self.hello(session, id: 51) }, .invalidate])
+        await serveFIFO(service, wire: wire)
+        XCTAssertEqual(wire.replies.count, 1)
+        assertDetached(service, guest)
+    }
+
+    /// A malformed frame or a stalled one detaches the controller while the
+    /// FIFOs stay valid. A controller with the current ticket attaches again
+    /// within the grace period, and a request on a revoked session is refused
+    /// without disturbing the controller that holds the current one.
+    @MainActor func testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl() async throws {
+        let (service, guest, first, run, root) = try await attachedHelper()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let record = root.appendingPathComponent("attach.json")
+        let attach: (Int) throws -> Data = { id in
+            let ticket = try JSONDecoder().decode(Rendezvous.self, from: Data(contentsOf: record)).ticket
+            return try self.json(self.attachFrame(run: run, ticket: ticket, id: id))
+        }
+        let latest: ([Data]) throws -> String = { replies in
+            let body = try self.replyMessage(try XCTUnwrap(replies.last))["body"] as? [String: Any]
+            return try XCTUnwrap(body?["session"] as? String)
+        }
+        let wire = ScriptedWire([
+            .frame { _ in Data("{".utf8) },
+            .frame { _ in try attach(52) },
+            .frame { _ in try self.hello(first, id: 53) },
+            .frame { replies in try self.hello(latest(Array(replies.dropLast())), id: 54) },
+            .stall,
+            .frame(thenInvalid: true) { _ in try attach(55) },
+        ])
+        await serveFIFO(service, wire: wire)
+        let messages = try wire.replies.map { try replyMessage($0) }
+        XCTAssertEqual(messages.map { $0["kind"] as? String }, ["attached", "error", "hello", "attached"])
+        XCTAssertEqual(try json(messages[1]), try json(["kind": "error", "body": ["Refused": "instance_not_owned"]]))
+        assertDetached(service, guest)
     }
 
     func testExistingOverlayRejectsReplacement() throws {
