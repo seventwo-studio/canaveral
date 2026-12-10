@@ -2894,6 +2894,13 @@ coverage:
           - canaveral_mesh::macos::filter::tests::a_listed_earlier_anchor_refuses_even_when_emptied
           - canaveral_mesh::macos::native::qualification::macos_foreign_anchor_fixture
   - capabilities:
+      - feature:macos-mesh-packet-filter-only-the-exact-own-pass-anchor-exempt
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::pfctl_output_is_parsed_strictly
+          - canaveral_mesh::macos::filter::tests::a_sibling_named_like_a_pass_anchor_refuses
+  - capabilities:
       - feature:macos-mesh-packet-filter-shared-reference-release-parsed
     checks:
       - job: core/macos-mesh-wire

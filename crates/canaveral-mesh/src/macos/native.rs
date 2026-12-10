@@ -64,6 +64,13 @@ pub struct MacosConfig {
     /// per line. The adapter opens only while it holds this configuration
     /// and repairs the block anchor only from it.
     pub provisioning: PathBuf,
+    /// Hosted fixture only: the other fixture nodes sharing this runner,
+    /// whose pass anchors pf may list before the block anchor. The field
+    /// exists only in the fixture build (`test` with `macos-wire-tests`),
+    /// so a production configuration cannot name any; there the adapter
+    /// exempts its own pass anchor alone.
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    pub fixture_peers: Vec<NodeId>,
 }
 
 /// Frames read per descriptor per wakeup, so one busy direction cannot
@@ -688,6 +695,8 @@ impl MacosAdapter {
             config.overlay_prefixes.clone(),
             config.node,
         );
+        #[cfg(all(test, feature = "macos-wire-tests"))]
+        let filter = filter.with_fixture_peers(&config.fixture_peers);
         // The pass anchor is system-wide, so it is locked system-wide: an
         // opener with another runtime directory, or a sentinel still
         // emptying the anchor for a run that died, holds it and this open
@@ -1918,6 +1927,8 @@ mod tests {
                 underlay: "lo0".into(),
                 runtime: runtime.into(),
                 provisioning: "/nonexistent/modelled".into(),
+                #[cfg(feature = "macos-wire-tests")]
+                fixture_peers: Vec::new(),
             },
             MacosClock::open().unwrap(),
             Arc::clone(&pf) as Arc<dyn Pfctl>,
@@ -1972,6 +1983,8 @@ mod tests {
             underlay: "lo0".into(),
             runtime: runtime.path().into(),
             provisioning: "/nonexistent".into(),
+            #[cfg(feature = "macos-wire-tests")]
+            fixture_peers: Vec::new(),
         };
         let error = MacosAdapter::open(config, MacosClock::open().unwrap())
             .err()
@@ -3054,6 +3067,8 @@ mod tests {
             underlay: "lo0".into(),
             runtime: runtime.into(),
             provisioning: "/nonexistent/modelled".into(),
+            #[cfg(feature = "macos-wire-tests")]
+            fixture_peers: Vec::new(),
         }
     }
 
