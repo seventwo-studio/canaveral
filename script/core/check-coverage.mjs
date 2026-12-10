@@ -11,8 +11,8 @@ const readYaml = path => parse(read(path));
 
 const caller = 'core';
 const foundation = 'core/foundation';
-const leaseModel = 'core/lease-protocol-model';
-const leaseCommands = ['full', 'mutations', 'witnesses'].map(mode => `models/lease/check.sh ${mode}`);
+const leaseModes = ['proofs', 'projection', 'mutations', 'witnesses'];
+const leaseJobs = leaseModes.map(mode => `core/lease-${mode}`);
 const domain = 'crates/canaveral-domain/src';
 const daemon = 'crates/canaverald/src';
 const packages = await Promise.all(readdirSync(new URL('.', import.meta.url))
@@ -187,7 +187,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
         if (!suite || (!deferred && !suite.tests.has(test))) {
           issues.push(`Unknown or ignored test ${test} in hosted job ${job}`);
         }
-        if (job === leaseModel) mappedLeaseTests.add(test);
+        if (leaseJobs.includes(job)) mappedLeaseTests.add(test);
       }
     }
   }
@@ -218,7 +218,9 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   for (const capability of known) {
     if (!seen.has(capability) && !uncovered.has(capability)) issues.push(`Missing capability ${capability}`);
   }
-  for (const test of inventories[leaseModel]?.tests ?? []) {
+  // A selected job checks only its own suite; sibling suites are checked in their own runs.
+  const leaseScope = selectedJob ? leaseJobs.filter(job => job === selectedJob) : leaseJobs;
+  for (const test of leaseScope.flatMap(job => [...(inventories[job]?.tests ?? [])])) {
     if (!mappedLeaseTests.has(test)) issues.push(`Missing coverage mapping for ${test}`);
   }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
@@ -228,14 +230,25 @@ export function parseLeaseInventory(output) {
   const names = output.trim().split('\n');
   const modes = new Set();
   for (const name of names) {
-    const match = /^lease-model::(full|mutations|witnesses)\/\w+\/[\w-]+\/\w+(?:\/\w+)?$/.exec(name);
+    const match = /^lease-model::(proofs|projection|mutations|witnesses)\/\w+\/[\w-]+\/\w+(?:\/\w+)?$/.exec(name);
     if (!match) throw new Error(`Invalid lease inventory entry ${name}`);
     modes.add(match[1]);
   }
-  if (new Set(names).size !== names.length || modes.size !== leaseCommands.length) {
+  if (new Set(names).size !== names.length || modes.size !== leaseModes.length) {
     throw new Error('Duplicate or incomplete lease inventory');
   }
   return new Set(names);
+}
+
+export function leaseInventories(output) {
+  const tests = output === undefined ? new Set() : parseLeaseInventory(output);
+  return Object.fromEntries(leaseModes.map(mode => [
+    `core/lease-${mode}`,
+    {
+      commands: [`models/lease/check.sh ${mode}`],
+      tests: new Set([...tests].filter(name => name.startsWith(`lease-model::${mode}/`))),
+    },
+  ]));
 }
 
 function invoke(executable, args, env = {}, cwd = '.') {
@@ -423,12 +436,9 @@ async function main() {
       for (const name of result.skipped) skipped.add(name);
     }
   }
-  inventories[leaseModel] = {
-    commands: leaseCommands,
-    tests: !selectedJob || selectedJob === leaseModel
-      ? parseLeaseInventory(invoke('models/lease/check.sh', ['inventory']))
-      : new Set(),
-  };
+  Object.assign(inventories, leaseInventories(!selectedJob || leaseJobs.includes(selectedJob)
+    ? invoke('models/lease/check.sh', ['inventory'])
+    : undefined));
   const quarantine = readYaml('script/core/quarantine.yaml');
   const relevant = ({ job }) => selectedJob ? job === selectedJob : !job;
   checkSkippedTests({
