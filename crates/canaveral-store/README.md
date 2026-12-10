@@ -25,11 +25,12 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 
 ## Disk format
 
-The SQLite application ID identifies Canaveral. The store uses SQLite schema 6
-and Raft format 3. Stores from earlier unreleased builds are rejected at open.
+The SQLite application ID identifies Canaveral. The store uses SQLite schema 7
+and Raft format 4. Stores from earlier unreleased builds are rejected at open.
 Recreate the store in a fresh state directory. New stores still initialize
 the epoch, snapshot storage, bootstrap flag and snapshot size fields added
-in schema 3 and 4.
+in schema 3 and 4, and schema 6 still records Raft format 3 before schema 7
+moves it to format 4.
 
 | Table | Contents |
 | --- | --- |
@@ -45,7 +46,9 @@ Changing that pin requires a checked migration of the persisted values and a
 bump to `raft_format`. Schema 2 introduced that field. The foundation and
 cluster prototypes both used Raft format 2 with different persisted values.
 Raft format 3 identifies the combined format, which carries first-owner setup
-state, recorded outcomes and changes, and cluster commands and records. Voter
+state, recorded outcomes and changes, and cluster commands and records.
+Raft format 4 adds placement holds, assignment commands, the scheduler
+receipt queue, node tenancy and workload metadata on assignment records. Voter
 data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection

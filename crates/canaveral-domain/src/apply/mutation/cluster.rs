@@ -206,11 +206,10 @@ pub(in crate::apply) fn cluster_guard(
         Mutation::RotateNodeIdentity { node, .. } if matches!(identity, Identity::Node(_)) => {
             guard_node(reader, identity, *node, false)?;
         }
-        Mutation::Reserve { node, .. } | Mutation::Release { node, .. } => {
-            if !matches!(identity, Identity::Internal) {
-                return Err(ErrorCode::Unauthenticated.into());
-            }
-            current_node(reader, *node)?;
+        Mutation::Assign { node, .. }
+        | Mutation::Unassign { node, .. }
+        | Mutation::SetPlacementHold { node, .. } => {
+            guard_node(reader, identity, *node, true)?;
         }
         Mutation::EditNode {
             node_id,
@@ -384,25 +383,27 @@ pub(super) fn prepare(
             name: new_name,
             roles,
             budgets,
+            tenancy,
         } => {
             let mut value = current_node(reader, *node)?;
             expect_version(value.version, version)?;
             if value.cluster.state == NodeState::Removed {
                 return Err(ErrorCode::NodeNotActive.into());
             }
-            if new_name.is_none() && roles.is_none() && budgets.is_none() {
+            if new_name.is_none() && roles.is_none() && budgets.is_none() && tenancy.is_none() {
                 return Err(ErrorCode::InvalidRequest.into());
             }
             if let Some(new_name) = new_name {
                 name(new_name)?;
                 value.name.clone_from(new_name);
             }
+            let mut ledger = node_ledger(reader, node.node_id)?;
             if let Some(roles) = roles {
                 if !roles.control {
                     protect_control(reader, &value)?;
                     value.cluster.control_ca = None;
                 }
-                if node_ledger(reader, node.node_id)?
+                if ledger
                     .reservations
                     .values()
                     .any(|request| !roles.host.contains(&request.role))
@@ -411,11 +412,24 @@ pub(super) fn prepare(
                 }
                 value.cluster.roles = roles.clone();
             }
+            if let Some(tenancy) = tenancy {
+                if let NodeTenancy::Dedicated { organisation_id } = *tenancy {
+                    organisation(reader, organisation_id)?.ok_or(ErrorCode::NotFound)?;
+                }
+                if ledger
+                    .reservations
+                    .values()
+                    .any(|request| !tenancy.permits(request.organisation_id, request.workload_kind))
+                {
+                    return Err(ErrorCode::NodeHasReservations.into());
+                }
+                value.cluster.tenancy = *tenancy;
+            }
             if let Some(budgets) = budgets {
                 budgets.validate(value.inventory.capacity())?;
+                ledger.check_reserve_cap(*budgets)?;
                 value.cluster.budgets = *budgets;
             }
-            let mut ledger = node_ledger(reader, node.node_id)?;
             ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
             value.cluster.ledger_revision = ledger.revision;
             value.cluster.over_committed =
@@ -589,6 +603,8 @@ pub(super) fn prepare(
                     updated_at: at,
                     ledger_revision: ledger.revision,
                     over_committed: false,
+                    placement: PlacementHold::default(),
+                    tenancy: NodeTenancy::default(),
                 }),
             };
             let mut plan = Plan::returning(
@@ -663,7 +679,9 @@ pub(super) fn prepare(
             }
             value.cluster.state = NodeState::Removed;
             value.cluster.control_ca = None;
-            let mut plan = write_node(value, at)?;
+            let mut ledger = node_ledger(reader, node.node_id)?;
+            ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+            let mut plan = write_ledger(value, ledger, at)?;
             plan.outcome = Applied::Empty;
             Ok(plan)
         }
@@ -726,27 +744,89 @@ pub(super) fn prepare(
                 .ok_or(StoreError::Corrupt)?;
             write_node(value, at)
         }
-        Mutation::Reserve {
+        Mutation::Assign {
             node,
             expected_revision,
+            workload_id,
             request,
         } => {
             let value = current_node(reader, *node)?;
             let mut ledger = node_ledger(reader, node.node_id)?;
-            let key = RecordKey::AssignmentNode(request.workload_id);
+            expect_version(ledger.revision, Some(*expected_revision))?;
+            request.validate()?;
+            let key = RecordKey::AssignmentNode(*workload_id);
             match reader.get(&key)? {
-                Some(Record::AssignmentNode(owner)) if owner != node.node_id => {
+                Some(Record::AssignmentNode(_)) => {
                     return Err(ErrorCode::AssignmentAlreadyReserved.into())
                 }
-                Some(Record::AssignmentNode(_)) | None => {}
+                None => {}
                 _ => return Err(StoreError::Corrupt.into()),
             }
-            ledger.reserve(&value, *expected_revision, request.clone())?;
+            let borrowed = crate::scheduler::allocation(
+                request,
+                PlacementNode {
+                    node: &value,
+                    ledger: &ledger,
+                },
+            )
+            .map_err(|refusal| refusal.reason)?;
+            ledger.reserve(
+                &value,
+                *expected_revision,
+                ReservationRequest {
+                    workload_id: *workload_id,
+                    organisation_id: request.organisation_id,
+                    workload_kind: request.workload_kind,
+                    preemptible: request.preemptible,
+                    bucket: request.bucket,
+                    architecture: request.architecture.clone(),
+                    role: request.role,
+                    resources: request.resources,
+                    borrowed,
+                },
+            )?;
             let mut plan = write_ledger(value, ledger, at)?;
             plan.put(key, Record::AssignmentNode(node.node_id));
             Ok(plan)
         }
-        Mutation::Release {
+        Mutation::SetPlacementHold {
+            node,
+            expected_revision,
+            hold,
+        } => {
+            let mut value = current_node(reader, *node)?;
+            let mut ledger = node_ledger(reader, node.node_id)?;
+            expect_version(ledger.revision, Some(*expected_revision))?;
+            if value.cluster.state != NodeState::Active
+                && !(value.cluster.state == NodeState::Removed && hold.fenced)
+            {
+                return Err(ErrorCode::NodeNotActive.into());
+            }
+            if value.cluster.placement == *hold {
+                return Ok(Plan::new(Applied::Empty));
+            }
+            value.cluster.placement = *hold;
+            ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+            // A committed fenced hold is the control plane's confirmation that
+            // the old node is excluded. Removal alone carries no such proof.
+            let mut released = Vec::new();
+            if hold.fenced {
+                for &workload in ledger.reservations.keys() {
+                    let key = RecordKey::AssignmentNode(workload);
+                    if reader.get(&key)? != Some(Record::AssignmentNode(node.node_id)) {
+                        return Err(StoreError::Corrupt.into());
+                    }
+                    released.push(key);
+                }
+                ledger.reservations.clear();
+            }
+            let mut plan = write_ledger(value, ledger, at)?;
+            for key in released {
+                plan.put(key, Record::Pruned);
+            }
+            Ok(plan)
+        }
+        Mutation::Unassign {
             node,
             expected_revision,
             workload_id,

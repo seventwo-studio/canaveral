@@ -154,7 +154,7 @@ jobs:
     # The unmutated suite plus 14 mutation runs, each a full namespace
     # fixture against one prebuilt binary, take about 10 minutes, and the
     # cache save follows. The script prints each run's duration.
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
