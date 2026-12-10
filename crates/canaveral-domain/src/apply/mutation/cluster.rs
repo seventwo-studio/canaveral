@@ -783,6 +783,7 @@ pub(super) fn prepare(
                     role: request.role,
                     resources: request.resources,
                     borrowed,
+                    failover: request.failover,
                 },
             )?;
             let mut plan = write_ledger(value, ledger, at)?;
@@ -810,6 +811,12 @@ pub(super) fn prepare(
             // A committed fenced hold is the control plane's confirmation that
             // the old node is excluded. Removal alone carries no such proof.
             let mut released = Vec::new();
+            // Admission and snapshot validation keep ordinary reservations
+            // within MAX_NODE_RESERVATIONS. Failover claims are exempt, so the
+            // ledger has no fixed size: this loop clears it in full whatever
+            // its length, because refusing a committed fence would stop Raft
+            // apply on every member while the rows themselves are consistent.
+            // Only a mismatched assignment index is corrupt.
             if hold.fenced {
                 for &workload in ledger.reservations.keys() {
                     let key = RecordKey::AssignmentNode(workload);
