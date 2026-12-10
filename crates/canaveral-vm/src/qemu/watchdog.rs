@@ -342,11 +342,25 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         }
     };
     drop(lock);
+    hand_over();
     if let Err(error) = supervise(dir, root, id, &run, &process, &mut child, &listener) {
         let _ = process.signal(Signal::KILL);
         return Err(error);
     }
     Ok(())
+}
+
+/// Tell the launching start that the launch is recorded and the instance
+/// lock is released. Standard output is the start's end of a socket pair,
+/// and exiting closes it instead. Never block or raise SIGPIPE here.
+fn hand_over() {
+    // SAFETY: descriptor 1 stays open for the life of this process.
+    let output = unsafe { rustix::fd::BorrowedFd::borrow_raw(1) };
+    let _ = rustix::net::send(
+        output,
+        &[1],
+        rustix::net::SendFlags::NOSIGNAL | rustix::net::SendFlags::DONTWAIT,
+    );
 }
 
 fn permit_exec(

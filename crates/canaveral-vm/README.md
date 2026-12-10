@@ -38,11 +38,28 @@ tap. Kernel and firmware inputs must remain under trusted host control.
 
 Ownership and launch intent are synced before spawning. The watchdog durably
 records the boot ID, PID namespace, PID, start ticks and a per-launch token before allowing
-the bootstrap to execute QEMU. It holds the instance lock until then, and a
-start waits for that lock within its startup window. Process signals use the verified pidfd and QMP
+the bootstrap to execute QEMU. Process signals use the verified pidfd and QMP
 peer credentials must match that process. The driver reports a mismatched PID
 namespace as unknown. Startup failure records carry a generation, a stable
 code and a short fixed detail.
+
+The watchdog holds the instance lock from before it reads the launch intent
+until it has authorized QEMU to execute. It then releases the lock and writes
+one byte to its standard output, a socket that only the launching start holds.
+The watchdog's exit closes that socket instead. The launching start waits for
+that byte or that close and for nothing else. Its startup deadline is five
+seconds after it records the launch intent, the same deadline the watchdog
+enforces, and caps every later wait. After each wait an expired deadline yields
+`OutcomeUnknown(LaunchNotConfirmedWithinStartupWindow)`. The start then takes
+the instance lock with the ordinary 250 ms timeout. Any other holder, including
+an instance whose ID shares the lock file's first byte, or any lock error,
+yields `OutcomeUnknown(InstanceLockUnavailable)` without a retry. Only the
+generation this start recorded can succeed. A different current generation
+yields `Failed(LaunchWasCancelled)`. An ordinary start succeeds only after QMP
+reports that generation running, and a halted or suspended report yields
+`Failed(HypervisorDidNotChangeState)`. A start that adopts another call's run
+returns it without resuming a paused or suspended guest. Hashing an uncached base happens before the
+launch and outside the startup deadline.
 
 Force-stop has a two-second caller budget. A timeout yields uncertainty and a
 stop worker may still be finishing. A finite QMP attempt requests halt, queries
