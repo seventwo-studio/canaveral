@@ -1239,6 +1239,8 @@ coverage:
       - mesh-linux-operation:LinuxConfig.owner_directory
       - feature:linux-mesh-ownership
       - feature:linux-mesh-fenced-restart
+      - feature:linux-mesh-refuses-unproven-adoption
+      - feature:linux-mesh-interrupted-creation-recovery
     checks:
       - job: core/linux-mesh-wire
         tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
@@ -1246,6 +1248,13 @@ coverage:
         tests:
           - canaveral_mesh::linux::wire::tests::wireguard_ownership_distinguishes_existing_and_unmarked_links
           - canaveral_mesh::linux::wire::tests::abandoned_link_requires_matching_intent_and_inert_native_state
+          - canaveral_mesh::linux::wire::tests::creation_intent_binds_boot_interface_and_nonce
+  - capabilities:
+      - feature:linux-mesh-private-key-buffer-scrub
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::device_key_buffer_is_exact_and_private_key_is_not_copied_out
   - capabilities:
       - mesh-linux-operation:LinuxAdapter.install
       - mesh-linux-operation:LinuxAdapter.capabilities
