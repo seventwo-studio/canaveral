@@ -1,11 +1,11 @@
 //! Deterministic adapter for portable simulations. A handle represents its
 //! independently running data plane, including while the controller applies.
 use crate::{
-    admits, Adapter, AppliedRevision, ContinuousClock, Enforcement, Gate, InterfaceConfig, NodeId,
-    Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram,
+    admits, Adapter, AdapterCapabilities, AppliedRevision, ContinuousClock, Enforcement, Gate,
+    InterfaceConfig, NodeId, Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram,
 };
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
@@ -49,7 +49,9 @@ struct State {
     native: Option<Enforcement>,
     gate: Option<Gate>,
     generation: u64,
-    paths: BTreeMap<NodeId, Path>,
+    paths: BTreeMap<NodeId, (PublicKey, Path)>,
+    listeners: BTreeSet<SocketAddr>,
+    overlap_disabled: bool,
     stats: BTreeMap<PublicKey, PeerStats>,
     fault: Option<Fault>,
     last_relay: Option<RelayedPacket>,
@@ -97,7 +99,11 @@ impl<C: ContinuousClock + Clone> MemoryHandle<C> {
     }
 
     pub fn path(&self, node: NodeId) -> Option<Path> {
-        self.state.borrow().paths.get(&node).copied()
+        self.state.borrow().paths.get(&node).map(|(_, path)| *path)
+    }
+
+    pub fn disable_receive_overlap(&self) {
+        self.state.borrow_mut().overlap_disabled = true;
     }
 
     pub fn release_overlay(&self, packet: OverlayPacket) -> bool {
@@ -159,13 +165,21 @@ impl<C: ContinuousClock + Clone> MemoryHandle<C> {
 }
 
 impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            receive_only_key_overlap: !self.handle.state.borrow().overlap_disabled,
+            deadline_in_kernel: false,
+        }
+    }
+
     fn configure(&mut self, _config: &InterfaceConfig) -> io::Result<()> {
         self.set_gate(None)
     }
 
     fn set_gate(&mut self, gate: Option<Gate>) -> io::Result<()> {
         let mut state = self.handle.state.borrow_mut();
-        if gate.is_none() {
+        let stamp = state.native.as_ref().map(|state| state.stamp);
+        if !crate::continuous_grant(self.handle.clock.now(), stamp, state.gate, gate) {
             state.generation += 1;
         }
         state.gate = gate;
@@ -257,10 +271,55 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
             return Err(io::Error::other("peer path is outside the enforced plan"));
         }
         if let Some(path) = path {
-            state.paths.insert(peer.node, path);
+            state.paths.insert(peer.node, (peer.public_key, path));
         } else {
             state.paths.remove(&peer.node);
         }
+        Ok(())
+    }
+
+    fn kernel_endpoints(&self) -> io::Result<BTreeMap<PublicKey, Option<SocketAddr>>> {
+        let state = self.handle.state.borrow();
+        let mut endpoints: BTreeMap<_, _> = state
+            .native
+            .iter()
+            .flat_map(|enforcement| enforcement.peers.keys().map(|&key| (key, None)))
+            .collect();
+        for &(key, path) in state.paths.values() {
+            let endpoint = match path {
+                Path::Direct(endpoint) | Path::Relay { endpoint, .. } => endpoint,
+            };
+            endpoints.insert(key, Some(endpoint));
+        }
+        Ok(endpoints)
+    }
+
+    fn bind_relay(&mut self, listener: SocketAddr) -> io::Result<()> {
+        self.handle.state.borrow_mut().listeners.insert(listener);
+        Ok(())
+    }
+
+    fn receive_relay(
+        &self,
+        listener: SocketAddr,
+        buffer: &mut [u8],
+    ) -> io::Result<Option<(usize, SocketAddr)>> {
+        if buffer.len() <= crate::MAX_DATAGRAM_BYTES
+            || !self.handle.state.borrow().listeners.contains(&listener)
+        {
+            return Err(io::Error::other("invalid simulated relay receive"));
+        }
+        Ok(None)
+    }
+
+    fn uninstall(&mut self) -> io::Result<()> {
+        self.set_gate(None)?;
+        let mut state = self.handle.state.borrow_mut();
+        state.native = None;
+        state.paths.clear();
+        state.listeners.clear();
+        state.stats.clear();
+        state.last_relay = None;
         Ok(())
     }
 

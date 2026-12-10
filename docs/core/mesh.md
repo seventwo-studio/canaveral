@@ -58,6 +58,18 @@ as its first address.
 Path updates must preserve verified admissions and may change only the
 endpoint for the named identity.
 
+The daemon reads adapter capabilities through `Mesh::capabilities` and
+advertises its receive-only key overlap and kernel deadline support to the
+controller. A plan requesting unsupported overlap fails before closing the
+gate or reserving its revision. The daemon uses `Mesh` to bind relay listeners,
+receive datagrams, inspect selected native endpoints and uninstall the adapter.
+
+Every node's overlay interface uses one inner MTU, `MESH_MTU` (1280 bytes, the
+IPv6 minimum), so a packet one node accepts fits every peer and no inner
+packet vanishes between platforms. The encrypted datagram is at most 80 bytes
+larger over an IPv6 underlay. Adapters set the MTU and refuse to grant
+admission while the interface reports another value.
+
 On a rotation the adapter invalidates pre-cutover sessions and removes old
 outgoing routes before acknowledging. The new key owns outgoing traffic.
 An optional overlap authorizes the previous key to establish fresh inbound
@@ -142,6 +154,11 @@ the change. If a queue can outlive a gate grant, packets retain the original
 admission context and must pass both its deadline and the active gate at
 release. Flushing such queues before reopening is also valid. A renewed grant
 cannot release a packet queued through a suspend past its previous deadline.
+When both the old and new grants admit the same enforced stamp and the old
+deadline has yet to expire, renewal continues the existing admission. It
+updates the deadline and required revision without closing the gate or
+discarding sessions. A revision fence, deliberate closure or expired lease
+requires fresh admission and invalidates the previous generation.
 This includes receive, tunnel, traffic-control and transmit queues. Packets
 already released on a physical link cannot be recalled.
 
@@ -267,3 +284,181 @@ machines must establish all of the following before claiming native enforcement.
   UDP forwarding, queue revocation and no amplification on the physical link.
 - Full trials 3, 5 and 9 with the lease, authority lane and VM supervisor
   wired together, and journal durability on the supported filesystems.
+
+## Linux adapter
+
+Linux requires kernel 6.6 or later with WireGuard, TCX, BPF syscall support
+including `BPF_PROG_RUN` for a SCHED_CLS program, network namespaces, bridges
+and veth. The capability probe that runs before the adapter creates its lock
+or pins also runs a program with `BPF_PROG_RUN`.
+Provision a private bpffs directory and
+a separate private directory for the adapter lock and creation intent. Use a
+dedicated service identity and mode 0700 directories owned by that identity.
+The installer service
+must grant `CAP_NET_ADMIN` for rtnetlink, generic netlink, TCX and marked UDP
+sockets, and `CAP_BPF` for program and map creation. In a systemd unit grant
+both with `AmbientCapabilities=CAP_NET_ADMIN CAP_BPF` and include them in
+`CapabilityBoundingSet`. Provisioning the network namespace and mounting
+bpffs are privileged setup operations. The running adapter enters an
+already-provisioned namespace at service launch and needs neither
+`CAP_SYS_ADMIN` nor the capability to load modules. The service sandbox must
+allow the `bpf` syscall, netlink sockets and access to both private directories.
+
+The adapter opens in a dedicated data-plane namespace. An addressed inside
+bridge has exactly one port, the inside end of the owned veth pair. The outside
+end of that pair connects to a separate, unaddressed bridge with the uplink.
+Both ends of the gate pair are in the same namespace so the skb mark survives
+the veth hop. Provision routes so WireGuard and bound relay sockets can use
+only the inside bridge for external destinations. The outside segment carries
+no routes or local sockets for the mesh. The outside bridge has one owned
+uplink in addition to the veth. The adapter verifies `noqueue` on the outside
+veth, the outside bridge, the uplink and the configured WireGuard interface
+before granting admission. It sets the WireGuard link to the mesh MTU and
+refuses admission while the link reports another MTU. Provision both gate veth ends down until the first
+`open` attaches the deny chains. The lease and TLS authority traffic must use
+a separate namespace process or a socket created outside the mesh namespace
+so lease renewal and recovery still work when the data gate closes. Keep
+other workloads off this path. A permanent deny hook at the outside bridge's local ingress prevents
+the host stack from accepting packets directly on that segment. Only the
+network administrator may change the managed topology, qdiscs or programs.
+[Linux veth implementation](https://github.com/torvalds/linux/blob/v6.12/drivers/net/veth.c)
+
+This placement uses TCX at egress before the veth qdisc and at peer ingress
+after that queue. Egress records the active grant generation. Peer ingress
+checks it again against the kernel map and checks the boot-time deadline.
+Closing or expiring a grant invalidates its generation before admitting
+traffic again. Overlay WireGuard ingress and
+egress have additional local checks. Relay sockets issue a distinct kernel
+permit bound to the applied stamp and active generation, limited by the
+registration and grant deadlines. Revocation deletes that permit. The tag is
+local skb metadata and is cleared at release. After a real fence the
+adapter replaces WireGuard peers and relay receive sockets before reopening
+to flush endpoint queues. Live renewal retains the same links, generation,
+peers and sockets. After checking topology and native read-back, the adapter
+runs a private, unattached BPF program once with `BPF_PROG_RUN`. It replaces
+the state value in one map update, only if the value is still the one the
+renewal was built from and `bpf_ktime_get_boot_ns`, read immediately before
+the update, is below both the current and the proposed deadline. The in-time
+decision is therefore made in the kernel at commit, not from the daemon's
+earlier clock sample. A daemon that stalls between its own check and the
+commit, for example when stopped or descheduled, cannot publish a later
+deadline under a generation whose grant has already run out, so it cannot
+release a datagram queued under that grant. A refused renewal takes the
+fresh-admission path, which advances the generation and replaces peers and
+relay sockets. The commit's remaining window is the few instructions between
+its clock read and the update inside one non-sleeping program run. That is
+the same class of residual as the release hook's own check before forwarding:
+interrupts, kernel preemption and hypervisor stalls. The fixture measures the
+complete renewal path at five-second cadence. After the last managed release check the kernel still
+has to forward and submit the frame to the uplink. No software qdisc may
+hold it on that segment. Scheduler time and physical NIC buffering after
+release have no measured deadline bound yet and are part of the hardware trial.
+
+The kernel reads `bpf_ktime_get_boot_ns`. A suspended or stopped process is
+unnecessary for expiry. Each hook has a pinned deny link. The preceding
+permit link is held only by a close-on-exec daemon descriptor, so process
+death removes permission and leaves deny installed. After the process is reaped,
+the permit descriptors are closed and new traffic reaching the managed hooks
+is dropped even if the old deadline is still in the future. Frames already
+past the release hook can still reach the uplink. Restart verifies the
+owned interface, reciprocal veth, TCX links and deny program tags, then opens
+the journal with admission closed. Each pinned link has a program pin whose
+ID and tag must match the link and a freshly loaded deny program. An older
+pin layout or a state pin lost while boundary pins remain requires reprovisioning
+with the veth down. Detected missing or changed admission hooks put the owned
+tunnel and inside veth down on grant update. The runtime lock also protects a
+boot-bound create intent written before the exclusive WireGuard creation
+transaction. The intent records a random creation nonce, and the creation
+request sets that nonce as the link's device group, which the kernel applies
+before it registers the link. Restart adopts an unmarked link only when the
+intent matches, the link carries that nonce and it is down with no key, peers,
+listen port or mark. Any other link with the configured name, including an
+inert one someone else created, is refused and left untouched, and the intent
+stays until the name is free. The alias and the group are public markers that
+any administrator with `CAP_NET_ADMIN` in the namespace can copy; the nonce
+only proves the adapter's own creation against links made without reading the
+private intent. Buffers that carry the WireGuard private key, the set-device
+request and device dumps, are scrubbed after use. Uninstall deletes the owned WireGuard link and veth pair before
+removing the pins. `LinuxAdapter::resume_uninstall` can finish pin removal
+after an interrupted cleanup once the configured names are absent. The
+installer owns cleanup of surrounding bridges and the namespace.
+
+An nftables set timeout would sit before the transmit qdisc and its jiffies
+timeout does not express a suspend-aware absolute deadline. TCX on the
+physical transmit interface alone also runs before its qdisc. The paired
+software boundary places a check after the managed queue and supports
+drop-on-death using independent link lifetimes. The short eBPF program is
+assembled from the Linux UAPI in Rust and loaded directly with `BPF_PROG_LOAD`.
+There is no prebuilt object or extra compiler. It uses MIT-compatible helpers
+and links no WireGuard implementation. The `libc` dependency
+provides socket, clock and syscall bindings, and `zeroize` (MIT or
+Apache-2.0, already in the workspace graph) scrubs key-bearing buffers.
+[Linux BPF UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/bpf.h)
+
+The Linux adapter accepts **zero receive-only key overlap**. WireGuard has one
+peer owner for an exact allowed prefix. Installing the old and new key on
+the same device would move that prefix between them. The controller must
+supply zero overlap for Linux nodes. Installation closes the gate while
+removing native peers and their sessions, rebuilding the complete key and
+host-prefix set in bounded netlink batches, and publishing its stamp. Read-back
+compares the native device identity, listen port, disabled fwmark, preshared
+keys and persistent keepalive, the allowed addresses and exact overlay routes.
+`apply` and grant updates detect out-of-band changes through these reads.
+An external peer edit can take effect under the previous grant until the
+adapter detects the drift and fences it, or until that grant expires. Read-back
+does not bound the number of packets or the detection latency during that
+interval. On a failed grant update the adapter detaches the permit links, clears
+the deadline and advances the generation before returning the error. From
+that fence onward, the managed release hook admits zero new packets until
+the adapter verifies a repaired configuration and grants fresh admission.
+Frames already past the managed release hook can still arrive at the uplink.
+An independent endpoint read reports each peer's one roaming endpoint. Path
+installation confirms the chosen endpoint, and WireGuard can update it on
+authenticated traffic.
+
+After one side rebuilds its peers, the hosted fixture initiates traffic from
+that side to establish a fresh session before testing the reverse direction.
+The other side may still send with its previous session until WireGuard's
+roughly 15-second new-handshake timer fires. During revocation and rotation the
+fixture observes old-session ciphertext and checks that it produces no plaintext
+on the rebuilt interface. It checks delivery after the remote node switches keys.
+
+The required Ubuntu 24.04 `Linux mesh wire` job uses disposable namespaces
+and the same script available to operators. It checks WireGuard and TCX
+availability, first-grant and revision fencing, the mesh MTU in both
+directions (a 1280-byte probe passes and a 1281-byte one is refused), ten live
+renewals with traffic in both directions, removal and rotation, refusal to
+reopen after drift, a stopped and killed daemon, restart, relayed UDP, deadline
+and generation drops with an ordinary WireGuard datagram held in netem, a
+renewal that stalls past the old deadline with such a datagram held, refusal of
+a downstream qdisc, missing admission pins, ownership (refusing an
+independently created link that matches a create intent, and recovering the
+adapter's own creation interrupted before marking) and uninstall.
+Far-uplink captures check fenced egress independently of the reply path. Each
+probe opens its own capture after the transition it tests, including the drift
+acknowledgement and process reap. The restart capture starts before the new
+process, with traffic running through startup, apply and path selection. The
+queue checks arm before enqueueing their marked datagrams and keep the same
+capture through the release opportunity.
+
+The fixture reruns each denial with one condition removed, and each mutation
+must fail its own labelled wire assertion. Most mutations disable one check in
+the adapter under a test-only switch: the revision, deadline, egress,
+generation and relay-deadline branches of the BPF programs; the kernel renewal
+commit (`late-renewal` publishes from userspace on the daemon's earlier clock
+sample, the design this commit replaced); the downstream qdisc check; fencing
+the links when pins are missing; the read-back fence (`drift`); and path
+selection that opens admission without a grant, before the first grant
+(`default`) and after restart (`restart`). In the death mutation, temporary
+pins preserve the permit links across process reap. The removal and rotation
+mutations skip the fixture's apply step instead. No single adapter check
+blocks those sessions: removal is the native peer replacement itself, and an
+adapter that skipped it is caught first by the read-back that `Mesh::apply`
+performs after every install, before admission reopens.
+The required mesh-control matrix also runs the pure netlink codec
+and instruction tests on Ubuntu, macOS and Windows. The hosted runner
+cannot establish physical suspend behavior or downstream NIC buffering.
+For trial 3, put an authorized physical Linux test node to sleep with
+nonexpired queued traffic, wake it after the boot-clock deadline, and
+capture beyond the release boundary before and after fresh admission.
+Trials 5 and 9 still need the integrated control lane and VM supervisor.
