@@ -49,6 +49,7 @@ const nodeRuns = [
   },
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
+const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
 
 function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
@@ -307,6 +308,23 @@ async function nodeInventory({ files, target, cwd = '.' }) {
   return { names, skipped };
 }
 
+export function swiftTestNames(output, target, filter) {
+  const selected = new RegExp(filter);
+  return output.split('\n').flatMap(line => {
+    const match = /^(\w+)\.(\w+)\/(\w+)$/.exec(line.trim());
+    if (match?.[1] !== target || !selected.test(line.trim())) return [];
+    return [`${target}::${match[2]}.${match[3]}`];
+  });
+}
+
+function swiftInventory({ command, target, cwd, env }) {
+  const args = command.split(' ');
+  const packagePath = args[args.indexOf('--package-path') + 1];
+  const filter = args[args.indexOf('--filter') + 1].replace(/^'|'$/g, '');
+  const output = invoke('swift', ['test', '--package-path', packagePath, '--disable-sandbox', 'list', '--skip-build'], env, cwd);
+  return { names: swiftTestNames(output, target, filter), skipped: [] };
+}
+
 export function checkSkippedTests({ quarantine, extended }, skipped, today) {
   const declared = new Set();
   const record = (test) => {
@@ -339,7 +357,7 @@ async function main() {
   const inventories = {};
   const skipped = new Set();
   const cli = new Set();
-  for (const [runs, inventoryFor] of [[rustRuns, rustInventory], [nodeRuns, nodeInventory]]) {
+  for (const [runs, inventoryFor] of [[rustRuns, rustInventory], [nodeRuns, nodeInventory], [swiftRuns, swiftInventory]]) {
     for (const spec of runs) {
       const { job, command, cwd = '.', platformJob = false } = spec;
       const suite = inventories[job] ??= { commands: [], tests: new Set(), deferred: platformJob };

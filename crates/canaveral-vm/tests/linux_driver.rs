@@ -274,10 +274,38 @@ mod linux {
         }
 
         let fixture = FixtureState::new();
-        let (handle, _) = fixture.prepare("exit");
+        let (handle, dir) = fixture.prepare("exit");
         let driver = fixture.driver();
-        assert!(matches!(driver.start(&handle), Err(DriverError::Failed(_))));
-        assert_eq!(state(&driver, &handle), Ok(VmState::ExitedUnverified));
+        thread::scope(|scope| {
+            let start = scope.spawn(|| driver.start(&handle));
+            // Hold the fake QEMU before it opens QMP. Pin its identity before
+            // allowing it to exit, so startup and exit are separate events.
+            eventual(|| dir.join("fixture-pid").is_file());
+            let guest = fixture_pidfd(&dir, "fixture-pid");
+            pidfd_send_signal(&guest, Signal::KILL).unwrap();
+            eventual(|| exited(&guest));
+            let result = start.join().unwrap();
+            assert!(
+                matches!(
+                    result,
+                    Err(DriverError::Failed(
+                        ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt
+                    )) | Err(DriverError::OutcomeUnknown(
+                        ErrorCode::RunContainmentUnverified
+                            | ErrorCode::LaunchNotConfirmedWithinStartupWindow
+                            | ErrorCode::InstanceLockUnavailable
+                    ))
+                ),
+                "startup without QMP returned {result:?}"
+            );
+        });
+        eventual(|| state(&driver, &handle) == Ok(VmState::ExitedUnverified));
+        assert_eq!(
+            driver.start(&handle),
+            Err(DriverError::Refused(
+                ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt
+            ))
+        );
         driver.destroy(&handle).unwrap();
     }
 
@@ -751,6 +779,17 @@ mod linux {
         assert_eq!(fs::read(format!("/proc/self/fd/{base_fd}"))?, BASE);
         fs::write(dir.join("fixture-read-base"), b"")?;
         if mode == "exit" {
+            fs::write(
+                dir.join("fixture-pid-pending"),
+                std::process::id().to_string(),
+            )?;
+            fs::rename(dir.join("fixture-pid-pending"), dir.join("fixture-pid"))?;
+            // The test kills the process via pidfd. The bound also cleans up
+            // a fixture whose controller failed before delivering the signal.
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
             return Err(io::Error::other("fixture early exit"));
         }
         if mode == "ignore-term" {
