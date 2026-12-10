@@ -51,7 +51,10 @@ mapping. The runner also rejects a configuration whose specification,
 invariants or properties differ from the list pinned in `check.sh`. Mutation and witness runs assert their expected TLC result in
 the runner.
 
-Add a bounded, unconditional package job at the marker in `core.yaml`.
+Add a bounded package job at the marker in `core.yaml`. Its only condition is
+the planner flag, `inputs.jobs == '' || fromJSON(inputs.jobs)['JOB'] == true`,
+and it needs a row in [`ci-areas.json`](../../script/core/ci-areas.json) that
+names the areas it reads.
 Use the supported runner matrix, pinned action commits and cache keys scoped
 to the job, runner and dependency lockfiles. Give the workflow read-only
 permissions and no secrets. Register its test command and targets in the
@@ -218,7 +221,16 @@ Draft detection compares the tested synthetic merge tree with the current PR
 base. The area map and Cargo graph select jobs affected by that comparison.
 The draft check lists the jobs that ran, the earlier successes it reused,
 and the jobs it skipped as unaffected by the PR. Unclassified changes
-select the full set.
+select the full set, and so does a change to any workflow or anything else
+under `.github/`, to the planner, the gate or the area map.
+
+Only drafts from a branch of this repository are scoped. A draft from a fork
+runs the full set, so the plan does not depend on the fork's files or on
+artifacts its earlier runs uploaded. Every event other than `pull_request`,
+including `pull_request_target`, runs the full set, and the coverage check
+rejects any workflow that runs on `pull_request_target` or `workflow_run`.
+The full gate requires a result for every core job in the area map, so a core
+job cannot pass by being missing from the reusable workflow's results.
 
 The detector reads prior run and checkpoint artifacts with `actions: read`.
 For each job, the fingerprint includes its ID and base, Git object hashes
@@ -253,11 +265,13 @@ feedback only.
 
 When adding a top-level required job, update `ci-required.needs` and
 `requiredJobs` in `script/core/ci-gate.mjs`. A scoped job must use the
-planner condition only on drafts and run in full validation. A job without
-an area has no condition, or only the unchanged-input condition
-(`activeEvent` in `script/core/ci-plan.mjs`). For a job in
-`core.yaml`, use the empty `jobs` input to select it in full validation
-and register its draft area. Register each capability proof in the coverage
+planner condition only on drafts and run in full validation. Every job needs
+a row in `script/core/ci-areas.json`; the coverage check fails for a job
+without one. Only change detection, the `core` caller, `validate`,
+`workflow-lint` and the operator-requested remote TLS check are exempt. For a
+job in `core.yaml`, use the empty `jobs` input to select it in full
+validation and register its draft area. A core job that has not landed yet can
+be registered in `optionalJobs`. Register each capability proof in the coverage
 map and run the core tooling tests before pushing.
 
 ### Repository settings this depends on

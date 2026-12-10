@@ -1,4 +1,4 @@
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -24,6 +24,12 @@ export const requiredJobs = Object.freeze([
   'model-conformance', 'runner-conformance', 'apple-satellite-conformance', 'native-compile',
   'remote-tls-acceptance', 'workflow-lint', 'container-images',
 ]);
+// Every core job the area map requires. A full run must report each one, so a
+// core job cannot pass by being absent from the reusable workflow's results.
+// The coverage check fails when a workflow job has no row in the area map.
+const areas = JSON.parse(readFileSync(new URL('./ci-areas.json', import.meta.url), 'utf8'));
+export const requiredCoreJobs = Object.freeze(Object.keys(areas.jobs)
+  .filter(id => id.startsWith('core/')).map(id => id.slice('core/'.length)));
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const decode = value => { try { return JSON.parse(value); } catch { return undefined; } };
 
@@ -63,7 +69,7 @@ export function gateErrors(results, cancelled = false, { full = false, tls = fal
   const reportedCore = decode(results.core?.outputs?.results);
   const plan = full ? {
     validate: Object.fromEntries(requiredJobs.map(id => [id, id !== 'remote-tls-acceptance' || tls])),
-    core: Object.fromEntries([...new Set(['foundation', 'linux-capabilities', ...Object.keys(reportedCore ?? {})])].map(id => [id, true])),
+    core: Object.fromEntries([...new Set([...requiredCoreJobs, ...Object.keys(reportedCore ?? {})])].map(id => [id, true])),
   } : decode(results.detect.outputs?.plan);
   if (!object(plan?.validate) || !object(plan?.core)
       || !['validate', 'workflow-lint', 'core', ...shards].every(id => Object.hasOwn(plan.validate, id))

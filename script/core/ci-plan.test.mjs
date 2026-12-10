@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { changedCoverageJobs, changedLockPackages, changedMembers, packageKey, workflowJobs, workflowPins, workflowPinsChanged } from './ci-inputs.mjs';
+import { changedCoverageJobs, changedLockPackages, changedMembers, packageKey, workflowJobs } from './ci-inputs.mjs';
 import { classify, diffPaths, lockAreas, planJobs, rustAreas } from './ci-plan.mjs';
 
 const cwd = '/repo';
@@ -47,6 +47,11 @@ for (const [label, paths, enabled, full, inputs] of [
   ['shared parser dependencies run the full suite', ['script/core/package-lock.json'], [], true],
   ['unknown core tools run the full suite', ['script/core/check-coverage-extra.mjs'], [], true],
   ['validate workflow', ['.github/workflows/validate.yaml'], [], true],
+  ['core workflow changes run the full suite', ['.github/workflows/core.yaml'], [], true],
+  ['reusable workflow changes run the full suite', ['.github/workflows/coordination-shard.yaml'], [], true],
+  ['area map changes run the full suite', ['script/core/ci-areas.json'], [], true],
+  ['input discovery changes run the full suite', ['script/core/ci-discovery.mjs'], [], true],
+  ['draft history changes run the full suite', ['script/core/ci-history.mjs'], [], true],
   ['code owners run the full suite', ['.github/CODEOWNERS'], [], true],
   ['full event or failed comparison', null, [], true],
 ]) test(label, () => {
@@ -166,14 +171,7 @@ test('coverage data selects jobs from changed capability rows', () => {
   assert.deepEqual([...changedCoverageJobs(data([a, b]), data([b, updated]))], ['core/foundation', 'core/vm']);
 });
 
-test('reusable workflow edits reach callers and repeated existing pins are unchanged', () => {
-  const old = '      - uses: actions/checkout@abc';
-  assert.deepEqual(workflowPins([old, old]), workflowPins([old]));
-  const candidate = old.replace('abc', 'def');
-  assert.notDeepEqual(workflowPins([candidate]), workflowPins([old]));
-  const known = new Map([['a.yaml', old], ['b.yaml', candidate + '\n' + old]]);
-  assert.ok(workflowPinsChanged(known, new Map(known).set('a.yaml', candidate)));
-  assert.equal(workflowPinsChanged(known, new Map(known).set('c.yaml', old)), false);
+test('a workflow reading a changed input maps to its caller jobs', () => {
   const validate = { jobs: { caller: { uses: './.github/workflows/shard.yaml' }, rust: {} } };
   const core = { jobs: { foundation: {}, future: {} } };
   assert.deepEqual(workflowJobs('.github/workflows/shard.yaml', validate, core), ['caller']);

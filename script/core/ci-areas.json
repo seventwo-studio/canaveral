@@ -89,7 +89,9 @@
       "crates/guest-agent/worker.ts",
       "crates/guest-agent/worker.test.ts"
     ],
-    "coverage-checker": [],
+    "coverage-checker": [
+      "script/core/quarantine.yaml"
+    ],
     "lease-model": [
       "models/lease/"
     ],
@@ -111,7 +113,9 @@
       "workspaceExcept": [
         "canaveral-domain",
         "canaveral-store",
-        "canaverald"
+        "canaverald",
+        "canaveral-vm",
+        "canaveral-mesh"
       ]
     },
     "images": {
@@ -144,7 +148,6 @@
       "packages": [
         "canaveral-mesh"
       ],
-      "optional": true,
       "prefixes": [
         "canaveral-mesh-"
       ]
@@ -153,7 +156,6 @@
       "packages": [
         "canaveral-vm"
       ],
-      "optional": true,
       "prefixes": [
         "canaveral-vm-"
       ]
@@ -197,6 +199,25 @@
       "foundation",
       "mesh",
       "vm"
+    ],
+    "core/vm-driver": [
+      "vm"
+    ],
+    "core/vm-linux": [
+      "vm"
+    ],
+    "core/mesh-control": [
+      "mesh"
+    ],
+    "core/linux-mesh-wire": [
+      "mesh"
+    ],
+    "core/apple-helper": [
+      "vm",
+      "swift"
+    ],
+    "core/lease-protocol-model": [
+      "lease-model"
     ],
     "legacy-validation": [
       "typescript",
@@ -242,9 +263,6 @@
     ]
   },
   "optionalJobs": {
-    "core/lease-protocol-model": [
-      "lease-model"
-    ],
     "core/lease-proofs": [
       "lease-model"
     ],
@@ -259,6 +277,9 @@
     ],
     "core/lab": [
       "lab"
+    ],
+    "core/macos-mesh-wire": [
+      "mesh"
     ]
   },
   "sharedInputs": [
@@ -315,6 +336,8 @@
     "crates/canaveral-domain/tests/fixtures/control-ca-1.b64",
     "crates/canaveral-domain/tests/fixtures/control-ca-2.b64",
     "crates/canaveral-supervisor/tests/supervision/goldens/heartbeat.json",
+    "crates/canaveral-vm/tests/apple-control-transitions.json",
+    "crates/canaveral-vm/tests/apple-protocol-v1.json",
     "crates/guest-agent/worker.test.ts",
     "crates/guest-protocol/fixtures/canonical.json",
     "crates/guest-protocol/fixtures/launch-v2.json",

@@ -2302,7 +2302,7 @@ coverage:
           - ci-scoping::input discovery requires explicit sharing for Rust, script, workflow and fixture reads
           - ci-scoping::input discovery reads every tracked source kind
           - ci-scoping::Git comparisons use the merge base and retain both sides of a rename
-          - ci-scoping::Git planner follows document readers, changed coverage rows and action pins
+          - ci-scoping::Git planner follows document readers and changed coverage rows, and any workflow change runs everything
           - ci-scoping::Git planner reads both lock and member graphs and widens on graph errors
           - ci-scoping::Git planner runs locked all-feature Cargo metadata
           - ci-scoping::an unscoped job in a merging core branch always runs
@@ -2316,6 +2316,15 @@ coverage:
           - ci-scoping::shared parser dependencies run the full suite
           - ci-scoping::unknown core tools run the full suite
           - ci-scoping::code owners run the full suite
+          - ci-scoping::core workflow changes run the full suite
+          - ci-scoping::reusable workflow changes run the full suite
+          - ci-scoping::area map changes run the full suite
+          - ci-scoping::input discovery changes run the full suite
+          - ci-scoping::draft history changes run the full suite
+          - ci-scoping::a workflow reading a changed input maps to its caller jobs
+          - ci-scoping::every job in the checked-in workflows has inputs in the area map
+          - coverage-checker::a workflow job missing from the area map fails the check
+          - ci-scoping::core jobs from main run only when their own inputs change
           - ci-scoping::lease models and lab harness select their own core jobs when present
           - coverage-checker::optional core jobs must use their scope when present
           - ci-scoping::standalone Linux probe and nightly soak scripts are scoped to their workflows
@@ -2337,6 +2346,11 @@ coverage:
           - ci-scoping::a reusable browser image job needs its completion proof
           - ci-scoping::the workflow check rejects step skips, allowed failures and unproven reusable jobs
           - ci-scoping::a full run requires requested remote TLS and the fixed core jobs
+          - ci-scoping::the full gate requires every core job in the area map, including main's newer jobs
+          - coverage-checker::no workflow runs on pull_request_target or workflow_run
+          - ci-scoping::a pull_request_target draft event runs the full suite
+          - ci-scoping::a draft from a fork runs the full suite
+          - ci-scoping::a draft without a known head repository runs the full suite
           - "ci-scoping::the plan must keep the always-run jobs: shard missing from plan and results"
           - "ci-scoping::the plan must keep the always-run jobs: core flag missing from plan and results"
           - "ci-scoping::the plan must keep the always-run jobs: validate unselected and skipped"
@@ -2380,8 +2394,14 @@ coverage:
           - ci-scoping::Git ancestry and merge-tree proofs reject rewrites, base advances and changed inputs
           - ci-scoping::a base-only merge with an unchanged base SHA uses whole PR scope
           - ci-scoping::draft becomes ready
+          - ci-scoping::ci:full forces full in a draft
+          - ci-scoping::manual run
+          - ci-scoping::push to main
+          - ci-scoping::nightly schedule
+          - ci-scoping::merge queue
           - coverage-checker::default pull request events omit required review and retarget runs
           - ci-scoping::previous failure in an untouched area remains selected until it passes
+          - ci-scoping::a red core job from main stays selected on a later unrelated draft push
           - ci-scoping::a detection checkpoint carries selected jobs on cancellation without widening scope
           - ci-scoping::missing history including cancellation carries uncertain jobs forward
           - ci-scoping::an older checkpoint cannot clear jobs in an unobserved push

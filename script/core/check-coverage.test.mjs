@@ -4,7 +4,7 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory, selectRustTests, swiftTestNames } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory, repositoryWorkflows, selectRustTests, swiftTestNames, triggerIssues } from './check-coverage.mjs';
 import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
@@ -50,9 +50,15 @@ function fixture() {
       },
     },
     core: { on: { workflow_call: { outputs: { results: { value: coreResultsOutput } } } },
-      jobs: { foundation: { steps: [{ run: command }] } } },
-    scopes: { paths: { core: [] }, jobs: {} },
+      jobs: { foundation: { if: condition('core/foundation'), steps: [{ run: command }] } } },
+    scopes: { paths: { core: [] }, jobs: { 'core/foundation': ['core'] } },
   };
+}
+
+// A core job registered with an area, as every workflow job must be.
+function addCoreJob(data, id, job) {
+  data.core.jobs[id] = { if: condition('core/' + id), ...job };
+  data.scopes.jobs['core/' + id] = ['core'];
 }
 
 test('complete registry passes', () => {
@@ -123,15 +129,26 @@ test('job skipped on pull requests fails', () => {
 
 test('a registered area flag is a sanctioned hosted job condition', () => {
   const data = fixture();
-  data.scopes.jobs['core/foundation'] = ['core'];
-  data.core.jobs.foundation.if = condition('core/foundation');
   assert.doesNotThrow(() => checkRegistry(data));
+  delete data.core.jobs.foundation.if;
+  assert.throws(() => checkRegistry(data), /Unsanctioned condition for job core\/foundation/);
+});
+
+test('a workflow job missing from the area map fails the check', () => {
+  const data = fixture();
+  delete data.scopes.jobs['core/foundation'];
+  assert.throws(() => checkRegistry(data), /Job core\/foundation has no inputs in script\/core\/ci-areas.json/);
+  const top = fixture();
+  top.validate.jobs.sibling = { needs: 'detect', if: condition('sibling') };
+  top.validate.jobs['ci-required'].needs.push('sibling');
+  assert.throws(() => checkRegistry(top), /Job sibling has no inputs in script\/core\/ci-areas.json/);
+  top.scopes.jobs.sibling = ['core'];
+  assert.doesNotThrow(() => checkRegistry(top));
 });
 
 test('scoped jobs must have at least one known area', () => {
   const data = fixture();
   data.scopes.jobs['core/foundation'] = [];
-  data.core.jobs.foundation.if = condition('core/foundation');
   assert.throws(() => checkRegistry(data), /nonempty list of known areas/);
 });
 
@@ -168,7 +185,7 @@ function leaseFixture() {
   const target = 'core/lease-protocol-model';
   const commands = ['full', 'mutations', 'witnesses'].map(mode => `models/lease/check.sh ${mode}`);
   data.inventories[target] = { commands, tests: parseLeaseInventory(leaseChecks.join('\n')) };
-  data.core.jobs['lease-protocol-model'] = { steps: commands.map(run => ({ run })) };
+  addCoreJob(data, 'lease-protocol-model', { steps: commands.map(run => ({ run })) });
   data.map.coverage.push({
     capabilities: ['feature:lease-fixture'],
     checks: [{ job: target, tests: leaseChecks }],
@@ -275,4 +292,18 @@ test('platform inventory must run in its job and rejects missing tests there', (
   assert.throws(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }), /Unknown or ignored test http::verified/);
   suite.tests.add('http::verified');
   assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }));
+});
+
+test('no workflow runs on pull_request_target or workflow_run', () => {
+  assert.deepEqual(triggerIssues(repositoryWorkflows()), []);
+  assert.deepEqual(triggerIssues({
+    'a.yaml': { on: { pull_request_target: { types: ['opened'] } } },
+    'b.yaml': { on: ['push', 'workflow_run'] },
+    'c.yaml': { on: 'pull_request_target' },
+    'd.yaml': { on: { pull_request: null, push: null } },
+  }), [
+    'Workflow a.yaml must not run on pull_request_target',
+    'Workflow b.yaml must not run on workflow_run',
+    'Workflow c.yaml must not run on pull_request_target',
+  ]);
 });

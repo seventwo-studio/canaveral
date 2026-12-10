@@ -76,6 +76,7 @@ jobs:
       - run: bash script/core/check-linux.sh
 
   vm-driver:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['vm-driver'] == true
     strategy:
       fail-fast: false
       matrix:
@@ -105,6 +106,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/vm-driver
 
   vm-linux:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['vm-linux'] == true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -129,6 +131,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/vm-linux
 
   mesh-control:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['mesh-control'] == true
     strategy:
       fail-fast: false
       matrix:
@@ -158,6 +161,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/mesh-control
 
   linux-mesh-wire:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['linux-mesh-wire'] == true
     name: Linux mesh wire
     runs-on: ubuntu-24.04
     permissions:
@@ -187,6 +191,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/linux-mesh-wire
 
   apple-helper:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['apple-helper'] == true
     runs-on: macos-26
     timeout-minutes: 20
     env:
@@ -214,6 +219,7 @@ jobs:
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
   lease-protocol-model:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-protocol-model'] == true
     name: Lease protocol model (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 15

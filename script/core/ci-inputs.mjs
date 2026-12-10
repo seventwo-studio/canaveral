@@ -64,30 +64,6 @@ export function changedCoverageJobs(before, after) {
   return jobs;
 }
 
-export function workflowPins(workflows) {
-  return new Set(workflows.flatMap(text => text.split('\n').flatMap(line => {
-    const pin = /^\s*(?:-\s*)?(?:uses:\s*([^\s]+@[^\s]+)|((?:node-version|image|go-version|ruby-version|python-version):\s*[^#]+)|run:\s*(go run\s+\S+@\S+))/.exec(line);
-    if (!pin) return [];
-    return [(pin[1] ?? pin[2] ?? pin[3]).trim().replace(/['"]/g, '')];
-  })));
-}
-
-export function workflowPinsChanged(before, after) {
-  const differs = (a, b) => a.size !== b.size || [...a].some(pin => !b.has(pin));
-  if (differs(workflowPins([...before.values()]), workflowPins([...after.values()]))) return true;
-  const family = pin => pin.split(/[@:]/, 1)[0];
-  for (const [file, text] of before) {
-    if (!after.has(file)) continue;
-    const old = workflowPins([text]), next = workflowPins([after.get(file)]);
-    for (const key of new Set([...old].map(family))) {
-      const was = new Set([...old].filter(pin => family(pin) === key));
-      const now = new Set([...next].filter(pin => family(pin) === key));
-      if (now.size && differs(was, now)) return true;
-    }
-  }
-  return false;
-}
-
 export function coverageCheckerInput(path) {
   return /^script\/core\/(?:check-coverage(?:\.test)?|[\w.-]+\.coverage)\.mjs$/.test(path);
 }

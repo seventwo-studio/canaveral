@@ -4,7 +4,7 @@ import { carryJobs, chooseMode, hasHistoryGap, previousCheckpoint, readDraftHist
 import { jobCheckpoint } from './ci-gate.mjs';
 
 const before = 'a'.repeat(40), after = 'b'.repeat(40), base = 'c'.repeat(40);
-const pr = { number: 12, draft: true, base: { sha: base, ref: 'main' }, head: { sha: after, ref: 'feature', repo: { full_name: 'org/repo' } }, labels: [] };
+const pr = { number: 12, draft: true, base: { sha: base, ref: 'main', repo: { full_name: 'org/repo' } }, head: { sha: after, ref: 'feature', repo: { full_name: 'org/repo' } }, labels: [] };
 const event = { action: 'synchronize', before, after, pull_request: pr };
 const checkpoint = { base, branch: 'main', head: before, pending: ['dashboard'] };
 
@@ -19,6 +19,12 @@ for (const [label, eventName, input, prior, ancestor, expected] of [
   ['ci:full forces full in a draft', 'pull_request', { ...event, pull_request: { ...pr, labels: [{ name: 'ci:full' }] } }, checkpoint, true, 'full'],
   ['API lookup failing falls back to the whole PR', 'pull_request', event, undefined, true, 'whole PR'],
   ['manual run', 'workflow_dispatch', {}, undefined, true, 'full'],
+  ['push to main', 'push', {}, undefined, true, 'full'],
+  ['nightly schedule', 'schedule', {}, undefined, true, 'full'],
+  ['merge queue', 'merge_group', {}, undefined, true, 'full'],
+  ['a pull_request_target draft event runs the full suite', 'pull_request_target', event, checkpoint, true, 'full'],
+  ['a draft from a fork runs the full suite', 'pull_request', { ...event, pull_request: { ...pr, head: { ...pr.head, repo: { full_name: 'fork/repo' } } } }, checkpoint, true, 'full'],
+  ['a draft without a known head repository runs the full suite', 'pull_request', { ...event, pull_request: { ...pr, head: { ...pr.head, repo: null } } }, checkpoint, true, 'full'],
 ]) test(label, () => assert.equal(chooseMode(eventName, input, prior, () => ancestor).mode, expected));
 
 function plan() {

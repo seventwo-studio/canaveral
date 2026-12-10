@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { freshnessErrors, gateErrors, jobCheckpoint, proofJobs, readFreshness, requiredJobs, shards } from './ci-gate.mjs';
+import { freshnessErrors, gateErrors, jobCheckpoint, proofJobs, readFreshness, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
 
 const success = outputs => ({ result: 'success', outputs });
 function fixture(scope = true) {
@@ -110,7 +110,7 @@ test('gate freshness fails closed when the pull request cannot be re-read', asyn
 
 function fullRun() {
   const results = Object.fromEntries(['detect', ...requiredJobs].map(id => [id, success({})]));
-  results.core.outputs.results = JSON.stringify({ foundation: success(), 'linux-capabilities': success() });
+  results.core.outputs.results = JSON.stringify(Object.fromEntries(requiredCoreJobs.map(id => [id, success()])));
   results.validate.outputs['core-coverage'] = 'true';
   for (const id of proofJobs) results[id].outputs.completed = 'true';
   results['remote-tls-acceptance'] = { result: 'skipped' };
@@ -123,10 +123,25 @@ test('a full run requires requested remote TLS and the fixed core jobs', () => {
   assert.notDeepEqual(gateErrors(results, false, { full: true, tls: true }), []);
   results['remote-tls-acceptance'] = success();
   assert.deepEqual(gateErrors(results, false, { full: true, tls: true }), []);
-  for (const id of ['foundation', 'linux-capabilities']) {
+  for (const id of requiredCoreJobs) {
     const missing = fullRun();
-    missing.core.outputs.results = JSON.stringify({ [id]: success() });
-    assert.notDeepEqual(gateErrors(missing, false, { full: true }), [], id);
+    const reported = JSON.parse(missing.core.outputs.results);
+    delete reported[id];
+    missing.core.outputs.results = JSON.stringify(reported);
+    assert.deepEqual(gateErrors(missing, false, { full: true }), [`core/${id} did not succeed (missing).`], id);
+  }
+});
+
+test('the full gate requires every core job in the area map, including main\'s newer jobs', () => {
+  for (const id of ['foundation', 'linux-capabilities', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper', 'lease-protocol-model']) {
+    assert.ok(requiredCoreJobs.includes(id), id);
+  }
+  for (const result of ['failure', 'cancelled', 'skipped']) {
+    const results = fullRun();
+    const reported = JSON.parse(results.core.outputs.results);
+    reported['linux-mesh-wire'] = { result };
+    results.core.outputs.results = JSON.stringify(reported);
+    assert.deepEqual(gateErrors(results, false, { full: true }), [`core/linux-mesh-wire did not succeed (${result}).`], result);
   }
 });
 

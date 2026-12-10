@@ -6,8 +6,16 @@ import { join } from 'node:path';
 
 export function chooseMode(eventName, event, prior, ancestor, attempt = 1, advancedBase = () => false) {
   const pr = event.pull_request;
-  if (eventName !== 'pull_request' || pr?.draft !== true || pr?.labels?.some(label => label.name === 'ci:full') || attempt > 1) {
-    return { mode: 'full', why: 'full event, label or rerun' };
+  // Only a draft from a branch of this repository is scoped. Every other event,
+  // including pull_request_target, and a draft from a fork run the full suite,
+  // so neither the fork's files nor its earlier runs' artifacts shape the plan.
+  const sameRepository = typeof pr?.head?.repo?.full_name === 'string'
+    && pr.head.repo.full_name === pr?.base?.repo?.full_name;
+  if (eventName !== 'pull_request' || pr?.draft !== true || !sameRepository) {
+    return { mode: 'full', why: 'full event or fork' };
+  }
+  if (pr.labels?.some(label => label.name === 'ci:full') || attempt > 1) {
+    return { mode: 'full', why: 'full label or rerun' };
   }
   if (event.action !== 'synchronize') return { mode: 'whole PR', why: 'review or first/event run' };
   if (!prior || !event.before || !event.after || event.after !== pr.head.sha || prior.head !== event.before) {

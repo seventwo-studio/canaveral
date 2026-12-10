@@ -152,13 +152,42 @@ function stepIssues(label, job, allowed = stepConditions) {
   return issues;
 }
 
+// Events that run a base-branch workflow with repository secrets and a write
+// token on a pull request's content. None may start a workflow here: CI for
+// pull requests runs on pull_request, where the plan reads only changed paths
+// on same-repository drafts and nothing else is scoped.
+const untrustedTriggers = ['pull_request_target', 'workflow_run'];
+
+export function repositoryWorkflows() {
+  const directory = resolve(root, '.github/workflows');
+  return Object.fromEntries(readdirSync(directory).filter(name => /\.ya?ml$/.test(name))
+    .map(name => [name, readYaml('.github/workflows/' + name)]));
+}
+
+export function triggerIssues(workflows) {
+  const issues = [];
+  for (const [file, workflow] of Object.entries(workflows)) {
+    const events = typeof workflow?.on === 'string' ? [workflow.on]
+      : Array.isArray(workflow?.on) ? workflow.on : Object.keys(workflow?.on ?? {});
+    for (const event of events.filter(event => untrustedTriggers.includes(event))) {
+      issues.push(`Workflow ${file} must not run on ${event}`);
+    }
+  }
+  return issues;
+}
+
 export function calledWorkflows(validate) {
   const files = Object.values(validate?.jobs ?? {}).map(job => workflowFile(job.uses)).filter(file => file && file !== 'core.yaml');
   return Object.fromEntries([...new Set(files)].map(file => [file, readYaml('.github/workflows/' + file)]));
 }
 
-export function checkScopes(validate, core, scopes = config, called = calledWorkflows(validate)) {
-  const issues = [];
+// Jobs that run on every active event and therefore need no row in the area
+// map: change detection, the reusable core caller (each nested job has its own
+// row), the coverage and workflow checks, and the operator-requested TLS check.
+const fixedJobs = new Set(['detect', 'core', 'validate', 'workflow-lint', 'remote-tls-acceptance']);
+
+export function checkScopes(validate, core, scopes = config, called = calledWorkflows(validate), workflows = repositoryWorkflows()) {
+  const issues = triggerIssues(workflows);
   const top = validate.jobs;
   const gate = top['ci-required'];
   const needs = new Set([gate?.needs ?? []].flat());
@@ -174,6 +203,11 @@ export function checkScopes(validate, core, scopes = config, called = calledWork
   }
   for (const [id, job] of Object.entries(jobs)) {
     if (id === 'ci-required') continue;
+    // A job the area map does not know would run on every draft push, and the
+    // full gate would not know to require it. Fail here so it is registered.
+    if (!fixedJobs.has(id) && !Object.hasOwn(scopedJobs, id)) {
+      issues.push(`Job ${id} has no inputs in script/core/ci-areas.json`);
+    }
     if (Object.hasOwn(job, 'continue-on-error')) issues.push(`Job ${id} is allowed to fail`);
     const nested = id.startsWith('core/');
     if (!nested && !needs.has(id)) issues.push(`Job ${id} is missing from ci-required accounting`);

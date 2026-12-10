@@ -6,7 +6,7 @@ import { parse } from 'yaml';
 import { mergeInputReaders, repositoryInputs, treeInputs, undeclaredInputs } from './ci-discovery.mjs';
 import { jobCheckpoint } from './ci-gate.mjs';
 import { carryJobs, chooseMode, fingerprintJobs, readDraftHistory } from './ci-history.mjs';
-import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMembers, coverageCheckerInput, inventoryJobs, packageKey, workflowJobs, workflowPinsChanged } from './ci-inputs.mjs';
+import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMembers, coverageCheckerInput, inventoryJobs, packageKey, workflowJobs } from './ci-inputs.mjs';
 
 export const config = JSON.parse(readFileSync(new URL('./ci-areas.json', import.meta.url), 'utf8'));
 export const draftFeedback = "github.event_name == 'pull_request' && github.event.pull_request.draft == true";
@@ -93,8 +93,12 @@ const markdown = path => (/^docs\/.*\.md$/i.test(path) || /(^|\/)README(?:\.[^/]
   && !harnessPaths.some(entry => matches(path, entry));
 
 const workflowFile = path => /^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path);
+// A workflow that reads a changed input is a reader, not a change: its jobs
+// are selected through readerJobs. A changed workflow is a global path.
 const refined = path => ['Cargo.lock', 'Cargo.toml', 'script/core/coverage.yaml'].includes(path) || workflowFile(path);
-const globalPath = path => path === '.github/workflows/validate.yaml' || path.startsWith('.github/') && !workflowFile(path) ||
+// Any workflow, the planner, the gate and the area map decide what runs, so a
+// change to one of them runs the full suite. Everything under .github/ counts.
+const globalPath = path => path.startsWith('.github/') ||
   path.startsWith('script/core/') && !coverageCheckerInput(path) && !Object.values(config.paths).flat().some(entry => matches(path, entry)) ||
   /^(?:package(?:-lock)?\.json|rust-toolchain(?:\.toml)?|\.cargo\/.*|\.nvmrc|\.node-version)$/.test(path);
 
@@ -202,13 +206,6 @@ export function classifyCheckout(cwd, base, head, graphRoot = cwd, {
     if (global) return classify([global], new Map());
     const start = incremental ? base : run(cwd, 'git', ['merge-base', base, head]).trim();
     const readAt = (revision, path) => run(cwd, 'git', ['show', `${revision}:${path}`]);
-    const workflows = revision => new Map(run(cwd, 'git', ['ls-tree', '-r', '--name-only', revision, '.github/workflows'])
-      .split('\n').filter(workflowFile).map(path => [path, readAt(revision, path)]));
-    if (paths.some(workflowFile)) {
-      if (workflowPinsChanged(workflows(start), workflows(head))) {
-        return { ...classify(null, new Map()), reason: 'action or toolchain pin changed' };
-      }
-    }
     const docs = paths.filter(markdown);
     const inputDocs = new Map(docs.map(path => {
       const isReadme = /(^|\/)README(?:\.[^/]+)?$/i.test(path);
@@ -241,10 +238,6 @@ export function classifyCheckout(cwd, base, head, graphRoot = cwd, {
     }
     if (paths.includes('script/core/coverage.yaml')) {
       for (const job of changedCoverageJobs(readAt(start, 'script/core/coverage.yaml'), readAt(head, 'script/core/coverage.yaml'))) jobs.add(job);
-    }
-    for (const path of paths.filter(workflowFile)) {
-      if (!validate || !core) return { ...classify(null, new Map()), reason: 'missing workflow graph' };
-      for (const job of workflowJobs(path, validate, core)) jobs.add(job);
     }
     if (paths.includes('Cargo.lock') || paths.includes('Cargo.toml')) {
       try {
