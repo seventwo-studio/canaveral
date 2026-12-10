@@ -59,10 +59,7 @@ pub fn assert_ephemeral_invariants(
     rows: impl IntoIterator<Item = (RecordKey, Record)>,
     after: &dyn std::fmt::Debug,
 ) {
-    crate::apply::assert_invariants(
-        &crate::store::MemoryTransaction::from_rows(rows),
-        after,
-    );
+    crate::apply::assert_invariants(&crate::store::MemoryTransaction::from_rows(rows), after);
 }
 
 /// Advance a prepared memory fixture by one maintenance batch.

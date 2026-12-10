@@ -27,7 +27,7 @@ use uuid::Uuid;
 /// are refused rather than installed under it. Format 5 adds permanent
 /// resource records, report permits and their quota totals; format 4 images
 /// lack them and are refused.
-const MAGIC: &[u8; 8] = b"CNVSNP05";
+const MAGIC: &[u8; 8] = b"CNVSNP27";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -828,7 +828,13 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    for earlier in [b"CNVSNP01", b"CNVSNP02", b"CNVSNP03", b"CNVSNP04"] {
+    for earlier in [
+        b"CNVSNP01",
+        b"CNVSNP02",
+        b"CNVSNP03",
+        b"CNVSNP04",
+        b"CNVSNP05",
+    ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(earlier).unwrap();
         finish(&mut legacy, || Ok(())).unwrap();
@@ -1062,7 +1068,7 @@ async fn install_refuses_an_image_in_the_earlier_format() {
     )
     .await
     .unwrap();
-    let earlier = reframe(&mut built.snapshot, b"CNVSNP04");
+    let earlier = reframe(&mut built.snapshot, b"CNVSNP05");
     let error = install(&receiver.database, built.meta.clone(), earlier)
         .await
         .unwrap_err();
@@ -1666,7 +1672,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut magic = [0; 8];
     image.snapshot.rewind().unwrap();
     image.snapshot.read_exact(&mut magic).unwrap();
-    assert_eq!(&magic, b"CNVSNP05");
+    assert_eq!(&magic, b"CNVSNP27");
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
     let mut present = std::collections::BTreeSet::new();

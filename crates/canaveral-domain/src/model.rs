@@ -901,7 +901,7 @@ errors! {
     PermanentManagementConflict => ("permanent_management_conflict", 409, "Resource management must be resolved first"),
     PermanentReportAuthority => ("permanent_report_authority", 409, "Node has no current observation authority"),
     PermanentReportStale => ("permanent_report_stale", 409, "Observation is outside the current generation or order"),
-    PermanentPlacementStale => ("permanent_placement_stale", 409, "Placement names a slot that is not live at this generation"),
+    PermanentPlacementStale => ("permanent_placement_stale", 409, "Placement no longer matches the live slot, generation or spec"),
     EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
     EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
     EphemeralQuota => ("ephemeral_quota", 409, "Ephemeral quota exceeded"),

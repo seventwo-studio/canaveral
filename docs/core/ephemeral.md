@@ -401,6 +401,6 @@ credential for an individual environment.
 
 The ephemeral queue first used SQLite schema and state format 9, Raft
 format 6 and snapshot format `CNVSNP04`. The permanent model raises them to
-10, 7 and `CNVSNP05`.
+35, 32 and `CNVSNP27`.
 Earlier prototype stores are refused before replay. The command envelope
 stays at 2 and the outcome envelope at 1.

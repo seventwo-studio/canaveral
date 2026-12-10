@@ -289,12 +289,12 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The scheduler writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 10. Raft format 7 identifies
+version 1. SQLite schema and state format are both 35. Raft format 32 identifies
 the scheduler's persisted values with the ordinary reservation limit, the
 failover provenance stored on each reservation, the ephemeral queue and
 leases, and permanent resource records. Snapshot images use format
-`CNVSNP05`. The store rejects older prototypes at open, so a log written
-before these formats is never replayed under them.
+`CNVSNP27`. Open checks the exact SQLite schema and Raft markers before
+replay, and snapshot install checks the exact image marker.
 For development, use a fresh state directory.
 
 Members cannot yet verify that a trust bundle or endpoint change was

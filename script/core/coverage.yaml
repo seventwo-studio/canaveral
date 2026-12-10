@@ -5234,7 +5234,9 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::snapshot::permanent_snapshot_round_trips_observations_permits_and_tombstones
-          - canaveral_store::tests::format_seven_refuses_the_ephemeral_queue_store_before_replay
+          - canaveral_store::tests::current_format_refuses_the_ephemeral_queue_store_before_replay
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::snapshot::install_refuses_an_image_in_the_earlier_format
   - capabilities:
       - feature:permanent-state-invariants
     checks:
@@ -5266,6 +5268,7 @@ coverage:
   - capabilities:
       - error:node_has_direct_reservations
       - feature:shared-node-direct-reservation-exclusion
+      - feature:permanent-a4-tenancy-refusal
     checks:
       - job: core/foundation
         tests:
@@ -5273,10 +5276,23 @@ coverage:
   - capabilities:
       - error:permanent_placement_stale
       - feature:permanent-placement-slot-binding
+      - feature:permanent-placement-excluded-nodes
     checks:
       - job: core/foundation
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::placement_commits_only_for_a_live_slot_at_its_generation
+  - capabilities:
+      - feature:permanent-failover-reserve-claim
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_slot_can_claim_failover_reserve_after_fencing
+  - capabilities:
+      - feature:permanent-forwarded-command-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::admission::tests::every_forwarded_mutation_has_a_rule_and_its_denials
   - capabilities:
       - feature:capacity-return-admission
     checks:

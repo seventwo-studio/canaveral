@@ -2687,8 +2687,16 @@ fn placement_commits_only_for_a_live_slot_at_its_generation() {
         place(&mut tx, 7, 0, slot(0, 1), request.clone()),
         Applied::Rejected(ErrorCode::PermanentPlacementStale)
     );
+    let mut excluded = request.clone();
+    excluded.excluded_nodes.insert(HOST.node_id);
+    assert_eq!(
+        place(&mut tx, 8, 0, slot(0, 2), excluded),
+        Applied::Rejected(ErrorCode::NodeExcluded)
+    );
+    let mut excluded = request.clone();
+    excluded.excluded_nodes.insert(SECOND.node_id);
     assert!(matches!(
-        place(&mut tx, 8, 0, slot(0, 2), request.clone()),
+        place(&mut tx, 9, 0, slot(0, 2), excluded),
         Applied::Resource(Resource::Node(_))
     ));
     let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
@@ -2697,7 +2705,7 @@ fn placement_commits_only_for_a_live_slot_at_its_generation() {
             &mut tx,
             command(
                 Actor::Node(CONTROL),
-                9,
+                10,
                 None,
                 Mutation::Unassign {
                     node: HOST,
@@ -2714,13 +2722,13 @@ fn placement_commits_only_for_a_live_slot_at_its_generation() {
         &mut tx,
         command(
             owner,
-            10,
+            11,
             Some(version),
             Mutation::DeletePermanent { object: vm },
         ),
     );
     assert_eq!(
-        place(&mut tx, 11, 0, slot(0, 2), request.clone()),
+        place(&mut tx, 12, 0, slot(0, 2), request.clone()),
         Applied::Rejected(ErrorCode::PermanentPlacementStale)
     );
     // So does confirmed removal, after the tenant's quota was returned: the
@@ -2730,7 +2738,7 @@ fn placement_commits_only_for_a_live_slot_at_its_generation() {
             &mut tx,
             command(
                 Actor::Node(CONTROL),
-                12,
+                13,
                 None,
                 Mutation::ConfirmPermanentRemoval { object: vm },
             ),
@@ -2741,7 +2749,7 @@ fn placement_commits_only_for_a_live_slot_at_its_generation() {
         assert_eq!(tx.get(&RecordKey::PermanentUsage(scope)).unwrap(), None);
     }
     assert_eq!(
-        place(&mut tx, 13, 0, slot(0, 2), request),
+        place(&mut tx, 14, 0, slot(0, 2), request),
         Applied::Rejected(ErrorCode::PermanentPlacementStale)
     );
     assert!(mutation::node_ledger(&tx, HOST.node_id)
@@ -2753,6 +2761,65 @@ fn placement_commits_only_for_a_live_slot_at_its_generation() {
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn permanent_slot_can_claim_failover_reserve_after_fencing() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1_021);
+    let intent = spec(PermanentKind::Vm, 10);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, intent.clone(), PermanentManager::Direct),
+        ),
+    ));
+    let workload_id = assign(&mut tx, vm, &intent, project, 2);
+    let original = permit(&mut tx, vm, HOST, 0, 1, 3);
+    assert!(matches!(fence_host(&mut tx, 4), Applied::Recorded { .. }));
+
+    let mut replacement = fixture_node(&tx, SECOND);
+    let reserve = amounts([10, 0, 0, 0]);
+    replacement.cluster.budgets = NodeBudgets {
+        permanent: Resources::default(),
+        ephemeral: reserve,
+        headroom: Resources::default(),
+        failover_reserve: Some(reserve),
+    };
+    put_node(&mut tx, replacement.clone());
+    let mut request = intent.placement_for(project, &replacement).unwrap();
+    request.failover = true;
+    let ledger = mutation::node_ledger(&tx, SECOND.node_id).unwrap();
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                5,
+                None,
+                Mutation::Assign {
+                    node: SECOND,
+                    expected_revision: ledger.revision,
+                    workload_id,
+                    request,
+                    slot: Some(PermanentSlot {
+                        object: vm,
+                        replica: 0,
+                        generation: 1
+                    }),
+                },
+            ),
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+    let ledger = mutation::node_ledger(&tx, SECOND.node_id).unwrap();
+    assert!(ledger.reservations[&workload_id].failover);
+    assert_eq!(ledger.reservations[&workload_id].borrowed, reserve);
+    let grant = permit(&mut tx, vm, SECOND, 0, 1, 6);
+    assert_ne!(grant.id, original.id);
 }
 
 /// Receipts a node principal holds, and the encoded size in bytes of every

@@ -54,8 +54,10 @@ Switching a tagged variant requires clearing fields of the old variant.
 Readers ignore additive response fields and validate known fields. `PATCH`, `DELETE` and `PUT …/management` require
 `If-Match` on the current ETag. All writes take an operation ID and replay
 the recorded outcome. The resource version increments on writes and host
-observations. The desired generation changes only when the spec changes.
-Old observations stay visible with their own generation.
+observations. Every spec change advances the desired generation, including
+a rename. Generation-bound execution permits must be replaced even for
+cosmetic edits, so a running replica must stop before it can restart under
+the new permit. Old observations stay visible with their own generation.
 
 The resource records `direct` or a `stack` manager with an ID. GitOps and
 Terraform tags are reserved. A spec edit by a different manager takes
@@ -140,9 +142,9 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 10, Raft format 7 and snapshot format
-`CNVSNP05`. Open refuses earlier stores before replay, and snapshot install
-refuses earlier images. Snapshots include intent, observations,
+The store requires schema and state format 35 and Raft format 32 at open
+before replay, and `CNVSNP27` at snapshot install. The former draft markers
+10, 7 and `CNVSNP05` are refused. Snapshots include intent, observations,
 report permits, quota totals, live-list indexes and final tombstones.
 Tests check the permanent state after every applied command, with the
 ephemeral queue's check: the live-list copy and quota totals match the
@@ -181,12 +183,16 @@ device and browser roles, and iOS simulators require a dedicated Mac.
 **Placement binds to a live slot.** A permanent `Assign` names its slot: the
 resource, replica and desired generation. The workload ID must be the
 slot's assignment ID (a UUID version 8 derived from the resource and
-replica), and the request must equal the spec's placement for that node.
-At commit the assignment is refused with `permanent_placement_stale` (409)
-unless the resource is live and desired at that generation and the replica
-is within the current count. An assignment that carries a permanent slot
-ID without naming the slot is refused with `invalid_request`. Deletion
-moves the resource to `deleting`, confirmation tombstones it and a spec edit
+replica). At commit the architecture, role, bucket, resources, organisation,
+workload kind, preemptibility and required node must match the spec's
+placement for that node. The scheduler evaluates the failover flag and
+excluded nodes independently. A replacement execution permit still requires
+proof that the previous execution stopped or was fenced. At commit the
+assignment is refused with `permanent_placement_stale` (409) if these
+spec-derived fields differ, the resource is no longer live and desired at
+that generation, or the replica is outside the current count. An assignment
+with a version 8 workload UUID and no slot is refused with `invalid_request`.
+Deletion moves the resource to `deleting`, confirmation tombstones it and a spec edit
 moves the generation, so each of them invalidates placements still in
 flight. State property, already checked: retired and removed slots hold no
 assignment.

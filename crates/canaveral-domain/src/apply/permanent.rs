@@ -349,8 +349,9 @@ fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Dec
 /// Binds an `Assign` to the permanent slot it names, at commit. A slot
 /// identity is reserved only through its named slot, and only while the
 /// resource is desired, at the named generation, with the slot inside the
-/// replica count and the request equal to the spec's placement on `node`
-/// now. Deletion, removal, an edit and a tenancy change all invalidate a
+/// replica count and the spec-derived fields matching placement on `node`
+/// now. Failover and exclusions are evaluated by the scheduler. Deletion,
+/// removal, an edit and a tenancy change all invalidate a
 /// placement computed before them.
 pub(super) fn bind_slot(
     reader: &impl Reader,
@@ -377,10 +378,20 @@ pub(super) fn bind_slot(
         }
         Some(_) => return Err(StoreError::Corrupt.into()),
     };
+    let expected = value.spec.placement_for(value.project, node);
     if value.state != PermanentState::Desired
         || value.generation != slot.generation
         || slot.replica >= value.spec.replica_count()
-        || value.spec.placement_for(value.project, node).as_ref() != Some(request)
+        || !expected.is_some_and(|expected| {
+            expected.architecture == request.architecture
+                && expected.role == request.role
+                && expected.bucket == request.bucket
+                && expected.resources == request.resources
+                && expected.organisation_id == request.organisation_id
+                && expected.workload_kind == request.workload_kind
+                && expected.preemptible == request.preemptible
+                && expected.required_node == request.required_node
+        })
     {
         return Err(ErrorCode::PermanentPlacementStale.into());
     }
