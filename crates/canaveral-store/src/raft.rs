@@ -162,6 +162,13 @@ impl SizeMonitor {
         Self(tokio::spawn(async move {
             loop {
                 clock.sleep(Duration::from_secs(2)).await;
+                #[cfg(test)]
+                if db
+                    .size_probe_held()
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    continue;
+                }
                 let ready = db.snapshot_build().ready_for_trigger();
                 let sized = if !ready {
                     if let Some(threshold) = threshold {

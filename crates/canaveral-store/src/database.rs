@@ -48,6 +48,8 @@ struct Connections {
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    size_probe_held: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct Handle {
@@ -282,6 +284,8 @@ impl Database {
                 append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
+                #[cfg(test)]
+                size_probe_held: Default::default(),
             }),
         })
     }
@@ -504,6 +508,11 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn size_probe_failures(&self) -> &std::sync::atomic::AtomicUsize {
         &self.connections.size_probe_failures
+    }
+
+    #[cfg(test)]
+    pub(crate) fn size_probe_held(&self) -> &std::sync::atomic::AtomicBool {
+        &self.connections.size_probe_held
     }
 
     pub(crate) async fn health(

@@ -2057,6 +2057,15 @@ async fn byte_trigger_compacts_after_a_failed_probe() {
     )
     .await
     .unwrap();
+    // Hold sampling until the log table is gone. The monitor's first tick
+    // lands two seconds after create, and on a slow runner bootstrap and
+    // propose can take longer. A probe that succeeds first would trigger a
+    // snapshot whose log purge then races the rename below. Nothing has
+    // yielded since create returned, so the monitor has not sampled yet.
+    store
+        .database
+        .size_probe_held()
+        .store(true, Ordering::Release);
     bootstrap(&store).await;
     store.propose(edit(1)).await.unwrap();
     store
@@ -2070,6 +2079,10 @@ async fn byte_trigger_compacts_after_a_failed_probe() {
         })
         .await
         .unwrap();
+    store
+        .database
+        .size_probe_held()
+        .store(false, Ordering::Release);
     tokio::time::timeout(STARTUP_TIMEOUT, async {
         while store.database.size_probe_failures().load(Ordering::Relaxed) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
