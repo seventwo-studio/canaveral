@@ -1,16 +1,19 @@
-import { execFileSync, execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { evidenceInventory, evidenceWiringIssues, readEvidence } from './web-evidence.mjs';
 
 // Coverage invariant: a (test, runner) pair earns credit only from evidence that the test
 // ran and passed on that runner, in a workflow step that fails its job when the test fails.
 // Each step's effective shell and working directory come from the step, else the job's
 // and then the workflow's `defaults.run`. Platform suites are credited only by the per-job
 // check on each runner of the job's effective matrix (after `include` and `exclude`),
-// never by the central run, so a skipped or reduced job earns nothing.
+// never by the central run, so a skipped or reduced job earns nothing. They are credited
+// only from the results the required step itself recorded in that job run, bound by the
+// job's nonce, and the check step must run after those steps (web-evidence.mjs).
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -143,9 +146,10 @@ function workflowCommands(job) {
   const defaults = job?.defaults?.run ?? {};
   const setting = (step, key) => Object.hasOwn(step, key) ? step[key] : defaults[key];
   return (job?.steps ?? [])
-    .filter(step => typeof step.run === 'string' && !Object.hasOwn(step, 'if')
+    .map((step, index) => ({ step, index }))
+    .filter(({ step }) => typeof step.run === 'string' && !Object.hasOwn(step, 'if')
       && !step['continue-on-error'] && failingShells.has(setting(step, 'shell')))
-    .map(step => ({ command: step.run.trim(), cwd: setting(step, 'working-directory') ?? '.' }))
+    .map(({ step, index }) => ({ command: step.run.trim(), cwd: setting(step, 'working-directory') ?? '.', index }))
     .filter(({ command }) => simpleCommand(command));
 }
 
@@ -189,8 +193,11 @@ export function jobRunners(job) {
   return labels.length && labels.every(label => typeof label === 'string') ? labels : undefined;
 }
 
-const runsIn = (job, command, cwd = '.') => workflowCommands(job)
-  .some(step => step.command === command && resolve(root, step.cwd) === resolve(root, cwd));
+// Indexes of the steps that run `command` as evidence in `cwd`.
+const stepPositions = (job, command, cwd = '.') => workflowCommands(job)
+  .filter(step => step.command === command && resolve(root, step.cwd) === resolve(root, cwd))
+  .map(step => step.index);
+const runsIn = (job, command, cwd = '.') => stepPositions(job, command, cwd).length > 0;
 
 export function checkRegistry({ map, sources, inventories, validate, core, selectedJob }) {
   const issues = [];
@@ -206,9 +213,25 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   }
   for (const [job, suite] of Object.entries(inventories)) {
     const expected = suite.commands.map(command => typeof command === 'string' ? { command, cwd: '.' } : command);
-    if (suite.deferred && (!selectedJob || job === selectedJob)) expected.push({ command: `node script/core/check-coverage.mjs --job ${job}`, cwd: '.' });
+    const check = `node script/core/check-coverage.mjs --job ${job}`;
+    const inScope = suite.deferred && (!selectedJob || job === selectedJob);
+    if (inScope) expected.push({ command: check, cwd: '.' });
     if (!expected.every(({ command, cwd }) => runsIn(workflows[job], command, cwd))) {
       issues.push(`A test command is absent or conditional in hosted job ${job}`);
+    } else if (inScope) {
+      // The per-job check inventories what the job's test steps ran, so it runs after them.
+      const last = Math.max(...stepPositions(workflows[job], check));
+      for (const { command, cwd } of expected.slice(0, -1)) {
+        if (!(Math.max(...stepPositions(workflows[job], command, cwd)) < last)) {
+          issues.push(`The check step of hosted job ${job} must run after ${command}`);
+        }
+      }
+    }
+    if (inScope && suite.evidence?.length) {
+      issues.push(...evidenceWiringIssues({
+        job: workflows[job], label: job, commands: suite.evidence, check,
+        positions: (command, cwd) => stepPositions(workflows[job], command, cwd),
+      }));
     }
     if (suite.runners) {
       const effective = jobRunners(workflows[job]);
@@ -416,58 +439,11 @@ export function swiftTestNames(output, target, filter) {
   });
 }
 
-export function webInventory(report, format, target) {
-  const names = new Set();
-  const skipped = new Set();
-  if (format === 'vitest') {
-    if (!report.success) throw new Error(`Vitest failed for ${target}`);
-    for (const file of report.testResults) {
-      for (const entry of file.assertionResults) {
-        (entry.status === 'passed' ? names : skipped).add(`${target}::${entry.fullName}`);
-      }
-    }
-  } else {
-    // Results the safe reporter recorded during the acceptance run on this runner. Only a
-    // test that was expected to pass and passed is credited; an expected failure is not.
-    if (report?.version !== 1 || report.status !== 'passed' || !Array.isArray(report.tests)) {
-      throw new Error('The browser acceptance run did not record a passing result');
-    }
-    for (const { project, title, status, expectedStatus } of report.tests) {
-      const name = `browser-${project}::${title}`;
-      (status === 'passed' && expectedStatus === 'passed' ? names : skipped).add(name);
-    }
-  }
-  if (!names.size) throw new Error(`Empty ${format} inventory`);
-  return { names, skipped };
-}
+export { evidenceInventory as webInventory };
 
-const webReports = new Map();
-function webRunInventory({ command, target, format, results }) {
-  if (format === 'playwright') {
-    // The registered acceptance step wrote these results; listing tests proves nothing ran.
-    let report;
-    try {
-      report = JSON.parse(read(results));
-    } catch {
-      throw new Error(`No browser acceptance results at ${results}`);
-    }
-    return webInventory(report, format, target);
-  }
-  if (!webReports.has(command)) {
-    const args = ['--silent', ...command.split(' ').slice(1), '--', '--reporter=json'];
-    let report;
-    try {
-      // Windows runs npm through its command shim, which Node starts only via a shell.
-      report = JSON.parse(process.platform === 'win32'
-        ? execSync(['npm', ...args].join(' '), { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'], timeout: 12 * 60 * 1000 })
-        : invoke('npm', args));
-    } catch {
-      // Do not echo runner output that could include an assertion's sensitive input.
-      throw new Error(`Could not collect the ${format} inventory for ${command}`);
-    }
-    webReports.set(command, webInventory(report, format, target));
-  }
-  return webReports.get(command);
+// A web run is credited from the results its required step recorded in this job run.
+function webRunInventory({ target, format, results }) {
+  return evidenceInventory(readEvidence({ file: results, format, checkout: root }), format, target);
 }
 
 function swiftInventory({ command, target, cwd, env }) {
@@ -515,6 +491,7 @@ async function main() {
       const { job, command, cwd = '.', platformJob = false } = spec;
       const suite = inventories[job] ??= { commands: [], tests: new Set(), deferred: platformJob };
       suite.commands.push({ command, cwd });
+      if (spec.results) (suite.evidence ??= []).push({ command, cwd });
       if (spec.runners) suite.runners = [...suite.runners ?? [], ...spec.runners];
       if (selectedJob ? job !== selectedJob : platformJob) {
         suite.deferred = true;

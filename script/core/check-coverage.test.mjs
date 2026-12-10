@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { checkRegistry, checkSkippedTests, configLimits, jobRunners, leaseInventories, parseLeaseInventory, rustMembers, selectRustTests, simpleCommand, swiftTestNames, webInventory } from './check-coverage.mjs';
-import { browserResults, sdkCapabilities, webRuns } from './foundation-web.coverage.mjs';
+import { sdkCapabilities, webRuns, webTestSources } from './foundation-web.coverage.mjs';
+import { createEvidence, evidenceCommand, evidenceLocation, readEvidence } from './web-evidence.mjs';
+import EvidenceReporter from './vitest-evidence-reporter.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
   const inventory = [
@@ -220,27 +222,242 @@ test('new OpenAPI operations also require independent SDK method coverage', () =
   assert.throws(() => checkRegistry(data), /Missing capability sdk-method:watchResources/);
 });
 
-test('web inventories qualify tests and separate skipped or expected failures', () => {
-  const vitest = webInventory({ success: true, testResults: [{ assertionResults: [
-    { fullName: 'contract methods list', status: 'passed' },
-    { fullName: 'contract methods disabled', status: 'pending' },
-  ] }] }, 'vitest', 'sdk-unit');
+// Evidence a reporter wrote in this job run. `tests` lists the recorded entries.
+const vitestReport = (tests, extra = {}) => ({ version: 2, format: 'vitest', nonce: 'n', status: 'passed', retry: 0, tests, ...extra });
+const vitestTest = (name, extra = {}) => ({ name, state: 'passed', mode: 'run', fails: false, retryCount: 0, repeatCount: 0, ...extra });
+const browserReport = (tests, extra = {}) => ({
+  version: 2, format: 'playwright', nonce: 'n', status: 'passed', projects: [{ name: 'desktop-light', retries: 0 }], tests, ...extra,
+});
+const browserTest = (project, attempts, expectedStatus = 'passed') => ({ project, title: 'installation acceptance', expectedStatus, attempts });
+
+test('vitest evidence credits only an ordinary first-attempt pass', () => {
+  const vitest = webInventory(vitestReport([
+    vitestTest('contract methods list'),
+    vitestTest('contract methods disabled', { state: 'skipped', mode: 'skip' }),
+    vitestTest('contract methods todo', { state: 'skipped', mode: 'todo' }),
+    // it.fails passes when its body fails: an expected failure earns nothing.
+    vitestTest('contract methods expected failure', { fails: true }),
+    // Passed only on a retry, or only as one of several repeats.
+    vitestTest('contract methods flaky', { retryCount: 1 }),
+    vitestTest('contract methods repeated', { repeatCount: 2 }),
+  ]), 'vitest', 'sdk-unit');
   assert.deepEqual([...vitest.names], ['sdk-unit::contract methods list']);
-  assert.deepEqual([...vitest.skipped], ['sdk-unit::contract methods disabled']);
-  assert.throws(() => webInventory({ success: false, testResults: [] }, 'vitest', 'sdk-unit'), /Vitest failed/);
-  // Browser credit comes from the acceptance run's recorded results, never from a listing.
-  const run = tests => ({ version: 1, status: 'passed', tests });
-  const playwright = webInventory(run([
-    { project: 'desktop-light', title: 'installation acceptance', status: 'passed', expectedStatus: 'passed' },
-    { project: 'mobile-dark', title: 'installation acceptance', status: 'skipped', expectedStatus: 'skipped' },
-    // Marked as an expected failure at runtime on this runner: it ran, but it did not pass.
-    { project: 'mobile-light', title: 'installation acceptance', status: 'failed', expectedStatus: 'failed' },
+  assert.deepEqual([...vitest.skipped], [
+    'sdk-unit::contract methods disabled', 'sdk-unit::contract methods todo', 'sdk-unit::contract methods expected failure',
+    'sdk-unit::contract methods flaky', 'sdk-unit::contract methods repeated',
+  ]);
+  // Anything not credited is an undeclared skip, which fails the check.
+  assert.throws(() => checkSkippedTests({ quarantine: [], extended: [] }, vitest.skipped, '2026-12-10'), /Undeclared skipped test/);
+  assert.throws(() => webInventory(vitestReport([vitestTest('a')], { status: 'failed' }), 'vitest', 'sdk-unit'), /did not record a passing result/);
+  assert.throws(() => webInventory(vitestReport([vitestTest('a')], { retry: 2 }), 'vitest', 'sdk-unit'), /retries are configured/);
+  assert.throws(() => webInventory({ success: true, testResults: [] }, 'vitest', 'sdk-unit'), /did not record a passing result/);
+});
+
+test('browser evidence credits only a single passing first attempt of a test expected to pass', () => {
+  const playwright = webInventory(browserReport([
+    browserTest('desktop-light', [{ status: 'passed', retry: 0 }]),
+    browserTest('mobile-dark', [{ status: 'skipped', retry: 0 }], 'skipped'),
+    // test.fail(): ran, failed as expected.
+    browserTest('mobile-light', [{ status: 'failed', retry: 0 }], 'failed'),
+    // test.fixme(): never ran.
+    browserTest('desktop-dark', [{ status: 'skipped', retry: 0 }], 'skipped'),
+    // Failed, then passed on a retry: Playwright calls it flaky and the run still passes.
+    browserTest('sdk', [{ status: 'failed', retry: 0 }, { status: 'passed', retry: 1 }]),
+    // A lone passing attempt that is itself a retry.
+    { ...browserTest('sdk', [{ status: 'passed', retry: 1 }]), title: 'retried alone' },
+    { ...browserTest('sdk', []), title: 'no attempt' },
   ]), 'playwright');
   assert.deepEqual([...playwright.names], ['browser-desktop-light::installation acceptance']);
-  assert.deepEqual([...playwright.skipped], ['browser-mobile-dark::installation acceptance', 'browser-mobile-light::installation acceptance']);
-  assert.throws(() => webInventory({ ...run([]), status: 'failed' }, 'playwright'), /did not record a passing result/);
+  assert.deepEqual([...playwright.skipped].sort(), [
+    'browser-desktop-dark::installation acceptance', 'browser-mobile-dark::installation acceptance',
+    'browser-mobile-light::installation acceptance', 'browser-sdk::installation acceptance',
+    'browser-sdk::no attempt', 'browser-sdk::retried alone',
+  ]);
+  assert.throws(() => webInventory(browserReport([], { status: 'failed' }), 'playwright'), /did not record a passing result/);
   assert.throws(() => webInventory({ suites: [] }, 'playwright'), /did not record a passing result/);
-  assert.equal(webRuns.find(entry => entry.format === 'playwright').results, browserResults);
+  const retrying = browserReport([browserTest('desktop-light', [{ status: 'passed', retry: 0 }])], {
+    projects: [{ name: 'desktop-light', retries: 0 }, { name: 'mobile-dark', retries: 1 }],
+  });
+  assert.throws(() => webInventory(retrying, 'playwright'), /retries are configured/);
+  assert.throws(() => webInventory(browserReport([browserTest('desktop-light', [{ status: 'passed', retry: 0 }])], { projects: undefined }), 'playwright'),
+    /retries are configured/);
+});
+
+test('evidence is read only from this job run\'s fresh directory with its nonce', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'canaveral-runner-'));
+  const checkout = mkdtempSync(join(tmpdir(), 'canaveral-checkout-'));
+  try {
+    const { dir, nonce } = createEvidence({ RUNNER_TEMP: temp });
+    const env = { CANAVERAL_EVIDENCE_DIR: dir, CANAVERAL_EVIDENCE_NONCE: nonce, GITHUB_ACTIONS: 'true', RUNNER_TEMP: temp };
+    assert.match(nonce, /^[0-9a-f]{64}$/);
+    assert.notEqual(createEvidence({ RUNNER_TEMP: temp }).dir, dir);
+    const write = (file, report) => writeFileSync(join(dir, file), JSON.stringify(report));
+    write('sdk-unit.json', vitestReport([vitestTest('a')], { nonce }));
+    assert.equal(readEvidence({ file: 'sdk-unit.json', format: 'vitest', env, checkout }).tests.length, 1);
+    // A report from another run, or one without a nonce, is rejected.
+    write('stale.json', vitestReport([vitestTest('a')], { nonce: 'f'.repeat(64) }));
+    assert.throws(() => readEvidence({ file: 'stale.json', format: 'vitest', env, checkout }), /not written by this job run/);
+    write('bare.json', { ...vitestReport([vitestTest('a')]), nonce: undefined });
+    assert.throws(() => readEvidence({ file: 'bare.json', format: 'vitest', env, checkout }), /not written by this job run/);
+    write('old.json', { version: 1, status: 'passed', tests: [] });
+    assert.throws(() => readEvidence({ file: 'old.json', format: 'playwright', env, checkout }), /not written by this job run/);
+    assert.throws(() => readEvidence({ file: 'sdk-unit.json', format: 'playwright', env, checkout }), /not written by this job run/);
+    assert.throws(() => readEvidence({ file: 'missing.json', format: 'vitest', env, checkout }), /No vitest results/);
+    // The directory and nonce must come from the job's evidence step.
+    assert.throws(() => evidenceLocation({ env: { ...env, CANAVERAL_EVIDENCE_NONCE: undefined }, checkout }), /evidence step/);
+    assert.throws(() => evidenceLocation({ env: { ...env, CANAVERAL_EVIDENCE_NONCE: 'short' }, checkout }), /evidence step/);
+    // Never a checked-out (or cached) path, nor a directory the evidence step did not create.
+    const inCheckout = createEvidence({ RUNNER_TEMP: checkout }).dir;
+    assert.throws(() => evidenceLocation({ env: { ...env, CANAVERAL_EVIDENCE_DIR: inCheckout, RUNNER_TEMP: checkout }, checkout }), /not a fresh per-job directory/);
+    assert.throws(() => evidenceLocation({ env: { ...env, CANAVERAL_EVIDENCE_DIR: temp }, checkout }), /not a fresh per-job directory/);
+    assert.throws(() => evidenceLocation({ env: { ...env, CANAVERAL_EVIDENCE_DIR: 'canaveral-evidence-x' }, checkout }), /not a fresh per-job directory/);
+    const elsewhere = createEvidence({ RUNNER_TEMP: tmpdir() }).dir;
+    try {
+      assert.throws(() => evidenceLocation({ env: { ...env, CANAVERAL_EVIDENCE_DIR: elsewhere }, checkout }), /not a fresh per-job directory/);
+      assert.doesNotThrow(() => evidenceLocation({ env: { ...env, CANAVERAL_EVIDENCE_DIR: elsewhere, GITHUB_ACTIONS: undefined }, checkout }));
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+    rmSync(checkout, { recursive: true, force: true });
+  }
+});
+
+test('the evidence step hands a fresh directory and nonce to later steps', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'canaveral-runner-'));
+  try {
+    const output = join(temp, 'output');
+    writeFileSync(output, '');
+    const script = new URL('./web-evidence.mjs', import.meta.url).pathname;
+    for (let run = 0; run < 2; run++) {
+      const result = spawnSync(process.execPath, [script], { env: { ...process.env, RUNNER_TEMP: temp, GITHUB_OUTPUT: output }, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+    }
+    const lines = readFileSync(output, 'utf8').trim().split('\n');
+    const values = key => lines.filter(line => line.startsWith(`${key}=`)).map(line => line.slice(key.length + 1));
+    assert.equal(values('dir').length, 2);
+    assert.notEqual(values('dir')[0], values('dir')[1]);
+    assert.notEqual(values('nonce')[0], values('nonce')[1]);
+    for (const dir of values('dir')) {
+      assert.ok(statSync(dir).isDirectory());
+      assert.equal(readdirSync(dir).length, 0);
+      assert.ok(dir.startsWith(temp));
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('the vitest reporter records each test with its expected-failure and retry state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'canaveral-evidence-'));
+  const saved = { dir: process.env.CANAVERAL_EVIDENCE_DIR, nonce: process.env.CANAVERAL_EVIDENCE_NONCE };
+  try {
+    process.env.CANAVERAL_EVIDENCE_DIR = dir;
+    process.env.CANAVERAL_EVIDENCE_NONCE = 'a'.repeat(64);
+    const module = { type: 'module' };
+    const suite = { type: 'suite', name: 'contract methods', parent: module };
+    const testCase = (name, parent, options, state, diagnostic) => ({
+      name, parent, options: { mode: 'run', ...options }, result: () => ({ state }), diagnostic: () => diagnostic,
+    });
+    module.children = { allTests: function* () {
+      yield testCase('list', suite, {}, 'passed', { retryCount: 0, repeatCount: 0 });
+      yield testCase('expected', suite, { fails: true }, 'passed', { retryCount: 0, repeatCount: 0 });
+      yield testCase('flaky', module, {}, 'passed', { retryCount: 2, repeatCount: 0 });
+    } };
+    const reporter = new EvidenceReporter({ target: 'sdk-unit' });
+    reporter.onInit({ config: { retry: 0 } });
+    reporter.onTestRunEnd([module], [], 'passed');
+    const report = JSON.parse(readFileSync(join(dir, 'sdk-unit.json'), 'utf8'));
+    assert.equal(report.nonce, 'a'.repeat(64));
+    const inventory = webInventory(report, 'vitest', 'sdk-unit');
+    assert.deepEqual([...inventory.names], ['sdk-unit::contract methods list']);
+    assert.deepEqual([...inventory.skipped], ['sdk-unit::contract methods expected', 'sdk-unit::flaky']);
+    reporter.onInit({ config: { retry: 3 } });
+    reporter.onTestRunEnd([module], [{ message: 'unhandled' }], 'passed');
+    const failed = JSON.parse(readFileSync(join(dir, 'sdk-unit.json'), 'utf8'));
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.retry, 3);
+  } finally {
+    for (const [key, value] of [['CANAVERAL_EVIDENCE_DIR', saved.dir], ['CANAVERAL_EVIDENCE_NONCE', saved.nonce]]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the browser reporter records every attempt, the configured retries and the nonce', async () => {
+  const { default: SafeReporter } = await import('../../dashboard/foundation/e2e/safe-reporter.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'canaveral-evidence-'));
+  const saved = { dir: process.env.CANAVERAL_EVIDENCE_DIR, nonce: process.env.CANAVERAL_EVIDENCE_NONCE };
+  const log = console.log;
+  try {
+    process.env.CANAVERAL_EVIDENCE_DIR = dir;
+    process.env.CANAVERAL_EVIDENCE_NONCE = 'b'.repeat(64);
+    console.log = () => {};
+    const reporter = new SafeReporter();
+    reporter.onBegin({ projects: [{ name: 'sdk', retries: 1 }] });
+    const testCase = { id: 'one', expectedStatus: 'passed', parent: { project: () => ({ name: 'sdk' }) }, titlePath: () => ['', 'sdk', 'sdk.spec.ts', 'methods'] };
+    reporter.onTestEnd(testCase, { status: 'failed', retry: 0, duration: 1 });
+    reporter.onTestEnd(testCase, { status: 'passed', retry: 1, duration: 1 });
+    await reporter.onEnd({ status: 'passed' });
+    const report = JSON.parse(readFileSync(join(dir, 'browser.json'), 'utf8'));
+    assert.equal(report.nonce, 'b'.repeat(64));
+    assert.deepEqual(report.tests, [{ project: 'sdk', title: 'methods', expectedStatus: 'passed', attempts: [
+      { status: 'failed', retry: 0 }, { status: 'passed', retry: 1 },
+    ] }]);
+    assert.throws(() => webInventory(report, 'playwright'), /retries are configured/);
+    // The test passed only on its retry, so nothing is credited.
+    assert.throws(() => webInventory({ ...report, projects: [{ name: 'sdk', retries: 0 }] }, 'playwright'), /Empty playwright inventory/);
+  } finally {
+    console.log = log;
+    for (const [key, value] of [['CANAVERAL_EVIDENCE_DIR', saved.dir], ['CANAVERAL_EVIDENCE_NONCE', saved.nonce]]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mapped web tests carry no expected-failure markers or retries', () => {
+  const root = new URL('../../', import.meta.url).pathname;
+  const files = [];
+  const walk = path => {
+    if (statSync(path).isDirectory()) {
+      for (const name of readdirSync(path)) if (name !== 'node_modules') walk(join(path, name));
+    } else if (/\.(?:[cm]?[jt]sx?)$/.test(path)) {
+      files.push(path);
+    }
+  };
+  for (const source of webTestSources) {
+    assert.ok(existsSync(join(root, source)), source);
+    walk(join(root, source));
+  }
+  assert.ok(files.some(file => file.endsWith('outcome.test.ts')) && files.some(file => file.endsWith('foundation.spec.ts')));
+  const markers = [
+    // it.fails, test.fails, test.fail, test.fixme and their .each, .only, .skip, .describe forms.
+    /\b(?:it|test|describe|bench)(?:\.\w+)*\.(?:fails|fail|fixme)\b/,
+    // test.info().fail() or an annotation that marks the running test as expected to fail.
+    /\binfo\(\)\.(?:fail|fixme)\b/,
+    // A configured or per-test retry or repeat with a count above zero, also in a conditional.
+    /\b(?:retry|retries|repeats)\s*:[^,}\n]*?(?<![\w.])[1-9]/,
+    /--(?:retry|retries)\b/,
+  ];
+  const found = [];
+  for (const file of files) {
+    readFileSync(file, 'utf8').split('\n').forEach((line, index) => {
+      if (markers.some(marker => marker.test(line))) found.push(`${file.slice(root.length)}:${index + 1}: ${line.trim()}`);
+    });
+  }
+  assert.deepEqual(found, []);
+  for (const marker of ['it.fails("x", () => {})', 'test.fail(true)', 'test.fixme("x", async () => {})', 'test.describe.fixme("x")',
+    'it.fails.each([1])("x")', 'test.info().fail()', '  retries: 2,', '{ retry: 3 }', 'repeats: 1', 'retries: process.env.CI ? 2 : 0,']) {
+    assert.ok(markers.some(pattern => pattern.test(marker)), marker);
+  }
+  for (const allowed of ['retry: 0,', 'retries: 0,', 'retries: project.retries', 'retry: number', 'expect.fail', 'assert.fail()', 'failed(conn, error)']) {
+    assert.ok(!markers.some(pattern => pattern.test(allowed)), allowed);
+  }
 });
 
 test('static proof commands must run in a mandatory job', () => {
@@ -362,10 +579,10 @@ test('web suites are inventoried by each job on its own runners', () => {
   data.core.jobs['foundation-web-portable'].steps.pop();
   assert.throws(() => checkRegistry(data), new RegExp(`A test command is absent or conditional in hosted job ${job}`));
   data.core.jobs['foundation-web-portable'].steps.push({ run: `node script/core/check-coverage.mjs --job ${job}` });
-  const windows = webInventory({ success: true, testResults: [{ assertionResults: [
-    { fullName: 'skipped on windows', status: 'skipped' },
-    { fullName: 'portable', status: 'passed' },
-  ] }] }, 'vitest', 'sdk-unit');
+  const windows = webInventory(vitestReport([
+    vitestTest('skipped on windows', { state: 'skipped', mode: 'skip' }),
+    vitestTest('portable'),
+  ]), 'vitest', 'sdk-unit');
   data.inventories[job].tests = windows.names;
   assert.throws(() => checkRegistry({ ...data, selectedJob: job }), /Unknown or ignored test sdk-unit::skipped on windows/);
   assert.throws(() => checkSkippedTests({ quarantine: [], extended: [] }, windows.skipped, '2026-12-10'),
@@ -407,6 +624,56 @@ test('web suites must run on every registered runner of the effective matrix', (
   assert.throws(() => checkRegistry(webFixture({ os: ['macos-15'] })), /not the registered/);
   assert.doesNotThrow(() => checkRegistry(webFixture({ os: ['macos-15'], include: [{ os: 'windows-2025' }] })));
   assert.throws(() => checkRegistry(webFixture({ os: '${{ fromJSON(inputs.runners) }}' })), /unresolved runners/);
+});
+
+// A web job whose suite writes evidence, wired as core.yaml wires it.
+function evidenceFixture(mutate = steps => steps) {
+  const job = 'core/foundation-web-portable';
+  const command = 'npm --prefix sdk/typescript test';
+  const check = `node script/core/check-coverage.mjs --job ${job}`;
+  const env = { CANAVERAL_EVIDENCE_DIR: '${{ steps.evidence.outputs.dir }}', CANAVERAL_EVIDENCE_NONCE: '${{ steps.evidence.outputs.nonce }}' };
+  const data = webFixture({ os: ['macos-15', 'windows-2025'] });
+  data.core.jobs['foundation-web-portable'].steps = mutate([
+    { id: 'evidence', run: evidenceCommand },
+    { run: command, env: { ...env } },
+    { run: 'npm --prefix script/core ci' },
+    { run: check, env: { ...env } },
+  ]);
+  data.inventories[job].evidence = [{ command, cwd: '.' }];
+  data.inventories[job].tests = new Set(['sdk-unit::list']);
+  return { ...data, selectedJob: job };
+}
+
+test('the per-job check runs after the test steps whose results it inventories', () => {
+  const job = 'core/foundation-web-portable';
+  const reversed = webFixture({ os: ['macos-15', 'windows-2025'] });
+  reversed.core.jobs['foundation-web-portable'].steps.reverse();
+  assert.throws(() => checkRegistry(reversed), /The check step of hosted job core\/foundation-web-portable must run after npm --prefix sdk\/typescript test/);
+  // A second run of the command after the check would not be inventoried either.
+  const later = webFixture({ os: ['macos-15', 'windows-2025'] });
+  later.core.jobs['foundation-web-portable'].steps.push({ run: 'npm --prefix sdk/typescript test' });
+  assert.throws(() => checkRegistry(later), new RegExp(`The check step of hosted job ${job} must run after`));
+});
+
+test('the job wires one evidence step to its test steps and its check', () => {
+  assert.doesNotThrow(() => checkRegistry(evidenceFixture()));
+  const cases = [
+    ['no evidence step', steps => steps.slice(1), /needs one unconditional node script\/core\/web-evidence.mjs step/],
+    ['a conditional evidence step', steps => [{ ...steps[0], if: 'always()' }, ...steps.slice(1)], /needs one unconditional/],
+    ['an evidence step without an id', steps => [{ run: evidenceCommand }, ...steps.slice(1)], /needs one unconditional/],
+    ['two evidence steps', steps => [steps[0], { id: 'again', run: evidenceCommand }, ...steps.slice(1)], /needs one unconditional/],
+    ['the evidence step after the tests', steps => [steps[1], steps[0], ...steps.slice(2)], /does not run after the evidence step/],
+    ['a test step without the nonce', steps => [steps[0], { ...steps[1], env: { CANAVERAL_EVIDENCE_DIR: steps[1].env.CANAVERAL_EVIDENCE_DIR } }, ...steps.slice(2)],
+      /does not run after the evidence step with its directory and nonce/],
+    ['a test step with a fixed directory', steps => [steps[0], { ...steps[1], env: { ...steps[1].env, CANAVERAL_EVIDENCE_DIR: 'dashboard/foundation' } }, ...steps.slice(2)],
+      /does not run after the evidence step/],
+    ['a check without the evidence', steps => [...steps.slice(0, 3), { run: steps[3].run }], /check step of core\/foundation-web-portable does not receive/],
+    ['a check wired to another step', steps => [...steps.slice(0, 3), { ...steps[3], env: { ...steps[3].env, CANAVERAL_EVIDENCE_NONCE: '${{ steps.other.outputs.nonce }}' } }],
+      /does not receive the job's evidence directory and nonce/],
+  ];
+  for (const [label, mutate, issue] of cases) {
+    assert.throws(() => checkRegistry(evidenceFixture(mutate)), issue, label);
+  }
 });
 
 test('matrix expansion follows exclude and include', () => {

@@ -652,6 +652,19 @@ coverage:
         tests:
           - canaverald::api::tests::saturated_setup_pool_cannot_starve_sign_in_or_spend_account_budget
   - capabilities:
+      - feature:receipt-establishing-codes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::receipt_codes::establishing_codes_are_unreachable_before_the_receipt_lookup
+          - canaverald::api::receipt_codes::the_scan_finds_codes_in_test_free_call_graphs
+  - capabilities:
+      - feature:receipt-fingerprint-client-intent
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::input::tests::node_route_fingerprints_cover_only_what_the_client_sent
+  - capabilities:
       - feature:coverage-registry
     checks:
       - job: validate
@@ -676,6 +689,20 @@ coverage:
           - coverage-checker::a proof command counts only as a whole unconditional step in the root directory
           - coverage-checker::simple commands may quote shell characters as data
           - coverage-checker::web suites are inventoried by each job on its own runners
+  - capabilities:
+      - feature:coverage-web-evidence
+    checks:
+      - job: validate
+        tests:
+          - coverage-checker::vitest evidence credits only an ordinary first-attempt pass
+          - coverage-checker::browser evidence credits only a single passing first attempt of a test expected to pass
+          - coverage-checker::evidence is read only from this job run's fresh directory with its nonce
+          - coverage-checker::the evidence step hands a fresh directory and nonce to later steps
+          - coverage-checker::the vitest reporter records each test with its expected-failure and retry state
+          - coverage-checker::the browser reporter records every attempt, the configured retries and the nonce
+          - coverage-checker::mapped web tests carry no expected-failure markers or retries
+          - coverage-checker::the per-job check runs after the test steps whose results it inventories
+          - coverage-checker::the job wires one evidence step to its test steps and its check
   - capabilities:
       - trait:Driver.probe
       - trait:Driver.list
@@ -3091,15 +3118,27 @@ coverage:
   - capabilities: ["feature:sdk.watch-callback-cursor"]
     checks:
       - job: core/foundation-web
-        tests: ["sdk-unit::relists instead of checkpointing past an event whose callback throws", "sdk-unit::relists instead of checkpointing past an event whose callback rejects", "sdk-unit::holds later frames while a callback is pending and reconnects only after it settles"]
+        tests: ["sdk-unit::relists instead of checkpointing past an event whose callback throws", "sdk-unit::relists instead of checkpointing past an event whose callback rejects", "sdk-unit::holds later frames while a callback is pending and reconnects only after it settles", "sdk-unit::resumes from the received cursor even if a callback tries to replace it"]
       - job: core/foundation-web-portable
-        tests: ["sdk-unit::relists instead of checkpointing past an event whose callback throws", "sdk-unit::relists instead of checkpointing past an event whose callback rejects", "sdk-unit::holds later frames while a callback is pending and reconnects only after it settles"]
+        tests: ["sdk-unit::relists instead of checkpointing past an event whose callback throws", "sdk-unit::relists instead of checkpointing past an event whose callback rejects", "sdk-unit::holds later frames while a callback is pending and reconnects only after it settles", "sdk-unit::resumes from the received cursor even if a callback tries to replace it"]
   - capabilities: ["feature:sdk.mutation-outcome-invariant"]
     checks:
       - job: core/foundation-web
-        tests: ["sdk-unit::a refused same-ID retry keeps the outcome unknown after a lost reply and a 401, and replays after re-authentication", "sdk-unit::a refused same-ID retry is a definite refusal when no earlier dispatch is unknown", "sdk-unit::a refused same-ID retry after a lost reply, 409 operation_conflict establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 409 already_exists establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 412 version_conflict establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 422 budget_cpu_exceeded establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 400 invalid_request establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 403 forbidden establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 404 not_found establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 429 rate_limited establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 429 receipt_quota_exceeded establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 401 invalid_credentials establishes the outcome: false", "sdk-unit::keeps the last 503 and its absolute Retry-After deadline through an abort during the delay", "sdk-unit::holds the outcome invariant over random failure sequences", "sdk-unit::blocks manual replay for sign-in and after the receipt deadline", "dashboard-unit::keeps a refused retry of an uncertain mutation uncertain in the message"]
+        tests: ["sdk-unit::a refused same-ID retry keeps the outcome unknown after a lost reply and a 401, and replays after re-authentication", "sdk-unit::a refused same-ID retry is a definite refusal when no earlier dispatch is unknown", "sdk-unit::a refused same-ID retry after a lost reply, 409 operation_conflict establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 409 already_exists establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 412 version_conflict establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 428 precondition_required establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 409 last_owner establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 409 stale_incarnation establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 409 untrusted_certificate_issuer establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 409 node_not_active establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 422 budget_cpu_exceeded establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 400 invalid_request establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 403 forbidden establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 404 not_found establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 429 rate_limited establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 429 receipt_quota_exceeded establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 401 invalid_credentials establishes the outcome: false", "sdk-unit::keeps the last 503 and its absolute Retry-After deadline through an abort during the delay", "sdk-unit::holds the outcome invariant over random failure sequences", "sdk-unit::blocks manual replay for sign-in and after the receipt deadline", "dashboard-unit::keeps a refused retry of an uncertain mutation uncertain in the message"]
       - job: core/foundation-web-portable
-        tests: ["sdk-unit::a refused same-ID retry keeps the outcome unknown after a lost reply and a 401, and replays after re-authentication", "sdk-unit::a refused same-ID retry is a definite refusal when no earlier dispatch is unknown", "sdk-unit::a refused same-ID retry after a lost reply, 409 operation_conflict establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 409 already_exists establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 412 version_conflict establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 422 budget_cpu_exceeded establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 400 invalid_request establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 403 forbidden establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 404 not_found establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 429 rate_limited establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 429 receipt_quota_exceeded establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 401 invalid_credentials establishes the outcome: false", "sdk-unit::keeps the last 503 and its absolute Retry-After deadline through an abort during the delay", "sdk-unit::holds the outcome invariant over random failure sequences", "sdk-unit::blocks manual replay for sign-in and after the receipt deadline", "dashboard-unit::keeps a refused retry of an uncertain mutation uncertain in the message"]
+        tests: ["sdk-unit::a refused same-ID retry keeps the outcome unknown after a lost reply and a 401, and replays after re-authentication", "sdk-unit::a refused same-ID retry is a definite refusal when no earlier dispatch is unknown", "sdk-unit::a refused same-ID retry after a lost reply, 409 operation_conflict establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 409 already_exists establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 412 version_conflict establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 428 precondition_required establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 409 last_owner establishes the outcome: true", "sdk-unit::a refused same-ID retry after a lost reply, 409 stale_incarnation establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 409 untrusted_certificate_issuer establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 409 node_not_active establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 422 budget_cpu_exceeded establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 400 invalid_request establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 403 forbidden establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 404 not_found establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 429 rate_limited establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 429 receipt_quota_exceeded establishes the outcome: false", "sdk-unit::a refused same-ID retry after a lost reply, 401 invalid_credentials establishes the outcome: false", "sdk-unit::keeps the last 503 and its absolute Retry-After deadline through an abort during the delay", "sdk-unit::holds the outcome invariant over random failure sequences", "sdk-unit::blocks manual replay for sign-in and after the receipt deadline", "dashboard-unit::keeps a refused retry of an uncertain mutation uncertain in the message"]
+  - capabilities: ["feature:sdk.replay-preparation-uncertain"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::a replay that cannot be prepared keeps the outcome unknown for a cookie client", "sdk-unit::a replay that cannot be prepared keeps the outcome unknown for an anonymous client", "sdk-unit::a replay that cannot be prepared keeps the outcome unknown for a malformed bearer token", "sdk-unit::a replay that cannot be prepared keeps the outcome unknown for an empty project key"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::a replay that cannot be prepared keeps the outcome unknown for a cookie client", "sdk-unit::a replay that cannot be prepared keeps the outcome unknown for an anonymous client", "sdk-unit::a replay that cannot be prepared keeps the outcome unknown for a malformed bearer token", "sdk-unit::a replay that cannot be prepared keeps the outcome unknown for an empty project key"]
+  - capabilities: ["feature:sdk.watch-stall-diagnostic"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::reports a callback that never settles without advancing or recovering", "sdk-unit::reports a stalled relist and stops reporting once the watch stops"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::reports a callback that never settles without advancing or recovering", "sdk-unit::reports a stalled relist and stops reporting once the watch stops"]
   - capabilities: ["feature:sdk.watch-connection-generation"]
     checks:
       - job: core/foundation-web

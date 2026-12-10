@@ -95,15 +95,29 @@ When the server lands, replace the entry with checks that drive the route.
 
 The checker builds the Rust test targets using the job's package and feature
 arguments and reads their libtest inventories. It runs the registered
-JavaScript tests and collects their names from Node's test events, and
-runs the Vitest suites in the per-job check. A Playwright test target is
-named `browser-<project>`. The CI reporter rejects tests skipped during
-execution and records each test's identifier, expected status and actual
-status in `dashboard/foundation/acceptance-results.json` during the
-acceptance step. The browser job's check credits a test only when that run
-passed as a whole and the test was expected to pass and passed. A test marked
-as an expected failure, or listed without running, earns nothing. Run
-acceptance locally with `CI=true` to use that reporter.
+JavaScript tests and collects their names from Node's test events.
+
+Vitest and Playwright suites earn credit only from the required test step
+itself, on that runner, in that job run. The job's evidence step,
+`node script/core/web-evidence.mjs` with an `id`, creates a fresh directory
+under `$RUNNER_TEMP` and a random nonce. Each registered test step and the
+per-job check step receive both as `CANAVERAL_EVIDENCE_DIR` and
+`CANAVERAL_EVIDENCE_NONCE` from that step's outputs. The Vitest evidence
+reporter and the Playwright safe reporter write their results there with the
+nonce. The check reads those files and never runs the tests again. It rejects
+a file without the matching nonce, a directory inside the checkout and, on a
+hosted runner, one outside `$RUNNER_TEMP`. The registry check requires the
+evidence step before the test steps, the check step after them and the
+evidence wiring on each of them. A Playwright test target is named
+`browser-<project>`.
+
+Only an ordinary first-attempt pass earns credit. Vitest tests marked `fails`,
+skipped, todo, retried or repeated, and Playwright tests expected to fail or
+skip (`test.fail`, `test.fixme`) or with more than one attempt, are reported
+as skipped, which fails the check unless quarantined. The reporters record
+every attempt, and configured retries above zero for a suite or an acceptance
+project fail the check. A checker test also scans the web test sources for
+expected-failure markers and retry settings.
 Commands such as generated-client drift and embedded smoke checks can also
 provide evidence through a check's `commands` when they run unconditionally
 in a mandatory job. A registered test command or proof command counts only
@@ -133,9 +147,20 @@ node --test script/core/check-coverage.test.mjs
 node script/core/check-coverage.mjs
 ```
 
-To check a web job's inventory, install and build the SDK and dashboard as
-that job does, then run, for example,
-`node script/core/check-coverage.mjs --job core/foundation-web`.
+To check a web job's inventory, create the evidence directory and nonce, run
+that job's install, build and test commands in the same shell, then run the
+check, for example:
+
+```sh
+eval "$(node script/core/web-evidence.mjs)"
+npm --prefix sdk/typescript test
+npm --prefix sdk/typescript run build
+npm --prefix dashboard/foundation test
+node script/core/check-coverage.mjs --job core/foundation-web
+```
+
+For the browser job, run `CI=true npm --prefix dashboard/foundation run test:browser`
+in that shell so the safe reporter records the results.
 
 ## Time, seeds and flakes
 
@@ -199,6 +224,7 @@ after its tests. The central check verifies that the required job has both
 commands. The job inventories its own tests on each runner in its matrix.
 Register a command's checkout-relative `cwd` if it runs below the root.
 Register Vitest and Playwright suites as `webRuns` with a `format`, the
+`results` file their reporter writes, the
 `jobs` that run the command, the `runners` of each job and
 `platformJob: true`. The checker expands each job's matrix after `include` and
 `exclude` and fails when the runners differ from the registration, so dropping

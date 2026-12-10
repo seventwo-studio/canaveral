@@ -276,19 +276,32 @@ jobs:
             dashboard/foundation/package-lock.json
       # Evidence commands run as standalone steps so the coverage checker can
       # prove that nothing guards or masks them.
+      # Bind coverage evidence to this job run: a fresh directory under the runner's
+      # temporary directory and a nonce, passed to each test step and to the check.
+      - id: evidence
+        run: node script/core/web-evidence.mjs
       - run: npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
       - run: npm --prefix sdk/typescript run check:generated
       - run: npm --prefix sdk/typescript run typecheck
       - run: npm --prefix sdk/typescript test
+        env:
+          CANAVERAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
+          CANAVERAL_EVIDENCE_NONCE: ${{ steps.evidence.outputs.nonce }}
       - run: npm --prefix sdk/typescript run build
       - run: npm --prefix sdk/typescript run docs:api
       - run: npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
       - run: npm --prefix dashboard/foundation run typecheck
       - run: npm --prefix dashboard/foundation test
+        env:
+          CANAVERAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
+          CANAVERAL_EVIDENCE_NONCE: ${{ steps.evidence.outputs.nonce }}
       - run: npm --prefix dashboard/foundation run build
       - run: npm --prefix dashboard/foundation run size
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       - run: node script/core/check-coverage.mjs --job core/foundation-web
+        env:
+          CANAVERAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
+          CANAVERAL_EVIDENCE_NONCE: ${{ steps.evidence.outputs.nonce }}
   foundation-web-portable:
     name: Foundation web tests (${{ matrix.os }})
     strategy:
@@ -313,18 +326,31 @@ jobs:
           cache-dependency-path: |
             sdk/typescript/package-lock.json
             dashboard/foundation/package-lock.json
+      # Bind coverage evidence to this job run: a fresh directory under the runner's
+      # temporary directory and a nonce, passed to each test step and to the check.
+      - id: evidence
+        run: node script/core/web-evidence.mjs
       - run: npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
       - run: npm --prefix sdk/typescript run typecheck
       - run: npm --prefix sdk/typescript test
+        env:
+          CANAVERAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
+          CANAVERAL_EVIDENCE_NONCE: ${{ steps.evidence.outputs.nonce }}
       - run: npm --prefix sdk/typescript run build
       - run: npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
       - run: npm --prefix dashboard/foundation run typecheck
       - run: npm --prefix dashboard/foundation test
+        env:
+          CANAVERAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
+          CANAVERAL_EVIDENCE_NONCE: ${{ steps.evidence.outputs.nonce }}
       - run: npm --prefix dashboard/foundation run build
       - run: npm --prefix dashboard/foundation run size
       # Inventory this runner's own results: a skip here is not covered here.
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       - run: node script/core/check-coverage.mjs --job core/foundation-web-portable
+        env:
+          CANAVERAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
+          CANAVERAL_EVIDENCE_NONCE: ${{ steps.evidence.outputs.nonce }}
   foundation-browser:
     name: Foundation browser (${{ matrix.os }})
     strategy:
@@ -353,6 +379,10 @@ jobs:
             ~/.cargo/git
             target
           key: foundation-browser-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      # Bind coverage evidence to this job run: a fresh directory under the runner's
+      # temporary directory and a nonce, passed to each test step and to the check.
+      - id: evidence
+        run: node script/core/web-evidence.mjs
       - run: npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
       - run: npm --prefix sdk/typescript run build
       - run: npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
@@ -376,6 +406,8 @@ jobs:
         env:
           CI: 'true'
           CANAVERAL_SHOTS_DIR: ${{ runner.temp }}/foundation-browser
+          CANAVERAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
+          CANAVERAL_EVIDENCE_NONCE: ${{ steps.evidence.outputs.nonce }}
         run: npm --prefix dashboard/foundation run test:browser
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: failure() && steps.browser.outcome == 'failure'
@@ -386,6 +418,9 @@ jobs:
           if-no-files-found: ignore
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       - run: node script/core/check-coverage.mjs --job core/foundation-browser
+        env:
+          CANAVERAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.dir }}
+          CANAVERAL_EVIDENCE_NONCE: ${{ steps.evidence.outputs.nonce }}
 
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
