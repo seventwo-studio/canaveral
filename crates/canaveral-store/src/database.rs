@@ -50,6 +50,9 @@ struct Connections {
     size_probe_failures: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     size_probe_held: std::sync::atomic::AtomicBool,
+    /// Milliseconds by which apply holds the replies of membership entries.
+    #[cfg(test)]
+    membership_reply_delay: std::sync::atomic::AtomicU64,
 }
 
 pub(crate) struct Handle {
@@ -286,12 +289,33 @@ impl Database {
                 size_probe_failures: Default::default(),
                 #[cfg(test)]
                 size_probe_held: Default::default(),
+                #[cfg(test)]
+                membership_reply_delay: Default::default(),
             }),
         })
     }
 
     pub(crate) fn marker(&self) -> StoreMarker {
         self.identity
+    }
+
+    /// Holds the apply replies of membership entries for `delay`, after
+    /// they commit and apply, so a caller's deadline can pass first.
+    #[cfg(test)]
+    pub(crate) fn delay_membership_replies(&self, delay: std::time::Duration) {
+        self.connections.membership_reply_delay.store(
+            u64::try_from(delay.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn membership_reply_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.connections
+                .membership_reply_delay
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     pub(crate) fn snapshot_limits(&self) -> SnapshotLimits {

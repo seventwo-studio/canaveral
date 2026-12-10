@@ -58,6 +58,11 @@ pub struct PendingTransition {
     /// it has, and while a final configuration awaits commit, resuming
     /// returns `InProgress`.
     pub joint_committed: bool,
+    /// On the Raft leader: the joining voters, those of `target` outside the
+    /// previous voter set, that it has not yet seen store the joint
+    /// configuration durably. The final configuration waits until this is
+    /// empty. `None` on any other node, which cannot tell.
+    pub lagging: Option<BTreeSet<Uuid>>,
 }
 
 /// This replica's membership. It holds no domain state.
@@ -82,21 +87,36 @@ pub enum MembershipError {
     Interrupted(Revision),
 }
 
-/// The joint configuration a transition left pending, if any.
-pub(crate) fn pending(committed: &Membership, effective: &Membership) -> Option<PendingTransition> {
-    let (joint, joint_committed) = if effective.get_joint_config().len() == 2 {
-        (effective, committed.log_id() == effective.log_id())
+/// The joint configuration a transition left pending, if any, and whether
+/// it has committed on this replica.
+fn pending_joint<'a>(
+    committed: &'a Membership,
+    effective: &'a Membership,
+) -> Option<(&'a Membership, bool)> {
+    if effective.get_joint_config().len() == 2 {
+        Some((effective, committed.log_id() == effective.log_id()))
     } else if committed.get_joint_config().len() == 2 {
         // The final configuration is appended and awaits commit.
-        (committed, true)
+        Some((committed, true))
     } else {
-        return None;
-    };
-    Some(PendingTransition {
-        revision: joint.log_id().map(Revision::from_log_id)?,
-        target: joint.get_joint_config()[1].clone(),
-        joint_committed,
-    })
+        None
+    }
+}
+
+/// The voters that the final configuration of `joint` adds: its target set
+/// less its previous one. A joining voter that lacks the joint entry holds a
+/// configuration in which the other joining voters are learners, so it
+/// refuses their Raft traffic. `local` is left out: a leader counts its own
+/// log toward a commit only once it is flushed.
+fn joining(joint: &Membership, local: Uuid) -> BTreeSet<Uuid> {
+    match joint.get_joint_config().as_slice() {
+        [old, target] => target
+            .difference(old)
+            .filter(|id| **id != local)
+            .copied()
+            .collect(),
+        _ => BTreeSet::new(),
+    }
 }
 
 /// The joint configuration with `voter_sets` that follows `observed` and
@@ -157,15 +177,55 @@ impl Replication {
     }
 
     pub(crate) async fn pending_transition(&self) -> io::Result<Option<PendingTransition>> {
-        self.node()?
-            .with_raft_state(|state| {
-                pending(
-                    state.membership_state.committed(),
-                    state.membership_state.effective(),
-                )
-            })
+        let (committed, effective) = self
+            .memberships(false)
             .await
-            .map_err(|_| super::unavailable())
+            .map_err(|_| super::unavailable())?;
+        Ok(self.report(&committed, &effective).await)
+    }
+
+    /// The pending transition, with the joining voters this node has not
+    /// seen store the joint configuration if it is the Raft leader.
+    async fn report(
+        &self,
+        committed: &Membership,
+        effective: &Membership,
+    ) -> Option<PendingTransition> {
+        let (joint, joint_committed) = pending_joint(committed, effective)?;
+        let log = (*joint.log_id())?;
+        let lagging = match (self.leading_term().await, self.node()) {
+            (Ok(Some(term)), Ok(node)) => crate::raft::unmatched(
+                node,
+                self.local.node_id,
+                term,
+                &joining(joint, self.local.node_id),
+                log.index,
+            ),
+            _ => None,
+        };
+        Some(PendingTransition {
+            revision: Revision::from_log_id(log),
+            target: joint.get_joint_config()[1].clone(),
+            joint_committed,
+            lagging,
+        })
+    }
+
+    /// This node's term while it is the Raft leader.
+    async fn leading_term(&self) -> Result<Option<u64>, MembershipError> {
+        let local = self.local.node_id;
+        deadline(self.clock(), RPC_TIMEOUT, async {
+            self.node()?
+                .with_raft_state(move |state| {
+                    let leader = state.vote_ref().leader_id();
+                    (state.server_state.is_leader() && *leader.node_id() == local)
+                        .then(|| leader.term())
+                })
+                .await
+                .map_err(|_| super::unavailable())
+        })
+        .await
+        .map_err(|_| MembershipError::Unavailable)
     }
 
     async fn at_revision(&self, expected: Revision) -> Result<Membership, MembershipError> {
@@ -186,10 +246,49 @@ impl Replication {
     /// Append the final configuration of a committed joint configuration.
     /// Former voters leave the membership instead of staying on as
     /// learners; unrelated learners stay.
-    async fn finish(&self, joint: &Membership) -> Result<Revision, MembershipError> {
+    ///
+    /// Every joining voter must first be seen, by this leader in its current
+    /// term, to store the joint entry durably; this waits up to `wait` for
+    /// that. A joining voter without it would refuse the Raft traffic of the
+    /// other joining voters once the old ones leave, so no leader of the
+    /// final configuration could bring it up to date. Otherwise the change
+    /// stays pending with `InProgress`, and `lagging` in the pending report
+    /// names the voters. The confirmation stays true after a leader change:
+    /// the entry has committed, so no leader truncates it. The membership
+    /// precondition ties the append to the joint configuration checked here.
+    async fn finish(
+        &self,
+        joint: &Membership,
+        wait: Duration,
+    ) -> Result<Revision, MembershipError> {
         let [old, target] = joint.get_joint_config().as_slice() else {
             return Err(MembershipError::InvalidConfiguration);
         };
+        let index = joint
+            .log_id()
+            .map(|log| log.index)
+            .ok_or(MembershipError::Unavailable)?;
+        let local = self.local.node_id;
+        let joining = joining(joint, local);
+        if !joining.is_empty() {
+            let term = self
+                .leading_term()
+                .await?
+                .ok_or(MembershipError::Unavailable)?;
+            let node = self.node().map_err(|_| MembershipError::Unavailable)?;
+            if !wait.is_zero() {
+                let _ = deadline(self.clock(), wait, async {
+                    crate::raft::await_matched(node, local, term, &joining, index).await;
+                    Ok(())
+                })
+                .await;
+            }
+            match crate::raft::unmatched(node, local, term, &joining, index) {
+                Some(lagging) if lagging.is_empty() => {}
+                Some(_) => return Err(MembershipError::InProgress),
+                None => return Err(MembershipError::Unavailable),
+            }
+        }
         let remaining = joint
             .nodes()
             .filter(|(id, _)| !old.contains(id) || target.contains(id))
@@ -254,7 +353,9 @@ impl Replication {
         let Ok(_guard) = self.authority.try_lock() else {
             return Ok(());
         };
-        self.finish(&joint).await.map(|_| ())
+        // No wait: holding the guard would block an operator's `transition`
+        // on this node, and the backoff paces the next check.
+        self.finish(&joint, Duration::ZERO).await.map(|_| ())
     }
 
     async fn append_config(
@@ -314,7 +415,7 @@ impl SqliteStore {
             epoch: self.marker().epoch,
             committed: cluster.config_view(&committed),
             effective: cluster.config_view(&effective),
-            pending: pending(&committed, &effective),
+            pending: cluster.report(&committed, &effective).await,
         })
     }
 
@@ -357,6 +458,10 @@ impl SqliteStore {
     /// The caller supplies one final voter set. A resumed transition must pass
     /// the committed joint revision and the same final set: the revision from
     /// `MembershipError::Interrupted`, or `pending` in `view` or `health`.
+    /// With the committed joint revision and another final set, the Raft
+    /// leader replaces the joint configuration with one from the same old
+    /// set to the new target, for example to leave out a joining voter that
+    /// never stores the joint entry.
     pub async fn transition(
         &self,
         voter_sets: Vec<BTreeSet<Uuid>>,
@@ -378,7 +483,8 @@ impl SqliteStore {
             return Err(MembershipError::InvalidConfiguration);
         }
 
-        // A Raft leader from one set may finish only the exact pending joint transition.
+        // From a joint configuration, a Raft leader of either set may finish
+        // it or re-target it; Raft leadership is the authority there.
         if observed.get_joint_config().len() == 1 {
             super::timeout(cluster, cluster.require_voter())
                 .await
@@ -408,7 +514,12 @@ impl SqliteStore {
             .map(|(id, node)| (*id, node.clone()))
             .collect::<BTreeMap<_, _>>();
         let joint = match observed.get_joint_config().as_slice() {
-            [_] => {
+            [_, pending] if pending == target => observed,
+            // From one voter set, or from a committed joint configuration to
+            // another target: the escape when a joining voter never stores
+            // the joint entry. The new joint configuration keeps the old
+            // voter set, so its majorities meet those of the current one.
+            [_] | [_, _] => {
                 let tail = deadline(cluster.clock(), RPC_TIMEOUT, async {
                     cluster
                         .node()?
@@ -418,7 +529,10 @@ impl SqliteStore {
                 })
                 .await
                 .map_err(|_| MembershipError::Unavailable)?;
-                for id in target.difference(&old_voters) {
+                // Voters of the observed configuration already replicate as
+                // voters; the joint entry's own check in `finish` covers them.
+                let current_voters = observed.voter_ids().collect::<BTreeSet<_>>();
+                for id in target.difference(&current_voters) {
                     let peer = members[id].peer(cluster.local);
                     let response = cluster
                         .rpc(&peer, super::Request::Progress, RPC_TIMEOUT)
@@ -451,16 +565,18 @@ impl SqliteStore {
                     .await
                     .map_err(|_| MembershipError::Interrupted(revision))?
             }
-            [_, pending] if pending == target => observed,
-            _ => return Err(MembershipError::InProgress),
+            _ => return Err(MembershipError::InvalidConfiguration),
         };
         let joint_revision = joint
             .log_id()
             .map(Revision::from_log_id)
             .ok_or(MembershipError::Unavailable)?;
-        match cluster.finish(&joint).await {
+        match cluster.finish(&joint, RPC_TIMEOUT).await {
             // Another leader appended a configuration after the joint one.
             Err(MembershipError::StaleRevision) => Err(MembershipError::StaleRevision),
+            // A joining voter has not stored the joint entry; `lagging` in
+            // the pending report names it.
+            Err(MembershipError::InProgress) => Err(MembershipError::InProgress),
             Err(_) => Err(MembershipError::Interrupted(joint_revision)),
             Ok(revision) => Ok(revision),
         }

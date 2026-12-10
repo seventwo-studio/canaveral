@@ -735,6 +735,20 @@ coverage:
           - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
           - canaveral_store::replication::tests::manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit
           - canaveral_store::replication::tests::a_failed_joint_append_reports_a_committed_joint_configuration
+          - canaveral_store::replication::tests::a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted
+  - capabilities:
+      - feature:replication-final-waits-for-joining-voters
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry
+          - canaveral_store::replication::tests::a_new_leader_confirms_every_joining_voter_before_the_final_configuration
+  - capabilities:
+      - feature:replication-transition-retarget
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::an_operator_retargets_a_joint_configuration_without_a_stranded_voter
   - capabilities:
       - feature:replication-leader-finishes-transition
     checks:
@@ -772,6 +786,7 @@ coverage:
         tests:
           - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
           - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
+          - canaveral_store::replication::tests::final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry
   - capabilities:
       - membership-error:InvalidConfiguration
     checks:

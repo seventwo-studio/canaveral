@@ -960,23 +960,28 @@ async fn interrupt(group: &Group, target: &BTreeSet<Uuid>) -> membership::Revisi
     else {
         panic!("seed {seed}: the final configuration should defer");
     };
-    let pending = Some(PendingTransition {
-        revision: joint,
-        target: target.clone(),
-        joint_committed: true,
-    });
+    // Only the leader, node 0, knows which joining voters store the joint
+    // entry: all of them, since it appended the final configuration.
+    let pending = |index: usize| {
+        Some(PendingTransition {
+            revision: joint,
+            target: target.clone(),
+            joint_committed: true,
+            lagging: (index == 0).then(BTreeSet::new),
+        })
+    };
     // Every member reports the pending change, voter or learner, whatever
     // its authority.
     for index in 0..group.nodes.len() {
         if group.nodes[index].is_some() {
             group
-                .await_view(index, |view| view.pending == pending)
+                .await_view(index, |view| view.pending == pending(index))
                 .await;
         }
     }
     assert_eq!(
         group.node(0).health().await.unwrap().pending_transition,
-        pending,
+        pending(0),
         "seed {seed}"
     );
     joint
@@ -1157,6 +1162,7 @@ async fn disjoint_transition_resumes_after_an_interruption_at_each_step() {
             revision: joint,
             target: target.clone(),
             joint_committed: true,
+            lagging: Some(BTreeSet::new()),
         }),
         "seed {seed}"
     );
@@ -1284,7 +1290,7 @@ async fn commit_joint_and_stop_the_leader(
         matches!(
             result,
             Err(MembershipError::Interrupted(interrupted)) if interrupted == joint
-        ) || result == Err(MembershipError::Unavailable),
+        ),
         "seed {seed}: {result:?}"
     );
     for index in followers.clone() {
@@ -1301,6 +1307,7 @@ async fn commit_joint_and_stop_the_leader(
                 revision: joint,
                 target: target.clone(),
                 joint_committed: false,
+                lagging: None,
             }),
             "seed {seed}: node {index}"
         );
@@ -1477,6 +1484,253 @@ async fn joint_leader_replicates_to_a_voter_whose_uncommitted_final_configuratio
         "seed {seed}: with the leader worker off, the caller finishes the change"
     );
     for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.close().await;
+}
+
+/// Starts the disjoint change from nodes 0 to 2 to nodes 3 to 5 on node 0,
+/// the leader. Node 3 passes the learner progress check and then misses the
+/// joint entry: its gate refuses it, as if it disconnected. The joint
+/// configuration commits with the old voters and nodes 4 and 5, and the
+/// final one must wait for node 3. Returns the joint revision.
+async fn strand_a_joining_voter(group: &Group) -> membership::Revision {
+    let seed = group.seed;
+    let old = group.ids(&[0, 1, 2]);
+    let target = group.ids(&[3, 4, 5]);
+    let revision = group.revision(0).await;
+    group.gates[3].postpone_joint.store(true, Ordering::Release);
+    assert_eq!(
+        group
+            .node(0)
+            .transition(vec![target.clone()], revision)
+            .await,
+        Err(MembershipError::InProgress),
+        "seed {seed}: the final configuration must wait for node 3"
+    );
+    let view = group.node(0).view().await.unwrap();
+    let joint = view.committed.revision.unwrap();
+    assert_eq!(view.committed.voter_sets, vec![old, target.clone()]);
+    assert_eq!(view.effective.revision, Some(joint), "seed {seed}");
+    let pending = Some(PendingTransition {
+        revision: joint,
+        target,
+        joint_committed: true,
+        lagging: Some(group.ids(&[3])),
+    });
+    assert_eq!(view.pending, pending, "seed {seed}");
+    assert_eq!(
+        group.node(0).health().await.unwrap().pending_transition,
+        pending,
+        "seed {seed}"
+    );
+    // Node 3 still holds the previous configuration.
+    assert_eq!(
+        group.node(3).view().await.unwrap().effective.revision,
+        Some(revision),
+        "seed {seed}"
+    );
+    joint
+}
+
+/// Waits through several attempts of the leader worker on `leader` and
+/// checks that the change is still pending at `joint`, naming `lagging`.
+async fn stays_pending(
+    group: &Group,
+    leader: usize,
+    joint: membership::Revision,
+    lagging: &BTreeSet<Uuid>,
+) {
+    let seed = group.seed;
+    tokio::time::sleep(membership::RESUME_BACKOFF_MAX * 2).await;
+    let view = group
+        .node(leader)
+        .view()
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: node {leader} left early: {error:?}"));
+    assert_eq!(view.effective.revision, Some(joint), "seed {seed}");
+    let pending = view.pending.unwrap();
+    assert_eq!(pending.revision, joint, "seed {seed}");
+    assert_eq!(pending.lagging.as_ref(), Some(lagging), "seed {seed}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry() {
+    let seed = 221;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let target = group.ids(&[3, 4, 5]);
+    let joint = strand_a_joining_voter(&group).await;
+    stays_pending(&group, 0, joint, &group.ids(&[3])).await;
+    // Node 3 returns. The leader, an old voter it admits, brings it up to
+    // date and finishes the change by itself.
+    group.gates[3]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    // The old voters leave and node 4 fails. Nodes 3 and 5 hold a majority
+    // of the final configuration, and node 3 admits node 5's traffic.
+    for index in [0, 1, 2, 4] {
+        group.stop(index).await;
+    }
+    group.serves_clients(&[3, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_leader_confirms_every_joining_voter_before_the_final_configuration() {
+    let seed = 222;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let target = group.ids(&[3, 4, 5]);
+    let joint = strand_a_joining_voter(&group).await;
+    // Node 1, an old voter, leads next. Its replication progress starts
+    // empty, so it must see node 3 store the joint entry itself.
+    for index in 2..6 {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    group.stop(0).await;
+    assert_eq!(group.leader(0).await, 1, "seed {seed}");
+    stays_pending(&group, 1, joint, &group.ids(&[3])).await;
+    assert_eq!(
+        group.node(1).transition(vec![target.clone()], joint).await,
+        Err(MembershipError::InProgress),
+        "seed {seed}"
+    );
+    group.gates[3]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_operator_retargets_a_joint_configuration_without_a_stranded_voter() {
+    let seed = 223;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let joint = strand_a_joining_voter(&group).await;
+    // Node 4, a joining voter, leads next. Node 3 refuses its Raft traffic,
+    // since node 4 is a learner in node 3's configuration, so node 3 cannot
+    // catch up even once it is back.
+    for index in [1, 2, 3, 5] {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    group.stop(0).await;
+    assert_eq!(group.leader(0).await, 4, "seed {seed}");
+    group.gates[3]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    stays_pending(&group, 4, joint, &group.ids(&[3])).await;
+    assert_ne!(
+        group.node(3).view().await.unwrap().effective.revision,
+        Some(joint),
+        "seed {seed}"
+    );
+
+    // The way out: from the joint revision, a target without node 3. The
+    // new joint configuration keeps the old set; node 5 defers it, so the
+    // same rule holds its final configuration back.
+    group.gates[5].postpone_joint.store(true, Ordering::Release);
+    let escape = group.ids(&[1, 4, 5]);
+    let retargeted = tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let result = group.node(4).transition(vec![escape.clone()], joint).await;
+            assert!(
+                result.is_err(),
+                "seed {seed}: node 5 lacks the new joint entry"
+            );
+            let pending = group.node(4).view().await.unwrap().pending;
+            if let Some(pending) = pending.filter(|p| p.target == escape && p.joint_committed) {
+                break pending;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: re-target"));
+    assert_ne!(retargeted.revision, joint, "seed {seed}");
+    assert_eq!(
+        group.node(4).view().await.unwrap().committed.voter_sets,
+        vec![group.ids(&[0, 1, 2]), escape.clone()],
+        "seed {seed}"
+    );
+    stays_pending(&group, 4, retargeted.revision, &group.ids(&[5])).await;
+    assert_eq!(
+        group
+            .node(4)
+            .transition(vec![escape.clone()], retargeted.revision)
+            .await,
+        Err(MembershipError::InProgress),
+        "seed {seed}"
+    );
+    group.gates[5]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    for index in [1, 2, 5] {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    for index in [1, 4, 5] {
+        group.await_configuration(index, &escape).await;
+    }
+    // Node 3 stays a learner, as it was before the change.
+    assert!(
+        group
+            .node(4)
+            .view()
+            .await
+            .unwrap()
+            .effective
+            .learners
+            .contains_key(&group.id(3)),
+        "seed {seed}"
+    );
+    group.serves_clients(&[1, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted() {
+    let seed = 224;
+    let group = Group::start(seed, 3).await;
+    let target = group.ids(&[0, 1]);
+    let revision = group.revision(0).await;
+    // The joint entry commits at once; its apply reply comes after the
+    // call's deadline.
+    group
+        .node(0)
+        .database
+        .delay_membership_replies(RPC_TIMEOUT * 2);
+    let result = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await;
+    let view = group.node(0).view().await.unwrap();
+    let joint = view.committed.revision.unwrap();
+    assert_eq!(view.committed.voter_sets.len(), 2, "seed {seed}");
+    assert_eq!(
+        result,
+        Err(MembershipError::Interrupted(joint)),
+        "seed {seed}"
+    );
+    group
+        .node(0)
+        .database
+        .delay_membership_replies(Duration::ZERO);
+    for index in [0, 1] {
         group.await_configuration(index, &target).await;
     }
     group.close().await;
@@ -3388,11 +3642,18 @@ async fn durable_gate_records_self_vote_and_holds_through_apply() {
 
 #[test]
 fn replication_has_no_clock_lease_authority() {
+    // Three metrics readers are known: `running` reads the server state, and
+    // `unmatched` and `await_matched` read the matched log ids of the
+    // leader's acknowledged replication. None of them is a lease.
+    let raft = include_str!("../raft.rs");
+    assert_eq!(raft.matches("let metrics = raft.metrics();").count(), 2);
+    assert_eq!(raft.matches("let mut changes = raft.metrics();").count(), 1);
     let source = [
         include_str!("mod.rs").to_owned(),
         include_str!("membership.rs").to_owned(),
         include_str!("../lib.rs").to_owned(),
-        include_str!("../raft.rs").replace("let metrics = raft.metrics();", ""),
+        raft.replace("let metrics = raft.metrics();", "")
+            .replace("let mut changes = raft.metrics();", ""),
     ];
     for text in source {
         for forbidden in [
