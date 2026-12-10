@@ -672,9 +672,10 @@ impl Host for Fake {
                 let body: String = body;
                 return Ok(output(
                     status,
-                    body.replace(
-                        "DropInPaths=\n",
-                        &format!("DropInPaths={}\n", state.systemd_drop_ins),
+                    body.replacen(
+                        "DropInPaths=",
+                        &format!("DropInPaths={}", state.systemd_drop_ins),
+                        1,
                     ),
                 ));
             }
