@@ -4,10 +4,14 @@ fn main() {
         Some("--list") => {
             println!("native_recovery_and_descriptor_cleanup: test");
             println!("native_launch_failure_permits_retry_and_destroy: test");
+            println!("native_reaped_unrequested_helper_never_ran: test");
+            println!("native_accepted_attach_revokes_the_previous_channel: test");
         }
         Some(arg) if arg.parse::<u32>().is_ok() => native::child(),
         _ => {
             native::launch_failure();
+            native::reaped_unrequested_helper();
+            native::revocation();
             native::run();
         }
     }
@@ -20,16 +24,16 @@ fn main() {}
 mod native {
     use canaveral_vm::{
         apple::{AppleDriver, Backend, Channel, NativeBackend, Recovery},
-        apple_protocol::{self, Frame, Reply, Request},
+        apple_protocol::{self, Frame, Reply, Request, FIFO_FRAME_LIMIT},
         Driver, DriverError, ErrorCode, InstanceHandle, RunRef, StopOutcome, VmState,
     };
     use serde_json::{json, Value};
     use std::{
-        fs::{self, File, OpenOptions},
+        fs::{self, DirBuilder, File, OpenOptions},
         io::{self, Read, Write},
         os::fd::AsRawFd,
-        os::unix::fs::PermissionsExt,
-        path::Path,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        path::{Path, PathBuf},
         thread,
         time::{Duration, Instant},
     };
@@ -48,6 +52,8 @@ mod native {
         LoseAttachAck,
         /// Answer the first observation only after the driver gave up.
         SlowObserve,
+        /// No fault: the test attaches several controllers in turn.
+        Revocation,
     }
 
     impl Scenario {
@@ -56,11 +62,12 @@ mod native {
                 Self::Garble => "scenario-garble",
                 Self::LoseAttachAck => "scenario-lose-attach-ack",
                 Self::SlowObserve => "scenario-slow-observe",
+                Self::Revocation => "scenario-revocation",
             }
         }
 
         fn current() -> Self {
-            [Self::LoseAttachAck, Self::SlowObserve]
+            [Self::LoseAttachAck, Self::SlowObserve, Self::Revocation]
                 .into_iter()
                 .find(|scenario| Path::new(scenario.file()).exists())
                 .unwrap_or(Self::Garble)
@@ -77,7 +84,14 @@ mod native {
 
     fn call(channel: &mut dyn Channel, message: Request) -> Reply {
         let reply = channel
-            .exchange(Frame { id: 8, message }, BOUND)
+            .exchange(
+                Frame {
+                    id: 8,
+                    session: None,
+                    message,
+                },
+                BOUND,
+            )
             .expect("fake helper reply");
         assert_eq!(reply.id, 8);
         reply.message
@@ -113,6 +127,19 @@ mod native {
         .unwrap();
     }
 
+    /// Instance directories are owner-only, as `prepare` creates them; the
+    /// helper and the backend refuse FIFOs in anything wider.
+    fn private_dir(path: &Path) {
+        DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+
+    fn private_root() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     fn golden_spec() -> Value {
         let golden: Value = serde_json::from_str(include_str!("apple-protocol-v1.json")).unwrap();
         golden["requests"][2]["message"]["body"]["spec"].clone()
@@ -121,10 +148,7 @@ mod native {
     /// A helper that cannot be spawned leaves explicit proof that the
     /// generation never ran, so retry and destroy need no helper identity.
     pub fn launch_failure() {
-        let root = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let root = private_root();
         let invalid = root.path().join("not-executable");
         fs::write(&invalid, b"#!/bin/sh\n").unwrap();
         fs::set_permissions(&invalid, fs::Permissions::from_mode(0o600)).unwrap();
@@ -139,7 +163,7 @@ mod native {
             let driver = AppleDriver::new(root.path().to_owned(), installation, backend).unwrap();
             let instance = InstanceHandle::issue(installation, Uuid::new_v4());
             let directory = root.path().join(instance.id.to_string());
-            fs::create_dir(&directory).unwrap();
+            private_dir(&directory);
             fs::write(
                 directory.join("owner.json"),
                 json!({"instance": instance, "spec": spec}).to_string(),
@@ -157,11 +181,177 @@ mod native {
         }
     }
 
-    pub fn run() {
-        let root = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
+    /// A helper that started but was killed and reaped before any request
+    /// reached it never ran the generation: the helper creates a guest only
+    /// on `configure` (asserted by the Swift helper tests). Its identity
+    /// record cannot be written here, so the backend abandons the child.
+    /// Separately, a group-accessible instance directory is refused before
+    /// any helper is spawned.
+    pub fn reaped_unrequested_helper() {
+        let root = private_root();
+        let executable = std::env::current_exe().unwrap();
+        let backend = NativeBackend::new(executable)
+            .unwrap()
+            .with_test_boot_session(Uuid::new_v4())
+            .with_reconnect_grace(BOUND)
             .unwrap();
+        let installation = Uuid::new_v4();
+        let driver = AppleDriver::new(root.path().to_owned(), installation, backend).unwrap();
+        let spec = golden_spec();
+        let prepare = |mode: u32| {
+            let instance = InstanceHandle::issue(installation, Uuid::new_v4());
+            let directory = root.path().join(instance.id.to_string());
+            private_dir(&directory);
+            fs::write(
+                directory.join("owner.json"),
+                json!({"instance": instance, "spec": spec}).to_string(),
+            )
+            .unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+            (instance, directory)
+        };
+        let run_state = |directory: &PathBuf| -> Value {
+            serde_json::from_slice(&fs::read(directory.join("run.json")).unwrap()).unwrap()
+        };
+
+        let (instance, directory) = prepare(0o700);
+        // The identity record path is occupied, so recording it fails after
+        // the child was spawned and before any request was written.
+        fs::create_dir(directory.join("helper-process.json")).unwrap();
+        fs::write(directory.join("fd-to-check"), "-1").unwrap();
+        let refused = Err(DriverError::Failed(ErrorCode::CannotLaunchWatchdog));
+        assert_eq!(driver.start_paused(&instance), refused);
+        let run = run_state(&directory);
+        assert_eq!(run["state"], json!(VmState::Stopped));
+        assert_eq!(run["never_launched"], json!(true));
+        // Same boot session: only the never-launched record proves the stop.
+        assert_eq!(driver.observe(&instance).unwrap().state, VmState::Stopped);
+        driver.destroy(&instance).unwrap();
+        assert!(!directory.exists());
+
+        let (instance, directory) = prepare(0o750);
+        let refused = Err(DriverError::Failed(
+            ErrorCode::StateDirectoryMustBeOwnerOnly,
+        ));
+        assert_eq!(driver.start_paused(&instance), refused);
+        assert!(!directory.join("attach.json").exists());
+        assert!(!directory.join("attach.in").exists());
+        assert!(!directory.join("helper-process.json").exists());
+        assert_eq!(driver.observe(&instance).unwrap().state, VmState::Stopped);
+    }
+
+    /// Launch the fake helper, then make it lose its parent so that it
+    /// accepts attachments over its FIFOs.
+    fn detached_helper(
+        backend: &NativeBackend,
+        root: &Path,
+        installation: Uuid,
+        scenario: Scenario,
+    ) -> (RunRef, PathBuf, Box<dyn Channel>) {
+        let run = RunRef {
+            instance: InstanceHandle::issue(installation, Uuid::new_v4()),
+            generation: Uuid::new_v4(),
+        };
+        let directory = root.join(run.instance.id.to_string());
+        private_dir(&directory);
+        seed(&directory, &run, &golden_spec());
+        fs::write(directory.join("fd-to-check"), "-1").unwrap();
+        fs::write(directory.join(scenario.file()), []).unwrap();
+        let mut original = backend.launch(&run, &directory).unwrap();
+        hello(&mut *original);
+        assert_eq!(
+            call(&mut *original, Request::Pause { run: run.clone() }),
+            Reply::Ack
+        );
+        (run, directory, original)
+    }
+
+    /// An accepted attach revokes the previous controller: the helper refuses
+    /// the old session, and the superseded channel object in this process is
+    /// poisoned so it cannot write again. The PID every caller presents here
+    /// is this process's real one; it is not what decides admission.
+    pub fn revocation() {
+        let root = private_root();
+        let executable = std::env::current_exe().unwrap();
+        let boot = Uuid::new_v4();
+        let launcher = NativeBackend::new(executable.clone())
+            .unwrap()
+            .with_test_boot_session(boot)
+            .with_reconnect_grace(BOUND)
+            .unwrap();
+        let first_backend = NativeBackend::new(executable.clone())
+            .unwrap()
+            .with_test_boot_session(boot);
+        let second_backend = NativeBackend::new(executable)
+            .unwrap()
+            .with_test_boot_session(boot);
+        let installation = Uuid::new_v4();
+        let (run, directory, mut original) =
+            detached_helper(&launcher, root.path(), installation, Scenario::Revocation);
+        let _fixture = OwnedFixture(&launcher, &run);
+        let path = directory.as_path();
+        let first =
+            AppleDriver::new(root.path().to_owned(), installation, first_backend.clone()).unwrap();
+        let second =
+            AppleDriver::new(root.path().to_owned(), installation, second_backend.clone()).unwrap();
+        let not_owned = Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned));
+        let observe = Request::Observe { run: run.clone() };
+
+        // The first driver attaches and controls the helper.
+        assert_eq!(first.observe(&run.instance).unwrap().state, VmState::Paused);
+        // A writer holding the current ticket attaches: the first driver's
+        // session is revoked and its next request is refused by the helper.
+        let raw = raw_attach(path, &run);
+        assert_eq!(
+            raw_exchange(path, Some(raw), Request::Hello { versions: vec![1] }),
+            Reply::Hello { version: 1 }
+        );
+        assert!(matches!(
+            raw_exchange(path, Some(raw), observe.clone()),
+            Reply::Observed(_)
+        ));
+        assert_eq!(
+            first.observe(&run.instance),
+            Err(DriverError::Refused(ErrorCode::InstanceNotOwned))
+        );
+        // A request without the session is refused as well.
+        assert_eq!(raw_exchange(path, None, observe.clone()), not_owned);
+        // A second driver attaching revokes the previous controller.
+        assert_eq!(
+            second.observe(&run.instance).unwrap().state,
+            VmState::Paused
+        );
+        assert_eq!(raw_exchange(path, Some(raw), observe.clone()), not_owned);
+        let Ok(Recovery::Connected(mut superseded)) = second_backend.recover(&run, path) else {
+            panic!("the second driver keeps its attached channel")
+        };
+        // The first driver re-attaches. The second driver's channel object is
+        // poisoned in this process and refuses to write at all.
+        assert_eq!(first.observe(&run.instance).unwrap().state, VmState::Paused);
+        assert!(superseded.broken());
+        assert!(superseded
+            .exchange(
+                Frame {
+                    id: 8,
+                    session: None,
+                    message: observe.clone(),
+                },
+                BOUND,
+            )
+            .is_err());
+        drop(superseded);
+        second_backend.release(&run);
+        assert_eq!(first.force_stop(&run).unwrap(), StopOutcome::Stopped);
+        let ceiling = Instant::now() + BOUND;
+        while !original.reaped().unwrap() {
+            assert!(Instant::now() < ceiling, "fake child did not exit");
+            thread::yield_now();
+        }
+        first_backend.release(&run);
+    }
+
+    pub fn run() {
+        let root = private_root();
         let executable = std::env::current_exe().unwrap();
         let boot = Uuid::new_v4();
         let backend = NativeBackend::new(executable.clone())
@@ -206,7 +396,7 @@ mod native {
                 generation: Uuid::new_v4(),
             };
             let directory = root.path().join(run.instance.id.to_string());
-            fs::create_dir(&directory).unwrap();
+            private_dir(&directory);
             let path = directory.as_path();
             seed(path, &run, &spec);
             assert!(!successor.stopped_proof(&run, path).unwrap());
@@ -233,13 +423,8 @@ mod native {
                 Err(DriverError::OutcomeUnknown(_))
             ));
             if scenario == Scenario::LoseAttachAck {
-                // Another process holding the current ticket cannot take over
-                // from the live attached parent.
-                assert_eq!(
-                    foreign_attach(path, &run),
-                    Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
-                );
-                // The same parent re-attaches and regains observation.
+                // The same parent re-attaches with the rotated ticket, which
+                // replaces the session of the lost acknowledgement.
                 assert_eq!(
                     recovered.observe(&run.instance).unwrap().state,
                     VmState::Paused
@@ -274,7 +459,10 @@ mod native {
             }
         }
 
-        let directory = tempfile::tempdir_in(root.path()).unwrap();
+        let directory = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root.path())
+            .unwrap();
         let run = RunRef {
             instance,
             generation: Uuid::new_v4(),
@@ -294,29 +482,44 @@ mod native {
         backend.release(&run);
     }
 
-    /// Present the current ticket from a different parent process ID.
-    fn foreign_attach(directory: &Path, run: &RunRef) -> Reply {
+    /// Attach over the FIFOs with the current ticket and this process's PID.
+    fn raw_attach(directory: &Path, run: &RunRef) -> Uuid {
         let record: Value =
             serde_json::from_slice(&fs::read(directory.join("attach.json")).unwrap()).unwrap();
         let ticket: Uuid = record["ticket"].as_str().unwrap().parse().unwrap();
+        let attach = Request::Attach {
+            run: run.clone(),
+            ticket,
+            parent_pid: std::process::id(),
+        };
+        let Reply::Attached { session } = raw_exchange(directory, None, attach.clone()) else {
+            panic!("attach with the current ticket was refused")
+        };
+        // The ticket rotated; replaying it is refused.
+        assert_eq!(
+            raw_exchange(directory, None, attach),
+            Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
+        );
+        session
+    }
+
+    fn raw_exchange(directory: &Path, session: Option<Uuid>, message: Request) -> Reply {
         let mut input = fifo(directory.join("attach.in"));
         let mut output = fifo(directory.join("attach.out"));
-        let id = u64::MAX;
-        apple_protocol::write(
+        let id = Uuid::new_v4().as_u64_pair().0;
+        apple_protocol::write_limited(
             &mut input,
             &Frame {
                 id,
-                message: Request::Attach {
-                    run: run.clone(),
-                    ticket,
-                    parent_pid: 1,
-                },
+                session,
+                message,
             },
+            FIFO_FRAME_LIMIT,
         )
         .unwrap();
         loop {
-            // Skip the late acknowledgement of the abandoned attach.
-            let reply: Frame<Reply> = apple_protocol::read(&mut output).unwrap();
+            let reply: Frame<Reply> = apple_protocol::read_limited(&mut output, FIFO_FRAME_LIMIT)
+                .expect("fake helper reply");
             if reply.id == id {
                 return reply.message;
             }
@@ -332,21 +535,49 @@ mod native {
     }
 
     fn respond(output: impl Write, id: u64, message: Reply) {
-        apple_protocol::write(output, &Frame { id, message }).unwrap();
+        apple_protocol::write(
+            output,
+            &Frame {
+                id,
+                session: None,
+                message,
+            },
+        )
+        .unwrap();
     }
 
     fn next(input: impl Read) -> Frame<Request> {
         apple_protocol::read(input).unwrap()
     }
 
-    /// Mirrors the Swift helper's attachment rules: after parent loss any
-    /// parent may attach within the grace period; while attached over the
-    /// FIFOs only the same parent may attach again. Both need the current
-    /// ticket, which rotates on every accepted attachment.
+    fn respond_fifo(output: impl Write, id: u64, message: Reply) {
+        apple_protocol::write_limited(
+            output,
+            &Frame {
+                id,
+                session: None,
+                message,
+            },
+            FIFO_FRAME_LIMIT,
+        )
+        .unwrap();
+    }
+
+    fn next_fifo(input: impl Read) -> Frame<Request> {
+        apple_protocol::read_limited(input, FIFO_FRAME_LIMIT).unwrap()
+    }
+
+    /// Mirrors the Swift helper's attachment rules. The capability is the
+    /// current ticket, which rotates on every accepted attachment. After
+    /// parent loss an attach is admitted within the grace period; while
+    /// attached, an attach naming the watched PID is admitted. The PID is not
+    /// authenticated and only keeps honest callers apart. Every accepted
+    /// attach issues a new session and every later request must carry it, so
+    /// the previous channel is revoked.
     struct Attachment {
         parent_lost: bool,
         detach_until: Option<Instant>,
-        over_fifo: bool,
+        session: Option<Uuid>,
         watched: u32,
         negotiated: bool,
     }
@@ -365,22 +596,24 @@ mod native {
             let admitted = if self.parent_lost {
                 self.detach_until.is_some_and(|end| Instant::now() < end)
             } else {
-                self.over_fifo && *parent_pid == self.watched
+                self.session.is_some() && *parent_pid == self.watched
             };
             admitted && presented == run && record["ticket"] == ticket.to_string()
         }
 
-        fn attach(&mut self, parent: u32) {
+        fn attach(&mut self, parent: u32) -> Uuid {
             let mut record: Value =
                 serde_json::from_slice(&fs::read("attach.json").unwrap()).unwrap();
             record["ticket"] = json!(Uuid::new_v4());
             fs::write("next-attach.json", record.to_string()).unwrap();
             fs::rename("next-attach.json", "attach.json").unwrap();
+            let session = Uuid::new_v4();
             self.parent_lost = false;
             self.detach_until = None;
-            self.over_fifo = true;
+            self.session = Some(session);
             self.watched = parent;
             self.negotiated = false;
+            session
         }
     }
 
@@ -405,7 +638,7 @@ mod native {
         let mut state = Attachment {
             parent_lost: true,
             detach_until: Some(Instant::now() + grace),
-            over_fifo: false,
+            session: None,
             watched: parent,
             negotiated: false,
         };
@@ -414,19 +647,23 @@ mod native {
         let mut output = fifo("attach.out");
         let (mut attaches, mut observes) = (0, 0);
         loop {
-            let request = next(&mut input);
+            let request = next_fifo(&mut input);
             let reply = match &request.message {
                 Request::Attach { parent_pid, .. } => {
                     if state.admits(&run, &request.message) {
-                        state.attach(*parent_pid);
+                        let session = state.attach(*parent_pid);
                         attaches += 1;
                         if scenario == Scenario::LoseAttachAck && attaches == 1 {
                             thread::sleep(LATE);
                         }
-                        Reply::Ack
+                        Reply::Attached { session }
                     } else {
                         Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
                     }
+                }
+                // Only the latest attachment's session controls the helper.
+                _ if state.session.is_none() || request.session != state.session => {
+                    Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
                 }
                 Request::Hello { .. } => {
                     state.negotiated = true;
@@ -452,7 +689,7 @@ mod native {
                 }
                 Request::Stop { run: stopped } if *stopped == run => {
                     if Path::new("hang-stop").exists() {
-                        let _ = next(&mut input);
+                        let _ = next_fifo(&mut input);
                         return;
                     }
                     fs::write(
@@ -460,7 +697,7 @@ mod native {
                         serde_json::to_vec(&run.generation).unwrap(),
                     )
                     .unwrap();
-                    respond(
+                    respond_fifo(
                         &mut output,
                         request.id,
                         Reply::Stopped {
@@ -472,7 +709,7 @@ mod native {
                 }
                 _ => Reply::Error(DriverError::Refused(ErrorCode::StaleRun)),
             };
-            respond(&mut output, request.id, reply);
+            respond_fifo(&mut output, request.id, reply);
         }
     }
 }

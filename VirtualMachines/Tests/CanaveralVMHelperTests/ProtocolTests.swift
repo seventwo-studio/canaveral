@@ -1,7 +1,80 @@
 @testable import CanaveralVMHelper
+import CanaveralVMHelperCore
 import Darwin
 import Foundation
 import XCTest
+
+@MainActor private final class StillGuest: Guest {
+    var state: GuestState = .configured
+    func start() async throws { state = .running }
+    func pause() async throws { state = .paused }
+    func resume() async throws { state = .running }
+    func stop() async throws { state = .stopped }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counts = [String: Int]()
+    func bump(_ key: String) { lock.withLock { counts[key, default: 0] += 1 } }
+    func count(_ key: String) -> Int { lock.withLock { counts[key, default: 0] } }
+}
+
+/// A private instance directory with both attach FIFOs, as the driver creates it.
+private struct FIFOFixture {
+    let root: URL
+    let input: String
+    let output: String
+    let identities: [Rendezvous.FIFOIdentity]
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        input = root.appendingPathComponent("attach.in").path
+        output = root.appendingPathComponent("attach.out").path
+        guard mkfifo(input, 0o600) == 0, mkfifo(output, 0o600) == 0 else { throw POSIXError(.EIO) }
+        identities = try [input, output].map { path in
+            var info = stat()
+            guard lstat(path, &info) == 0 else { throw POSIXError(.EIO) }
+            return Rendezvous.FIFOIdentity(device: UInt64(bitPattern: Int64(info.st_dev)), inode: info.st_ino)
+        }
+    }
+
+    func open() -> (Int32, Int32) {
+        let flags = O_RDWR | O_NONBLOCK | O_CLOEXEC
+        return (Darwin.open(input, flags), Darwin.open(output, flags))
+    }
+
+    func remove() { try? FileManager.default.removeItem(at: root) }
+}
+
+/// Write one frame to the helper's request FIFO and wait for the reply with
+/// the same ID, as a driver does.
+private func fifoExchange(input: Int32, output: Int32, frame: Data, id: UInt64) throws -> Data {
+    let deadline = continuousNanoseconds() + 5_000_000_000
+    var length = UInt32(frame.count).bigEndian
+    let bytes = withUnsafeBytes(of: &length) { Data($0) } + frame
+    let written = bytes.withUnsafeBytes { write(input, $0.baseAddress, $0.count) }
+    guard written == bytes.count else { throw POSIXError(.EIO) }
+    func read(_ count: Int) throws -> Data {
+        var data = Data()
+        while data.count < count {
+            guard continuousNanoseconds() < deadline else { throw POSIXError(.ETIMEDOUT) }
+            var descriptor = pollfd(fd: output, events: Int16(POLLIN), revents: 0)
+            guard poll(&descriptor, 1, 50) > 0 else { continue }
+            var chunk = [UInt8](repeating: 0, count: count - data.count)
+            let got = Darwin.read(output, &chunk, chunk.count)
+            if got > 0 { data.append(contentsOf: chunk[0..<got]) }
+        }
+        return data
+    }
+    while true {
+        let count = try read(4).reduce(0) { ($0 << 8) | Int($1) }
+        let bytes = try read(count)
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        if (reply["id"] as? NSNumber)?.uint64Value == id { return bytes }
+    }
+}
 
 final class ProtocolTests: XCTestCase {
     private func fixture() throws -> [String: [[String: Any]]] {
@@ -102,7 +175,8 @@ final class ProtocolTests: XCTestCase {
 
     func testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
         let input = root.appendingPathComponent("attach.in").path
         let output = root.appendingPathComponent("attach.out").path
@@ -132,6 +206,176 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(mkfifo(input, 0o600), 0)
         XCTAssertFalse(wire.valid)
         XCTAssertThrowsError(try wire.request())
+    }
+
+    func testFIFOFramesAreLimitedToPipeBuf() throws {
+        XCTAssertEqual(fifoFrameLimit, Int(PIPE_BUF))
+        XCTAssertEqual(fifoFrameLimit, 512)
+        let fifos = try FIFOFixture()
+        defer { fifos.remove() }
+        let (inFD, outFD) = fifos.open()
+        defer { close(inFD); close(outFD) }
+        let wire = FIFOWire(input: inFD, output: outFD, identities: fifos.identities, directory: fifos.root)
+        XCTAssertTrue(wire.valid)
+        var buffer = [UInt8](repeating: 0, count: 2 * fifoFrameLimit)
+        // A reply that fills the limit, prefix included, is written whole.
+        try wire.reply(Data(repeating: 0x20, count: fifoFrameLimit - 4))
+        XCTAssertEqual(read(outFD, &buffer, buffer.count), fifoFrameLimit)
+        XCTAssertEqual(Array(buffer[0..<4]), [0, 0, 1, 0xFC])
+        // One byte more is refused before anything is written.
+        XCTAssertThrowsError(try wire.reply(Data(repeating: 0x20, count: fifoFrameLimit - 3)))
+        XCTAssertEqual(read(outFD, &buffer, buffer.count), -1)
+        XCTAssertEqual(errno, EAGAIN)
+        // A request that fills the limit is read; a longer announced one is refused.
+        func send(_ bytes: [UInt8]) {
+            XCTAssertEqual(bytes.withUnsafeBytes { write(inFD, $0.baseAddress, $0.count) }, bytes.count)
+        }
+        send([0, 0, 1, 0xFC] + [UInt8](repeating: 0x20, count: fifoFrameLimit - 4))
+        XCTAssertEqual(try wire.request().count, fifoFrameLimit - 4)
+        send([0, 0, 1, 0xFD])
+        XCTAssertThrowsError(try wire.request())
+    }
+
+    func testFIFOWireRefusesWiderPermissions() throws {
+        let fifos = try FIFOFixture()
+        defer { fifos.remove() }
+        let (inFD, outFD) = fifos.open()
+        defer { close(inFD); close(outFD) }
+        let wire = FIFOWire(input: inFD, output: outFD, identities: fifos.identities, directory: fifos.root)
+        XCTAssertTrue(Rendezvous.privateDirectory(fifos.root.path))
+        XCTAssertTrue(wire.valid)
+        // A FIFO the group may write is refused before use.
+        XCTAssertEqual(chmod(fifos.output, 0o620), 0)
+        XCTAssertFalse(wire.valid)
+        XCTAssertThrowsError(try wire.reply(Data([1])))
+        XCTAssertEqual(chmod(fifos.output, 0o600), 0)
+        XCTAssertTrue(wire.valid)
+        // So is a directory others may search.
+        XCTAssertEqual(chmod(fifos.root.path, 0o701), 0)
+        XCTAssertFalse(Rendezvous.privateDirectory(fifos.root.path))
+        XCTAssertFalse(wire.valid)
+        XCTAssertEqual(chmod(fifos.root.path, 0o700), 0)
+        XCTAssertTrue(wire.valid)
+        // A symbolic link is not the instance directory.
+        let link = fifos.root.appendingPathComponent("link").path
+        XCTAssertEqual(symlink(fifos.root.path, link), 0)
+        XCTAssertFalse(Rendezvous.privateDirectory(link))
+    }
+
+    /// A launched helper that never received `configure` cannot have created
+    /// a guest. The driver relies on this when it records a child that was
+    /// killed and reaped before any request as never having run.
+    @MainActor func testGuestIsCreatedOnlyByConfigure() async throws {
+        let requests = try XCTUnwrap(fixture()["requests"])
+        let fifos = try FIFOFixture()
+        defer { fifos.remove() }
+        let generation = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000004"))
+        let service = Service(rendezvous: Rendezvous(generation: generation, ticket: UUID(), boot: UUID(),
+                                                     grace_nanos: 0, fifos: []), directory: fifos.root)
+        let counter = Counter()
+        service.stageDisk = { _, _ in counter.bump("disk"); return FileHandle.nullDevice }
+        service.makeGuest = { _, _, _ in counter.bump("guest"); return StillGuest() }
+        let others = requests.filter { ($0["message"] as? [String: Any])?["kind"] as? String != "configure" }
+        XCTAssertEqual(others.count, Request.Kind.allCases.count - 1)
+        let configure = try XCTUnwrap(requests.first { ($0["message"] as? [String: Any])?["kind"] as? String == "configure" })
+        for _ in 0..<2 {
+            for request in others { _ = try await service.handle(json(request)) }
+        }
+        XCTAssertEqual(counter.count("disk"), 0)
+        XCTAssertEqual(counter.count("guest"), 0)
+        XCTAssertNil(service.supervisor)
+        let reply = try await service.handle(json(configure))
+        XCTAssertEqual(try json(JSONSerialization.jsonObject(with: reply)), try json(["id": 3, "message": ["kind": "ack"]]))
+        XCTAssertEqual(counter.count("disk"), 1)
+        XCTAssertEqual(counter.count("guest"), 1)
+        XCTAssertNotNil(service.supervisor)
+    }
+
+    /// Drives the helper's FIFO request loop: every accepted attach issues a
+    /// new session, and a request on the previous one is refused.
+    @MainActor func testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop() async throws {
+        let requests = try XCTUnwrap(fixture()["requests"])
+        let configure = try XCTUnwrap(requests[2]["message"] as? [String: Any])
+        XCTAssertEqual(configure["kind"] as? String, "configure")
+        let run = try XCTUnwrap((configure["body"] as? [String: Any])?["run"] as? [String: Any])
+        let generation = try XCTUnwrap(UUID(uuidString: try XCTUnwrap(run["generation"] as? String)))
+        let fifos = try FIFOFixture()
+        defer { fifos.remove() }
+        let first = UUID()
+        let rendezvous = Rendezvous(generation: generation, ticket: first, boot: UUID(),
+                                    grace_nanos: 5_000_000_000, fifos: fifos.identities)
+        let record = fifos.root.appendingPathComponent("attach.json")
+        try JSONEncoder().encode(rendezvous).write(to: record)
+        let service = Service(rendezvous: rendezvous, directory: fifos.root)
+        service.fence = FenceWatch(notice: {}, hardExit: {})
+        service.stageDisk = { _, _ in FileHandle.nullDevice }
+        service.makeGuest = { _, _, _ in StillGuest() }
+        _ = try await service.handle(json(requests[0]))
+        _ = try await service.handle(json(requests[2]))
+        XCTAssertNotNil(service.supervisor)
+        // Losing the launching parent opens the FIFO request loop.
+        XCTAssertTrue(service.watchParent(getpid()))
+        await service.parentDied(getpid())
+        XCTAssertNotNil(service.fifoTask)
+
+        let (inFD, outFD) = fifos.open()
+        defer { close(inFD); close(outFD) }
+        var next: UInt64 = 100
+        func exchange(_ kind: String, session: String?, body: [String: Any]) async throws -> [String: Any] {
+            next += 1
+            var frame: [String: Any] = ["id": next, "message": ["kind": kind, "body": body]]
+            if let session { frame["session"] = session }
+            let bytes = try json(frame)
+            let id = next
+            let data = try await Task.detached { try fifoExchange(input: inFD, output: outFD, frame: bytes, id: id) }.value
+            let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return try XCTUnwrap(reply["message"] as? [String: Any])
+        }
+        func attach(_ ticket: UUID) async throws -> [String: Any] {
+            try await exchange("attach", session: nil, body: [
+                "run": run, "ticket": ticket.uuidString.lowercased(), "parent_pid": Int(getpid())
+            ])
+        }
+        func session(_ reply: [String: Any]) throws -> String {
+            XCTAssertEqual(reply["kind"] as? String, "attached")
+            return try XCTUnwrap((reply["body"] as? [String: Any])?["session"] as? String)
+        }
+        func currentTicket() throws -> UUID {
+            try JSONDecoder().decode(Rendezvous.self, from: Data(contentsOf: record)).ticket
+        }
+        let notOwned = ["kind": "error", "body": ["Refused": "instance_not_owned"]] as [String: Any]
+        func XCTAssertReply(_ reply: [String: Any], _ expected: [String: Any], line: UInt = #line) throws {
+            XCTAssertEqual(try json(reply), try json(expected), line: line)
+        }
+        let observe = ["run": run]
+
+        let one = try session(await attach(first))
+        try XCTAssertReply(await exchange("hello", session: one, body: ["versions": [1]]),
+                           ["kind": "hello", "body": ["version": 1]])
+        let observedOne = try await exchange("observe", session: one, body: observe)
+        XCTAssertEqual(observedOne["kind"] as? String, "observed")
+        try XCTAssertReply(await exchange("observe", session: nil, body: observe), notOwned)
+        // The launching parent's standard I/O channel has lost control too.
+        let stdio = try await service.handle(json(["id": 7, "message": ["kind": "observe", "body": observe]]))
+        try XCTAssertReply(try XCTUnwrap(JSONSerialization.jsonObject(with: stdio) as? [String: Any])["message"]
+                           as? [String: Any] ?? [:], notOwned)
+
+        // A second attach with the rotated ticket revokes the first session.
+        let two = try session(await attach(currentTicket()))
+        XCTAssertNotEqual(one, two)
+        try XCTAssertReply(await exchange("observe", session: one, body: observe), notOwned)
+        try XCTAssertReply(await exchange("hello", session: one, body: ["versions": [1]]), notOwned)
+        try XCTAssertReply(await exchange("hello", session: two, body: ["versions": [1]]),
+                           ["kind": "hello", "body": ["version": 1]])
+        let observedTwo = try await exchange("observe", session: two, body: observe)
+        XCTAssertEqual(observedTwo["kind"] as? String, "observed")
+        // A used ticket cannot attach again.
+        try XCTAssertReply(await attach(first), notOwned)
+
+        // Replacing a FIFO ends the loop and clears the session.
+        XCTAssertEqual(unlink(fifos.input), 0)
+        await service.fifoTask?.value
+        XCTAssertNil(service.session)
     }
 
     func testExistingOverlayRejectsReplacement() throws {

@@ -129,6 +129,7 @@ impl Channel for FakeChannel {
             &mut bytes,
             &Frame {
                 id: frame.id,
+                session: None,
                 message: reply,
             },
         )?;

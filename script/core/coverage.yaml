@@ -876,6 +876,7 @@ coverage:
       - apple-message:Request.Unknown
       - apple-message:Reply.Hello
       - apple-message:Reply.Ack
+      - apple-message:Reply.Attached
       - apple-message:Reply.Observed
       - apple-message:Reply.Stopped
       - apple-message:Reply.Error
@@ -930,7 +931,10 @@ coverage:
       - job: core/vm-driver
         tests: [apple_driver::launch_refused_before_any_helper_permits_retry_and_destroy]
       - job: core/apple-helper
-        tests: [apple_native::native_launch_failure_permits_retry_and_destroy]
+        tests:
+          - apple_native::native_launch_failure_permits_retry_and_destroy
+          - apple_native::native_reaped_unrequested_helper_never_ran
+          - CanaveralVMHelperTests::ProtocolTests.testGuestIsCreatedOnlyByConfigure
   - capabilities:
       - feature:vm-apple-instance-locks
     checks:
@@ -980,6 +984,28 @@ coverage:
         tests:
           - CanaveralVMHelperTests::ProtocolTests.testAttachTicketCanOnlyBeUsedOnce
           - CanaveralVMHelperTests::ProtocolTests.testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected
+  - capabilities:
+      - feature:vm-apple-fifo-owner-only-permissions
+    checks:
+      - job: core/apple-helper
+        tests:
+          - canaveral_vm::apple::native::tests::fifo_permissions_are_owner_only_at_creation_and_before_use
+          - apple_native::native_reaped_unrequested_helper_never_ran
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOWireRefusesWiderPermissions
+  - capabilities:
+      - feature:vm-apple-attach-revokes-previous-channel
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_accepted_attach_revokes_the_previous_channel
+          - CanaveralVMHelperTests::ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop
+  - capabilities:
+      - feature:vm-apple-fifo-frame-limit
+    checks:
+      - job: core/vm-driver
+        tests: [contract::apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused]
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testFIFOFramesAreLimitedToPipeBuf]
   - capabilities:
       - feature:vm-apple-same-parent-reattach
     checks:

@@ -1,11 +1,14 @@
 use super::*;
-use crate::{apple_protocol, Architecture, Limits};
+use crate::{
+    apple_protocol::{self, FIFO_FRAME_LIMIT},
+    Architecture, Limits,
+};
 use std::{
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, LazyLock,
     },
     thread,
     time::Instant,
@@ -13,6 +16,12 @@ use std::{
 
 type Work = (Frame<Request>, mpsc::SyncSender<io::Result<Frame<Reply>>>);
 const FIFO_NAMES: [&str; 2] = ["attach.in", "attach.out"];
+
+/// The FIFO controller this process last attached for each generation. An
+/// attach poisons the channel object it supersedes, whichever backend or
+/// driver in this process holds it, so at most one is usable here; the
+/// helper's session check enforces the same across processes.
+static CONTROLLERS: LazyLock<Mutex<HashMap<Uuid, Arc<AtomicBool>>>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone)]
 struct ProcessChannel {
@@ -160,6 +169,12 @@ impl Backend for NativeBackend {
 
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>> {
         let mut fifos = Vec::new();
+        if !self.grace.is_zero() {
+            // Nothing has been spawned yet, so refusing here proves the
+            // generation never ran.
+            private_directory(directory)
+                .map_err(|_| DriverError::Failed(ErrorCode::StateDirectoryMustBeOwnerOnly))?;
+        }
         for name in FIFO_NAMES {
             let path = directory.join(name);
             if let Err(error) = fs::remove_file(&path) {
@@ -281,7 +296,17 @@ impl Backend for NativeBackend {
     }
     fn release(&self, run: &RunRef) {
         if let Ok(mut attached) = self.attached.lock() {
-            attached.remove(&run.generation);
+            if let Some(channel) = attached.remove(&run.generation) {
+                channel.broken.store(true, Ordering::Release);
+                if let Ok(mut controllers) = CONTROLLERS.lock() {
+                    if controllers
+                        .get(&run.generation)
+                        .is_some_and(|current| Arc::ptr_eq(current, &channel.broken))
+                    {
+                        controllers.remove(&run.generation);
+                    }
+                }
+            }
         }
         if let Ok(mut live) = self.live.lock() {
             if let Some(channel) = live.remove(&run.generation) {
@@ -450,12 +475,22 @@ struct SharedFifo {
 impl Channel for SharedFifo {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
         let id = frame.id;
-        let result = self
-            .wire
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?
-            .exchange(frame, limit);
-        if result.as_ref().is_err() || result.as_ref().is_ok_and(|reply| reply.id != id) {
+        let mut wire = self.wire.lock().map_err(|_| io::ErrorKind::Other)?;
+        // A superseded or failed channel never writes again; the next call
+        // attaches afresh with the current ticket.
+        if self.broken() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let result = wire.exchange(frame, limit);
+        // The helper refuses a revoked session as not owned: another attach
+        // took control, so this channel is superseded.
+        if result.as_ref().is_err()
+            || result.as_ref().is_ok_and(|reply| {
+                reply.id != id
+                    || reply.message
+                        == Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            })
+        {
             self.broken.store(true, Ordering::Release);
         }
         result
@@ -473,11 +508,34 @@ impl Channel for SharedFifo {
     }
 }
 
+/// FIFOs carry no peer credentials. The attach capability is the ticket in
+/// `attach.json` together with owner-only permissions on the instance
+/// directory and both FIFOs, so refuse any wider mode or another owner.
+fn private_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let info = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no arguments or preconditions.
+    if !info.is_dir() || info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn private_fifo_metadata(info: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    // SAFETY: geteuid has no arguments or preconditions.
+    if !info.file_type().is_fifo()
+        || info.mode() & 0o077 != 0
+        || info.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 fn private_fifo(path: &Path, create: bool) -> io::Result<File> {
-    use std::os::unix::{
-        ffi::OsStrExt,
-        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
-    };
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    private_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     if create {
         let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: name is a valid NUL-terminated path in the private instance directory.
@@ -490,14 +548,7 @@ fn private_fifo(path: &Path, create: bool) -> io::Result<File> {
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
-    let info = file.metadata()?;
-    // SAFETY: geteuid has no arguments or preconditions.
-    if !info.file_type().is_fifo()
-        || info.mode() & 0o077 != 0
-        || info.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    private_fifo_metadata(&file.metadata()?)?;
     Ok(file)
 }
 
@@ -506,16 +557,25 @@ struct FifoChannel {
     request: File,
     reply: File,
     identities: [FifoIdentity; 2],
+    /// Issued by the helper's attach acknowledgement and sent on every
+    /// later request over these FIFOs.
+    session: Option<Uuid>,
 }
 
 impl FifoChannel {
+    /// Checked before every write and read: the directory and both FIFOs are
+    /// still owner-only and owned by this user, and the names still refer to
+    /// the FIFOs that were opened and recorded at launch.
     fn verify(&self) -> io::Result<()> {
+        private_directory(&self.directory)?;
         for ((file, name), identity) in [&self.request, &self.reply]
             .into_iter()
             .zip(FIFO_NAMES)
             .zip(self.identities)
         {
-            if FifoIdentity::of(&file.metadata()?) != identity
+            let opened = file.metadata()?;
+            private_fifo_metadata(&opened)?;
+            if FifoIdentity::of(&opened) != identity
                 || FifoIdentity::of(&fs::symlink_metadata(self.directory.join(name))?) != identity
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -592,10 +652,13 @@ impl FifoChannel {
         let mut reply = self.exchange(frame, deadline.saturating_duration_since(Instant::now()))?;
         while reply.id != id {
             self.verify()?;
-            reply = apple_protocol::read(Budgeted {
-                file: &mut self.reply,
-                deadline,
-            })?;
+            reply = apple_protocol::read_limited(
+                Budgeted {
+                    file: &mut self.reply,
+                    deadline,
+                },
+                FIFO_FRAME_LIMIT,
+            )?;
         }
         Ok(reply)
     }
@@ -605,18 +668,26 @@ impl Channel for FifoChannel {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
         self.verify()?;
         let deadline = Instant::now() + limit;
-        apple_protocol::write(
+        let frame = Frame {
+            session: self.session,
+            ..frame
+        };
+        apple_protocol::write_limited(
             Budgeted {
                 file: &mut self.request,
                 deadline,
             },
             &frame,
+            FIFO_FRAME_LIMIT,
         )?;
         self.verify()?;
-        apple_protocol::read(Budgeted {
-            file: &mut self.reply,
-            deadline,
-        })
+        apple_protocol::read_limited(
+            Budgeted {
+                file: &mut self.reply,
+                deadline,
+            },
+            FIFO_FRAME_LIMIT,
+        )
     }
 
     fn reaped(&mut self) -> io::Result<bool> {
@@ -665,6 +736,7 @@ impl NativeBackend {
             request: private_fifo(&directory.join("attach.in"), false).map_err(|_| unknown())?,
             reply: private_fifo(&directory.join("attach.out"), false).map_err(|_| unknown())?,
             identities,
+            session: None,
         };
         let request = Request::Attach {
             run: run.clone(),
@@ -674,26 +746,54 @@ impl NativeBackend {
         // A leftover reply from an earlier owner or an abandoned exchange
         // cannot complete a new attachment: the ID is fresh and stale frames
         // are skipped. The helper admits this attach either after it lost its
-        // parent or, while attached over the FIFO, from that same live parent
-        // presenting the current ticket. The latter recovers control after a
-        // timeout or a lost acknowledgement invalidated this side's channel.
+        // parent or, while attached over the FIFO, when the presented parent
+        // PID matches the one it watches. The PID is unauthenticated and only
+        // keeps honest callers apart; the capability is the current ticket.
+        // An accepted attach revokes the previous session in the helper, and
+        // the channel object it supersedes in this process is poisoned first.
+        let broken = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = CONTROLLERS
+            .lock()
+            .map_err(|_| unknown())?
+            .remove(&run.generation)
+        {
+            previous.store(true, Ordering::Release);
+        }
+        if let Some(previous) = self
+            .attached
+            .lock()
+            .map_err(|_| unknown())?
+            .remove(&run.generation)
+        {
+            previous.broken.store(true, Ordering::Release);
+        }
         let id = Uuid::new_v4().as_u64_pair().0;
         match channel.exchange_fresh(
             Frame {
                 id,
+                session: None,
                 message: request,
             },
             RPC_BOUND,
         ) {
             Ok(Frame {
                 id: reply_id,
-                message: Reply::Ack,
+                message: Reply::Attached { session },
+                ..
             }) if reply_id == id => {
+                channel.session = Some(session);
                 let shared = SharedFifo {
                     wire: Arc::new(Mutex::new(channel)),
                     helper,
-                    broken: Arc::default(),
+                    broken: broken.clone(),
                 };
+                if let Some(previous) = CONTROLLERS
+                    .lock()
+                    .map_err(|_| unknown())?
+                    .insert(run.generation, broken)
+                {
+                    previous.store(true, Ordering::Release);
+                }
                 self.attached
                     .lock()
                     .map_err(|_| unknown())?
@@ -709,6 +809,74 @@ impl NativeBackend {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// FIFOs give no peer credentials, so the attach capability depends on
+    /// owner-only permissions. They are checked when the FIFOs are created
+    /// and opened and again before every use.
+    #[test]
+    fn fifo_permissions_are_owner_only_at_creation_and_before_use() {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let directory = root.path();
+        let set = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let (input, output) = (directory.join("attach.in"), directory.join("attach.out"));
+
+        // Creation refuses a directory that others can enter.
+        set(directory, 0o710);
+        assert!(private_fifo(&input, true).is_err());
+        assert!(!input.exists());
+        let backend = NativeBackend::new(directory.join("unused-helper"))
+            .unwrap()
+            .with_reconnect_grace(Duration::from_secs(1))
+            .unwrap();
+        let run = RunRef {
+            instance: InstanceHandle::issue(Uuid::new_v4(), Uuid::new_v4()),
+            generation: Uuid::new_v4(),
+        };
+        assert!(matches!(
+            backend.launch(&run, directory),
+            Err(DriverError::Failed(
+                ErrorCode::StateDirectoryMustBeOwnerOnly
+            ))
+        ));
+        assert!(!directory.join("attach.json").exists());
+        set(directory, 0o700);
+
+        let request = private_fifo(&input, true).unwrap();
+        let reply = private_fifo(&output, true).unwrap();
+        let identities = [
+            FifoIdentity::of(&request.metadata().unwrap()),
+            FifoIdentity::of(&reply.metadata().unwrap()),
+        ];
+        let channel = FifoChannel {
+            directory: directory.to_owned(),
+            request,
+            reply,
+            identities,
+            session: None,
+        };
+        channel.verify().unwrap();
+
+        // A FIFO that the group may write is refused at open and before use.
+        set(&output, 0o620);
+        assert!(private_fifo(&output, false).is_err());
+        assert!(channel.verify().is_err());
+        set(&output, 0o600);
+        channel.verify().unwrap();
+
+        // So is a directory that others may search.
+        set(directory, 0o701);
+        assert!(private_fifo(&input, false).is_err());
+        assert!(channel.verify().is_err());
+        set(directory, 0o700);
+        channel.verify().unwrap();
+        private_fifo(&input, false).unwrap();
+    }
 
     #[test]
     fn recovered_termination_does_not_signal_a_reused_pid() {

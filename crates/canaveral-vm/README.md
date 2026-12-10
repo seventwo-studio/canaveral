@@ -102,8 +102,14 @@ CNV_QEMU_HELPER="$PWD/target/debug/examples/qemu-helper" \
 
 The initial control channel uses inherited stdin and stdout. Each direction
 sends a four-byte unsigned big-endian JSON byte count followed by exactly
-that many UTF-8 bytes. The cap is 1 MiB. A frame is `{id, message}`, and
-messages use `{kind, body}` with the body omitted for unit variants. Responses
+that many UTF-8 bytes. The cap is 1 MiB on standard I/O. On the attach FIFOs
+a whole frame, length prefix included, is at most 512 bytes (`PIPE_BUF` on
+macOS), so each frame is a single atomic write and a reader can skip stale
+replies frame by frame. Both sides refuse a larger FIFO frame before writing
+it and refuse a larger announced length when reading. Every message sent over
+the FIFOs fits with its widest field values; `configure`, which carries the
+spec, is only sent over standard I/O. A frame is `{id, session?, message}`,
+and messages use `{kind, body}` with the body omitted for unit variants. Responses
 echo the request ID. Exchange `hello {versions}` and `hello {version}` to
 negotiate version 1. Unknown messages, malformed frames, wrong generations,
 and unsupported versions cannot establish stop. See the protocol fixture
@@ -112,7 +118,7 @@ for wire examples.
 | Request | Body | Reply |
 | --- | --- | --- |
 | `hello` | `versions` | `hello` with `version` |
-| `attach` | `run`, `ticket`, `parent_pid` | `ack` |
+| `attach` | `run`, `ticket`, `parent_pid` | `attached` with `session` |
 | `configure` | `run`, `spec`, `supervised` | `ack` |
 | `arm` | `run`, `instant`, `epoch` | `ack` |
 | `start`, `pause`, `resume` | `run` | `ack` |
@@ -122,31 +128,56 @@ for wire examples.
 Any request can receive `error` carrying `DriverError`. The control channel
 has no listening socket. An optional parent-loss grace of up to five seconds
 allows a successor to attach over two 0600 named pipes in the 0700 instance
-directory. The helper pauses before accepting the generation-bound ticket.
-It rotates the ticket before acknowledging each attachment, checks both
-FIFO device and inode identities when opening and using them, and detaches
-after a malformed frame. A successor can retry within the grace period.
-The helper watches the successor for exit. While that successor is alive
-and attached, only it can attach again, with the current ticket. This
-recovers control when a timeout, a lost acknowledgement or an unmatched
-reply invalidated the driver's side of the FIFO channel, which the helper
-cannot see because peer closure of a FIFO opened for reading and writing
-produces no end of file. The driver discards stale reply bytes and skips
-whole replies with other IDs before accepting the acknowledgement. No other
-process can take over a live attachment, and the helper still stops the
-guest when the successor exits and the grace period ends unattached.
-Resuming requires an explicit request and the existing deadline remains
-effective throughout. Grace defaults to zero.
+directory.
+
+FIFOs carry no peer credentials, so neither side authenticates the writer
+or its process. The attach capability is the generation-bound ticket in
+`attach.json` together with owner-only permissions. The driver refuses to
+launch with reconnect grace, and the driver and helper refuse to create,
+open or use the FIFOs, when the instance directory or either FIFO grants any
+group or other permission or belongs to another user. Both sides also check
+the FIFOs' device and inode identities on open and before every use. The
+helper pauses before accepting the ticket and rotates it before
+acknowledging each attachment.
+
+Each accepted attach returns a fresh `session` in `attached`. Every later
+request over the FIFOs must carry it in the frame's `session` field. The
+helper refuses a request with any other session or none, and any further
+request on standard I/O, as `instance_not_owned`. An accepted attach
+therefore revokes the previous channel, so exactly one controller exists at
+a time. In the driver process, an attach poisons the channel object it
+supersedes, whichever backend holds it, and a channel the helper refuses as
+not owned poisons itself. A poisoned channel never writes again; the next
+call attaches afresh. The helper clears the session and detaches after a
+malformed frame, and a successor can retry within the grace period.
+
+The attach's `parent_pid` is not authenticated and is never evidence by
+itself. After parent loss the helper watches the named process for exit.
+While attached, it admits another attach only when the presented PID
+matches the watched one, which keeps honest callers in different processes
+from displacing each other but is not a security boundary. A re-attach
+from the watched process recovers control when a timeout, a lost
+acknowledgement or an unmatched reply invalidated the driver's side of the
+FIFO channel, which the helper cannot see because peer closure of a FIFO
+opened for reading and writing produces no end of file. The driver discards
+stale reply bytes and skips whole replies with other IDs before accepting
+the acknowledgement. The helper still stops the guest when the watched
+process exits and the grace period ends unattached. Resuming requires an
+explicit request and the existing deadline remains effective throughout.
+Grace defaults to zero.
 
 A launch the backend refuses before any helper can have run (the helper
-cannot be spawned, or it was reaped before receiving a request) is recorded
-as stopped with explicit proof that the generation never ran, so a retry or
-destroy on the same boot needs no helper identity. A launch that may have
-started a helper stays uncertain.
+cannot be spawned, the instance directory is not owner-only, or the helper
+was killed and reaped before any request reached it) is recorded as stopped
+with explicit proof that the generation never ran, so a retry or destroy on
+the same boot needs no helper identity. The last case relies on the helper
+creating a guest only on `configure`; a helper test fails if any other
+request creates one. A launch that may have started a helper stays
+uncertain.
 
 The service UID and root are trusted. A same-UID process can read the fresh
-ticket, write or interleave frames, pass another process's PID, and tamper
-with private state. A multi-tenant Mac requires a socket that authenticates
+ticket, attach and so revoke the current controller, write or interleave
+frames, name another process's PID, and tamper with private state. A multi-tenant Mac requires a socket that authenticates
 the peer's audit token and code signature or a dedicated service UID.
 
 The helper polls the continuous clock off the VM actor every 5 ms. It requests

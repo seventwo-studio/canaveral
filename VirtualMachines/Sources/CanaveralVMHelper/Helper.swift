@@ -18,6 +18,14 @@ struct Rendezvous: Codable, Sendable {
         }
     }
 
+    /// The instance directory holding the FIFOs and `attach.json` must be a
+    /// real directory owned by this user with no group or other permissions.
+    static func privateDirectory(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+            && info.st_uid == geteuid() && info.st_mode & 0o077 == 0
+    }
+
     let generation: UUID
     var ticket: UUID
     let boot: UUID
@@ -31,13 +39,18 @@ struct Rendezvous: Codable, Sendable {
     }
 }
 
-/// Who may take control through the attach FIFOs.
+/// When an attach over the FIFOs may be considered. FIFOs give no peer
+/// credentials: the capability is the current ticket, readable only through
+/// the owner-only instance directory. The presented PID is not authenticated
+/// and is never evidence by itself; it names the process whose exit the
+/// helper watches and keeps honest callers in different processes apart.
 enum AttachAdmission: Equatable {
     /// The parent was lost and a new one may attach within the grace period.
     case afterParentLoss
-    /// The live parent already attached over the FIFOs attaches again after
-    /// its side invalidated the channel (a timeout, a lost acknowledgement or
-    /// a reply it could not match). The parent watch stays in place.
+    /// While attached over the FIFOs, an attach naming the watched PID may
+    /// replace the session after the driver's side invalidated its channel
+    /// (a timeout, a lost acknowledgement or a reply it could not match).
+    /// Accepting it revokes the previous session. The parent watch stays.
     case sameParent
 
     /// The caller still checks the run, generation and current ticket.
@@ -53,9 +66,23 @@ enum AttachAdmission: Equatable {
 }
 
 @MainActor final class Service {
+    enum Transport { case standardIO, fifo }
+
     private var negotiated = false
     private var reference: Reference?
     var supervisor: Supervisor?
+    /// The only channel that may control the helper after an attach. Each
+    /// accepted attach issues a new one, which revokes the previous channel;
+    /// parent loss clears it until the next attach.
+    private(set) var session: UUID?
+    let directory: URL
+    /// Staging and guest creation happen only for `configure`. Tests replace
+    /// these to prove that no other request creates a guest.
+    var stageDisk: @Sendable (Spec.Disk, URL) throws -> FileHandle = { try diskHandle($0, directory: $1) }
+    var makeGuest: @MainActor (Spec, URL, FileHandle) throws -> any Guest = {
+        try VirtualGuest(spec: $0, directory: $1, preparedDisk: $2)
+    }
+    private(set) var fifoTask: Task<Void, Never>?
     private var parentLost = false
     private var watchedPID: Int32?
     private var parentToken: UUID?
@@ -68,7 +95,11 @@ enum AttachAdmission: Equatable {
     private var fifoStarted = false
     private(set) var terminal = false
 
-    init(rendezvous: Rendezvous) { self.rendezvous = rendezvous }
+    init(rendezvous: Rendezvous,
+         directory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)) {
+        self.rendezvous = rendezvous
+        self.directory = directory
+    }
 
     func watchParent(_ pid: Int32) -> Bool {
         let token = UUID()
@@ -85,18 +116,18 @@ enum AttachAdmission: Equatable {
         return true
     }
 
-    func handle(_ message: Data) async throws -> Data {
+    func handle(_ message: Data, over transport: Transport = .standardIO) async throws -> Data {
         let request = try JSONDecoder().decode(Request.self, from: message)
         let body = request.message.body
         func failureReply(_ code: String, kind: String = "Refused") throws -> Data {
             try Reply.frame(id: request.id, .error([kind: code]))
         }
         if request.message.kind == .attach {
-            // fifoStarted is set only once a parent was lost, so while no parent
-            // is lost the current parent attached through the FIFOs.
-            guard let admission = AttachAdmission.decide(
+            // While no parent is lost, a session exists only if the current
+            // parent attached through the FIFOs.
+            guard transport == .fifo, let admission = AttachAdmission.decide(
                       parentLost: parentLost, detachUntil: detachUntil, now: continuousNanoseconds(),
-                      attachedOverFIFO: fifoStarted, watchedPID: watchedPID, presentedPID: body?.parent_pid),
+                      attachedOverFIFO: session != nil, watchedPID: watchedPID, presentedPID: body?.parent_pid),
                   let run = body?.run, run == reference, run.generation == rendezvous.generation,
                   body?.ticket == rendezvous.ticket, let pid = body?.parent_pid,
                   admission == .sameParent || watchParent(pid),
@@ -104,17 +135,29 @@ enum AttachAdmission: Equatable {
             else { return try failureReply("instance_not_owned") }
             // Publish the next ticket before acknowledging this attachment.
             do {
-                try JSONEncoder().encode(rendezvous).write(to: URL(fileURLWithPath: "attach.json"), options: .atomic)
+                try JSONEncoder().encode(rendezvous).write(to: directory.appendingPathComponent("attach.json"),
+                                                           options: .atomic)
             } catch {
                 await terminate()
                 throw error
             }
+            // Revoke the previous channel: only requests carrying this
+            // session are served from now on.
+            let issued = UUID()
+            session = issued
             parentLost = false
             detachUntil = nil
             negotiated = false
             supervisor?.reattach()
             fence.parentAttached()
-            return try Reply.frame(id: request.id, .ack)
+            return try Reply.frame(id: request.id, .attached(.init(session: issued.uuidString.lowercased())))
+        }
+        switch transport {
+        case .fifo:
+            guard let session, request.session == session else { return try failureReply("instance_not_owned") }
+        case .standardIO:
+            // The launching parent loses control once any attach succeeded.
+            guard session == nil else { return try failureReply("instance_not_owned") }
         }
         if request.message.kind == .hello {
             guard body?.versions?.contains(1) == true else { return try Reply.frame(id: request.id, .unknown) }
@@ -132,10 +175,11 @@ enum AttachAdmission: Equatable {
             }
             guard spec.isKnown else { return try Reply.frame(id: request.id, .unknown) }
             do {
-                let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                let disk = try await Task.detached { try diskHandle(spec.disk, directory: directory) }.value
+                let directory = directory
+                let stage = stageDisk
+                let disk = try await Task.detached { try stage(spec.disk, directory) }.value
                 guard !parentLost else { return try failureReply("instance_stop_is_in_progress") }
-                let guest = try VirtualGuest(spec: spec, directory: directory, preparedDisk: disk)
+                let guest = try makeGuest(spec, directory, disk)
                 self.reference = run
                 self.supervisor = Supervisor(guest: guest, supervised: supervised)
             } catch let failure as ConfigurationError {
@@ -192,8 +236,8 @@ enum AttachAdmission: Equatable {
     }
 
     func writeStoppedProof() {
-        let path = URL(fileURLWithPath: "framework-stopped.json")
-        let stage = URL(fileURLWithPath: ".stopped-\(UUID().uuidString)")
+        let path = directory.appendingPathComponent("framework-stopped.json")
+        let stage = directory.appendingPathComponent(".stopped-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: stage) }
         if let bytes = try? JSONEncoder().encode(rendezvous.generation.uuidString.lowercased()) {
             do {
@@ -202,10 +246,10 @@ enum AttachAdmission: Equatable {
                 try descriptor.synchronize()
                 try descriptor.close()
                 guard rename(stage.path, path.path) == 0 else { return }
-                let directory = open(".", O_RDONLY | O_CLOEXEC)
-                if directory >= 0 {
-                    _ = fsync(directory)
-                    close(directory)
+                let folder = open(directory.path, O_RDONLY | O_CLOEXEC)
+                if folder >= 0 {
+                    _ = fsync(folder)
+                    close(folder)
                 }
             } catch {}
         }
@@ -224,6 +268,7 @@ enum AttachAdmission: Equatable {
     func parentDied(_ pid: Int32) async {
         guard watchedPID == pid, !parentLost else { return }
         parentLost = true
+        session = nil
         fence.parentLost(parentToken)
         guard rendezvous.grace_nanos > 0, let supervisor else {
             await terminate()
@@ -236,16 +281,17 @@ enum AttachAdmission: Equatable {
         if !fifoStarted {
             fifoStarted = true
             let identities = rendezvous.fifos
-            Task.detached {
-                guard identities.count == 2 else { return }
+            let directory = directory
+            fifoTask = Task.detached {
+                guard identities.count == 2, Rendezvous.privateDirectory(directory.path) else { return }
                 let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
-                let input = open("attach.in", flags)
+                let input = open(directory.appendingPathComponent("attach.in").path, flags)
                 guard input >= 0 else { return }
                 defer { close(input) }
-                let output = open("attach.out", flags)
+                let output = open(directory.appendingPathComponent("attach.out").path, flags)
                 guard output >= 0 else { return }
                 defer { close(output) }
-                let wire = FIFOWire(input: input, output: output, identities: identities)
+                let wire = FIFOWire(input: input, output: output, identities: identities, directory: directory)
                 await serveFIFO(self, wire: wire)
             }
         }
@@ -275,6 +321,10 @@ enum AttachAdmission: Equatable {
         else { exit(2) }
         umask(0o077)
         signal(SIGPIPE, SIG_IGN)
+        // The attach capability relies on an owner-only instance directory.
+        if !rendezvous.fifos.isEmpty, !Rendezvous.privateDirectory(FileManager.default.currentDirectoryPath) {
+            exit(2)
+        }
         let service = Service(rendezvous: rendezvous)
         guard service.watchParent(parent), getppid() == parent else { exit(2) }
         let power = PowerObserver(service: service)

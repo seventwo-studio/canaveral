@@ -122,6 +122,7 @@ impl Session {
             .exchange(
                 Frame {
                     id: self.sequence,
+                    session: None,
                     message,
                 },
                 bound,
