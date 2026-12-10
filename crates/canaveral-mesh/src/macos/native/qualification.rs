@@ -578,9 +578,11 @@ fn survey() {
     survey.note("-s Anchors as found", siblings.is_ok(), &siblings);
     for anchor in [BLOCK_ANCHOR, pass.as_str()] {
         let found = filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None));
+        // Absent on a fresh runner; an earlier flush on this runner (this
+        // survey's own, in an earlier fixture) leaves it present and empty.
         survey.note(
-            &format!("{anchor} absent before provisioning"),
-            found == Ok(Anchor::Absent),
+            &format!("{anchor} holds nothing before provisioning"),
+            found.clone().is_ok_and(|found| found.rules().is_empty()),
             &found,
         );
     }
@@ -681,10 +683,13 @@ impl Provisioned {
         pfctl(&["-s", "nat"], None);
         filter::check_siblings(&pfctl(&["-a", "com.apple", "-s", "Anchors"], None))
             .expect("no anchor under com.apple sorts before the block anchor");
+        // The survey's flush leaves the block anchor present and empty:
+        // pf keeps a flushed anchor. Either way it holds nothing yet.
         assert_eq!(
-            filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
-            Ok(Anchor::Absent),
-            "the block anchor is absent before provisioning"
+            filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None))
+                .map(Anchor::rules),
+            Ok(Vec::new()),
+            "the block anchor holds nothing before provisioning"
         );
         let token = filter::parse_token(&pfctl(&["-E"], None))
             .expect("take the provisioning pf enable reference");
