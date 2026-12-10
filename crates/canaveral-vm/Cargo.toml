@@ -35,3 +35,8 @@ nix = { version = "0.31", features = ["signal"] }
 [[test]]
 name = "apple_native"
 harness = false
+
+[[test]]
+name = "firecracker_native"
+harness = false
+required-features = ["testing"]
