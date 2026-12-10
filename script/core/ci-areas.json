@@ -1,0 +1,612 @@
+{
+  "paths": {
+    "typescript": [
+      "coordination/",
+      "fixtures/migration/",
+      "tests/",
+      "fixtures/cold-storage/",
+      "fixtures/guest-binding-v2.json",
+      "fixtures/guest-mac.json",
+      "dashboard/e2e/fixtures/capture.mp4",
+      "canaveral/schemas/",
+      "tools/linux-guest-builder/"
+    ],
+    "sdk": [
+      "coordination/src/sdk/",
+      "sdk/",
+      "examples/"
+    ],
+    "core": [],
+    "linux-capabilities": [
+      "script/core/check-linux.sh"
+    ],
+    "soak": [
+      "script/core/repeat-tests.sh"
+    ],
+    "dashboard": [
+      "dashboard/",
+      "canaveral/web/",
+      "canaveral/schemas/",
+      "script/check_dashboard_audit.mjs"
+    ],
+    "swift": [
+      "VirtualMachines/",
+      "tools/macos-image/",
+      "script/check_guest_bootstrap.mjs",
+      "script/build_android_transfer.mjs"
+    ],
+    "mesh": [
+      "docs/core/mesh-fixtures/",
+      "script/core/linux-mesh-fixture.test.mjs",
+      "script/test_mesh_linux.sh",
+      "script/test_mesh_macos.sh"
+    ],
+    "vm": [
+      "fixtures/vm/",
+      "script/core/build-firecracker-fixture.sh",
+      "script/core/run-firecracker-fixture.sh"
+    ],
+    "supervisor": [],
+    "container": [
+      "script/core/container-fixture.sh",
+      "crates/host-installer/src/pins.json"
+    ],
+    "project-network": [],
+    "capability": [],
+    "images": [
+      "Dockerfile",
+      ".dockerignore",
+      "deploy/",
+      "compose.yaml",
+      "qualification/promotions.json",
+      "script/qualification.mjs"
+    ],
+    "models": [
+      "fixtures/model-execution/",
+      "qualification/promotions.json",
+      "script/qualification.mjs"
+    ],
+    "runner": [],
+    "lease-guard": [],
+    "satellite": [
+      "fixtures/apple-satellite/"
+    ],
+    "browser": [
+      "tools/browser-image/",
+      "coordination/src/browser-runtime.ts",
+      "coordination/src/browser-playwright.ts",
+      "coordination/package-lock.json",
+      "coordination/package.json"
+    ],
+    "rust": [
+      "fixtures/migration/",
+      "coordination/src/providers/apple-native.rs",
+      "qualification/promotions.json"
+    ],
+    "deployment": [
+      "deploy/",
+      "compose.yaml"
+    ],
+    "foundation": [
+      "api/",
+      "script/core/coverage.yaml",
+      "script/core/quarantine.yaml",
+      "deny.toml"
+    ],
+    "worker-smoke": [
+      "crates/guest-agent/worker.ts",
+      "crates/guest-agent/worker.test.ts"
+    ],
+    "coverage-checker": [
+      "script/core/quarantine.yaml"
+    ],
+    "lease-model": [
+      "models/lease/"
+    ],
+    "lab": [
+      "script/lab/"
+    ],
+    "tooling": [
+      "script/publish_release.mjs",
+      "script/publish_release.test.mjs",
+      "script/qualification.mjs",
+      "script/qualification.test.mjs",
+      "script/tooling.test.mjs",
+      "script/verify_linux_boot_inputs.mjs",
+      "script/verify_linux_boot_inputs.test.mjs"
+    ]
+  },
+  "cargo": {
+    "rust": {
+      "workspaceExcept": [
+        "canaveral-domain",
+        "canaveral-store",
+        "canaverald",
+        "canaveral-vm",
+        "canaveral-supervisor"
+      ]
+    },
+    "images": {
+      "workspaceExcept": [],
+      "binsOnly": true
+    },
+    "typescript": {
+      "packages": [
+        "canaveral-mobile-native",
+        "canaveral-apple-native"
+      ]
+    },
+    "models": {
+      "packages": [
+        "canaveral-model-execution"
+      ]
+    },
+    "runner": {
+      "packages": [
+        "canaveral-runner-client"
+      ]
+    },
+    "lease-guard": {
+      "packages": [
+        "canaveral-execution-core"
+      ]
+    },
+    "satellite": {
+      "packages": [
+        "canaveral-apple-satellite",
+        "canaveral-runner-client"
+      ]
+    },
+    "mesh": {
+      "packages": [
+        "canaveral-mesh"
+      ],
+      "prefixes": [
+        "canaveral-mesh-"
+      ],
+      "optional": true
+    },
+    "vm": {
+      "packages": [
+        "canaveral-vm"
+      ],
+      "prefixes": [
+        "canaveral-vm-"
+      ]
+    },
+    "supervisor": {
+      "packages": [
+        "canaveral-supervisor"
+      ]
+    },
+    "container": {
+      "packages": [
+        "canaveral-container"
+      ]
+    },
+    "project-network": {
+      "packages": [
+        "canaveral-network"
+      ]
+    },
+    "capability": {
+      "packages": [
+        "canaveral-capability",
+        "canaveral-agent-protocol",
+        "canaveral-agent"
+      ],
+      "optional": true
+    },
+    "foundation": {
+      "packages": [
+        "canaveral-domain",
+        "canaveral-store",
+        "canaverald"
+      ]
+    }
+  },
+  "workspaceGraph": [
+    "foundation"
+  ],
+  "jobs": {
+    "typescript-parallel-1": [
+      "typescript",
+      "sdk",
+      "dashboard",
+      "swift",
+      "worker-smoke"
+    ],
+    "typescript-parallel-2": [
+      "typescript",
+      "sdk"
+    ],
+    "typescript-timed-1": [
+      "typescript",
+      "sdk"
+    ],
+    "typescript-timed-2": [
+      "typescript",
+      "sdk"
+    ],
+    "rust": [
+      "rust"
+    ],
+    "core/foundation": [
+      "foundation"
+    ],
+    "core/linux-capabilities": [
+      "core",
+      "linux-capabilities",
+      "foundation",
+      "mesh",
+      "vm"
+    ],
+    "core/vm-driver": [
+      "vm"
+    ],
+    "core/vm-linux": [
+      "vm"
+    ],
+    "core/apple-helper": [
+      "vm",
+      "swift"
+    ],
+    "core/host-supervisor": [
+      "supervisor"
+    ],
+    "core/container": [
+      "container"
+    ],
+    "core/container-native": [
+      "container"
+    ],
+    "core/project-network": [
+      "project-network"
+    ],
+    "core/project-network-native": [
+      "project-network"
+    ],
+    "core/vm-firecracker": [
+      "vm"
+    ],
+    "legacy-validation": [
+      "typescript",
+      "sdk",
+      "dashboard",
+      "deployment",
+      "swift",
+      "tooling",
+      "lease-guard"
+    ],
+    "dashboard": [
+      "dashboard",
+      "typescript",
+      "sdk"
+    ],
+    "model-conformance": [
+      "models",
+      "typescript",
+      "sdk"
+    ],
+    "runner-conformance": [
+      "runner",
+      "typescript",
+      "sdk"
+    ],
+    "apple-satellite-conformance": [
+      "satellite",
+      "typescript",
+      "sdk"
+    ],
+    "native-compile": [
+      "swift",
+      "typescript",
+      "sdk"
+    ],
+    "container-images": [
+      "images",
+      "typescript",
+      "sdk",
+      "dashboard"
+    ],
+    "browser-vm-image": [
+      "browser"
+    ]
+  },
+  "optionalJobs": {
+    "core/lab": [
+      "lab"
+    ],
+    "core/mesh-control": [
+      "mesh"
+    ],
+    "core/linux-mesh-wire": [
+      "mesh"
+    ],
+    "core/macos-mesh-wire": [
+      "mesh"
+    ],
+    "core/lease-proofs": [
+      "lease-model"
+    ],
+    "core/lease-projection": [
+      "lease-model"
+    ],
+    "core/lease-mutations": [
+      "lease-model"
+    ],
+    "core/lease-witnesses": [
+      "lease-model"
+    ],
+    "core/capability-agent": [
+      "capability"
+    ],
+    "core/capability-windows": [
+      "capability"
+    ]
+  },
+  "sharedInputs": [
+    ".github/workflows/browser-image.yaml",
+    ".github/workflows/coordination-shard.yaml",
+    ".github/workflows/core.yaml",
+    ".github/workflows/daemon-acceptance.yaml",
+    ".github/workflows/host-acceptance.yaml",
+    ".github/workflows/model-acceptance.yaml",
+    ".github/workflows/release.yaml",
+    ".github/workflows/validate.yaml",
+    ".gitignore",
+    "Cargo.toml",
+    "VirtualMachines/GuestHelpers/linux_desktop.test.ts",
+    "VirtualMachines/Tests/CanaveralMachineTests/GuestBootstrapTests.swift",
+    "VirtualMachines/Tests/CanaveralMachineTests/GuestTLSTests.swift",
+    "api/fixtures/join-string-v1.json",
+    "api/openapi.yaml",
+    "canaveral/native/android_transfer.c",
+    "canaveral/schemas/accessibility-snapshot.schema.json",
+    "canaveral/web/app.js",
+    "coordination/package-lock.json",
+    "coordination/package.json",
+    "coordination/src/accounts.ts",
+    "coordination/src/browser-playwright.ts",
+    "coordination/src/browser-runtime.ts",
+    "coordination/src/canaverald.ts",
+    "coordination/src/cli.ts",
+    "coordination/src/control/account-routes.ts",
+    "coordination/src/control/contracts.ts",
+    "coordination/src/control/devices.ts",
+    "coordination/src/control/http.ts",
+    "coordination/src/control/images.ts",
+    "coordination/src/control/inference.ts",
+    "coordination/src/control/infrastructure.ts",
+    "coordination/src/control/lifecycle.ts",
+    "coordination/src/control/machines.ts",
+    "coordination/src/control/sessions.ts",
+    "coordination/src/dashboard.ts",
+    "coordination/src/errors.ts",
+    "coordination/src/guest/access.ts",
+    "coordination/src/host-runtimes/qualified-pins.ts",
+    "coordination/src/host.ts",
+    "coordination/src/http.ts",
+    "coordination/src/linux-leases.ts",
+    "coordination/src/native-clock.ts",
+    "coordination/src/protocol/updates.ts",
+    "coordination/src/providers/apple-native.rs",
+    "coordination/src/requests.ts",
+    "coordination/src/runtime-process.ts",
+    "coordination/src/sdk/browser-core.ts",
+    "coordination/src/sqlite.ts",
+    "crates/canaveral-domain/tests/command_v2.json",
+    "crates/canaveral-domain/tests/fixtures/control-ca-1.b64",
+    "crates/canaveral-domain/tests/fixtures/control-ca-2.b64",
+    "crates/canaveral-supervisor/tests/supervision/goldens/heartbeat.json",
+    "crates/canaveral-vm/tests/apple-control-transitions.json",
+    "crates/canaveral-vm/tests/apple-protocol-v1.json",
+    "crates/guest-agent/worker.test.ts",
+    "crates/guest-protocol/fixtures/canonical.json",
+    "crates/guest-protocol/fixtures/launch-v2.json",
+    "crates/host-installer/src/pins.json",
+    "crates/host-installer/src/pins.rs",
+    "crates/model-execution/build.rs",
+    "crates/model-execution/src/runtime-pins.json",
+    "crates/model-execution/src/runtime-qualified.json",
+    "crates/model-execution/src/socket_owner.c",
+    "crates/model-execution/src/socket_owner.rs",
+    "crates/runner-client/tests/tls-conformance.mjs",
+    "dashboard/e2e/serve_accounts.ts",
+    "dashboard/foundation/package-lock.json",
+    "dashboard/package-lock.json",
+    "dashboard/package.json",
+    "deploy/kubernetes/canaverald/base/configmap.json",
+    "deploy/kubernetes/canaverald/base/namespace.json",
+    "deploy/kubernetes/namespaces/namespaces.json",
+    "deploy/launchd/com.canaveral.canaverald.plist",
+    "deploy/orchestrator/deployment.json",
+    "deploy/systemd/canaverald.service",
+    "deploy/systemd/canaverald.service.d/libvirt-leases.conf",
+    "docs/architecture.md",
+    "docs/cluster-hosts.md",
+    "docs/cold-storage.md",
+    "docs/dashboard.md",
+    "docs/doctor.md",
+    "docs/error-codes.md",
+    "docs/events.md",
+    "docs/host-runtimes.md",
+    "docs/macos-desktop-image.md",
+    "docs/mobile-control.md",
+    "docs/mobile-host-upkeep.md",
+    "examples/lease_lifecycle.ts",
+    "fixtures/apple-satellite/public-api.mjs",
+    "fixtures/canaverald/acceptance.mjs",
+    "fixtures/cluster/acceptance.mjs",
+    "fixtures/cluster/diagnostics.sh",
+    "fixtures/cluster/setup.sh",
+    "fixtures/guest-binding-v1.json",
+    "fixtures/guest-binding-v2.json",
+    "fixtures/guest-bootstrap-v1.json",
+    "fixtures/guest-bootstrap-v2.json",
+    "fixtures/guest-mac.json",
+    "fixtures/host-runtimes/containerd.sh",
+    "fixtures/host-runtimes/evidence.sh",
+    "fixtures/host-runtimes/init-evidence.sh",
+    "fixtures/host-runtimes/virtualization.sh",
+    "fixtures/libvirt/acceptance.mjs",
+    "fixtures/migration/lease_guard.json",
+    "fixtures/migration/model-job.json",
+    "fixtures/migration/native-authorization.json",
+    "fixtures/migration/verify_lease_guard.mjs",
+    "fixtures/model-execution/public-api.mjs",
+    "fixtures/model-execution/real-engine.mjs",
+    "fixtures/model-execution/real-model.json",
+    "models/lease/check.sh",
+    "package.json",
+    "qualification/promotions.json",
+    "qualification/schema/promotions.schema.json",
+    "qualification/schema/record.schema.json",
+    "script/build_android_transfer.mjs",
+    "script/build_guest_bundle.mjs",
+    "script/check_boundaries.mjs",
+    "script/check_guest_bootstrap.mjs",
+    "script/check_no_python.mjs",
+    "script/check_remote_tls.mjs",
+    "script/coordination_tests.mjs",
+    "script/core/build-firecracker-fixture.sh",
+    "script/core/check-coverage.mjs",
+    "script/core/check-coverage.test.mjs",
+    "script/core/check-linux.sh",
+    "script/core/ci-gate.mjs",
+    "script/core/ci-gate.test.mjs",
+    "script/core/ci-history.test.mjs",
+    "script/core/ci-integration.test.mjs",
+    "script/core/ci-plan.mjs",
+    "script/core/ci-plan.test.mjs",
+    "script/core/container-fixture.sh",
+    "script/core/coverage.yaml",
+    "script/core/linux-mesh-fixture.test.mjs",
+    "script/core/repeat-tests.sh",
+    "script/core/run-firecracker-fixture.sh",
+    "script/core/workflow-startup.test.mjs",
+    "script/lab/lab.test.mjs",
+    "script/package_checks.mjs",
+    "script/package_checks.test.mjs",
+    "script/prepare_cli.mjs",
+    "script/prepare_native.mjs",
+    "script/provision_cluster_node.sh",
+    "script/publish_release.mjs",
+    "script/publish_release.test.mjs",
+    "script/qualification.mjs",
+    "script/qualification.test.mjs",
+    "script/smoke.mjs",
+    "script/tasks.mjs",
+    "script/test_mesh_linux.sh",
+    "script/test_mesh_macos.sh",
+    "sdk/typescript/package-lock.json",
+    "tools/browser-image/build.sh",
+    "tools/browser-image/ci/acceptance.sh",
+    "tools/browser-image/provision.sh",
+    "tools/desktop-image/build-guest-bundle.sh",
+    "tools/desktop-image/build.sh",
+    "tools/desktop-image/provision-disk.sh",
+    "tools/desktop-image/provision.sh",
+    "tools/macos-image/app.canaveral.assigned-guest.plist",
+    "tools/macos-image/build-guest-app.sh",
+    "tools/macos-image/check-image.sh",
+    "tools/macos-image/install-guest.sh"
+  ],
+  "opaqueScripts": {
+    "script/coordination_tests.mjs": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs `node --test` on the compiled suites it discovers in coordination/dist/test, which are built from coordination/. It starts no other program."
+    },
+    "coordination/native-acceptance/operator-policy.test.ts": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs `node -e` code, built as a template, that imports ./operator-policy.ts beside it."
+    },
+    "coordination/native-acceptance/reconciliation-preflight.test.ts": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs `node -e` code, built as a template, that imports ./failure-boundary.ts and ./reconciliation-preflight.ts beside it."
+    },
+    "coordination/native-acceptance/run.ts": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Launches the controller from coordination/dist and the runner client and satellite binaries named in its operator configuration, and runs codesign, ps, lsof and openssl. It starts no Cargo command."
+    },
+    "tools/linux-guest-builder/signature-gates.test.mjs": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs scripts of tools/linux-guest-builder by resolved path under a stub PATH, plus git archive. build-rust.sh stops at the stubbed signature check before its Cargo commands, as the tests assert."
+    },
+    "tools/linux-guest-builder/verified-mirror.test.mjs": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs tools/linux-guest-builder/verified-mirror.mjs by resolved path. That script starts only curl."
+    },
+    "script/check_canaveral_acceptance.test.mjs": {
+      "areas": [
+        "tooling"
+      ],
+      "reason": "Runs script/check_canaveral_acceptance.mjs beside it through a URL variable. That script starts no program, and it is in no area, so a change to it runs the full suite."
+    },
+    "script/package_checks.test.mjs": {
+      "areas": [
+        "typescript",
+        "sdk",
+        "dashboard"
+      ],
+      "reason": "Its run() helper starts Node on the coordination/dist build, the lease lifecycle example and files of the staged npm package. It also packs the bundled web assets with npm pack --ignore-scripts and reads the archive with tar. None starts Cargo."
+    },
+    "script/check_dashboard_audit.mjs": {
+      "areas": [
+        "dashboard"
+      ],
+      "reason": "Passes spawnSync as a parameter to run `npm audit --json` in dashboard/. npm audit runs no package script."
+    },
+    "fixtures/model-execution/public-api.mjs": {
+      "areas": [
+        "models",
+        "typescript"
+      ],
+      "reason": "Starts the controller from the coordination build and the canaveral-model-execution binary, both given as arguments. The workflow step builds that binary first; the fixture starts no Cargo command."
+    },
+    "crates/runner-client/tests/tls-conformance.mjs": {
+      "areas": [
+        "runner"
+      ],
+      "reason": "Starts the canaveral-runner-client binary and its lease-route example from target/debug, built by the step before it, and openssl."
+    },
+    "fixtures/apple-satellite/public-api.mjs": {
+      "areas": [
+        "satellite",
+        "typescript"
+      ],
+      "reason": "Starts the controller from the coordination build and the satellite, runner client and fixture binaries given as arguments, plus openssl, codesign and chflags. It starts no Cargo command."
+    },
+    "tools/macos-image/build-guest-app.sh": {
+      "areas": [
+        "swift"
+      ],
+      "reason": "`if $adhoc` runs the shell builtin true or false. The script otherwise runs swift build on VirtualMachines/ and codesign."
+    },
+    "script/check_guest_bootstrap.mjs": {
+      "areas": [
+        "swift",
+        "typescript"
+      ],
+      "reason": "Its run() helper starts `node --test` on coordination/dist/test/control/guest-bootstrap.test.js and `swift test` on a scratch package linking VirtualMachines/ sources."
+    },
+    "script/core/container-fixture.sh": {
+      "areas": [
+        "container"
+      ],
+      "reason": "Sourced by core/container-native. Runs the containerd, ctr and runc release binaries it downloads and checks against the digests pinned in crates/host-installer/src/pins.json, and an isolation probe it compiles from crates/canaveral-container/tests/fixtures/isolation.c. It starts no Cargo command; the job step runs cargo test itself."
+    }
+  }
+}

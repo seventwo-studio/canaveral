@@ -434,13 +434,11 @@ impl Native {
         member: &ContainerSpec,
         id: &str,
         container: &w::Container,
+        require_current_policy: bool,
     ) -> Result<bool, Error> {
-        let owner = target.execution.owner();
-        let wanted = oci::spec(
-            member,
-            &self.cgroups.oci_path(target.root, target.execution, id),
-            &owner,
-        )?;
+        let Some(spec) = &container.spec else {
+            return Ok(false);
+        };
         let runtime = self.runc_options()?;
         Ok(container.id == id
             && has(&container.labels, &labels(target))
@@ -451,10 +449,15 @@ impl Native {
             && container.snapshotter == SNAPSHOTTER
             && container.snapshot_key == id
             && container.image == member.image.as_str()
-            && container
-                .spec
-                .as_ref()
-                .is_some_and(|spec| spec.type_url == oci::SPEC_TYPE && spec.value == wanted)
+            && spec.type_url == oci::SPEC_TYPE
+            && oci::matches_spec(
+                member,
+                &self.cgroups.oci_path(target.root, target.execution, id),
+                &target.execution.owner(),
+                &spec.value,
+                std::env::consts::ARCH,
+                require_current_policy,
+            )?
             && container.runtime.as_ref().is_some_and(|actual| {
                 actual.name == RUNTIME
                     && actual.options.as_ref().is_some_and(|options| {
@@ -524,7 +527,7 @@ impl Native {
             }
             let state = match (container, snapshot) {
                 (Some(container), Some(snapshot))
-                    if self.owns_container(target, member, &id, &container)?
+                    if self.owns_container(target, member, &id, &container, false)?
                         && Self::owns_snapshot(target, &id, &snapshot) =>
                 {
                     if container.labels.get(STAMP) != Some(&target.stamp.to_string()) {
@@ -552,7 +555,7 @@ impl Native {
                     }
                 }
                 (Some(container), _)
-                    if !self.owns_container(target, member, &id, &container)? =>
+                    if !self.owns_container(target, member, &id, &container, false)? =>
                 {
                     Foreign
                 }
@@ -952,7 +955,7 @@ impl Native {
         effect: Effect,
     ) -> Result<(), Error> {
         let containers = self
-            .preceding_containers(target, prior)
+            .preceding_containers(target, prior, effect)
             .await
             .map_err(|_| Error::NoEffect)?;
         if effect != Effect::Start {
@@ -1023,6 +1026,7 @@ impl Native {
         &self,
         target: &Target<'_>,
         prior: uuid::Uuid,
+        effect: Effect,
     ) -> Result<Vec<w::Container>, Error> {
         let org = target.execution.namespace();
         let namespace = required(self.namespace(&org).await?)?;
@@ -1034,7 +1038,7 @@ impl Native {
             let id = target.execution.object(&member.name);
             let container = required(self.container(&org, &id).await?)?;
             let snapshot = required(self.snapshot(&org, &id).await?)?;
-            if !self.owns_container(target, member, &id, &container)?
+            if !self.owns_container(target, member, &id, &container, effect == Effect::Start)?
                 || !Self::owns_snapshot(target, &id, &snapshot)
                 || container.labels.get(STAMP) != Some(&prior.to_string())
             {
@@ -1067,7 +1071,7 @@ impl Native {
             let snapshot = self.snapshot(&org, &id).await?;
             if let Some(container) = &container {
                 if namespace.is_none()
-                    || !self.owns_container(target, member, &id, container)?
+                    || !self.owns_container(target, member, &id, container, false)?
                     || !container
                         .labels
                         .get(STAMP)

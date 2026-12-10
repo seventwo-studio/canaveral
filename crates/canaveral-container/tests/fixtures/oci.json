@@ -195,7 +195,20 @@
             "rmdir",
             "sched_setaffinity",
             "unlink",
-            "unlinkat"
+            "unlinkat",
+            "creat",
+            "epoll_create",
+            "eventfd",
+            "getdents",
+            "getpgrp",
+            "lstat",
+            "open",
+            "pause",
+            "pipe",
+            "rename",
+            "time",
+            "fork",
+            "vfork"
           ]
         },
         {

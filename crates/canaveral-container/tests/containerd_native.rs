@@ -3,6 +3,8 @@ mod linux {
     use canaveral_container::*;
     use std::collections::BTreeMap;
     use std::env;
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
     use std::num::NonZeroU64;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::{Path, PathBuf};
@@ -15,6 +17,27 @@ mod linux {
     const IMAGE: &str =
         "docker.io/library/busybox@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478";
     const NAMESPACE: &str = "org-00000000000000000000000000000001";
+
+    fn require_started(root: &Path, outcome: Result<Outcome, Error>) {
+        if !matches!(outcome, Ok(Outcome::Applied(Effect::Start))) {
+            if let Ok(mut log) = File::open(root.join("runc.stderr")) {
+                let mut tail = Vec::new();
+                if log.metadata().is_ok_and(|info| {
+                    log.seek(SeekFrom::Start(info.len().saturating_sub(4096)))
+                        .is_ok()
+                }) && log.take(4096).read_to_end(&mut tail).is_ok()
+                {
+                    if let Some(line) = String::from_utf8_lossy(&tail).lines().rev().find(|line| {
+                        !line.trim().is_empty()
+                            && *line != "fixture rejected runc create before execution"
+                    }) {
+                        eprintln!("native start failed, runc/workload stderr: {line}");
+                    }
+                }
+            }
+        }
+        assert_eq!(outcome.unwrap(), Outcome::Applied(Effect::Start));
+    }
 
     fn ctr(root: &Path, args: &[&str]) -> String {
         let listing = Command::new(root.join("bin/ctr"))
@@ -303,10 +326,7 @@ mod linux {
             Outcome::Failed(Effect::Start)
         );
         println!("native recovery: staged sibling removed after runc rejected create");
-        assert_eq!(
-            runtime.start(request(3, 1), &floors).unwrap(),
-            Outcome::Applied(Effect::Start)
-        );
+        require_started(&root, runtime.start(request(3, 1), &floors));
         drop(runtime);
         let mut runtime = open();
         let Outcome::Observed(running) = runtime
@@ -375,10 +395,7 @@ mod linux {
             Outcome::Applied(Effect::Create)
         );
         inject_probes(&root, 1);
-        assert_eq!(
-            runtime.start(request(11, 2), &floors).unwrap(),
-            Outcome::Applied(Effect::Start)
-        );
+        require_started(&root, runtime.start(request(11, 2), &floors));
         let deadline = Instant::now() + Duration::from_secs(30);
         for operation in 12..1000 {
             let Outcome::Observed(probe) = runtime
@@ -389,6 +406,8 @@ mod linux {
             };
             if let Lifecycle::Exited { status, .. } = probe.replica {
                 assert_eq!(status, 0, "native isolation probe failed, stage {status}");
+                #[cfg(target_arch = "x86_64")]
+                println!("native in-task x86-64 fork, creat and open syscalls confirmed");
                 for name in [
                     "unshare",
                     "mount",

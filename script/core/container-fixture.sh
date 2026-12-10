@@ -33,6 +33,9 @@ cleanup_container_fixture() {
         fixture_ctr tasks delete --force -- "$task" || true
       done < <(fixture_ctr tasks list --quiet || true)
       cat "$downloads/engine.log" >&2
+      sudo tail -c 4096 -- "$fixture/runc.stderr" 2>/dev/null |
+        awk 'NF && $0 != "fixture rejected runc create before execution" { line=$0 }
+             END { if (line != "") print "Final runc/workload stderr: " line }' >&2 || true
     fi
     sudo -n kill -TERM "$engine" 2>/dev/null || true
     wait "$engine" 2>/dev/null || true

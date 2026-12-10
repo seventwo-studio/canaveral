@@ -119,7 +119,12 @@ execution must serve one organisation. Running this adapter directly on a
 shared host would share the kernel and that host identity across tenants.
 
 The policy drops all capabilities, sets no-new-privileges and installs a
-fixed default-deny seccomp allowlist. Socket operations allow UNIX, IPv4 and
+fixed default-deny seccomp allowlist. x86-64 admits legacy syscall forms
+with an unfiltered equivalent in the common policy. Its argumentless
+`fork` and `vfork` use fixed flags that satisfy the namespace mask on
+`clone`. Existing x86-64 objects with a previous exact profile can be
+observed and removed. Recreate them to start with the updated policy.
+Socket operations allow UNIX, IPv4 and
 IPv6. Socketpair permits UNIX. NETLINK, VSOCK, namespace changes, mounts,
 device creation and kernel administration are denied. The workload uses
 private PID, network, IPC, UTS, mount and cgroup namespaces. File descriptor
