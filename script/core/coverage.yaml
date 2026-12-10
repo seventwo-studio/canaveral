@@ -2878,6 +2878,35 @@ coverage:
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_expired_hold_sweep_keeps_a_replacement_index
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_generated_commands_track_quota_and_capacity
   - capabilities:
+      - feature:ephemeral-hold-id-on-cancel
+      - feature:ephemeral-hold-id-on-finish
+      - feature:ephemeral-hold-grant-on-retry
+      - feature:ephemeral-stale-hold-ids-inert
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_delayed_failover_cancel_leaves_a_replacement_hold
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_delayed_finish_leaves_a_replacement_notice
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_stale_hold_ids_are_inert_on_every_hold_command
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_preemption_and_fencing_are_atomic
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - feature:ephemeral-index-reverse-invariants
+      - feature:ephemeral-drop-project-history-identity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_drop_project_follows_history_by_sequence
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_generated_commands_track_quota_and_capacity
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_lifecycle_quota_policy_and_deduplication
+  - capabilities:
+      - feature:ephemeral-memory-store-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - http::ephemeral_http_hides_foreign_requests_and_reservations
+          - http::relative_lifetimes_after_downtime
+  - capabilities:
       - mesh-macos-operation:OverlayPrefix.new
       - mesh-macos-operation:OverlayPrefix.contains
       - feature:macos-mesh-exact-overlay-routes

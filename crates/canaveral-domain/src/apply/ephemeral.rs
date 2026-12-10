@@ -18,7 +18,7 @@ pub struct Hold {
 }
 
 impl Hold {
-    fn id(&self) -> Uuid {
+    pub(super) fn id(&self) -> Uuid {
         self.deadline_key.id
     }
 }
@@ -65,15 +65,22 @@ fn resolve_hold(reader: &impl Reader, reference: HoldRef) -> StorageResult<Optio
     Ok(recorded_hold(reader, reference.node)?.filter(|hold| hold.id() == reference.hold))
 }
 
-/// The victim's request while it is still under this notice: the same
-/// generation, the same lease, still in notice. Anything else is a later
-/// request or a lease that has moved on, and a hold must not touch it.
-fn noticed(reader: &impl Reader, victim: &Victim) -> StorageResult<Option<EphemeralRequest>> {
+/// The victim's request while it is still under this hold's notice: the same
+/// generation, the same lease, in notice from this hold. Anything else is a
+/// later request, a lease that has moved on or a notice from a later hold,
+/// and this hold must not touch it.
+fn noticed(
+    reader: &impl Reader,
+    hold: Uuid,
+    victim: &Victim,
+) -> StorageResult<Option<EphemeralRequest>> {
     Ok(match object_resource(reader, victim.object)? {
         Some(Resource::Ephemeral(value))
             if value.generation == victim.generation
                 && value.state == EphemeralState::PreemptionNotice
-                && value.lease.is_some_and(|lease| lease.id == victim.lease_id) =>
+                && value.lease.is_some_and(|lease| {
+                    lease.id == victim.lease_id && lease.notice_hold == Some(hold)
+                }) =>
         {
             Some(*value)
         }
@@ -81,14 +88,45 @@ fn noticed(reader: &impl Reader, victim: &Victim) -> StorageResult<Option<Epheme
     })
 }
 
+/// The notices a hold has issued that are still current.
+fn current_notices(reader: &impl Reader, hold: &Hold) -> StorageResult<Vec<EphemeralNotice>> {
+    let mut notices = Vec::new();
+    for victim in &hold.victims {
+        let Some(value) = noticed(reader, hold.id(), victim)? else {
+            continue;
+        };
+        let lease = value.lease.ok_or(StoreError::Corrupt)?;
+        notices.push(EphemeralNotice {
+            project: value.project,
+            request_id: value.id,
+            generation: value.generation,
+            lease_id: lease.id,
+            node: lease.node,
+            hold_id: hold.id(),
+            deadline: lease.notice_deadline.ok_or(StoreError::Corrupt)?,
+        });
+    }
+    Ok(notices)
+}
+
+fn grant(node: Uuid, hold: &Hold, notices: Vec<EphemeralNotice>) -> Applied {
+    Applied::EphemeralHold(Some(EphemeralHoldGrant {
+        node_id: node,
+        hold_id: hold.id(),
+        expires_at: hold.expires_at,
+        notices,
+    }))
+}
+
 fn withdraw_hold(plan: &mut Plan, reader: &impl Reader, node: Uuid, hold: Hold) -> Decision<()> {
     for victim in &hold.victims {
-        let Some(mut value) = noticed(reader, victim)? else {
+        let Some(mut value) = noticed(reader, hold.id(), victim)? else {
             continue;
         };
         let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
         value.state = lease.notice_from.take().ok_or(StoreError::Corrupt)?;
         lease.notice_deadline = None;
+        lease.notice_hold = None;
         put_request(plan, value)?;
     }
     clear_hold(plan, reader, node, &hold)?;
@@ -1367,6 +1405,7 @@ pub(super) fn prepare(
                     .ok_or(ErrorCode::InvalidRequest)?,
                 notice_deadline: None,
                 notice_from: None,
+                notice_hold: None,
                 ended_as: None,
                 fenced: false,
             };
@@ -1483,27 +1522,43 @@ pub(super) fn prepare(
             end(&mut value, ended)?;
             put_request(&mut plan, value)?;
         }
-        Mutation::CancelEphemeralPreemption { node, workload_id } => {
+        Mutation::CancelEphemeralPreemption {
+            node,
+            workload_id,
+            hold_id,
+        } => {
             mutation::current_node(reader, *node)?;
-            if let Some(hold) = recorded_hold(reader, node.node_id)? {
+            let reference = HoldRef {
+                node: node.node_id,
+                hold: *hold_id,
+            };
+            // A hold that has gone, whether withdrawn, consumed or swept,
+            // leaves nothing to cancel. A later hold on the node, even for
+            // the same workload, has another ID and is left alone.
+            if let Some(hold) = resolve_hold(reader, reference)? {
                 if !matches!(hold.trigger, EphemeralPreemption::Failover { workload_id: pending, .. } if pending == *workload_id)
                 {
                     return Err(ErrorCode::NotFound.into());
                 }
                 withdraw_hold(&mut plan, reader, node.node_id, hold)?;
-                plan.outcome = Applied::Empty;
             }
+            plan.outcome = Applied::Empty;
         }
         Mutation::FinishEphemeralPreemption {
             project,
             request_id,
             generation,
             lease_id,
+            hold_id,
         } => {
             let mut value = live(reader, *project, *request_id, *generation)?;
+            // The notice must be the one this hold issued: a lease that was
+            // restored and noticed again by a later hold keeps its ID and
+            // generation, so only the hold ID tells the notices apart.
             if value.state != EphemeralState::PreemptionNotice
                 || value.lease.is_none_or(|lease| {
                     lease.id != *lease_id
+                        || lease.notice_hold != Some(*hold_id)
                         || lease.notice_deadline.is_none_or(|deadline| at < deadline)
                 })
             {
@@ -1544,11 +1599,18 @@ pub(super) fn prepare(
             put_request(&mut plan, value)?;
         }
         Mutation::NoticeEphemeralPreemption { trigger } => {
-            let Some((node, selected)) = victims(reader, at, trigger)? else {
-                return Ok(Plan::new(Applied::EphemeralNotices(Vec::new())));
+            let (node, selected) = match victims(reader, at, trigger)? {
+                Selection::None => return Ok(Plan::new(Applied::EphemeralHold(None))),
+                // A retry under a new operation ID finds the hold the first
+                // attempt took and returns it, so control learns its ID.
+                Selection::Held(node, hold) => {
+                    let notices = current_notices(reader, &hold)?;
+                    return Ok(Plan::new(grant(node, &hold, notices)));
+                }
+                Selection::Take(node, selected) => (node, selected),
             };
             let mut leases = Vec::new();
-            {
+            let taken = {
                 let mut expires_at = at.saturating_add(HOLD_SECONDS);
                 if let EphemeralPreemption::HigherPriority {
                     project,
@@ -1600,8 +1662,12 @@ pub(super) fn prepare(
                     RecordKey::Subject(Subject::Object(hold.deadline_key)),
                     reference,
                 );
-                plan.put(RecordKey::EphemeralHold(node), Record::EphemeralHold(hold));
-            }
+                plan.put(
+                    RecordKey::EphemeralHold(node),
+                    Record::EphemeralHold(hold.clone()),
+                );
+                hold
+            };
             for mut value in selected {
                 let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
                 lease.notice_from = Some(value.state);
@@ -1610,17 +1676,19 @@ pub(super) fn prepare(
                     .saturating_add(PREEMPTION_NOTICE_SECONDS)
                     .min(lease.deadline);
                 lease.notice_deadline = Some(deadline);
+                lease.notice_hold = Some(taken.id());
                 leases.push(EphemeralNotice {
                     project: value.project,
                     request_id: value.id,
                     generation: value.generation,
                     lease_id: lease.id,
                     node: lease.node,
+                    hold_id: taken.id(),
                     deadline,
                 });
                 put_request(&mut plan, value)?;
             }
-            plan.outcome = Applied::EphemeralNotices(leases);
+            plan.outcome = grant(node, &taken, leases);
         }
         _ => return Err(StoreError::Corrupt.into()),
     }
@@ -1691,11 +1759,21 @@ fn permits_priority_preemption(priority: Option<(Uuid, u8)>, victim: &EphemeralR
     })
 }
 
+/// What a preemption command finds for its trigger.
+enum Selection {
+    /// The trigger fits without a hold, or no node can be freed for it.
+    None,
+    /// The trigger already holds this node.
+    Held(Uuid, Box<Hold>),
+    /// Hold this node and notify these leases.
+    Take(Uuid, Vec<EphemeralRequest>),
+}
+
 fn victims(
     reader: &impl Reader,
     at: Timestamp,
     trigger: &EphemeralPreemption,
-) -> Decision<Option<(Uuid, Vec<EphemeralRequest>)>> {
+) -> Decision<Selection> {
     let (placement, priority, target) = match trigger {
         EphemeralPreemption::HigherPriority {
             project,
@@ -1757,7 +1835,7 @@ fn victims(
     for (node, ledger) in nodes(reader)? {
         if let Some(hold) = recorded_hold(reader, node.id)? {
             if at < hold.expires_at && hold.trigger == *trigger {
-                return Ok(None);
+                return Ok(Selection::Held(node.id, Box::new(hold)));
             }
             continue;
         }
@@ -1769,7 +1847,7 @@ fn victims(
         .filter(|(node, _)| target.is_none_or(|id| id == node.id))
         .any(|(node, ledger)| fits(node, ledger))
     {
-        return Ok(None);
+        return Ok(Selection::None);
     }
     let mut best: Option<(Uuid, Vec<EphemeralRequest>)> = None;
     let mut trials = 0;
@@ -1803,7 +1881,7 @@ fn victims(
             }
         }
         if fits(&node, &ledger) {
-            return Ok(Some((node.id, Vec::new())));
+            return Ok(Selection::Take(node.id, Vec::new()));
         }
         // Placement is monotone as reservations are removed. Check whether
         // any subset can fit before enumerating subsets of this node.
@@ -1865,7 +1943,7 @@ fn victims(
             }
         }
     }
-    Ok(best)
+    Ok(best.map_or(Selection::None, |(node, set)| Selection::Take(node, set)))
 }
 
 type VictimRank = (usize, [u64; 4], Vec<(u8, Uuid)>, Uuid);
@@ -2148,7 +2226,14 @@ pub(super) fn drop_project(
     project: ProjectScope,
 ) -> StorageResult<()> {
     for (position, object) in history(reader, project)? {
-        plan.put(RecordKey::Subject(Subject::Object(object)), Record::Pruned);
+        // As in `forget`, the entry names the request by client ID, so it
+        // removes the record only while it is the generation the entry
+        // recorded.
+        if matches!(object_resource(reader, object)?,
+            Some(Resource::Ephemeral(value)) if value.sequence == position_sequence(position))
+        {
+            plan.put(RecordKey::Subject(Subject::Object(object)), Record::Pruned);
+        }
         plan.put(terminal_key(position), Record::Pruned);
     }
     let scope = EphemeralScope::Project { project };
@@ -2165,10 +2250,12 @@ pub(super) fn drop_project(
 }
 
 /// Checks every index and back-reference in the ephemeral state against the
-/// records it names. Tests run it after every applied command. Each reference
+/// records it names, in both directions. Domain tests, and the in-memory
+/// store in test and fixture builds, run it after every applied command and
+/// fixture clock step. Each reference
 /// that names a request, hold or lease by an identifier that can be reused
 /// must resolve to the same generation, lease or hold it was written for.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(), String> {
     use std::collections::BTreeSet;
     let fail = |what: String| Err::<(), String>(what);
@@ -2190,6 +2277,9 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
     let mut members = Vec::new();
     let mut histories = Vec::new();
     let mut terminals = Vec::new();
+    let mut priorities = Vec::new();
+    let mut ranks = Vec::new();
+    let mut usages = BTreeMap::new();
     for (key, row) in tx.rows() {
         match (key, row) {
             (RecordKey::Subject(Subject::Object(object)), row) => match object.collection {
@@ -2219,6 +2309,8 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
                 }
                 Collection::EphemeralShapeQueue { .. } => members.push((*object, row.clone())),
                 Collection::EphemeralTerminal => terminals.push((*object, row.clone())),
+                Collection::EphemeralPriority { .. } => priorities.push((*object, row.clone())),
+                Collection::EphemeralRank { .. } => ranks.push((key.clone(), *object, row.clone())),
                 _ => {}
             },
             (RecordKey::EphemeralHold(node), Record::EphemeralHold(hold)) => {
@@ -2232,12 +2324,15 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
             (RecordKey::EphemeralHistory(project), Record::EphemeralHistory(entries)) => {
                 histories.push((*project, entries.clone()));
             }
+            (RecordKey::EphemeralUsage(scope), Record::EphemeralUsage(usage)) => {
+                usages.insert(*scope, u64::from(usage.waiting.count));
+            }
             _ => {}
         }
     }
 
     // Holds and the two indexes that name them.
-    let mut noticed_by = BTreeMap::<(Object, u64, Uuid), usize>::new();
+    let mut noticed_by = BTreeMap::<(Object, u64, Uuid, Uuid), usize>::new();
     for (node, hold) in &holds {
         let reference = Record::EphemeralHoldRef(HoldRef::of(*node, hold));
         if hold.deadline_key.collection != Collection::EphemeralHoldDeadline
@@ -2251,9 +2346,12 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
             if !seen.insert(victim.object) {
                 return fail(format!("hold on {node} names {:?} twice", victim.object));
             }
-            if noticed(tx, victim).map_err(|e| format!("{e:?}"))?.is_some() {
+            if noticed(tx, hold.id(), victim)
+                .map_err(|e| format!("{e:?}"))?
+                .is_some()
+            {
                 *noticed_by
-                    .entry((victim.object, victim.generation, victim.lease_id))
+                    .entry((victim.object, victim.generation, victim.lease_id, hold.id()))
                     .or_default() += 1;
             }
             // Only withdrawing the hold returns a victim to work, and that
@@ -2322,18 +2420,41 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
 
     // Requests against the notice, assignment and waiting indexes.
     let mut waiting = 0;
+    let mut waiting_in = BTreeMap::<EphemeralScope, u64>::new();
     for (object, value) in &requests {
         let lease = value.lease;
         if value.state == EphemeralState::PreemptionNotice {
             let lease = lease.ok_or("notice without a lease")?;
-            if noticed_by.get(&(*object, value.generation, lease.id)) != Some(&1)
+            // The notice names the hold that issued it, that hold is the one
+            // recorded on the lease's node, and it lists this lease.
+            let Some(hold) = lease.notice_hold else {
+                return fail(format!("{object:?} is under notice from no hold"));
+            };
+            let reference = HoldRef {
+                node: lease.node.node_id,
+                hold,
+            };
+            if resolve_hold(tx, reference)
+                .map_err(|e| format!("{e:?}"))?
+                .is_none()
+                || noticed_by.get(&(*object, value.generation, lease.id, hold)) != Some(&1)
                 || lease.notice_from.is_none()
                 || lease.notice_deadline.is_none()
             {
                 return fail(format!(
-                    "{object:?} is under notice without exactly one hold"
+                    "{object:?} is under notice without exactly one current hold"
                 ));
             }
+        }
+        if matches!(
+            value.state,
+            EphemeralState::Admitted | EphemeralState::Ready
+        ) && lease.is_some_and(|lease| {
+            lease.notice_hold.is_some()
+                || lease.notice_deadline.is_some()
+                || lease.notice_from.is_some()
+        }) {
+            return fail(format!("{object:?} is running with a leftover notice"));
         }
         if let Some(lease) = lease.filter(|_| value.state != EphemeralState::Destroyed) {
             if get(&RecordKey::EphemeralAssignment(lease.id))?
@@ -2347,6 +2468,9 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
         }
         if value.state == EphemeralState::Waiting {
             waiting += 1;
+            for scope in EphemeralScope::for_project(value.project) {
+                *waiting_in.entry(scope).or_default() += 1;
+            }
             if !waiting_rows.contains(&value.sequence) {
                 return fail(format!("{object:?} waits without its waiting row"));
             }
@@ -2381,6 +2505,68 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
                 && value.state == EphemeralState::Waiting
         }) {
             return fail(format!("fit member {row:?} is not a waiting request"));
+        }
+    }
+    // Each priority row is the copy of a live waiting request, in the
+    // generation and sequence it was written for, filed under its own
+    // project and priority. With the waiting-row check above this makes the
+    // two indexes the same set.
+    for (row, record) in &priorities {
+        let Collection::EphemeralPriority { project, priority } = row.collection else {
+            return fail(format!("priority row {row:?} in another collection"));
+        };
+        let Record::Resource(Resource::Ephemeral(copy)) = record else {
+            return fail(format!("priority row {row:?} holds {record:?}"));
+        };
+        if copy.project != project
+            || copy.spec.priority != priority
+            || copy.sequence != row.id.as_u128() as u64
+            || !waiting_rows.contains(&copy.sequence)
+            || stored(request_object(copy.project, copy.id))?.as_ref() != Some(&**copy)
+            || copy.state != EphemeralState::Waiting
+        {
+            return fail(format!(
+                "priority row {row:?} is not a live waiting request"
+            ));
+        }
+    }
+    if priorities.len() != waiting_rows.len() {
+        return fail(format!(
+            "{} priority rows, {} waiting rows",
+            priorities.len(),
+            waiting_rows.len()
+        ));
+    }
+    // A scope is ranked exactly while it has waiting requests, under the key
+    // its service record gives, and its waiting usage counts those requests.
+    let mut ranked = BTreeSet::new();
+    for (key, row, record) in &ranks {
+        let Record::EphemeralRank(scope) = record else {
+            return fail(format!("rank row {row:?} holds {record:?}"));
+        };
+        let service = service(tx, *scope).map_err(|e| format!("{e:?}"))?;
+        if service
+            .and_then(|service| rank_key(*scope, service))
+            .as_ref()
+            != Some(key)
+            || waiting_in.get(scope).copied().unwrap_or(0) == 0
+            || !ranked.insert(*scope)
+        {
+            return fail(format!("rank row {row:?} names {scope:?} out of turn"));
+        }
+    }
+    for (scope, count) in &waiting_in {
+        if !ranked.contains(scope) || usages.get(scope) != Some(count) {
+            return fail(format!(
+                "{scope:?} has {count} waiting requests without its rank or usage"
+            ));
+        }
+    }
+    for (scope, count) in &usages {
+        if *count != waiting_in.get(scope).copied().unwrap_or(0) {
+            return fail(format!(
+                "{scope:?} charges {count} waiting requests that do not wait"
+            ));
         }
     }
 

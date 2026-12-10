@@ -235,31 +235,87 @@ The search chooses the fewest live victims, then the least total CPU, memory,
 disk and GPU memory in that order, then lower victim priorities and IDs, then
 the node ID. Multidimensional subset selection can be combinatorial. If it
 cannot prove the minimum in 16,384 trials, the command refuses with
-`unavailable` and issues no notice. A successful command returns the selected
-leases with project, request and node identities and notice deadlines. It
+`unavailable` and issues no notice. A successful command returns the hold it
+took: its node, its hold ID, its expiry and the selected leases with project,
+request, generation, lease, node and hold identities and notice deadlines. It
 holds the node for at most 60 logical seconds, bounded by the
 request's queue deadline. Failover identifies the workload, placement shape
 and ledger revision. During the hold, only that trigger may reserve on the
-node. Confirmed destruction still precedes capacity reuse.
+node. Confirmed destruction still precedes capacity reuse. A retry of the
+same trigger under a new operation ID while its hold is in force returns that
+hold and the notices it still has outstanding, and takes nothing more. When
+the trigger fits without a hold, or no node can be freed for it, the command
+returns no hold.
 
 Cancelling a waiting trigger or withdrawing a named failover restores notices
-that have yet to finish. Hold expiry does the same.
+that have yet to finish. Hold expiry does the same. Withdrawing a failover
+names the hold ID that notice command returned. A hold ID is never reused, so
+a delayed withdrawal for a hold that has already gone, whether withdrawn,
+consumed by its placement or swept at expiry, changes nothing and records an
+empty outcome, even when a later hold for the same workload stands on the
+same node. Each notice records the hold that issued it, and finishing a
+notice names that hold ID. A lease that was restored and noticed again keeps
+its generation and lease ID, so only the hold ID tells the two notices apart:
+a finish for the earlier hold returns `ephemeral_transition` and changes
+nothing.
 
 A client ID can name a new request once the old one is forgotten, so no
 ephemeral index acts on a request by client ID alone. A hold records each
-victim's generation and lease ID and restores a notice only on that lease.
+victim's generation and lease ID and restores a notice only on that lease,
+and only while the lease is under this hold's notice.
 Each hold has its own ID, the position of its deadline row, and the deadline
 and trigger indexes name a hold by node and hold ID. A trigger can take a
 replacement hold on another node while its expired hold awaits the sweep;
 the trigger index then names the replacement, and clearing the old hold
 leaves it in place. The assignment index is keyed by lease ID and is followed
 only to a request that still holds that lease. A history entry records the
-request's sequence, and forgetting it removes the record only while it is
-that generation. The waiting sweep acts on the stored request only while it
-is the waiting generation its row names. Tests check all of these references
-against the whole ephemeral state after every applied command. Notices last 15 seconds
+request's sequence, and forgetting it, or deleting its project, removes the
+record only while it is that generation. The waiting sweep acts on the stored
+request only while it is the waiting generation its row names. Tests check
+all of these references against the whole ephemeral state after every
+applied command, in both directions: every waiting, priority and fit-index
+row is a live waiting request of the generation and sequence it was written
+for, a scope is ranked exactly while it has waiting requests and its waiting
+usage counts them, and a lease under notice names a hold recorded on its node
+that lists it. The domain tests run the check after each command, and the
+in-memory store runs it after every proposal in test and fixture builds,
+which covers the daemon's HTTP tests. Notices last 15 seconds
 or until the original lease deadline, whichever comes first. The assignment
 must still pass revision, quota and capacity checks.
+
+### Command identities
+
+Every command and query in the ephemeral and cluster-preemption set, with the
+identities it carries and the ones apply checks against current state. A
+command that targets a hold or one of its notices carries the hold ID and is
+checked against the current one. Lifecycle commands from hosts and control
+have no HTTP route in this package; control and hosts propose them to the
+store. Every receipted command replays its recorded outcome by operation ID
+before any of these checks.
+
+| Command or query | Surface | Carries | Checks before acting |
+| --- | --- | --- | --- |
+| `SubmitEphemeral` | `PUT …/ephemeral-requests/{id}` (`submitEphemeral`) | project, client request ID, spec | Same ID and body returns the current record, another body `ephemeral_intent_conflict`; a new record gets a new generation |
+| `CancelEphemeral` | `PUT …/cancel` (`cancelEphemeral`), body `generation` | project, request ID, generation | Generation. A waiting request withdraws its own hold, reached only through the trigger index: the reference resolves by node and hold ID and the hold's trigger must name this generation |
+| `RenewEphemeral` | `PUT …/renew` (`renewEphemeral`), body `generation`, `ttlSeconds` | project, request ID, generation, deadline | Generation, running state, lease and policy limits |
+| `ReleaseEphemeral` | `PUT …/release` (`releaseEphemeral`), body `generation` | project, request ID, generation | Generation, running state. Ends the lease, under notice or not; a hold never acts on an ended lease |
+| `SetEphemeralPolicy`, `SetEphemeralCeiling` | `PUT …/ephemeral-policy`, `PUT …/ephemeral-ceiling` | scope | The scope exists; no request, lease or hold |
+| `AdmitEphemeral` | control | project, request ID, generation, node actor, ledger revision, new lease ID | The recomputed fair candidate must equal all of them. Consumes the node's unexpired hold only when its trigger is this generation; it does not name a hold, because such a hold exists only to let this admission through |
+| `ReadyEphemeral` (host acknowledgement) | host | project, request ID, generation, lease ID | Sender is the active node incarnation the lease names, generation, lease ID |
+| `FailEphemeral`, `DestroyEphemeral` (host reports) | host | project, request ID, generation, lease ID | As `ReadyEphemeral`. A failure ends a lease under notice without acting on the notice |
+| `ExpireEphemeral` | control | project, request ID, generation | Generation and committed deadline. A waiting request withdraws its own hold as `CancelEphemeral` does |
+| `NoticeEphemeralPreemption`, priority trigger | control | project, request ID, generation | Generation, waiting, organisation active, quota fits. Returns the hold: node, hold ID, expiry and notices, each with generation, lease ID and hold ID |
+| `NoticeEphemeralPreemption`, failover trigger | control | node actor, workload ID, ledger revision, placement shape | Node incarnation current, ledger revision, workload not yet placed. Returns the hold as above |
+| `CancelEphemeralPreemption` (failover withdrawal) | control | node actor, workload ID, **hold ID** | Node incarnation current; the hold ID must be the hold recorded on the node, else an empty no-op outcome; that hold must be the workload's failover hold, else `not_found` |
+| `FinishEphemeralPreemption` | control | project, request ID, generation, lease ID, **hold ID** | Generation, lease ID, the lease's current notice was issued by this hold ID, notice deadline reached; else `ephemeral_transition` |
+| `Assign` (failover placement) | scheduler | node actor, ledger revision, workload ID, placement shape | Ledger revision, workload not yet placed. Consumes the node's unexpired hold only when its trigger is this workload and shape; like admission, it does not name a hold |
+| `SetPlacementHold` with `fenced` | control | node actor, ledger revision | Ledger revision. Fences each lease by lease ID through the assignment index, followed only to a request that still holds that lease on that node |
+| `Unassign` | scheduler | node actor, ledger revision, workload ID | Refused with `ephemeral_transition` for an ephemeral lease |
+| `AdvanceClock` sweep | control | expected clock | Hold expiry follows a deadline row to its hold by node and hold ID; history follows an entry by sequence; the waiting sweep acts only on the generation and sequence its row names |
+| `Delete` of a project | owner | project | No waiting or held usage; each history entry removes its record only at the recorded sequence |
+| `PlanEphemeralAdmission` | control | none | Returns the project, request ID, generation, node and ledger revision that `AdmitEphemeral` must carry |
+| `listEphemeral`, `getEphemeral`, `explainEphemeral` | `GET …/ephemeral-requests…` | project, request ID | Current record, with its generation; no host, hold or queue identity |
+| `EphemeralPolicy`, `EphemeralCeiling`, `getEphemeralQueue` | `GET` policy, ceiling and queue resources | scope | Aggregates only |
 
 The scheduler owns the failover reserve rule, and admission uses it
 unchanged. A non-preemptible environment may not occupy the reserve: it must

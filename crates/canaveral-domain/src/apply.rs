@@ -679,6 +679,18 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
     Ok(())
 }
 
+/// Panics if the ephemeral state breaks one of its invariants. Test and
+/// fixture stores run it after every command they apply.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn assert_ephemeral_invariants(
+    tx: &crate::store::MemoryTransaction,
+    after: &dyn std::fmt::Debug,
+) {
+    if let Err(problem) = ephemeral::check_invariants(tx) {
+        panic!("ephemeral invariant broken after {after:?}: {problem}");
+    }
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn advance_fixture_clock(tx: &mut impl Transaction, at: Timestamp) -> StorageResult<()> {
     let at = at.max(maintenance::clock(tx)?.at);

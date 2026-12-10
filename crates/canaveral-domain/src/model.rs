@@ -652,15 +652,22 @@ pub enum Mutation {
     NoticeEphemeralPreemption {
         trigger: EphemeralPreemption,
     },
+    /// Withdraws the failover hold `hold_id` on `node`. A hold that has
+    /// already gone leaves the node alone, even if a later hold for the same
+    /// workload stands there.
     CancelEphemeralPreemption {
         node: NodeActor,
         workload_id: Uuid,
+        hold_id: Uuid,
     },
+    /// Ends the lease under the notice that hold `hold_id` issued, and only
+    /// while that notice is still the current one.
     FinishEphemeralPreemption {
         project: ProjectScope,
         request_id: Uuid,
         generation: u64,
         lease_id: Uuid,
+        hold_id: Uuid,
     },
     FailEphemeral {
         project: ProjectScope,
@@ -705,7 +712,9 @@ pub enum Command {
 pub enum Applied {
     Resource(Resource),
     Session(Session),
-    EphemeralNotices(Vec<crate::EphemeralNotice>),
+    /// The hold a preemption command took or found for its trigger, or none
+    /// when the trigger fits without one or no node can be freed for it.
+    EphemeralHold(Option<crate::EphemeralHoldGrant>),
     Timed {
         outcome: Box<Applied>,
         expires_at: Timestamp,
