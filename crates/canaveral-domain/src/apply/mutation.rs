@@ -77,14 +77,18 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         PublishControlCa { node, .. } => {
             return Ok(cluster::internal_access("publish-control-ca", node.node_id))
         }
+        Assign { .. } | Unassign { .. } => {
+            return Ok(cluster::internal_access("scheduler", Uuid::nil()))
+        }
+        SetPlacementHold { node, .. } => {
+            return Ok(cluster::internal_access("placement-hold", node.node_id))
+        }
         ReplaceNodeEnrolmentKey { node, .. } => {
             return Ok(cluster::internal_access(
                 "replace-node-enrolment-key",
                 node.node_id,
             ))
         }
-        Reserve { node, .. } => return Ok(cluster::internal_access("reserve", node.node_id)),
-        Release { node, .. } => return Ok(cluster::internal_access("release", node.node_id)),
         ConfigureNode { node, .. } => (
             EDIT_NODE,
             Target::Object(obj(Collection::Nodes, node.node_id)),
