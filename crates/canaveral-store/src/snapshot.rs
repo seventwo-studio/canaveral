@@ -25,7 +25,11 @@ use uuid::Uuid;
 /// Format 3 stores failover provenance on each reservation and validates the
 /// node reservation limit by it. Format 2 images, written before that rule,
 /// are refused rather than installed under it.
-const MAGIC: &[u8; 8] = b"CNVSNP03";
+pub(crate) const FORMAT: &str = "CNVSNP03";
+const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
+    Some(magic) if FORMAT.len() == 8 => magic,
+    _ => panic!("snapshot format is eight bytes"),
+};
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;

@@ -51,6 +51,23 @@ const nodeRuns = [
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
+export const registeredRunners = Object.assign({}, ...packages.map(pkg => pkg.runners ?? {}));
+
+export function checkRunners(core, runners) {
+  const issues = [];
+  for (const [job, expected] of Object.entries(runners)) {
+    const spec = core.jobs?.[job.slice(`${caller}/`.length)];
+    const matrix = spec?.strategy?.matrix;
+    const actual = matrix ? matrix.os : [spec?.['runs-on']];
+    const exact = Array.isArray(actual) && actual.length === expected.length
+      && expected.every(runner => actual.includes(runner));
+    if (!job.startsWith(`${caller}/`) || !spec || !exact
+        || (matrix && (Object.keys(matrix).some(key => key !== 'os') || spec['runs-on'] !== '${{ matrix.os }}'))) {
+      issues.push(`Hosted job ${job} must run on exactly ${expected.join(', ')}`);
+    }
+  }
+  return issues;
+}
 
 export function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
@@ -124,8 +141,8 @@ function workflowCommands(job) {
     })));
 }
 
-export function checkRegistry({ map, sources, inventories, validate, core, selectedJob }) {
-  const issues = [];
+export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, runners = {} }) {
+  const issues = [...checkRunners(core, runners)];
   const workflows = { ...validate.jobs };
   for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
   const needs = new Set([validate.jobs['ci-required']?.needs ?? []].flat());
@@ -412,6 +429,7 @@ async function main() {
     validate: readYaml('.github/workflows/validate.yaml'),
     core: readYaml('.github/workflows/core.yaml'),
     selectedJob,
+    runners: registeredRunners,
   });
   const counts = Object.entries(sources).map(([name, ids]) => `${name}=${ids.length}`);
   if (selectedJob) {

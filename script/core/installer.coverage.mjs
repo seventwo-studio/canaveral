@@ -2,6 +2,13 @@ const installer = 'crates/canaveral-install/src';
 const unix = 'core/installer';
 const windows = 'core/installer-windows';
 
+// The exact runners of each platform job. The checker compares them with the
+// workflow, so dropping a platform from the matrix fails coverage.
+export const runners = {
+  [unix]: ['ubuntu-24.04', 'macos-15'],
+  [windows]: ['windows-2025'],
+};
+
 export const rustRuns = [
   {
     job: unix,

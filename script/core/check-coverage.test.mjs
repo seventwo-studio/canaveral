@@ -4,7 +4,8 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, deriveCapabilities, leaseInventories, parseLeaseInventory, rustMembers, selectRustTests, swiftTestNames } from './check-coverage.mjs';
+import { parse } from 'yaml';
+import { checkRegistry, checkRunners, checkSkippedTests, configLimits, deriveCapabilities, leaseInventories, parseLeaseInventory, registeredRunners, rustMembers, selectRustTests, swiftTestNames } from './check-coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
   const inventory = [
@@ -46,6 +47,27 @@ function fixture() {
 
 test('complete registry passes', () => {
   assert.doesNotThrow(() => checkRegistry(fixture()));
+});
+
+test('a registered platform job must keep every runner in its matrix', () => {
+  assert.deepEqual(registeredRunners['core/installer'], ['ubuntu-24.04', 'macos-15']);
+  const core = parse(readFileSync(new URL('../../.github/workflows/core.yaml', import.meta.url), 'utf8'));
+  assert.deepEqual(checkRunners(core, registeredRunners), []);
+  const matrix = core.jobs.installer.strategy.matrix;
+  const os = matrix.os;
+  matrix.os = os.filter(runner => !runner.startsWith('macos'));
+  assert.deepEqual(checkRunners(core, registeredRunners), [
+    'Hosted job core/installer must run on exactly ubuntu-24.04, macos-15',
+  ]);
+  matrix.os = os;
+  matrix.include = [{ os: 'macos-15', experimental: true }];
+  assert.equal(checkRunners(core, registeredRunners).length, 1);
+
+  const data = fixture();
+  const runners = { 'core/foundation': ['ubuntu-24.04'] };
+  assert.throws(() => checkRegistry({ ...data, runners }), /core\/foundation must run on exactly ubuntu-24.04/);
+  data.core.jobs.foundation['runs-on'] = 'ubuntu-24.04';
+  assert.doesNotThrow(() => checkRegistry({ ...data, runners }));
 });
 
 test('missing derived capability fails', () => {

@@ -659,6 +659,7 @@ coverage:
           - coverage-checker::missing derived capability fails
           - coverage-checker::snapshot receiver and compaction limits are derived from Rust
           - coverage-checker::installer public surface is derived from Rust and CLI inventory
+          - coverage-checker::a registered platform job must keep every runner in its matrix
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
           - coverage-checker::job missing from ci-required fails
@@ -2866,7 +2867,8 @@ coverage:
       - job: core/installer
         tests:
           - canaveral_install::tests::state_format_gate_refuses_before_stopping_and_allows_explicit_override
-          - canaveral_install::host::native::probe_tests::fake_binary_reports_only_a_positive_state_format_number
+          - canaveral_install::host::native::probe_tests::fake_binary_reports_its_schema_raft_and_snapshot_formats
+          - canaveral_install::state_format::tests::state_format_line_carries_schema_raft_and_snapshot
           - canaveral_install::host::native::probe_tests::state_format_command_caps_both_output_streams_and_times_out
   - capabilities:
       - installer-operation:Remove
@@ -2935,8 +2937,52 @@ coverage:
     checks:
       - job: core/installer
         tests:
-          - canaveral_install::host::native::tests::native_purge_checks_devices_and_preserves_symlink_targets
+          - canaveral_install::host::native::tests::native_purge_is_one_descriptor_walk_that_stays_on_its_mount
           - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+  - capabilities:
+      - trait:Host.copy_tree
+      - feature:installer-migration-backup
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_copy_tree_preserves_modes_and_copies_links_as_links
+          - canaveral_install::tests::rollback_restores_state_saved_before_a_migrating_upgrade
+          - canaveral_install::tests::interrupted_rollback_keeps_writes_made_after_the_restore
+          - canaveral_install::tests::interrupted_migrating_upgrade_converges_and_rolls_back_with_its_state
+  - capabilities:
+      - feature:installer-descriptor-relative-root-operations
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_operations_never_resolve_through_a_symlinked_or_writable_ancestor
+          - canaveral_install::host::native::tests::native_atomic_writes_check_ancestors_and_do_not_reuse_scratch
+          - canaveral_install::host::native::tests::native_purge_is_one_descriptor_walk_that_stays_on_its_mount
+          - canaveral_install::host::native::tests::native_copy_tree_preserves_modes_and_copies_links_as_links
+  - capabilities:
+      - feature:installer-verified-source-image
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_source_image_is_the_verified_running_executable
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - feature:installer-boot-consistency
+      - feature:installer-interruption-recovery
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::interrupted_install_retry
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+          - canaveral_install::tests::interrupted_rollback_retries_to_the_previous_release
+          - canaveral_install::tests::interrupted_migrating_upgrade_converges_and_rolls_back_with_its_state
+  - capabilities:
+      - feature:installer-account-partial-recovery
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::interrupted_useradd_between_passwd_and_shadow_is_repaired
+          - canaveral_install::tests::interrupted_directory_import_is_recognised_only_with_its_journal
+          - canaveral_install::tests::incomplete_macos_identity_can_be_repaired_or_purged
   - capabilities:
       - trait:Host.run_as
       - trait:Host.state_format

@@ -6,7 +6,7 @@ mod install_cli;
 
 use canaveral_install::{
     testing::{self, Fake, FixtureDaemon},
-    Error, Layout, Output, Platform, Result, SETUP_FILE,
+    Error, Layout, Output, Platform, Result, StateFormat, SETUP_FILE,
 };
 use clap::Parser;
 use serde_json::Value;
@@ -222,8 +222,9 @@ impl FixtureDaemon for Service {
         })
     }
 
-    fn state_format(&self, program: Option<&Path>) -> Option<u32> {
-        testing::state_format(program.unwrap_or_else(|| Path::new(BIN)))
+    fn state_format(&self, program: Option<&Path>) -> Option<StateFormat> {
+        // The candidate's formats are compiled in, as the daemon passes them.
+        program.map_or_else(|| Some(install_cli::state_format()), testing::state_format)
     }
 
     fn api_ready(&self, deadline: Instant) -> bool {
@@ -277,9 +278,10 @@ fn installer_commands_use_the_real_daemon_in_a_fake_root() {
             fs::read(&installed).unwrap() == image,
             "installer copied a different image"
         );
+        // The installed binary's probe reports the formats compiled into it.
         assert_eq!(
             testing::state_format(&installed),
-            Some(canaveral_store::STATE_FORMAT_VERSION)
+            Some(install_cli::state_format())
         );
         let setup = host.path(&setup);
         let metadata = fs::symlink_metadata(&setup).unwrap();

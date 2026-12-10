@@ -22,6 +22,17 @@ pub(crate) struct Uninstall {
     purge_all_state_without_confirmation: bool,
 }
 
+/// The state formats compiled into this build. The installer compares them
+/// with the installed release without executing the candidate image.
+#[cfg(feature = "installer")]
+pub(crate) fn state_format() -> canaveral_install::StateFormat {
+    canaveral_install::StateFormat {
+        schema: canaveral_store::STATE_FORMAT_VERSION,
+        raft: canaveral_store::RAFT_FORMAT_VERSION,
+        snapshot: canaveral_store::SNAPSHOT_FORMAT.into(),
+    }
+}
+
 #[derive(clap::Subcommand)]
 pub(crate) enum ServiceCommand {
     Install(Install),
@@ -32,7 +43,9 @@ pub(crate) enum ServiceCommand {
 impl ServiceCommand {
     pub(crate) fn run(&self) -> canaveral_install::Result<Option<serde_json::Value>> {
         self.run_with(
-            canaveral_install::install_current_with_options,
+            |version, options| {
+                canaveral_install::install_current_with_options(version, state_format(), options)
+            },
             canaveral_install::uninstall_current,
         )
     }

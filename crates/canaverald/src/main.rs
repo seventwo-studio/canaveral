@@ -23,7 +23,12 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     // This installer probe must bypass CLI environment and config parsing.
     if std::env::args_os().skip(1).eq(["--state-format-version"]) {
-        println!("{}", canaveral_store::STATE_FORMAT_VERSION);
+        println!(
+            "schema={} raft={} snapshot={}",
+            canaveral_store::STATE_FORMAT_VERSION,
+            canaveral_store::RAFT_FORMAT_VERSION,
+            canaveral_store::SNAPSHOT_FORMAT,
+        );
         return ExitCode::SUCCESS;
     }
     let options = || std::env::args_os().skip(1);

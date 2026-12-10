@@ -32,6 +32,13 @@ pub struct OpenOptions {
 /// version, so an installer can refuse an upgrade that would strand state.
 pub const STATE_FORMAT_VERSION: u32 = database::SCHEMA_VERSION;
 
+/// The Raft log entry encoding this build reads and writes. An installer
+/// gates upgrades on it together with the schema and snapshot formats.
+pub const RAFT_FORMAT_VERSION: u32 = database::RAFT_FORMAT;
+
+/// The snapshot stream format this build reads and writes.
+pub const SNAPSHOT_FORMAT: &str = snapshot::FORMAT;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
     pub installation_id: Uuid,

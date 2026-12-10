@@ -127,7 +127,7 @@ sudo cmp ./canaverald-next "$installed"
 
 Expect the first upgrade to preserve the account, installation and acknowledged state. Expect the unready upgrade to exit nonzero and report restoration of the previous service. Recheck the service manager after both runs.
 
-Rollback restores the binary and service definition. Database contents and schema changes remain on disk. For the rollback above, confirm all three binaries report the same value with `--state-format-version`.
+Rollback restores the binary and service definition. For the rollback above, confirm all three binaries report the same line with `--state-format-version`. The line names the SQLite schema, the Raft log format and the snapshot format.
 
 To test the compatibility gate, prepare a fourth higher-version binary that reports a different format as `./canaverald-format-change`. Run the following against the working installation.
 
@@ -139,9 +139,23 @@ sudo cmp ./canaverald-next "$installed"
 ./canaverald status
 ```
 
-Expect refusal and the same running PID. The explicit `--allow-state-format-change` option is for deliberate changes with an independently verified backup and restore plan.
+Expect refusal and the same running PID. Then test a rollback across a format change. Build `./canaverald-format-unready` with a still higher version, the changed format, a migration that commits on startup and a deliberate early error after it. Record the database checksum and run the opted-in upgrade.
 
-For a real interruption test, take a fresh snapshot, start an installation and interrupt it before completion by powering off the test machine. After reboot, run the same installer again. Check the service, account, API and setup handoff using the commands above. Repeat from a snapshot with the interruption during an upgrade.
+```sh
+sudo shasum -a 256 "$state/store/state.sqlite3"
+sudo ./canaverald-format-unready install --allow-state-format-change
+sudo cmp ./canaverald-next "$installed"
+sudo shasum -a 256 "$state/store/state.sqlite3"
+./canaverald status
+```
+
+Expect the restoration report, the earlier checksum and a healthy service. The state backup under the asset directory should be gone. Repeat from a snapshot and power off the machine while the failing release runs, then again during the restoration. After each reboot, confirm that the service is either absent or the previous release with readable state, rerun the same install command and check the same results.
+
+For a real interruption test, take a fresh snapshot, start an installation and interrupt it before completion by powering off the test machine. After reboot, and before rerunning anything, record whether the service started and which binary it runs. It must be absent or one complete release: the definition never starts a binary from another release. Then run the same installer again. Check the service, account, API and setup handoff using the commands above. Repeat from a snapshot with the interruption during an upgrade. The [interruption table](README.md#interruption-points) lists the expected state at each point.
+
+Check the source image pinning. Copy the release executable into a directory writable by a second, unprivileged account. Start `sudo ./canaverald install` from there, and replace the file from the second account while the installer runs. The installer must either install the image it was started from or refuse with an ownership error. It must never install the replacement.
+
+On macOS, add a granting ACL to a test copy of an installation path's parent, for example with `sudo chmod +a "everyone allow add_file" "$base"`. Expect `install` and `uninstall` to refuse with an ownership error and change nothing. Remove the entry with `sudo chmod -a "everyone allow add_file" "$base"`.
 
 ## Remove
 

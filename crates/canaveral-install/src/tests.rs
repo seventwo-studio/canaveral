@@ -26,7 +26,7 @@ pub trait FixtureDaemon {
     fn start(&self, host: &Fake) -> Result<()>;
     fn stop(&self);
     fn status(&self, program: &Path, args: &[&str]) -> Result<Output>;
-    fn state_format(&self, program: Option<&Path>) -> Option<u32>;
+    fn state_format(&self, program: Option<&Path>) -> Option<StateFormat>;
     fn api_ready(&self, deadline: std::time::Instant) -> bool;
     fn confirm(&self, name: &str) -> Result<bool>;
 }
@@ -39,8 +39,21 @@ struct FakeState {
     account: bool,
     group: bool,
     incomplete_import: bool,
+    /// useradd committed passwd but not shadow.
+    shadow_missing: bool,
+    /// dsimport created the user or group record without its attributes.
+    partial_user: bool,
+    partial_group: bool,
+    /// Inject an interruption inside the next useradd or dsimport.
+    interrupt_useradd: bool,
+    /// `Some(true)` interrupts the group import, `Some(false)` the user's.
+    interrupt_import: Option<bool>,
     unsupported: bool,
-    candidate_format: Option<u32>,
+    candidate_format: Option<StateFormat>,
+    /// The state format of each binary the fake has offered, by digest.
+    formats: BTreeMap<String, StateFormat>,
+    /// The started release cannot open state a newer release migrated.
+    unopenable: bool,
     foreign_account: bool,
     loaded: bool,
     running: bool,
@@ -59,7 +72,7 @@ impl Fake {
             disk: tempfile::tempdir().unwrap(),
             state: RefCell::new(FakeState {
                 image: OLD.into(),
-                candidate_format: Some(1),
+                candidate_format: Some(format(1)),
                 ..FakeState::default()
             }),
             #[cfg(feature = "testing")]
@@ -162,9 +175,25 @@ impl Fake {
         (entries, contents)
     }
 
+    /// Offer a new candidate image with its compiled-in state format.
+    #[cfg(test)]
+    fn offer(&self, image: &[u8], format: Option<StateFormat>) {
+        let mut state = self.state.borrow_mut();
+        state.image = image.into();
+        state.candidate_format = format;
+    }
+
+    #[cfg(test)]
+    fn stored_schema(&self) -> Option<u32> {
+        let path = format!("{}/store/state.sqlite3", self.layout.state);
+        self.entry(&path).unwrap()?;
+        schema_of(&fs::read(self.path(&path)).unwrap())
+    }
+
     fn start(&self) -> Result<()> {
         let mut state = self.state.borrow_mut();
         assert!(state.account && state.group);
+        assert!(!state.shadow_missing && !state.partial_user && !state.partial_group);
         assert!(state.entries.contains_key(self.layout.binary));
         state.loaded = true;
         state.running = true;
@@ -178,17 +207,26 @@ impl Fake {
         }
         let directory = format!("{}/store", self.layout.state);
         let path = format!("{directory}/state.sqlite3");
+        let binary = fs::read(self.path(self.layout.binary))?;
+        let schema = self
+            .state
+            .borrow()
+            .formats
+            .get(&hash(&binary))
+            .map_or(1, |format| format.schema);
         if self.entry(&path).unwrap().is_none() {
             self.directory(&directory, 0o700, self.uid(), self.gid());
-            self.file(
-                &path,
-                b"durable daemon state",
-                0o600,
-                self.uid(),
-                self.gid(),
-            );
+            self.file(&path, &store(schema), 0o600, self.uid(), self.gid());
             let token = format!("{}/{}", self.layout.state, SETUP_FILE);
             self.file(&token, FIXTURE_SECRET, 0o600, self.uid(), self.gid());
+        } else {
+            // Like the daemon, migrate older state forward and refuse newer state.
+            let stored = schema_of(&fs::read(self.path(&path))?).expect("fixture store");
+            if stored < schema {
+                self.file(&path, &store(schema), 0o600, self.uid(), self.gid());
+            } else if stored > schema {
+                self.state.borrow_mut().unopenable = true;
+            }
         }
         Ok(())
     }
@@ -199,6 +237,7 @@ impl Fake {
             daemon.stop();
         }
         self.state.borrow_mut().running = false;
+        self.state.borrow_mut().unopenable = false;
         if self.layout.platform == Platform::MacOs {
             self.state.borrow_mut().loaded = false;
         } else {
@@ -206,6 +245,30 @@ impl Fake {
             let _ = fs::remove_dir_all(self.path(self.layout.runtime));
         }
     }
+}
+
+fn format(schema: u32) -> StateFormat {
+    StateFormat {
+        schema,
+        raft: 5,
+        snapshot: "CNVSNP03".into(),
+    }
+}
+
+fn store(schema: u32) -> Vec<u8> {
+    format!("durable daemon state, schema {schema}").into_bytes()
+}
+
+fn schema_of(bytes: &[u8]) -> Option<u32> {
+    std::str::from_utf8(bytes)
+        .ok()?
+        .strip_prefix("durable daemon state, schema ")?
+        .parse()
+        .ok()
+}
+
+fn interrupted(step: &str) -> Error {
+    io::Error::other(format!("simulated interruption inside {step}")).into()
 }
 
 fn output(status: i32, stdout: impl Into<Vec<u8>>) -> Output {
@@ -310,11 +373,56 @@ impl Host for Fake {
             fs::remove_dir(self.path(path))?;
         }
         let prefix = format!("{path}/");
-        self.state
-            .borrow_mut()
+        let mut state = self.state.borrow_mut();
+        state
             .entries
             .retain(|name, _| name != path && !name.starts_with(&prefix));
+        state
+            .links
+            .retain(|name, _| name != path && !name.starts_with(&prefix));
+        drop(state);
         self.failed()
+    }
+
+    // Each copied entry is a separate effect, so a crash can stop the copy
+    // after any of them.
+    fn copy_tree(&self, source: &str, destination: &str) -> Result<()> {
+        assert!(self.entry(destination)?.is_none());
+        let prefix = format!("{source}/");
+        let entries: Vec<(String, Entry)> = self
+            .state
+            .borrow()
+            .entries
+            .iter()
+            .filter(|(name, _)| *name == source || name.starts_with(&prefix))
+            .map(|(name, entry)| (name.clone(), *entry))
+            .collect();
+        assert_eq!(
+            entries.first().map(|(_, entry)| entry.kind),
+            Some(Kind::Directory)
+        );
+        for (name, entry) in entries {
+            let target = format!("{destination}{}", &name[source.len()..]);
+            match entry.kind {
+                Kind::Directory => self.directory(&target, entry.mode, entry.uid, entry.gid),
+                Kind::File => self.file(
+                    &target,
+                    &fs::read(self.path(&name))?,
+                    entry.mode,
+                    entry.uid,
+                    entry.gid,
+                ),
+                Kind::Symlink => {
+                    let mut state = self.state.borrow_mut();
+                    let link = state.links[&name].clone();
+                    state.links.insert(target.clone(), link);
+                    state.entries.insert(target, entry);
+                }
+                Kind::Other => continue,
+            }
+            self.failed()?;
+        }
+        Ok(())
     }
 
     fn children(&self, path: &str) -> Result<Vec<String>> {
@@ -367,7 +475,11 @@ impl Host for Fake {
                 });
             }
             ("/usr/bin/getent", ["shadow", name]) if *name == account => {
-                return Ok(output(0, format!("{account}:!:1::::::\n")))
+                return Ok(if present && !state.shadow_missing {
+                    output(0, format!("{account}:!:1::::::\n"))
+                } else {
+                    output(2, "")
+                });
             }
             ("/usr/bin/getent", ["group", key]) if *key == group || *key == gid => {
                 return Ok(if state.group {
@@ -407,6 +519,9 @@ impl Host for Fake {
                 if !present {
                     return Ok(output(185, "DS Error: -14136 (eDSRecordNotFound)"));
                 }
+                if state.partial_user {
+                    return Ok(output(0, partial_record(account)));
+                }
                 let mut record = serde_json::json!({
                     "dsAttrTypeStandard:GeneratedUID": [marker.to_ascii_uppercase()],
                     "dsAttrTypeNative:IsHidden": ["1"],
@@ -432,6 +547,9 @@ impl Host for Fake {
                 if !state.group {
                     return Ok(output(185, "DS Error: -14136 (eDSRecordNotFound)"));
                 }
+                if state.partial_group {
+                    return Ok(output(0, partial_record(&group)));
+                }
                 return Ok(output(
                     0,
                     serde_json::to_vec(&serde_json::json!({
@@ -452,6 +570,14 @@ impl Host for Fake {
             ("/usr/sbin/groupdel", [name]) if *name == group => {
                 assert!(!state.account);
                 state.group = false;
+            }
+            ("/usr/sbin/useradd", _) if state.interrupt_useradd => {
+                // useradd commits passwd before shadow.
+                assert!(!present);
+                state.interrupt_useradd = false;
+                state.account = true;
+                state.shadow_missing = true;
+                return Err(interrupted("useradd"));
             }
             ("/usr/sbin/useradd", options) => {
                 assert_eq!(
@@ -479,6 +605,23 @@ impl Host for Fake {
                 assert!(!present);
                 state.account = true;
             }
+            ("/usr/bin/dsimport", [path, "/Local/Default", "I"])
+                if (*path == import || *path == group_import)
+                    && state.interrupt_import == Some(*path == group_import) =>
+            {
+                // The record exists before its attributes, with a generated UID.
+                state.interrupt_import = None;
+                if *path == import {
+                    assert!(!present && state.group);
+                    state.account = true;
+                    state.partial_user = true;
+                } else {
+                    assert!(!state.group);
+                    state.group = true;
+                    state.partial_group = true;
+                }
+                return Err(interrupted("dsimport"));
+            }
             ("/usr/bin/dsimport", [path, "/Local/Default", "I"]) if *path == import => {
                 let file = fs::read_to_string(self.path(path)).unwrap();
                 assert_eq!(
@@ -497,14 +640,19 @@ impl Host for Fake {
                 assert!(!state.group);
                 state.group = true;
             }
-            ("/usr/sbin/userdel", [name]) if *name == account => state.account = false,
+            ("/usr/sbin/userdel", [name]) if *name == account => {
+                state.account = false;
+                state.shadow_missing = false;
+            }
             ("/usr/bin/dscl", ["/Local/Default", "-delete", path]) if *path == record => {
                 state.account = false;
                 state.incomplete_import = false;
+                state.partial_user = false;
             }
             ("/usr/bin/dscl", ["/Local/Default", "-delete", path]) if *path == group_record => {
                 assert!(!state.account);
                 state.group = false;
+                state.partial_group = false;
             }
             (
                 "/usr/bin/systemctl",
@@ -635,7 +783,7 @@ impl Host for Fake {
         Ok(bytes.into())
     }
 
-    fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<u32> {
+    fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<StateFormat> {
         #[cfg(feature = "testing")]
         if let Some(daemon) = &self.daemon {
             return daemon.state_format(installed.map(|(path, _)| self.path(path)).as_deref());
@@ -643,9 +791,15 @@ impl Host for Fake {
         if let Some((binary, owner)) = installed {
             assert_eq!(binary, self.layout.binary);
             assert_eq!(owner, self.account().owner());
-            return Some(1);
+            return Some(format(1));
         }
-        self.state.borrow().candidate_format
+        let mut state = self.state.borrow_mut();
+        let candidate = state.candidate_format.clone();
+        let digest = hash(&state.image);
+        if let Some(format) = &candidate {
+            state.formats.insert(digest, format.clone());
+        }
+        candidate
     }
 
     fn source_image(&self) -> Result<Vec<u8>> {
@@ -661,8 +815,9 @@ impl Host for Fake {
         if let Some(daemon) = &self.daemon {
             return daemon.api_ready(_deadline);
         }
-        fs::read(self.path(self.layout.binary))
-            .is_ok_and(|bytes| bytes != self.state.borrow().fail_health)
+        let state = self.state.borrow();
+        !state.unopenable
+            && fs::read(self.path(self.layout.binary)).is_ok_and(|bytes| bytes != state.fail_health)
     }
 
     fn pause(&self) {
@@ -705,8 +860,84 @@ impl Host for Fake {
     }
 }
 
+fn partial_record(name: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "dsAttrTypeStandard:RecordName": [name],
+        "dsAttrTypeStandard:GeneratedUID": ["6F1F7AE2-0E5B-4C38-9C55-7C1C5B6D2A11"],
+        "dsAttrTypeNative:recordtype": ["dsRecTypeStandard:Users"],
+    }))
+    .unwrap()
+}
+
 #[cfg(test)]
 const PLATFORMS: [Platform; 2] = [Platform::Linux, Platform::MacOs];
+
+/// Installs 1.0.0 with a service definition that differs from the current
+/// template, so each definition identifies exactly one release.
+#[cfg(test)]
+fn install_previous_release(platform: Platform) -> Fake {
+    let host = Fake::new(platform);
+    {
+        let installer = host.installer();
+        installer.install("1.0.0").unwrap();
+        let mut previous = installer.load().unwrap().unwrap();
+        let release = previous.release.as_mut().unwrap();
+        let old_digest = release.definition_sha256.clone();
+        let old_path = installer.asset(&old_digest);
+        let mut definition = host.read(host.layout.definition, DOCUMENT_LIMIT).unwrap();
+        definition.extend_from_slice(match platform {
+            Platform::Linux => b"# previous service definition\n",
+            Platform::MacOs => b"<!-- previous service definition -->\n",
+        });
+        let digest = hash(&definition);
+        release.definition_sha256 = digest.clone();
+        previous.blobs.retain(|entry| entry != &old_digest);
+        previous.blobs.push(digest.clone());
+        host.remove_file(&old_path).unwrap();
+        host.file(&installer.asset(&digest), &definition, 0o600, 0, 0);
+        host.file(host.layout.definition, &definition, 0o644, 0, 0);
+        installer.save(&previous).unwrap();
+    }
+    host
+}
+
+/// The executable and definition digests boot would start, if any.
+#[cfg(test)]
+fn boot_release(host: &Fake) -> Option<(String, String)> {
+    let layout = host.layout;
+    host.entry(layout.definition).unwrap()?;
+    let binary = match host.entry(layout.binary).unwrap() {
+        Some(_) => hash(&host.read(layout.binary, MAX_BINARY).unwrap()),
+        None => "missing executable".into(),
+    };
+    let definition = hash(&host.read(layout.definition, DOCUMENT_LIMIT).unwrap());
+    Some((binary, definition))
+}
+
+#[cfg(test)]
+fn new_release(host: &Fake) -> (String, String) {
+    (hash(NEW), hash(host.layout.definition().as_bytes()))
+}
+
+/// Invariant II: boot starts nothing, or one listed release whose state
+/// format can open the state on disk.
+#[cfg(test)]
+fn assert_boot_consistent(host: &Fake, releases: &[(String, String)], context: &str) {
+    let Some(release) = boot_release(host) else {
+        return;
+    };
+    assert!(
+        releases.contains(&release),
+        "{context}: boot would pair a service definition with another release's executable"
+    );
+    let format = host.state.borrow().formats.get(&release.0).cloned();
+    if let (Some(format), Some(stored)) = (format, host.stored_schema()) {
+        assert!(
+            stored <= format.schema,
+            "{context}: boot would start a release that cannot open its state"
+        );
+    }
+}
 
 #[test]
 fn fresh_install() {
@@ -865,6 +1096,7 @@ fn interrupted_install_retry() {
         expected.installer().install("1.0.0").unwrap();
         let steps = expected.state.borrow().mutations;
         let snapshot = expected.snapshot();
+        let releases = [boot_release(&expected).unwrap()];
         for step in 1..=steps {
             let host = Fake::new(platform);
             host.state.borrow_mut().fail_after = Some(step);
@@ -872,6 +1104,7 @@ fn interrupted_install_retry() {
                 host.installer().install("1.0.0").is_err(),
                 "{platform:?} step {step}"
             );
+            assert_boot_consistent(&host, &releases, &format!("{platform:?} step {step}"));
             host.installer()
                 .install("1.0.0")
                 .unwrap_or_else(|error| panic!("{platform:?} step {step}: {error}"));
@@ -887,27 +1120,9 @@ fn interrupted_install_retry() {
 #[test]
 fn upgrade_rolls_back_on_failed_health_check() {
     for platform in PLATFORMS {
-        let host = Fake::new(platform);
+        // An earlier installer's service template differs from this one.
+        let host = install_previous_release(platform);
         let installer = host.installer();
-        installer.install("1.0.0").unwrap();
-        // Simulate an earlier installer whose service template differs.
-        let mut previous = installer.load().unwrap().unwrap();
-        let release = previous.release.as_mut().unwrap();
-        let old_digest = release.definition_sha256.clone();
-        let old_path = installer.asset(&old_digest);
-        let mut definition = host.read(host.layout.definition, DOCUMENT_LIMIT).unwrap();
-        definition.extend_from_slice(match platform {
-            Platform::Linux => b"# previous service definition\n",
-            Platform::MacOs => b"<!-- previous service definition -->\n",
-        });
-        let digest = hash(&definition);
-        release.definition_sha256 = digest.clone();
-        previous.blobs.retain(|entry| entry != &old_digest);
-        previous.blobs.push(digest.clone());
-        host.remove_file(&old_path).unwrap();
-        host.file(&installer.asset(&digest), &definition, 0o600, 0, 0);
-        host.file(host.layout.definition, &definition, 0o644, 0, 0);
-        installer.save(&previous).unwrap();
         let snapshot = host.snapshot();
         host.state.borrow_mut().image = NEW.into();
         host.state.borrow_mut().fail_health = NEW.into();
@@ -1110,36 +1325,39 @@ fn service_definitions_lint_when_available() {
 
 #[test]
 fn interrupted_upgrade_and_purge_retry() {
+    #[derive(Clone, Copy, Debug)]
+    enum Run {
+        Upgrade,
+        Uninstall,
+        Purge,
+    }
     for platform in PLATFORMS {
-        for purge in [false, true] {
-            let expected = Fake::new(platform);
-            expected.installer().install("1.0.0").unwrap();
-            let start = expected.state.borrow().mutations;
+        for mode in [Run::Upgrade, Run::Uninstall, Run::Purge] {
             let run = |host: &Fake| -> Result<()> {
-                if purge {
-                    host.installer().uninstall(Removal::DeleteAllState)
-                } else {
-                    host.state.borrow_mut().image = NEW.into();
-                    host.installer().install("1.1.0").map(|_| ())
+                match mode {
+                    Run::Upgrade => {
+                        host.state.borrow_mut().image = NEW.into();
+                        host.installer().install("1.1.0").map(|_| ())
+                    }
+                    Run::Uninstall => host.installer().uninstall(Removal::KeepState),
+                    Run::Purge => host.installer().uninstall(Removal::DeleteAllState),
                 }
             };
+            let expected = install_previous_release(platform);
+            let releases = [boot_release(&expected).unwrap(), new_release(&expected)];
+            let start = expected.state.borrow().mutations;
             run(&expected).unwrap();
             let steps = expected.state.borrow().mutations - start;
             let snapshot = expected.snapshot();
             for step in 1..=steps {
-                let host = Fake::new(platform);
-                host.installer().install("1.0.0").unwrap();
+                let context = format!("{platform:?} {mode:?} step {step}");
+                let host = install_previous_release(platform);
                 let next = host.state.borrow().mutations + step;
                 host.state.borrow_mut().fail_after = Some(next);
-                assert!(run(&host).is_err());
-                run(&host).unwrap_or_else(|error| {
-                    panic!("{platform:?} purge={purge} step {step}: {error}")
-                });
-                let actual = host.snapshot();
-                assert!(
-                    actual == snapshot,
-                    "{platform:?} purge={purge} step {step} did not converge"
-                );
+                assert!(run(&host).is_err(), "{context}");
+                assert_boot_consistent(&host, &releases, &context);
+                run(&host).unwrap_or_else(|error| panic!("{context}: {error}"));
+                assert!(host.snapshot() == snapshot, "{context} did not converge");
             }
         }
     }
@@ -1244,22 +1462,30 @@ fn incomplete_macos_identity_can_be_repaired_or_purged() {
 
 #[test]
 fn state_format_gate_refuses_before_stopping_and_allows_explicit_override() {
+    let changes = [
+        None,
+        Some(format(2)),
+        Some(StateFormat {
+            raft: 6,
+            ..format(1)
+        }),
+        Some(StateFormat {
+            snapshot: "CNVSNP04".into(),
+            ..format(1)
+        }),
+    ];
     for platform in PLATFORMS {
-        for format in [None, Some(2)] {
+        for candidate in changes.clone() {
             let host = Fake::new(platform);
             let installer = host.installer();
             installer.install("1.0.0").unwrap();
             let snapshot = host.snapshot();
             let mutations = host.state.borrow().mutations;
-            {
-                let mut state = host.state.borrow_mut();
-                state.candidate_format = format;
-                state.image = NEW.into();
-            }
-            assert!(matches!(
-                installer.install("1.1.0"),
-                Err(Error::StateFormatChange)
-            ));
+            host.offer(NEW, candidate.clone());
+            assert!(
+                matches!(installer.install("1.1.0"), Err(Error::StateFormatChange)),
+                "{candidate:?}"
+            );
             assert!(host.snapshot() == snapshot);
             assert_eq!(host.state.borrow().mutations, mutations);
             assert!(host.state.borrow().running);
@@ -1275,6 +1501,8 @@ fn state_format_gate_refuses_before_stopping_and_allows_explicit_override() {
                     .change,
                 InstallChange::Upgraded
             );
+            // A successful upgrade discards its state backup.
+            assert!(host.entry(&installer.backup_root()).unwrap().is_none());
         }
     }
 }
@@ -1308,14 +1536,14 @@ fn rejects_invalid_release_downgrade_and_version_conflict_without_mutation() {
 fn interrupted_rollback_retries_to_the_previous_release() {
     for platform in PLATFORMS {
         let setup = || {
-            let host = Fake::new(platform);
-            host.installer().install("1.0.0").unwrap();
+            let host = install_previous_release(platform);
             host.state.borrow_mut().image = NEW.into();
             host.state.borrow_mut().fail_health = NEW.into();
             host
         };
         let baseline = setup();
         let old = baseline.snapshot();
+        let releases = [boot_release(&baseline).unwrap(), new_release(&baseline)];
         let start = baseline.state.borrow().mutations;
         assert!(matches!(
             baseline.installer().install("1.1.0"),
@@ -1323,20 +1551,237 @@ fn interrupted_rollback_retries_to_the_previous_release() {
         ));
         let steps = baseline.state.borrow().mutations - start;
         for step in 1..=steps {
+            let context = format!("{platform:?}, effect {step}");
             let host = setup();
             host.state.borrow_mut().fail_after = Some(start + step);
             assert!(
                 matches!(host.installer().install("1.1.0"), Err(Error::Io(_))),
-                "{platform:?}, effect {step}"
+                "{context}"
             );
+            assert_boot_consistent(&host, &releases, &context);
             assert!(
                 matches!(host.installer().install("1.1.0"), Err(Error::RolledBack)),
-                "{platform:?}, effect {step}"
+                "{context}"
             );
             assert!(
                 host.snapshot() == old && host.state.borrow().running,
-                "{platform:?}, effect {step}"
+                "{context}"
             );
+        }
+    }
+}
+
+#[test]
+fn interrupted_migrating_upgrade_converges_and_rolls_back_with_its_state() {
+    let allow = InstallOptions {
+        allow_state_format_change: true,
+    };
+    for platform in PLATFORMS {
+        for healthy in [true, false] {
+            let setup = || {
+                let host = install_previous_release(platform);
+                host.offer(NEW, Some(format(2)));
+                if !healthy {
+                    host.state.borrow_mut().fail_health = NEW.into();
+                }
+                host
+            };
+            let run = |host: &Fake| host.installer().install_with_options("1.1.0", allow);
+            let baseline = setup();
+            let old = baseline.snapshot();
+            let releases = [boot_release(&baseline).unwrap(), new_release(&baseline)];
+            let start = baseline.state.borrow().mutations;
+            let result = run(&baseline);
+            if healthy {
+                assert_eq!(result.unwrap().change, InstallChange::Upgraded);
+                assert_eq!(baseline.stored_schema(), Some(2));
+            } else {
+                assert!(matches!(result, Err(Error::RolledBack)));
+                assert!(baseline.snapshot() == old);
+                assert_eq!(baseline.stored_schema(), Some(1));
+            }
+            let expected = baseline.snapshot();
+            let steps = baseline.state.borrow().mutations - start;
+            for step in 1..=steps {
+                let context = format!("{platform:?} healthy={healthy} step {step}");
+                let host = setup();
+                host.state.borrow_mut().fail_after = Some(start + step);
+                assert!(run(&host).is_err(), "{context}");
+                assert_boot_consistent(&host, &releases, &context);
+                let retry = run(&host);
+                if healthy {
+                    retry.unwrap_or_else(|error| panic!("{context}: {error}"));
+                } else {
+                    assert!(matches!(retry, Err(Error::RolledBack)), "{context}");
+                }
+                assert!(host.state.borrow().running, "{context}");
+                assert!(host.snapshot() == expected, "{context} did not converge");
+            }
+        }
+    }
+}
+
+#[test]
+fn rollback_restores_state_saved_before_a_migrating_upgrade() {
+    let allow = InstallOptions {
+        allow_state_format_change: true,
+    };
+    for platform in PLATFORMS {
+        let host = Fake::new(platform);
+        let installer = host.installer();
+        installer.install("1.0.0").unwrap();
+        let before = host.snapshot();
+        host.offer(NEW, Some(format(2)));
+        host.state.borrow_mut().fail_health = NEW.into();
+        assert!(matches!(
+            installer.install_with_options("1.1.0", allow),
+            Err(Error::RolledBack)
+        ));
+        // The new release migrated the store before failing its health
+        // check. The previous release starts only on the restored copy.
+        assert_eq!(host.stored_schema(), Some(1));
+        assert!(host.snapshot() == before);
+        assert!(host.state.borrow().running && !host.state.borrow().unopenable);
+
+        // Interrupted after the new release may have migrated the state,
+        // ordinary uninstall refuses to discard the backup.
+        host.state.borrow_mut().fail_health.clear();
+        let start = host.state.borrow().mutations;
+        for step in 1.. {
+            let probe = Fake::new(platform);
+            probe.installer().install("1.0.0").unwrap();
+            probe.offer(NEW, Some(format(2)));
+            let base = probe.state.borrow().mutations;
+            probe.state.borrow_mut().fail_after = Some(base + step);
+            assert!(probe
+                .installer()
+                .install_with_options("1.1.0", allow)
+                .is_err());
+            assert!(probe.state.borrow().fail_after.is_none(), "no Start phase");
+            let journal = probe.installer().load().unwrap().unwrap();
+            if !matches!(
+                journal.operation,
+                Some(Operation::Install {
+                    phase: Phase::Start,
+                    state_backup: StateBackup::Saved,
+                    ..
+                })
+            ) {
+                continue;
+            }
+            assert!(matches!(
+                probe.installer().uninstall(Removal::KeepState),
+                Err(Error::Invalid(_))
+            ));
+            assert!(probe
+                .entry(&probe.installer().saved_state())
+                .unwrap()
+                .is_some());
+            probe
+                .installer()
+                .install_with_options("1.1.0", allow)
+                .unwrap();
+            probe.installer().uninstall(Removal::KeepState).unwrap();
+            assert_eq!(probe.stored_schema(), Some(2));
+            break;
+        }
+        assert_eq!(host.state.borrow().mutations, start);
+    }
+}
+
+#[test]
+fn interrupted_rollback_keeps_writes_made_after_the_restore() {
+    let allow = InstallOptions {
+        allow_state_format_change: true,
+    };
+    for platform in PLATFORMS {
+        let mut found = false;
+        for step in 1.. {
+            let host = Fake::new(platform);
+            host.installer().install("1.0.0").unwrap();
+            host.offer(NEW, Some(format(2)));
+            host.state.borrow_mut().fail_health = NEW.into();
+            let start = host.state.borrow().mutations;
+            host.state.borrow_mut().fail_after = Some(start + step);
+            let _ = host.installer().install_with_options("1.1.0", allow);
+            if host.state.borrow().fail_after.is_some() {
+                // The run completed before reaching this step.
+                break;
+            }
+            let restored = matches!(
+                host.installer().load().unwrap().unwrap().operation,
+                Some(Operation::Install {
+                    phase: Phase::Restore,
+                    state_backup: StateBackup::Restored,
+                    ..
+                })
+            );
+            if !restored || boot_release(&host).is_none() {
+                continue;
+            }
+            // Power returns and boot starts the previous release on the
+            // restored state, which accepts a write before install reruns.
+            let written = format!("{}/written-after-boot", host.layout.state);
+            host.file(&written, b"acknowledged", 0o600, host.uid(), host.gid());
+            assert!(matches!(
+                host.installer().install_with_options("1.1.0", allow),
+                Err(Error::RolledBack)
+            ));
+            assert_eq!(host.read(&written, 16).unwrap(), b"acknowledged");
+            found = true;
+        }
+        assert!(found, "{platform:?}: no interruption after the restore");
+    }
+}
+
+#[test]
+fn interrupted_useradd_between_passwd_and_shadow_is_repaired() {
+    for purge in [false, true] {
+        let host = Fake::new(Platform::Linux);
+        let installer = host.installer();
+        host.state.borrow_mut().interrupt_useradd = true;
+        assert!(matches!(installer.install("1.0.0"), Err(Error::Io(_))));
+        assert!(host.state.borrow().account && host.state.borrow().shadow_missing);
+        if purge {
+            installer.uninstall(Removal::DeleteAllState).unwrap();
+            assert!(!host.state.borrow().account && !host.state.borrow().group);
+        } else {
+            installer.install("1.0.0").unwrap();
+            assert!(host.state.borrow().running);
+            assert!(!host.state.borrow().shadow_missing);
+        }
+        assert!(host
+            .state
+            .borrow()
+            .commands
+            .iter()
+            .any(|command| command == &["/usr/sbin/userdel", host.layout.account]));
+    }
+}
+
+#[test]
+fn interrupted_directory_import_is_recognised_only_with_its_journal() {
+    for group in [true, false] {
+        for journaled in [true, false] {
+            let host = Fake::new(Platform::MacOs);
+            let installer = host.installer();
+            host.state.borrow_mut().interrupt_import = Some(group);
+            assert!(matches!(installer.install("1.0.0"), Err(Error::Io(_))));
+            assert!(host.state.borrow().partial_group == group);
+            assert!(host.state.borrow().partial_user == !group);
+            if !journaled {
+                let file = if group {
+                    "group.import"
+                } else {
+                    "account.import"
+                };
+                host.remove_file(&installer.asset(file)).unwrap();
+                assert!(matches!(installer.install("1.0.0"), Err(Error::Foreign(_))));
+                continue;
+            }
+            installer.install("1.0.0").unwrap();
+            let state = host.state.borrow();
+            assert!(state.running && !state.partial_group && !state.partial_user);
         }
     }
 }

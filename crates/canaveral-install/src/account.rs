@@ -1,6 +1,11 @@
+//! Service account provisioning. Every creation step either succeeds as a
+//! whole or leaves a record this module recognises as its own partial result
+//! (invariant III): `useradd` commits the passwd line before the shadow line,
+//! and `dsimport` can stop after creating a record but before its attributes.
+
 use crate::{
     host::{command, output_text},
-    Error, Host, Layout, Platform, Result,
+    Error, Host, Kind, Layout, Platform, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -160,6 +165,80 @@ fn mac_record(host: &impl Host, path: &str) -> Result<Option<Record>> {
         .map_err(|_| Error::Invalid("unexpected Directory Services plist"))
 }
 
+/// Directory Services metadata that `dsimport` and the local node add to
+/// every record. It carries no identity or authority.
+const RECORD_METADATA: [&str; 5] = [
+    "recordtype",
+    "RecordType",
+    "accountPolicyData",
+    "AppleMetaNodeLocation",
+    "AppleMetaRecordName",
+];
+
+fn import_path(layout: Layout, group: bool) -> String {
+    let file = if group {
+        "group.import"
+    } else {
+        "account.import"
+    };
+    format!("{}/{file}", layout.assets)
+}
+
+/// An interrupted `dsimport` can leave a record whose generated UID is not
+/// yet ours. It is recognised as our partial result only while our journaled
+/// import document is present in the root-only asset directory and every
+/// attribute the record has is one the document assigns, with its value.
+fn partial_import(
+    host: &impl Host,
+    layout: Layout,
+    account: &Account,
+    record: &Record,
+    group: bool,
+) -> Result<bool> {
+    let path = import_path(layout, group);
+    let document = import_document(layout, account, group);
+    let journaled = host.entry(&path)?.is_some_and(|entry| {
+        entry.kind == Kind::File && entry.uid == 0 && entry.gid == 0 && entry.mode == 0o600
+    }) && host.read(&path, document.len() + 1)? == document.as_bytes();
+    if !journaled {
+        return Ok(false);
+    }
+    let name = if group {
+        account.group()
+    } else {
+        layout.account.to_owned()
+    };
+    let planned = planned_attributes(account, group);
+    Ok(record.exact("RecordName", &name)
+        && record.0.keys().all(|key| {
+            let attribute = key.rsplit(':').next().unwrap_or(key);
+            match attribute {
+                "RecordName" => true,
+                "GeneratedUID" => matches!(record.values(attribute), Some([_])),
+                _ if RECORD_METADATA.contains(&attribute) => true,
+                _ => planned
+                    .iter()
+                    .any(|(key, value)| *key == attribute && record.exact(key, value)),
+            }
+        }))
+}
+
+fn planned_attributes(account: &Account, group: bool) -> Vec<(&'static str, String)> {
+    let gid = account.gid.to_string();
+    if group {
+        return vec![("PrimaryGroupID", gid), ("Password", "*".into())];
+    }
+    vec![
+        ("UniqueID", account.uid.to_string()),
+        ("PrimaryGroupID", gid),
+        ("RealName", account.comment()),
+        ("NFSHomeDirectory", HOME.into()),
+        ("UserShell", MAC_SHELL.into()),
+        ("Password", "*".into()),
+        ("IsHidden", "1".into()),
+    ]
+}
+
 fn identity_matches(record: &Record, name: &str, marker: &str) -> bool {
     record.exact("RecordName", name)
         && matches!(record.values("GeneratedUID"), Some([value]) if value.as_str()
@@ -189,7 +268,11 @@ fn group_status(host: &impl Host, layout: Layout, expected: &Account) -> Result<
         Platform::MacOs => {
             if let Some(record) = mac_record(host, &format!("/Groups/{name}"))? {
                 if !identity_matches(&record, &name, &expected.group_marker()) {
-                    return Err(foreign(layout));
+                    return if partial_import(host, layout, expected, &record, true)? {
+                        Ok(Some(false))
+                    } else {
+                        Err(foreign(layout))
+                    };
                 }
                 Ok(Some(
                     record.exact("PrimaryGroupID", &gid)
@@ -234,7 +317,12 @@ fn user_status(host: &impl Host, layout: Layout, expected: &Account) -> Result<O
             {
                 return Err(foreign(layout));
             }
-            let shadow = getent(host, "shadow", layout.account)?.ok_or_else(|| foreign(layout))?;
+            // useradd commits passwd before shadow. The canonical passwd line
+            // carries this installation's marker, so a missing shadow line is
+            // our own interrupted creation, repaired by recreating the user.
+            let Some(shadow) = getent(host, "shadow", layout.account)? else {
+                return Ok(Some(false));
+            };
             if !matches!(shadow.split(':').nth(1), Some("!" | "!!" | "*")) {
                 return Err(foreign(layout));
             }
@@ -250,20 +338,14 @@ fn user_status(host: &impl Host, layout: Layout, expected: &Account) -> Result<O
                 };
             };
             if !identity_matches(&record, layout.account, &expected.marker) {
-                return Err(foreign(layout));
+                return if partial_import(host, layout, expected, &record, false)? {
+                    Ok(Some(false))
+                } else {
+                    Err(foreign(layout))
+                };
             }
-            let comment = expected.comment();
-            let fields = [
-                ("UniqueID", uid.as_str()),
-                ("PrimaryGroupID", gid.as_str()),
-                ("RealName", comment.as_str()),
-                ("NFSHomeDirectory", HOME),
-                ("UserShell", MAC_SHELL),
-                ("Password", "*"),
-                ("IsHidden", "1"),
-            ];
-            if fields
-                .into_iter()
+            if planned_attributes(expected, false)
+                .iter()
                 .any(|(key, value)| !record.exact(key, value))
                 || !(record.empty("AuthenticationAuthority")
                     || record.exact("AuthenticationAuthority", ";DisabledUser;"))
@@ -377,12 +459,9 @@ pub(crate) fn create(host: &impl Host, layout: Layout, account: &Account) -> Res
 }
 
 fn import(host: &impl Host, layout: Layout, account: &Account, group: bool) -> Result<()> {
-    let file = if group {
-        "group.import"
-    } else {
-        "account.import"
-    };
-    let path = format!("{}/{file}", layout.assets);
+    // The document is journaled before dsimport runs, so a retry can
+    // recognise a record the import created but did not finish.
+    let path = import_path(layout, group);
     host.atomic_write(
         &path,
         import_document(layout, account, group).as_bytes(),

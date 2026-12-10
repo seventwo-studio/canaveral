@@ -1,4 +1,4 @@
-use crate::{Error, Layout, Result};
+use crate::{Error, Layout, Result, StateFormat};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -37,7 +37,9 @@ impl Output {
 
 /// All effects, including the operator prompt, run through this boundary.
 /// Paths are absolute within the host's root. Mutators must be durable before
-/// returning and must not follow symlinks in managed paths.
+/// returning. A native host resolves every path from a pinned root descriptor,
+/// one verified directory descriptor at a time, without following symlinks
+/// (invariant I in the crate documentation).
 pub trait Host {
     type Lock;
 
@@ -51,7 +53,12 @@ pub trait Host {
     fn create_directory(&self, path: &str) -> Result<()>;
     fn set_directory(&self, path: &str, mode: u32, owner: (u32, u32)) -> Result<()>;
     fn remove_file(&self, path: &str) -> Result<()>;
+    /// A recursive removal is one descriptor-relative walk that never follows
+    /// symlinks and refuses to cross into another mount.
     fn remove_directory(&self, path: &str, recursive: bool) -> Result<()>;
+    /// Copies a directory tree with the same walk as recursive removal,
+    /// preserving owners and modes. The destination must not exist.
+    fn copy_tree(&self, source: &str, destination: &str) -> Result<()>;
     fn children(&self, path: &str) -> Result<Vec<String>>;
     fn run(&self, program: &str, args: &[&str]) -> Result<Output>;
     fn run_with_timeout(&self, program: &str, args: &[&str], _timeout: Duration) -> Result<Output> {
@@ -65,7 +72,11 @@ pub trait Host {
         timeout: Duration,
     ) -> Result<Output>;
     fn plist_json(&self, bytes: &[u8]) -> Result<Vec<u8>>;
-    fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<u32>;
+    /// `None` returns the candidate's compiled-in formats without executing
+    /// anything. `Some` probes the installed binary as the service account.
+    fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<StateFormat>;
+    /// The running executable, read once from a descriptor verified to be the
+    /// running image.
     fn source_image(&self) -> Result<Vec<u8>>;
     fn new_marker(&self) -> String;
     fn api_ready(&self, deadline: Instant) -> bool;
@@ -74,8 +85,11 @@ pub trait Host {
     fn setup_file(&self, layout: Layout, owner: (u32, u32)) -> Result<bool>;
 }
 
+/// Every atomic write stages its bytes under this name in the target's directory.
+pub(crate) const SCRATCH: &str = ".canaveral-core-write";
+
 pub(crate) fn scratch_path(parent: &str) -> String {
-    format!("{parent}/.canaveral-core-write")
+    format!("{parent}/{SCRATCH}")
 }
 
 pub(crate) fn parent(path: &str) -> &str {

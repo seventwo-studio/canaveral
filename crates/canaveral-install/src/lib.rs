@@ -1,6 +1,23 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Install the running Canaveral binary as a single-node system service.
+//!
+//! The installer runs as root and upholds three invariants. The crate README
+//! states them with the interruption table that the fixture tests exercise.
+//!
+//! I. Root never resolves a path that a less privileged party can influence.
+//!    Every filesystem action is descriptor-relative from a verified, pinned
+//!    directory descriptor, does not follow symlinks and verifies ownership,
+//!    mode and ACLs on the descriptor. Nothing is reopened by name after it
+//!    was checked. `host::native` implements this boundary.
+//! II. At every instant, what boot would start is one consistent release.
+//!    The service definition is the boot switch. It is removed durably
+//!    before the executable changes and written last, and a migrating
+//!    upgrade's state backup is restored before the previous definition
+//!    returns.
+//! III. Every interruption point leaves a state from which a retry
+//!    converges. The journal records each phase before its effects, and
+//!    every step either is idempotent or recognises its own partial result.
 
 mod account;
 #[cfg(any(unix, test))]
@@ -9,12 +26,14 @@ mod host;
 mod layout;
 mod ledger;
 mod service;
+mod state_format;
 
 #[cfg(unix)]
 pub use host::NativeHost;
 pub use host::{Entry, Host, Kind, Output};
 pub use layout::{Layout, Platform, SETUP_FILE};
 pub use semver::Version;
+pub use state_format::StateFormat;
 
 use account::Account;
 use host::{parent, MAX_BINARY, ROOT};
@@ -22,7 +41,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt, io, path::PathBuf};
 
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
+const STATE_BACKUP: &str = "state-backup";
 const DOCUMENT_LIMIT: usize = 64 * 1024;
 const CONFIG: &[u8] = b"{}\n";
 
@@ -101,8 +121,7 @@ struct Release {
     version: String,
     binary_sha256: String,
     definition_sha256: String,
-    #[serde(default)]
-    state_format: Option<u32>,
+    state_format: Option<StateFormat>,
 }
 
 impl Release {
@@ -167,11 +186,27 @@ enum Operation {
     Install {
         target: Release,
         phase: Phase,
+        #[serde(default)]
+        state_backup: StateBackup,
     },
     Remove {
         purge: bool,
         interrupted_target: Option<Release>,
     },
+}
+
+/// A migrating upgrade copies the stopped state before the new release can
+/// change it. Rollback restores the copy before the previous release starts.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum StateBackup {
+    #[default]
+    NotNeeded,
+    Required,
+    Saved,
+    /// The copy is back in place. A retry must not restore it again, since
+    /// the previous release may have accepted writes after a reboot.
+    Restored,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -184,27 +219,34 @@ enum Phase {
 }
 
 /// Install, repair or upgrade the current executable as the platform service.
-/// Use the daemon package's release version here.
-pub fn install_current(version: &str) -> Result<InstallReport> {
-    install_current_with_options(version, InstallOptions::default())
+/// Use the daemon package's release version and the state formats compiled
+/// into the same build. The installer never executes the candidate image.
+pub fn install_current(version: &str, state_format: StateFormat) -> Result<InstallReport> {
+    install_current_with_options(version, state_format, InstallOptions::default())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InstallOptions {
-    /// Allow a new release to change the database format without a state backup.
+    /// Allow a new release to change the state format. The installer copies
+    /// the stopped state first and restores it if the upgrade rolls back.
     pub allow_state_format_change: bool,
 }
 
 pub fn install_current_with_options(
     version: &str,
+    state_format: StateFormat,
     options: InstallOptions,
 ) -> Result<InstallReport> {
     let platform = Platform::native()?;
     #[cfg(unix)]
-    return Installer::new(&NativeHost::new()?, platform).install_with_options(version, options);
+    return Installer::new(
+        &NativeHost::new()?.with_state_format(state_format),
+        platform,
+    )
+    .install_with_options(version, options);
     #[cfg(not(unix))]
     {
-        let _ = (platform, version, options);
+        let _ = (platform, version, state_format, options);
         Err(Error::Unsupported)
     }
 }
@@ -248,6 +290,11 @@ impl<'a, H: Host> Installer<'a, H> {
             .map_err(|_| Error::Invalid("expected a semantic release version"))?;
         let _lock = self.lock(true)?;
         self.recover_scratch()?;
+        // Read the verified source image once. Every later use is these bytes.
+        let image = self.host.source_image()?;
+        if image.is_empty() || image.len() > MAX_BINARY {
+            return Err(Error::Invalid("invalid running daemon image size"));
+        }
         let manifest = match self.load()? {
             Some(mut manifest) => {
                 self.finish_cleanup(&mut manifest)?;
@@ -260,7 +307,7 @@ impl<'a, H: Host> Installer<'a, H> {
                             .is_some_and(|release| release.version == version.to_string())
                         {
                             if let Some(release) = manifest.release.as_ref() {
-                                if hash(&self.host.source_image()?) != release.binary_sha256 {
+                                if hash(&image) != release.binary_sha256 {
                                     return Err(Error::VersionConflict);
                                 }
                             }
@@ -273,7 +320,7 @@ impl<'a, H: Host> Installer<'a, H> {
                     }) => {
                         self.resume_remove(&mut manifest, purge, interrupted_target.as_ref())?;
                         if purge {
-                            return self.install_unlocked(version, None, options);
+                            return self.install_unlocked(version, &image, None, options);
                         }
                     }
                     None => {}
@@ -282,12 +329,13 @@ impl<'a, H: Host> Installer<'a, H> {
             }
             None => None,
         };
-        self.install_unlocked(version, manifest, options)
+        self.install_unlocked(version, &image, manifest, options)
     }
 
     fn install_unlocked(
         &self,
         version: Version,
+        binary: &[u8],
         manifest: Option<Manifest>,
         options: InstallOptions,
     ) -> Result<InstallReport> {
@@ -297,17 +345,14 @@ impl<'a, H: Host> Installer<'a, H> {
         } else {
             self.check_unclaimed()?;
         }
-        let binary = self.host.source_image()?;
-        if binary.is_empty() || binary.len() > MAX_BINARY {
-            return Err(Error::Invalid("invalid running daemon image size"));
-        }
         let definition = self.layout.definition();
         let target = Release {
             version: version.to_string(),
-            binary_sha256: hash(&binary),
+            binary_sha256: hash(binary),
             definition_sha256: hash(definition.as_bytes()),
             state_format: self.host.state_format(None),
         };
+        let mut state_backup = StateBackup::NotNeeded;
         if let Some((data, current)) = manifest
             .as_ref()
             .and_then(|data| data.release.as_ref().map(|release| (data, release)))
@@ -319,10 +364,8 @@ impl<'a, H: Host> Installer<'a, H> {
                 }
                 _ => {}
             }
-            if version.cmp_precedence(&current.version()?).is_gt()
-                && !options.allow_state_format_change
-            {
-                let previous_format = current.state_format.or_else(|| {
+            if version.cmp_precedence(&current.version()?).is_gt() {
+                let previous_format = current.state_format.clone().or_else(|| {
                     if active && data.account.uid != 0 && data.account.gid != 0 {
                         self.host
                             .state_format(Some((self.layout.binary, data.account.owner())))
@@ -330,8 +373,14 @@ impl<'a, H: Host> Installer<'a, H> {
                         None
                     }
                 });
+                // The schema, Raft log and snapshot formats are compared together.
                 if previous_format.is_none() || previous_format != target.state_format {
-                    return Err(Error::StateFormatChange);
+                    if !options.allow_state_format_change {
+                        return Err(Error::StateFormatChange);
+                    }
+                    if active {
+                        state_backup = StateBackup::Required;
+                    }
                 }
             }
             if active
@@ -391,7 +440,7 @@ impl<'a, H: Host> Installer<'a, H> {
             }
         }
         self.save(&manifest)?;
-        self.stage(&target.binary_sha256, &binary)?;
+        self.stage(&target.binary_sha256, binary)?;
         self.stage(&target.definition_sha256, definition.as_bytes())?;
         if let Some(previous) = manifest.release.as_ref().filter(|_| manifest.active) {
             self.ensure_backup(&previous.binary_sha256, self.layout.binary)?;
@@ -400,6 +449,7 @@ impl<'a, H: Host> Installer<'a, H> {
         manifest.operation = Some(Operation::Install {
             target,
             phase: Phase::Prepare,
+            state_backup,
         });
         self.save(&manifest)?;
         let change = self.resume_install(&mut manifest)?;
@@ -428,7 +478,24 @@ impl<'a, H: Host> Installer<'a, H> {
                 }
                 None
             }
-            Some(Operation::Install { target, .. }) => Some(target),
+            Some(Operation::Install {
+                target,
+                phase,
+                state_backup,
+            }) => {
+                // State may already be migrated. Only a completed rollback or
+                // upgrade knows which release can open it, so keep the backup
+                // and its journal until a rerun of install decides.
+                if removal == Removal::KeepState
+                    && state_backup == StateBackup::Saved
+                    && !matches!(phase, Phase::Prepare)
+                {
+                    return Err(Error::Invalid(
+                        "rerun install to finish or roll back the interrupted state-format upgrade before uninstalling",
+                    ));
+                }
+                Some(target)
+            }
             None => None,
         };
         self.check(
@@ -500,7 +567,12 @@ impl<'a, H: Host> Installer<'a, H> {
     }
 
     fn resume_install(&self, manifest: &mut Manifest) -> Result<InstallChange> {
-        let Some(Operation::Install { target, phase }) = manifest.operation.clone() else {
+        let Some(Operation::Install {
+            target,
+            phase,
+            mut state_backup,
+        }) = manifest.operation.clone()
+        else {
             return Err(Error::Invalid("missing install journal operation"));
         };
         let current = manifest.release.clone().filter(|_| manifest.active);
@@ -510,8 +582,15 @@ impl<'a, H: Host> Installer<'a, H> {
             if must_stop {
                 service::stop(self.host, self.layout)?;
             }
+            if state_backup == StateBackup::Required {
+                // The service is stopped, so the copy is quiescent. A partial
+                // copy from an interrupted attempt is discarded first.
+                self.save_state()?;
+                state_backup = StateBackup::Saved;
+                self.set_phase(manifest, &target, Phase::Prepare, state_backup)?;
+            }
             self.prepare(manifest, &target)?;
-            self.set_phase(manifest, target.clone(), Phase::Start)?;
+            self.set_phase(manifest, &target, Phase::Start, state_backup)?;
         }
         if matches!(phase, Phase::Prepare | Phase::Start) {
             let result = service::start(self.host, self.layout).and_then(|()| {
@@ -525,7 +604,7 @@ impl<'a, H: Host> Installer<'a, H> {
                     Error::Command(_) | Error::Invalid(_) | Error::Unhealthy
                 );
                 if activation_failed && current.as_ref().is_some_and(|current| current != &target) {
-                    self.set_phase(manifest, target.clone(), Phase::Restore)?;
+                    self.set_phase(manifest, &target, Phase::Restore, state_backup)?;
                 } else {
                     if activation_failed && current.is_none() {
                         manifest.operation = Some(Operation::Remove {
@@ -555,8 +634,15 @@ impl<'a, H: Host> Installer<'a, H> {
         let previous = current.ok_or(Error::Invalid("rollback has no previous release"))?;
         if !matches!(phase, Phase::RestoreStart) {
             service::stop(self.host, self.layout)?;
+            // The previous definition may return only with state it can open.
+            self.suspend_boot()?;
+            if state_backup == StateBackup::Saved {
+                self.restore_state()?;
+                state_backup = StateBackup::Restored;
+                self.set_phase(manifest, &target, Phase::Restore, state_backup)?;
+            }
             self.prepare(manifest, &previous)?;
-            self.set_phase(manifest, target, Phase::RestoreStart)?;
+            self.set_phase(manifest, &target, Phase::RestoreStart, state_backup)?;
         }
         service::start(self.host, self.layout)?;
         service::wait_healthy(self.host, self.layout, manifest.account.owner())?;
@@ -567,9 +653,53 @@ impl<'a, H: Host> Installer<'a, H> {
         Err(Error::RolledBack)
     }
 
-    fn set_phase(&self, manifest: &mut Manifest, target: Release, phase: Phase) -> Result<()> {
-        manifest.operation = Some(Operation::Install { target, phase });
+    fn set_phase(
+        &self,
+        manifest: &mut Manifest,
+        target: &Release,
+        phase: Phase,
+        state_backup: StateBackup,
+    ) -> Result<()> {
+        manifest.operation = Some(Operation::Install {
+            target: target.clone(),
+            phase,
+            state_backup,
+        });
         self.save(manifest)
+    }
+
+    /// The service definition is what boot starts. Removing it durably
+    /// suspends boot activation while the executable or state changes.
+    fn suspend_boot(&self) -> Result<()> {
+        self.host.remove_file(self.layout.definition)
+    }
+
+    fn backup_root(&self) -> String {
+        self.asset(STATE_BACKUP)
+    }
+
+    fn saved_state(&self) -> String {
+        format!("{}/state", self.backup_root())
+    }
+
+    fn save_state(&self) -> Result<()> {
+        let root = self.backup_root();
+        self.host.remove_directory(&root, true)?;
+        self.host.create_directory(&root)?;
+        if self.host.entry(self.layout.state)?.is_some() {
+            self.host
+                .copy_tree(self.layout.state, &self.saved_state())?;
+        }
+        Ok(())
+    }
+
+    fn restore_state(&self) -> Result<()> {
+        self.host.remove_directory(self.layout.state, true)?;
+        if self.host.entry(&self.saved_state())?.is_some() {
+            self.host
+                .copy_tree(&self.saved_state(), self.layout.state)?;
+        }
+        Ok(())
     }
 
     fn prepare(&self, manifest: &Manifest, release: &Release) -> Result<()> {
@@ -584,11 +714,15 @@ impl<'a, H: Host> Installer<'a, H> {
             self.ensure_dir(logs, 0o700, manifest.account.owner())?;
         }
         self.put(self.layout.config, CONFIG, 0o644)?;
-        let bytes = self.blob(&release.binary_sha256)?;
-        self.put(self.layout.binary, &bytes, 0o755)?;
-        let bytes = self.blob(&release.definition_sha256)?;
-        self.put(self.layout.definition, &bytes, 0o644)?;
-        Ok(())
+        let binary = self.blob(&release.binary_sha256)?;
+        let definition = self.blob(&release.definition_sha256)?;
+        if !self.holds(self.layout.binary, &binary)? {
+            // Boot must never pair a definition with another release's binary.
+            self.suspend_boot()?;
+            self.host.atomic_write(self.layout.binary, &binary, 0o755)?;
+        }
+        // Writing the definition last restores boot activation.
+        self.put(self.layout.definition, &definition, 0o644)
     }
 
     fn resume_remove(
@@ -820,10 +954,13 @@ impl<'a, H: Host> Installer<'a, H> {
         Ok(())
     }
 
+    fn holds(&self, path: &str, bytes: &[u8]) -> Result<bool> {
+        Ok(self.host.entry(path)?.is_some()
+            && self.host.read(path, limit(path, self.layout))? == bytes)
+    }
+
     fn put(&self, path: &str, bytes: &[u8], mode: u32) -> Result<()> {
-        if self.host.entry(path)?.is_none()
-            || self.host.read(path, limit(path, self.layout))? != bytes
-        {
+        if !self.holds(path, bytes)? {
             self.host.atomic_write(path, bytes, mode)?;
         }
         Ok(())
@@ -867,7 +1004,7 @@ pub mod testing {
     }
 
     #[cfg(unix)]
-    pub fn state_format(program: &std::path::Path) -> Option<u32> {
+    pub fn state_format(program: &std::path::Path) -> Option<crate::StateFormat> {
         crate::host::native::probe_state_format(
             program.to_str()?,
             None,

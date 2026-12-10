@@ -1,35 +1,145 @@
-use super::{parent, scratch_path, Entry, Host, Kind, Output, MAX_BINARY, ROOT};
-use crate::{layout::BIND, Error, Layout, Platform, Result, SETUP_FILE};
-use rustix::process::geteuid;
+//! The native host runs as root and upholds invariant I: root never resolves
+//! a path that a less privileged party can influence.
+//!
+//! Every filesystem action opens the host root once and then walks one
+//! component at a time with `openat(O_NOFOLLOW | O_DIRECTORY)`. Each
+//! directory descriptor is verified before it is used: owned by root, not
+//! writable by group or others and, on macOS, carrying no ACL entry that
+//! grants write access. The final action (`statat`, `openat`, `mkdirat`,
+//! `renameat`, `unlinkat`, `symlinkat`, `readlinkat`, `fchown`, `fchmod`) is
+//! relative to that verified parent descriptor, and nothing is reopened by
+//! name after it was checked. On Linux, POSIX ACLs need no separate check:
+//! the group mode bits of a file with an ACL report its mask, so any named
+//! entry granting write sets them.
+//!
+//! Recursive removal and the state backup copy use one walk that opens each
+//! child with `O_NOFOLLOW` (`openat2` with `RESOLVE_BENEATH`,
+//! `RESOLVE_NO_SYMLINKS` and `RESOLVE_NO_XDEV` on Linux where available) and
+//! checks the mount of every descriptor it traverses against the mount of
+//! the starting directory.
+
+use super::{Entry, Host, Kind, Output, MAX_BINARY, ROOT, SCRATCH};
+use crate::{layout::BIND, Error, Layout, Platform, Result, StateFormat, SETUP_FILE};
+use rustix::{
+    fd::{AsFd, OwnedFd},
+    fs::{self as sys, AtFlags, FileType, Mode, OFlags},
+    io::Errno,
+    process::{geteuid, Gid, Uid},
+};
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions},
+    ffi::{CStr, CString, OsStr},
+    fs::{self, File},
     io::{self, IsTerminal, Read, Write},
     net::{SocketAddr, TcpStream},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        process::CommandExt,
-    },
-    path::{Path, PathBuf},
+    os::unix::{ffi::OsStrExt, process::CommandExt},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
-const COMMAND_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+#[cfg(target_os = "macos")]
+mod macos;
 
-fn readonly(path: &Path) -> Result<bool> {
-    let stats = rustix::fs::statvfs(path).map_err(io::Error::from)?;
-    Ok(stats.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
-}
+const COMMAND_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+/// Deeper trees are refused rather than walked. The daemon's state is a few
+/// levels deep, and the limit bounds descriptors held by one walk.
+const MAX_DEPTH: usize = 64;
+/// Passes over a directory before removal gives up on entries that keep
+/// appearing. The service is stopped, so one pass normally suffices.
+const MAX_PASSES: usize = 16;
 
 pub struct NativeHost {
     root: PathBuf,
     owner: (u32, u32),
+    candidate: Option<StateFormat>,
+}
+
+fn errno(error: Errno) -> Error {
+    Error::Io(error.into())
+}
+
+fn open_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+}
+
+fn open_dir_at(parent: impl AsFd, name: impl rustix::path::Arg) -> rustix::io::Result<OwnedFd> {
+    sys::openat(
+        parent,
+        name,
+        open_flags() | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+}
+
+// Stat field widths differ between Linux and macOS.
+#[allow(clippy::unnecessary_cast)]
+fn mode_of(stat: &sys::Stat) -> u32 {
+    stat.st_mode as u32
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn device_of(stat: &sys::Stat) -> u64 {
+    stat.st_dev as u64
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn inode_of(stat: &sys::Stat) -> u64 {
+    stat.st_ino as u64
+}
+
+fn entry_of(stat: &sys::Stat) -> Entry {
+    let kind = match FileType::from_raw_mode(stat.st_mode as _) {
+        FileType::RegularFile => Kind::File,
+        FileType::Directory => Kind::Directory,
+        FileType::Symlink => Kind::Symlink,
+        _ => Kind::Other,
+    };
+    Entry {
+        kind,
+        uid: stat.st_uid,
+        gid: stat.st_gid,
+        mode: mode_of(stat) & 0o7777,
+    }
+}
+
+/// Splits an absolute logical path into its ancestors and final component.
+fn split(logical: &str) -> Result<(Vec<&str>, &str)> {
+    let foreign = || Error::Foreign(logical.into());
+    let parts: Vec<&str> = logical
+        .strip_prefix('/')
+        .ok_or_else(foreign)?
+        .split('/')
+        .collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return Err(foreign());
+    }
+    let (leaf, ancestors) = parts.split_last().ok_or_else(foreign)?;
+    Ok((ancestors.to_vec(), leaf))
+}
+
+/// Whether an ACL lets anyone change the descriptor's contents, owner, mode
+/// or ACL. Linux reports ACL grants through the group mode bits.
+fn acl_grants_write(_fd: &OwnedFd) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    return Ok(macos::acl_grants_write(_fd)?);
+    #[cfg(not(target_os = "macos"))]
+    Ok(false)
 }
 
 impl NativeHost {
     /// Authorizes an operation against the actual machine.
     pub fn new() -> Result<Self> {
         Self::authorize(geteuid().as_raw())
+    }
+
+    /// The state formats compiled into the candidate build. The installer
+    /// compares them with the installed release instead of executing the image.
+    pub fn with_state_format(mut self, format: StateFormat) -> Self {
+        self.candidate = Some(format);
+        self
     }
 
     fn authorize(uid: u32) -> Result<Self> {
@@ -39,6 +149,7 @@ impl NativeHost {
         Ok(Self {
             root: "/".into(),
             owner: ROOT,
+            candidate: None,
         })
     }
 
@@ -47,54 +158,77 @@ impl NativeHost {
         Self {
             root,
             owner: (geteuid().as_raw(), rustix::process::getegid().as_raw()),
+            candidate: None,
         }
     }
 
+    #[cfg(test)]
     fn path(&self, logical: &str) -> PathBuf {
         self.root.join(logical.trim_start_matches('/'))
     }
 
-    fn parents(&self, path: &Path) -> Result<()> {
-        for parent in path
-            .ancestors()
-            .skip(1)
-            .take_while(|p| p.starts_with(&self.root))
+    /// A directory root may resolve through: owned by root and writable by
+    /// no one else, through either its mode or an ACL.
+    fn verify_directory(&self, directory: &OwnedFd, shown: &str) -> Result<()> {
+        let stat = sys::fstat(directory).map_err(errno)?;
+        if FileType::from_raw_mode(stat.st_mode as _) != FileType::Directory
+            || stat.st_uid != self.owner.0
+            || mode_of(&stat) & 0o022 != 0
+            || acl_grants_write(directory)?
         {
-            match optional(fs::symlink_metadata(parent))? {
-                Some(meta)
-                    if meta.is_dir() && meta.uid() == self.owner.0 && meta.mode() & 0o022 == 0 => {}
-                None => {}
-                _ => return Err(Error::Foreign(parent.display().to_string())),
-            }
+            return Err(Error::Foreign(shown.into()));
         }
         Ok(())
     }
 
-    fn checked(&self, logical: &str) -> Result<PathBuf> {
-        let logical_path = Path::new(logical);
-        if !logical_path.is_absolute()
-            || logical_path
-                .components()
-                .any(|component| component == std::path::Component::ParentDir)
-        {
-            return Err(Error::Foreign(logical.into()));
-        }
-        let path = self.path(logical);
-        self.parents(&path)?;
-        Ok(path)
+    fn root_directory(&self) -> Result<OwnedFd> {
+        let root = sys::open(
+            &self.root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(errno)?;
+        self.verify_directory(&root, "/")?;
+        Ok(root)
     }
-}
 
-fn sync_parent(path: &Path) -> Result<()> {
-    File::open(path.parent().expect("absolute installer path"))?.sync_all()?;
-    Ok(())
-}
+    /// Opens the verified parent of `logical`. `None` means an ancestor is absent.
+    fn parent<'a>(&self, logical: &'a str) -> Result<Option<(OwnedFd, &'a str)>> {
+        let (ancestors, leaf) = split(logical)?;
+        let mut directory = self.root_directory()?;
+        let mut shown = String::new();
+        for name in ancestors {
+            shown.push('/');
+            shown.push_str(name);
+            directory = match open_dir_at(&directory, name) {
+                Ok(next) => next,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(Errno::NOTDIR | Errno::LOOP) => return Err(Error::Foreign(shown)),
+                Err(error) => return Err(errno(error)),
+            };
+            self.verify_directory(&directory, &shown)?;
+        }
+        Ok(Some((directory, leaf)))
+    }
 
-pub(crate) fn optional<T>(res: io::Result<T>) -> Result<Option<T>> {
-    match res {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+    fn required_parent<'a>(&self, logical: &'a str) -> Result<(OwnedFd, &'a str)> {
+        self.parent(logical)?
+            .ok_or_else(|| Error::Io(io::ErrorKind::NotFound.into()))
+    }
+
+    /// Opens a root-controlled directory and verifies it like an ancestor.
+    fn verified_directory(&self, logical: &str) -> Result<Option<OwnedFd>> {
+        let Some((parent, leaf)) = self.parent(logical)? else {
+            return Ok(None);
+        };
+        let directory = match open_dir_at(&parent, leaf) {
+            Ok(directory) => directory,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::NOTDIR | Errno::LOOP) => return Err(Error::Foreign(logical.into())),
+            Err(error) => return Err(errno(error)),
+        };
+        self.verify_directory(&directory, logical)?;
+        Ok(Some(directory))
     }
 }
 
@@ -107,12 +241,267 @@ fn read_limited(file: File, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn readonly(directory: &OwnedFd) -> Result<bool> {
+    let stats = sys::fstatvfs(directory).map_err(errno)?;
+    Ok(stats.f_flag.contains(sys::StatVfsMountFlags::RDONLY))
+}
+
+/// The filesystem a descriptor lives on. Linux also compares mount IDs, so
+/// a bind mount of the same filesystem is a different mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mount {
+    device: u64,
+    id: u64,
+}
+
+fn mount_of(directory: &OwnedFd) -> Result<Mount> {
+    let stat = sys::fstat(directory).map_err(errno)?;
+    Ok(Mount {
+        device: device_of(&stat),
+        id: mount_id(directory)?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn mount_id(directory: &OwnedFd) -> Result<u64> {
+    use std::os::fd::AsRawFd;
+    match sys::statx(directory, "", AtFlags::EMPTY_PATH, sys::StatxFlags::MNT_ID) {
+        Ok(stat) if stat.stx_mask & sys::StatxFlags::MNT_ID.bits() != 0 => {
+            return Ok(stat.stx_mnt_id)
+        }
+        Ok(_) | Err(Errno::NOSYS | Errno::INVAL) => {}
+        Err(error) => return Err(errno(error)),
+    }
+    // Kernels before 5.8 report the mount of a descriptor in procfs.
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|id| id.trim().parse().ok())
+        .ok_or(Error::Invalid(
+            "could not determine the mount of a directory",
+        ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_id(_directory: &OwnedFd) -> Result<u64> {
+    Ok(0)
+}
+
+enum Node {
+    Directory(OwnedFd),
+    Other,
+    Missing,
+}
+
+/// Opens `name` in `parent` as a directory on `mount`, never following a
+/// symlink or crossing into another mount.
+fn open_child(parent: &OwnedFd, name: &CStr, mount: Mount) -> Result<Node> {
+    let flags = open_flags() | OFlags::DIRECTORY;
+    #[cfg(target_os = "linux")]
+    let opened = {
+        use sys::ResolveFlags;
+        let resolve = ResolveFlags::BENEATH
+            | ResolveFlags::NO_SYMLINKS
+            | ResolveFlags::NO_MAGICLINKS
+            | ResolveFlags::NO_XDEV;
+        match sys::openat2(parent, name, flags, Mode::empty(), resolve) {
+            // Older kernels and some sandboxes lack openat2. The mount check
+            // below still applies to the descriptor.
+            Err(Errno::NOSYS | Errno::PERM) => sys::openat(parent, name, flags, Mode::empty()),
+            other => other,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let opened = sys::openat(parent, name, flags, Mode::empty());
+    let shown = || Error::Foreign(name.to_string_lossy().into_owned());
+    match opened {
+        Ok(child) if mount_of(&child)? == mount => Ok(Node::Directory(child)),
+        Ok(_) | Err(Errno::XDEV) => Err(shown()),
+        Err(Errno::NOTDIR | Errno::LOOP) => Ok(Node::Other),
+        Err(Errno::NOENT) => Ok(Node::Missing),
+        Err(error) => Err(errno(error)),
+    }
+}
+
+fn names(directory: &OwnedFd) -> Result<Vec<CString>> {
+    let mut names = Vec::new();
+    for entry in sys::Dir::read_from(directory).map_err(errno)? {
+        let entry = entry.map_err(errno)?;
+        let name = entry.file_name();
+        if name != c"." && name != c".." {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Removes everything below `directory` in one descriptor-relative walk.
+fn remove_contents(directory: &OwnedFd, mount: Mount, depth: usize) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(Error::Invalid("managed directory tree is too deep"));
+    }
+    for _ in 0..MAX_PASSES {
+        let entries = names(directory)?;
+        if entries.is_empty() {
+            return sys::fsync(directory).map_err(errno);
+        }
+        for name in entries {
+            match open_child(directory, &name, mount)? {
+                Node::Directory(child) => {
+                    remove_contents(&child, mount, depth + 1)?;
+                    drop(child);
+                    match sys::unlinkat(directory, &name, AtFlags::REMOVEDIR) {
+                        // Refilled since it was emptied: the next pass sees it.
+                        Ok(()) | Err(Errno::NOENT | Errno::NOTEMPTY | Errno::EXIST) => {}
+                        Err(error) => return Err(errno(error)),
+                    }
+                }
+                Node::Other => match sys::unlinkat(directory, &name, AtFlags::empty()) {
+                    // Replaced by a directory since it was opened (EPERM on
+                    // macOS): the next pass sees it.
+                    Ok(()) | Err(Errno::NOENT | Errno::ISDIR | Errno::PERM) => {}
+                    Err(error) => return Err(errno(error)),
+                },
+                Node::Missing => {}
+            }
+        }
+    }
+    Err(Error::Invalid(
+        "a managed directory kept changing during removal",
+    ))
+}
+
+fn preserve(target: &impl AsFd, stat: &sys::Stat) -> Result<()> {
+    sys::fchown(
+        target,
+        Some(Uid::from_raw(stat.st_uid)),
+        Some(Gid::from_raw(stat.st_gid)),
+    )
+    .map_err(errno)?;
+    sys::fchmod(target, Mode::from_raw_mode((stat.st_mode & 0o7777) as _)).map_err(errno)
+}
+
+/// Copies `source` into a new directory `name` in `parent` with the same
+/// walk as removal. Regular files, directories and symlinks are copied with
+/// their owners and modes. Sockets, FIFOs and devices are not state.
+fn copy_directory(
+    source: &OwnedFd,
+    parent: &OwnedFd,
+    name: &CStr,
+    mount: Mount,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(Error::Invalid("managed directory tree is too deep"));
+    }
+    let stat = sys::fstat(source).map_err(errno)?;
+    sys::mkdirat(parent, name, Mode::RWXU).map_err(errno)?;
+    let target = open_dir_at(parent, name).map_err(errno)?;
+    for entry in names(source)? {
+        match open_child(source, &entry, mount)? {
+            Node::Directory(child) => copy_directory(&child, &target, &entry, mount, depth + 1)?,
+            Node::Other => copy_entry(source, &target, &entry)?,
+            Node::Missing => {}
+        }
+    }
+    preserve(&target, &stat)?;
+    sys::fsync(&target).map_err(errno)
+}
+
+fn copy_entry(source: &OwnedFd, target: &OwnedFd, name: &CStr) -> Result<()> {
+    let stat = match sys::statat(source, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(errno(error)),
+    };
+    match FileType::from_raw_mode(stat.st_mode as _) {
+        FileType::RegularFile => {
+            let input = sys::openat(source, name, open_flags(), Mode::empty()).map_err(errno)?;
+            let stat = sys::fstat(&input).map_err(errno)?;
+            if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile {
+                return Err(Error::Foreign(name.to_string_lossy().into_owned()));
+            }
+            let output = sys::openat(
+                target,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(errno)?;
+            let mut output = File::from(output);
+            io::copy(&mut File::from(input), &mut output)?;
+            preserve(&output, &stat)?;
+            output.sync_all()?;
+        }
+        FileType::Symlink => {
+            let link = sys::readlinkat(source, name, Vec::new()).map_err(errno)?;
+            sys::symlinkat(link.as_c_str(), target, name).map_err(errno)?;
+            sys::chownat(
+                target,
+                name,
+                Some(Uid::from_raw(stat.st_uid)),
+                Some(Gid::from_raw(stat.st_gid)),
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(errno)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Opens the running executable once. On Linux, procfs resolves
+/// `/proc/self/exe` to the mapped image itself rather than to a name.
+#[cfg(target_os = "linux")]
+fn running_image() -> Result<File> {
+    let image = sys::open(
+        "/proc/self/exe",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno)?;
+    verified_image(image, None)
+}
+
+/// On macOS the kernel reports the vnode mapped at this function's address.
+/// The named file is opened without following a final symlink and accepted
+/// only if it is that vnode.
+#[cfg(target_os = "macos")]
+fn running_image() -> Result<File> {
+    let running = macos::running_image()?;
+    let image = sys::open(&running.path, open_flags(), Mode::empty()).map_err(errno)?;
+    verified_image(image, Some((running.device, running.inode)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn running_image() -> Result<File> {
+    Err(Error::Unsupported)
+}
+
+/// Accepts a source image descriptor that is the expected vnode, a regular
+/// file, and writable by no one but its owner.
+fn verified_image(image: OwnedFd, identity: Option<(u32, u64)>) -> Result<File> {
+    let stat = sys::fstat(&image).map_err(errno)?;
+    // macOS reports the vnode's device as 32 bits.
+    let replaced = identity.is_some_and(|(device, inode)| {
+        device_of(&stat) as u32 != device || inode_of(&stat) != inode
+    });
+    if replaced
+        || FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile
+        || mode_of(&stat) & 0o022 != 0
+        || acl_grants_write(&image)?
+    {
+        return Err(Error::Foreign("the running daemon executable".into()));
+    }
+    Ok(File::from(image))
+}
+
 impl Host for NativeHost {
     type Lock = File;
 
     fn preflight(&self, layout: Layout, install: bool) -> Result<()> {
         if layout.platform == Platform::Linux {
-            if !self.path("/run/systemd/system").is_dir()
+            if self.entry("/run/systemd/system")?.map(|entry| entry.kind) != Some(Kind::Directory)
                 || !self
                     .run(
                         "/usr/bin/systemctl",
@@ -122,46 +511,58 @@ impl Host for NativeHost {
             {
                 return Err(Error::Unsupported);
             }
-            if install
-                && (readonly(&self.checked("/usr")?)? || readonly(&self.checked("/usr/lib")?)?)
-            {
-                return Err(Error::Unsupported);
+            if install {
+                for path in ["/usr", "/usr/lib"] {
+                    let directory = self.verified_directory(path)?.ok_or(Error::Unsupported)?;
+                    if readonly(&directory)? {
+                        return Err(Error::Unsupported);
+                    }
+                }
             }
         }
         Ok(())
     }
 
     fn lock(&self, logical: &str) -> Result<Self::Lock> {
-        let path = self.checked(logical)?;
-        match DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => sync_parent(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
+        let (parent, leaf) = self.required_parent(logical)?;
+        match sys::mkdirat(&parent, leaf, Mode::RWXU) {
+            Ok(()) => sys::fsync(&parent).map_err(errno)?,
+            Err(Errno::EXIST) => {}
+            Err(error) => return Err(errno(error)),
         }
-        let directory = fs::symlink_metadata(&path)?;
-        if !directory.is_dir()
-            || directory.uid() != self.owner.0
-            || directory.mode() & 0o7777 != 0o700
+        let foreign = || Error::Foreign(logical.into());
+        let directory = open_dir_at(&parent, leaf).map_err(|error| match error {
+            Errno::NOTDIR | Errno::LOOP => foreign(),
+            error => errno(error),
+        })?;
+        let stat = sys::fstat(&directory).map_err(errno)?;
+        if FileType::from_raw_mode(stat.st_mode as _) != FileType::Directory
+            || stat.st_uid != self.owner.0
+            || mode_of(&stat) & 0o7777 != 0o700
+            || acl_grants_write(&directory)?
         {
-            return Err(Error::Foreign(logical.into()));
+            return Err(foreign());
         }
-        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(flags.bits() as i32)
-            .open(path.join("lock"))?;
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.uid() != self.owner.0
-            || meta.mode() & 0o7777 != 0o600
-            || meta.nlink() != 1
+        let file = sys::openat(
+            &directory,
+            "lock",
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|error| match error {
+            Errno::LOOP => Error::Foreign(format!("{logical}/lock")),
+            error => errno(error),
+        })?;
+        let stat = sys::fstat(&file).map_err(errno)?;
+        if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile
+            || stat.st_uid != self.owner.0
+            || mode_of(&stat) & 0o7777 != 0o600
+            || stat.st_nlink != 1
         {
             return Err(Error::Foreign(format!("{logical}/lock")));
         }
-        File::open(path)?.sync_all()?;
+        sys::fsync(&directory).map_err(errno)?;
+        let file = File::from(file);
         match file.try_lock() {
             Ok(()) => Ok(file),
             Err(fs::TryLockError::WouldBlock) => Err(Error::Busy),
@@ -170,130 +571,144 @@ impl Host for NativeHost {
     }
 
     fn entry(&self, path: &str) -> Result<Option<Entry>> {
-        Ok(
-            optional(fs::symlink_metadata(self.checked(path)?))?.map(|meta| {
-                let kind = if meta.is_file() {
-                    Kind::File
-                } else if meta.is_dir() {
-                    Kind::Directory
-                } else if meta.is_symlink() {
-                    Kind::Symlink
-                } else {
-                    Kind::Other
-                };
-                Entry {
-                    kind,
-                    uid: meta.uid(),
-                    gid: meta.gid(),
-                    mode: meta.mode() & 0o7777,
-                }
-            }),
-        )
+        let Some((parent, leaf)) = self.parent(path)? else {
+            return Ok(None);
+        };
+        match sys::statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(entry_of(&stat))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(errno(error)),
+        }
     }
 
     fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
-        let options = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(options.bits() as i32)
-            .open(self.checked(path)?)?;
-        if !file.metadata()?.is_file() {
+        let (parent, leaf) = self.required_parent(path)?;
+        let file =
+            sys::openat(&parent, leaf, open_flags(), Mode::empty()).map_err(
+                |error| match error {
+                    Errno::LOOP => Error::Foreign(path.into()),
+                    error => errno(error),
+                },
+            )?;
+        if FileType::from_raw_mode(sys::fstat(&file).map_err(errno)?.st_mode as _)
+            != FileType::RegularFile
+        {
             return Err(Error::Foreign(path.into()));
         }
-        read_limited(file, limit)
+        read_limited(File::from(file), limit)
     }
 
     fn link_target(&self, path: &str) -> Result<PathBuf> {
-        Ok(fs::read_link(self.checked(path)?)?)
+        let (parent, leaf) = self.required_parent(path)?;
+        let target = sys::readlinkat(&parent, leaf, Vec::new()).map_err(errno)?;
+        Ok(PathBuf::from(OsStr::from_bytes(target.as_bytes())))
     }
 
     fn create_link(&self, logical: &str, target: &str) -> Result<()> {
-        let path = self.checked(logical)?;
-        std::os::unix::fs::symlink(target, &path)?;
-        sync_parent(&path)
+        let (parent, leaf) = self.required_parent(logical)?;
+        sys::symlinkat(target, &parent, leaf).map_err(errno)?;
+        sys::fsync(&parent).map_err(errno)
     }
 
     fn atomic_write(&self, logical: &str, bytes: &[u8], mode: u32) -> Result<()> {
-        let path = self.checked(logical)?;
-        let scratch = self.checked(&scratch_path(parent(logical)))?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&scratch)?;
+        let (parent, leaf) = self.required_parent(logical)?;
+        let scratch = sys::openat(
+            &parent,
+            SCRATCH,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(errno)?;
+        let mut file = File::from(scratch);
         file.write_all(bytes)?;
-        let (uid, gid) = (
-            rustix::process::Uid::from_raw(self.owner.0),
-            rustix::process::Gid::from_raw(self.owner.1),
-        );
-        rustix::fs::fchown(&file, Some(uid), Some(gid)).map_err(io::Error::from)?;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        sys::fchown(
+            &file,
+            Some(Uid::from_raw(self.owner.0)),
+            Some(Gid::from_raw(self.owner.1)),
+        )
+        .map_err(errno)?;
+        sys::fchmod(&file, Mode::from_raw_mode(mode as _)).map_err(errno)?;
         file.sync_all()?;
         #[cfg(target_os = "macos")]
-        rustix::fs::fcntl_fullfsync(&file).map_err(io::Error::from)?;
-        fs::rename(&scratch, &path)?;
-        sync_parent(&path)
+        sys::fcntl_fullfsync(&file).map_err(errno)?;
+        sys::renameat(&parent, SCRATCH, &parent, leaf).map_err(errno)?;
+        sys::fsync(&parent).map_err(errno)
     }
 
     fn create_directory(&self, logical: &str) -> Result<()> {
-        let path = self.checked(logical)?;
-        DirBuilder::new().mode(0o700).create(&path)?;
-        sync_parent(&path)
+        let (parent, leaf) = self.required_parent(logical)?;
+        sys::mkdirat(&parent, leaf, Mode::RWXU).map_err(errno)?;
+        sys::fsync(&parent).map_err(errno)
     }
 
     fn set_directory(&self, logical: &str, mode: u32, owner: (u32, u32)) -> Result<()> {
-        let path = self.checked(logical)?;
-        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY;
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(flags.bits() as i32)
-            .open(path)?;
-        let uid = rustix::process::Uid::from_raw(owner.0);
-        let gid = rustix::process::Gid::from_raw(owner.1);
-        directory.set_permissions(fs::Permissions::from_mode(mode))?;
-        rustix::fs::fchown(&directory, Some(uid), Some(gid)).map_err(io::Error::from)?;
-        directory.sync_all()?;
-        Ok(())
+        let (parent, leaf) = self.required_parent(logical)?;
+        let directory = open_dir_at(&parent, leaf).map_err(|error| match error {
+            Errno::NOTDIR | Errno::LOOP => Error::Foreign(logical.into()),
+            error => errno(error),
+        })?;
+        sys::fchmod(&directory, Mode::from_raw_mode(mode as _)).map_err(errno)?;
+        sys::fchown(
+            &directory,
+            Some(Uid::from_raw(owner.0)),
+            Some(Gid::from_raw(owner.1)),
+        )
+        .map_err(errno)?;
+        sys::fsync(&directory).map_err(errno)
     }
 
     fn remove_file(&self, logical: &str) -> Result<()> {
-        let path = self.checked(logical)?;
-        if optional(fs::remove_file(&path))?.is_some() {
-            sync_parent(&path)?;
+        let Some((parent, leaf)) = self.parent(logical)? else {
+            return Ok(());
+        };
+        match sys::unlinkat(&parent, leaf, AtFlags::empty()) {
+            Ok(()) => sys::fsync(&parent).map_err(errno),
+            Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(errno(error)),
         }
-        Ok(())
     }
 
     fn remove_directory(&self, logical: &str, recursive: bool) -> Result<()> {
-        let path = self.checked(logical)?;
-        let result = if recursive {
-            if optional(fs::symlink_metadata(&path))?.is_some() {
-                #[cfg(target_os = "linux")]
-                check_linux_mounts(&path)?;
-                let parent = path.parent().expect("absolute installer path");
-                check_purge_filesystem(&path, fs::metadata(parent)?.dev())?;
-            }
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_dir(&path)
+        let Some((parent, leaf)) = self.parent(logical)? else {
+            return Ok(());
         };
-        if optional(result)?.is_some() {
-            sync_parent(&path)?;
+        if recursive {
+            let name = CString::new(leaf).map_err(|_| Error::Foreign(logical.into()))?;
+            match open_child(&parent, &name, mount_of(&parent)?)? {
+                Node::Directory(top) => {
+                    remove_contents(&top, mount_of(&top)?, 0)?;
+                }
+                Node::Other => return Err(Error::Foreign(logical.into())),
+                Node::Missing => return Ok(()),
+            }
         }
-        Ok(())
+        match sys::unlinkat(&parent, leaf, AtFlags::REMOVEDIR) {
+            Ok(()) => sys::fsync(&parent).map_err(errno),
+            Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(errno(error)),
+        }
+    }
+
+    fn copy_tree(&self, source: &str, destination: &str) -> Result<()> {
+        let (from, leaf) = self.required_parent(source)?;
+        let name = CString::new(leaf).map_err(|_| Error::Foreign(source.into()))?;
+        let Node::Directory(tree) = open_child(&from, &name, mount_of(&from)?)? else {
+            return Err(Error::Foreign(source.into()));
+        };
+        let (to, leaf) = self.required_parent(destination)?;
+        let name = CString::new(leaf).map_err(|_| Error::Foreign(destination.into()))?;
+        copy_directory(&tree, &to, &name, mount_of(&tree)?, 0)?;
+        sys::fsync(&to).map_err(errno)
     }
 
     fn children(&self, logical: &str) -> Result<Vec<String>> {
-        let path = self.checked(logical)?;
-        self.parents(&path.join("unused"))?;
-        let Some(entries) = optional(fs::read_dir(path))? else {
+        let Some(directory) = self.verified_directory(logical)? else {
             return Ok(Vec::new());
         };
-        entries
-            .map(|entry| {
-                entry?
-                    .file_name()
-                    .into_string()
+        names(&directory)?
+            .into_iter()
+            .map(|name| {
+                name.into_string()
                     .map_err(|_| Error::Foreign(logical.into()))
             })
             .collect()
@@ -350,24 +765,19 @@ impl Host for NativeHost {
             .map_err(|_| Error::Invalid("could not encode the Directory Services record"))
     }
 
-    fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<u32> {
-        let executable;
-        let (program, owner) = match installed {
-            Some((program, owner)) => (program, Some(owner)),
-            None => {
-                executable = std::env::current_exe().ok()?;
-                (executable.to_str()?, None)
+    fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<StateFormat> {
+        match installed {
+            None => self.candidate.clone(),
+            // The child drops to the service account before resolving the
+            // root-owned installed path.
+            Some((program, owner)) => {
+                probe_state_format(program, Some(owner), Duration::from_secs(8))
             }
-        };
-        probe_state_format(program, owner, Duration::from_secs(8))
+        }
     }
 
     fn source_image(&self) -> Result<Vec<u8>> {
-        #[cfg(target_os = "linux")]
-        let executable = PathBuf::from("/proc/self/exe");
-        #[cfg(not(target_os = "linux"))]
-        let executable = std::env::current_exe()?;
-        read_limited(File::open(executable)?, MAX_BINARY)
+        read_limited(running_image()?, MAX_BINARY)
     }
 
     fn new_marker(&self) -> String {
@@ -393,26 +803,21 @@ impl Host for NativeHost {
     }
 
     fn setup_file(&self, layout: Layout, (uid, gid): (u32, u32)) -> Result<bool> {
-        let state = self.checked(layout.state)?;
-        let dir = rustix::fs::open(
-            state,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        let meta = rustix::fs::statat(&dir, SETUP_FILE, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from);
-        let Some(meta) = optional(meta)? else {
-            return Ok(false);
+        let (parent, leaf) = self.required_parent(layout.state)?;
+        let state = open_dir_at(&parent, leaf).map_err(|error| match error {
+            Errno::NOTDIR | Errno::LOOP => Error::Foreign(layout.state.into()),
+            error => errno(error),
+        })?;
+        let stat = match sys::statat(&state, SETUP_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(error) => return Err(errno(error)),
         };
-        if rustix::fs::FileType::from_raw_mode(meta.st_mode as _)
-            != rustix::fs::FileType::RegularFile
-            || meta.st_uid != uid
-            || meta.st_gid != gid
-            || meta.st_mode & 0o7777 != 0o600
-            || meta.st_nlink != 1
+        if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile
+            || stat.st_uid != uid
+            || stat.st_gid != gid
+            || mode_of(&stat) & 0o7777 != 0o600
+            || stat.st_nlink != 1
         {
             return Err(Error::Foreign(format!("{}/{SETUP_FILE}", layout.state)));
         }
@@ -477,16 +882,13 @@ pub(crate) fn probe_state_format(
     program: &str,
     owner: Option<(u32, u32)>,
     timeout: Duration,
-) -> Option<u32> {
+) -> Option<StateFormat> {
     let output = run_command(program, &["--state-format-version"], owner, timeout, None).ok()?;
     output.success().then_some(())?;
     let line = std::str::from_utf8(&output.stdout)
         .ok()?
         .strip_suffix('\n')?;
-    if line.is_empty() || line.len() > 10 || !line.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    line.parse().ok().filter(|value| *value > 0)
+    StateFormat::parse(line)
 }
 
 fn nonblocking(fd: impl std::os::fd::AsFd) -> io::Result<()> {
@@ -558,42 +960,6 @@ fn complete_command(child: &mut Child, mut input: &[u8], deadline: Instant) -> i
     }
 }
 
-#[cfg(target_os = "linux")]
-fn check_linux_mounts(path: &Path) -> Result<()> {
-    reject_mounted_scope(path, &fs::read_to_string("/proc/self/mountinfo")?)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn reject_mounted_scope(path: &Path, mounts: &str) -> Result<()> {
-    // Managed Linux roots contain no whitespace, so their prefixes appear
-    // unescaped even when a nested mount name contains an escaped character.
-    let path = path
-        .to_str()
-        .ok_or(Error::Invalid("invalid managed path"))?;
-    let scope = format!("{path}/");
-    if mounts
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(4))
-        .any(|mount| mount == path || mount.starts_with(&scope))
-    {
-        return Err(Error::Foreign(path.into()));
-    }
-    Ok(())
-}
-
-fn check_purge_filesystem(path: &Path, device: u64) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.dev() != device {
-        return Err(Error::Foreign(path.display().to_string()));
-    }
-    if meta.is_dir() {
-        for entry in fs::read_dir(path)? {
-            check_purge_filesystem(&entry?.path(), device)?;
-        }
-    }
-    Ok(())
-}
-
 fn run_command(
     program: &str,
     args: &[&str],
@@ -638,11 +1004,16 @@ fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn fixture() -> (tempfile::TempDir, NativeHost) {
         let temp = tempfile::tempdir().unwrap();
         let host = NativeHost::for_test(temp.path().canonicalize().unwrap());
         (temp, host)
+    }
+
+    fn mode(host: &NativeHost, logical: &str, mode: u32) {
+        fs::set_permissions(host.path(logical), fs::Permissions::from_mode(mode)).unwrap();
     }
 
     #[test]
@@ -652,7 +1023,7 @@ mod tests {
         host.atomic_write("/managed/file", b"first", 0o644).unwrap();
         assert_eq!(host.read("/managed/file", 16).unwrap(), b"first");
         assert_eq!(host.entry("/managed/file").unwrap().unwrap().mode, 0o644);
-        let scratch = scratch_path("/managed");
+        let scratch = super::super::scratch_path("/managed");
         host.create_link(&scratch, "/elsewhere").unwrap();
         assert!(host
             .atomic_write("/managed/file", b"second", 0o644)
@@ -673,6 +1044,82 @@ mod tests {
             host.entry("/managed/file"),
             Err(Error::Foreign(_))
         ));
+    }
+
+    #[test]
+    fn native_operations_never_resolve_through_a_symlinked_or_writable_ancestor() {
+        let (_temp, host) = fixture();
+        host.create_directory("/managed").unwrap();
+        host.atomic_write("/managed/file", b"kept", 0o600).unwrap();
+        host.create_directory("/outside").unwrap();
+        host.atomic_write("/outside/target", b"outside", 0o600)
+            .unwrap();
+        // A directory replaced by a symlink is refused by every operation.
+        host.create_link("/alias", host.path("/outside").to_str().unwrap())
+            .unwrap();
+        for result in [
+            host.entry("/alias/target").map(drop),
+            host.read("/alias/target", 16).map(drop),
+            host.link_target("/alias/target").map(drop),
+            host.atomic_write("/alias/new", b"new", 0o600),
+            host.create_directory("/alias/new"),
+            host.create_link("/alias/new", "/elsewhere"),
+            host.set_directory("/alias", 0o700, host.owner),
+            host.remove_file("/alias/target"),
+            host.remove_directory("/alias/target", false),
+            host.remove_directory("/alias", true),
+            host.copy_tree("/alias", "/copy"),
+            host.copy_tree("/managed", "/alias/copy"),
+            host.children("/alias").map(drop),
+        ] {
+            assert!(matches!(result, Err(Error::Foreign(_))), "{result:?}");
+        }
+        assert_eq!(fs::read(host.path("/outside/target")).unwrap(), b"outside");
+
+        // A directory others can write is not trusted as an ancestor.
+        for unsafe_mode in [0o775, 0o757] {
+            mode(&host, "/managed", unsafe_mode);
+            assert!(matches!(
+                host.read("/managed/file", 16),
+                Err(Error::Foreign(_))
+            ));
+        }
+        mode(&host, "/managed", 0o755);
+        assert_eq!(host.read("/managed/file", 16).unwrap(), b"kept");
+
+        // An ACL that grants write access is refused like a writable mode.
+        // Deny entries only remove access. Linux reports a granting ACL
+        // through the group mode bits.
+        let acl = |args: &[&str]| {
+            let program = if cfg!(target_os = "macos") {
+                "/bin/chmod"
+            } else {
+                "setfacl"
+            };
+            Command::new(program)
+                .args(args)
+                .arg(host.path("/managed"))
+                .status()
+                .map(|status| assert!(status.success(), "{program} {args:?}"))
+        };
+        if cfg!(target_os = "macos") {
+            acl(&["+a", "everyone deny delete"]).unwrap();
+            assert_eq!(host.read("/managed/file", 16).unwrap(), b"kept");
+            acl(&["+a", "everyone allow add_file"]).unwrap();
+            assert!(matches!(
+                host.read("/managed/file", 16),
+                Err(Error::Foreign(_))
+            ));
+            acl(&["-N"]).unwrap();
+        } else if acl(&["-m", "u:nobody:rwx"]).is_ok() {
+            assert!(matches!(
+                host.read("/managed/file", 16),
+                Err(Error::Foreign(_))
+            ));
+            acl(&["-b"]).unwrap();
+            mode(&host, "/managed", 0o755);
+        }
+        assert_eq!(host.read("/managed/file", 16).unwrap(), b"kept");
     }
 
     #[test]
@@ -699,7 +1146,12 @@ mod tests {
     fn native_setup_file_rejects_hardlinks_and_symlinks() {
         let (_temp, host) = fixture();
         let layout = Platform::Linux.layout();
-        fs::create_dir_all(host.path(layout.state)).unwrap();
+        let mut logical = String::new();
+        for part in layout.state.trim_start_matches('/').split('/') {
+            logical = format!("{logical}/{part}");
+            host.create_directory(&logical).unwrap();
+            mode(&host, &logical, 0o755);
+        }
         let path = format!("{}/{SETUP_FILE}", layout.state);
         host.atomic_write(&path, b"fixture", 0o600).unwrap();
         assert!(host.setup_file(layout, host.owner).unwrap());
@@ -719,26 +1171,130 @@ mod tests {
     }
 
     #[test]
-    fn native_purge_checks_devices_and_preserves_symlink_targets() {
+    fn native_purge_is_one_descriptor_walk_that_stays_on_its_mount() {
         let (_temp, host) = fixture();
-        host.create_directory("/managed").unwrap();
-        host.atomic_write("/outside", b"preserve", 0o600).unwrap();
-        host.create_link("/managed/link", host.path("/outside").to_str().unwrap())
+        host.create_directory("/outside").unwrap();
+        host.atomic_write("/outside/target", b"preserve", 0o600)
             .unwrap();
-        let directory = host.path("/managed");
-        let device = fs::symlink_metadata(&directory).unwrap().dev();
-        assert!(matches!(
-            check_purge_filesystem(&directory, device.wrapping_add(1)),
-            Err(Error::Foreign(_))
-        ));
-        let mount = "7 6 8:2 / /managed/volume rw - ext4 /dev/example rw\n";
-        assert!(matches!(
-            reject_mounted_scope(Path::new("/managed"), mount),
-            Err(Error::Foreign(_))
-        ));
-        assert!(reject_mounted_scope(Path::new("/other"), mount).is_ok());
+        let outside = host.path("/outside");
+        let outside = outside.to_str().unwrap();
+        for directory in ["/managed", "/managed/store", "/managed/store/nested"] {
+            host.create_directory(directory).unwrap();
+        }
+        host.atomic_write("/managed/store/nested/rows", b"rows", 0o600)
+            .unwrap();
+        host.create_link("/managed/link", outside).unwrap();
+        host.create_link("/managed/store/file-link", &format!("{outside}/target"))
+            .unwrap();
         host.remove_directory("/managed", true).unwrap();
-        assert_eq!(host.read("/outside", 16).unwrap(), b"preserve");
+        assert!(host.entry("/managed").unwrap().is_none());
+        assert_eq!(host.read("/outside/target", 16).unwrap(), b"preserve");
+
+        // The walk opens each child from its parent's descriptor and refuses
+        // one on another mount before reading anything below it.
+        let root = sys::open("/", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+        let mount = mount_of(&root).unwrap();
+        let other = if cfg!(target_os = "linux") {
+            c"proc"
+        } else {
+            c"dev"
+        };
+        assert!(matches!(
+            open_child(&root, other, mount),
+            Err(Error::Foreign(_))
+        ));
+        let temp = sys::open(
+            &host.root,
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert!(matches!(
+            open_child(&temp, c"outside", mount_of(&temp).unwrap()),
+            Ok(Node::Directory(_))
+        ));
+
+        // A tree deeper than the walk's bound is refused, not recursed.
+        let mut deep = String::from("/deep");
+        host.create_directory(&deep).unwrap();
+        for _ in 0..=MAX_DEPTH {
+            deep.push_str("/d");
+            host.create_directory(&deep).unwrap();
+        }
+        assert!(matches!(
+            host.remove_directory("/deep", true),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn native_copy_tree_preserves_modes_and_copies_links_as_links() {
+        let (_temp, host) = fixture();
+        for directory in ["/state", "/state/store", "/backup"] {
+            host.create_directory(directory).unwrap();
+        }
+        host.atomic_write("/state/store/rows", b"rows", 0o600)
+            .unwrap();
+        host.atomic_write("/state/token", b"token", 0o640).unwrap();
+        host.atomic_write("/outside", b"outside", 0o600).unwrap();
+        host.create_link("/state/link", host.path("/outside").to_str().unwrap())
+            .unwrap();
+        mode(&host, "/state/store", 0o750);
+        let socket = std::os::unix::net::UnixListener::bind(host.path("/state/socket")).unwrap();
+        host.copy_tree("/state", "/backup/state").unwrap();
+        drop(socket);
+        for (path, bytes) in [("store/rows", &b"rows"[..]), ("token", b"token")] {
+            let copy = format!("/backup/state/{path}");
+            assert_eq!(host.read(&copy, 16).unwrap(), bytes);
+            assert_eq!(
+                host.entry(&copy).unwrap(),
+                host.entry(&format!("/state/{path}")).unwrap()
+            );
+        }
+        for path in ["", "/store", "/link"] {
+            assert_eq!(
+                host.entry(&format!("/backup/state{path}")).unwrap(),
+                host.entry(&format!("/state{path}")).unwrap()
+            );
+        }
+        assert_eq!(
+            host.link_target("/backup/state/link").unwrap(),
+            host.path("/outside")
+        );
+        assert!(host.entry("/backup/state/socket").unwrap().is_none());
+        assert!(host.copy_tree("/state", "/backup/state").is_err());
+    }
+
+    #[test]
+    fn native_source_image_is_the_verified_running_executable() {
+        let (_temp, host) = fixture();
+        let executable = std::env::current_exe().unwrap();
+        assert!(host.source_image().unwrap() == fs::read(&executable).unwrap());
+        let running = fs::metadata(&executable).unwrap();
+        let identity = Some((running.dev() as u32, running.ino()));
+        #[cfg(target_os = "macos")]
+        {
+            let image = macos::running_image().unwrap();
+            assert_eq!(Some((image.device, image.inode)), identity);
+        }
+        // A file at the executable's name that is not the running image,
+        // for example one swapped in after launch, is refused.
+        let temp = tempfile::tempdir().unwrap();
+        let copy = temp.path().join("canaverald");
+        fs::copy(&executable, &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        let open = || sys::open(&copy, open_flags(), Mode::empty()).unwrap();
+        assert!(matches!(
+            verified_image(open(), identity),
+            Err(Error::Foreign(_))
+        ));
+        assert!(verified_image(open(), None).is_ok());
+        // An image others can write could change after it is verified.
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            verified_image(open(), None),
+            Err(Error::Foreign(_))
+        ));
     }
 
     #[test]
@@ -766,7 +1322,7 @@ mod tests {
 #[cfg(test)]
 mod probe_tests {
     use super::*;
-    use std::{net::TcpListener, sync::mpsc, thread};
+    use std::{net::TcpListener, os::unix::fs::PermissionsExt, sync::mpsc, thread};
 
     #[test]
     fn native_constructor_refuses_non_root() {
@@ -857,14 +1413,21 @@ mod probe_tests {
     }
 
     #[test]
-    fn fake_binary_reports_only_a_positive_state_format_number() {
+    fn fake_binary_reports_its_schema_raft_and_snapshot_formats() {
         let temp = tempfile::tempdir().unwrap();
         let executable = temp.path().join("candidate");
+        let expected = StateFormat {
+            schema: 8,
+            raft: 5,
+            snapshot: "CNVSNP03".into(),
+        };
         for (response, expected) in [
-            ("42\\n", Some(42)),
-            ("0\\n", None),
-            ("42\\nextra\\n", None),
-            ("42", None),
+            ("schema=8 raft=5 snapshot=CNVSNP03\\n", Some(expected)),
+            ("8\\n", None),
+            ("schema=8 raft=5\\n", None),
+            ("schema=8 raft=0 snapshot=CNVSNP03\\n", None),
+            ("schema=8 raft=5 snapshot=CNVSNP03\\nextra\\n", None),
+            ("schema=8 raft=5 snapshot=CNVSNP03", None),
         ] {
             fs::write(&executable, format!("#!/bin/sh\n[ \"$1\" = --state-format-version ] || exit 5\nprintf '{response}'\n")).unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();

@@ -21,6 +21,11 @@ loopback request to `GET /api/v1/installation` to return 401. Interactive purge
 reads `installationName` from the daemon's live status and verifies it again
 after confirmation.
 
-The standalone `canaverald --state-format-version` prints a positive decimal
-`u32` and a newline without opening state or configuration. Upgrades require
-matching known format versions unless the caller explicitly opts in.
+The standalone `canaverald --state-format-version` prints one line,
+`schema=N raft=N snapshot=TAG`, without opening state or configuration. It
+reports the SQLite schema, the Raft log format and the snapshot format. The
+daemon passes the same three values, compiled in from `canaveral-store`, to
+`install_current_with_options`, so the installer never executes the candidate
+image. It probes only the installed release, as the service account. Upgrades
+require all three to match unless the caller explicitly opts in, in which case
+the installer backs up the stopped state and restores it on rollback.

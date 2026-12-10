@@ -1,7 +1,7 @@
 use crate::{
     account, account_hash, hash, host::scratch_path, is_hash, limit, parent, Entry, Error, Host,
     Installer, Kind, Manifest, Operation, Platform, Release, Result, CONFIG, DOCUMENT_LIMIT,
-    MAX_BINARY, SCHEMA,
+    MAX_BINARY, ROOT, SCHEMA, STATE_BACKUP,
 };
 
 const OWNER_TAG: &str = "canaveral-core-installer-v1";
@@ -56,7 +56,13 @@ impl<H: Host> Installer<'_, H> {
         };
         for release in manifest.release.iter().chain(pending) {
             release.version()?;
-            if !is_hash(&release.binary_sha256) || !is_hash(&release.definition_sha256) {
+            if !is_hash(&release.binary_sha256)
+                || !is_hash(&release.definition_sha256)
+                || release
+                    .state_format
+                    .as_ref()
+                    .is_some_and(|format| !format.valid())
+            {
                 return Err(foreign());
             }
         }
@@ -103,7 +109,13 @@ impl<H: Host> Installer<'_, H> {
     pub(super) fn check_assets(&self, manifest: &Manifest) -> Result<()> {
         for name in self.host.children(self.layout.assets)? {
             let path = self.asset(&name);
-            if matches!(name.as_str(), "account.import" | "group.import")
+            if name == STATE_BACKUP {
+                // Root-only, so the copy's contents cannot change after it is saved.
+                self.check_dir(&path, 0o700, ROOT, false)?;
+                if self.host.entry(&path)?.map(|entry| entry.kind) != Some(Kind::Directory) {
+                    return Err(Error::Foreign(path));
+                }
+            } else if matches!(name.as_str(), "account.import" | "group.import")
                 && self.layout.platform == Platform::MacOs
             {
                 let bytes = account::import_document(
@@ -130,7 +142,11 @@ impl<H: Host> Installer<'_, H> {
             }) {
                 continue;
             }
-            self.host.remove_file(&self.asset(&name))?;
+            if name == STATE_BACKUP {
+                self.host.remove_directory(&self.asset(&name), true)?;
+            } else {
+                self.host.remove_file(&self.asset(&name))?;
+            }
         }
         Ok(())
     }

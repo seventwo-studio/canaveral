@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
 pub(crate) const SCHEMA_VERSION: u32 = 8;
-const RAFT_FORMAT: u32 = 5;
+pub(crate) const RAFT_FORMAT: u32 = 5;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {

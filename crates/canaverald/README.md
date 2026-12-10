@@ -145,10 +145,10 @@ The installer creates the service account, starts the service on
 `127.0.0.1:8080` and reports the protected setup file's path when it is
 pending. Run the same command to verify or repair the installed version.
 To upgrade, run `sudo ./canaverald-next install` with the newer release.
-The installer checks the state-format version and restores the previous
-binary and service definition if activation fails. It keeps existing
-database contents and schema changes. Use `--allow-state-format-change`
-only for a deliberate format change with an independently verified backup.
+The installer checks the state formats and restores the previous binary and
+service definition if activation fails. Use `--allow-state-format-change`
+for a deliberate format change. The installer then copies the stopped state
+first and restores the copy if the upgrade rolls back.
 
 Choose one removal mode and run it from the external release executable.
 
@@ -201,8 +201,9 @@ is removed durably once the credential is redeemed or expires. The state
 owner can explicitly read a pending credential with `setup-credential`.
 Pass `--state-dir` when the daemon uses a custom directory.
 
-`canaverald --state-format-version` prints the state's format version
-without accessing state or configuration.
+`canaverald --state-format-version` prints the state's SQLite schema, Raft
+log format and snapshot format as `schema=N raft=N snapshot=TAG`, without
+accessing state or configuration.
 
 `status` gets installation, node and local control diagnostics through the API.
 `status --local` uses filesystem permissions and works without a session or
