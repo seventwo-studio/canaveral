@@ -1,5 +1,10 @@
 use super::*;
 
+mod cluster;
+pub(super) use cluster::{
+    cluster_guard, current_node, ephemeral_assign, ephemeral_unassign, node_defaults, node_ledger,
+};
+
 pub(super) struct Access {
     pub action: Action,
     pub target: Target,
@@ -22,11 +27,11 @@ impl Plan {
         }
     }
 
-    fn put(&mut self, key: RecordKey, row: Record) {
+    pub(super) fn put(&mut self, key: RecordKey, row: Record) {
         self.writes.push((key, row));
     }
 
-    fn upsert(&mut self, subject: Subject, value: Resource) {
+    pub(super) fn upsert(&mut self, subject: Subject, value: Resource) {
         self.put(RecordKey::Subject(subject), Record::Resource(value.clone()));
         if !matches!(subject, Subject::Account(_)) {
             self.events
@@ -53,7 +58,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
-        Initialise { .. } | RefreshOperatorSetup { .. } | ReportInventory { .. } => {
+        Initialise { .. } | RefreshOperatorSetup { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -61,12 +66,130 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             });
         }
+        ReportInventory { .. } => {
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            })
+        }
+        EnrolNode { node_id, .. } => return Ok(cluster::internal_access("enrol", node_id)),
+        ActivateNode { node, .. } => return Ok(cluster::internal_access("activate", node.node_id)),
+        PublishControlCa { node, .. } => {
+            return Ok(cluster::internal_access("publish-control-ca", node.node_id))
+        }
+        Assign { .. } | Unassign { .. } => {
+            return Ok(cluster::internal_access("scheduler", Uuid::nil()))
+        }
+        SetPlacementHold { node, .. } => {
+            return Ok(cluster::internal_access("placement-hold", node.node_id))
+        }
+        ReplaceNodeEnrolmentKey { node, .. } => {
+            return Ok(cluster::internal_access(
+                "replace-node-enrolment-key",
+                node.node_id,
+            ))
+        }
+        ConfigureNode { node, .. } => (
+            EDIT_NODE,
+            Target::Object(obj(Collection::Nodes, node.node_id)),
+            &[node.node_id],
+        ),
+        RemoveNode { node, .. } => (DELETE_NODE, Target::Installation, &[node.node_id]),
+        RotateNodeIdentity { node, .. } => {
+            (ROTATE_NODE_IDENTITY, Target::Installation, &[node.node_id])
+        }
+        SetNodeDefaults { .. } => (SET_NODE_DEFAULTS, Target::Installation, &[]),
+        CreateJoinToken { id, .. } => (CREATE_JOIN_TOKEN, Target::Installation, &[id]),
+        RevokeJoinToken { id } => (REVOKE_JOIN_TOKEN, Target::Installation, &[id]),
         EditInstallation { .. } => (EDIT_INSTALLATION, Target::Installation, &[]),
         EditNode { node_id, .. } => (
             EDIT_NODE,
             Target::Object(obj(Collection::Nodes, node_id)),
             &[node_id],
         ),
+        RelativeTime {
+            mutation: ref inner,
+            ..
+        } if matches!(
+            **inner,
+            CreateOrganisation { setup: Some(_), .. }
+                | CreateOrganisationMember { .. }
+                | IssueSetup { .. }
+                | IssueFirstOwnerSetup { .. }
+                | SignIn { .. }
+                | SubmitEphemeral { .. }
+                | RenewEphemeral { .. }
+        ) =>
+        {
+            return mutation_access(inner)
+        }
+        RelativeTime { .. } => return Err(ErrorCode::InvalidRequest.into()),
+        AdvanceClock { .. } => return Err(StoreError::Corrupt.into()),
+        SetEphemeralCeiling {
+            organisation_id, ..
+        } => (
+            SET_ORG_EPHEMERAL_CEILING,
+            Target::Organisation(organisation_id),
+            &[organisation_id],
+        ),
+        SetEphemeralPolicy { scope, .. } => match scope {
+            EphemeralScope::Organisation { organisation_id } => (
+                SET_ORG_EPHEMERAL_POLICY,
+                Target::Organisation(organisation_id),
+                &[organisation_id],
+            ),
+            EphemeralScope::Project { project } => (
+                SET_PROJECT_EPHEMERAL_POLICY,
+                Target::Project(project),
+                &[project.organisation_id, project.project_id],
+            ),
+        },
+        SubmitEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            SUBMIT_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        CancelEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            CANCEL_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        RenewEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            RENEW_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        ReleaseEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            RELEASE_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        AdmitEphemeral { .. }
+        | ReadyEphemeral { .. }
+        | ExpireEphemeral { .. }
+        | NoticeEphemeralPreemption { .. }
+        | CancelEphemeralPreemption { .. }
+        | FinishEphemeralPreemption { .. }
+        | FailEphemeral { .. }
+        | DestroyEphemeral { .. } => return Ok(cluster::internal_access("ephemeral", Uuid::nil())),
         CreateOrganisation {
             organisation_id, ..
         } => (
@@ -199,11 +322,14 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
 pub(super) fn prepare(
     reader: &impl Reader,
     identity: Identity,
-    command: &CommandV1,
+    command: &CommandV2,
 ) -> Decision<Plan> {
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
+            Err(StoreError::Corrupt.into())
+        }
         Mutation::Initialise {
             installation_id,
             node_id,
@@ -219,6 +345,13 @@ pub(super) fn prepare(
             name(node_name)?;
             expiry(at, operator_setup.expires_at, MAX_SETUP_LIFETIME)?;
             let mut plan = Plan::new(Applied::Empty);
+            plan.put(
+                RecordKey::Maintenance,
+                Record::Maintenance(Maintenance {
+                    at,
+                    ..maintenance::clock(reader)?
+                }),
+            );
             plan.upsert(
                 Subject::Installation,
                 Resource::Installation(Installation {
@@ -235,6 +368,11 @@ pub(super) fn prepare(
                 created_at: at,
                 version: 1,
                 inventory: inventory.clone(),
+                cluster: Box::new(NodeCluster {
+                    joined_at: at,
+                    updated_at: at,
+                    ..NodeCluster::default()
+                }),
             });
             plan.outcome = Applied::Resource(resource.clone());
             plan.upsert(Subject::Object(node), resource);
@@ -256,20 +394,6 @@ pub(super) fn prepare(
             put_bootstrap_setup(&mut plan, setup);
             Ok(plan)
         }
-        Mutation::ReportInventory { node_id, inventory } => {
-            let object = obj(Collection::Nodes, *node_id);
-            let Resource::Node(mut node) = required(reader, object)? else {
-                return Err(StoreError::Corrupt.into());
-            };
-            if inventory.reported_at <= node.inventory.reported_at {
-                return Ok(Plan::new(Applied::Empty));
-            }
-            node.inventory = inventory.clone();
-            Ok(Plan::returning(
-                Subject::Object(object),
-                bumped(Resource::Node(node))?,
-            ))
-        }
         Mutation::EditInstallation { name: new_name } => {
             name(new_name)?;
             let Some(Resource::Installation(mut value)) = resource(reader, Subject::Installation)?
@@ -285,15 +409,24 @@ pub(super) fn prepare(
         }
         Mutation::EditNode {
             node_id,
+            incarnation,
             name: new_name,
         } => {
             name(new_name)?;
             let object = obj(Collection::Nodes, *node_id);
-            let Resource::Node(mut value) = required(reader, object)? else {
-                return Err(StoreError::Corrupt.into());
-            };
+            let mut value = current_node(
+                reader,
+                NodeActor {
+                    node_id: *node_id,
+                    incarnation: *incarnation,
+                },
+            )?;
             expect_version(value.version, version)?;
+            if value.cluster.state == NodeState::Removed {
+                return Err(ErrorCode::NodeNotActive.into());
+            }
             value.name.clone_from(new_name);
+            value.cluster.updated_at = at;
             Ok(Plan::returning(
                 Subject::Object(object),
                 bumped(Resource::Node(value))?,
@@ -611,7 +744,7 @@ pub(super) fn prepare(
             verifier,
         } => {
             name(new_name)?;
-            if actions.len() > 1 {
+            if actions.len() > 2 || matches!(actions.as_slice(), [left, right] if left == right) {
                 return Err(ErrorCode::InvalidRequest.into());
             }
             required(reader, project_object(*project))?;
@@ -728,6 +861,21 @@ pub(super) fn prepare(
             );
             Ok(plan)
         }
+        mutation
+            if ephemeral::internal_command(mutation)
+                || matches!(
+                    mutation,
+                    Mutation::SetEphemeralCeiling { .. }
+                        | Mutation::SetEphemeralPolicy { .. }
+                        | Mutation::SubmitEphemeral { .. }
+                        | Mutation::CancelEphemeral { .. }
+                        | Mutation::RenewEphemeral { .. }
+                        | Mutation::ReleaseEphemeral { .. }
+                ) =>
+        {
+            ephemeral::prepare(reader, identity, command)
+        }
+        mutation => cluster::prepare(reader, identity, command, mutation),
     }
 }
 
@@ -762,7 +910,7 @@ fn person(identity: Identity) -> Decision<Uuid> {
     }
 }
 
-fn expect_version(actual: Version, given: Option<Version>) -> Decision<()> {
+pub(super) fn expect_version(actual: Version, given: Option<Version>) -> Decision<()> {
     match given {
         None => Err(ErrorCode::PreconditionRequired.into()),
         Some(expected) if expected != actual => Err(ErrorCode::VersionConflict.into()),
@@ -1228,6 +1376,10 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
         }
         Resource::Project(project) => {
             let scope = project.project;
+            let usage = ephemeral::usage(reader, EphemeralScope::Project { project: scope })?;
+            if usage.waiting.count != 0 || usage.held.count != 0 {
+                return Err(ErrorCode::ParentNotEmpty.into());
+            }
             if any_object(
                 reader,
                 Collection::ProjectKeys { project: scope },
@@ -1264,6 +1416,7 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
                 touch_project_member(reader, &mut plan, scope, organisation_member_id)?;
                 plan.delete(owner, version)?;
             }
+            ephemeral::drop_project(&mut plan, reader, scope)?;
             change_org_count(
                 &mut plan,
                 live_organisation(reader, scope.organisation_id)?,

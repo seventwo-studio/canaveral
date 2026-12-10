@@ -2,7 +2,7 @@ use crate::{
     config::{self, Serve},
     local, private_file,
 };
-use canaveral_domain::{CredentialKind, ErrorCode, MAX_SETUP_LIFETIME};
+use canaveral_domain::{CredentialKind, ErrorCode};
 use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
@@ -10,10 +10,11 @@ use serde_json::{json, Value};
 use std::{
     fmt,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use uuid::Uuid;
 
+mod cluster;
 mod resources;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -73,6 +74,19 @@ impl Args {
 #[derive(Subcommand)]
 enum Operation {
     Serve(Box<Serve>),
+    Join(crate::node_enrolment::Join),
+    Node {
+        #[command(subcommand)]
+        command: cluster::Node,
+    },
+    NodeDefaults {
+        #[command(subcommand)]
+        command: cluster::Defaults,
+    },
+    JoinToken {
+        #[command(subcommand)]
+        command: cluster::Token,
+    },
     #[cfg(feature = "installer")]
     Install(crate::install_cli::Install),
     #[cfg(feature = "installer")]
@@ -357,20 +371,13 @@ fn token(kind: CredentialKind) -> Result<String, Failure> {
         .map_err(|_| local("could not generate credentials"))
 }
 
-fn expires_at() -> u64 {
-    // Use a margin so ordinary clock skew does not exceed the 24 hour limit.
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        + MAX_SETUP_LIFETIME
-        - 60
-}
-
 pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     let command = args
         .command
         .expect("subcommand validated before starting the runtime");
+    if let Operation::Join(join) = command {
+        return crate::node_enrolment::join(join).await.map(Some);
+    }
     #[cfg(feature = "installer")]
     match &command {
         Operation::Install(options) => return crate::install_cli::install(options),
@@ -401,7 +408,12 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     };
     let api = Api::open(args.api, file, args.operation_id, args.ca_cert.as_deref())?;
     let result = match command {
-        Operation::Serve(_) | Operation::SetupCredential { .. } => unreachable!(),
+        Operation::Serve(_) | Operation::Join(_) | Operation::SetupCredential { .. } => {
+            unreachable!()
+        }
+        Operation::Node { command } => command.run(&api).await?,
+        Operation::NodeDefaults { command } => command.run(&api).await?,
+        Operation::JoinToken { command } => command.run(&api).await?,
         #[cfg(feature = "installer")]
         Operation::Install(_) | Operation::Uninstall(_) => unreachable!(),
         Operation::Setup {

@@ -8,7 +8,12 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 
 /// Only a local control-plane bootstrap can construct this identity.
 #[derive(Clone, Copy)]
-pub struct NodeIdentity(Uuid);
+pub struct NodeIdentity(NodeActor);
+
+impl NodeIdentity {
+    /// The in-memory bootstrap uses an installation-local node ID.
+    pub const TRANSIENT_NODE_ID: Uuid = Uuid::nil();
+}
 
 pub struct Bootstrap {
     pub node: NodeIdentity,
@@ -31,7 +36,7 @@ pub async fn initialise(
         host_enabled,
         Identity {
             installation_id: Uuid::new_v4(),
-            node_id: Uuid::new_v4(),
+            node_id: NodeIdentity::TRANSIENT_NODE_ID,
         },
         |_| Ok(()),
     )
@@ -70,7 +75,7 @@ async fn initialise_inner(
     identity: Identity,
     prepare_setup: impl FnOnce(&str) -> Result<(), ErrorCode>,
 ) -> ApiResult<Bootstrap> {
-    if let Some(node) = local_node(store).await? {
+    if let Some(node) = local_node(store, identity.node_id).await? {
         return Ok(Bootstrap {
             node,
             setup_credential: None,
@@ -98,30 +103,38 @@ async fn initialise_inner(
     .await?;
     match result {
         Applied::Resource(Resource::Node(node)) => Ok(Bootstrap {
-            node: NodeIdentity(node.id),
+            node: NodeIdentity(NodeActor {
+                node_id: node.id,
+                incarnation: node.cluster.incarnation,
+            }),
             setup_credential: Some(token),
         }),
         Applied::Empty => Ok(Bootstrap {
-            node: local_node(store).await?.ok_or(ErrorCode::Internal)?,
+            node: local_node(store, identity.node_id)
+                .await?
+                .ok_or(ErrorCode::Internal)?,
             setup_credential: None,
         }),
         _ => Err(ErrorCode::Internal.into()),
     }
 }
 
-async fn local_node(store: &impl Store) -> ApiResult<Option<NodeIdentity>> {
+async fn local_node(store: &impl Store, node_id: Uuid) -> ApiResult<Option<NodeIdentity>> {
     match store
         .read(Query {
             actor: Actor::Internal,
             at: now(),
-            kind: QueryKind::LocalNode,
+            kind: QueryKind::LocalNode { node_id },
         })
         .await?
     {
         Ok(Versioned {
             value: View::Resource(Resource::Node(node)),
             ..
-        }) => Ok(Some(NodeIdentity(node.id))),
+        }) => Ok(Some(NodeIdentity(NodeActor {
+            node_id: node.id,
+            incarnation: node.cluster.incarnation,
+        }))),
         Err(ErrorCode::NotFound) => Ok(None),
         Err(error) => Err(error.into()),
         _ => Err(ErrorCode::Internal.into()),
@@ -129,9 +142,13 @@ async fn local_node(store: &impl Store) -> ApiResult<Option<NodeIdentity>> {
 }
 
 async fn propose(store: &impl Store, mutation: Mutation) -> ApiResult<Applied> {
+    propose_as(store, Actor::Internal, mutation).await
+}
+
+async fn propose_as(store: &impl Store, actor: Actor, mutation: Mutation) -> ApiResult<Applied> {
     let Outcome::V1(result) = store
-        .propose(Command::V1(CommandV1 {
-            actor: Actor::Internal,
+        .propose(Command::V2(CommandV2 {
+            actor,
             at: now(),
             operation: None,
             if_match: None,
@@ -158,10 +175,12 @@ impl NodeIdentity {
             timer.tick().await;
             let result = async {
                 let inventory = inventory(state_directory, true).await?;
-                propose(
+                propose_as(
                     store,
+                    Actor::Node(self.0),
                     Mutation::ReportInventory {
-                        node_id: self.0,
+                        node_id: self.0.node_id,
+                        incarnation: self.0.incarnation,
                         inventory,
                     },
                 )
@@ -181,11 +200,11 @@ impl NodeIdentity {
     }
 }
 
-async fn inventory(directory: &Path, probes: bool) -> ApiResult<NodeInventory> {
+pub async fn inventory(directory: &Path, probes: bool) -> Result<NodeInventory, ErrorCode> {
     let path = directory.to_owned();
     tokio::task::spawn_blocking(move || probe(&path, probes))
         .await
-        .map_err(|_| ErrorCode::Internal.into())
+        .map_err(|_| ErrorCode::Internal)
 }
 
 fn output(command: &mut Process) -> Option<String> {
@@ -303,6 +322,7 @@ fn probe(directory: &Path, probes: bool) -> NodeInventory {
         architecture: std::env::consts::ARCH.to_owned(),
         logical_cpus,
         memory_bytes,
+        gpu_memory_bytes: None,
         reported_at: at,
         os_name,
         os_version,

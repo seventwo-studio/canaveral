@@ -1,59 +1,241 @@
 use super::*;
-use crate::{apple_protocol, Architecture, Limits};
+use crate::{
+    apple_protocol::{self, FIFO_FRAME_LIMIT},
+    Architecture, Limits,
+};
 use std::{
     os::unix::process::CommandExt,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        Arc, LazyLock, Weak,
     },
     thread,
     time::Instant,
 };
 
-type Work = (Frame<Request>, mpsc::SyncSender<io::Result<Frame<Reply>>>);
 const FIFO_NAMES: [&str; 2] = ["attach.in", "attach.out"];
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const KEEPALIVE_BOUND: Duration = Duration::from_millis(500);
+/// How long an unconfigured helper may take to exit on its own, and then to
+/// be reaped after it is killed. A new launch also waits this long for the
+/// previous helper of its instance to be gone.
+const END_BOUND: Duration = Duration::from_secs(1);
+const REAP_INTERVAL: Duration = Duration::from_millis(20);
+/// The shared name earlier helper builds wrote a bare generation to. This
+/// build never accepts it as stop proof; see `legacy_stop_proof`.
+const LEGACY_STOP_PROOF: &str = "framework-stopped.json";
 
-#[derive(Clone)]
-struct ProcessChannel {
-    child: Arc<Mutex<Child>>,
-    sender: mpsc::SyncSender<Work>,
+/// Each helper publishes stop proof under a name for its own launch
+/// generation, so a helper of one generation can never replace another
+/// generation's proof.
+fn stop_proof_path(directory: &Path, generation: Uuid) -> PathBuf {
+    directory.join(format!("framework-stopped-{generation}.json"))
 }
 
-impl Channel for ProcessChannel {
+/// Serialize the FIFO byte streams within this process. Mark the previous
+/// channel superseded only after the helper acknowledges an attach.
+type Gate = Mutex<Option<Weak<AtomicBool>>>;
+static CONTROLLERS: LazyLock<Mutex<HashMap<Uuid, Weak<Gate>>>> = LazyLock::new(Mutex::default);
+
+fn gate(generation: Uuid) -> Result<Arc<Gate>> {
+    let mut gates = CONTROLLERS.lock().map_err(|_| unknown())?;
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    if let Some(gate) = gates.get(&generation).and_then(Weak::upgrade) {
+        return Ok(gate);
+    }
+    let gate = Arc::new(Gate::default());
+    gates.insert(generation, Arc::downgrade(&gate));
+    Ok(gate)
+}
+
+enum Wire {
+    Stdio {
+        input: ChildStdin,
+        output: ChildStdout,
+    },
+    Fifo(FifoChannel),
+}
+
+enum Process {
+    /// A helper this process launched for the instance in `directory`. The
+    /// handle is kept until the child is reaped, so its PID cannot be reused
+    /// while this process may still signal it.
+    Child {
+        child: Mutex<Child>,
+        directory: PathBuf,
+    },
+    Watched(HelperIdentity, ProcessProbe),
+}
+
+impl Process {
+    /// True only once an owned child is definitely reaped. A poisoned lock
+    /// or a failed wait counts as still running, so a helper whose exit
+    /// cannot be confirmed keeps blocking its instance's next launch. A
+    /// watched helper is never reaped by this process.
+    fn reaped(&self) -> bool {
+        match self {
+            Process::Child { child, .. } => child
+                .lock()
+                .is_ok_and(|mut child| child_reaped(&mut child).unwrap_or(false)),
+            Process::Watched(..) => false,
+        }
+    }
+}
+
+/// Whether an owned child has been reaped. `ECHILD` means it is no longer a
+/// child of this process, which only a completed wait can cause.
+fn child_reaped(child: &mut Child) -> io::Result<bool> {
+    match child.try_wait() {
+        Ok(status) => Ok(status.is_some()),
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+struct ControlChannel {
+    wire: Mutex<Option<Wire>>,
+    gate: Arc<Gate>,
+    process: Arc<Process>,
+    broken: Arc<AtomicBool>,
+}
+
+impl ControlChannel {
+    fn new(wire: Wire, gate: Arc<Gate>, process: Process) -> Self {
+        Self {
+            wire: Mutex::new(Some(wire)),
+            gate,
+            process: Arc::new(process),
+            broken: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn keepalive(channel: &Arc<Self>) -> io::Result<()> {
+        let channel = Arc::downgrade(channel);
+        thread::Builder::new().spawn(move || loop {
+            thread::sleep(KEEPALIVE_INTERVAL);
+            let Some(channel) = channel.upgrade() else {
+                break;
+            };
+            if channel.broken.load(Ordering::Acquire) {
+                break;
+            }
+            // The helper measures idleness after an operation completes.
+            // A busy gate therefore needs no concurrent keepalive.
+            let Ok(_gate) = channel.gate.try_lock() else {
+                continue;
+            };
+            let result = channel.exchange_locked(
+                Frame {
+                    id: Uuid::new_v4().as_u64_pair().0,
+                    session: None,
+                    owner: None,
+                    message: Request::Hello {
+                        versions: vec![VERSION, LEGACY_VERSION],
+                    },
+                },
+                KEEPALIVE_BOUND,
+            );
+            // The helper's supported versions are fixed for a run, so this
+            // renegotiates the version the session already uses.
+            if !matches!(
+                result,
+                Ok(Frame {
+                    message: Reply::Hello {
+                        version: VERSION | LEGACY_VERSION
+                    },
+                    ..
+                })
+            ) {
+                channel.close();
+                break;
+            }
+        })?;
+        Ok(())
+    }
+
+    fn exchange_locked(&self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
+        let mut wire = self.wire.lock().map_err(|_| io::ErrorKind::Other)?;
+        if self.broken.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let deadline = Instant::now() + limit;
+        let id = frame.id;
+        let result = match wire.as_mut().ok_or(io::ErrorKind::NotConnected)? {
+            Wire::Stdio { input, output } => apple_protocol::write(
+                Budgeted {
+                    file: input,
+                    deadline,
+                },
+                &frame,
+            )
+            .and_then(|_| {
+                apple_protocol::read(Budgeted {
+                    file: output,
+                    deadline,
+                })
+            }),
+            Wire::Fifo(fifo) => fifo.exchange(frame, limit),
+        };
+        let result = result.and_then(|reply| {
+            if reply.id == id {
+                Ok(reply)
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        });
+        if result.as_ref().is_err()
+            || result.as_ref().is_ok_and(|reply| {
+                reply.message == Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            })
+        {
+            self.broken.store(true, Ordering::Release);
+            wire.take();
+        }
+        result
+    }
+
+    fn close(&self) {
+        self.broken.store(true, Ordering::Release);
+        if let Ok(mut wire) = self.wire.lock() {
+            wire.take();
+        }
+    }
+}
+
+impl Drop for ControlChannel {
+    fn drop(&mut self) {
+        reap_in_background(self.process.clone());
+    }
+}
+
+impl Channel for Arc<ControlChannel> {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
-        let (send, receive) = mpsc::sync_channel(1);
-        self.sender
-            .try_send((frame, send))
-            .map_err(io::Error::other)?;
-        receive.recv_timeout(limit).map_err(io::Error::other)?
+        let started = Instant::now();
+        let _gate = self.gate.lock().map_err(|_| io::ErrorKind::Other)?;
+        self.exchange_locked(frame, limit.saturating_sub(started.elapsed()))
+    }
+
+    fn broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
     }
 
     fn reaped(&mut self) -> io::Result<bool> {
-        Ok(self
-            .child
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?
-            .try_wait()?
-            .is_some())
-    }
-
-    fn terminate(&mut self, limit: Duration) -> io::Result<bool> {
-        let deadline = Instant::now() + limit;
-        if self.reaped()? {
-            return Ok(true);
-        }
-        self.child
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?
-            .kill()?;
-        while Instant::now() < deadline {
-            if self.reaped()? {
-                return Ok(true);
+        match &*self.process {
+            Process::Child { child, .. } => {
+                child_reaped(&mut *child.lock().map_err(|_| io::ErrorKind::Other)?)
             }
-            thread::sleep(Duration::from_millis(5));
+            Process::Watched(helper, probe) => probe.running(helper).map(|running| !running),
         }
-        Ok(false)
+    }
+}
+
+fn name_controller(current: &mut Option<Weak<AtomicBool>>, channel: &ControlChannel) {
+    if let Some(previous) = current
+        .replace(Arc::downgrade(&channel.broken))
+        .and_then(|previous| previous.upgrade())
+    {
+        previous.store(true, Ordering::Release);
     }
 }
 
@@ -62,11 +244,16 @@ impl Channel for ProcessChannel {
 #[derive(Clone)]
 pub struct NativeBackend {
     helper: PathBuf,
-    grace: Duration,
-    live: Arc<Mutex<HashMap<Uuid, ProcessChannel>>>,
-    attached: Arc<Mutex<HashMap<Uuid, SharedFifo>>>,
+    live: Arc<Mutex<HashMap<Uuid, Arc<ControlChannel>>>>,
+    attached: Arc<Mutex<HashMap<Uuid, Arc<ControlChannel>>>>,
     #[cfg(feature = "testing")]
     test_boot_session: Option<Uuid>,
+    #[cfg(feature = "testing")]
+    test_boot_session_unreadable: bool,
+    #[cfg(feature = "testing")]
+    test_signal_fails: bool,
+    #[cfg(feature = "testing")]
+    test_process_error: Option<i32>,
 }
 
 impl NativeBackend {
@@ -76,11 +263,16 @@ impl NativeBackend {
         }
         Ok(Self {
             helper,
-            grace: Duration::ZERO,
             live: Arc::default(),
             attached: Arc::default(),
             #[cfg(feature = "testing")]
             test_boot_session: None,
+            #[cfg(feature = "testing")]
+            test_boot_session_unreadable: false,
+            #[cfg(feature = "testing")]
+            test_signal_fails: false,
+            #[cfg(feature = "testing")]
+            test_process_error: None,
         })
     }
 
@@ -90,7 +282,148 @@ impl NativeBackend {
         self
     }
 
+    /// Behave as if reading the current boot session failed.
+    #[cfg(feature = "testing")]
+    pub fn with_test_boot_session_unreadable(mut self) -> Self {
+        self.test_boot_session_unreadable = true;
+        self
+    }
+
+    /// Behave as if signalling an unconfigured helper failed, so it outlives
+    /// the foreground cleanup and is left to the background reaper.
+    #[cfg(feature = "testing")]
+    pub fn with_test_signal_failure(mut self) -> Self {
+        self.test_signal_fails = true;
+        self
+    }
+
+    /// Behave as if every kernel process-information query about a recorded
+    /// helper failed with `errno`, as it does for another user's process.
+    #[cfg(feature = "testing")]
+    pub fn with_test_process_error(mut self, errno: i32) -> Self {
+        self.test_process_error = Some(errno);
+        self
+    }
+
+    fn probe(&self) -> ProcessProbe {
+        ProcessProbe {
+            #[cfg(feature = "testing")]
+            fail_with: self.test_process_error,
+        }
+    }
+
+    fn signals(&self) -> bool {
+        #[cfg(feature = "testing")]
+        if self.test_signal_fails {
+            return false;
+        }
+        true
+    }
+
+    /// Whether a helper launched for an earlier generation of the instance in
+    /// `directory` may still run: a child of this process that is not yet
+    /// reaped, or the recorded helper identity of the last launch.
+    fn previous_helper_alive(&self, directory: &Path) -> io::Result<bool> {
+        let owned = |process: &Process| {
+            matches!(process, Process::Child { directory: owner, .. } if owner == directory)
+                && !process.reaped()
+        };
+        // Take the locks one at a time: dropping a channel under the `live`
+        // lock registers its child with the reaper.
+        let pending = REAPER
+            .lock()
+            .map_err(|_| io::ErrorKind::Other)?
+            .children
+            .iter()
+            .any(|process| owned(process));
+        let live = || -> io::Result<bool> {
+            Ok(self
+                .live
+                .lock()
+                .map_err(|_| io::ErrorKind::Other)?
+                .values()
+                .any(|channel| owned(&channel.process)))
+        };
+        if pending || live()? {
+            return Ok(true);
+        }
+        // The earlier-boot rule comes first, from the evidence observation
+        // uses. Every launch rewrites `attach.json` before it spawns a
+        // helper, so a rendezvous from an earlier host boot means no helper
+        // for this instance has been spawned in this boot, whatever
+        // `helper-process.json` holds. Unreadable boot evidence establishes
+        // nothing and leaves the identity rules below.
+        if self.earlier_boot(directory, None) == Ok(true) {
+            return Ok(false);
+        }
+        let (_, helper) =
+            match load::<(Uuid, HelperIdentity)>(&directory.join("helper-process.json")) {
+                Ok(None) => return Ok(false),
+                Ok(Some(recorded)) => recorded,
+                Err(_) => return Err(io::ErrorKind::InvalidData.into()),
+            };
+        // Any doubt, including a refused query, is an error and refuses
+        // the launch: see `ProcessProbe::running`.
+        self.probe().running(&helper)
+    }
+
+    /// The earlier-boot rule shared by observation and relaunch admission:
+    /// true only when `attach.json` is readable and valid, names
+    /// `generation` (any generation when `None`), and records a boot
+    /// session other than the current one, which must also be readable.
+    fn earlier_boot(
+        &self,
+        directory: &Path,
+        generation: Option<Uuid>,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        let Some(record) = load_rendezvous(directory)
+            .map_err(|fault| evidence(EvidenceFile::Rendezvous, fault))?
+        else {
+            return Ok(false);
+        };
+        if generation.is_some_and(|generation| generation != record.generation) {
+            return Ok(false);
+        }
+        let boot = self
+            .boot_session()
+            .map_err(|_| evidence(EvidenceFile::BootSession, EvidenceFault::Unreadable))?;
+        Ok(record.boot != boot)
+    }
+
+    /// Whether this build's stop evidence establishes the run stopped, or
+    /// which evidence could not be used. The earlier-boot rule comes first,
+    /// as in relaunch admission, so an earlier-boot rendezvous establishes
+    /// the stop whatever the proof and identity files hold.
+    fn stop_evidence(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        let earlier = self.earlier_boot(directory, Some(run.generation));
+        if earlier == Ok(true) {
+            return Ok(true);
+        }
+        let proof = read_evidence::<serde_json::Value>(&stop_proof_path(directory, run.generation))
+            .map_err(|fault| evidence(EvidenceFile::StopProof, fault))?
+            .and_then(|value| serde_json::from_value::<StopProof>(value).ok());
+        if let Some(proof) = proof.filter(|proof| proof.generation == run.generation) {
+            if read_evidence::<(Uuid, HelperIdentity)>(&directory.join("helper-process.json"))
+                .map_err(|fault| evidence(EvidenceFile::HelperProcess, fault))?
+                .is_some_and(|(generation, helper)| {
+                    generation == run.generation && helper.pid == proof.helper_pid
+                })
+            {
+                return Ok(true);
+            }
+        }
+        earlier
+    }
+
     fn boot_session(&self) -> Result<Uuid> {
+        #[cfg(feature = "testing")]
+        if self.test_boot_session_unreadable {
+            return Err(DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId));
+        }
         #[cfg(feature = "testing")]
         if let Some(boot) = self.test_boot_session {
             return Ok(boot);
@@ -159,32 +492,44 @@ impl Backend for NativeBackend {
     }
 
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>> {
-        let mut fifos = Vec::new();
-        for name in FIFO_NAMES {
-            let path = directory.join(name);
-            if let Err(error) = fs::remove_file(&path) {
-                if error.kind() != io::ErrorKind::NotFound {
-                    return Err(unknown());
+        // Nothing has been spawned yet, so refusing here proves the
+        // generation never ran.
+        private_directory(directory)
+            .map_err(|_| DriverError::Failed(ErrorCode::StateDirectoryMustBeOwnerOnly))?;
+        let rendezvous = || -> Result<Arc<Gate>> {
+            let mut fifos = Vec::new();
+            for name in FIFO_NAMES {
+                let path = directory.join(name);
+                if let Err(error) = fs::remove_file(&path) {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        return Err(unknown());
+                    }
                 }
-            }
-            if !self.grace.is_zero() {
                 let file = private_fifo(&path, true).map_err(|_| unknown())?;
                 fifos.push(FifoIdentity::of(&file.metadata().map_err(|_| unknown())?));
             }
-        }
-        save(
-            &directory.join("attach.json"),
-            &Rendezvous {
-                generation: run.generation,
-                boot: self.boot_session()?,
-                ticket: Uuid::new_v4(),
-                grace_nanos: self.grace.as_nanos() as u64,
-                fifos,
-            },
-        )?;
+            remove_stale_proofs(directory, run.generation);
+            let gate = gate(run.generation)?;
+            save(
+                &directory.join("attach.json"),
+                &Rendezvous {
+                    generation: run.generation,
+                    boot: self.boot_session()?,
+                    ticket: Uuid::new_v4(),
+                    fifos,
+                },
+            )?;
+            Ok(gate)
+        };
+        let gate =
+            rendezvous().map_err(|_| DriverError::Failed(ErrorCode::CannotLaunchWatchdog))?;
         let mut command = Command::new(&self.helper);
+        // The generation is the helper's immutable launch binding: it accepts
+        // only a rendezvous for this generation and publishes stop proof only
+        // for it, whatever a later launch writes to the shared names.
         command
             .arg(std::process::id().to_string())
+            .arg(run.generation.to_string())
             .current_dir(directory)
             .env_clear()
             .stdin(Stdio::piped())
@@ -206,10 +551,13 @@ impl Backend for NativeBackend {
                 Ok(())
             });
         }
+        // std reaps a child whose exec failed before spawn returns an error,
+        // so an error here means no helper process exists for this generation.
         let mut child = command
             .spawn()
             .map_err(|_| DriverError::Failed(ErrorCode::CannotLaunchWatchdog))?;
-        let record_identity = helper_identity(child.id())
+        let record_identity = ProcessProbe::default()
+            .identity(child.id())
             .ok()
             .flatten()
             .ok_or_else(unknown)
@@ -219,35 +567,50 @@ impl Backend for NativeBackend {
                     &(run.generation, helper),
                 )
             });
-        if let Err(error) = record_identity {
-            // No request has been sent to this child.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-        let mut input = child.stdin.take().ok_or_else(unknown)?;
-        let mut output = child.stdout.take().ok_or_else(unknown)?;
-        let (sender, receiver) = mpsc::sync_channel::<Work>(1);
-        let worker = thread::Builder::new().spawn(move || {
-            while let Ok((frame, reply)) = receiver.recv() {
-                let result = apple_protocol::write(&mut input, &frame)
-                    .and_then(|_| apple_protocol::read(&mut output));
-                let failed = result.is_err();
-                let _ = reply.send(result);
-                if failed {
-                    break;
+        let wire = record_identity.and_then(|_| {
+            let input = child.stdin.take().ok_or_else(unknown)?;
+            let output = child.stdout.take().ok_or_else(unknown)?;
+            use std::os::fd::AsRawFd;
+            for fd in [input.as_raw_fd(), output.as_raw_fd()] {
+                // SAFETY: fd is an open, owned pipe endpoint.
+                if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+                    return Err(unknown());
                 }
             }
+            Ok(Wire::Stdio { input, output })
         });
-        if worker.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(unknown());
-        }
-        let channel = ProcessChannel {
-            child: Arc::new(Mutex::new(child)),
-            sender,
+        let process = |child| Process::Child {
+            child: Mutex::new(child),
+            directory: directory.to_owned(),
         };
+        let wire = match wire {
+            Ok(wire) => wire,
+            // No request reached the helper, so it holds no guest. A helper
+            // that cannot be reaped leaves the launch uncertain.
+            Err(error) => {
+                drop(child.stdin.take());
+                drop(child.stdout.take());
+                return Err(if end_child(Arc::new(process(child)), self.signals()) {
+                    DriverError::Failed(ErrorCode::CannotLaunchWatchdog)
+                } else {
+                    error
+                });
+            }
+        };
+        let channel = Arc::new(ControlChannel::new(wire, gate, process(child)));
+        {
+            let mut current = channel.gate.lock().map_err(|_| unknown())?;
+            name_controller(&mut current, &channel);
+        }
+        if ControlChannel::keepalive(&channel).is_err() {
+            // No request has reached the helper yet.
+            channel.close();
+            return Err(if end_child(channel.process.clone(), self.signals()) {
+                DriverError::Failed(ErrorCode::CannotLaunchWatchdog)
+            } else {
+                unknown()
+            });
+        }
         self.live
             .lock()
             .map_err(|_| unknown())?
@@ -280,6 +643,8 @@ impl Backend for NativeBackend {
             Some(mut channel) => {
                 if channel.reaped().map_err(|_| unknown())? {
                     Recovery::Reaped
+                } else if channel.broken() {
+                    return self.attach(run, directory, owner);
                 } else {
                     Recovery::Connected(Box::new(channel))
                 }
@@ -289,35 +654,256 @@ impl Backend for NativeBackend {
     }
     fn release(&self, run: &RunRef) {
         if let Ok(mut attached) = self.attached.lock() {
-            attached.remove(&run.generation);
+            if let Some(channel) = attached.remove(&run.generation) {
+                channel.close();
+            }
         }
         if let Ok(mut live) = self.live.lock() {
             if let Some(channel) = live.remove(&run.generation) {
-                let child = channel.child.clone();
-                drop(channel);
-                // A terminal generation needs no control channel. Kill any
-                // remaining directly owned child so a blocked pipe read ends.
-                let _ = thread::Builder::new().spawn(move || {
-                    if let Ok(mut child) = child.lock() {
-                        if matches!(child.try_wait(), Ok(None)) {
-                            let _ = child.kill();
-                        }
-                        let _ = child.wait();
-                    }
-                });
+                channel.close();
             }
         }
     }
 
-    fn stopped_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
-        if load::<Uuid>(&directory.join("framework-stopped.json"))? == Some(run.generation) {
-            return Ok(true);
+    /// An attached helper is not this process's child, so it is only
+    /// disconnected; it holds no guest.
+    fn discard(&self, run: &RunRef) {
+        if let Some(channel) = self
+            .attached
+            .lock()
+            .ok()
+            .and_then(|mut attached| attached.remove(&run.generation))
+        {
+            channel.close();
         }
-        let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
-            return Ok(false);
-        };
-        Ok(record.generation == run.generation && record.boot != self.boot_session()?)
+        if let Some(channel) = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|mut live| live.remove(&run.generation))
+        {
+            channel.close();
+            end_child(channel.process.clone(), self.signals());
+        }
     }
+
+    /// Called under the instance lock before a new generation's intent is
+    /// persisted. Every launch rewrites the shared rendezvous names, so wait
+    /// briefly for the previous helper to be gone and otherwise refuse.
+    fn admit_launch(&self, directory: &Path) -> Result<()> {
+        let deadline = Instant::now() + END_BOUND;
+        loop {
+            match self.previous_helper_alive(directory) {
+                Ok(false) => return Ok(()),
+                Ok(true) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(true) => {
+                    return Err(DriverError::Refused(
+                        ErrorCode::InstanceStillHasALiveProcess,
+                    ))
+                }
+                Err(_) => return Err(DriverError::Refused(ErrorCode::CannotVerifyProcessIdentity)),
+            }
+        }
+    }
+
+    /// Framework stop proof counts only from the file for this generation,
+    /// only for the generation it names, and only when it names the helper
+    /// process recorded for that generation.
+    fn stopped_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
+        self.stop_evidence(run, directory).map_err(driver_error)
+    }
+
+    /// Earlier helper builds wrote only the bare generation to the shared
+    /// `framework-stopped.json`. A stale helper could have written it, so
+    /// it is never stop proof; the upgrade preflight reports it.
+    fn legacy_stop_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
+        self.legacy_evidence(run, directory).map_err(driver_error)
+    }
+
+    fn legacy_proof_only(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        Ok(!self.stop_evidence(run, directory)? && self.legacy_evidence(run, directory)?)
+    }
+}
+
+impl NativeBackend {
+    fn legacy_evidence(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        Ok(
+            read_evidence::<serde_json::Value>(&directory.join(LEGACY_STOP_PROOF))
+                .map_err(|fault| evidence(EvidenceFile::LegacyStopProof, fault))?
+                .and_then(|value| serde_json::from_value::<Uuid>(value).ok())
+                == Some(run.generation),
+        )
+    }
+}
+
+fn evidence(file: EvidenceFile, fault: EvidenceFault) -> UnreadableEvidence {
+    UnreadableEvidence { file, fault }
+}
+
+/// The error observation has always reported for evidence it cannot use.
+fn driver_error(evidence: UnreadableEvidence) -> DriverError {
+    if evidence.file == EvidenceFile::BootSession {
+        DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId)
+    } else {
+        unknown()
+    }
+}
+
+/// Remove stop proof that names other generations, including the legacy
+/// shared name. Called under the instance lock once a new generation's
+/// intent is persisted, so the earlier run's proof is no longer read.
+fn remove_stale_proofs(directory: &Path, current: Uuid) {
+    let keep = stop_proof_path(directory, current);
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let stale = path != keep
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("framework-stopped") && name.ends_with(".json")
+                });
+        if stale {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+trait Reapable {
+    fn reaped(&self) -> bool;
+}
+
+impl Reapable for Process {
+    fn reaped(&self) -> bool {
+        Process::reaped(self)
+    }
+}
+
+/// Helpers this process gave up controlling before they were reaped. One
+/// thread polls all of them and keeps every `Child` until it is reaped. A
+/// helper that refuses to die, or whose exit cannot be confirmed, stays
+/// registered and blocks a new launch of its instance (`admit_launch`).
+struct Reaper<P> {
+    children: Vec<Arc<P>>,
+    polling: bool,
+}
+
+impl<P> Default for Reaper<P> {
+    fn default() -> Self {
+        Self {
+            children: Vec::new(),
+            polling: false,
+        }
+    }
+}
+
+impl<P: Reapable> Reaper<P> {
+    /// Register a child once. Both cleanup paths that give up a child hold
+    /// the same `Arc`, so a child is identified by that allocation, never by
+    /// its PID: once `admit_launch` has reaped a child, its PID can name a
+    /// new child before the next poll drops the old entry.
+    fn register(&mut self, process: Arc<P>) {
+        if !self
+            .children
+            .iter()
+            .any(|known| Arc::ptr_eq(known, &process))
+        {
+            self.children.push(process);
+        }
+    }
+
+    /// Drop reaped children. True while any remain.
+    fn sweep(&mut self) -> bool {
+        self.children.retain(|process| !process.reaped());
+        !self.children.is_empty()
+    }
+}
+
+static REAPER: LazyLock<Mutex<Reaper<Process>>> = LazyLock::new(Mutex::default);
+
+fn reap_in_background(process: Arc<Process>) {
+    if !matches!(&*process, Process::Child { .. }) || process.reaped() {
+        return;
+    }
+    let Ok(mut reaper) = REAPER.lock() else {
+        return;
+    };
+    reaper.register(process);
+    if !reaper.polling {
+        // A failed spawn keeps the handles; the next registration retries.
+        reaper.polling = thread::Builder::new()
+            .name("canaveral-helper-reaper".into())
+            .spawn(poll_reaper)
+            .is_ok();
+    }
+}
+
+fn poll_reaper() {
+    loop {
+        thread::sleep(REAP_INTERVAL);
+        let Ok(mut reaper) = REAPER.lock() else {
+            return;
+        };
+        if !reaper.sweep() {
+            reaper.polling = false;
+            return;
+        }
+    }
+}
+
+/// End a launched helper whose input is already closed and which holds no
+/// guest: wait briefly for it to exit on its own, then kill it. The signal
+/// targets the owned `Child` under the same lock as `try_wait`, so it cannot
+/// reach a reused PID. True once it is reaped; otherwise the shared reaper
+/// keeps it.
+fn end_child(process: Arc<Process>, signal: bool) -> bool {
+    let Process::Child { child, .. } = &*process else {
+        return false;
+    };
+    let reaped_by = |deadline: Instant| loop {
+        if child
+            .lock()
+            .is_ok_and(|mut child| matches!(child_reaped(&mut child), Ok(true)))
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    if reaped_by(Instant::now() + END_BOUND) {
+        return true;
+    }
+    if signal {
+        if let Ok(mut child) = child.lock() {
+            let _ = child.kill();
+        }
+    }
+    if reaped_by(Instant::now() + END_BOUND) {
+        return true;
+    }
+    reap_in_background(process);
+    false
+}
+
+/// Written by the helper launched for `generation` once the framework
+/// confirms its guest stopped or no guest was created.
+#[derive(Deserialize)]
+struct StopProof {
+    generation: Uuid,
+    helper_pid: u32,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -325,9 +911,28 @@ struct Rendezvous {
     generation: Uuid,
     boot: Uuid,
     ticket: Uuid,
-    grace_nanos: u64,
     #[serde(default)]
     fifos: Vec<FifoIdentity>,
+}
+
+fn load_rendezvous(directory: &Path) -> std::result::Result<Option<Rendezvous>, EvidenceFault> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    private_directory(directory).map_err(|_| EvidenceFault::NotPrivate)?;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory.join("attach.json"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(EvidenceFault::Unreadable),
+    };
+    let info = file.metadata().map_err(|_| EvidenceFault::Unreadable)?;
+    // SAFETY: geteuid has no arguments or preconditions.
+    if !info.is_file() || info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
+        return Err(EvidenceFault::NotPrivate);
+    }
+    serde_json::from_reader(file).map(Some).map_err(json_fault)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
@@ -351,68 +956,145 @@ struct HelperIdentity {
     pid: u32,
     start_seconds: u64,
     start_micros: u64,
+    /// The kernel's `p_uniqueid`: assigned at fork from a per-boot counter,
+    /// never reused within a boot, and readable whatever the process's user.
+    /// Records from earlier builds lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unique_id: Option<u64>,
 }
 
-fn helper_identity(pid: u32) -> io::Result<Option<HelperIdentity>> {
-    let pid_native = i32::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
-    if pid_native <= 1 {
-        return Err(io::ErrorKind::InvalidInput.into());
+/// Darwin `SZOMB` from sys/proc.h. A zombie can no longer execute.
+const ZOMBIE: u32 = 5;
+/// `PROC_PIDUNIQIDENTIFIERINFO` from sys/proc_info.h. Unlike
+/// `PROC_PIDTBSDINFO`, the kernel answers it for any user's process.
+const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+/// `struct proc_uniqidentifierinfo` from sys/proc_info.h.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UniqueIdentifierInfo {
+    executable_uuid: [u8; 16],
+    unique_id: u64,
+    parent_unique_id: u64,
+    id_version: i32,
+    reserved: [u32; 1],
+    reserved_more: [u64; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<UniqueIdentifierInfo>() == 56);
+
+/// Kernel process-information queries. Tests inject a failure through
+/// `NativeBackend::with_test_process_error`.
+#[derive(Clone, Copy, Default)]
+struct ProcessProbe {
+    #[cfg(feature = "testing")]
+    fail_with: Option<i32>,
+}
+
+impl ProcessProbe {
+    /// `Ok(None)` only when the kernel reports no such process (`ESRCH`,
+    /// which Darwin also returns for a zombie).
+    fn pidinfo<T: Copy>(self, pid: u32, flavor: libc::c_int) -> io::Result<Option<T>> {
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut buffer = std::mem::MaybeUninit::<T>::uninit();
+        let size =
+            i32::try_from(std::mem::size_of::<T>()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let result = self.query(pid, flavor, buffer.as_mut_ptr().cast(), size);
+        match result {
+            // SAFETY: the query delivered a full record of the requested size.
+            Ok(()) => Ok(Some(unsafe { buffer.assume_init() })),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
-    let mut buffer = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    // SAFETY: proc_pidinfo writes at most size bytes into our aligned storage.
-    let count = unsafe {
-        libc::proc_pidinfo(
-            pid_native,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            buffer.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if count != size {
+
+    fn query(
+        self,
+        pid: i32,
+        flavor: libc::c_int,
+        buffer: *mut libc::c_void,
+        size: i32,
+    ) -> io::Result<()> {
+        #[cfg(feature = "testing")]
+        if let Some(errno) = self.fail_with {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        // SAFETY: proc_pidinfo writes at most size bytes into the caller's
+        // storage of exactly that size.
+        let count = unsafe { libc::proc_pidinfo(pid, flavor, 0, buffer, size) };
+        if count == size {
+            return Ok(());
+        }
         let error = io::Error::last_os_error();
-        return if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(None)
+        // A short record is never a definite answer.
+        Err(if count > 0 || error.raw_os_error() == Some(0) {
+            io::ErrorKind::InvalidData.into()
         } else {
-            Err(error)
-        };
+            error
+        })
     }
-    // SAFETY: a full record was delivered by proc_pidinfo above.
-    let record = unsafe { buffer.assume_init() };
-    // Darwin sys/proc.h defines SZOMB as 5. A zombie can no longer execute.
-    if record.pbi_status == 5 {
-        return Ok(None);
-    }
-    Ok(Some(HelperIdentity {
-        pid,
-        start_seconds: record.pbi_start_tvsec,
-        start_micros: record.pbi_start_tvusec,
-    }))
-}
 
-fn terminate_helper(helper: HelperIdentity, limit: Duration) -> io::Result<bool> {
-    let deadline = Instant::now() + limit;
-    if helper_identity(helper.pid)? != Some(helper) {
-        return Ok(true);
+    fn unique_id(self, pid: u32) -> io::Result<Option<u64>> {
+        Ok(self
+            .pidinfo::<UniqueIdentifierInfo>(pid, PROC_PIDUNIQIDENTIFIERINFO)?
+            .map(|info| info.unique_id))
     }
-    // SAFETY: the PID is the positive PID just checked against the recorded
-    // start time. Darwin's kill still has a check-to-signal scheduling window.
-    if unsafe { libc::kill(helper.pid as i32, libc::SIGKILL) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error);
+
+    /// The identity of a live helper this process just spawned. It is an
+    /// unreaped child, so its PID cannot change between the two queries.
+    fn identity(self, pid: u32) -> io::Result<Option<HelperIdentity>> {
+        if pid <= 1 {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
+        let Some(info) = self.pidinfo::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO)? else {
+            return Ok(None);
+        };
+        if info.pbi_status == ZOMBIE {
+            return Ok(None);
+        }
+        Ok(self.unique_id(pid)?.map(|unique_id| HelperIdentity {
+            pid,
+            start_seconds: info.pbi_start_tvsec,
+            start_micros: info.pbi_start_tvusec,
+            unique_id: Some(unique_id),
+        }))
     }
-    loop {
-        if helper_identity(helper.pid)? != Some(helper) {
-            return Ok(true);
+
+    /// Whether the recorded helper still runs. Only a definite kernel answer
+    /// counts as gone: no such process, a zombie, or a different process at
+    /// the PID. A different process is identified by its unique ID, which
+    /// the kernel reports for any user's process; a record from an earlier
+    /// build has only the start time, which it reports only for this
+    /// user's. Every other failure, including `EPERM`, is an error.
+    fn running(self, recorded: &HelperIdentity) -> io::Result<bool> {
+        let pid = recorded.pid;
+        if pid <= 1 {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let Some(unique) = recorded.unique_id else {
+            return Ok(self
+                .pidinfo::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO)?
+                .is_some_and(|info| {
+                    info.pbi_status != ZOMBIE
+                        && (info.pbi_start_tvsec, info.pbi_start_tvusec)
+                            == (recorded.start_seconds, recorded.start_micros)
+                }));
+        };
+        if self.unique_id(pid)? != Some(unique) {
             return Ok(false);
         }
-        thread::sleep(remaining.min(Duration::from_millis(5)));
+        let status = self
+            .pidinfo::<libc::proc_bsdshortinfo>(pid, libc::PROC_PIDT_SHORTBSDINFO)?
+            .map(|info| info.pbsi_status);
+        if status.is_none_or(|status| status == ZOMBIE) {
+            return Ok(false);
+        }
+        // The status belongs to the recorded helper only if the PID still
+        // names it; if not, the helper is gone.
+        Ok(self.unique_id(pid)? == Some(unique))
     }
 }
 
@@ -438,44 +1120,34 @@ fn boot_session() -> Result<Uuid> {
         .ok_or(DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId))
 }
 
-#[derive(Clone)]
-struct SharedFifo {
-    wire: Arc<Mutex<FifoChannel>>,
-    helper: HelperIdentity,
-    broken: Arc<AtomicBool>,
+/// FIFOs carry no peer credentials. The attach capability is the ticket in
+/// `attach.json` together with owner-only permissions on the instance
+/// directory and both FIFOs, so refuse any wider mode or another owner.
+fn private_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let info = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no arguments or preconditions.
+    if !info.is_dir() || info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
-impl Channel for SharedFifo {
-    fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
-        let id = frame.id;
-        let result = self
-            .wire
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?
-            .exchange(frame, limit);
-        if result.as_ref().is_err() || result.as_ref().is_ok_and(|reply| reply.id != id) {
-            self.broken.store(true, Ordering::Release);
-        }
-        result
+fn private_fifo_metadata(info: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    // SAFETY: geteuid has no arguments or preconditions.
+    if !info.file_type().is_fifo()
+        || info.mode() & 0o077 != 0
+        || info.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
-
-    fn broken(&self) -> bool {
-        self.broken.load(Ordering::Acquire)
-    }
-
-    fn reaped(&mut self) -> io::Result<bool> {
-        helper_identity(self.helper.pid).map(|current| current != Some(self.helper))
-    }
-    fn terminate(&mut self, limit: Duration) -> io::Result<bool> {
-        terminate_helper(self.helper, limit)
-    }
+    Ok(())
 }
 
 fn private_fifo(path: &Path, create: bool) -> io::Result<File> {
-    use std::os::unix::{
-        ffi::OsStrExt,
-        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
-    };
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    private_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     if create {
         let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: name is a valid NUL-terminated path in the private instance directory.
@@ -488,14 +1160,7 @@ fn private_fifo(path: &Path, create: bool) -> io::Result<File> {
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
-    let info = file.metadata()?;
-    // SAFETY: geteuid has no arguments or preconditions.
-    if !info.file_type().is_fifo()
-        || info.mode() & 0o077 != 0
-        || info.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    private_fifo_metadata(&file.metadata()?)?;
     Ok(file)
 }
 
@@ -504,16 +1169,25 @@ struct FifoChannel {
     request: File,
     reply: File,
     identities: [FifoIdentity; 2],
+    /// Issued by the helper's attach acknowledgement and sent on every
+    /// later request over these FIFOs.
+    session: Option<Uuid>,
 }
 
 impl FifoChannel {
+    /// Checked before every write and read: the directory and both FIFOs are
+    /// still owner-only and owned by this user, and the names still refer to
+    /// the FIFOs that were opened and recorded at launch.
     fn verify(&self) -> io::Result<()> {
+        private_directory(&self.directory)?;
         for ((file, name), identity) in [&self.request, &self.reply]
             .into_iter()
             .zip(FIFO_NAMES)
             .zip(self.identities)
         {
-            if FifoIdentity::of(&file.metadata()?) != identity
+            let opened = file.metadata()?;
+            private_fifo_metadata(&opened)?;
+            if FifoIdentity::of(&opened) != identity
                 || FifoIdentity::of(&fs::symlink_metadata(self.directory.join(name))?) != identity
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -523,13 +1197,13 @@ impl FifoChannel {
     }
 }
 
-struct Budgeted<'a> {
-    file: &'a mut File,
+struct Budgeted<'a, T> {
+    file: &'a mut T,
     deadline: Instant,
 }
 
-impl Budgeted<'_> {
-    fn retry<T>(&mut self, mut call: impl FnMut(&mut File) -> io::Result<T>) -> io::Result<T> {
+impl<T> Budgeted<'_, T> {
+    fn retry<R>(&mut self, mut call: impl FnMut(&mut T) -> io::Result<R>) -> io::Result<R> {
         loop {
             if Instant::now() >= self.deadline {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -545,12 +1219,12 @@ impl Budgeted<'_> {
     }
 }
 
-impl io::Read for Budgeted<'_> {
+impl<T: io::Read> io::Read for Budgeted<'_, T> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.retry(|file| file.read(bytes))
     }
 }
-impl io::Write for Budgeted<'_> {
+impl<T: io::Write> io::Write for Budgeted<'_, T> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.retry(|file| file.write(bytes))
     }
@@ -559,48 +1233,86 @@ impl io::Write for Budgeted<'_> {
     }
 }
 
-impl Channel for FifoChannel {
+impl FifoChannel {
+    /// Drop reply bytes left by an exchange an earlier channel abandoned.
+    fn discard_stale_replies(&mut self) -> io::Result<()> {
+        use io::Read;
+        self.verify()?;
+        let mut junk = [0u8; 4096];
+        for _ in 0..256 {
+            match self.reply.read(&mut junk) {
+                Ok(0) => return Ok(()),
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    }
+
+    /// Like `exchange`, but skips whole replies to abandoned requests that the
+    /// helper wrote after the discard. Frames are written in one write each.
+    fn exchange_fresh(
+        &mut self,
+        frame: Frame<Request>,
+        limit: Duration,
+    ) -> io::Result<Frame<Reply>> {
+        let deadline = Instant::now() + limit;
+        self.discard_stale_replies()?;
+        let id = frame.id;
+        let mut reply = self.exchange(frame, deadline.saturating_duration_since(Instant::now()))?;
+        while reply.id != id {
+            self.verify()?;
+            reply = apple_protocol::read_limited(
+                Budgeted {
+                    file: &mut self.reply,
+                    deadline,
+                },
+                FIFO_FRAME_LIMIT,
+            )?;
+        }
+        Ok(reply)
+    }
+}
+
+impl FifoChannel {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
         self.verify()?;
         let deadline = Instant::now() + limit;
-        apple_protocol::write(
+        let frame = Frame {
+            session: self.session,
+            ..frame
+        };
+        apple_protocol::write_limited(
             Budgeted {
                 file: &mut self.request,
                 deadline,
             },
             &frame,
+            FIFO_FRAME_LIMIT,
         )?;
         self.verify()?;
-        apple_protocol::read(Budgeted {
-            file: &mut self.reply,
-            deadline,
-        })
-    }
-
-    fn reaped(&mut self) -> io::Result<bool> {
-        Ok(false)
-    }
-    fn terminate(&mut self, _: Duration) -> io::Result<bool> {
-        Ok(false)
+        apple_protocol::read_limited(
+            Budgeted {
+                file: &mut self.reply,
+                deadline,
+            },
+            FIFO_FRAME_LIMIT,
+        )
     }
 }
 
 impl NativeBackend {
-    pub fn with_reconnect_grace(mut self, grace: Duration) -> Result<Self> {
-        if grace > Duration::from_secs(5) {
-            return Err(DriverError::Refused(ErrorCode::DeadlineIsOutOfRange));
-        }
-        self.grace = grace;
-        Ok(self)
-    }
-
     fn attach(
         &self,
         run: &RunRef,
         directory: &Path,
         owner: Option<SupervisorToken>,
     ) -> Result<Recovery> {
-        let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
+        let gate = gate(run.generation)?;
+        let mut current = gate.try_lock().map_err(|_| unknown())?;
+        let Some(record) = load_rendezvous(directory).map_err(|_| unknown())? else {
             return Ok(Recovery::Unknown);
         };
         if record.generation != run.generation || record.boot != self.boot_session()? {
@@ -614,46 +1326,55 @@ impl NativeBackend {
         if generation != run.generation {
             return Ok(Recovery::Unknown);
         }
-        if helper_identity(helper.pid).map_err(|_| unknown())? != Some(helper) {
+        if !self.probe().running(&helper).map_err(|_| unknown())? {
             return Ok(Recovery::Reaped);
         }
         let Ok(identities) = record.fifos.try_into() else {
             return Ok(Recovery::Unknown);
         };
-        if record.grace_nanos == 0 {
-            return Ok(Recovery::Unknown);
-        }
         let mut channel = FifoChannel {
             directory: directory.to_owned(),
             request: private_fifo(&directory.join("attach.in"), false).map_err(|_| unknown())?,
             reply: private_fifo(&directory.join("attach.out"), false).map_err(|_| unknown())?,
             identities,
+            session: None,
         };
         let request = Request::Attach {
             run: run.clone(),
             ticket: record.ticket,
             parent_pid: std::process::id(),
         };
-        // A leftover reply from an earlier owner cannot complete a new attachment.
+        // A leftover reply from an earlier owner or an abandoned exchange
+        // cannot complete a new attachment: the ID is fresh and stale frames
+        // are skipped. The helper admits this attach either after it lost its
+        // parent or, while attached over the FIFO, when the presented parent
+        // PID matches the one it watches. The PID is unauthenticated and only
+        // keeps honest callers apart; the capability is the current ticket.
+        // A protected run also requires the supervisor token here, because an
+        // accepted attach revokes the supervisor's current channel.
         let id = Uuid::new_v4().as_u64_pair().0;
-        match channel.exchange(
+        match channel.exchange_fresh(
             Frame {
                 id,
-                message: request,
+                session: None,
                 owner,
+                message: request,
             },
             RPC_BOUND,
         ) {
             Ok(Frame {
                 id: reply_id,
-                message: Reply::Ack,
+                message: Reply::Attached { session },
                 ..
             }) if reply_id == id => {
-                let shared = SharedFifo {
-                    wire: Arc::new(Mutex::new(channel)),
-                    helper,
-                    broken: Arc::default(),
-                };
+                channel.session = Some(session);
+                let shared = Arc::new(ControlChannel::new(
+                    Wire::Fifo(channel),
+                    gate.clone(),
+                    Process::Watched(helper, self.probe()),
+                ));
+                name_controller(&mut current, &shared);
+                ControlChannel::keepalive(&shared).map_err(|_| unknown())?;
                 self.attached
                     .lock()
                     .map_err(|_| unknown())?
@@ -668,45 +1389,161 @@ impl NativeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn recovered_termination_does_not_signal_a_reused_pid() {
-        const CHILD: &str = "CANAVERAL_APPLE_IDENTITY_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let _ = io::stdin().read(&mut [0]);
-            return;
+    /// A child as the reaper sees it: a PID and whether it has been reaped.
+    struct FakeChild {
+        _pid: u32,
+        reaped: AtomicBool,
+    }
+
+    impl Reapable for FakeChild {
+        fn reaped(&self) -> bool {
+            self.reaped.load(Ordering::Acquire)
         }
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "apple::native::tests::recovered_termination_does_not_signal_a_reused_pid",
-            ])
-            .env(CHILD, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
+    }
+
+    /// `admit_launch` can reap helper A while A's entry is still registered.
+    /// If the kernel hands A's PID to helper B and B is registered before the
+    /// next poll, B must still be kept: entries are distinct `Arc`s, and only
+    /// a second registration of the same `Arc` is a duplicate.
+    #[test]
+    fn reaper_keeps_a_child_that_reuses_a_registered_pid() {
+        let mut reaper = Reaper::default();
+        let first = Arc::new(FakeChild {
+            _pid: 4242,
+            reaped: AtomicBool::new(false),
+        });
+        // Both cleanup paths give up the same child.
+        reaper.register(first.clone());
+        reaper.register(first.clone());
+        assert_eq!(reaper.children.len(), 1);
+        first.reaped.store(true, Ordering::Release);
+        let second = Arc::new(FakeChild {
+            _pid: 4242,
+            reaped: AtomicBool::new(false),
+        });
+        reaper.register(second.clone());
+        assert!(reaper.sweep(), "the second child was dropped");
+        assert_eq!(reaper.children.len(), 1);
+        assert!(Arc::ptr_eq(&reaper.children[0], &second));
+        second.reaped.store(true, Ordering::Release);
+        assert!(!reaper.sweep());
+    }
+
+    /// The unique ID query answers for another user's process where the BSD
+    /// information query is refused, so a reused PID can be told apart from
+    /// the recorded helper without the start time.
+    #[test]
+    fn unique_process_id_is_readable_for_another_users_process() {
+        let probe = ProcessProbe::default();
+        // launchd is PID 1 and runs as root.
+        assert_eq!(probe.unique_id(1).unwrap(), Some(1));
+        // SAFETY: geteuid has no arguments or preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let refused = probe.pidinfo::<libc::proc_bsdinfo>(1, libc::PROC_PIDTBSDINFO);
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        }
+        let own = probe.identity(std::process::id()).unwrap().unwrap();
+        assert!(probe.running(&own).unwrap());
+        let reused = HelperIdentity {
+            unique_id: own.unique_id.map(|id| id + 1),
+            ..own
+        };
+        assert!(!probe.running(&reused).unwrap());
+        let legacy = HelperIdentity {
+            unique_id: None,
+            ..own
+        };
+        assert!(probe.running(&legacy).unwrap());
+        assert!(!probe
+            .running(&HelperIdentity {
+                start_micros: own.start_micros ^ 1,
+                ..legacy
+            })
+            .unwrap());
+    }
+
+    /// A child that exited and was reaped is gone; one that is a zombie, not
+    /// yet reaped, is gone too.
+    #[test]
+    fn exited_helpers_are_gone() {
+        let probe = ProcessProbe::default();
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let identity = probe.identity(child.id()).unwrap().unwrap();
+        assert!(probe.running(&identity).unwrap());
+        child.kill().unwrap();
+        // Unreaped, the child is a zombie and keeps its PID.
+        let limit = Instant::now() + Duration::from_secs(5);
+        while probe.running(&identity).unwrap() {
+            assert!(Instant::now() < limit, "the killed child still runs");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+        assert!(!probe.running(&identity).unwrap());
+    }
+
+    /// FIFOs give no peer credentials, so the attach capability depends on
+    /// owner-only permissions. They are checked when the FIFOs are created
+    /// and opened and again before every use.
+    #[test]
+    fn fifo_permissions_are_owner_only_at_creation_and_before_use() {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
             .unwrap();
-        let actual = helper_identity(child.id());
-        let result = actual
-            .as_ref()
-            .ok()
-            .and_then(|identity| *identity)
-            .map(|mut older| {
-                older.start_micros ^= 1;
-                terminate_helper(older, Duration::from_secs(1))
-            });
-        let still_running = child.try_wait().unwrap().is_none();
-        let _ = child.kill();
-        child.wait().unwrap();
-        assert!(
-            matches!(result, Some(Ok(true))),
-            "{actual:?}",
-            actual = actual.map(|id| id.is_some())
-        );
-        assert!(
-            still_running,
-            "the current process with the reused PID was signalled"
-        );
+        let directory = root.path();
+        let set = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let (input, output) = (directory.join("attach.in"), directory.join("attach.out"));
+
+        // Creation refuses a directory that others can enter.
+        set(directory, 0o710);
+        assert!(private_fifo(&input, true).is_err());
+        assert!(!input.exists());
+        let backend = NativeBackend::new(directory.join("unused-helper")).unwrap();
+        let run = RunRef {
+            instance: InstanceHandle::issue(Uuid::new_v4(), Uuid::new_v4()),
+            generation: Uuid::new_v4(),
+        };
+        assert!(matches!(
+            backend.launch(&run, directory),
+            Err(DriverError::Failed(
+                ErrorCode::StateDirectoryMustBeOwnerOnly
+            ))
+        ));
+        assert!(!directory.join("attach.json").exists());
+        set(directory, 0o700);
+
+        let request = private_fifo(&input, true).unwrap();
+        let reply = private_fifo(&output, true).unwrap();
+        let identities = [
+            FifoIdentity::of(&request.metadata().unwrap()),
+            FifoIdentity::of(&reply.metadata().unwrap()),
+        ];
+        let channel = FifoChannel {
+            directory: directory.to_owned(),
+            request,
+            reply,
+            identities,
+            session: None,
+        };
+        channel.verify().unwrap();
+
+        // A FIFO that the group may write is refused at open and before use.
+        set(&output, 0o620);
+        assert!(private_fifo(&output, false).is_err());
+        assert!(channel.verify().is_err());
+        set(&output, 0o600);
+        channel.verify().unwrap();
+
+        // So is a directory that others may search.
+        set(directory, 0o701);
+        assert!(private_fifo(&input, false).is_err());
+        assert!(channel.verify().is_err());
+        set(directory, 0o700);
+        channel.verify().unwrap();
+        private_fifo(&input, false).unwrap();
     }
 }

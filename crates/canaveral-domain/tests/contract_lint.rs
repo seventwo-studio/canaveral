@@ -54,6 +54,7 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: true,
                 project_read: true,
+                ephemeral_use: true,
             },
         ),
         (
@@ -61,6 +62,7 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: false,
                 project_read: true,
+                ephemeral_use: true,
             },
         ),
         (
@@ -68,6 +70,7 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: true,
                 project_read: false,
+                ephemeral_use: false,
             },
         ),
         ("unauthenticated", Principal::Anonymous),
@@ -115,6 +118,32 @@ fn string_set(value: &Value) -> BTreeSet<&str> {
         .collect()
 }
 
+fn internal_problem(code: ErrorCode) -> Option<&'static str> {
+    match code {
+        ErrorCode::UntrustedCertificateIssuer => Some("EnrolmentProblem"),
+        ErrorCode::ReservationLimitExceeded
+        | ErrorCode::NodeOverCommitted
+        | ErrorCode::NodeTenancyMismatch
+        | ErrorCode::PlatformMismatch
+        | ErrorCode::MacosGuestLimit
+        | ErrorCode::PreemptionRequired
+        | ErrorCode::NoEligibleNode
+        | ErrorCode::NodeAffinityMismatch
+        | ErrorCode::NodeExcluded
+        | ErrorCode::NodeFenced
+        | ErrorCode::NodeDraining
+        | ErrorCode::NoRole
+        | ErrorCode::ArchitectureMismatch
+        | ErrorCode::InsufficientCpu
+        | ErrorCode::InsufficientMemory
+        | ErrorCode::InsufficientDisk
+        | ErrorCode::InsufficientGpuMemory
+        | ErrorCode::InsufficientFailoverReserve
+        | ErrorCode::AssignmentAlreadyReserved => Some("PlacementProblem"),
+        _ => None,
+    }
+}
+
 #[test]
 fn contract_lint() {
     let contract: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
@@ -126,6 +155,9 @@ fn contract_lint() {
         ErrorCode::ALL.iter().map(|code| code.code()).collect()
     );
     for code in ErrorCode::ALL {
+        if internal_problem(*code).is_some() {
+            continue;
+        }
         let schema = &contract["components"]["responses"][format!("Problem{}", code.status())]
             ["content"]["application/problem+json"]["schema"];
         assert_eq!(schema["allOf"][0]["$ref"], "#/components/schemas/Problem");
@@ -137,7 +169,8 @@ fn contract_lint() {
             string_set(&schema["allOf"][1]["properties"]["code"]["enum"]),
             ErrorCode::ALL
                 .iter()
-                .filter(|candidate| candidate.status() == code.status())
+                .filter(|candidate| candidate.status() == code.status()
+                    && internal_problem(**candidate).is_none())
                 .map(|candidate| candidate.code())
                 .collect()
         );
@@ -198,7 +231,19 @@ fn contract_lint() {
                 assert!(!responses.contains_key("404"));
                 assert!(!responses.contains_key("410"));
                 &["400", "403", "426", "429", "500", "503"]
-            } else if route.binding.starts_with("NodeLocal::") || id == "listGrantCandidates" {
+            } else if route.binding.starts_with("NodeLocal::")
+                || matches!(
+                    id,
+                    "listGrantCandidates"
+                        | "getNodeDefaults"
+                        | "setNodeDefaults"
+                        | "rotateNodeIdentity"
+                        | "removeNode"
+                        | "listJoinTokens"
+                        | "createJoinToken"
+                        | "revokeJoinToken"
+                )
+            {
                 &["400", "404", "500", "503"]
             } else {
                 &["400", "401", "403", "404", "500", "503"]
@@ -424,6 +469,11 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
                 format => panic!("unsupported format {format}"),
             },
             "pattern" => match constraint.as_str().unwrap() {
+                "^[a-f0-9]{64}$" => value.as_str().is_some_and(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+                }),
                 r"[^\s]" => value
                     .as_str()
                     .is_some_and(|s| s.chars().any(|ch| !ch.is_whitespace())),
@@ -435,7 +485,7 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
                     }),
                 pattern => panic!("unsupported pattern {pattern}"),
             },
-            "description" | "readOnly" => true,
+            "description" | "readOnly" | "contentEncoding" | "contentMediaType" => true,
             other => panic!("unsupported schema keyword {other}"),
         };
         if !passed {
@@ -452,7 +502,7 @@ fn resource_event_and_problem_samples_match_the_contract() {
         Subject, WatchMessage, WatchRefusal,
     };
     let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
-    let golden: Value = serde_json::from_str(include_str!("command_v1.json")).unwrap();
+    let golden: Value = serde_json::from_str(include_str!("command_v2.json")).unwrap();
     let schemas = &root["components"]["schemas"];
     let mut seen = BTreeSet::new();
     let object = |collection, id| Subject::Object(Object { collection, id });
@@ -478,6 +528,20 @@ fn resource_event_and_problem_samples_match_the_contract() {
             _ => {}
         }
         let (schema, subject) = match &resource {
+            Resource::NodeDefaults(_) | Resource::JoinToken(_) => {
+                let schema = if matches!(resource, Resource::NodeDefaults(_)) {
+                    "NodeDefaults"
+                } else {
+                    "JoinToken"
+                };
+                assert!(seen.insert(schema));
+                assert!(conforms(
+                    &root,
+                    &schemas[schema],
+                    &resource.api_body().unwrap()
+                ));
+                continue;
+            }
             Resource::Installation(_) => ("Installation", Subject::Installation),
             Resource::Node(value) => ("Node", object(Collection::Nodes, value.id)),
             Resource::Organisation(value) => {
@@ -514,6 +578,15 @@ fn resource_event_and_problem_samples_match_the_contract() {
                 "ProjectKey",
                 object(
                     Collection::ProjectKeys {
+                        project: value.project,
+                    },
+                    value.id,
+                ),
+            ),
+            Resource::Ephemeral(value) => (
+                "EphemeralRequest",
+                object(
+                    Collection::Ephemeral {
                         project: value.project,
                     },
                     value.id,
@@ -589,8 +662,11 @@ fn resource_event_and_problem_samples_match_the_contract() {
     assert_eq!(
         seen,
         BTreeSet::from([
+            "EphemeralRequest",
             "Installation",
             "Node",
+            "NodeDefaults",
+            "JoinToken",
             "Organisation",
             "OrganisationMember",
             "Project",
@@ -624,8 +700,12 @@ fn resource_event_and_problem_samples_match_the_contract() {
     }
     for code in ErrorCode::ALL {
         let value = serde_json::to_value(Problem::from(*code)).unwrap();
-        let response = &root["components"]["responses"][format!("Problem{}", code.status())]
-            ["content"]["application/problem+json"]["schema"];
+        let response = if let Some(schema) = internal_problem(*code) {
+            &schemas[schema]
+        } else {
+            &root["components"]["responses"][format!("Problem{}", code.status())]["content"]
+                ["application/problem+json"]["schema"]
+        };
         assert!(conforms(&root, response, &value), "{}", code.code());
     }
     let refusals = &root["paths"]["/watch"]["get"]["x-websocket-refusals"];

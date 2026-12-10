@@ -130,5 +130,5 @@ deadline test uses that duration to bound task containment after expiry.
 Its watchdog-loss ceiling and readiness windows accommodate test scheduling.
 ARM64 uses the same fixture in the nested-KVM lab. A physical host
 reboot and suspend timing require additional native runs. The Apple
-backend, image store, routed attachments, snapshots, warm pools, and
-ephemeral API remain separate work.
+backend, image store, routed attachments and ephemeral API remain
+separate work.

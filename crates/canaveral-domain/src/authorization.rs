@@ -20,6 +20,7 @@ pub enum Principal {
     ProjectKey {
         in_project: bool,
         project_read: bool,
+        ephemeral_use: bool,
     },
 }
 
@@ -29,6 +30,10 @@ pub enum Action {
     SignIn,
     RedeemSetup,
     ReadMe,
+    ReadEphemeral,
+    UseEphemeral,
+    ManageOrganisationEphemeral,
+    ManageProjectEphemeral,
     EditMe,
     SignOut,
     ReadInstallation,
@@ -36,6 +41,7 @@ pub enum Action {
     EditInstallation,
     ReadNode,
     EditNode,
+    ManageCluster,
     ListOrganisations,
     ReadOrganisation,
     CreateOrganisation,
@@ -86,6 +92,13 @@ pub fn authorise(
     use Action::*;
     use Principal::*;
 
+    if matches!(action, ManageCluster | ReadNode | EditNode) {
+        return match principal {
+            Session { operator: true, .. } => Ok(()),
+            Anonymous | RevokedSession | Setup { .. } => Err(ErrorCode::Unauthenticated),
+            _ => Err(ErrorCode::NotFound),
+        };
+    }
     if action == ReadGrantCandidates {
         return match principal {
             Session {
@@ -136,7 +149,8 @@ pub fn authorise(
                 organisation: Some(OrganisationRole::Owner),
                 ..
             },
-            ReadOrganisationMembers
+            ManageOrganisationEphemeral
+            | ReadOrganisationMembers
             | ManageOrganisationMembers
             | ReadSetupAudit
             | IssueSetup
@@ -147,28 +161,41 @@ pub fn authorise(
             Session {
                 project: Some(_), ..
             },
-            ReadProject | WatchProject,
+            ReadProject | WatchProject | ReadEphemeral,
         ) => true,
         (
             Session {
                 project: Some(ProjectRole::Owner | ProjectRole::Member),
                 ..
             },
-            UseProject,
+            UseProject | UseEphemeral,
         ) => true,
         (
             Session {
                 project: Some(ProjectRole::Owner),
                 ..
             },
-            ReadProjectMembers | ManageProjectMembers | ReadProjectKeys | ManageProjectKeys,
+            ReadProjectMembers
+            | ManageProjectMembers
+            | ReadProjectKeys
+            | ManageProjectKeys
+            | ManageProjectEphemeral,
         ) => true,
         (
             ProjectKey {
                 in_project: true,
                 project_read: true,
+                ..
             },
             ReadProject | WatchProject,
+        ) => true,
+        (
+            ProjectKey {
+                in_project: true,
+                ephemeral_use: true,
+                ..
+            },
+            ReadEphemeral | UseEphemeral,
         ) => true,
         _ => false,
     };
@@ -189,6 +216,9 @@ impl KeyAction {
             (
                 Self::ProjectRead,
                 Action::ReadProject | Action::WatchProject
+            ) | (
+                Self::EphemeralUse,
+                Action::ReadEphemeral | Action::UseEphemeral
             )
         )
     }

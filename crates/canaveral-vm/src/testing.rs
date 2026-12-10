@@ -53,6 +53,9 @@ pub trait Fixture {
     fn supervisor_token(&self) -> SupervisorToken {
         SupervisorToken::issue()
     }
+    fn check_start_of_paused_run(&self, run: &RunRef) {
+        assert_eq!(self.reopen().start(&run.instance).unwrap(), *run);
+    }
 }
 
 fn reference(instance: &InstanceHandle, observed: Observation) -> RunRef {
@@ -189,7 +192,7 @@ pub fn driver_conformance(fixture: &impl Fixture) {
     ));
     fixture.reopen().pause(&run).unwrap();
     assert_eq!(observe().state, Paused);
-    assert_eq!(fixture.reopen().start(instance).unwrap(), run);
+    fixture.check_start_of_paused_run(&run);
     assert_eq!(observe().state, Paused);
     fixture.reopen().resume(&run).unwrap();
     assert_eq!(observe().state, Running);
