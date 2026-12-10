@@ -1,0 +1,741 @@
+use super::{
+    args, current_boot, disk,
+    process::{self, Identity, Process, PROCESS_TOKEN_ENV},
+    quiet_command, remove_socket,
+    wire::{self, BootInstant, Status},
+    AGENT_SOCKET, QMP_SOCKET, QMP_TIMEOUT, RECORD, RUN, WATCH_SOCKET,
+};
+use crate::{DriverError, Result};
+use crate::{ErrorCode, StopOutcome};
+use rustix::{
+    event::{poll, PollFd, PollFlags},
+    fd::OwnedFd,
+    fs::Mode,
+    net::sockopt::socket_peercred,
+    process::{self as os_process, Signal},
+    time::{
+        timerfd_create, timerfd_settime, Itimerspec, TimerfdClockId, TimerfdFlags,
+        TimerfdTimerFlags, Timespec,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, BufReader, Read, Write},
+    os::fd::AsRawFd,
+    os::unix::net::{UnixListener, UnixStream},
+    path::Path,
+    process::{Child, Stdio},
+    time::Duration,
+};
+use uuid::Uuid;
+
+pub(super) const WATCH: &str = "__canaveral-qemu-watch";
+const BOOTSTRAP: &str = "__canaveral-qemu-exec";
+const IPC_TIMEOUT: Duration = Duration::from_millis(40);
+const QUIT_GRACE: Duration = Duration::from_millis(150);
+const TERM_GRACE: Duration = Duration::from_millis(150);
+const KILL_GRACE: Duration = Duration::from_millis(250);
+const CGROUP_GRACE: Duration = Duration::from_millis(350);
+
+#[derive(Serialize, Deserialize)]
+struct DeadlineRequest {
+    generation: Uuid,
+    update: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct Deadline {
+    instant: Option<BootInstant>,
+    epoch: Option<u64>,
+}
+
+/// Dispatch these private invocations before parsing the normal daemon CLI.
+/// Pass arguments with the executable name removed. Suppress helper argv and
+/// environment diagnostics, and exit with status 1 when a helper fails.
+pub fn run_helper(arguments: &[OsString]) -> Option<io::Result<()>> {
+    match arguments.first()?.to_str()? {
+        WATCH => Some((|| {
+            let [_, dir, generation, fd] = arguments else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            let generation = generation
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let dir = Path::new(dir);
+            let result =
+                process::take_inherited_base(fd).and_then(|base| watch(dir, generation, base));
+            if result.is_err() {
+                record_unclassified_failure(dir, generation);
+            }
+            result
+        })()),
+        BOOTSTRAP => Some(bootstrap(&arguments[1..])),
+        _ => None,
+    }
+}
+
+fn record_unclassified_failure(dir: &Path, generation: Uuid) {
+    let (Some(root), Some(id)) = (
+        dir.parent(),
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse().ok()),
+    ) else {
+        return;
+    };
+    if disk::private_directory(root).is_err() || disk::private_directory(dir).is_err() {
+        return;
+    }
+    let Ok(_lock) = disk::lock(root, id, BootInstant::after(IPC_TIMEOUT)) else {
+        return;
+    };
+    if let Ok(Some(run)) = super::read_run(dir) {
+        if run.generation == generation
+            && super::validate_namespace(&run).is_ok()
+            && matches!(super::read_launch_error(dir, &run), Ok(None))
+        {
+            super::launch_error(
+                dir,
+                generation,
+                ErrorCode::CannotLaunchWatchdog,
+                "watchdog could not complete its work",
+            );
+        }
+    }
+}
+
+fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
+    let [cgroup, fd, stamp, generation, binary, arguments @ ..] = arguments else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let base = process::take_inherited_base(fd)?;
+    let stamp: disk::BaseStamp = serde_json::from_slice(stamp.as_encoded_bytes())?;
+    let generation = generation
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if !cgroup.is_empty() {
+        // "0" moves only this process. A numeric PID supplied by the
+        // parent could target a recycled PID if bootstrap exited early.
+        fs::write(Path::new(cgroup).join("cgroup.procs"), b"0").map_err(|error| {
+            record_failure(
+                Path::new("."),
+                generation,
+                ErrorCode::CgroupDelegationUnavailable,
+                "cannot join workload cgroup",
+                error,
+            )
+        })?;
+    }
+    let token = std::env::var_os(PROCESS_TOKEN_ENV).ok_or(io::ErrorKind::PermissionDenied)?;
+    // EOF means the watchdog died or abandoned launch before authorizing exec.
+    let mut go = [0];
+    io::stdin().read_exact(&mut go)?;
+    if go != [1] {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    os_process::umask(Mode::from_raw_mode(0o077));
+    let mut command = quiet_command(Path::new(binary));
+    command.args(arguments).env(PROCESS_TOKEN_ENV, token);
+    let executable = process::NativeExec::new(&command).map_err(|error| {
+        record_failure(
+            Path::new("."),
+            generation,
+            ErrorCode::CannotLaunchWatchdog,
+            "cannot open workload executable",
+            error,
+        )
+    })?;
+    stamp.verify(&base).map_err(|error| {
+        record_failure(
+            Path::new("."),
+            generation,
+            ErrorCode::BaseImageVerificationFailed,
+            "verified base descriptor changed",
+            error,
+        )
+    })?;
+    let error = executable.exec();
+    drop(base);
+    Err(record_failure(
+        Path::new("."),
+        generation,
+        ErrorCode::CannotLaunchWatchdog,
+        "cannot execute workload",
+        error,
+    ))
+}
+
+fn record_failure(
+    dir: &Path,
+    generation: Uuid,
+    code: ErrorCode,
+    detail: &'static str,
+    error: io::Error,
+) -> io::Error {
+    super::launch_error(dir, generation, code, detail);
+    error
+}
+
+fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
+    let root = dir.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let id = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.parse().ok())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    disk::private_directory(root)?;
+    let lock = disk::lock(root, id, BootInstant::after(super::START_TIMEOUT))?;
+    disk::private_directory(dir)?;
+    let owner: super::Record = disk::read(&dir.join(RECORD))?;
+    let mut run: super::Run = disk::read(&dir.join(RUN))?;
+    let boot = current_boot()?;
+    super::validate_namespace(&run).map_err(io::Error::other)?;
+    if run.generation != generation
+        || owner.handle.id != id
+        || run.boot != boot
+        || run.identity.is_some()
+        || super::halt_recorded(dir, &run).map_err(io::Error::other)?
+        || BootInstant::from_nanos(run.startup_deadline_ns).expired()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if (run.software && !cfg!(feature = "testing")) || (!run.software && !super::kvm_available()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(feature = "testing")]
+    if dir.join("fixture-block-base-handoff").exists() {
+        fs::write(dir.join("fixture-base-handoff"), b"")?;
+        let deadline = BootInstant::from_nanos(run.startup_deadline_ns);
+        while dir.join("fixture-block-base-handoff").exists() {
+            if deadline.expired() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            deadline.sleep_slice();
+        }
+    }
+    run.base_stamp.verify(&base).map_err(|error| {
+        record_failure(
+            dir,
+            generation,
+            ErrorCode::BaseImageVerificationFailed,
+            "verified base descriptor changed",
+            error,
+        )
+    })?;
+    let arguments = args::build(
+        &owner.spec,
+        dir,
+        run.software,
+        owner.firmware_code.as_deref(),
+        base.as_raw_fd(),
+    )?;
+    for path in [
+        dir.join(QMP_SOCKET),
+        dir.join(WATCH_SOCKET),
+        dir.join(AGENT_SOCKET),
+    ] {
+        remove_socket(&path)?;
+    }
+    os_process::umask(Mode::from_raw_mode(0o077));
+    let listener = UnixListener::bind(dir.join(WATCH_SOCKET))?;
+    listener.set_nonblocking(true)?;
+
+    let cgroup = run.cgroup(id);
+    let delegation = |error| {
+        record_failure(
+            dir,
+            generation,
+            ErrorCode::CgroupDelegationUnavailable,
+            "cannot create or enter delegated cgroups",
+            error,
+        )
+    };
+    let kill_interface = |error| {
+        record_failure(
+            dir,
+            generation,
+            ErrorCode::CgroupKillUnavailable,
+            "cannot open workload cgroup.kill",
+            error,
+        )
+    };
+    #[cfg(feature = "testing")]
+    {
+        if dir.join("fixture-no-delegation").exists() {
+            return Err(delegation(io::ErrorKind::PermissionDenied.into()));
+        }
+        if dir.join("fixture-no-cgroup-kill").exists() {
+            return Err(kill_interface(io::ErrorKind::NotFound.into()));
+        }
+    }
+    if let Some(subtree) = &run.cgroup_subtree {
+        validate_cgroup(subtree).map_err(delegation)?;
+        require_separate_subtree(subtree).map_err(delegation)?;
+        let watchdog = run.watch_cgroup(id).ok_or(io::ErrorKind::InvalidInput)?;
+        fs::create_dir(&watchdog).map_err(delegation)?;
+        fs::write(watchdog.join("cgroup.procs"), b"0").map_err(delegation)?;
+    }
+    if let Some(path) = &cgroup {
+        fs::create_dir(path).map_err(delegation)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path.join("cgroup.kill"))
+            .map_err(kill_interface)?;
+    }
+    let token = Uuid::new_v4();
+    let mut command = quiet_command(&run.helper);
+    command
+        .arg(BOOTSTRAP)
+        .arg(
+            cgroup
+                .as_deref()
+                .map_or_else(|| std::ffi::OsStr::new(""), Path::as_os_str),
+        )
+        .arg(base.as_raw_fd().to_string())
+        .arg(serde_json::to_string(&run.base_stamp)?)
+        .arg(generation.to_string())
+        .arg(&run.qemu)
+        .args(arguments)
+        .current_dir(dir)
+        .env(PROCESS_TOKEN_ENV, token.to_string())
+        .stdin(Stdio::piped());
+    process::configure_child(&mut command);
+    let mut child = process::spawn_with_base(&mut command, Some(base), false).map_err(|error| {
+        if error.raw_os_error() == Some(process::CLOSE_RANGE_FAILURE) {
+            record_failure(
+                dir,
+                generation,
+                ErrorCode::CloseRangeUnavailable,
+                "cannot close inherited descriptors",
+                error,
+            )
+        } else {
+            record_failure(
+                dir,
+                generation,
+                ErrorCode::CannotLaunchWatchdog,
+                "cannot launch the workload bootstrap",
+                error,
+            )
+        }
+    })?;
+
+    #[cfg(feature = "testing")]
+    if run.cut == Some(crate::testing::LaunchCut::AfterSpawnBeforeProcessRecord) {
+        disk::write(&dir.join("fixture-spawn-cut"), &generation)?;
+        // Simulate losing the watchdog after spawn and before writing the PID.
+        // The child has PDEATHSIG and has not received authorization to exec.
+        std::process::exit(1);
+    }
+
+    let process = match permit_exec(dir, &mut run, &mut child, token, cgroup.as_deref()) {
+        Ok(process) => process,
+        Err(error) => {
+            drop(child.stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    drop(lock);
+    if let Err(error) = supervise(dir, root, id, &run, &process, &mut child, &listener) {
+        let _ = process.signal(Signal::KILL);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn permit_exec(
+    dir: &Path,
+    run: &mut super::Run,
+    child: &mut Child,
+    token: Uuid,
+    cgroup: Option<&Path>,
+) -> io::Result<Process> {
+    let identity = Identity::record(child.id(), token, cgroup)?;
+    let process = identity.open()?.ok_or(io::ErrorKind::NotFound)?;
+    run.identity = Some(identity);
+    disk::write(&dir.join(RUN), run)?;
+    #[cfg(feature = "testing")]
+    if run.cut == Some(crate::testing::LaunchCut::AfterIdentityBeforeExec) {
+        std::process::exit(1);
+    }
+    let mut gate = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    gate.write_all(&[1])?;
+    Ok(process)
+}
+
+fn supervise(
+    dir: &Path,
+    root: &Path,
+    id: Uuid,
+    run: &super::Run,
+    process: &Process,
+    child: &mut Child,
+    listener: &UnixListener,
+) -> io::Result<()> {
+    let timer = timerfd_create(TimerfdClockId::Boottime, TimerfdFlags::CLOEXEC)?;
+    let mut deadline = Deadline::default();
+    let mut enforcing = false;
+    loop {
+        if process.exited()? {
+            process.signal_group(Signal::KILL, true);
+            let containment = empty_cgroup(id, run).is_ok();
+            if process.group_empty()? {
+                if containment {
+                    if let Ok(_lock) = disk::lock(root, id, BootInstant::now()) {
+                        if super::read_run(dir)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|current| current.generation == run.generation)
+                        {
+                            let _ = super::record_end(dir, run);
+                        }
+                    }
+                }
+                let _ = child.wait();
+                return Ok(());
+            }
+            BootInstant::after(IPC_TIMEOUT).sleep_slice();
+            continue;
+        }
+        if deadline.instant.is_some_and(BootInstant::expired) {
+            // The daemon may be stopped while it holds this lock. The
+            // watchdog still signals its pidfd, but cannot certify a QMP
+            // halt against a concurrent resume unless it owns the lock.
+            if enforcing {
+                process.signal_group(Signal::KILL, true);
+            } else {
+                enforcing = true;
+                let _ = stop_inner(dir, id, run, process, Some(root), false);
+            }
+            BootInstant::after(IPC_TIMEOUT).sleep_slice();
+            continue;
+        }
+        let mut fds = [
+            process.poll_fd(),
+            PollFd::new(&timer, PollFlags::IN),
+            PollFd::new(listener, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+        if !fds[2].revents().contains(PollFlags::IN)
+            || deadline.instant.is_some_and(BootInstant::expired)
+        {
+            continue;
+        }
+        match listener.accept() {
+            Ok((socket, _)) => {
+                let io_deadline = BootInstant::after(IPC_TIMEOUT);
+                let io_deadline = deadline
+                    .instant
+                    .map_or(io_deadline, |armed| armed.min(io_deadline));
+                let _ = accept_arm(socket, &timer, run.generation, &mut deadline, io_deadline);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn accept_arm(
+    stream: UnixStream,
+    timer: &OwnedFd,
+    generation: Uuid,
+    deadline: &mut Deadline,
+    limit: BootInstant,
+) -> io::Result<()> {
+    if socket_peercred(&stream)?.uid != os_process::geteuid() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    stream.set_nonblocking(true)?;
+    let mut reader = BufReader::new(stream);
+    let request: DeadlineRequest = serde_json::from_slice(&wire::read_line(&mut reader, limit)?)?;
+    let valid =
+        request.generation == generation && !deadline.instant.is_some_and(BootInstant::expired);
+    let Some((epoch, deadline_ns)) = request.update else {
+        return wire::write_all(
+            reader.get_mut(),
+            if valid && deadline.instant.is_some() {
+                b"ok\n"
+            } else {
+                b"unarmed\n"
+            },
+            limit,
+        );
+    };
+    if deadline.epoch.is_some_and(|highest| epoch < highest) {
+        return wire::write_all(reader.get_mut(), b"epoch\n", limit);
+    }
+    let mut accepted = valid;
+    if accepted {
+        let value = Duration::from_nanos(deadline_ns);
+        timerfd_settime(
+            timer,
+            TimerfdTimerFlags::ABSTIME,
+            &Itimerspec {
+                it_interval: Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                it_value: Timespec {
+                    tv_sec: value.as_secs() as i64,
+                    tv_nsec: value.subsec_nanos().into(),
+                },
+            },
+        )?;
+        // If the watchdog was descheduled in settime, the old deadline
+        // still governs. The loop checks it before polling the new timer.
+        accepted = !deadline.instant.is_some_and(BootInstant::expired);
+        if accepted {
+            deadline.instant = Some(BootInstant::from_nanos(deadline_ns));
+            deadline.epoch = Some(epoch);
+        }
+    }
+    wire::write_all(
+        reader.get_mut(),
+        if accepted { b"ok\n" } else { b"no\n" },
+        limit,
+    )
+}
+
+pub(super) fn arm(dir: &Path, generation: Uuid, deadline_ns: u64, epoch: u64) -> Result<()> {
+    deadline_request(
+        dir,
+        DeadlineRequest {
+            generation,
+            update: Some((epoch, deadline_ns)),
+        },
+    )
+}
+
+pub(super) fn check_armed(dir: &Path, generation: Uuid) -> Result<()> {
+    deadline_request(
+        dir,
+        DeadlineRequest {
+            generation,
+            update: None,
+        },
+    )
+}
+
+fn deadline_request(dir: &Path, request: DeadlineRequest) -> Result<()> {
+    let limit = BootInstant::after(QMP_TIMEOUT);
+    let exchange = || -> io::Result<Vec<u8>> {
+        let mut stream = wire::connect(&dir.join(WATCH_SOCKET), limit)?;
+        if socket_peercred(&stream)?.uid != os_process::geteuid() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut request = serde_json::to_vec(&request)?;
+        request.push(b'\n');
+        wire::write_all(&mut stream, &request, limit)?;
+        wire::read_line(&mut BufReader::new(stream), limit)
+    };
+    match exchange().as_deref() {
+        Ok(b"ok\n") => Ok(()),
+        Ok(b"epoch\n") => Err(DriverError::Refused(ErrorCode::DeadlineEpochStale)),
+        Ok(b"unarmed\n") => Err(DriverError::Refused(ErrorCode::DeadlineRequired)),
+        Ok(b"no\n") => Err(DriverError::Refused(
+            ErrorCode::DeadlineOrLaunchGenerationExpired,
+        )),
+        _ => Err(DriverError::OutcomeUnknown(
+            ErrorCode::WatchdogAcknowledgementUnavailable,
+        )),
+    }
+}
+
+fn require_separate_subtree(subtree: &Path) -> io::Result<()> {
+    let membership = fs::read_to_string("/proc/self/cgroup")?;
+    let caller = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let mount = Path::new("/sys/fs/cgroup").canonicalize()?;
+    let caller = mount.join(caller).canonicalize()?;
+    let subtree = subtree.canonicalize()?;
+    if subtree.starts_with(caller) || !subtree.starts_with(mount) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+pub(super) fn remove_empty_watch_group(id: Uuid, run: &super::Run) {
+    if let Some(path) = run.watch_cgroup(id) {
+        let _ = fs::remove_dir(path);
+    }
+}
+
+pub(super) fn validate_cgroup(path: &Path) -> io::Result<()> {
+    // CGROUP2_SUPER_MAGIC from Linux uapi/linux/magic.h.
+    if rustix::fs::statfs(path)?.f_type != 0x63677270 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
+fn cgroup_empty(path: &Path) -> io::Result<bool> {
+    match fs::read_to_string(path.join("cgroup.events")) {
+        Ok(events) => match events.lines().find(|line| line.starts_with("populated ")) {
+            Some("populated 0") => Ok(true),
+            Some("populated 1") => Ok(false),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.try_exists()? => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn cgroup_kill(path: &Path) -> io::Result<()> {
+    let deadline = BootInstant::after(CGROUP_GRACE);
+    if cgroup_empty(path)? {
+        return Ok(());
+    }
+    match fs::write(path.join("cgroup.kill"), b"1") {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.try_exists()? => {
+            return Ok(())
+        }
+        Err(error) => return Err(error),
+    }
+    while !cgroup_empty(path)? {
+        if deadline.expired() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        deadline.sleep_slice();
+    }
+    Ok(())
+}
+
+pub(super) fn empty_cgroup(id: Uuid, run: &super::Run) -> Result<()> {
+    if let Some(cgroup) = run.cgroup(id) {
+        cgroup_kill(&cgroup)
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotEmptyInstanceCgroup))?;
+        remove_cgroup(id, run)?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_empty(id: Uuid, run: &super::Run) -> Result<()> {
+    if let Some(path) = run.cgroup(id) {
+        if !matches!(cgroup_empty(&path), Ok(true)) {
+            return Err(DriverError::OutcomeUnknown(
+                ErrorCode::CannotVerifyEmptyInstanceCgroup,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn remove_cgroup(id: Uuid, run: &super::Run) -> Result<()> {
+    if let Some(path) = run.cgroup(id) {
+        match fs::remove_dir(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(DriverError::Failed(
+                    ErrorCode::CannotRemoveEmptyInstanceCgroup,
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn stop(
+    dir: &Path,
+    id: Uuid,
+    run: &super::Run,
+    process: &Process,
+    exclusive: bool,
+) -> Result<StopOutcome> {
+    stop_inner(dir, id, run, process, None, exclusive)
+}
+
+fn stop_inner(
+    dir: &Path,
+    id: Uuid,
+    run: &super::Run,
+    process: &Process,
+    watchdog_root: Option<&Path>,
+    exclusive: bool,
+) -> Result<StopOutcome> {
+    let unknown = || DriverError::OutcomeUnknown(ErrorCode::CannotVerifyWorkloadStop);
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let qmp_process = process.clone();
+    let qmp_dir = dir.to_owned();
+    let root = watchdog_root.map(Path::to_owned);
+    let qmp_end = BootInstant::after(2 * QMP_TIMEOUT);
+    // Disk access (even Unix socket path resolution) can block. Signals
+    // are issued by this thread without waiting indefinitely for QMP.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let lock = root.and_then(|root| disk::lock(&root, id, BootInstant::now()).ok());
+        let halted = (|| -> io::Result<bool> {
+            let deadline = BootInstant::after(QMP_TIMEOUT).min(qmp_end);
+            let mut qmp = qmp_process.qmp(&qmp_dir, deadline)?;
+            if qmp.status(deadline)? == Status::Running {
+                qmp.command("stop", deadline)?;
+            }
+            Ok(qmp.status(deadline)? != Status::Running)
+        })();
+        if let Ok(mut qmp) = qmp_process.qmp(&qmp_dir, qmp_end) {
+            let _ = qmp.command("quit", qmp_end);
+        }
+        let _ = send.send((matches!(halted, Ok(true)), lock));
+    });
+    let confirmation = receive.recv_timeout(qmp_end.remaining()).ok();
+    let parent = watchdog_root.is_some();
+    let _ = process.wait_for_exit(BootInstant::after(QUIT_GRACE));
+    if !process.exited().unwrap_or(false) || !process.group_empty().unwrap_or(false) {
+        process.signal_group(Signal::TERM, parent);
+        let deadline = BootInstant::after(TERM_GRACE);
+        let _ = process.wait_for_exit(deadline);
+        while !deadline.expired() && !process.group_empty().unwrap_or(false) {
+            deadline.sleep_slice();
+        }
+    }
+    if !process.exited().unwrap_or(false) || !process.group_empty().unwrap_or(false) {
+        process.signal_group(Signal::KILL, parent);
+        let deadline = BootInstant::after(KILL_GRACE);
+        let _ = process.wait_for_exit(deadline);
+        while !deadline.expired() && !process.group_empty().unwrap_or(false) {
+            deadline.sleep_slice();
+        }
+    }
+    empty_cgroup(id, run).map_err(|_| unknown())?;
+    if !process.exited().map_err(|_| unknown())? || !process.group_empty().map_err(|_| unknown())? {
+        return Err(unknown());
+    }
+    #[cfg(feature = "testing")]
+    if dir.join("fixture-hide-exit").exists() {
+        return Err(unknown());
+    }
+    let (halted, lock) = confirmation.unwrap_or((false, None));
+    if exclusive || lock.is_some() {
+        let _ = super::record_end(dir, run);
+        if halted {
+            #[cfg(feature = "testing")]
+            while dir.join("fixture-block-halt").exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            #[cfg(feature = "testing")]
+            if dir.join("fixture-drop-halt").exists() {
+                return Ok(StopOutcome::ExitedUnverified);
+            }
+            if super::persist_halt(dir, run).is_ok() {
+                return Ok(StopOutcome::Stopped);
+            }
+        }
+    }
+    Ok(StopOutcome::ExitedUnverified)
+}

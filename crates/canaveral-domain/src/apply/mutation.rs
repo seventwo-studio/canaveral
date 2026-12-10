@@ -1,5 +1,8 @@
 use super::*;
 
+mod cluster;
+pub(super) use cluster::{cluster_guard, current_node, node_defaults, node_ledger};
+
 pub(super) struct Access {
     pub action: Action,
     pub target: Target,
@@ -53,7 +56,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
-        Initialise { .. } | RefreshOperatorSetup { .. } | ReportInventory { .. } => {
+        Initialise { .. } | RefreshOperatorSetup { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -61,6 +64,43 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             });
         }
+        ReportInventory { .. } => {
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            })
+        }
+        EnrolNode { node_id, .. } => return Ok(cluster::internal_access("enrol", node_id)),
+        ActivateNode { node, .. } => return Ok(cluster::internal_access("activate", node.node_id)),
+        PublishControlCa { node, .. } => {
+            return Ok(cluster::internal_access("publish-control-ca", node.node_id))
+        }
+        Assign { .. } | Unassign { .. } => {
+            return Ok(cluster::internal_access("scheduler", Uuid::nil()))
+        }
+        SetPlacementHold { node, .. } => {
+            return Ok(cluster::internal_access("placement-hold", node.node_id))
+        }
+        ReplaceNodeEnrolmentKey { node, .. } => {
+            return Ok(cluster::internal_access(
+                "replace-node-enrolment-key",
+                node.node_id,
+            ))
+        }
+        ConfigureNode { node, .. } => (
+            EDIT_NODE,
+            Target::Object(obj(Collection::Nodes, node.node_id)),
+            &[node.node_id],
+        ),
+        RemoveNode { node, .. } => (DELETE_NODE, Target::Installation, &[node.node_id]),
+        RotateNodeIdentity { node, .. } => {
+            (ROTATE_NODE_IDENTITY, Target::Installation, &[node.node_id])
+        }
+        SetNodeDefaults { .. } => (SET_NODE_DEFAULTS, Target::Installation, &[]),
+        CreateJoinToken { id, .. } => (CREATE_JOIN_TOKEN, Target::Installation, &[id]),
+        RevokeJoinToken { id } => (REVOKE_JOIN_TOKEN, Target::Installation, &[id]),
         EditInstallation { .. } => (EDIT_INSTALLATION, Target::Installation, &[]),
         EditNode { node_id, .. } => (
             EDIT_NODE,
@@ -199,7 +239,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
 pub(super) fn prepare(
     reader: &impl Reader,
     identity: Identity,
-    command: &CommandV1,
+    command: &CommandV2,
 ) -> Decision<Plan> {
     let at = command.at;
     let version = command.if_match;
@@ -235,6 +275,11 @@ pub(super) fn prepare(
                 created_at: at,
                 version: 1,
                 inventory: inventory.clone(),
+                cluster: Box::new(NodeCluster {
+                    joined_at: at,
+                    updated_at: at,
+                    ..NodeCluster::default()
+                }),
             });
             plan.outcome = Applied::Resource(resource.clone());
             plan.upsert(Subject::Object(node), resource);
@@ -256,20 +301,6 @@ pub(super) fn prepare(
             put_bootstrap_setup(&mut plan, setup);
             Ok(plan)
         }
-        Mutation::ReportInventory { node_id, inventory } => {
-            let object = obj(Collection::Nodes, *node_id);
-            let Resource::Node(mut node) = required(reader, object)? else {
-                return Err(StoreError::Corrupt.into());
-            };
-            if inventory.reported_at <= node.inventory.reported_at {
-                return Ok(Plan::new(Applied::Empty));
-            }
-            node.inventory = inventory.clone();
-            Ok(Plan::returning(
-                Subject::Object(object),
-                bumped(Resource::Node(node))?,
-            ))
-        }
         Mutation::EditInstallation { name: new_name } => {
             name(new_name)?;
             let Some(Resource::Installation(mut value)) = resource(reader, Subject::Installation)?
@@ -285,15 +316,24 @@ pub(super) fn prepare(
         }
         Mutation::EditNode {
             node_id,
+            incarnation,
             name: new_name,
         } => {
             name(new_name)?;
             let object = obj(Collection::Nodes, *node_id);
-            let Resource::Node(mut value) = required(reader, object)? else {
-                return Err(StoreError::Corrupt.into());
-            };
+            let mut value = current_node(
+                reader,
+                NodeActor {
+                    node_id: *node_id,
+                    incarnation: *incarnation,
+                },
+            )?;
             expect_version(value.version, version)?;
+            if value.cluster.state == NodeState::Removed {
+                return Err(ErrorCode::NodeNotActive.into());
+            }
             value.name.clone_from(new_name);
+            value.cluster.updated_at = at;
             Ok(Plan::returning(
                 Subject::Object(object),
                 bumped(Resource::Node(value))?,
@@ -728,6 +768,7 @@ pub(super) fn prepare(
             );
             Ok(plan)
         }
+        mutation => cluster::prepare(reader, identity, command, mutation),
     }
 }
 

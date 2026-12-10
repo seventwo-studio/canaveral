@@ -74,6 +74,24 @@ input!(ProjectMemberPut {
     role: ProjectRole
 });
 input!(KeyPut { name: String, actions: Vec<KeyAction>, token: String });
+input!(NodePatch {
+    name: Option<String>,
+    roles: Option<NodeRoles>,
+    budgets: Option<NodeBudgets>,
+    tenancy: Option<NodeTenancy>
+});
+input!(NodeDefaultsPatch {
+    roles: NodeRoles,
+    budgets: NodeBudgets
+});
+input!(NodeIdentityPatch { mesh_public_key: String, endpoints: Vec<String> });
+input!(JoinTokenPut { token: String, ttl_seconds: Option<u32>, name: Option<String>, roles: Option<NodeRoles> });
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RemoveQuery {
+    force: bool,
+}
 
 impl Grant {
     fn prepare(self) -> ApiResult<SetupGrant> {
@@ -174,21 +192,92 @@ pub(super) async fn mutation(
     endpoint: Endpoint,
     method: &Method,
     ids: Ids,
+    node: Option<canaveral_domain::Node>,
     request: Request,
 ) -> ApiResult<Mutation> {
     use Endpoint::*;
+    let node_actor = || {
+        node.as_ref()
+            .map(|node| NodeActor {
+                node_id: node.id,
+                incarnation: node.cluster.incarnation,
+            })
+            .ok_or(ErrorCode::Internal)
+    };
     Ok(match (endpoint, method) {
         (Logout, &Method::DELETE) => Mutation::SignOut,
+        (RemoveNode, &Method::DELETE) => {
+            let RemoveQuery { force } =
+                serde_urlencoded::from_str(request.uri().query().unwrap_or_default())
+                    .map_err(|_| ErrorCode::InvalidRequest)?;
+            Mutation::RemoveNode {
+                node: node_actor()?,
+                force,
+            }
+        }
+        (JoinToken, &Method::DELETE) => Mutation::RevokeJoinToken {
+            id: required(ids.join_token_id)?,
+        },
         (_, &Method::DELETE) => Mutation::Delete {
             object: endpoint.object(&ids)?,
         },
         (Installation, &Method::PATCH) => Mutation::EditInstallation {
             name: name(body::<Name>(request).await?.name)?,
         },
-        (Node, &Method::PATCH) => Mutation::EditNode {
-            node_id: required(ids.node_id)?,
-            name: name(body::<Name>(request).await?.name)?,
-        },
+        (Node, &Method::PATCH) => {
+            let patch: NodePatch = body(request).await?;
+            let node = node_actor()?;
+            let new_name = patch.name.map(name).transpose()?;
+            if patch.roles.is_none() && patch.budgets.is_none() && patch.tenancy.is_none() {
+                Mutation::EditNode {
+                    node_id: node.node_id,
+                    incarnation: node.incarnation,
+                    name: new_name.ok_or(ErrorCode::InvalidRequest)?,
+                }
+            } else {
+                Mutation::ConfigureNode {
+                    node,
+                    name: new_name,
+                    roles: patch.roles,
+                    budgets: patch.budgets,
+                    tenancy: patch.tenancy,
+                }
+            }
+        }
+        (NodeDefaults, &Method::PATCH) => {
+            let NodeDefaultsPatch { roles, budgets } = body(request).await?;
+            Mutation::SetNodeDefaults { roles, budgets }
+        }
+        (NodeIdentity, &Method::PATCH) => {
+            let patch: NodeIdentityPatch = body(request).await?;
+            let actor = node_actor()?;
+            let prior = node.ok_or(ErrorCode::Internal)?.cluster.identity;
+            Mutation::RotateNodeIdentity {
+                node: actor,
+                identity: PublicNodeIdentity {
+                    mesh_public_key: patch.mesh_public_key,
+                    enrolment_public_key: prior.enrolment_public_key,
+                    endpoints: patch.endpoints,
+                    certificate_fingerprint: prior.certificate_fingerprint,
+                    certificate_issuer: prior.certificate_issuer,
+                    revision: 0,
+                },
+            }
+        }
+        (JoinToken, &Method::PUT) => {
+            let grant: JoinTokenPut = body(request).await?;
+            Mutation::CreateJoinToken {
+                id: required(ids.join_token_id)?,
+                verifier: token_verifier(
+                    CredentialKind::Join,
+                    &grant.token,
+                    ErrorCode::InvalidRequest,
+                )?,
+                ttl_seconds: grant.ttl_seconds,
+                name: grant.name.map(name).transpose()?,
+                roles: grant.roles,
+            }
+        }
         (Me, &Method::PATCH) => Mutation::EditMe {
             display_name: name(body::<DisplayName>(request).await?.display_name)?,
         },
