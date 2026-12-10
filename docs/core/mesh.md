@@ -528,11 +528,14 @@ deadline lets packets reach only the adapter, which drops them, and the
 watcher attempts withdrawal on its next pass.
 
 **Read-back and drift.** Configure, every grant and every read-back check, in
-five pfctl runs: pf is enabled; the main ruleset reaches `anchor
+five pfctl runs, plus one for each foreign anchor that sorts before the
+block anchor: pf is enabled; the main ruleset reaches `anchor
 "com.apple/*" all` with nothing before it but scrub, `scrub-anchor`,
 `dummynet-anchor`, block rules and pass rules without `quick`; no anchor
 under `com.apple` other than Canaveral's pass anchors sorts before the block
-anchor; the block anchor holds exactly the provisioned rules; and the pass
+anchor with a rule in it (pf keeps and lists an anchor after its rules are
+flushed, so an anchor that reads back present and empty is allowed; a rule,
+a nested `anchor` call or an absent read-back refuses); the block anchor holds exactly the provisioned rules; and the pass
 anchor holds exactly what the adapter loaded. Exactly means the same rules,
 each the same number of times, in any order: pfctl's default optimizer
 reorders a load (hosted macOS 15 printed the dual-stack utun passes grouped
@@ -873,7 +876,11 @@ since nothing here disables a filter someone else enabled). After the block
 anchor drifts and after pf is disabled it requires the adapter to have loaded
 the provisioned rules and enabled pf again (`block-restored`,
 `flushed-block-restored`, `pf-reenabled`); after the earlier anchor and the
-detached hook it requires degraded isolation to be reported. It then
+detached hook it requires degraded isolation to be reported, and after each
+repair, flush or restore a passing watcher check before it grants again (the
+flushed earlier anchor stays listed, empty). After the stopped node resumes
+in the two-node fixture, it likewise renews once the watcher has verified pf
+again. It then
 reprovisions the host for another prefix set, file and anchor, and requires
 the adapter to report itself superseded and to leave the new block anchor
 as loaded through two further checks (`block-superseded-kept`), then

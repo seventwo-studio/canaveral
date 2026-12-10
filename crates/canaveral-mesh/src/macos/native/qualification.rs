@@ -648,6 +648,14 @@ fn rules_text(rules: &[String]) -> String {
     rules.iter().map(|rule| format!("{rule}\n")).collect()
 }
 
+/// The adapter's sibling check against the runner's pf.
+fn siblings_clear() -> Result<(), filter::FilterRefusal> {
+    filter::check_siblings(
+        &pfctl(&["-a", "com.apple", "-s", "Anchors"], None),
+        |anchor| Ok(pfctl(&["-a", anchor, "-s", "rules"], None)),
+    )
+}
+
 fn pass_anchor(node: u8) -> String {
     format!("com.apple/000.canaveral.{}", node_id(node).simple())
 }
@@ -703,7 +711,7 @@ fn survey() {
     let main = filter::check_main(&pfctl(&["-s", "rules"], None));
     survey.note("-s rules reaches the anchor point", main.is_ok(), &main);
     pfctl(&["-s", "nat"], None);
-    let siblings = filter::check_siblings(&pfctl(&["-a", "com.apple", "-s", "Anchors"], None));
+    let siblings = siblings_clear();
     survey.note("-s Anchors as found", siblings.is_ok(), &siblings);
     for anchor in [BLOCK_ANCHOR, pass.as_str()] {
         let found = filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None));
@@ -742,7 +750,7 @@ fn survey() {
             &found,
         );
     }
-    let siblings = filter::check_siblings(&pfctl(&["-a", "com.apple", "-s", "Anchors"], None));
+    let siblings = siblings_clear();
     survey.note("-s Anchors with both anchors", siblings.is_ok(), &siblings);
 
     for anchor in [pass.as_str(), BLOCK_ANCHOR] {
@@ -810,8 +818,8 @@ impl Provisioned {
         filter::check_main(&main)
             .expect("the runner's main ruleset evaluates anchor \"com.apple/*\" first");
         pfctl(&["-s", "nat"], None);
-        filter::check_siblings(&pfctl(&["-a", "com.apple", "-s", "Anchors"], None))
-            .expect("no anchor under com.apple sorts before the block anchor");
+        siblings_clear()
+            .expect("no anchor under com.apple with a rule sorts before the block anchor");
         // The survey's flush leaves the block anchor present and empty:
         // pf keeps a flushed anchor. Either way it holds nothing yet.
         assert_eq!(

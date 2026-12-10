@@ -755,17 +755,36 @@ pub(super) fn check_main(run: &Run) -> Result<(), FilterRefusal> {
     Err(FilterRefusal::NotReached)
 }
 
-/// `pfctl -a com.apple -s Anchors`: nothing but Canaveral's pass anchors
-/// sorts before the block anchor.
-pub(super) fn check_siblings(run: &Run) -> Result<(), FilterRefusal> {
+/// `pfctl -a com.apple -s Anchors`: the anchors other than Canaveral's pass
+/// anchors that sort before the block anchor, by name under `com.apple`.
+pub(super) fn earlier_siblings(run: &Run) -> Result<Vec<String>, FilterRefusal> {
     quiet("-s Anchors", run, &[])?;
+    let mut earlier = Vec::new();
     for line in run.stdout.lines() {
         let name = line
             .strip_prefix("  com.apple/")
             .filter(|name| !name.is_empty() && !name.contains(['/', ' ', '\t']))
             .ok_or_else(|| unrecognised("-s Anchors", line))?;
         if name < BLOCK_NAME && !name.starts_with(PASS_NAME) {
-            return Err(FilterRefusal::EarlierAnchor(name.to_owned()));
+            earlier.push(name.to_owned());
+        }
+    }
+    Ok(earlier)
+}
+
+/// Nothing but Canaveral's pass anchors sorts before the block anchor with a
+/// rule in it. pf keeps an anchor after its rules are flushed and still
+/// lists it, so an anchor that reads back present and empty passes nothing
+/// and is allowed; any rule in it, a nested `anchor` call included, or any
+/// other read-back refuses. `read` runs `pfctl -a <anchor> -s rules`.
+pub(super) fn check_siblings(
+    anchors: &Run,
+    mut read: impl FnMut(&str) -> Result<Run, FilterRefusal>,
+) -> Result<(), FilterRefusal> {
+    for name in earlier_siblings(anchors)? {
+        let found = anchor_rules(&read(&format!("{APPLE}/{name}"))?)?;
+        if found != Anchor::Rules(Vec::new()) {
+            return Err(FilterRefusal::EarlierAnchor(name));
         }
     }
     Ok(())
@@ -1124,7 +1143,10 @@ impl PacketFilter {
             return Err(FilterRefusal::Disabled);
         }
         check_main(&self.run(&["-s", "rules"], None)?)?;
-        check_siblings(&self.run(&["-a", APPLE, "-s", "Anchors"], None)?)?;
+        check_siblings(
+            &self.run(&["-a", APPLE, "-s", "Anchors"], None)?,
+            |anchor| self.run(&["-a", anchor, "-s", "rules"], None),
+        )?;
         // The block anchor must be present and exact: absent or empty is
         // unprovisioned.
         let block = match self.anchor(BLOCK_ANCHOR)? {
@@ -1846,13 +1868,13 @@ pub(super) mod tests {
             Ok(())
         );
 
-        assert_eq!(check_siblings(&run(recorded::SIBLINGS, "")), Ok(()));
+        assert_eq!(earlier_siblings(&run(recorded::SIBLINGS, "")), Ok(vec![]));
         assert_eq!(
-            check_siblings(&run(
+            earlier_siblings(&run(
                 "  com.apple/000.canaveral.1\n  com.apple/001.canaveral\n",
                 ""
             )),
-            Ok(())
+            Ok(vec![])
         );
         for (earlier, name) in [
             ("  com.apple/000.aaa\n", "000.aaa"),
@@ -1860,9 +1882,43 @@ pub(super) mod tests {
             ("  com.apple/001.canavera\n", "001.canavera"),
         ] {
             assert_eq!(
-                check_siblings(&run(earlier, "")),
-                Err(FilterRefusal::EarlierAnchor(name.into()))
+                earlier_siblings(&run(earlier, "")),
+                Ok(vec![name.to_owned()])
             );
+            // Present and empty, as pf leaves a flushed anchor: allowed.
+            let mut asked = Vec::new();
+            assert_eq!(
+                check_siblings(&run(earlier, ""), |anchor| {
+                    asked.push(anchor.to_owned());
+                    Ok(run("", recorded::ALTQ))
+                }),
+                Ok(())
+            );
+            assert_eq!(asked, [format!("com.apple/{name}")]);
+            // A rule, a nested anchor call or an absent read-back refuses
+            // as an earlier anchor; an unreadable one as pfctl unavailable.
+            assert!(matches!(
+                check_siblings(&run(earlier, ""), |_| Ok(run(
+                    "",
+                    "pfctl: something else\n"
+                ))),
+                Err(FilterRefusal::Unavailable(_))
+            ));
+            for read in [
+                run(
+                    "block drop quick inet from any to 192.0.2.99\n",
+                    recorded::ALTQ,
+                ),
+                run("anchor \"nested\" all\n", recorded::ALTQ),
+                run("", recorded::ANCHOR_ABSENT),
+            ] {
+                assert_eq!(
+                    check_siblings(&run(earlier, ""), |_| Ok(read.clone())),
+                    Err(FilterRefusal::EarlierAnchor(name.into())),
+                    "{read:?}"
+                );
+            }
+            assert!(check_siblings(&run(earlier, ""), |_| Err(FilterRefusal::Disabled)).is_err());
         }
         for bad in [
             "com.apple/200.AirDrop\n",
@@ -1870,7 +1926,7 @@ pub(super) mod tests {
             "  com.apple/a/b\n",
             "  com.apple/\n",
         ] {
-            assert!(check_siblings(&run(bad, "")).is_err(), "{bad:?}");
+            assert!(earlier_siblings(&run(bad, "")).is_err(), "{bad:?}");
         }
 
         assert_eq!(
@@ -2156,6 +2212,29 @@ pub(super) mod tests {
         assert!(model.pf().enabled, "provisioning's reference keeps pf on");
         assert!(!filter.status().reference);
         filter.release().unwrap();
+    }
+
+    /// pf keeps a flushed anchor and lists it: an empty earlier anchor
+    /// verifies, and the same anchor with a rule in it refuses.
+    #[test]
+    fn an_emptied_earlier_anchor_verifies_and_a_filled_one_refuses() {
+        let model = Model::provisioned(&[prefix()]);
+        let filter = filter(&model);
+        filter.start(true).unwrap();
+        filter.prepare(&local()).unwrap();
+        let early = "com.apple/000.early";
+        model.pf().anchors.insert(early.into(), Vec::new());
+        filter.verify().unwrap();
+        model
+            .pf()
+            .anchors
+            .insert(early.into(), vec!["pass quick all".into()]);
+        assert_eq!(
+            filter.verify(),
+            Err(FilterRefusal::EarlierAnchor("000.early".into()))
+        );
+        model.pf().anchors.insert(early.into(), Vec::new());
+        filter.verify().unwrap();
     }
 
     #[test]
