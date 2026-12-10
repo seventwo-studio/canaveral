@@ -665,3 +665,207 @@ coverage:
           - coverage-checker::test command removed from the workflow fails
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
+  - capabilities:
+      - trait:Driver.probe
+      - trait:Driver.list
+      - trait:Driver.prepare
+      - trait:Driver.start
+      - trait:Driver.start_paused
+      - trait:Driver.continuous_now
+      - trait:Driver.arm_deadline
+      - trait:Driver.pause
+      - trait:Driver.resume
+      - trait:Driver.force_stop
+      - trait:Driver.observe
+      - trait:Driver.acknowledge_exit
+      - trait:Driver.destroy
+      - trait:Driver.stop_bound
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+  - capabilities:
+      - state:VmState.Stopped
+      - state:VmState.Running
+      - state:VmState.Paused
+      - state:VmState.LaunchUnknown
+      - state:VmState.ExitedUnverified
+      - state:VmState.NotOwned
+      - state:VmState.Unknown
+      - state:StopOutcome.Stopped
+      - state:StopOutcome.ExitedUnverified
+      - state:StopOutcome.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - state:VmState.Suspended
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - error:VmErrorCode.BaseImageVerificationFailed
+      - error:VmErrorCode.CgroupDelegationUnavailable
+      - error:VmErrorCode.CgroupKillUnavailable
+      - error:VmErrorCode.CloseRangeUnavailable
+      - error:VmErrorCode.PidNamespaceUnverified
+      - error:VmErrorCode.CannotConfirmDurableInstanceDeletion
+      - error:VmErrorCode.CannotConfirmDurableInstanceDirectory
+      - error:VmErrorCode.CannotConfirmLaunchIntentRemoval
+      - error:VmErrorCode.CannotDetachInstanceDirectory
+      - error:VmErrorCode.CannotEmptyInstanceCgroup
+      - error:VmErrorCode.CannotLaunchWatchdog
+      - error:VmErrorCode.CannotObserveHypervisorState
+      - error:VmErrorCode.CannotPersistHaltConfirmation
+      - error:VmErrorCode.CannotPersistLaunchIntent
+      - error:VmErrorCode.CannotReadBootId
+      - error:VmErrorCode.CannotReadHaltConfirmation
+      - error:VmErrorCode.CannotReadLaunchRecord
+      - error:VmErrorCode.CannotReadOwnershipRecord
+      - error:VmErrorCode.CannotRemoveDetachedInstanceFiles
+      - error:VmErrorCode.CannotRemoveEmptyInstanceCgroup
+      - error:VmErrorCode.CannotStageInstanceDeletion
+      - error:VmErrorCode.CannotStageInstanceDiskOrBootFiles
+      - error:VmErrorCode.CannotVerifyEmptyInstanceCgroup
+      - error:VmErrorCode.CannotVerifyProcessIdentity
+      - error:VmErrorCode.CannotVerifyWorkloadStop
+      - error:VmErrorCode.DeadlineEpochStale
+      - error:VmErrorCode.DeadlineIsOutOfRange
+      - error:VmErrorCode.DeadlineOrLaunchGenerationExpired
+      - error:VmErrorCode.DeadlineRequired
+      - error:VmErrorCode.DeadlineUnsupported
+      - error:VmErrorCode.ExitNotAcknowledgeable
+      - error:VmErrorCode.HypervisorDidNotChangeState
+      - error:VmErrorCode.InstanceAlreadyRunning
+      - error:VmErrorCode.InstanceDirectoryIsNotPrivate
+      - error:VmErrorCode.InstanceIsStopped
+      - error:VmErrorCode.InstanceListUnavailable
+      - error:VmErrorCode.InstanceLockUnavailable
+      - error:VmErrorCode.InstanceNotOwned
+      - error:VmErrorCode.InstanceOwnershipOrSpecDiffers
+      - error:VmErrorCode.InstanceStillHasALiveProcess
+      - error:VmErrorCode.InstanceStopIsInProgress
+      - error:VmErrorCode.InterruptedLaunch
+      - error:VmErrorCode.InvalidCgroupV2Subtree
+      - error:VmErrorCode.InvalidHostPath
+      - error:VmErrorCode.KvmIsUnavailable
+      - error:VmErrorCode.KvmRequiresANativeGuestArchitecture
+      - error:VmErrorCode.LaunchNotConfirmedWithinStartupWindow
+      - error:VmErrorCode.LaunchPending
+      - error:VmErrorCode.LaunchWasCancelled
+      - error:VmErrorCode.NoLiveInstanceToArm
+      - error:VmErrorCode.PowerdownUnconfirmed
+      - error:VmErrorCode.ProcessExitedWithoutConfirmedVcpuHalt
+      - error:VmErrorCode.QmpStateChangeUnconfirmed
+      - error:VmErrorCode.QmpUnavailable
+      - error:VmErrorCode.RunContainmentUnverified
+      - error:VmErrorCode.ScriptedFailure
+      - error:VmErrorCode.StaleRun
+      - error:VmErrorCode.StateDirectoryMustBeOwnerOnly
+      - error:VmErrorCode.StopTimedOut
+      - error:VmErrorCode.UnsupportedBoot
+      - error:VmErrorCode.UnsupportedOrInvalidVmSpec
+      - error:VmErrorCode.WatchdogAcknowledgementUnavailable
+      - error:VmErrorCode.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - limit:VmLimits.vcpus
+      - limit:VmLimits.memory_mib
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - feature:vm-wire-contract
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - contract::future_wire_values_stay_unknown
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - feature:vm-memory-lifecycle
+      - feature:vm-memory-recovery
+      - feature:vm-suspend-aware-deadline
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+          - canaveral_vm::testing::tests::simulated_suspend_counts_toward_deadline
+  - capabilities:
+      - feature:vm-linux-qmp
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - feature:vm-linux-ownership
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::script refusal
+          - linux_driver::owned process identity
+          - linux_driver::PID namespace mismatch
+          - linux_driver::invalid cgroup configuration
+  - capabilities:
+      - feature:vm-linux-descriptor-handoff
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::base validation on launch
+          - linux_driver::verified descriptor after pathname swap
+          - linux_driver::inherited FD cleanup
+          - linux_driver::digest cache across reopen
+          - linux_driver::observation during hashing
+  - capabilities:
+      - feature:vm-linux-restart-cuts
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::driver conformance
+          - linux_driver::durable startup failures
+          - linux_driver::interrupted stop proof persistence
+          - linux_driver::launcher death
+  - capabilities:
+      - feature:vm-linux-watchdog
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::independent deadline
+          - linux_driver::held instance lock
+          - linux_driver::bounded caller stop with stalled proof
+          - linux_driver::watchdog with stalled proof
+          - linux_driver::stop escalation
+  - capabilities:
+      - feature:vm-linux-pidfd-process-cleanup
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::process group cleanup
+          - canaveral_vm::qemu::process::tests::only_independent_members_are_excluded_after_leader_exit
+  - capabilities:
+      - feature:vm-linux-qemu-args
+    checks:
+      - job: core/vm-linux
+        tests:
+          - canaveral_vm::qemu::args::tests::kernel_kvm_arguments
+          - canaveral_vm::qemu::args::tests::firmware_tcg_arguments
+          - canaveral_vm::qemu::args::tests::rejects_options_and_artifact_collisions
+
+unhosted:
+  - capability: vm-native-kvm-boot
+    reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
+  - capability: vm-native-firmware-tap-cgroup
+    reason: Requires native firmware, networking and delegated cgroup trials on approved hosts

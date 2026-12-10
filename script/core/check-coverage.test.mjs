@@ -79,3 +79,27 @@ test('expired quarantine fails', () => {
   assert.throws(() => checkSkippedTests(declared, new Set(['http::quarantined']), '2026-12-01'),
     /Invalid or expired quarantine for http::quarantined/);
 });
+
+test('test commands match their effective checkout-relative working directory', () => {
+  const data = fixture();
+  const runner = data.core.jobs.foundation;
+  runner.defaults = { run: { 'working-directory': 'crates/package' } };
+  data.inventories['core/foundation'].commands = [{ command: runner.steps[0].run, cwd: './crates/package' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+  runner.steps[0]['working-directory'] = '.';
+  assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
+});
+
+test('platform inventory must run in its job and rejects missing tests there', () => {
+  const data = fixture();
+  const suite = data.inventories['core/foundation'];
+  const runner = data.core.jobs.foundation;
+  suite.deferred = true;
+  suite.tests = new Set(['http::other']);
+  assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
+  runner.steps.push({ run: 'node script/core/check-coverage.mjs --job core/foundation' });
+  assert.doesNotThrow(() => checkRegistry(data));
+  assert.throws(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }), /Unknown or ignored test http::verified/);
+  suite.tests.add('http::verified');
+  assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }));
+});
