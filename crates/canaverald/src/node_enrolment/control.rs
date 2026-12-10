@@ -530,6 +530,26 @@ impl Listener {
     }
 }
 
+fn retire_untrusted_authority(store: &SqliteStore, directory: &Path, replicated: bool) {
+    let node_id = store.identity().node_id;
+    let trusted_locally = replicated && {
+        let trust = store.applied_trust();
+        let trust = trust.borrow();
+        trust.issuers.contains_key(&node_id)
+            || trust
+                .pending_learner
+                .as_ref()
+                .is_some_and(|(identity, _)| identity.node_id == node_id)
+    };
+    let path = directory.join(CA_FILE);
+    if !trusted_locally
+        && path.symlink_metadata().is_ok()
+        && private_file::remove_durable(&path).is_err()
+    {
+        tracing::error!("could not destroy the local control CA");
+    }
+}
+
 pub(crate) async fn listen(
     mut listener: Listener,
     store: Arc<SqliteStore>,
@@ -590,16 +610,7 @@ pub(crate) async fn listen(
                     snapshot = None;
                 }
                 if local.is_none() {
-                    let path = directory.join(CA_FILE);
-                    let trusted_locally = listener.replicated && {
-                        let trust = store.applied_trust();
-                        let trust = trust.borrow();
-                        trust.issuers.contains_key(&store.identity().node_id)
-                            || trust.pending_learner.as_ref().is_some_and(|(identity, _)| identity.node_id == store.identity().node_id)
-                    };
-                    if !trusted_locally && path.symlink_metadata().is_ok() && private_file::remove_durable(&path).is_err() {
-                        tracing::error!("could not destroy the local control CA");
-                    }
+                    retire_untrusted_authority(&store, directory, listener.replicated);
                 } else if enabled && authority.is_none() {
                     let managed = current.checkpoint.as_ref().and_then(|checkpoint| {
                         let node_id = store.identity().node_id;

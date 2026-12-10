@@ -4,8 +4,10 @@ Every functional pull request adds or extends tests and the
 [coverage map](../../script/core/coverage.yaml). Add the smallest test that
 exercises the changed behavior and test across a boundary when the contract
 crosses one. Include authorization denials, retry and recovery paths where
-they apply. The test must run on every pull request on each supported
-platform. The foundation daemon and store currently target Linux and macOS.
+they apply. The test must run on each supported platform in full validation
+and on every pull request whose merge tree changes its inputs; most jobs run
+on every ready pull request (see [ready pull requests](#ready-pull-requests)).
+The foundation daemon and store currently target Linux and macOS.
 
 ## Evidence by layer
 
@@ -50,7 +52,10 @@ configuration files, removed checks, and checks without a coverage
 mapping. Mutation and witness runs assert their expected TLC result in
 the runner.
 
-Add a bounded, unconditional package job at the marker in `core.yaml`.
+Add a bounded package job at the marker in `core.yaml`. Its only condition is
+the planner flag, `inputs.jobs == '' || fromJSON(inputs.jobs)['JOB'] == true`,
+and it needs a row in [`ci-areas.json`](../../script/core/ci-areas.json) that
+names the areas it reads.
 Use the supported runner matrix, pinned action commits and cache keys scoped
 to the job, runner and dependency lockfiles. Give the workflow read-only
 permissions and no secrets. Register its test command and targets in the
@@ -100,7 +105,7 @@ Run locally from the repository root.
 
 ```sh
 npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
-node --test script/core/check-coverage.test.mjs
+node --test script/core/check-coverage.test.mjs script/core/workflow-startup.test.mjs
 node script/core/check-coverage.mjs
 ```
 
@@ -167,3 +172,425 @@ Record hardware evidence outside CI in the map's `unhosted` list with a
 `capability` and `reason`. These entries are excluded from coverage totals.
 An ignored libtest native trial also belongs in the quarantine file's
 `extended` list, with its platform job if the central inventory cannot see it.
+## Required CI and draft feedback
+
+Merge queue groups, pushes to main, release validation, nightly validation and
+`ci:full` runs execute the full required set on GitHub's checkout for the event.
+Required job conditions bypass the planner on these runs. The gate requires job
+success, the completion proofs of reusable workflows and the coverage proof. Remote TLS remains an
+operator-requested dispatch check.
+
+### Ready pull requests
+
+A ready pull request runs every required job except the ready-scoped jobs
+listed in `readyScoped` in `script/core/ci-gate.mjs`, and omits one of those
+only when GitHub's merge commit leaves every input in its areas unchanged
+against the base it merged onto:
+
+| Ready-scoped job | What it reads | Why its closure is complete |
+| --- | --- | --- |
+| `browser-vm-image` | `tools/browser-image/`, the browser runtime sources and coordination manifests | Build-only disk image. Its guest boot is dispatch-only. |
+| `native-compile` (Linux, macOS) | `VirtualMachines/`, `tools/macos-image/`, coordination and the native build scripts | Build, packaging and a filtered Swift unit test lane. Its scripts and their discovered reads are in the `swift`, `typescript` and `sdk` areas. |
+| `container-images` | The Dockerfile stages behind the `orchestrator` and `dashboard` targets | Build-only, cache-only image build. Every file those stages copy selects it. |
+| `core/lease-proofs`, `-projection`, `-mutations`, `-witnesses` | `models/lease/` and a checksum-pinned TLC release | `check.sh` changes into `models/lease/` and reads nothing outside it. |
+
+Everything else runs on every ready pull request: formatting, lint, the
+boundary and dependency checks, the coverage audit and tooling regressions in
+`validate`, `workflow-lint`, every Rust, TypeScript and conformance suite,
+every other core job, the freshness check and the gate.
+
+Change detection plans the ready run from the merge commit it checked out. It
+requires that commit to be the event's `GITHUB_SHA`, with two parents of which
+the second is the event's head, and it compares that tree with its first
+parent, so the scope is the exact merge tree against the tested base. The
+event's `base.sha` is not used: GitHub remakes the merge commit when the base
+moves, and on 2026-12-10 run 48636343415 reported base `7d57a79a` for a merge
+commit made on `125f38a2`. The gate's freshness check pins that first parent
+to the live base tip. It reads no earlier
+run: no draft proof, checkpoint or carried job stands in for a job. A fork, the
+`ci:full` label, a rerun, an unverified merge checkout and any change the
+planner cannot classify select every job, as on a draft: a workflow or anything
+under `.github/`, the planner, the gate, the area map, the coverage checker, an
+unknown path or an undeclared input edge.
+
+The gate accepts a skipped ready-scoped job only on a ready pull request
+(`BASE_CHECK`) whose plan lists it as omitted for the merge commit the gate is
+running on. A plan for another commit, a draft plan, a job outside the list or
+a job that ran and failed is reported as a failure. The tooling suite checks
+that each ready-scoped job's scripts, the Dockerfile stages it builds and the
+lease runner stay inside its areas.
+
+Omitted jobs run again on the push to `main` after the merge. Without a merge
+queue, a ready-scoped job whose inputs the scanner cannot see can therefore
+first fail on `main`. Adding a job to `readyScoped` is a policy change and
+needs the same evidence.
+
+Draft pull requests post a check named `ci-draft`. A passing draft check cannot
+satisfy `ci-required`. Marking a PR ready triggers full CI without a push.
+The same check on an older base cannot authorize merging against a newer one.
+
+Adding the `ci:full` label starts a full run in every state. On a draft it
+starts a run whose planner selects every job, and every later push to the
+draft runs every job while the label stays. That run still reports
+`ci-draft`. On a ready PR it starts a new full run for the current head and
+cancels the one in progress; that run reports `ci-required`. Removing the
+label does not schedule another check.
+
+On a ready pull request, adding any other label or editing the title or body
+changes no validation input. That run uses its own concurrency group, so it never
+cancels the full run for the same head. It skips every job and reports
+`ci-unchanged`, which cannot satisfy `ci-required`. Changing the base branch
+is an input change and runs the full set.
+
+A ready pull request's run tests GitHub's merge commit of the head into the
+base tip at the time of the event. After every job has finished, the gate
+re-reads the pull request and its base branch with `pull-requests: read`.
+Nightly and release validation call this workflow, so their calling jobs grant
+`contents: read`, `actions: read` and `pull-requests: read`: GitHub refuses
+to start a called workflow that requests a permission its caller did not
+grant. The tooling suite checks every caller of every local reusable workflow,
+at every depth, against the permissions the callee requests.
+It fails if the base branch has moved past the tested base, if the head has
+moved, if the PR now targets another branch, or if the API cannot be read
+after two retries. Re-running the job re-reads the base but keeps the old
+merge commit. To test the current base, push, update the branch, or close
+and reopen the PR. A base that moves after the gate has finished is caught
+only by the repository's up-to-date rule.
+
+Each required job and each job inside a reusable workflow it calls must keep
+every step. `continue-on-error` is rejected at job and step level. A step may
+carry only a condition listed in `stepConditions` in `script/core/ci-gate.mjs`:
+a platform branch of a matrix, once-per-group work, or an operator-requested
+extra. A failure-only artifact upload is the one exception. Jobs inside a
+reusable workflow carry no condition. A top-level job that calls a reusable
+workflow must be listed in `proofJobs`. The called workflow has one job, and
+that job ends with a `proof` step. Its `completed` output is the workflow's
+output, and the gate requires it. The tooling suite enforces these rules on
+the checked-in workflows.
+
+Draft detection compares the tested synthetic merge tree with the current PR
+base. The area map and Cargo graph select jobs affected by that comparison.
+The draft check lists the jobs that ran, the earlier successes it reused,
+and the jobs it skipped as unaffected by the PR. Unclassified changes
+select the full set, and so does a change to any workflow or anything else
+under `.github/`, to the planner, the gate, the area map or the coverage
+checker (`script/core/check-coverage.mjs`). A change to a package inventory
+(`*.coverage.mjs`) or to the checker's tests selects the jobs that run the
+inventory.
+
+A job is selected by its areas, so its areas must cover every file its
+commands read. The coverage check enforces this for commands that read a
+whole workspace or a glob of files, in workflow steps, in the jobs of a called
+workflow and in the `RUN` lines of the Dockerfile a job builds:
+
+- A Cargo command without a package list reads every workspace member. Its
+  job needs an area whose Cargo selector is the workspace minus at most the
+  packages the command excludes. `cargo fmt --all --check` runs in the
+  `validate` job, which runs on every event.
+- A Cargo command with `-p` needs an area that covers each named package.
+- `cargo deny` reads the whole dependency graph. Its job needs an area in
+  `workspaceGraph`, and any change to `Cargo.lock`, the root `Cargo.toml` or
+  a crate manifest selects those areas.
+- A `node --test` glob, including one in a root npm script, reads every file
+  it matches. Each match must be in an area of the job or be unclassified,
+  which selects the full set.
+
+The check also follows what a job runs, and fails closed: it reads a fixed
+set of forms and reports everything else.
+
+- In shell text (a step, a followed shell script, an npm script, `bash -c`
+  code or a here-document fed to `bash`), every command's program must be a
+  literal. `cd` to a literal relative path moves the working directory, and
+  a step's `working-directory` is its starting point. `node`, `tsx`,
+  `bash`, `sh`, `source` and a program given by path run a script, which
+  must resolve to a tracked file; it is followed from the caller's working
+  directory. `npm run`, `npm test` and installs without `--ignore-scripts`
+  expand the scripts of the package in the working directory, or the one
+  `--prefix` names, with their `pre` and `post` scripts, and run them in
+  that package's directory. `npx`, `env`, `exec`, `sudo`, `timeout` and
+  similar wrappers run their operand. Case patterns, conditionals, arithmetic
+  and here-document bodies run nothing.
+- In a followed JavaScript or TypeScript file, and in `node -e` code, every
+  use of a `child_process` function must be a direct call. Its program must
+  be a string literal or `process.execPath`, its arguments an array literal
+  and its `cwd`, if any, a literal; a file beside the script may be named as
+  `new URL('<path>', import.meta.url)`, its `pathname`, or
+  `fileURLToPath` of it. The call is then read as the command it runs, with
+  computed array elements as unknown words: `node` with a literal script and
+  computed script arguments is followed, a computed script is not. Any call
+  `f('cargo', [...])` and any string that starts with `cargo ` is read as a
+  Cargo command, whatever `f` is.
+
+The check reports a script it cannot resolve to a tracked file, a script run
+from a working directory it cannot resolve, a program that is not a literal
+(`"$tool"`, `"${command[@]}"`, `eval`), a Cargo command with a computed
+package or subcommand, and a `child_process` function passed as a value,
+aliased other than by `promisify` or loaded any other way. A job that runs on
+every event needs no area and is not checked.
+
+A file whose unread forms are known to stay within some areas is declared in
+`opaqueScripts` of `script/core/ci-areas.json`, with those areas and the
+reason, which states what the unread commands start. The check then accepts
+that file's unread forms but still reads its literal ones, and every job that
+runs the file must have each declared area. A declaration must name a tracked
+file and a nonempty list of known areas, give a reason, and cover at least one
+unread form; a stale one fails. A script that tests one crate therefore needs a
+Cargo area for that crate in its job: `fixtures/migration/verify_lease_guard.mjs`
+runs `cargo test -p canaveral-execution-core`, so `legacy-validation` has the
+`lease-guard` area, and an edit to that crate or its dependencies selects the
+job. The coverage checker (`script/core/check-coverage.mjs`) is not followed;
+the registry check proves that each Cargo command its inventory runs is a step
+of the same job. Relative imports are not followed, nor are test runners other
+than `node --test` (vitest, playwright), nor code that `trap` or `xargs`
+runs. Reads other than Cargo inside called scripts rely on the input scanner
+below and on the area map.
+
+Only drafts from a branch of this repository are scoped. A draft from a fork
+runs the full set, so the plan does not depend on the fork's files or on
+artifacts its earlier runs uploaded. Every event other than `pull_request`,
+including `pull_request_target`, runs the full set, and the coverage check
+rejects any workflow that runs on `pull_request_target` or `workflow_run`.
+The full gate requires a result for every core job in the area map, so a core
+job cannot pass by being missing from the reusable workflow's results.
+
+The detector reads prior run and checkpoint artifacts with `actions: read`.
+For each job, the fingerprint includes its ID and base, Git object hashes
+for its declared input paths, the workflow subtree, and the planner and
+coverage maps. Affected jobs need a matching successful proof to skip.
+An earlier job that failed, was cancelled, or now has different inputs
+must run again. A history API error, malformed receipt, or unverified merge
+checkout runs every job. Symlinks and submodules cannot supply input proof.
+
+The tooling suite scans every tracked Rust, JavaScript, TypeScript, shell
+and Swift source, every workflow, the Dockerfile, and every `package.json`.
+It skips `script/core/`, whose files are either policy that selects the full
+set or registered in an area, and the generated
+dashboard bundle in `canaveral/web/`. In Rust it reads `include!`,
+`include_str!`, `include_bytes!`, `#[path]`, `cargo:rerun-if-changed` and
+`.join("../…")` literals. In every other file it reads string or bare-word
+literals that name an existing tracked file by a path containing `/`, either
+from the repository root or relative to the reading file. An edge between two
+files of the same crate or top-level directory is not recorded.
+`script/core/ci-areas.json` records discovered shared paths. An undeclared
+edge fails the tooling suite and widens draft selection. Shared inputs reach
+their declared area and the jobs of any discovered readers. Unclassified
+inputs in the merge tree contribute to every draft fingerprint.
+
+The scanner does not see paths assembled at run time. That includes template
+strings, `join` or `concat!` of separate segments, `env!("CARGO_MANIFEST_DIR")`
+prefixes, a bare file name without a directory, and directories or globs such
+as a Dockerfile `COPY dir/`. It also misses generated files and network or
+package-registry inputs. A file read only that way does not affect a draft's
+scope or proofs until it is declared in `sharedInputs` or in an area. Full
+validation does not use the scanner. On a ready pull request this limit
+reaches only the ready-scoped jobs, which run again on `main` after the merge.
+
+When adding a top-level required job, update `ci-required.needs` and
+`requiredJobs` in `script/core/ci-gate.mjs`. A scoped job must use the
+planner condition only on drafts and run in full validation; a ready-scoped
+job also follows it on ready pull requests. Every job needs
+a row in `script/core/ci-areas.json`; the coverage check fails for a job
+without one. Only change detection, the `core` caller, `validate`,
+`workflow-lint` and the operator-requested remote TLS check are exempt. For a
+job in `core.yaml`, use the empty `jobs` input to select it in full
+validation and register its draft area. A core job that has not landed yet can
+be registered in `optionalJobs`. Register each capability proof in the coverage
+map and run the core tooling tests before pushing.
+
+### What the required check establishes
+
+On a pull request, GitHub runs `validate.yaml`, the reusable workflows it
+calls, the planner, the gate (`script/core/ci-gate.mjs`) and the coverage
+checker from the pull request's own merge commit. A pull request that edits
+them therefore defines its own gate. It can drop a job, weaken a check or make
+the gate exit successfully, and it still posts a green `ci-required`. That was
+already true of the workflow file before draft scoping, and nothing a pull
+request changes can alter it.
+
+A green `ci-required` therefore establishes that the candidate passed the gate
+as the candidate defines it. When the pull request leaves `.github/` and the
+gate tooling in `script/core/` unchanged, that definition is the one on the
+base branch. It does not establish that a pull request which edits them
+passed the base branch's requirements, and the gate is not a trust boundary
+on its own.
+
+Inside the repository, these rules limit the exposure without making the gate
+trusted:
+
+- Merge queue groups and pushes to `main` always run every required job,
+  whatever the change. Ready pull requests run every job except the
+  ready-scoped jobs their merge tree leaves unchanged. On a draft or a ready
+  pull request, any change under
+  `.github/`, to the planner, the gate, the area map or the coverage checker
+  selects the full suite. The planner tests cover each of these paths. A
+  candidate can still rewrite these rules for its own run.
+- Such a change should receive review from a code owner who reads the
+  workflow and gate diff, not only the check result. `.github/CODEOWNERS`
+  lists these paths, but nothing enforces that review yet; see below.
+
+Protecting the gate needs a repository or organization ruleset that requires
+a workflow from the default branch (a protected source), so that a pull
+request cannot replace the workflow or the gate it runs. That is an owner
+action in repository settings. It is not configured here.
+
+### Repository settings this depends on
+
+- Apply active protection to the default branch and other merge targets.
+  Require a pull request, block direct pushes and force pushes, and avoid
+  administrator or automation bypass for this gate.
+- Require review from Code Owners for `.github/workflows/**`,
+  `.github/actions/**`, `script/core/**` and the CODEOWNERS file itself.
+  Include the root Cargo and npm manifests and lockfiles, toolchain pins, and
+  license policy. [`.github/CODEOWNERS`](../../.github/CODEOWNERS) sets
+  owners for those paths and for the runtime qualification inputs. The file
+  alone enforces nothing: GitHub requires these reviews only when the target
+  branch's protection or ruleset turns on "Require review from Code Owners",
+  and that setting is not enabled yet. Dismiss stale approvals when code
+  changes and require approval of the most recent reviewable push from
+  someone other than its author.
+- To make the gate a trust boundary, use an organization or repository
+  ruleset that requires a full validation workflow from the default branch or
+  another protected source outside the candidate branch. That workflow and its
+  gate must come from the protected source and use the candidate tree only as
+  test input. It must not import the candidate's planner, gate implementation
+  or policy to decide what must pass. This is not configured. Until it is,
+  require the exact `ci-required` check from GitHub Actions and rely on
+  code-owner review for changes to the gate's own files.
+- Either require branches to be up to date before merging or require the merge
+  queue with full validation on `merge_group`. An older green check must not
+  satisfy a check for a new merge base. The gate re-reads the base only while
+  it runs; this rule covers a base that moves after the gate has finished.
+- Do not allow GitHub Actions to create or approve pull requests, and make
+  the default workflow token read-only. Otherwise a workflow token could supply
+  the required review, or write a check named `ci-required`.
+
+See [ruleset rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+and [merge queue configuration](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
+
+### Replay accounting
+
+The replay figures in this section are a historical projection, measured once
+on 2026-12-06 and not re-run. The revisions were PR heads based on `main` at
+`f9b410bd`, and the job counts are those of the workflows in `b2239d96`, the
+commit that introduced draft scoping. Only the ready-event count after the
+table describes the current workflows.
+
+The sample uses PRs 181, 182, 185–212, in the same 30-PR set as the earlier
+replay. Read `Validate Canaveral` pull-request runs from 2026-12-06 00:00:00
+through 19:50:52 UTC. Group by PR head branch and PR association when
+available. Sort by run ID and keep the last record for each consecutive
+(head, base) pair. Use the same single-commit fallback for #202. That yields
+141 observed revisions plus one fallback.
+
+Compute each base/head merge tree with `git merge-tree --write-tree` and
+run the draft planner against that tree and base. Use the Cargo graphs and
+discovered readers from those revisions. Count both the detector and gate,
+each matrix runner and jobs carried forward. The on-demand TLS job is excluded.
+Treat the 17 unavailable snapshots as full runs. Historical job conclusions
+stand in for matching workflow job proofs. Cancelled or unobserved work adds
+no success proof. Browser image success is never inferred from an older green
+run because that job was optional. This replay models draft pushes and adds
+one ready event per PR as a separate projection.
+
+| Mode (2026-12-06 projection, workflows at `b2239d96`) | Runner jobs |
+| --- | ---: |
+| Unscoped across 142 revisions | 3,266 |
+| Scoped drafts across the same revisions | 2,457 |
+| Full validation added if all 30 PRs are marked ready once | 690 |
+
+In that projection draft scoping saved 809 jobs, about 25%, and reused one
+successful job proof. Most of the saving came from skipping jobs unaffected by
+the PR. A ready event added 23 runner jobs, the full count of the workflows at
+`b2239d96`, so 30 ready events added 690.
+
+A ready event uses no draft proof. With the workflows after `main` at
+`7d57a79a` it scheduled 39 runner jobs, counted the same way: each matrix
+runner and the jobs of each called workflow, with the detector and the gate,
+and without the on-demand TLS job. After `main` at `553cef13` the full set
+is 43 runner jobs (the table below plus Firecracker, two capability agent
+runners and capability contracts on Windows). A ready pull request whose merge
+tree touches no ready-scoped area runs 35 of them.
+
+| Jobs on a ready event | Runner jobs |
+| --- | ---: |
+| `detect`, `validate`, `workflow-lint`, `ci-required` | 4 |
+| Browser image build | 1 |
+| TypeScript shards (`coordination-shard.yaml`, 4 callers) | 4 |
+| Rust execution (Linux, macOS, Windows) | 3 |
+| Core foundation (Linux, macOS) | 2 |
+| Core VM driver and mesh control (3 platforms each) | 6 |
+| Core Linux capabilities, Linux VM, Linux mesh wire, macOS mesh wire, Apple helper | 5 |
+| Core host supervisor (Linux, macOS) | 2 |
+| Core lease proofs, projection, mutations and witnesses | 4 |
+| Legacy validation, dashboard, model, runner and Apple satellite conformance | 5 |
+| Native compile (Linux, macOS) | 2 |
+| Container images | 1 |
+| Total | 39 |
+
+The 16 runners beyond the projection are the core jobs that landed on `main`
+after it: VM driver, Linux VM, mesh control, Linux mesh wire, macOS mesh wire,
+Apple helper, host supervisor and the four lease model jobs.
+
+Median job durations from the 69 successful `Validate Canaveral` runs listed
+by the Actions API on 2026-12-10 (n is the number of successful runs of that
+job), for the jobs a ready pull request can omit:
+
+| Job | Runner | n | Median |
+| --- | --- | ---: | ---: |
+| Browser image build | `ubuntu-24.04-arm` | 4 | 201 s |
+| Native compile | `macos-26` | 69 | 184 s |
+| Native compile | `ubuntu-24.04` | 69 | 23 s |
+| Container images | `ubuntu-24.04` | 69 | 47 s |
+| Lease proofs | `ubuntu-24.04` | 45 | 402 s |
+| Lease projection | `ubuntu-24.04` | 45 | 301 s |
+| Lease mutations | `ubuntu-24.04` | 45 | 341 s |
+| Lease witnesses | `ubuntu-24.04` | 45 | 128 s |
+
+Omitting all eight saves about 27 runner minutes per ready event, three of them
+on macOS. None of them is on the critical path: the macOS foundation job has a
+median of 480 s. Planning a ready event adds checkout, the planner's npm
+install and the plan to `detect`, measured at a 30 s median on drafts, before
+the other jobs start.
+
+The `rust` job no longer builds or tests the three capability crates.
+`core/capability-agent` (Linux, macOS) and `core/capability-windows` ran the
+same `cargo clippy --all-targets` and `cargo test` commands for them on the
+same three runner images.
+
+The replay was computed before three later selection changes and has not been
+re-run: formatting moved to the always-run `validate` job, every `Cargo.lock`
+change selects the `cargo deny` job, and a change to the coverage checker
+selects the full suite. The last two can only add jobs, so the scoped total
+for the same revisions is at least 2,457. The replay script is not checked in.
+
+### Hosted checklist
+
+- [ ] On a draft, start `Validate Canaveral` and confirm GitHub creates
+  `ci-draft` and the job receipts. Confirm a green draft cannot satisfy the
+  required merge check.
+- [ ] Mark the PR ready and verify `ci-required` runs every required job
+  without executing the planner. Check an intentional required-job failure
+  and a newer base. Verify `merge_group` on a queue-enabled target.
+- [ ] Supersede draft runs before and after the selection upload. Check
+  that changed inputs, cancelled work and unavailable history rerun jobs.
+- [ ] Verify on the commit evaluated for merge that GitHub posts and
+  recognizes the correct required check. If workflow startup fails, GitHub
+  posts no `ci-required` check. The missing check stays expected and
+  blocks merging. The startup annotation may only appear on the run page.
+- [ ] While a ready PR's full run is in progress, edit its title and add a
+  label other than `ci:full`. Confirm each starts a `ci-unchanged` run that
+  skips every job, and that the full run continues and still posts
+  `ci-required`.
+- [ ] On a ready PR that changes only dashboard sources, confirm `detect`
+  plans the merge commit, the browser image, native compile and lease jobs
+  are skipped, and `ci-required` passes and lists them as omitted. Then
+  change a file in `models/lease/` and confirm the lease jobs run.
+- [ ] Add `ci:full` to a ready PR and confirm it starts a full `ci-required`
+  run for the same head. Add it to a draft and confirm the draft run selects
+  every job.
+- [ ] Confirm the nightly soak and a release dispatch start their validation
+  call without a permissions error at startup.
+- [ ] Merge another PR into the base while a ready PR's full run is in
+  progress. Confirm its gate fails with the moved-base message. Then confirm
+  that updating the branch starts a run that passes.
+- [ ] Confirm the gate's API reads work with the job token on a fork PR.

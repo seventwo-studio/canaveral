@@ -1,8 +1,8 @@
 use canaveral_domain::*;
 use canaveral_store::{
     replication::{
-        AllowConsensus, ConsensusGate, FaultAction, MemoryNetwork, Peer, PeerIdentity,
-        ReplicationOptions, TokioClock,
+        ConsensusGate, FaultAction, MemoryNetwork, Peer, PeerIdentity, ReplicationOptions,
+        TokioClock,
     },
     OpenOptions, SqliteStore, StoreHealth, StoreMarker,
 };
@@ -545,7 +545,8 @@ async fn replicated_operator(server: &Server, setup: &str) -> (Uuid, Auth) {
 
 #[tokio::test]
 async fn forwarded_write_replays_after_lost_raft_reply() {
-    let (path, network, leader) = replicated_leader(Arc::new(AllowConsensus)).await;
+    use canaverald::control_membership::ControlRelayGate;
+    let (path, network, leader) = replicated_leader(Arc::new(ControlRelayGate)).await;
     let bootstrap =
         canaverald::initialise_durable(&leader, path.path(), "Fixture", "First", false, |_| Ok(()))
             .await
@@ -561,6 +562,7 @@ async fn forwarded_write_replays_after_lost_raft_reply() {
     };
     let identity = PeerIdentity::from_marker(marker, 1);
     let mut options = ReplicationOptions::new(network.attach(identity).unwrap());
+    options.gate = Arc::new(ControlRelayGate);
     options.seed_peers = vec![Peer {
         identity: leader_identity,
         addresses: Vec::new(),
@@ -602,6 +604,41 @@ async fn forwarded_write_replays_after_lost_raft_reply() {
         )
         .await
         .unwrap();
+    let snapshot = leader.read_control_snapshot().await.unwrap().unwrap();
+    let node = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.id == leader_identity.node_id)
+        .unwrap();
+    let actor = NodeActor {
+        node_id: node.id,
+        incarnation: node.cluster.incarnation,
+    };
+    let mut public = node.cluster.identity.clone();
+    public.mesh_public_key = "fixture-authorized-key".into();
+    let command = Command::V2(CommandV2 {
+        actor: Actor::Node(actor),
+        at: time(),
+        operation: Some(Operation {
+            id: Uuid::new_v4(),
+            fingerprint: Fingerprint::of(b"fixture local node edit"),
+        }),
+        if_match: Some(node.version),
+        mutation: Mutation::RotateNodeIdentity {
+            node: actor,
+            identity: public,
+        },
+    });
+    // The owning node can submit this command directly. A different
+    // authenticated voter has no authority to relay it.
+    assert!(matches!(
+        follower.propose(command.clone()).await,
+        Err(StoreError::Unavailable)
+    ));
+    assert!(matches!(
+        leader.propose(command).await.unwrap(),
+        Outcome::V1(Applied::Resource(_))
+    ));
     let follower = Arc::new(follower);
     let remote = start_replicated_http(Arc::clone(&follower)).await;
 
@@ -633,6 +670,34 @@ async fn forwarded_write_replays_after_lost_raft_reply() {
     root.stop().await;
     Arc::into_inner(follower).unwrap().shutdown().await.unwrap();
     Arc::into_inner(leader).unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn production_relay_gate_refuses_ephemeral_submission() {
+    use canaverald::control_features::{require_ephemeral_clock, ControlFeatureRefusal};
+    use canaverald::control_membership::ControlRelayGate;
+
+    let (path, _, store) = replicated_leader(Arc::new(ControlRelayGate)).await;
+    canaverald::initialise_durable(&store, path.path(), "Fixture", "First", false, |_| Ok(()))
+        .await
+        .unwrap();
+    let permit = require_ephemeral_clock(&store).await.unwrap();
+    let command = Command::V2(CommandV2 {
+        actor: Actor::Internal,
+        at: time(),
+        operation: None,
+        if_match: None,
+        mutation: Mutation::EditInstallation {
+            name: "Fixture must remain unchanged".into(),
+        },
+    });
+    let before = store.health().await.unwrap().last_applied;
+    assert!(matches!(
+        permit.propose(&store, command).await,
+        Err(ControlFeatureRefusal::ControlStateUnavailable)
+    ));
+    assert_eq!(store.health().await.unwrap().last_applied, before);
+    store.shutdown().await.unwrap();
 }
 
 #[tokio::test]

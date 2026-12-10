@@ -138,43 +138,69 @@ impl BootstrapReplica {
         directory: &Path,
         position: canaveral_store::replication::LogPosition,
     ) -> Result<BTreeMap<Uuid, Vec<u8>>, canaverald::MembershipRefusal> {
+        use canaverald::control_membership::ArchiveFailure;
         use canaverald::control_proof;
-        let unavailable = ErrorCode::ControlCheckpointRequired;
+        let failure = |reason, missing_signers| ArchiveFailure {
+            position,
+            reason,
+            missing_signers,
+        };
         let evidence = store
             .committed_trust_evidence(position)
             .await
-            .map_err(|_| unavailable)?;
+            .map_err(|_| failure("evidence_unavailable", BTreeMap::new()))?;
         if !evidence.archived_signatures.is_empty() {
             return Ok(evidence.archived_signatures);
         }
         let anchor = control_proof::predecessor_checkpoint(&evidence)
-            .map_err(|_| unavailable)?
+            .map_err(|_| failure("invalid_evidence", BTreeMap::new()))?
             .ok_or(ErrorCode::InvalidRequest)?;
-        let mut proof = control_proof::proof_from_evidence(evidence).map_err(|_| unavailable)?;
+        let mut proof = control_proof::proof_from_evidence(evidence)
+            .map_err(|_| failure("invalid_evidence", BTreeMap::new()))?;
         let sets = if anchor.voter_sets.len() == 2 && proof.checkpoint.voter_sets.len() == 1 {
             &proof.checkpoint.voter_sets
         } else {
             &anchor.voter_sets
         };
         let eligible: std::collections::BTreeSet<_> = sets.iter().flatten().copied().collect();
+        let all_missing = |reason| eligible.iter().map(|&id| (id, reason)).collect();
         let authority = load::<Authority>(&directory.join(CA_FILE))
-            .map_err(|_| unavailable)?
-            .ok_or(unavailable)?;
+            .ok()
+            .flatten()
+            .ok_or_else(|| failure("local_ca_unavailable", all_missing("collector_unavailable")))?;
         let provision = load::<Provision>(&directory.join(BOOTSTRAP_FILE))
-            .map_err(|_| unavailable)?
-            .ok_or(unavailable)?;
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                failure(
+                    "local_key_unavailable",
+                    all_missing("collector_unavailable"),
+                )
+            })?;
         let signer = authority.node.node_id;
+        let mut missing = BTreeMap::new();
         if eligible.contains(&signer) {
-            let key = key_from_base64(&authority.private_key).map_err(|_| unavailable)?;
-            let signature = control_proof::attest(store, &proof.checkpoint, signer, &key)
-                .await
-                .map_err(|_| unavailable)?;
-            proof.signatures.insert(signer, signature);
+            let key = key_from_base64(&authority.private_key).map_err(|_| {
+                failure("local_ca_unavailable", all_missing("collector_unavailable"))
+            })?;
+            match control_proof::attest(store, &proof.checkpoint, signer, &key).await {
+                Ok(signature) => {
+                    proof.signatures.insert(signer, signature);
+                }
+                Err(_) => {
+                    missing.insert(signer, "local_signature_unavailable");
+                }
+            }
         }
         if proof.verify(&anchor).is_ok() {
             return Ok(proof.signatures);
         }
-        let key = key_from_base64(&provision.node_key).map_err(|_| unavailable)?;
+        let key = key_from_base64(&provision.node_key).map_err(|_| {
+            failure(
+                "local_key_unavailable",
+                all_missing("collector_unavailable"),
+            )
+        })?;
         let issued = Arc::new(
             authority
                 .issue(
@@ -186,7 +212,9 @@ impl BootstrapReplica {
                     &key,
                     CERTIFICATE_SECONDS,
                 )
-                .map_err(|_| unavailable)?,
+                .map_err(|_| {
+                    failure("local_ca_unavailable", all_missing("collector_unavailable"))
+                })?,
         );
         let key = Arc::new(provision.node_key);
         let mut queries = JoinSet::new();
@@ -194,30 +222,57 @@ impl BootstrapReplica {
             let (Some(addresses), Some(root)) =
                 (anchor.endpoints.get(&id), anchor.authorities.get(&id))
             else {
+                missing.insert(id, "no_signing_endpoint");
                 continue;
             };
+            if addresses.is_empty() {
+                missing.insert(id, "no_signing_endpoint");
+                continue;
+            }
+            missing.insert(id, "deadline");
             let addresses = addresses.clone();
             let root = root.clone();
             let issued = Arc::clone(&issued);
             let key = Arc::clone(&key);
             let anchor = anchor.position;
             queries.spawn(async move {
-                let key = key_from_base64(&key)?;
-                let mut stream =
-                    super::super::member::connect(&addresses, &[root], Some((&key, &issued)))
-                        .await?;
-                write_frame(&mut stream, &Request::Checkpoint { anchor }, REQUEST_LIMIT).await?;
-                match read_frame(&mut stream, REPLY_LIMIT).await? {
-                    Reply::Checkpoint { proof: Some(proof) } => Ok(proof),
-                    _ => Err(crypto_error()),
+                let result = async {
+                    let key = key_from_base64(&key).map_err(|_| "collector_unavailable")?;
+                    let mut stream =
+                        super::super::member::connect(&addresses, &[root], Some((&key, &issued)))
+                            .await
+                            .map_err(|_| "unreachable")?;
+                    write_frame(&mut stream, &Request::Checkpoint { anchor }, REQUEST_LIMIT)
+                        .await
+                        .map_err(|_| "unreachable")?;
+                    match read_frame(&mut stream, REPLY_LIMIT)
+                        .await
+                        .map_err(|_| "invalid_reply")?
+                    {
+                        Reply::Checkpoint { proof: Some(proof) } => Ok(proof),
+                        Reply::Checkpoint { proof: None }
+                        | Reply::Rejected {
+                            code: ErrorCode::Unavailable,
+                        } => Err("checkpoint_not_ready"),
+                        Reply::Rejected { .. } => Err("signer_refused"),
+                        _ => Err("invalid_reply"),
+                    }
                 }
+                .await;
+                (id, result)
             });
         }
-        tokio::time::timeout(DEADLINE, async {
+        let collected = tokio::time::timeout(DEADLINE, async {
             while let Some(reply) = queries.join_next().await {
-                let Ok(Ok(candidate)) = reply else {
-                    continue;
+                let Ok((id, candidate)) = reply else { continue };
+                let candidate = match candidate {
+                    Ok(proof) => proof,
+                    Err(reason) => {
+                        missing.insert(id, reason);
+                        continue;
+                    }
                 };
+                missing.insert(id, "invalid_signature");
                 if candidate.checkpoint == proof.checkpoint {
                     for signer in candidate.signatures.keys().copied() {
                         if eligible.contains(&signer)
@@ -230,14 +285,23 @@ impl BootstrapReplica {
                         }
                     }
                     if proof.verify(&anchor).is_ok() {
-                        return Ok(proof.signatures);
+                        return true;
                     }
                 }
             }
-            Err(unavailable.into())
+            false
         })
-        .await
-        .map_err(|_| unavailable)?
+        .await;
+        if matches!(collected, Ok(true)) {
+            return Ok(proof.signatures);
+        }
+        missing.retain(|id, _| !proof.signatures.contains_key(id));
+        let reason = if collected.is_err() {
+            "deadline"
+        } else {
+            "signer_quorum_unavailable"
+        };
+        Err(failure(reason, missing).into())
     }
 
     pub(crate) fn has_provision(directory: &Path) -> Result<bool, Failure> {
@@ -735,6 +799,40 @@ fn present(path: &Path) -> Result<bool, Failure> {
 mod tests {
     use super::*;
     use canaveral_store::replication::Transport;
+
+    #[tokio::test]
+    async fn ca_cleanup_waits_for_applied_trust_to_release_the_local_issuer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let database = path.join("store/state.sqlite3");
+        let mut replica = BootstrapReplica::prepare(path, &database, None)
+            .unwrap()
+            .unwrap();
+        let (store, _) = replica
+            .open(
+                path,
+                &database,
+                SnapshotLimits::default(),
+                CERTIFICATE_SECONDS,
+                Vec::new(),
+                Some(([127, 0, 0, 1], 12345).into()),
+            )
+            .await
+            .unwrap();
+        assert!(store.applied_control_snapshot().await.unwrap().is_none());
+        assert!(store
+            .applied_trust()
+            .borrow()
+            .issuers
+            .contains_key(&store.identity().node_id));
+        let ca_file = path.join(CA_FILE);
+        assert!(ca_file.is_file());
+        retire_untrusted_authority(&store, path, true);
+        assert!(ca_file.is_file());
+        retire_untrusted_authority(&store, path, false);
+        assert!(!ca_file.exists());
+        store.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn first_voter_refuses_a_missing_api_address_before_creating_store() {

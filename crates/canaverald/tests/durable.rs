@@ -1113,6 +1113,17 @@ async fn store_rolls_back_control_authority_removal() {
         .into_iter()
         .find(|row| row.id == peer.identity.node_id)
         .unwrap();
+    let effect = canaverald::ControlDomainEffect;
+    let eligible = |node: &canaveral_domain::Node| {
+        effect.eligible_learner(Some(node), peer, ca, leaf_spki.as_deref())
+    };
+    assert!(eligible(&enrolled));
+    let mut stale = enrolled.clone();
+    stale.cluster.state = canaveral_domain::NodeState::Removed;
+    assert!(!eligible(&stale));
+    stale = enrolled.clone();
+    stale.cluster.incarnation += 1;
+    assert!(!eligible(&stale));
     enrolled.cluster.control_ca = Some(current_ca);
     assert!(!canaverald::ControlDomainEffect.eligible_learner(
         Some(&enrolled),
@@ -1397,6 +1408,16 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
                 .unwrap();
             assert_eq!(refused.status(), 403, "{}", refused.text().await.unwrap());
             assert_eq!(refused.json::<Value>().await.unwrap()["code"], "forbidden");
+            let refused = client
+                .delete(format!("{}/api/v1/nodes/{id}", leader.origin()))
+                .bearer_auth(token)
+                .header("If-Match", format!("\"{}\"", shown["version"]))
+                .header("Operation-Id", Uuid::new_v4().to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 403, "{}", refused.text().await.unwrap());
+            assert_eq!(refused.json::<Value>().await.unwrap()["code"], "forbidden");
             assert_eq!(leader.cli(&control, &["node", "show", id]).await, shown);
             let cancelled = submit(
                 leader.address,
@@ -1424,9 +1445,50 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
         .await
         .unwrap();
         assert_eq!(applied.status(), 200, "{}", applied.text().await.unwrap());
+        let admission: Value = applied.json().await.unwrap();
+        let restart_before_catch_up = replicas.is_empty();
+        let leader_api = leader.address.port();
+        let leader_enrolment = leader.enrolment.unwrap().port();
+        if restart_before_catch_up {
+            // Persist the verified admission over enrolment TLS before
+            // bringing up any Raft listener for the learner.
+            let mut member = start_reporting_host(host).await;
+            member.kill().await.unwrap();
+            let record: Value = serde_json::from_slice(
+                &std::fs::read(host.path().join("state/node-enrolment.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record["checkpoint"]["position"], admission["position"]);
+            leader.kill().await;
+        }
         drop(reservation);
-        let daemon = Daemon::from_child(start(host, 0, raft, 0)).await;
+        let mut daemon = Daemon::from_child(start(host, 0, raft, 0)).await;
         let join = daemon.enrolment.unwrap().port();
+        if restart_before_catch_up {
+            let learner_api = daemon.address.port();
+            assert!(host.local_status().await["lastApplied"].is_null());
+            daemon.kill().await;
+            daemon = Daemon::from_child(start(host, learner_api, raft, join)).await;
+            assert!(host.local_status().await["lastApplied"].is_null());
+            leader =
+                Daemon::from_child(start(&control, leader_api, bound.port(), leader_enrolment))
+                    .await;
+            timeout(TIMEOUT, async {
+                loop {
+                    if host.local_status().await["lastApplied"]
+                        .as_u64()
+                        .is_some_and(|index| {
+                            index >= admission["position"]["index"].as_u64().unwrap()
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("restarted learner did not catch up");
+        }
         let expected = revision(control_set(leader.address).await);
         let change = json!({"UpdateEndpoints": {
             "identity": change["AddLearner"]["peer"]["identity"],
@@ -1488,9 +1550,20 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
             .expect("membership request could not reach a verified leader")
         }
     };
-    let finalize = |live: Vec<SocketAddr>, op, expected: Value| {
+    let ca_files: std::collections::BTreeMap<_, _> = std::iter::once((&leader, &control))
+        .chain(
+            replicas
+                .iter()
+                .zip(&hosts)
+                .map(|((daemon, _, _), work)| (daemon, work)),
+        )
+        .map(|(daemon, work)| (daemon.address, work.path().join("state/control-ca.json")))
+        .collect();
+    let finalize = |live: Vec<SocketAddr>, op, expected: Value, mut probe_failure| {
         let control_set = &control_set;
         let follow = &follow;
+        let submit = &submit;
+        let ca_files = &ca_files;
         async move {
             let mut committed_archive = false;
             timeout(TIMEOUT, async {
@@ -1509,6 +1582,13 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
                         assert!(committed_archive, "finalized without a committed archive");
                         break;
                     }
+                    let answering: SocketAddr = format!(
+                        "{}:{}",
+                        applied.url().host_str().unwrap(),
+                        applied.url().port().unwrap()
+                    )
+                    .parse()
+                    .unwrap();
                     assert_eq!(applied.status(), 409, "{}", applied.text().await.unwrap());
                     let problem: Value = applied.json().await.unwrap();
                     if problem["code"] == "control_checkpoint_required" {
@@ -1516,6 +1596,27 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
                         let position = &current["pending"]["checkpointRequired"];
                         assert!(position.is_object());
                         let archive = json!({"action":"archive","position":position});
+                        if probe_failure {
+                            let ca = &ca_files[&answering];
+                            let held = ca.with_extension("held");
+                            std::fs::rename(ca, &held).unwrap();
+                            let refused = submit(answering, op, archive.clone()).await;
+                            std::fs::rename(&held, ca).unwrap();
+                            let refused = refused.unwrap();
+                            assert_eq!(refused.status(), 503);
+                            let problem: Value = refused.json().await.unwrap();
+                            assert_eq!(problem["code"], "unavailable");
+                            assert!(problem["detail"]
+                                .as_str()
+                                .unwrap()
+                                .contains("local_ca_unavailable"));
+                            let report = control_set(answering).await;
+                            let failure = &report["pending"]["archiveFailure"];
+                            assert_eq!(&failure["position"], position);
+                            assert_eq!(failure["reason"], "local_ca_unavailable");
+                            assert!(!failure["missingSigners"].as_object().unwrap().is_empty());
+                            probe_failure = false;
+                        }
                         let archived = follow(live.clone(), op, archive.clone()).await;
                         if archived.status() == 200 {
                             let receipt: Value = archived.json().await.unwrap();
@@ -1556,7 +1657,7 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
     )
     .await;
     assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
-    finalize(live.clone(), op, expected.clone()).await;
+    finalize(live.clone(), op, expected.clone(), true).await;
     let before = control_set(leader.address).await;
     assert!(before["awaitingConfirmation"]
         .as_array()
@@ -1744,7 +1845,7 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
     )
     .await;
     assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
-    finalize(live, demotion, before).await;
+    finalize(live, demotion, before, false).await;
     let node: Value = get(&format!("/nodes/{retired}"))
         .await
         .unwrap()
@@ -1776,6 +1877,70 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
         .unwrap()
         .iter()
         .any(|peer| peer["nodeId"] == retired));
+    let delete_retired = || {
+        client
+            .delete(format!("http://{active}/api/v1/nodes/{retired}"))
+            .bearer_auth(token)
+            .header("If-Match", format!("\"{}\"", node["version"]))
+            .header("Operation-Id", Uuid::new_v4().to_string())
+            .send()
+    };
+    let refused = delete_retired().await.unwrap();
+    assert_eq!(refused.status(), 409);
+    let problem: Value = refused.json().await.unwrap();
+    assert_eq!(problem["code"], "control_membership_required");
+    assert!(problem["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Remove the learner"));
+    let active_daemon = if active == survivor.address {
+        &survivor
+    } else {
+        &second
+    };
+    let replacement = WorkingDirectory::new();
+    let mut local_session = session.clone();
+    local_session["origin"] = json!(active_daemon.origin());
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&replacement.session)
+        .unwrap()
+        .write_all(&serde_json::to_vec(&local_session).unwrap())
+        .unwrap();
+    let offer = active_daemon
+        .cli(&replacement, &["join-token", "create"])
+        .await;
+    let offer_file = replacement.path().join("offer");
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&offer_file)
+        .unwrap()
+        .write_all(offer["joinString"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let join_replacement = || {
+        let mut command = Command::new(BIN);
+        command
+            .args(["--output", "json", "join", "--state-dir"])
+            .arg(replacement.path().join("state"))
+            .arg("--offer-file")
+            .arg(&offer_file)
+            .args(["--node-id", retired, "--previous-incarnation", "1"])
+            .kill_on_drop(true);
+        command
+    };
+    let refused = timeout(TIMEOUT, join_replacement().output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+        "invalid_credentials"
+    );
     let expected = revision(status);
     let remove = Uuid::new_v4();
     let change = json!({"RemoveLearner":{"identity":{"installation_id":material["installationId"],
@@ -1809,6 +1974,19 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
         .unwrap()
         .iter()
         .all(|peer| peer["nodeId"] != retired));
+    assert_eq!(delete_retired().await.unwrap().status(), 204);
+    let joined = timeout(TIMEOUT, join_replacement().output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        joined.status.success(),
+        "replacement enrolment failed: {}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+    let replacement: Value = serde_json::from_slice(&joined.stdout).unwrap();
+    assert_eq!(replacement["nodeId"], retired);
+    assert_eq!(replacement["incarnation"], 2);
     second.stop("-TERM").await;
     survivor.stop("-TERM").await;
     eprintln!(

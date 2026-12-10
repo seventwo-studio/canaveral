@@ -366,6 +366,14 @@ the retained chain, it keeps its existing pins.
 Withdrawal is available before joint consensus. A transition specifies the
 new voters and the disposition of each departing voter. Committing it clears
 the domain control role and CA for a peer that loses signing authority.
+A learner remains a Raft member after demotion, even if it loses its CA.
+Commit `RemoveLearner` before deleting that node or enrolling a replacement
+incarnation.
+
+The daemon collects and commits signatures only on an explicit
+`archive` action. A failed collection returns an unavailable problem with
+its reason and missing signer IDs. `node control-set` shows the latest
+failure observed by the answering daemon for the current blocker.
 
 Commit each learner's HTTP API address with `UpdateEndpoints` before
 promotion. The first voter uses its concrete API bind address unless
@@ -385,11 +393,12 @@ overlap is committed. A restart must recover both keys during the overlap.
 Switch the local leaf to the new key and prove it is active before retiring
 the old pin. The HTTP API currently rejects both pin changes.
 
-The ephemeral queue must obtain `require_ephemeral_clock`'s permit before
-activation and submit its commands through that permit. The guard returns
-`ephemeral_requires_single_voter` for a joint or multi-voter configuration.
-The store checks the permit's membership at the assigned log index. The
-queue package must register its command with the single-voter classifier.
+The current ephemeral guard, `require_ephemeral_clock`, refuses joint or
+multi-voter configurations. The production gate leaves durable admission
+disabled, so the permit cannot submit a command yet. The queue integration
+must enable durable admission on every replica and classify the tick as a
+leader-proven command. That design permits several voters. A
+`LeaderCommandReceipt` alone does not establish a current-term commit.
 
 Workload recovery, WireGuard and the proof-authorized TLS key replacement
 exchange are separate. The domain supports deliberate replacement of the
