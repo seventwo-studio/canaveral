@@ -25,6 +25,7 @@ for ((iteration = 1; iteration <= runs; ++iteration)); do
   record "Daemon run $iteration" cargo test -p canaverald --locked
 done
 record "Seeded crash-window soak" cargo test -p canaveral-store --locked --lib tests::seeded_crash_soak -- --ignored --exact --nocapture
+record "Seeded replication soak" cargo test -p canaveral-store --release --all-features --locked --lib replication::tests::seeded_replication_soak -- --ignored --exact --nocapture
 record "Store proposal measurement" cargo test -p canaveral-store --locked --lib tests::measure_durable_proposals -- --ignored --exact --nocapture
 record "Store integrity measurement" cargo test -p canaveral-store --locked --lib tests::measure_quick_check -- --ignored --exact --nocapture
 exit "$status"

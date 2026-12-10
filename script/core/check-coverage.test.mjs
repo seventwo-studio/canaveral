@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import {
   assertFixtureRequiresSetup, checkRegistry, checkRunners, checkSkippedTests, configLimits, deriveCapabilities, leaseInventories,
-  parseLeaseInventory, registeredRunners, repositoryWorkflows, rustInventory, rustMembers, selectRustTests, swiftTestNames,
-  triggerIssues,
+  parseLeaseInventory, registeredRunners, replicationCapabilities, repositoryWorkflows, rustInventory, rustMembers,
+  selectRustTests, swiftTestNames, triggerIssues,
 } from './check-coverage.mjs';
 import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
@@ -127,6 +127,16 @@ test('installer public surface is derived from Rust and CLI inventory', () => {
   assert.ok(sources['installer-phase'].includes('installer-phase:RestoreStart'));
   assert.ok(sources['installer-error'].includes('installer-error:StateFormatChange'));
   assert.ok(sources['installer-platform'].includes('installer-platform:MacOs'));
+});
+
+test('replication traits, limits, membership and gate changes are derived from Rust', () => {
+  const names = replicationCapabilities();
+  assert.ok(names.trait.includes('ConsensusGate.authorize'));
+  assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
+  assert.ok(names['membership-op'].includes('transition'));
+  assert.ok(names['membership-error'].includes('LearnerBehind'));
+  assert.ok(names['gate-change'].includes('Purge'));
+  assert.ok(names['replication-limit'].includes('MAX_IN_FLIGHT'));
 });
 
 test('unserved API route can be declared uncovered with an owner and reason', () => {

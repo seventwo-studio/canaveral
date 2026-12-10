@@ -565,12 +565,16 @@ dependencies = [
  "canaveral-domain",
  "futures-util",
  "openraft",
+ "rcgen",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
