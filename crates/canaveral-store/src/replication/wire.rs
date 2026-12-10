@@ -34,6 +34,9 @@ pub(super) enum Request {
     Barrier,
     Progress,
     Propose(Command),
+    /// The Raft voters of the responder's committed and effective
+    /// configurations, asked of a voter the requester already trusts.
+    Voters,
     SnapshotBegin {
         vote: Vote,
         meta: Meta,
@@ -56,7 +59,8 @@ impl Request {
             | Self::Append(..)
             | Self::Barrier
             | Self::Progress
-            | Self::Propose(_) => false,
+            | Self::Propose(_)
+            | Self::Voters => false,
         }
     }
 }
@@ -69,6 +73,11 @@ pub(super) enum Response {
     Boundary(LogId),
     Progress(Option<LogId>),
     Outcome(Outcome),
+    /// The responder's effective configuration's log ID and its Raft voters.
+    Voters {
+        basis: Option<LogId>,
+        voters: Vec<Peer>,
+    },
     Snapshot(SnapshotResponse<Types>),
     Unit,
     Refused,

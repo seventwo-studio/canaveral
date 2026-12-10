@@ -1,0 +1,762 @@
+//! The membership liveness invariant, explored with seeded random faults.
+//!
+//! Each seed runs one transition of a random shape on the in-memory network
+//! with paused time. Faults land at random points: members that miss the
+//! joint entry or the notice of its commit, leader loss before, during and
+//! after the call, loss of a target follower, stops, restarts, partitions and
+//! dropped, delayed, duplicated and reordered frames. Then the network heals
+//! to a random state with a majority of the old set and of the target set
+//! online, and the test checks, through the public API only:
+//!
+//! - a leader emerges and the transition completes, re-targeted to the
+//!   online target voters when an offline one holds it back;
+//! - every online member's own committed configuration matches the cluster's,
+//!   so none believes itself a voter where the cluster has it a learner;
+//! - no write or read was served by a node that was not a voter of every set
+//!   of the latest committed configuration;
+//! - every acknowledged write is committed on every voter of the final set.
+//!
+//! `CANAVERAL_LIVENESS_SEED` runs from that seed, and
+//! `CANAVERAL_LIVENESS_SEEDS` sets how many seeds run; otherwise the run
+//! starts from a time-derived seed and stops after its time budget. A failure
+//! prints the seed and the shape.
+
+use super::*;
+use canaveral_domain::Applied;
+use std::time::Instant as WallClock;
+
+/// The wall-clock budget of one run in CI.
+const BUDGET: Duration = Duration::from_secs(40);
+/// Seeds each run covers at least, one per shape.
+const MIN_SEEDS: u64 = 6;
+/// The paused-time bound on one seed.
+const SEED_TIMEOUT: Duration = Duration::from_secs(600);
+/// The paused-time bound on completing the transition after healing.
+const COMPLETION: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Add,
+    Remove,
+    ReplaceOne,
+    Disjoint,
+    Grow,
+    Shrink,
+}
+
+const SHAPES: [Shape; 6] = [
+    Shape::Add,
+    Shape::Remove,
+    Shape::ReplaceOne,
+    Shape::Disjoint,
+    Shape::Grow,
+    Shape::Shrink,
+];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        mix(self.0)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+
+    fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+        self.next() % denominator < numerator
+    }
+
+    fn millis(&mut self, max: u64) -> Duration {
+        Duration::from_millis(self.next() % (max + 1))
+    }
+
+    fn pick(&mut self, from: &[usize]) -> Option<usize> {
+        (!from.is_empty()).then(|| from[self.below(from.len())])
+    }
+
+    /// A random subset of `from` with at least `minimum` members.
+    fn subset(&mut self, from: &[usize], minimum: usize) -> Vec<usize> {
+        let mut pool = from.to_vec();
+        let mut chosen = Vec::new();
+        while !pool.is_empty() && (chosen.len() < minimum || self.chance(1, 2)) {
+            chosen.push(pool.swap_remove(self.below(pool.len())));
+        }
+        chosen.sort_unstable();
+        chosen
+    }
+
+    /// Exactly `count` members of `from`, at random.
+    fn choose(&mut self, from: &[usize], count: usize) -> Vec<usize> {
+        let mut pool = from.to_vec();
+        let mut chosen: Vec<usize> = (0..count.min(pool.len()))
+            .map(|_| pool.swap_remove(self.below(pool.len())))
+            .collect();
+        chosen.sort_unstable();
+        chosen
+    }
+}
+
+/// Node count, initial voter count (nodes `0..voters`) and target.
+fn plan(shape: Shape, rng: &mut Rng) -> (usize, usize, Vec<usize>) {
+    match shape {
+        Shape::Add => (4, 3, vec![0, 1, 2, 3]),
+        Shape::Remove => {
+            let gone = rng.below(4);
+            (4, 4, (0..4).filter(|index| *index != gone).collect())
+        }
+        Shape::ReplaceOne => {
+            let gone = rng.below(3);
+            let mut target: Vec<_> = (0..3).filter(|index| *index != gone).collect();
+            target.push(3);
+            (4, 3, target)
+        }
+        Shape::Disjoint => (6, 3, vec![3, 4, 5]),
+        Shape::Grow => (5, 3, vec![0, 1, 2, 3, 4]),
+        Shape::Shrink => (5, 5, rng.choose(&[0, 1, 2, 3, 4], 3)),
+    }
+}
+
+fn majority(set: &[usize]) -> usize {
+    set.len() / 2 + 1
+}
+
+#[tokio::test(start_paused = true)]
+async fn membership_transitions_stay_live_under_random_faults() {
+    let pinned = std::env::var("CANAVERAL_LIVENESS_SEED")
+        .ok()
+        .map(|seed| seed.parse::<u64>().expect("a u64 liveness seed"));
+    let count = std::env::var("CANAVERAL_LIVENESS_SEEDS")
+        .ok()
+        .map(|count| count.parse::<u64>().expect("a seed count"));
+    let first = pinned.unwrap_or_else(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        // Leave room above the seeds of the other tests' installations.
+        1_000_000 + now.as_secs() % 1_000_000 * 64
+    });
+    println!("membership liveness: first seed {first}");
+    let started = WallClock::now();
+    let mut seed = first;
+    loop {
+        let done = seed - first;
+        let enough = match count {
+            Some(count) => done >= count,
+            None if pinned.is_some() => done >= 1,
+            None => done >= MIN_SEEDS && started.elapsed() >= BUDGET,
+        };
+        if enough {
+            break;
+        }
+        let shape = SHAPES[(seed % SHAPES.len() as u64) as usize];
+        let reporter = Reporter { seed, shape };
+        println!("membership liveness: seed {seed} {shape:?} starts");
+        let ran = WallClock::now();
+        tokio::time::timeout(SEED_TIMEOUT, run(seed, shape))
+            .await
+            .unwrap_or_else(|_| panic!("seed {seed}: the run did not finish"));
+        println!(
+            "membership liveness: seed {seed} {shape:?} passed in {:?}",
+            ran.elapsed()
+        );
+        drop(reporter);
+        seed += 1;
+    }
+    println!(
+        "membership liveness: {} seeds in {:?}",
+        seed - first,
+        started.elapsed()
+    );
+}
+
+/// Prints how to reproduce a failing seed.
+struct Reporter {
+    seed: u64,
+    shape: Shape,
+}
+
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "membership liveness failed: seed {} shape {:?}; rerun with \
+                 CANAVERAL_LIVENESS_SEED={}",
+                self.seed, self.shape, self.seed
+            );
+        }
+    }
+}
+
+struct Run {
+    group: Group,
+    rng: Rng,
+    old: Vec<usize>,
+    target: Vec<usize>,
+    acknowledged: Vec<u64>,
+    next_write: u64,
+    /// The index of the configuration before the transition.
+    initial: u64,
+}
+
+async fn run(seed: u64, shape: Shape) {
+    let mut rng = Rng(seed);
+    let (count, voters, target) = plan(shape, &mut rng);
+    let group = Group::start_members(seed, count, voters, GateMode::Test).await;
+    let initial = group.revision(0).await.index;
+    let mut run = Run {
+        group,
+        rng,
+        old: (0..voters).collect(),
+        target,
+        acknowledged: Vec::new(),
+        next_write: 1_000,
+        initial,
+    };
+    run.faults_and_call().await;
+    run.chaos().await;
+    let online = run.heal().await;
+    let finished = run.complete(&online).await;
+    run.check(&online, &finished).await;
+    run.group.close().await;
+}
+
+impl Run {
+    fn live(&self) -> Vec<usize> {
+        (0..self.group.nodes.len())
+            .filter(|index| self.group.nodes[*index].is_some())
+            .collect()
+    }
+
+    fn stopped(&self) -> Vec<usize> {
+        (0..self.group.nodes.len())
+            .filter(|index| self.group.nodes[*index].is_none())
+            .collect()
+    }
+
+    fn involved(&self) -> Vec<usize> {
+        let mut all: BTreeSet<usize> = self.old.iter().copied().collect();
+        all.extend(self.target.iter().copied());
+        all.into_iter().collect()
+    }
+
+    fn isolate(&self, index: usize, cut: bool) {
+        for other in 0..self.group.nodes.len() {
+            if other != index {
+                self.group
+                    .network
+                    .cut(self.group.id(index), self.group.id(other), cut);
+                self.group
+                    .network
+                    .cut(self.group.id(other), self.group.id(index), cut);
+            }
+        }
+    }
+
+    fn heal_network(&self) {
+        self.group.network.set_seeded_faults(false);
+        for from in 0..self.group.nodes.len() {
+            for to in 0..self.group.nodes.len() {
+                if from != to {
+                    self.group
+                        .network
+                        .cut(self.group.id(from), self.group.id(to), false);
+                    self.group
+                        .network
+                        .clear_faults(self.group.id(from), self.group.id(to));
+                }
+            }
+        }
+    }
+
+    fn clear_gate(&self, index: usize) {
+        let gate = &self.group.gates[index];
+        gate.postpone_joint.store(false, Ordering::Release);
+        gate.withhold_commit.store(0, Ordering::Release);
+    }
+
+    /// Faults placed around the first `transition` call on node 0, the
+    /// initial leader.
+    async fn faults_and_call(&mut self) {
+        let seed = self.group.seed;
+        let involved = self.involved();
+        let others: Vec<usize> = involved.iter().copied().filter(|i| *i != 0).collect();
+        // Members that miss the joint entry, and members that store it but
+        // miss the notice that it committed.
+        let tail = self
+            .group
+            .node(0)
+            .raft
+            .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        for _ in 0..self.rng.below(3) {
+            if let Some(index) = self.rng.pick(&others) {
+                self.group.gates[index]
+                    .postpone_joint
+                    .store(true, Ordering::Release);
+            }
+        }
+        if self.rng.chance(1, 2) {
+            if let Some(index) = self.rng.pick(&others) {
+                self.group.gates[index]
+                    .withhold_commit
+                    .store(tail + 1, Ordering::Release);
+            }
+        }
+        if self.rng.chance(1, 2) {
+            self.group.network.set_seeded_faults(true);
+        }
+        let revision = self.group.revision(0).await;
+        // A member that is down for the whole change, such as the voter it
+        // replaces, and comes back later.
+        if self.rng.chance(1, 3) {
+            if let Some(index) = self.rng.pick(&others) {
+                self.group.stop(index).await;
+            }
+        }
+        let target = self.group.ids(&self.target);
+        // Leader loss before, during or after the call, and loss of a
+        // target follower during it, by isolation; stopped afterwards.
+        let leader_loss = self.rng.below(4);
+        if leader_loss == 0 {
+            self.group.stop(0).await;
+            return;
+        }
+        let mut isolations = Vec::new();
+        if leader_loss == 1 {
+            isolations.push((self.rng.millis(400), 0));
+        }
+        let followers: Vec<usize> = self.target.iter().copied().filter(|i| *i != 0).collect();
+        if self.rng.chance(1, 2) {
+            if let Some(index) = self.rng.pick(&followers) {
+                isolations.push((self.rng.millis(400), index));
+            }
+        }
+        isolations.sort();
+        let call = self.group.node(0).transition(vec![target], revision);
+        let faults = async {
+            let mut elapsed = Duration::ZERO;
+            for (at, index) in &isolations {
+                tokio::time::sleep(at.saturating_sub(elapsed)).await;
+                elapsed = *at;
+                self.isolate(*index, true);
+            }
+        };
+        let (result, ()) = tokio::join!(call, faults);
+        println!("seed {seed}: first call {result:?}, isolated {isolations:?}");
+        for (_, index) in isolations {
+            self.isolate(index, false);
+            if self.group.nodes[index].is_some() && self.rng.chance(2, 3) {
+                self.group.stop(index).await;
+            }
+        }
+        if leader_loss == 2 && self.group.nodes[0].is_some() {
+            self.group.stop(0).await;
+        }
+    }
+
+    async fn chaos(&mut self) {
+        let steps = 4 + self.rng.below(8);
+        for _ in 0..steps {
+            match self.rng.below(9) {
+                0 => {
+                    if let Some(index) = self.rng.pick(&self.live()) {
+                        self.group.stop(index).await;
+                    }
+                }
+                1 => {
+                    if let Some(index) = self.rng.pick(&self.stopped()) {
+                        self.group.restart(index).await;
+                    }
+                }
+                2 => {
+                    if let Some(index) = self.rng.pick(&self.live()) {
+                        self.isolate(index, true);
+                    }
+                }
+                3 => {
+                    let all: Vec<usize> = (0..self.group.nodes.len()).collect();
+                    if let (Some(from), Some(to)) = (self.rng.pick(&all), self.rng.pick(&all)) {
+                        if from != to {
+                            self.group
+                                .network
+                                .cut(self.group.id(from), self.group.id(to), true);
+                            self.group
+                                .network
+                                .cut(self.group.id(to), self.group.id(from), true);
+                        }
+                    }
+                }
+                4 => self.heal_network(),
+                5 => {
+                    if let Some(index) = self.rng.pick(&self.involved()) {
+                        self.clear_gate(index);
+                    }
+                }
+                6 => self.attempt().await,
+                7 => self.write().await,
+                _ => self.read().await,
+            }
+            tokio::time::sleep(self.rng.millis(1_500)).await;
+        }
+    }
+
+    /// One public-API attempt to resume the pending transition, or to start
+    /// it if nothing is pending, on a random live node.
+    async fn attempt(&mut self) {
+        let Some(index) = self.rng.pick(&self.live()) else {
+            return;
+        };
+        let store = self.group.node(index);
+        let Ok(view) = store.view().await else {
+            return;
+        };
+        let target = self.group.ids(&self.target);
+        let revision = match &view.pending {
+            Some(pending) => pending.revision,
+            None => match view.committed.revision {
+                Some(revision) => revision,
+                None => return,
+            },
+        };
+        let target = view.pending.map_or(target, |pending| pending.target);
+        let _ =
+            tokio::time::timeout(RPC_TIMEOUT * 2, store.transition(vec![target], revision)).await;
+    }
+
+    /// The voter sets of the latest committed configuration any live node
+    /// reports.
+    async fn latest_committed(&self) -> Option<(u64, Vec<BTreeSet<Uuid>>)> {
+        let mut latest: Option<(u64, Vec<BTreeSet<Uuid>>)> = None;
+        for store in self.group.nodes.iter().flatten() {
+            if let Ok(view) = store.view().await {
+                if let Some(revision) = view.committed.revision {
+                    if latest
+                        .as_ref()
+                        .is_none_or(|(index, _)| revision.index > *index)
+                    {
+                        latest = Some((revision.index, view.committed.voter_sets));
+                    }
+                }
+            }
+        }
+        latest
+    }
+
+    /// Checks that a node that served a client was a voter of every set of
+    /// the latest committed configuration, when that did not change
+    /// meanwhile.
+    fn authority(
+        &self,
+        index: usize,
+        before: &Option<(u64, Vec<BTreeSet<Uuid>>)>,
+        after: &Option<(u64, Vec<BTreeSet<Uuid>>)>,
+        what: &str,
+    ) {
+        if let (Some(before), Some(after)) = (before, after) {
+            if before.0 == after.0 {
+                let id = self.group.id(index);
+                assert!(
+                    before.1.iter().all(|voters| voters.contains(&id)),
+                    "seed {}: node {index} served a {what} without voter authority in {:?}",
+                    self.group.seed,
+                    before.1
+                );
+            }
+        }
+    }
+
+    async fn write(&mut self) {
+        let Some(index) = self.rng.pick(&self.live()) else {
+            return;
+        };
+        let seq = self.next_write;
+        self.next_write += 1;
+        let before = self.latest_committed().await;
+        let result = tokio::time::timeout(
+            RPC_TIMEOUT * 2,
+            self.group.node(index).propose(sign_in_command(seq)),
+        )
+        .await;
+        if matches!(result, Ok(Ok(Outcome::V1(Applied::Session(_))))) {
+            let after = self.latest_committed().await;
+            self.authority(index, &before, &after, "write");
+            self.acknowledged.push(seq);
+        }
+    }
+
+    async fn read(&mut self) {
+        let Some(index) = self.rng.pick(&self.live()) else {
+            return;
+        };
+        let before = self.latest_committed().await;
+        let result = tokio::time::timeout(RPC_TIMEOUT * 2, async {
+            self.group.node(index).read(installation_query()).await
+        })
+        .await;
+        if matches!(result, Ok(Ok(Ok(_)))) {
+            let after = self.latest_committed().await;
+            self.authority(index, &before, &after, "read");
+        }
+    }
+
+    /// Clears every fault and brings a random majority of the old set and
+    /// of the target set online, stopping the other involved nodes at
+    /// random. Returns the online nodes.
+    async fn heal(&mut self) -> BTreeSet<usize> {
+        self.heal_network();
+        for index in 0..self.group.nodes.len() {
+            self.clear_gate(index);
+        }
+        let mut online: BTreeSet<usize> = BTreeSet::new();
+        let old = self.old.clone();
+        let target = self.target.clone();
+        // Bare majorities most of the time, so that every online member,
+        // stale or not, is needed.
+        let bare = self.rng.chance(2, 3);
+        let majority_of = |rng: &mut Rng, set: &[usize]| {
+            if bare {
+                rng.choose(set, majority(set))
+            } else {
+                rng.subset(set, majority(set))
+            }
+        };
+        online.extend(majority_of(&mut self.rng, &old));
+        online.extend(majority_of(&mut self.rng, &target));
+        for index in 0..self.group.nodes.len() {
+            let keep = online.contains(&index) || (!bare && self.rng.chance(1, 3));
+            match (keep, self.group.nodes[index].is_some()) {
+                (true, false) => self.group.restart(index).await,
+                (false, true) => self.group.stop(index).await,
+                _ => {}
+            }
+            if keep {
+                online.insert(index);
+            }
+        }
+        println!(
+            "seed {}: healed with {online:?} online, old {:?}, target {:?}",
+            self.group.seed, self.old, self.target
+        );
+        online
+    }
+
+    /// Completes the transition through the public API: resumes it, starts
+    /// it if it never began, and re-targets it to the online target voters
+    /// when an offline one holds it back. Returns the final voter set.
+    async fn complete(&mut self, online: &BTreeSet<usize>) -> BTreeSet<Uuid> {
+        let seed = self.group.seed;
+        let ids: BTreeSet<Uuid> = online.iter().map(|index| self.group.id(*index)).collect();
+        let target = self.group.ids(&self.target);
+        let initial = self.initial;
+        let trace = std::sync::Mutex::new(String::new());
+        let online_target = |set: &BTreeSet<Uuid>| -> BTreeSet<Uuid> {
+            // A target voter that is offline can neither pass the learner
+            // progress check nor store the joint entry; the operator moves
+            // to the online ones instead.
+            set.intersection(&ids).copied().collect()
+        };
+        let finished = tokio::time::timeout(COMPLETION, async {
+            loop {
+                let mut views = Vec::new();
+                for &index in online {
+                    if let Ok(view) = self.group.node(index).view().await {
+                        views.push((index, view));
+                    }
+                }
+                // The configuration furthest along, preferring the leader's
+                // report, which names lagging voters.
+                views.sort_by_key(|(_, view)| {
+                    (
+                        view.committed.revision.map(|revision| revision.index),
+                        view.effective.revision.map(|revision| revision.index),
+                        view.pending.as_ref().is_some_and(|p| p.lagging.is_some()),
+                    )
+                });
+                if let Some((_, view)) = views.last() {
+                    // A re-target to the online target voters can end at the
+                    // old set when every joining voter is offline.
+                    let finished = view.pending.is_none()
+                        && view.committed.voter_sets.len() == 1
+                        && view.committed.revision.is_some_and(|r| r.index > initial)
+                        && (view.committed.voter_sets[0].is_subset(&target)
+                            || view.committed.voter_sets[0] == self.group.ids(&self.old));
+                    // With every joining voter offline and nothing pending,
+                    // the online target is the current set: nothing to do.
+                    let unchanged = view.pending.is_none()
+                        && view.committed.voter_sets == [online_target(&target)];
+                    if finished || unchanged {
+                        return view.committed.voter_sets[0].clone();
+                    }
+                    let (revision, desired) = match &view.pending {
+                        Some(pending) => (pending.revision, online_target(&pending.target)),
+                        None => (view.committed.revision.unwrap(), online_target(&target)),
+                    };
+                    let mut results = Vec::new();
+                    for &index in online {
+                        let call = self
+                            .group
+                            .node(index)
+                            .transition(vec![desired.clone()], revision);
+                        let result = tokio::time::timeout(RPC_TIMEOUT * 2, call).await;
+                        results.push((index, result));
+                        if let Some((_, Ok(Ok(_)))) = results.last() {
+                            break;
+                        }
+                    }
+                    *trace.lock().unwrap() = format!(
+                        "views {views:#?}\ndesired {desired:?} at {revision:?}: {results:?}"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await;
+        finished.unwrap_or_else(|_| {
+            panic!(
+                "seed {seed}: the transition did not complete after healing\n{}",
+                trace.lock().unwrap()
+            )
+        })
+    }
+
+    async fn check(&mut self, online: &BTreeSet<usize>, finished: &BTreeSet<Uuid>) {
+        let seed = self.group.seed;
+        // The leader of the final set; a removed leader steps down after
+        // committing its removal.
+        let candidates: Vec<usize> = online
+            .iter()
+            .copied()
+            .filter(|index| finished.contains(&self.group.id(*index)))
+            .collect();
+        let leader = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                for &index in &candidates {
+                    let metrics = self
+                        .group
+                        .node(index)
+                        .raft
+                        .metrics()
+                        .borrow_watched()
+                        .clone();
+                    if metrics.state == ServerState::Leader
+                        && metrics.last_applied.is_some_and(|applied| {
+                            applied.committed_leader_id().term() == metrics.current_term
+                        })
+                    {
+                        return index;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {seed}: no leader among the final voters"));
+        let committed = self
+            .group
+            .node(leader)
+            .view()
+            .await
+            .unwrap_or_else(|error| panic!("seed {seed}: leader view {error:?}"))
+            .committed;
+        assert_eq!(committed.voter_sets, vec![finished.clone()], "seed {seed}");
+        let voters: Vec<usize> = online
+            .iter()
+            .copied()
+            .filter(|index| finished.contains(&self.group.id(*index)))
+            .collect();
+        // Every online member follows to the cluster's configuration, in the
+        // role the cluster gives it.
+        for &index in online {
+            let id = self.group.id(index);
+            let member = finished.contains(&id) || committed.learners.contains_key(&id);
+            if member {
+                self.group
+                    .await_view(index, |view| {
+                        view.committed.revision == committed.revision
+                            && view.committed.voter_sets == committed.voter_sets
+                    })
+                    .await;
+            }
+        }
+        self.group.serves_clients(&voters).await;
+        // Nodes outside the final voter set serve no client.
+        for &index in online.iter().filter(|index| !voters.contains(index)) {
+            let seq = self.next_write;
+            self.next_write += 1;
+            let result = self.group.node(index).propose(sign_in_command(seq)).await;
+            assert!(
+                !matches!(result, Ok(Outcome::V1(Applied::Session(_)))),
+                "seed {seed}: node {index} outside the final voters served a write"
+            );
+            let read = self.group.node(index).read(installation_query()).await;
+            assert!(
+                !matches!(read, Ok(Ok(_))),
+                "seed {seed}: node {index} outside the final voters served a read"
+            );
+        }
+        // Every acknowledged write is committed on every final voter.
+        let position = self
+            .group
+            .node(leader)
+            .health()
+            .await
+            .unwrap()
+            .last_applied
+            .unwrap();
+        for &index in &voters {
+            self.group.applied(index, position).await;
+            let mut reader = crate::raft::Backend(self.group.node(index).database.clone());
+            let operations: BTreeSet<Uuid> = reader
+                .try_get_log_entries(..=position)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|entry| match entry.payload {
+                    EntryPayload::Normal(prepared) => {
+                        let Command::V2(command) = prepared.command;
+                        command.operation.map(|operation| operation.id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for seq in &self.acknowledged {
+                assert!(
+                    operations.contains(&Uuid::from_u128(u128::from(*seq))),
+                    "seed {seed}: acknowledged write {seq} missing on node {index}"
+                );
+            }
+            // A read can meet a leader change; it must succeed in time.
+            let store = self.group.node(index);
+            let mut last = None;
+            let read = tokio::time::timeout(TEST_TIMEOUT, async {
+                loop {
+                    match store.read(installation_query()).await {
+                        Ok(Ok(_)) => return,
+                        other => last = Some(format!("{other:?}")),
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+            assert!(
+                read.is_ok(),
+                "seed {seed}: node {index} cannot read: {last:?}"
+            );
+        }
+    }
+}
+
+fn installation_query() -> canaveral_domain::Query {
+    use canaveral_domain::{Query, QueryKind, Subject};
+    let Command::V2(command) = edit(1);
+    Query {
+        actor: command.actor,
+        at: command.at,
+        kind: QueryKind::Get(Subject::Installation),
+    }
+}

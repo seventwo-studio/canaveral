@@ -58,10 +58,10 @@ pub struct PendingTransition {
     /// it has, and while a final configuration awaits commit, resuming
     /// returns `InProgress`.
     pub joint_committed: bool,
-    /// On the Raft leader: the joining voters, those of `target` outside the
-    /// previous voter set, that it has not yet seen store the joint
-    /// configuration durably. The final configuration waits until this is
-    /// empty. `None` on any other node, which cannot tell.
+    /// On the Raft leader: the voters of `target`, other than itself, that
+    /// it has not yet seen store the joint configuration durably. The final
+    /// configuration waits until this is empty. `None` on any other node,
+    /// which cannot tell.
     pub lagging: Option<BTreeSet<Uuid>>,
 }
 
@@ -103,18 +103,17 @@ fn pending_joint<'a>(
     }
 }
 
-/// The voters that the final configuration of `joint` adds: its target set
-/// less its previous one. A joining voter that lacks the joint entry holds a
-/// configuration in which the other joining voters are learners, so it
-/// refuses their Raft traffic. `local` is left out: a leader counts its own
-/// log toward a commit only once it is flushed.
-fn joining(joint: &Membership, local: Uuid) -> BTreeSet<Uuid> {
+/// The voters of the target set of `joint` that must store the joint entry
+/// before the final configuration: all of them but `local`, the leader,
+/// whose log holds it. A target voter that lacks the joint entry holds an
+/// older configuration in which the target's other new voters are learners
+/// or unknown, and it admits Raft traffic only from voters it lists. Once the
+/// old voters leave, none it lists may remain to lead it or vouch for those
+/// that do. Confirming every target voter keeps each voter of a committed
+/// configuration listing every other one.
+fn confirming(joint: &Membership, local: Uuid) -> BTreeSet<Uuid> {
     match joint.get_joint_config().as_slice() {
-        [old, target] => target
-            .difference(old)
-            .filter(|id| **id != local)
-            .copied()
-            .collect(),
+        [_, target] => target.iter().filter(|id| **id != local).copied().collect(),
         _ => BTreeSet::new(),
     }
 }
@@ -184,7 +183,7 @@ impl Replication {
         Ok(self.report(&committed, &effective).await)
     }
 
-    /// The pending transition, with the joining voters this node has not
+    /// The pending transition, with the target voters this node has not
     /// seen store the joint configuration if it is the Raft leader.
     async fn report(
         &self,
@@ -198,7 +197,7 @@ impl Replication {
                 node,
                 self.local.node_id,
                 term,
-                &joining(joint, self.local.node_id),
+                &confirming(joint, self.local.node_id),
                 log.index,
             ),
             _ => None,
@@ -247,11 +246,9 @@ impl Replication {
     /// Former voters leave the membership instead of staying on as
     /// learners; unrelated learners stay.
     ///
-    /// Every joining voter must first be seen, by this leader in its current
-    /// term, to store the joint entry durably; this waits up to `wait` for
-    /// that. A joining voter without it would refuse the Raft traffic of the
-    /// other joining voters once the old ones leave, so no leader of the
-    /// final configuration could bring it up to date. Otherwise the change
+    /// Every other voter of the target set must first be seen, by this
+    /// leader in its current term, to store the joint entry durably; this
+    /// waits up to `wait` for that (see `confirming`). Otherwise the change
     /// stays pending with `InProgress`, and `lagging` in the pending report
     /// names the voters. The confirmation stays true after a leader change:
     /// the entry has committed, so no leader truncates it. The membership
@@ -269,8 +266,18 @@ impl Replication {
             .map(|log| log.index)
             .ok_or(MembershipError::Unavailable)?;
         let local = self.local.node_id;
-        let joining = joining(joint, local);
-        if !joining.is_empty() {
+        #[cfg(not(test))]
+        let confirming = confirming(joint, local);
+        #[cfg(test)]
+        let confirming = if self
+            .confirmation_disabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            BTreeSet::new()
+        } else {
+            confirming(joint, local)
+        };
+        if !confirming.is_empty() {
             let term = self
                 .leading_term()
                 .await?
@@ -278,12 +285,12 @@ impl Replication {
             let node = self.node().map_err(|_| MembershipError::Unavailable)?;
             if !wait.is_zero() {
                 let _ = deadline(self.clock(), wait, async {
-                    crate::raft::await_matched(node, local, term, &joining, index).await;
+                    crate::raft::await_matched(node, local, term, &confirming, index).await;
                     Ok(())
                 })
                 .await;
             }
-            match crate::raft::unmatched(node, local, term, &joining, index) {
+            match crate::raft::unmatched(node, local, term, &confirming, index) {
                 Some(lagging) if lagging.is_empty() => {}
                 Some(_) => return Err(MembershipError::InProgress),
                 None => return Err(MembershipError::Unavailable),
@@ -460,8 +467,10 @@ impl SqliteStore {
     /// `MembershipError::Interrupted`, or `pending` in `view` or `health`.
     /// With the committed joint revision and another final set, the Raft
     /// leader replaces the joint configuration with one from the same old
-    /// set to the new target, for example to leave out a joining voter that
-    /// never stores the joint entry.
+    /// set to the new target, for example to leave out a target voter that
+    /// never stores the joint entry. The new target may hold only voters of
+    /// the joint configuration, so every member that stored it still lists
+    /// every voter that can lead afterwards.
     pub async fn transition(
         &self,
         voter_sets: Vec<BTreeSet<Uuid>>,
@@ -480,6 +489,17 @@ impl SqliteStore {
         };
         let observed = cluster.at_revision(expected_revision).await?;
         if target.is_empty() || target.iter().any(|id| observed.get_node(id).is_none()) {
+            return Err(MembershipError::InvalidConfiguration);
+        }
+        // A re-target adds no outsider. A member that stored the joint
+        // configuration, then missed the re-target, lists only its voters as
+        // Raft senders; a voter from outside them could lead afterwards
+        // without that member admitting it.
+        if observed.get_joint_config().len() == 2
+            && target
+                .iter()
+                .any(|id| !observed.voter_ids().any(|voter| voter == *id))
+        {
             return Err(MembershipError::InvalidConfiguration);
         }
 
@@ -516,7 +536,7 @@ impl SqliteStore {
         let joint = match observed.get_joint_config().as_slice() {
             [_, pending] if pending == target => observed,
             // From one voter set, or from a committed joint configuration to
-            // another target: the escape when a joining voter never stores
+            // another target: the escape when a target voter never stores
             // the joint entry. The new joint configuration keeps the old
             // voter set, so its majorities meet those of the current one.
             [_] | [_, _] => {
@@ -574,7 +594,7 @@ impl SqliteStore {
         match cluster.finish(&joint, RPC_TIMEOUT).await {
             // Another leader appended a configuration after the joint one.
             Err(MembershipError::StaleRevision) => Err(MembershipError::StaleRevision),
-            // A joining voter has not stored the joint entry; `lagging` in
+            // A target voter has not stored the joint entry; `lagging` in
             // the pending report names it.
             Err(MembershipError::InProgress) => Err(MembershipError::InProgress),
             Err(_) => Err(MembershipError::Interrupted(joint_revision)),

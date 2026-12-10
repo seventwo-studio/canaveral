@@ -737,18 +737,36 @@ coverage:
           - canaveral_store::replication::tests::a_failed_joint_append_reports_a_committed_joint_configuration
           - canaveral_store::replication::tests::a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted
   - capabilities:
-      - feature:replication-final-waits-for-joining-voters
+      - feature:replication-final-waits-for-target-voters
     checks:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry
+          - canaveral_store::replication::tests::final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry
+          - canaveral_store::replication::tests::without_the_confirmation_a_continuing_voter_can_deadlock_the_target
           - canaveral_store::replication::tests::a_new_leader_confirms_every_joining_voter_before_the_final_configuration
+          - canaveral_store::replication::tests::interrupted_transition_resumes_after_a_leader_change
   - capabilities:
       - feature:replication-transition-retarget
     checks:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::an_operator_retargets_a_joint_configuration_without_a_stranded_voter
+          - canaveral_store::replication::tests::a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow
+  - capabilities:
+      - feature:replication-vouching
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::a_replaced_voter_that_returns_admits_the_new_leader_through_a_voter_it_lists
+          - canaveral_store::replication::tests::without_vouching_a_replaced_voter_that_returns_can_block_every_leader
+          - canaveral_store::replication::tests::only_a_listed_voter_vouches_and_only_for_voters
+  - capabilities:
+      - feature:replication-membership-liveness
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::liveness::membership_transitions_stay_live_under_random_faults
   - capabilities:
       - feature:replication-leader-finishes-transition
     checks:
@@ -765,6 +783,7 @@ coverage:
           - canaveral_store::replication::tests::manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit
           - canaveral_store::replication::tests::restarted_leader_removed_by_its_uncommitted_final_configuration_commits_it
           - canaveral_store::replication::tests::joint_leader_replicates_to_a_voter_whose_uncommitted_final_configuration_removes_the_leader
+          - canaveral_store::replication::tests::a_member_that_missed_the_joint_entry_votes_for_the_next_leader
   - capabilities:
       - feature:replication-membership-view-for-members
     checks:

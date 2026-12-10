@@ -1,4 +1,5 @@
 use super::*;
+mod liveness;
 mod tls_processes;
 use crate::{
     tests::{bootstrap, edit, read_installation, sign_in_command},
@@ -21,6 +22,7 @@ struct Group {
     nodes: Vec<Option<SqliteStore>>,
     gates: Vec<Arc<TestGate>>,
     gate_mode: GateMode,
+    vouch_disabled: Vec<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -225,6 +227,7 @@ impl Group {
             nodes: (0..count).map(|_| None).collect(),
             gates: (0..count).map(|_| Arc::new(TestGate::default())).collect(),
             gate_mode,
+            vouch_disabled: (0..count).map(|_| Arc::default()).collect(),
         };
         let leader = group.id(0);
         let options = group.options(0);
@@ -361,6 +364,7 @@ impl Group {
     ) -> ReplicationOptions {
         let mut options = ReplicationOptions::new(transport);
         options.timing_seed = self.seed;
+        options.vouch_disabled = self.vouch_disabled[index].clone();
         match self.gate_mode {
             GateMode::Test => options.gate = self.gates[index].clone(),
             GateMode::Default => {}
@@ -1027,8 +1031,18 @@ async fn interrupted_transition_resumes_after_a_leader_change() {
     let target = group.ids(&[0, 1, 2, 3]);
     let joint = interrupt(&group, &target).await;
     group.stop(0).await;
+    // The new leader has not seen node 0, a target voter, store the joint
+    // entry, so the final configuration waits for it.
+    let leader = group.leader(0).await;
+    stays_pending(&group, leader, joint, &group.ids(&[0])).await;
+    // Node 0 returns and the change finishes; or an operator would re-target
+    // it to nodes 1 to 3.
+    group.restart(0).await;
+    group.gates[0]
+        .postpone_uniform
+        .store(false, Ordering::Release);
     group.resume(&target, joint).await;
-    for index in 1..4 {
+    for index in 0..4 {
         group.await_configuration(index, &target).await;
     }
     group.serves_clients(&[1, 2, 3]).await;
@@ -1617,28 +1631,28 @@ async fn a_new_leader_confirms_every_joining_voter_before_the_final_configuratio
 #[tokio::test(start_paused = true)]
 async fn an_operator_retargets_a_joint_configuration_without_a_stranded_voter() {
     let seed = 223;
-    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    // Node 6 stays a learner outside the change.
+    let mut group = Group::start_members(seed, 7, 3, GateMode::Test).await;
     let joint = strand_a_joining_voter(&group).await;
-    // Node 4, a joining voter, leads next. Node 3 refuses its Raft traffic,
-    // since node 4 is a learner in node 3's configuration, so node 3 cannot
-    // catch up even once it is back.
-    for index in [1, 2, 3, 5] {
+    // Node 3 never arrives. Node 4, a joining voter, leads next.
+    group.stop(3).await;
+    for index in [1, 2, 5, 6] {
         group.gates[index]
             .postpone_campaign
             .store(true, Ordering::Release);
     }
     group.stop(0).await;
     assert_eq!(group.leader(0).await, 4, "seed {seed}");
-    group.gates[3]
-        .postpone_joint
-        .store(false, Ordering::Release);
     stays_pending(&group, 4, joint, &group.ids(&[3])).await;
-    assert_ne!(
-        group.node(3).view().await.unwrap().effective.revision,
-        Some(joint),
-        "seed {seed}"
-    );
 
+    // A re-target adds no voter from outside the joint configuration.
+    for outsider in [group.ids(&[1, 4, 6]), group.ids(&[6])] {
+        assert_eq!(
+            group.node(4).transition(vec![outsider], joint).await,
+            Err(MembershipError::InvalidConfiguration),
+            "seed {seed}"
+        );
+    }
     // The way out: from the joint revision, a target without node 3. The
     // new joint configuration keeps the old set; node 5 defers it, so the
     // same rule holds its final configuration back.
@@ -1678,27 +1692,417 @@ async fn an_operator_retargets_a_joint_configuration_without_a_stranded_voter() 
     group.gates[5]
         .postpone_joint
         .store(false, Ordering::Release);
-    for index in [1, 2, 5] {
+    for index in [1, 2, 5, 6] {
         group.gates[index]
             .postpone_campaign
             .store(false, Ordering::Release);
     }
-    for index in [1, 4, 5] {
+    for index in [1, 4, 5, 6] {
         group.await_configuration(index, &escape).await;
     }
-    // Node 3 stays a learner, as it was before the change.
+    group.serves_clients(&[1, 4, 5]).await;
+    // Node 3 returns still holding the configuration before the change, in
+    // which nodes 4 and 5 are learners. Node 1, a voter it lists, vouches
+    // for them, and it follows to its place as a learner.
+    group.gates[3]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    group.restart(3).await;
+    let view = group
+        .await_view(3, |view| view.committed.voter_sets == [escape.clone()])
+        .await;
     assert!(
+        view.committed.learners.contains_key(&group.id(3)),
+        "seed {seed}"
+    );
+    group.close().await;
+}
+
+/// Checks for `window` that no write succeeds through any of `members`.
+async fn no_client_service(group: &Group, members: &[usize], window: Duration) {
+    let seed = group.seed;
+    let served = tokio::time::timeout(window, async {
+        loop {
+            for &index in members {
+                if matches!(
+                    group.node(index).propose(edit(1)).await,
+                    Ok(Outcome::V1(canaveral_domain::Applied::Resource(_)))
+                ) {
+                    return index;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    if let Ok(index) = served {
+        panic!("seed {seed}: expected no client service, served by {index}");
+    }
+}
+
+/// Reported sequence 1. Nodes 0 to 2 move to nodes 3 to 5; node 3 misses
+/// the joint entry, which commits with nodes 4 and 5. Then nodes 0 and 5
+/// fail. Nodes 1 and 2 hold a majority of the old set and nodes 3 and 4 of
+/// the target. Node 3 still lists itself as a learner, and must vote anyway:
+/// whether its vote counts is the candidate's decision.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_missed_the_joint_entry_votes_for_the_next_leader() {
+    let seed = 224;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let joint = strand_a_joining_voter(&group).await;
+    group.stop(0).await;
+    group.stop(5).await;
+    // Only node 1 campaigns. It needs node 3's vote for the target majority,
+    // while node 3 still refuses the joint entry.
+    for index in [2, 3, 4] {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    // Node 1 wins with node 3's vote. Nothing commits in its term yet,
+    // since node 3 still refuses the joint entry.
+    group
+        .node(1)
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .state(ServerState::Leader, "node 1 leads")
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+    assert_ne!(
+        group.node(3).view().await.unwrap().effective.revision,
+        Some(joint),
+        "seed {seed}: node 3 votes while it lacks the joint entry"
+    );
+    group.gates[3]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    for index in [2, 3, 4] {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    // Node 5, a target voter, is gone, so the final configuration waits;
+    // the operator re-targets to the target voters that remain.
+    let leader = group.leader(0).await;
+    stays_pending(&group, leader, joint, &group.ids(&[5])).await;
+    let escape = group.ids(&[3, 4]);
+    let retargeted = group.resume(&escape, joint).await;
+    assert!(retargeted, "seed {seed}: a caller re-targets the change");
+    for index in [3, 4] {
+        group.await_configuration(index, &escape).await;
+    }
+    group.serves_clients(&[3, 4]).await;
+    group.close().await;
+}
+
+/// Reported sequence 2. Nodes 0 to 2 move to nodes 0, 3, 4 and 5; the joint
+/// configuration commits without node 5, and node 3 learns of the commit,
+/// then goes offline. A re-target to caught-up learners 6 to 8 would leave
+/// node 3, which lists itself a voter, refusing every later leader. The
+/// re-target may only use voters of the joint configuration.
+#[tokio::test(start_paused = true)]
+async fn a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow() {
+    let seed = 225;
+    let mut group = Group::start_members(seed, 9, 3, GateMode::Test).await;
+    let revision = group.revision(0).await;
+    let target = group.ids(&[0, 3, 4, 5]);
+    group.gates[5].postpone_joint.store(true, Ordering::Release);
+    assert_eq!(
         group
-            .node(4)
+            .node(0)
+            .transition(vec![target.clone()], revision)
+            .await,
+        Err(MembershipError::InProgress),
+        "seed {seed}"
+    );
+    let joint = group
+        .node(0)
+        .view()
+        .await
+        .unwrap()
+        .committed
+        .revision
+        .unwrap();
+    group
+        .await_view(3, |view| view.committed.revision == Some(joint))
+        .await;
+    group.stop(3).await;
+    for outsider in [group.ids(&[6, 7, 8]), group.ids(&[0, 4, 6])] {
+        assert_eq!(
+            group.node(0).transition(vec![outsider], joint).await,
+            Err(MembershipError::InvalidConfiguration),
+            "seed {seed}"
+        );
+    }
+    // Leave out node 5, which never stored the joint entry, and node 3,
+    // which is offline.
+    let escape = group.ids(&[0, 4]);
+    group.resume(&escape, joint).await;
+    for index in [0, 4] {
+        group.await_configuration(index, &escape).await;
+    }
+    // Nodes 1 and 2 left with the final configuration and retire. Node 3
+    // returns listing itself a voter of the joint configuration; it admits
+    // nodes 0 and 4, voters of that configuration, and follows to its place.
+    group.stop(1).await;
+    group.stop(2).await;
+    group.restart(3).await;
+    let view = group
+        .await_view(3, |view| {
+            view.committed.voter_sets == [escape.clone()] && view.pending.is_none()
+        })
+        .await;
+    assert!(
+        view.committed.learners.contains_key(&group.id(3)),
+        "seed {seed}"
+    );
+    group.serves_clients(&[0, 4]).await;
+    group.close().await;
+}
+
+/// Node 3 replaces node 2 while node 1, a voter that stays, misses the joint
+/// entry. With `confirmed`, the final configuration waits for node 1;
+/// without, it commits with nodes 0 and 3. Then node 0 fails and node 2
+/// retires. Nodes 1 and 3 hold a majority of the target set.
+async fn continuing_voter_missed_the_joint_entry(confirmed: bool) {
+    let seed = if confirmed { 226 } else { 227 };
+    let mut group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    let revision = group.revision(0).await;
+    let target = group.ids(&[0, 1, 3]);
+    group.gates[1].postpone_joint.store(true, Ordering::Release);
+    group
+        .node(0)
+        .replication
+        .as_ref()
+        .unwrap()
+        .confirmation_disabled
+        .store(!confirmed, Ordering::Release);
+    let result = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await;
+    if confirmed {
+        assert_eq!(result, Err(MembershipError::InProgress), "seed {seed}");
+        let joint = group
+            .node(0)
             .view()
             .await
             .unwrap()
-            .effective
-            .learners
-            .contains_key(&group.id(3)),
+            .committed
+            .revision
+            .unwrap();
+        stays_pending(&group, 0, joint, &group.ids(&[1])).await;
+        group.gates[1]
+            .postpone_joint
+            .store(false, Ordering::Release);
+        group.await_configuration(1, &target).await;
+    } else {
+        assert!(result.is_ok(), "seed {seed}: {result:?}");
+        group.await_configuration(3, &target).await;
+    }
+    group.stop(0).await;
+    group.stop(2).await;
+    if confirmed {
+        group.serves_clients(&[1, 3]).await;
+    } else {
+        // Node 1 lists node 3 as a learner and no voter it lists remains
+        // to vouch for it; node 3 holds the longer log and refuses node 1's
+        // campaign. Neither can lead: the confirmation is what prevents this.
+        group.gates[1]
+            .postpone_joint
+            .store(false, Ordering::Release);
+        no_client_service(&group, &[1, 3], TEST_TIMEOUT).await;
+    }
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry() {
+    continuing_voter_missed_the_joint_entry(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_the_confirmation_a_continuing_voter_can_deadlock_the_target() {
+    continuing_voter_missed_the_joint_entry(false).await;
+}
+
+/// Node 3 replaces node 2, which is down. The joint configuration commits
+/// with nodes 0, 1 and 3. Node 0 then appends an entry that reaches only node
+/// 3 and stops, and node 2 returns. Nodes 1 and 2 are a majority of the old
+/// set, nodes 1 and 3 of the target, and node 3 holds the longest log, so
+/// only node 3 can lead; node 2 never stored the joint entry and lists node 3
+/// as a learner. With `vouching`, node 1 vouches for node 3 to node 2.
+async fn replaced_voter_returns(vouching: bool) {
+    let seed = if vouching { 228 } else { 229 };
+    let mut group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    let target = group.ids(&[0, 1, 3]);
+    group.stop(2).await;
+    let joint = interrupt_without(&group, &target, 2).await;
+    group.network.cut(group.id(0), group.id(1), true);
+    let tail = |index: usize| {
+        let store = group.node(index);
+        async move {
+            store
+                .raft
+                .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
+                .await
+                .unwrap()
+                .unwrap_or(0)
+        }
+    };
+    let before = tail(1).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), group.node(0).propose(edit(7))).await;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while tail(3).await <= before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: node 3 did not take the entry"));
+    group.stop(0).await;
+    group.vouch_disabled[2].store(!vouching, Ordering::Release);
+    group.restart(2).await;
+    if !vouching {
+        no_client_service(&group, &[1, 2, 3], TEST_TIMEOUT).await;
+        group.close().await;
+        return;
+    }
+    assert_eq!(group.leader(0).await, 3, "seed {seed}");
+    // Node 0, a target voter, is gone: re-target to nodes 1 and 3.
+    let escape = group.ids(&[1, 3]);
+    group.resume(&escape, joint).await;
+    for index in [1, 3] {
+        group.await_configuration(index, &escape).await;
+    }
+    group.serves_clients(&[1, 3]).await;
+    group.close().await;
+}
+
+/// Like `interrupt`, while node `down` is stopped.
+async fn interrupt_without(
+    group: &Group,
+    target: &BTreeSet<Uuid>,
+    down: usize,
+) -> membership::Revision {
+    let seed = group.seed;
+    let revision = group.revision(0).await;
+    group.gates[0]
+        .postpone_uniform
+        .store(true, Ordering::Release);
+    let Err(MembershipError::Interrupted(joint)) = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await
+    else {
+        panic!("seed {seed}: the final configuration should defer");
+    };
+    for index in (0..group.nodes.len()).filter(|index| *index != down) {
+        group
+            .await_view(index, |view| view.committed.revision == Some(joint))
+            .await;
+    }
+    joint
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_voter_that_returns_admits_the_new_leader_through_a_voter_it_lists() {
+    replaced_voter_returns(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_vouching_a_replaced_voter_that_returns_can_block_every_leader() {
+    replaced_voter_returns(false).await;
+}
+
+/// Only a voter the asker lists can vouch, and only for voters.
+#[tokio::test(start_paused = true)]
+async fn only_a_listed_voter_vouches_and_only_for_voters() {
+    let seed = 230;
+    let group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    let lane = group.node(0).replication.as_ref().unwrap();
+    let learner = group.peer(3);
+    // The reply of a learner is refused, whatever it says.
+    let refused = lane.rpc(&learner, Request::Voters, RPC_TIMEOUT).await;
+    assert_eq!(
+        refused.err().map(|error| error.kind()),
+        Some(io::ErrorKind::PermissionDenied),
         "seed {seed}"
     );
-    group.serves_clients(&[1, 4, 5]).await;
+    let Ok(Response::Voters { basis, voters }) =
+        lane.rpc(&group.peer(1), Request::Voters, RPC_TIMEOUT).await
+    else {
+        panic!("seed {seed}: a voter answers");
+    };
+    assert_eq!(
+        basis.map(membership::Revision::from_log_id),
+        Some(group.revision(0).await)
+    );
+    assert_eq!(
+        voters
+            .iter()
+            .map(|peer| peer.identity.node_id)
+            .collect::<BTreeSet<_>>(),
+        group.ids(&[0, 1, 2]),
+        "seed {seed}"
+    );
+
+    // What is learned lasts only under the configuration it was learned in,
+    // a later answer replaces an earlier one, and a malformed answer counts
+    // for nothing.
+    let local = group.identities[0];
+    let leader = Vote::new_committed(1, group.id(0))
+        .leader_id()
+        .to_committed();
+    let config = |index: u64| Some(crate::raft::LogId::new(leader, index));
+    let outsider = PeerIdentity {
+        node_id: Uuid::from_u128(999),
+        ..group.identities[3]
+    };
+    let mut vouched = Vouched::default();
+    vouched.merge(
+        local,
+        config(5),
+        config(9),
+        vec![Peer {
+            identity: outsider,
+            addresses: Vec::new(),
+        }],
+    );
+    assert!(vouched.admits(config(5), outsider));
+    assert!(!vouched.admits(config(6), outsider));
+    assert!(!vouched.admits(
+        config(5),
+        PeerIdentity {
+            incarnation: 2,
+            ..outsider
+        }
+    ));
+    vouched.merge(local, config(5), config(7), vec![group.peer(3)]);
+    assert!(
+        !vouched.admits(config(5), group.identities[3]),
+        "an older answer"
+    );
+    vouched.merge(local, config(5), config(10), vec![group.peer(3)]);
+    assert!(vouched.admits(config(5), group.identities[3]));
+    assert!(
+        !vouched.admits(config(5), outsider),
+        "a later answer replaces"
+    );
+    let foreign = Peer {
+        identity: PeerIdentity {
+            epoch: 2,
+            ..outsider
+        },
+        addresses: Vec::new(),
+    };
+    vouched.merge(local, config(5), config(11), vec![group.peer(1), foreign]);
+    assert!(
+        vouched.admits(config(5), group.identities[3]),
+        "a malformed answer"
+    );
+    vouched.merge(local, config(6), config(11), vec![group.peer(1)]);
+    assert!(!vouched.admits(config(6), group.identities[3]));
+    assert!(vouched.admits(config(6), group.identities[1]));
     group.close().await;
 }
 

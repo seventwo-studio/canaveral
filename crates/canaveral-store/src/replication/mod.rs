@@ -1,4 +1,53 @@
 //! Internal cluster API for control-node replication.
+//!
+//! # The membership invariant
+//!
+//! **Safety.** Raft's guarantees are unchanged. A candidate counts votes
+//! against its own configuration, a majority of every voter set while a
+//! change is joint; a member grants at most one vote per term, to a candidate
+//! whose log is at least as up to date as its own; a member takes a leader's
+//! entries by term and log matching; one change is pending at a time, and
+//! its final configuration follows only its committed joint configuration.
+//! Raft participation is separate from client authority:
+//!
+//! - A member, voter or learner, with durable history grants votes and takes
+//!   the log whatever role its own, possibly older, configuration gives it.
+//!   Whether its vote counts is the candidate's decision.
+//! - It admits votes, appends and snapshots only from a sender that is, with
+//!   its exact incarnation, a Raft voter of its own committed or effective
+//!   configuration, or one that such a voter vouched for while that
+//!   configuration is unchanged (see `vouch`). An empty learner admits only
+//!   its explicit seeds. A learner therefore cannot campaign, lead or vouch,
+//!   and cannot write the log. Like any authenticated member, it can open a
+//!   channel, ask a voter for the voter list every member holds, forward its
+//!   own node's commands and grant its vote.
+//! - Client authority, which is reads, watches, writes, barriers, forwarding
+//!   for another member, `add_learner` and `transition` from one voter set,
+//!   needs a voter of every set of both the committed and effective
+//!   configurations, read from this replica's own log. Vouching never grants
+//!   it. Learners serve no client API, and a leader rejects any command more
+//!   than 30 seconds ahead of its clock.
+//!
+//! **Liveness.** Whenever a majority of the old set and a majority of the
+//! target set are online and mutually connected, a leader is elected and the
+//! pending transition can be completed or re-targeted through the public
+//! API. Four rules carry this:
+//!
+//! - A member votes by term and log, not by its own role.
+//! - A member whose configuration is behind asks the voters it lists for
+//!   theirs, so it admits the voters the cluster added since.
+//! - The final configuration waits until the leader has seen every other
+//!   voter of the target set store the joint entry, so every voter of a
+//!   committed configuration lists every other voter of it.
+//! - A re-target names only voters of the joint configuration, so every
+//!   member that stored that entry lists every voter that can lead after it.
+//!
+//! Finishing needs every target voter; while one is offline, `transition`
+//! re-targets the change to those that are not. A member that is not a voter
+//! of the current configuration, and missed the entries since every voter it
+//! lists left, cannot verify the current voters: it keeps reporting its old
+//! configuration and the others refuse its campaigns. Bring back a voter it
+//! lists, or remove it and enrol a new incarnation.
 
 pub(crate) mod admission;
 mod membership;
@@ -7,6 +56,7 @@ mod persistence;
 mod session;
 mod tls;
 mod transport;
+mod vouch;
 mod wire;
 
 #[cfg(test)]
@@ -48,6 +98,7 @@ use tokio::{
 };
 use transport::deadline;
 use uuid::Uuid;
+use vouch::Vouched;
 use wire::{Request, Response};
 
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -185,6 +236,9 @@ pub struct ReplicationOptions {
     pub advertised_addresses: Vec<SocketAddr>,
     pub snapshot_limits: SnapshotLimits,
     pub timing_seed: u64,
+    /// Test only: never ask trusted voters to vouch.
+    #[cfg(test)]
+    pub(crate) vouch_disabled: Arc<AtomicBool>,
 }
 
 impl ReplicationOptions {
@@ -197,6 +251,8 @@ impl ReplicationOptions {
             advertised_addresses: Vec::new(),
             snapshot_limits: SnapshotLimits::default(),
             timing_seed: 0,
+            #[cfg(test)]
+            vouch_disabled: Arc::default(),
         }
     }
 }
@@ -220,12 +276,20 @@ pub(crate) struct Replication {
     authority: Arc<Mutex<()>>,
     last_contact: StateLock<Instant>,
     has_history: AtomicBool,
+    vouched: StateLock<Vouched>,
+    /// Set when this node refused a peer of its group that its own
+    /// configurations do not list; the vouching worker then asks its voters.
+    refused_peer: AtomicBool,
     #[cfg(test)]
     pause_install: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
     pause_snapshot_reply: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
     resume_disabled: AtomicBool,
+    /// Test only: append the final configuration without confirming the
+    /// target voters, to show what the confirmation prevents.
+    #[cfg(test)]
+    confirmation_disabled: AtomicBool,
 }
 
 impl Replication {
@@ -260,12 +324,16 @@ impl Replication {
             authority: Arc::new(Mutex::new(())),
             last_contact: StateLock::new(started),
             has_history: AtomicBool::new(false),
+            vouched: StateLock::default(),
+            refused_peer: AtomicBool::new(false),
             #[cfg(test)]
             pause_install: StateLock::default(),
             #[cfg(test)]
             pause_snapshot_reply: StateLock::default(),
             #[cfg(test)]
             resume_disabled: AtomicBool::new(false),
+            #[cfg(test)]
+            confirmation_disabled: AtomicBool::new(false),
         }))
     }
 
@@ -276,10 +344,12 @@ impl Replication {
         let _ = self.writes.set(writes);
         let writer = self.clone();
         let resuming = self.clone();
+        let vouching = self.clone();
         let mut workers = vec![
             tokio::spawn(async move { ticking.tick().await }),
             tokio::spawn(async move { writer.write_batches(queue).await }),
             tokio::spawn(async move { resuming.resume_transitions().await }),
+            tokio::spawn(async move { vouching.vouch().await }),
         ];
         for _ in 0..16 {
             let incoming = self.clone();
@@ -353,7 +423,7 @@ impl Replication {
             .now()
             .saturating_duration_since(*self.last_contact.lock().unwrap())
             >= election_age;
-        let (campaign, leader, established, is_leader) = node
+        let (campaign, leader, basis, is_leader) = node
             .with_raft_state(move |state| {
                 let (committed, effective) = memberships(state);
                 let local_voter = consensus_voter(local, state);
@@ -363,19 +433,30 @@ impl Replication {
                     .then(|| *state.vote_ref().leader_id().node_id());
                 let is_leader = state.server_state.is_leader();
                 let campaign = local_voter && !is_leader && old_contact;
-                let leader = leader
-                    .filter(|id| *id != local.node_id)
-                    .and_then(|id| effective.get_node(&id).or_else(|| committed.get_node(&id)))
-                    .map(|member| member.peer(local));
+                let leader = leader.filter(|id| *id != local.node_id).map(|id| {
+                    effective
+                        .get_node(&id)
+                        .or_else(|| committed.get_node(&id))
+                        .map(|member| member.peer(local))
+                        .ok_or(id)
+                });
                 (
                     campaign,
                     leader,
-                    effective.log_id().is_some(),
+                    *effective.log_id(),
                     is_leader && local_voter,
                 )
             })
             .await
             .map_err(|_| unavailable())?;
+        let established = basis.is_some();
+        // A leader this node's own configurations do not list, which a
+        // trusted voter vouched for.
+        let leader = leader.and_then(|leader| {
+            leader
+                .or_else(|id| self.vouched.lock().unwrap().peer(basis, id).ok_or(()))
+                .ok()
+        });
 
         if is_leader {
             self.allow_local(&[]).await?;
@@ -420,11 +501,11 @@ impl Replication {
             .seed_peers
             .iter()
             .any(|seed| seed.identity == peer);
-        let allowed = self
+        let (allowed, basis) = self
             .node()?
             .with_raft_state(move |state| {
                 let (committed, effective) = memberships(state);
-                match role {
+                let allowed = match role {
                     PeerRole::Connection | PeerRole::Consensus if effective.log_id().is_none() => {
                         seeded
                     }
@@ -436,11 +517,24 @@ impl Replication {
                         admission::member(peer, committed) && admission::member(peer, effective)
                     }
                     PeerRole::Control => voter_authority(peer, state),
-                }
+                };
+                (allowed, *effective.log_id())
             })
             .await
             .map_err(|_| unavailable())?;
-        allowed.then_some(()).ok_or_else(refused)
+        if allowed {
+            return Ok(());
+        }
+        // Raft traffic only, never client authority: a voter this node
+        // trusts vouched for the peer while this node's configuration is
+        // behind. See `Vouched`.
+        if matches!(role, PeerRole::Connection | PeerRole::Consensus) && basis.is_some() {
+            if self.vouched.lock().unwrap().admits(basis, peer) {
+                return Ok(());
+            }
+            self.refused_peer.store(true, Ordering::Release);
+        }
+        Err(refused())
     }
 
     pub(crate) fn gate(&self, request: GateRequest<'_>) -> io::Result<()> {
@@ -708,11 +802,15 @@ impl Replication {
             Request::Vote { request, pre_vote } => {
                 let guard = guard.expect("vote admission guard");
                 let local = self.local;
-                // Raft eligibility, not client authority: a new voter whose
-                // locally committed configuration still names it a learner
-                // must vote for the joint configuration it holds.
+                // Whether this node's vote counts is the candidate's
+                // decision, against its own configuration, as in Raft. A
+                // member grants or refuses by term and log alone, whatever
+                // role its own, possibly older, configuration gives it.
                 let may_vote = node
-                    .with_raft_state(move |state| consensus_voter(local, state))
+                    .with_raft_state(move |state| {
+                        let (committed, effective) = memberships(state);
+                        admission::member(local, committed) || admission::member(local, effective)
+                    })
                     .await
                     .map_err(|_| unavailable())?;
                 if !may_vote
@@ -833,6 +931,25 @@ impl Replication {
                     Ok(Response::Append(result.map_err(Into::into)))
                 })
                 .await
+            }
+            Request::Voters => {
+                let local = self.local;
+                let (basis, voters) = node
+                    .with_raft_state(move |state| {
+                        let (committed, effective) = memberships(state);
+                        let mut voters = std::collections::BTreeMap::new();
+                        for membership in [effective, committed] {
+                            for id in membership.voter_ids() {
+                                if let Some(member) = membership.get_node(&id) {
+                                    voters.entry(id).or_insert_with(|| member.peer(local));
+                                }
+                            }
+                        }
+                        (*effective.log_id(), voters.into_values().collect())
+                    })
+                    .await
+                    .map_err(|_| unavailable())?;
+                Ok(Response::Voters { basis, voters })
             }
             Request::Progress => self
                 .database
@@ -1374,6 +1491,8 @@ fn request_policy(request: &Request) -> (PeerRole, PeerRole, bool) {
             (Consensus, Connection, false)
         }
         Request::Progress => (Control, Connection, false),
+        // Any member may ask; only a voter the asker trusts is believed.
+        Request::Voters => (Connection, Consensus, false),
         Request::Barrier => (Control, Control, false),
         Request::Propose(_) => (Member, Control, false),
     }
@@ -1401,11 +1520,13 @@ fn raft_voter(peer: PeerIdentity, membership: &crate::raft::Membership) -> bool 
 }
 
 /// Raft eligibility: a voter of the effective configuration, the latest one
-/// in the log, or of the committed one. Openraft lets the same nodes
-/// campaign. A new voter whose locally committed configuration still lists
-/// it as a learner votes for the joint configuration it holds, and a voter
-/// removed by a final configuration that has not committed can still lead
-/// to commit it. Client authority uses `voter_authority` instead.
+/// in the log, or of the committed one. Such a node campaigns, and this node
+/// admits votes, appends and snapshots from such a peer. A new voter whose
+/// locally committed configuration still lists it as a learner campaigns in
+/// the joint configuration it holds, and a voter removed by a final
+/// configuration that has not committed can still lead to commit it.
+/// Granting a vote needs only membership; client authority uses
+/// `voter_authority` instead.
 fn consensus_voter(peer: PeerIdentity, state: &openraft::RaftState<Types>) -> bool {
     let (committed, effective) = memberships(state);
     raft_voter(peer, effective) || raft_voter(peer, committed)
