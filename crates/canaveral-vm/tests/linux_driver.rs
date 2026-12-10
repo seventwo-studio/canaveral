@@ -7,7 +7,7 @@ mod linux {
         qemu::{run_helper, Config, QemuDriver, StartStep},
         testing::{driver_conformance, Fixture, LaunchCut, RecoveryCut, StopCut},
         Architecture, Boot, BootDisk, Driver, DriverError, ErrorCode, InstanceHandle, Limits,
-        Network, RunRef, StopOutcome, VmSpec, VmState,
+        Network, RunRef, StopOutcome, SupervisorToken, VmSpec, VmState,
     };
     use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
     use serde_json::{json, Value};
@@ -34,6 +34,7 @@ mod linux {
         temp: TempDir,
         install: Uuid,
         cut: std::sync::Mutex<Option<LaunchCut>>,
+        supervisor: SupervisorToken,
     }
 
     fn config(root: PathBuf, installation: Uuid) -> Config {
@@ -69,6 +70,7 @@ mod linux {
                 temp,
                 install: Uuid::new_v4(),
                 cut: std::sync::Mutex::new(None),
+                supervisor: SupervisorToken::issue(),
             }
         }
 
@@ -101,17 +103,29 @@ mod linux {
                 for entry in entries.flatten() {
                     let owner = fs::read(entry.path().join("owner.json"));
                     if let Ok(owner) = owner {
-                        let value: Value = serde_json::from_slice(&owner).unwrap();
-                        let handle: InstanceHandle =
-                            serde_json::from_value(value["handle"].clone()).unwrap();
+                        let Ok(value) = serde_json::from_slice::<Value>(&owner) else {
+                            continue;
+                        };
+                        let protected = value.get("protected_owner_v1");
+                        let Ok(handle) = serde_json::from_value::<InstanceHandle>(
+                            protected.unwrap_or(&value)["handle"].clone(),
+                        ) else {
+                            continue;
+                        };
                         let _ = fs::remove_file(entry.path().join("fixture-block-halt"));
                         let driver = self.driver();
                         if let Ok(observed) = driver.observe(&handle) {
                             if let Some(generation) = observed.generation {
-                                let _ = driver.force_stop(&RunRef {
+                                let run = RunRef {
                                     instance: handle,
                                     generation,
-                                });
+                                };
+                                if protected.is_some() {
+                                    let _ =
+                                        driver.for_supervisor(&self.supervisor).force_stop(&run);
+                                } else {
+                                    let _ = driver.force_stop(&run);
+                                }
                             }
                         }
                     }
@@ -122,6 +136,10 @@ mod linux {
 
     impl Fixture for FixtureState {
         type Driver = QemuDriver;
+
+        fn supervisor_token(&self) -> SupervisorToken {
+            self.supervisor
+        }
 
         fn reopen(&self) -> QemuDriver {
             let driver = self.driver();

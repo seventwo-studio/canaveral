@@ -566,6 +566,11 @@ impl Machine {
         if self.blocked {
             return Self::outcome(Outcome::DurableStateUnavailable);
         }
+        // Every authority update carries the provisioned token forward.
+        let Some(supervisor_token) = self.durable.as_ref().map(|record| record.supervisor_token)
+        else {
+            return Self::outcome(Outcome::DurableStateUnavailable);
+        };
         if grant.target != self.target {
             return Self::outcome(Outcome::WrongTarget);
         }
@@ -625,6 +630,7 @@ impl Machine {
             .filter(|_| admission.admitted && !still_denied && applied >= required)
             .map(|deadline| (envelope, deadline));
         let record = Record {
+            supervisor_token,
             target: self.target,
             placement: p,
             admitted: admission.admitted && !still_denied,

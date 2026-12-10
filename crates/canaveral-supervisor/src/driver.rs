@@ -3,7 +3,8 @@ use crate::{
     Report, Request, Store,
 };
 use canaveral_vm::{
-    ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, RunRef, StopOutcome, VmState,
+    ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, Observation, RunRef,
+    StopOutcome, SupervisorToken, VmState,
 };
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
@@ -64,6 +65,13 @@ pub struct DriverBinding<'a, D, S> {
     driver: Arc<D>,
     store: &'a mut S,
     instance: InstanceHandle,
+    /// The token from the recovered authority record. Start, arm and resume
+    /// require it.
+    owner: Option<SupervisorToken>,
+    /// The token for observe, pause and stop. It falls back to a record that
+    /// decodes for this target but failed recovery checks. Without any token,
+    /// only an instance without a verifier accepts those calls.
+    containment: Option<SupervisorToken>,
     machine: Machine,
     timeout: Duration,
     offline: Option<Outcome>,
@@ -108,16 +116,24 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             return Err(Outcome::WrongTarget);
         }
         let lease = claim(&instance)?;
-        let record = if config.protected && config.has_other_node {
-            store.load().ok()
-        } else {
-            None
-        };
+        let managed = config.protected && config.has_other_node;
+        let record = if managed { store.load().ok() } else { None };
+        let target = config.target;
         let machine = Machine::recover(config, Instant(0), record.as_ref());
+        let owner = machine.durable().map(|record| record.supervisor_token);
+        let containment = owner.or_else(|| {
+            managed
+                .then(|| store.containment().ok())
+                .flatten()
+                .filter(|record| record.target == target)
+                .map(|record| record.supervisor_token)
+        });
         let mut binding = Self {
             driver,
             store,
             instance,
+            owner,
+            containment,
             machine,
             timeout,
             offline: None,
@@ -334,6 +350,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         if self.escalation.is_none() {
             let quiesced = self.pending_mutation.is_none();
             let displaced = report.superseded;
+            let owner = self.containment;
             let worker = self.worker(move |driver, instance| {
                 let stop = |generation| {
                     if displaced
@@ -342,9 +359,11 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                     {
                         return EmergencyStopResult::GenerationUnknown;
                     }
-                    match driver.force_stop(&RunRef {
-                        instance: instance.clone(),
-                        generation,
+                    match contain(&*driver, owner, |driver| {
+                        driver.force_stop(&RunRef {
+                            instance: instance.clone(),
+                            generation,
+                        })
                     }) {
                         Ok(stop) => EmergencyStopResult::Driver(stop),
                         Err(error) => EmergencyStopResult::DriverError(error),
@@ -352,7 +371,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                 };
                 let generation = if quiesced {
                     // Even a known prior handle can refer to an older generation.
-                    match driver.observe(&instance) {
+                    match observe(&*driver, owner, &instance) {
                         Ok(obs)
                             if obs.state == VmState::Stopped
                                 && obs.generation.is_some()
@@ -495,21 +514,23 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         } else {
             self.timeout
         };
+        let (owner, containment) = (self.owner, self.containment);
         let worker = self
             .worker(move |driver, instance| {
+                let driver = &*driver;
                 let run = |generation| RunRef {
                     instance: instance.clone(),
                     generation,
                 };
                 match command {
-                    Command::Observe => driver
-                        .observe(&instance)
+                    Command::Observe => observe(driver, containment, &instance)
                         .map(Completion::Observed)
                         .unwrap_or(Completion::Failed),
-                    Command::StartPaused => driver
-                        .start_paused(&instance)
-                        .map(|run| Completion::Started(run.generation))
-                        .unwrap_or(Completion::Failed),
+                    Command::StartPaused => {
+                        scoped(driver, owner, |driver| driver.start_paused(&instance))
+                            .map(|run| Completion::Started(run.generation))
+                            .unwrap_or(Completion::Failed)
+                    }
                     Command::Arm {
                         generation,
                         epoch,
@@ -518,13 +539,24 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                     } => {
                         let instant =
                             ContinuousInstant::from_elapsed(Duration::from_nanos(deadline.due.0));
-                        acknowledge(driver.arm_deadline(&run(generation), instant, epoch))
+                        acknowledge(scoped(driver, owner, |driver| {
+                            driver.arm_deadline(&run(generation), instant, epoch)
+                        }))
                     }
-                    Command::Pause(generation) => acknowledge(driver.pause(&run(generation))),
-                    Command::Resume(generation) => acknowledge(driver.resume(&run(generation))),
-                    Command::ForceStop(generation) => {
-                        settle(driver.force_stop(&run(generation)), Completion::Stopped)
+                    Command::Pause(generation) => {
+                        acknowledge(contain(driver, containment, |driver| {
+                            driver.pause(&run(generation))
+                        }))
                     }
+                    Command::Resume(generation) => acknowledge(scoped(driver, owner, |driver| {
+                        driver.resume(&run(generation))
+                    })),
+                    Command::ForceStop(generation) => settle(
+                        contain(driver, containment, |driver| {
+                            driver.force_stop(&run(generation))
+                        }),
+                        Completion::Stopped,
+                    ),
                     Command::Persist | Command::EmergencyStop(_) => {
                         unreachable!("command is handled outside the driver worker")
                     }
@@ -540,6 +572,52 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                 Err(Outcome::DriverTimedOut)
             }
         }
+    }
+}
+
+/// Calls that can grant execution (start, arm and resume) require the
+/// supervisor token.
+fn scoped<D: Driver, T>(
+    driver: &D,
+    owner: Option<SupervisorToken>,
+    call: impl FnOnce(&dyn Driver) -> canaveral_vm::Result<T>,
+) -> canaveral_vm::Result<T> {
+    match owner {
+        Some(owner) => call(&*driver.for_supervisor(&owner)),
+        None => Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired)),
+    }
+}
+
+/// Containment calls (pause and stop) use the token-scoped handle. Without a
+/// token, or when the driver reports that the instance has no matching
+/// verifier, they use an ordinary handle. The driver accepts that only for
+/// an instance prepared before ownership enforcement, so a surviving legacy
+/// run is stopped rather than left to the watchdog. A protected instance
+/// refuses it, which keeps the stop uncertain.
+fn contain<D: Driver, T>(
+    driver: &D,
+    owner: Option<SupervisorToken>,
+    call: impl Fn(&dyn Driver) -> canaveral_vm::Result<T>,
+) -> canaveral_vm::Result<T> {
+    let Some(owner) = owner else {
+        return call(driver);
+    };
+    match call(&*driver.for_supervisor(&owner)) {
+        Err(DriverError::Refused(ErrorCode::SupervisorTokenMismatch)) => call(driver),
+        result => result,
+    }
+}
+
+/// Observation changes no execution authority. The scoped handle sees a
+/// protected run's live state; an ordinary handle sees it as unknown.
+fn observe<D: Driver>(
+    driver: &D,
+    owner: Option<SupervisorToken>,
+    instance: &InstanceHandle,
+) -> canaveral_vm::Result<Observation> {
+    match owner {
+        Some(owner) => driver.for_supervisor(&owner).observe(instance),
+        None => driver.observe(instance),
     }
 }
 

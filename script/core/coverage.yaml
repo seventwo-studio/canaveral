@@ -3745,6 +3745,147 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [supervision::manual_reset_requires_both_files_removed_and_fresh_provisioning]
+  - capabilities:
+      - trait:Driver.for_supervisor
+      - error:VmErrorCode.SupervisorTokenRequired
+      - error:VmErrorCode.SupervisorTokenMismatch
+      - feature:vm-supervised-instance-ownership
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::apple::tests::apple_owner_record_roundtrips_with_legacy_compatibility
+          - canaveral_vm::tests::supervisor_token_verifier_matches_shared_apple_golden
+          - apple_driver::apple_driver_conforms
+          - contract::complete_wire_vocabulary_roundtrips
+      - job: core/vm-linux
+        tests:
+          - linux_driver::driver conformance
+          - canaveral_vm::qemu_owner::tests::qemu_owner_record_roundtrips_with_legacy_compatibility
+  - capabilities:
+      - feature:vm-qemu-portable-owner-encoding
+    checks:
+      - job: core/vm-driver
+        tests: [canaveral_vm::qemu_owner::tests::qemu_owner_record_roundtrips_with_legacy_compatibility]
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu_owner::tests::qemu_owner_record_roundtrips_with_legacy_compatibility]
+  - capabilities:
+      - error:VmErrorCode.ProtectedHelperProtocolUnsupported
+      - feature:vm-apple-supervised-protocol-v2
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::apple_protocol_v2_frames
+          - contract::apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused
+          - apple_driver::protected_start_never_configures_a_legacy_helper
+          - apple_driver::recovering_a_protected_run_over_v1_records_that_it_was_never_configured
+          - apple_driver::ordinary_runs_still_use_a_legacy_helper
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_protected_legacy_helper_is_ended_unconfigured
+          - CanaveralVMHelperTests::ProtocolTests.testSharedWireFixtures
+          - CanaveralVMHelperTests::ProtocolTests.testProtectedFramesRequireNegotiatedOwnership
+  - capabilities:
+      - feature:vm-protected-attach-requires-token
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::observing_a_detached_protected_helper_does_not_claim_it]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testRefusedProtectedAttachKeepsControlTicketAndSession
+          - apple_native::native_recovery_and_descriptor_cleanup
+  - capabilities:
+      - feature:vm-protected-launch-refusal-keeps-never-launched-proof
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::protected_launch_refused_before_any_helper_keeps_never_launched_proof]
+  - capabilities:
+      - feature:vm-apple-unconfigured-launch-exit-proof
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::protected_launch_exits_before_configuration_leave_stop_proof]
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_protected_legacy_helper_is_ended_unconfigured
+          - apple_native::native_reaped_unrequested_helper_never_ran
+          - CanaveralVMHelperTests::ProtocolTests.testGuestIsCreatedOnlyByConfigure
+  - capabilities:
+      - feature:supervisor-token-scoped-mutations
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::ownership_scopes_every_supervisor_mutation_to_the_provisioned_token]
+  - capabilities:
+      - trait:SupervisorStore.containment
+      - feature:supervisor-authorized-recovery-stop
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::restored_older_record_still_yields_the_token_to_stop_a_survivor
+          - supervision::inconsistent_evidence_in_checksummed_records_fences_on_recovery
+          - supervision::earlier_records_are_refused_and_fence
+  - capabilities:
+      - feature:supervisor-legacy-survivor-stop
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::a_token_for_a_legacy_instance_falls_back_to_an_ordinary_stop
+          - supervision::earlier_records_are_refused_and_fence
+          - canaveral_supervisor::state::oracle::tokenless_binding_stops_a_legacy_survivor_and_stays_closed
+  - capabilities:
+      - feature:supervisor-lost-token-watchdog-ownership
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::record_roundtrip_detects_torn_older_and_corrupt_state]
+  - capabilities:
+      - feature:vm-apple-helper-generation-binding
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::relaunch_waits_until_the_previous_helper_is_gone]
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_stale_helper_cannot_prove_a_later_generation
+          - CanaveralVMHelperTests::ProtocolTests.testHelperIsBoundToItsLaunchGeneration
+  - capabilities:
+      - feature:vm-apple-shared-helper-reaper
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_failed_cleanups_share_one_reaper
+          - canaveral_vm::apple::native::tests::reaper_keeps_a_child_that_reuses_a_registered_pid
+  - capabilities:
+      - feature:vm-apple-helper-liveness-fails-closed
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_unverifiable_previous_helper_refuses_relaunch
+          - canaveral_vm::apple::native::tests::unique_process_id_is_readable_for_another_users_process
+          - canaveral_vm::apple::native::tests::exited_helpers_are_gone
+  - capabilities:
+      - feature:vm-apple-per-generation-stop-proof
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_stale_helper_cannot_replace_a_later_generations_proof
+          - CanaveralVMHelperTests::ProtocolTests.testHelperIsBoundToItsLaunchGeneration
+  - capabilities:
+      - feature:vm-apple-legacy-stop-proof-upgrade-preflight
+    checks:
+      - job: core/apple-helper
+        tests: [apple_native::native_legacy_stop_proof_is_reported_until_a_reboot]
+  - capabilities:
+      - feature:vm-apple-upgrade-preflight-reports-unreadable-evidence
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_upgrade_preflight_reports_every_instance
+          - apple_native::native_unreadable_boot_id_refuses_recovery
+  - capabilities:
+      - feature:vm-apple-earlier-boot-recovery-admits-relaunch
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_reboot_recovery_admission_matches_observation
+          - apple_native::native_unreadable_boot_id_refuses_recovery
 
 unhosted:
   - capability: vm-native-kvm-boot
