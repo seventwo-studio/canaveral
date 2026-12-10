@@ -576,6 +576,28 @@ mod linux {
         }
     }
 
+    fn start_waits_for_launch_lock() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let marker = dir.join("fixture-block-base-handoff");
+        fs::write(&marker, b"").unwrap();
+        let starting = {
+            let driver = driver.clone();
+            let handle = handle.clone();
+            thread::spawn(move || driver.start(&handle))
+        };
+        // The watchdog holds the instance lock while it is blocked here.
+        eventual(|| dir.join("fixture-base-handoff").exists());
+        // Release it only once the start has timed out on that lock at least
+        // once, or has already returned.
+        eventual(|| driver.startup_lock_waits() > 0 || starting.is_finished());
+        fs::remove_file(marker).unwrap();
+        let run = starting.join().unwrap().unwrap();
+        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+        driver.force_stop(&run).unwrap();
+    }
+
     fn does_not_rehash_unchanged_base() {
         let fixture = FixtureState::new();
         let (handle, dir) = fixture.prepare("");
@@ -931,6 +953,7 @@ mod linux {
             "verified descriptor after pathname swap",
             descriptor_survives_path_swap,
         ),
+        ("start during the launch lock", start_waits_for_launch_lock),
         ("digest cache across reopen", does_not_rehash_unchanged_base),
         ("observation during hashing", observe_during_hash),
         (

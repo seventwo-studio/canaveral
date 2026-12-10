@@ -38,7 +38,8 @@ tap. Kernel and firmware inputs must remain under trusted host control.
 
 Ownership and launch intent are synced before spawning. The watchdog durably
 records the boot ID, PID namespace, PID, start ticks and a per-launch token before allowing
-the bootstrap to execute QEMU. Process signals use the verified pidfd and QMP
+the bootstrap to execute QEMU. It holds the instance lock until then, and a
+start waits for that lock within its startup window. Process signals use the verified pidfd and QMP
 peer credentials must match that process. The driver reports a mismatched PID
 namespace as unknown. Startup failure records carry a generation, a stable
 code and a short fixed detail.

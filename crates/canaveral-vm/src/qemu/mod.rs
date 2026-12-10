@@ -84,6 +84,8 @@ pub struct QemuDriver {
     software: bool,
     #[cfg(feature = "testing")]
     cut: std::sync::Arc<std::sync::Mutex<Option<crate::testing::LaunchCut>>>,
+    #[cfg(feature = "testing")]
+    startup_lock_waits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -290,6 +292,8 @@ impl QemuDriver {
             software: false,
             #[cfg(feature = "testing")]
             cut: Default::default(),
+            #[cfg(feature = "testing")]
+            startup_lock_waits: Default::default(),
         })
     }
 
@@ -302,6 +306,13 @@ impl QemuDriver {
     #[cfg(feature = "testing")]
     pub fn interrupt_next_launch(&self, cut: crate::testing::LaunchCut) {
         *self.cut.lock().unwrap() = Some(cut);
+    }
+
+    /// How often a start found the instance lock held by its own launch.
+    #[cfg(feature = "testing")]
+    pub fn startup_lock_waits(&self) -> usize {
+        self.startup_lock_waits
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn instance_directory(&self, id: Uuid) -> PathBuf {
@@ -444,7 +455,20 @@ impl QemuDriver {
         let mut deadline = BootInstant::after(START_TIMEOUT);
         let mut launched = false;
         while !deadline.expired() {
-            let (lock, dir, record) = self.lock_owned(handle)?;
+            let (lock, dir, record) = match self.lock_owned(handle) {
+                // The watchdog holds the instance lock until it has recorded
+                // the process identity and allowed QEMU to execute. That is
+                // part of this launch, so keep waiting within its window.
+                Err(DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable))
+                    if launched =>
+                {
+                    #[cfg(feature = "testing")]
+                    self.startup_lock_waits
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    continue;
+                }
+                owned => owned?,
+            };
             if let Some(run) = read_run(&dir)? {
                 validate_namespace(&run)?;
                 if launched {

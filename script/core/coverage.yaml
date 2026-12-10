@@ -850,6 +850,7 @@ coverage:
         tests:
           - linux_driver::independent deadline
           - linux_driver::held instance lock
+          - linux_driver::start during the launch lock
           - linux_driver::bounded caller stop with stalled proof
           - linux_driver::watchdog with stalled proof
           - linux_driver::stop escalation
