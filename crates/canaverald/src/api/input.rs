@@ -74,7 +74,12 @@ input!(ProjectMemberPut {
     role: ProjectRole
 });
 input!(KeyPut { name: String, actions: Vec<KeyAction>, token: String });
-input!(NodePatch { name: Option<String>, roles: Option<NodeRoles>, budgets: Option<NodeBudgets> });
+input!(NodePatch {
+    name: Option<String>,
+    roles: Option<NodeRoles>,
+    budgets: Option<NodeBudgets>,
+    tenancy: Option<NodeTenancy>
+});
 input!(NodeDefaultsPatch {
     roles: NodeRoles,
     budgets: NodeBudgets
@@ -223,7 +228,7 @@ pub(super) async fn mutation(
             let patch: NodePatch = body(request).await?;
             let node = node_actor()?;
             let new_name = patch.name.map(name).transpose()?;
-            if patch.roles.is_none() && patch.budgets.is_none() {
+            if patch.roles.is_none() && patch.budgets.is_none() && patch.tenancy.is_none() {
                 Mutation::EditNode {
                     node_id: node.node_id,
                     incarnation: node.incarnation,
@@ -235,6 +240,7 @@ pub(super) async fn mutation(
                     name: new_name,
                     roles: patch.roles,
                     budgets: patch.budgets,
+                    tenancy: patch.tenancy,
                 }
             }
         }

@@ -1141,8 +1141,6 @@ coverage:
       - command:PublishControlCa
       - command:RemoveNode
       - command:RotateNodeIdentity
-      - command:Reserve
-      - command:Release
       - query:NodeDefaults
       - query:CapacityLedger
     checks:
@@ -1234,6 +1232,89 @@ coverage:
       - job: core/foundation
         tests:
           - http::openapi_conformance
+  - capabilities:
+      - api:explainPlacement
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - canaveral_domain::apply::cluster_tests::placement_explanation_wire_golden
+  - capabilities:
+      - command:Assign
+      - command:Unassign
+      - command:SetPlacementHold
+      - query:ExplainPlacement
+      - query:PlanPlacement
+      - query:AssignmentNode
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
+          - canaveral_domain::apply::cluster_tests::assignment_lookup_and_fencing_reconcile_pruned_receipts
+          - canaveral_store::tests::plan_placement_loads_full_sqlite_snapshot
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - error:no_eligible_node
+      - error:node_affinity_mismatch
+      - error:node_excluded
+      - error:node_fenced
+      - error:node_draining
+      - feature:placement-refusal-order
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::placement_examples_reach_every_contract_refusal
+          - canaveral_domain::apply::cluster_tests::overall_refusal_prefers_the_node_that_reached_capacity
+  - capabilities:
+      - error:node_over_committed
+      - error:preemption_required
+      - feature:failover-reserve-preemption-preview
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::preemptible_capacity_is_reported_without_evicting
+          - canaveral_domain::apply::cluster_tests::failover_prefers_free_permanent_budget_and_never_uses_occupied_ephemeral_space
+          - canaveral_domain::scheduler::tests::only_preemptible_environments_occupy_the_failover_reserve
+  - capabilities:
+      - feature:failover-reserve-preemptible-only
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::scheduler::tests::only_preemptible_environments_occupy_the_failover_reserve
+          - canaveral_domain::apply::cluster_tests::only_preemptible_environments_may_occupy_the_failover_reserve
+          - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
+  - capabilities:
+      - error:failover_reserve_occupied
+      - feature:failover-reserve-cap-holds-after-every-command
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::budget_changes_cannot_push_non_preemptible_usage_into_the_reserve
+          - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - error:node_tenancy_mismatch
+      - error:platform_mismatch
+      - error:macos_guest_limit
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::dedicated_nodes_and_macos_guest_slots_constrain_placement
+  - capabilities:
+      - feature:scheduler-receipt-quota-and-pruning
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::scheduler_quota_is_separate_from_node_actions
+          - canaveral_domain::apply::cluster_tests::placement_revisions_and_scheduler_receipts_survive_interleaved_commands
+          - canaveral_domain::apply::cluster_tests::assignment_lookup_and_fencing_reconcile_pruned_receipts
+  - capabilities:
+      - feature:scheduler-store-format-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::fresh_store_reaches_the_scheduler_format_with_earlier_state
   - capabilities:
       - api:removeNode
       - api:getNodeDefaults
