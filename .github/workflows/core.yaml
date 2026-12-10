@@ -1,12 +1,22 @@
 name: Canaveral core
 on:
   workflow_call:
+    inputs:
+      jobs:
+        description: Job flags selected by change detection
+        type: string
+        default: ''
+    outputs:
+      results:
+        description: Results for all core jobs, including skipped jobs
+        value: ${{ toJSON(jobs) }}
 permissions:
   contents: read
 env:
   CARGO_BUILD_JOBS: '2'
 jobs:
   foundation:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['foundation'] == true
     name: Foundation (${{ matrix.os }})
     permissions:
       contents: read
@@ -56,6 +66,7 @@ jobs:
           echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
       - run: cargo deny --locked check advisories licenses
   linux-capabilities:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['linux-capabilities'] == true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -68,6 +79,7 @@ jobs:
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
 
   foundation-web:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['foundation-web'] == true
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -103,6 +115,7 @@ jobs:
           npm --prefix dashboard/foundation run build
           npm --prefix dashboard/foundation run size
   foundation-web-portable:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['foundation-web-portable'] == true
     name: Foundation web tests (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -139,6 +152,7 @@ jobs:
           npm --prefix dashboard/foundation run build
           npm --prefix dashboard/foundation run size
   foundation-browser:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['foundation-browser'] == true
     name: Foundation browser (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -194,7 +208,7 @@ jobs:
           CANAVERAL_SHOTS_DIR: ${{ runner.temp }}/foundation-browser
         run: npm --prefix dashboard/foundation run test:browser
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: failure() && steps.browser.outcome == 'failure'
+        if: failure()
         with:
           name: foundation-browser-failure-${{ runner.os }}
           path: ${{ runner.temp }}/foundation-browser/*/*.png

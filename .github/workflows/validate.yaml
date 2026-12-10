@@ -18,7 +18,11 @@ on:
         description: Optional digest-pinned canaverald image for read-only lease helper export
         required: false
         type: string
+  workflow_call:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, ready_for_review, converted_to_draft, edited]
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
 permissions:
@@ -26,39 +30,86 @@ permissions:
 env:
   CARGO_BUILD_JOBS: '2'
 concurrency:
-  group: validate-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: validate-${{ github.event_name == 'pull_request' && format('{0}-{1}', github.event.pull_request.number, (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && 'run' || 'unchanged') || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  detect:
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      plan: ${{ steps.scope.outputs.plan }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: github.event_name == 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base))
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: github.event_name == 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base))
+        with:
+          node-version: '24.11.0'
+      - if: github.event_name == 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base))
+        run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - id: scope
+        if: github.event_name == 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base))
+        env:
+          CI_HISTORY_TOKEN: ${{ github.token }}
+          BROWSER_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_browser_image || inputs.verify_browser_vm) }}
+          TLS_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.tls_controller_url != '' }}
+        run: node script/core/ci-plan.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true && github.event.action != 'ready_for_review'
+        with:
+          name: ci-selected-${{ github.run_attempt }}
+          path: ci-selected.json
+          retention-days: 14
+          if-no-files-found: error
+      - if: github.event_name != 'pull_request'
+        run: echo "Full validation uses the required workflow jobs directly." >> "$GITHUB_STEP_SUMMARY"
   browser-vm-image:
-    if: github.event_name == 'workflow_dispatch' && (inputs.build_browser_image || inputs.verify_browser_vm)
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || fromJSON(needs.detect.outputs.plan).validate['browser-vm-image'] == true)
     uses: ./.github/workflows/browser-image.yaml
     with:
-      verify_guest: ${{ inputs.verify_browser_vm }}
+      verify_guest: ${{ inputs.verify_browser_vm == true }}
   typescript-parallel-1:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['typescript-parallel-1'] == true)
     name: TypeScript controller, SDK and guest services (shard 1)
     uses: ./.github/workflows/coordination-shard.yaml
     with:
       group: parallel
       shard: 1/2
   typescript-parallel-2:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['typescript-parallel-2'] == true)
     name: TypeScript controller, SDK and guest services (shard 2)
     uses: ./.github/workflows/coordination-shard.yaml
     with:
       group: parallel
       shard: 2/2
   typescript-timed-1:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['typescript-timed-1'] == true)
     name: TypeScript timing-sensitive suites (shard 1)
     uses: ./.github/workflows/coordination-shard.yaml
     with:
       group: timed
       shard: 1/2
   typescript-timed-2:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['typescript-timed-2'] == true)
     name: TypeScript timing-sensitive suites (shard 2)
     uses: ./.github/workflows/coordination-shard.yaml
     with:
       group: timed
       shard: 2/2
   rust:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['rust'] == true)
     name: Rust execution (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -81,7 +132,6 @@ jobs:
             target
           key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: rustup show
-      - run: cargo fmt --all --check
       - name: Check native storage helper on ARM64 Linux
         if: runner.os == 'Linux'
         run: |
@@ -92,8 +142,13 @@ jobs:
       - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --locked
   core:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['core'] == true)
     uses: ./.github/workflows/core.yaml
+    with:
+      jobs: ${{ github.event_name == 'pull_request' && toJSON(fromJSON(needs.detect.outputs.plan).core) || '' }}
   validate:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -105,12 +160,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.11.0'
-      - run: npm --prefix coordination ci --ignore-scripts
-      - run: npm --prefix coordination run build
       - run: npm run check:no-python
       - run: npm run check:boundaries
-      - run: node --test --test-concurrency=2 coordination/native-acceptance/*.test.ts tools/linux-guest-builder/*.test.mjs
-      - run: npm run test:tools
+      # Formatting reads every workspace crate, so it runs on every event here
+      # rather than in a job selected by part of the workspace.
+      - run: cargo fmt --all --check
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
@@ -119,7 +173,8 @@ jobs:
             ~/.cargo/git
             target
           key: core-inventory-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: node --test script/core/check-coverage.test.mjs
+      - run: node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs script/core/ci-history.test.mjs script/core/ci-integration.test.mjs
+      - run: node --test script/core/check-coverage.test.mjs script/core/workflow-startup.test.mjs
       - run: npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
       - run: npm --prefix sdk/typescript run build
       - run: npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
@@ -127,6 +182,22 @@ jobs:
         run: |
           node script/core/check-coverage.mjs
           echo 'checked=true' >> "$GITHUB_OUTPUT"
+  legacy-validation:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['legacy-validation'] == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix coordination ci --ignore-scripts
+      - run: npm --prefix coordination run build
+      - run: node --test --test-concurrency=2 coordination/native-acceptance/*.test.ts tools/linux-guest-builder/*.test.mjs
+      - run: npm run test:tools
       - run: node fixtures/migration/verify_lease_guard.mjs
       - run: node --check canaveral/web/app.js
       - name: Install kubectl with checksum verification
@@ -155,6 +226,8 @@ jobs:
             kubeconform -strict -summary -kubernetes-version 1.34.0 -schema-location '.validation-schemas/{{.NormalizedKubernetesVersion}}-standalone-strict/{{.ResourceKind}}{{.KindSuffix}}.json' /tmp/rendered.yaml
           done
   dashboard:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['dashboard'] == true)
     runs-on: ubuntu-24.04
     container:
       # Keep the image version/digest aligned with dashboard/package-lock.json.
@@ -190,6 +263,8 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
   model-conformance:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['model-conformance'] == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -228,6 +303,8 @@ jobs:
       - name: Public API TypeScript controller and Rust execution fixtures
         run: node fixtures/model-execution/public-api.mjs coordination/dist/src/main.js target/debug/canaveral-model-execution "$MODEL_RUNTIME_FIXTURE" "$MODEL_BACKEND_FIXTURE"
   runner-conformance:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['runner-conformance'] == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -252,6 +329,8 @@ jobs:
       - name: TypeScript and Rust loopback TLS fixtures
         run: node crates/runner-client/tests/tls-conformance.mjs
   apple-satellite-conformance:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['apple-satellite-conformance'] == true)
     # Fixture only: fake native helper, ad-hoc signed; no VM, secrets or privileges.
     runs-on: macos-26
     timeout-minutes: 20
@@ -281,6 +360,8 @@ jobs:
           CANAVERAL_PREVIEW_FIXTURE: '1'
         run: node fixtures/apple-satellite/public-api.mjs coordination target/debug/canaveral-apple-satellite target/debug/canaveral-runner-client target/debug/examples/fixture-helper target/debug/examples/fixture-bootstrap-builder
   native-compile:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || fromJSON(needs.detect.outputs.plan).validate['native-compile'] == true)
     strategy:
       fail-fast: false
       matrix:
@@ -315,6 +396,7 @@ jobs:
           cat "$ANDROID_NDK_LATEST_HOME/source.properties"
           node script/build_android_transfer.mjs --ndk "$ANDROID_NDK_LATEST_HOME" --output-dir "$RUNNER_TEMP/android-transfer"
   remote-tls-acceptance:
+    needs: detect
     if: github.event_name == 'workflow_dispatch' && inputs.tls_controller_url != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -331,6 +413,7 @@ jobs:
           CANAVERAL_ACCEPTANCE_TOKEN: ${{ secrets.CANAVERAL_ACCEPTANCE_TOKEN }}
         run: node script/check_remote_tls.mjs --url "$CONTROLLER_URL"
   workflow-lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -339,6 +422,8 @@ jobs:
           persist-credentials: false
       - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck=""
   container-images:
+    needs: detect
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || fromJSON(needs.detect.outputs.plan).validate['container-images'] == true)
     name: Container images (release targets)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -372,34 +457,34 @@ jobs:
             docker buildx build . --target "$target" --platform linux/amd64 --progress plain --output type=cacheonly
           done
   ci-required:
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && 'ci-required' || 'ci-unchanged' }}
     if: ${{ always() }}
-    needs: ["typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2","rust","core","validate","dashboard","container-images","native-compile","workflow-lint","runner-conformance","model-conformance","apple-satellite-conformance","remote-tls-acceptance","browser-vm-image"]
+    needs: ["detect","browser-vm-image","typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2","rust","core","validate","legacy-validation","dashboard","model-conformance","runner-conformance","apple-satellite-conformance","native-compile","remote-tls-acceptance","workflow-lint","container-images"]
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
-      - name: Require every prerequisite to succeed
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Require every selected prerequisite and its completion proofs
         env:
-          EXPECTED_SHARDS: '["typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2"]'
           RESULTS: ${{ toJSON(needs) }}
-          IMAGE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_browser_image || inputs.verify_browser_vm) }}
-        run: |
-          node --input-type=module <<'JSCODE'
-          const results = JSON.parse(process.env.RESULTS);
-          console.log(JSON.stringify(results, null, 2));
-          for (const shard of JSON.parse(process.env.EXPECTED_SHARDS)) {
-            if (results[shard]?.result === 'success' && results[shard]?.outputs?.completed === 'true') continue;
-            console.error(`Coordination shard ${shard} did not complete successfully.`);
-            process.exitCode = 1;
-          }
-          if (results.validate?.outputs?.['core-coverage'] !== 'true') {
-            console.error('The core coverage check did not complete successfully.');
-            process.exitCode = 1;
-          }
-          const optionalJobs = new Set(['remote-tls-acceptance']);
-          if (process.env.IMAGE_REQUESTED !== 'true') optionalJobs.add('browser-vm-image');
-          for (const [name, job] of Object.entries(results)) {
-            if (job.result === 'success' || (optionalJobs.has(name) && job.result === 'skipped')) continue;
-            process.exitCode = 1;
-          }
-          if (!Object.keys(results).length) process.exitCode = 1;
-          JSCODE
+          DRAFT_FEEDBACK: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+          UNCHANGED_INPUT: ${{ !(github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) }}
+          BASE_CHECK: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft != true }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GATE_TOKEN: ${{ github.token }}
+          TLS_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.tls_controller_url != '' }}
+        run: node script/core/ci-gate.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        with:
+          name: ci-state-${{ github.run_attempt }}
+          path: ci-state.json
+          retention-days: 14
+          if-no-files-found: error
+      - if: cancelled()
+        run: exit 1
