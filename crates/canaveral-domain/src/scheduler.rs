@@ -297,11 +297,7 @@ pub(crate) fn allocation(
                 free_ephemeral,
                 budgets.ephemeral,
                 budgets.failover_reserve.unwrap_or_default(),
-                || {
-                    ephemeral
-                        .saturating_subtract(borrowed)
-                        .saturating_subtract(ledger.preemptible_usage())
-                },
+                || ledger.non_preemptible_usage(),
             );
             if let Some(reason) = needed.shortage(free) {
                 return Err(reason.into());

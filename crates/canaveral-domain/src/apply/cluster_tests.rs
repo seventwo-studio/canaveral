@@ -238,6 +238,7 @@ enum Step {
         bucket: Bucket,
         values: Resources,
         failover: bool,
+        preemptible: bool,
         stale: bool,
     },
     Release {
@@ -292,12 +293,14 @@ fn generate(seed: u64) -> Vec<Step> {
                     };
                     let sizes = rng.dimensions([500, 520, 525, 515]);
                     let failover = bucket == Bucket::Permanent && rng.next(2) == 0;
+                    let preemptible = bucket == Bucket::Ephemeral && rng.next(2) == 0;
                     Step::Reserve {
                         job,
                         target,
                         bucket,
                         values: amounts(sizes),
                         failover,
+                        preemptible,
                         stale,
                     }
                 }
@@ -352,6 +355,36 @@ fn expected_usage(
     totals
 }
 
+fn expected_non_preemptible(
+    reservations: &BTreeMap<Uuid, (Uuid, ReservationRequest)>,
+    node: Uuid,
+) -> [u128; 4] {
+    let mut total = [0; 4];
+    for (_, item) in reservations.values().filter(|(owner, item)| {
+        *owner == node && item.bucket == Bucket::Ephemeral && !item.preemptible
+    }) {
+        for (sum, size) in total.iter_mut().zip(dimensions(item.resources)) {
+            *sum += u128::from(size);
+        }
+    }
+    total
+}
+
+// Owner decision, 10 December 2026: non-preemptible ephemeral usage never
+// exceeds the ephemeral budget minus the failover reserve, in any dimension.
+fn breaches_reserve_cap(
+    reservations: &BTreeMap<Uuid, (Uuid, ReservationRequest)>,
+    node: Uuid,
+    budgets: NodeBudgets,
+) -> bool {
+    let ephemeral = dimensions(budgets.ephemeral);
+    let reserve = dimensions(budgets.failover_reserve.unwrap_or_default());
+    expected_non_preemptible(reservations, node)
+        .into_iter()
+        .enumerate()
+        .any(|(i, used)| used > u128::from(ephemeral[i].saturating_sub(reserve[i])))
+}
+
 fn assert_model(
     tx: &MemoryTransaction,
     model: &BTreeMap<Uuid, (Uuid, ReservationRequest)>,
@@ -374,6 +407,10 @@ fn assert_model(
     let oracle = expected_usage(model, target.node_id);
     assert_eq!(usage.map(|group| group.map(u128::from)), oracle);
     let budgets = node.cluster.budgets;
+    assert!(
+        !breaches_reserve_cap(model, target.node_id, budgets),
+        "non-preemptible usage occupies the failover reserve"
+    );
     let caps = dimensions(node.inventory.capacity());
     let over = (0..4).any(|i| {
         let [permanent, ephemeral, borrowed] = oracle.map(|totals| totals[i]);
@@ -392,7 +429,7 @@ const THIRD: NodeActor = NodeActor {
     incarnation: 1,
 };
 
-fn check_sequence(seed: u64, sequence: &[Step]) -> [bool; 5] {
+fn check_sequence(seed: u64, sequence: &[Step]) -> [bool; 6] {
     let (mut tx, operator) = fixture();
     let mut cluster = Rng(seed ^ 0x1234_5678);
     put_node(&mut tx, node(THIRD, false));
@@ -414,7 +451,7 @@ fn check_sequence(seed: u64, sequence: &[Step]) -> [bool; 5] {
         put_node(&mut tx, candidate);
     }
     let mut model = BTreeMap::new();
-    let mut witnesses = [false; 5];
+    let mut witnesses = [false; 6];
     for (step, entry) in sequence.iter().enumerate() {
         let seq = step as u64 + 1;
         let node = fixture_node(&tx, HOST);
@@ -426,6 +463,7 @@ fn check_sequence(seed: u64, sequence: &[Step]) -> [bool; 5] {
                 bucket,
                 values,
                 failover,
+                preemptible,
                 stale,
             } => (
                 Actor::Node(CONTROL),
@@ -438,7 +476,7 @@ fn check_sequence(seed: u64, sequence: &[Step]) -> [bool; 5] {
                     request: PlacementRequest {
                         organisation_id: None,
                         workload_kind: WorkloadKind::General,
-                        preemptible: false,
+                        preemptible,
                         bucket,
                         architecture: "aarch64".into(),
                         role: HostRole::Vm,
@@ -614,7 +652,15 @@ fn check_sequence(seed: u64, sequence: &[Step]) -> [bool; 5] {
         } else {
             None
         };
+        let cap_breach = matches!(&mutation, Mutation::ConfigureNode { budgets: Some(budgets), .. }
+            if breaches_reserve_cap(&model, HOST.node_id, *budgets));
         let outcome = run(&mut tx, command(actor, seq, version, mutation.clone()));
+        if outcome == Applied::Rejected(ErrorCode::FailoverReserveOccupied) {
+            assert!(cap_breach);
+            witnesses[5] = true;
+        } else if cap_breach {
+            assert!(matches!(outcome, Applied::Rejected(_)));
+        }
         match planned {
             Some(_) if stale => {
                 assert_eq!(outcome, Applied::Rejected(ErrorCode::VersionConflict))
@@ -696,7 +742,7 @@ fn generated_cluster_commands_preserve_capacity() {
     let requested = std::env::var("CANAVERAL_LEDGER_SEED")
         .ok()
         .map(|s| s.parse::<u64>().unwrap());
-    let mut observed = [false; 5];
+    let mut observed = [false; 6];
     for seed in requested.map_or_else(|| (72_001..72_193).collect::<Vec<_>>(), |seed| vec![seed]) {
         eprintln!("scheduler ledger seed {seed}");
         let mut sequence = generate(seed);
@@ -2248,24 +2294,46 @@ fn failover_prefers_free_permanent_budget_and_never_uses_occupied_ephemeral_spac
     ));
 
     host.cluster.budgets = budgets();
+    // Fill the ephemeral budget: non-preemptible work up to the cap and
+    // preemptible work in the reserve. The failover does not take that space;
+    // it reports the preemption it needs instead.
     let mut ledger = CapacityLedger::default();
-    let ephemeral = ReservationRequest {
+    let reserve = budgets().failover_reserve.unwrap();
+    let ephemeral = |workload_id, preemptible, resources| ReservationRequest {
         organisation_id: None,
         workload_kind: WorkloadKind::General,
-        preemptible: false,
-        workload_id: id(801),
+        preemptible,
+        workload_id,
         bucket: Bucket::Ephemeral,
         architecture: request.architecture.clone(),
         role: request.role,
-        resources: budgets().ephemeral,
+        resources,
         borrowed: Resources::default(),
     };
-    ledger.reserve(&host, 1, ephemeral).unwrap();
+    let capped = budgets().ephemeral.subtract(reserve).unwrap();
+    // The ledger itself refuses non-preemptible usage beyond the cap.
+    assert_eq!(
+        ledger.reserve(
+            &host,
+            1,
+            ephemeral(id(801), false, capped.add(amounts([1, 0, 0, 0]))),
+        ),
+        Err(ErrorCode::FailoverReserveOccupied)
+    );
+    ledger
+        .reserve(&host, 1, ephemeral(id(801), false, capped))
+        .unwrap();
+    ledger
+        .reserve(&host, 2, ephemeral(id(802), true, reserve))
+        .unwrap();
     assert_eq!(
         one_node(&request, &host, &ledger),
-        PlacementDecision::blocked(ErrorCode::InsufficientCpu)
+        PlacementDecision::Blocked {
+            reason: ErrorCode::PreemptionRequired,
+            preemption: Some(borrowed),
+        }
     );
-    assert_eq!(ledger.reservations.len(), 1);
+    assert_eq!(ledger.reservations.len(), 2);
     let regular = PlacementRequest {
         failover: false,
         ..request
@@ -2281,7 +2349,7 @@ fn failover_prefers_free_permanent_budget_and_never_uses_occupied_ephemeral_spac
         one_node(&placement_request(), &host, &ledger),
         PlacementDecision::blocked(ErrorCode::NodeOverCommitted)
     );
-    assert_eq!(ledger.reservations.len(), 1);
+    assert_eq!(ledger.reservations.len(), 2);
     host.inventory = inventory([2, 100, 1_600, 1_700], AT);
     let headroom = PlacementRequest {
         resources: amounts([1, 41, 3, 4]),
@@ -2687,14 +2755,7 @@ fn oracle_general(
         return Err(ErrorCode::InvalidRequest);
     }
     let [p, e, r] = expected_usage(model, node.id);
-    let mut non_preemptible = [0u128; 4];
-    for (_, item) in model.values().filter(|(owner, item)| {
-        *owner == node.id && item.bucket == Bucket::Ephemeral && !item.preemptible
-    }) {
-        for (total, size) in non_preemptible.iter_mut().zip(dimensions(item.resources)) {
-            *total += u128::from(size);
-        }
-    }
+    let non_preemptible = expected_non_preemptible(model, node.id);
     let b = node.cluster.budgets;
     let [bp, be, br, head, cap, ask] = [
         b.permanent,
@@ -2711,8 +2772,9 @@ fn oracle_general(
         ErrorCode::InsufficientDisk,
         ErrorCode::InsufficientGpuMemory,
     ];
-    if (0..4)
-        .any(|i| p[i] > bp[i] || e[i] > be[i] || r[i] > br[i] || p[i] + e[i] + head[i] > cap[i])
+    if breaches_reserve_cap(model, node.id, b)
+        || (0..4)
+            .any(|i| p[i] > bp[i] || e[i] > be[i] || r[i] > br[i] || p[i] + e[i] + head[i] > cap[i])
     {
         return Err(ErrorCode::NodeOverCommitted);
     }
@@ -2722,6 +2784,21 @@ fn oracle_general(
     });
     if (0..4).any(|i| r[i] + loan[i] > br[i]) {
         return Err(ErrorCode::InsufficientFailoverReserve);
+    }
+    if request.bucket == Bucket::Permanent && request.failover {
+        // A failover that fits once preemptible environments are evicted
+        // reports the shortfall instead of a dimension refusal.
+        let shortfall: [u128; 4] = std::array::from_fn(|i| {
+            (e[i] + loan[i])
+                .saturating_sub(be[i])
+                .max((p[i] + e[i] + ask[i] + head[i]).saturating_sub(cap[i]))
+        });
+        let preemptible: [u128; 4] = std::array::from_fn(|i| e[i] - r[i] - non_preemptible[i]);
+        if shortfall.iter().any(|&short| short > 0)
+            && (0..4).all(|i| shortfall[i] <= preemptible[i])
+        {
+            return Err(ErrorCode::PreemptionRequired);
+        }
     }
     for i in 0..4 {
         let permanent = if request.bucket == Bucket::Permanent {
@@ -2946,6 +3023,149 @@ fn only_preemptible_environments_may_occupy_the_failover_reserve() {
     assert_eq!(
         ledger.reservations[&id(833)].borrowed,
         amounts([100, 0, 0, 0])
+    );
+}
+
+#[test]
+fn budget_changes_cannot_push_non_preemptible_usage_into_the_reserve() {
+    // Ephemeral budget 450 CPU, 350 non-preemptible CPU in use, reserve 100.
+    // Raising the reserve to 200 would leave a failover that borrows 200 with
+    // only 100 free and nothing to preempt, so the change is refused.
+    let (mut tx, operator) = fixture();
+    let control = Actor::Node(CONTROL);
+    let seq = std::cell::Cell::new(0);
+    let next = || {
+        seq.set(seq.get() + 1);
+        seq.get()
+    };
+    let assign = |tx: &mut MemoryTransaction, workload_id, request| {
+        let expected_revision = mutation::node_ledger(tx, HOST.node_id).unwrap().revision;
+        run(
+            tx,
+            command(
+                control,
+                next(),
+                None,
+                Mutation::Assign {
+                    node: HOST,
+                    expected_revision,
+                    workload_id,
+                    request,
+                },
+            ),
+        )
+    };
+    let configure = |tx: &mut MemoryTransaction, budgets| {
+        let version = fixture_node(tx, HOST).version;
+        run(
+            tx,
+            command(
+                operator,
+                next(),
+                Some(version),
+                Mutation::ConfigureNode {
+                    node: HOST,
+                    name: None,
+                    roles: None,
+                    budgets: Some(budgets),
+                    tenancy: None,
+                },
+            ),
+        )
+    };
+    let ephemeral = |values, preemptible| PlacementRequest {
+        bucket: Bucket::Ephemeral,
+        resources: amounts(values),
+        preemptible,
+        ..placement_request()
+    };
+    // 350 CPU and 370 memory fill both caps (450 - 100 and 480 - 110).
+    assert!(matches!(
+        assign(&mut tx, id(840), ephemeral([350, 370, 0, 0], false)),
+        Applied::Resource(_)
+    ));
+    let before = (
+        fixture_node(&tx, HOST),
+        mutation::node_ledger(&tx, HOST.node_id).unwrap(),
+    );
+    let with = |ephemeral: [u64; 4], reserve: [u64; 4]| NodeBudgets {
+        ephemeral: amounts(ephemeral),
+        failover_reserve: Some(amounts(reserve)),
+        ..budgets()
+    };
+    for refused in [
+        // The finding's example: the reserve grows from 100 to 200 CPU.
+        with([450, 480, 560, 610], [200, 110, 120, 130]),
+        // The ephemeral budget shrinks under the same reserve.
+        with([400, 480, 560, 610], [100, 110, 120, 130]),
+        // Every tracked dimension is checked, not only CPU.
+        with([450, 480, 560, 610], [100, 111, 120, 130]),
+        with([450, 479, 560, 610], [100, 110, 120, 130]),
+    ] {
+        let bounds = tx.change_bounds().unwrap();
+        assert_eq!(
+            configure(&mut tx, refused),
+            Applied::Rejected(ErrorCode::FailoverReserveOccupied)
+        );
+        assert_eq!(fixture_node(&tx, HOST), before.0);
+        assert_eq!(mutation::node_ledger(&tx, HOST.node_id).unwrap(), before.1);
+        assert_eq!(tx.change_bounds().unwrap(), bounds);
+    }
+
+    // Preemptible usage does not count: it can be preempted for a failover.
+    assert!(matches!(
+        assign(&mut tx, id(841), ephemeral([100, 0, 0, 0], true)),
+        Applied::Resource(_)
+    ));
+    // Growing the budget with the reserve keeps the cap at 350 and is allowed.
+    let grown = with([550, 480, 560, 610], [200, 110, 120, 130]);
+    assert!(matches!(configure(&mut tx, grown), Applied::Resource(_)));
+    let host = fixture_node(&tx, HOST);
+    assert_eq!(host.cluster.budgets, grown);
+    assert!(!host.cluster.over_committed);
+    let ledger = mutation::node_ledger(&tx, HOST.node_id).unwrap();
+    assert_eq!(ledger.check_reserve_cap(grown), Ok(()));
+
+    // A failover that borrows the whole new reserve of 200 needs only to
+    // preempt the preemptible environment, then fits.
+    let failover = PlacementRequest {
+        failover: true,
+        resources: amounts([450, 0, 0, 0]),
+        ..placement_request()
+    };
+    assert_eq!(
+        one_node(&failover, &host, &ledger),
+        PlacementDecision::Blocked {
+            reason: ErrorCode::PreemptionRequired,
+            preemption: Some(amounts([100, 0, 0, 0])),
+        }
+    );
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                control,
+                next(),
+                None,
+                Mutation::Unassign {
+                    node: HOST,
+                    expected_revision: ledger.revision,
+                    workload_id: id(841),
+                },
+            ),
+        ),
+        Applied::Resource(_)
+    ));
+    assert!(matches!(
+        assign(&mut tx, id(842), failover),
+        Applied::Resource(_)
+    ));
+    assert_eq!(
+        mutation::node_ledger(&tx, HOST.node_id)
+            .unwrap()
+            .reservations[&id(842)]
+            .borrowed,
+        amounts([200, 0, 0, 0])
     );
 }
 

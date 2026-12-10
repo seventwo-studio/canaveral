@@ -85,7 +85,7 @@ management, node records and placement previews.
 | Budgets | Permanent, ephemeral and headroom together must fit reported capacity. A 422 problem points to the budget and carries a dimension-specific code. An explicit failover reserve must fit within ephemeral budget. |
 | Admission | A cluster-wide assignment can hold a reservation on one node at a time. Dropping a host role with live reservations is refused. A reservation requires an active node, matching architecture and the requested host role. It uses a cluster-wide assignment UUID, separate from a tenant-scoped workload ID. The expected ledger revision is compared before writing. |
 | Assign | An active control node supplies the request and target revision. Only a permanent failover can charge the configured failover reserve, and only for the part that exceeds free permanent budget. The borrowed part consumes ephemeral capacity. |
-| Reduction | Lowering a budget or reporting lower physical capacity can put the ledger over commitment. Existing allocations remain. New reservations return `node_over_committed` until usage fits. |
+| Reduction | Lowering a budget or reporting lower physical capacity can put the ledger over commitment. Existing allocations remain. New reservations return `node_over_committed` until usage fits. A budget change that would push non-preemptible usage into the failover reserve is refused with `failover_reserve_occupied` instead (see failover reserve admission). |
 | Unassign | After confirmed stop or fencing, an active control node releases the allocation. Releasing an absent allocation at the current revision is a no-op. |
 
 The ledger and node summary update in the same transaction. The internal
@@ -160,6 +160,17 @@ Reason: a non-preemptible environment keeps its allocation until its
 deadline, so letting it into the reserve could block a failover until then.
 A failover can always claim the reserve, at worst after preempting
 preemptible environments (`preemption_required`).
+
+The cap is part of the ledger's commitment check, so it holds after every
+command and in every resource dimension. A node budget change that would
+leave existing non-preemptible usage above the new ephemeral budget minus the
+new reserve, for example raising the reserve or lowering the ephemeral
+budget, is refused with `failover_reserve_occupied` (409) and changes
+nothing. This is the one budget reduction that is refused rather than left
+over-committed: non-preemptible usage shrinks only as environments reach
+their deadlines, so an over-committed reserve would block failovers until
+then. Reported capacity, defaults, removal, holds and releases do not change
+the budgets or add usage, so they cannot break the cap.
 
 ### Open placement decisions
 

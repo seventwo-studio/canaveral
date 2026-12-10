@@ -687,6 +687,7 @@ errors! {
     PreemptionRequired => ("preemption_required", 409, "Placement requires preempting ephemeral reservations"),
     NodeDraining => ("node_draining", 409, "Node is draining"),
     InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
+    FailoverReserveOccupied => ("failover_reserve_occupied", 409, "Non-preemptible usage would occupy the failover reserve"),
     BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
     BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),
     BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),

@@ -427,6 +427,7 @@ pub(super) fn prepare(
             }
             if let Some(budgets) = budgets {
                 budgets.validate(value.inventory.capacity())?;
+                ledger.check_reserve_cap(*budgets)?;
                 value.cluster.budgets = *budgets;
             }
             ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;

@@ -1260,6 +1260,15 @@ coverage:
           - canaveral_domain::apply::cluster_tests::only_preemptible_environments_may_occupy_the_failover_reserve
           - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
   - capabilities:
+      - error:failover_reserve_occupied
+      - feature:failover-reserve-cap-holds-after-every-command
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::budget_changes_cannot_push_non_preemptible_usage_into_the_reserve
+          - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
+          - command_roundtrip::command_roundtrip
+  - capabilities:
       - error:node_tenancy_mismatch
       - error:platform_mismatch
       - error:macos_guest_limit
