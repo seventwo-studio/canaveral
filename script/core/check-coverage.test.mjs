@@ -4,7 +4,17 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory, selectRustTests } from './check-coverage.mjs';
+
+test('privileged inventory selects only its explicitly launched ignored cases', () => {
+  const all = ['portable', 'preflight', 'wire', 'unrelated'];
+  const ignored = ['preflight', 'wire', 'unrelated'];
+  assert.deepEqual(selectRustTests(all, ignored, ['preflight', 'wire']), {
+    names: ['preflight', 'wire'], skipped: [],
+  });
+  assert.throws(() => selectRustTests(all, ignored, ['missing']), /Missing explicit ignored test/);
+  assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
+});
 
 function fixture() {
   const command = 'cargo test --locked';
