@@ -4036,6 +4036,25 @@ coverage:
           - canaverald::capability_host::network::tests::close_invalidates_ticket_before_stream_retirement
           - http::capability_routes::network_websockets_route_duplex_and_isolate_tickets
   - capabilities:
+      - feature:network-unread-close-discards-without-abort
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lane_tests::closed_network_stream_with_unread_bytes_retires_without_abort
+      - job: core/capability-agent
+        tests:
+          - node_driver::closed_stream_with_unread_bytes_is_not_admitted
+      - job: core/capability-windows
+        tests:
+          - node_driver::closed_stream_with_unread_bytes_is_not_admitted
+  - capabilities:
+      - feature:capability-terminal-reconnect-local-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lane_tests::terminal_reconnect_validation_error_answers_only_that_call
+          - canaverald::capability_host::lane_tests::terminal_reconnect_without_stream_capacity_is_busy_for_that_call
+  - capabilities:
       - feature:network-write-drain
     checks:
       - job: core/foundation

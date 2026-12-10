@@ -209,6 +209,14 @@ impl Session {
         self.streams.contains_key(&id)
     }
 
+    /// Whether `id` is still admitted on the wire, so this end may abort it.
+    /// A stream that has closed but whose unread bytes this end still holds
+    /// is bookkeeping only: the holder discards those bytes by consuming
+    /// them and must not abort it.
+    pub fn stream_admitted(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(Flow::admitted)
+    }
+
     pub fn pending_capacity(&self) -> usize {
         MAX_PENDING - self.requests.len()
     }

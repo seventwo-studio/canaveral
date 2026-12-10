@@ -730,6 +730,15 @@ new incarnation returns `capability_unavailable` until the daemon uses
 that incarnation. Capped requests receive `capability_busy` and
 `Retry-After`.
 
+A frame the session refuses locally, before it is written, fails only the
+call that needs it when the refusal is about that call: an oversized frame
+returns `payload_too_large`, and a terminal reconnect returns
+`capability_busy` when every stream admission is held or `invalid_request`
+for a handle the session rejects. The channel and its other streams
+continue. A Network stream that has closed on the wire while the host
+still holds unread bytes is no longer admitted: closing or dropping it
+discards those bytes and sends no abort.
+
 | Host bound | Default |
 | --- | --- |
 | Agent sessions and capability WebSockets per daemon | 32 each |

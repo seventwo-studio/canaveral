@@ -1162,11 +1162,41 @@ async fn run(
                     _ => return ErrorCode::CapabilityChannelLost,
                 }
             }
-            Ok(Some(DriverEvent::Refused(wire::Fault::FrameSize))) => {
-                let _ = owner.send(Err(ErrorCode::PayloadTooLarge));
+            Ok(Some(DriverEvent::Refused(fault))) => {
+                match refused_call(fault, reconnect.then_some(&request), &driver) {
+                    Some(error) => {
+                        let _ = owner.send(Err(error));
+                    }
+                    None => return ErrorCode::CapabilityChannelLost,
+                }
             }
             _ => return ErrorCode::CapabilityChannelLost,
         }
+    }
+}
+
+/// The driver refuses a frame before writing it, leaving the session as it
+/// was. Answer the call when the refusal is about this call alone: its size,
+/// the stream admission a terminal reconnect needs, or its terminal handle.
+/// Any other refusal still ends the channel.
+fn refused_call<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    fault: wire::Fault,
+    reconnect: Option<&Request>,
+    driver: &NodeDriver<R, W>,
+) -> Option<ErrorCode> {
+    match (fault, reconnect) {
+        (wire::Fault::FrameSize, _) => Some(ErrorCode::PayloadTooLarge),
+        (wire::Fault::Limit, Some(_)) if !driver.can_reserve_stream() => {
+            Some(ErrorCode::CapabilityBusy)
+        }
+        (wire::Fault::Unexpected, Some(request))
+            if request
+                .args::<contract::TerminalRead>()
+                .is_ok_and(|terminal| terminal.session == 0) =>
+        {
+            Some(ErrorCode::InvalidRequest)
+        }
+        _ => None,
     }
 }
 
@@ -1255,6 +1285,10 @@ pub(crate) fn contract_error(error: contract::Error) -> ErrorCode {
 #[cfg(test)]
 #[path = "capability_host/heartbeat_tests.rs"]
 mod heartbeat_tests;
+
+#[cfg(test)]
+#[path = "capability_host/lane_tests.rs"]
+mod lane_tests;
 
 #[cfg(test)]
 mod tests {

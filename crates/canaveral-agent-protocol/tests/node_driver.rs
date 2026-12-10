@@ -361,6 +361,53 @@ async fn network_has_independent_directions_and_half_closes() {
     assert!(!driver.has_stream(1));
 }
 
+/// A network stream closed in both directions on the wire while the node
+/// still holds unread bytes is kept only for that accounting. It is no
+/// longer admitted, so it cannot be aborted; consuming the bytes retires it.
+#[tokio::test]
+async fn closed_stream_with_unread_bytes_is_not_admitted() {
+    let (mut driver, mut peer) = connect(Deadlines::default()).await;
+    open_tunnel(&mut driver, &mut peer, 1).await;
+    send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
+        .await
+        .unwrap();
+    driver.next().await.unwrap();
+    driver
+        .send(Message::StreamCredit { id: 1, bytes: 4 })
+        .await
+        .unwrap();
+    assert!(driver.stream_admitted(1));
+    let data = Message::StreamData {
+        id: 1,
+        offset: 0,
+        data: Bytes::new(b"abcd".to_vec()).unwrap(),
+    };
+    send(&mut peer, &data, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), data);
+    let end = Message::StreamEnd { id: 1 };
+    send(&mut peer, &end, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), end);
+    driver.send(Message::StreamEnd { id: 1 }).await.unwrap();
+    let drained = Message::StreamWriteDrained { id: 1 };
+    send(&mut peer, &drained, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), drained);
+
+    assert!(driver.has_stream(1));
+    assert!(!driver.stream_admitted(1));
+    // The session refuses the abort locally, before any byte is written.
+    assert_eq!(
+        driver
+            .send(Message::StreamAbort {
+                id: 1,
+                error: Error::Cancelled,
+            })
+            .await,
+        Err(Fault::Unexpected)
+    );
+    driver.consumed(1, Side::Agent, 4).unwrap();
+    assert!(!driver.has_stream(1));
+}
+
 #[test]
 fn handshake_offers_and_accepts_only_implemented_contract_versions() {
     let newer = Message::Hello {

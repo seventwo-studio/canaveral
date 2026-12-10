@@ -8,9 +8,9 @@ use tokio::io::DuplexStream;
 use tokio::sync::Notify;
 use tokio::time::advance;
 
-struct Fixture {
-    caller: CapabilityCaller,
-    logical: AtomicU64,
+pub(super) struct Fixture {
+    pub(super) caller: CapabilityCaller,
+    pub(super) logical: AtomicU64,
     incarnation: AtomicU64,
     expired: std::sync::atomic::AtomicBool,
     gate: AtomicU64,
@@ -19,7 +19,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         let kind = CredentialKind::LeaseKey;
         Arc::new(Self {
             caller: CapabilityCaller {
@@ -110,17 +110,46 @@ type Worker = (
 );
 
 async fn worker(store: Arc<Fixture>) -> Worker {
+    let started = start_session(
+        store,
+        Advertisement {
+            version: contract::VERSION,
+            operations: vec![contract::Operation::FilesStat],
+            limits: contract::Limits::default(),
+        },
+    )
+    .await;
+    (
+        started.calls,
+        started.peer,
+        started.task,
+        started.clock,
+        started.progress,
+    )
+}
+
+/// A guest session driven by `run`, with the agent's end of the wire.
+pub(super) struct Started {
+    pub(super) calls: mpsc::Sender<Pending>,
+    pub(super) peer: DuplexStream,
+    pub(super) task: tokio::task::JoinHandle<ErrorCode>,
+    pub(super) clock: Arc<ClockProgress>,
+    pub(super) progress: Arc<Notify>,
+    pub(super) network: network::Outbound,
+}
+
+pub(super) async fn start_session(store: Arc<Fixture>, advertisement: Advertisement) -> Started {
     let (a, mut peer) = tokio::io::duplex(8192);
     let (send, receive) = mpsc::channel(8);
     let (status, mut state) = watch::channel(SessionState::Connecting);
     let clock = Arc::new(ClockProgress::default());
     let _ = clock.sample(&*store).await;
     let progress = Arc::new(Notify::new());
+    let (network, opens, lane) = network::channels();
     let task = tokio::spawn({
         let clock = clock.clone();
         let progress = progress.clone();
         async move {
-            let (_network, opens, lane) = network::channels();
             run(
                 &LeaseAuthority {
                     store: &*store,
@@ -151,11 +180,7 @@ async fn worker(store: Arc<Fixture>) -> Worker {
         &Message::Ready {
             version: wire::VERSION,
             binding,
-            advertisement: Advertisement {
-                version: contract::VERSION,
-                operations: vec![contract::Operation::FilesStat],
-                limits: contract::Limits::default(),
-            },
+            advertisement,
         },
         wire::IO_TIMEOUT,
     )
@@ -165,7 +190,14 @@ async fn worker(store: Arc<Fixture>) -> Worker {
         .wait_for(|s| matches!(s, SessionState::Open(_)))
         .await
         .unwrap();
-    (send, peer, task, clock, progress)
+    Started {
+        calls: send,
+        peer,
+        task,
+        clock,
+        progress,
+        network,
+    }
 }
 
 async fn pong(peer: &mut DuplexStream) {

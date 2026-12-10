@@ -20,7 +20,7 @@ use uuid::Uuid;
 const STREAM_WINDOW: u32 = CHUNK_BYTES as u32;
 const COMMAND_DEPTH: usize = 8;
 const OPEN_DEPTH: usize = 4;
-const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
+pub(super) const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(tag = "operation", deny_unknown_fields)]
@@ -763,7 +763,7 @@ impl Lane {
             listener.ticket = None;
             listener.waiting_for_close = true;
         }
-        if driver.has_stream(id) {
+        if driver.stream_admitted(id) {
             driver
                 .send(Message::StreamAbort {
                     id,
@@ -781,7 +781,10 @@ impl Lane {
         id: u64,
         code: ErrorCode,
     ) -> wire::Result<()> {
-        if driver.has_stream(id) {
+        // A stream that already closed on the wire may still hold unread
+        // bytes. Retiring discards them; an abort there is a protocol error
+        // that would end the whole lease channel.
+        if driver.stream_admitted(id) {
             driver
                 .send(Message::StreamAbort {
                     id,
