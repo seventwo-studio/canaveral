@@ -3343,6 +3343,7 @@ coverage:
           - canaveral_install::tests::purge_requires_confirmation
           - canaveral_install::tests::dedicated_group_is_retained_with_state_and_purged_after_account
           - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+          - canaveral_install::tests::keep_state_uninstall_refuses_after_upgrade_definition_is_published
       - job: core/installer
         tests:
           - installer::installer_commands_use_the_real_daemon_in_a_fake_root
@@ -3361,6 +3362,7 @@ coverage:
         tests:
           - canaveral_install::tests::fresh_install
           - canaveral_install::tests::service_definitions_lint_when_available
+          - canaveral_install::tests::systemd_allows_global_drop_ins_and_refuses_unit_drop_ins
       - job: core/installer
         tests:
           - installer::installer_commands_use_the_real_daemon_in_a_fake_root
@@ -3406,7 +3408,9 @@ coverage:
       - job: core/installer
         tests:
           - canaveral_install::host::native::tests::native_copy_tree_preserves_modes_and_copies_links_as_links
+          - canaveral_install::host::native::tests::native_copy_tree_refuses_hardlinks_to_foreign_files
           - canaveral_install::tests::rollback_restores_state_saved_before_a_migrating_upgrade
+          - canaveral_install::tests::keep_state_uninstall_refuses_after_upgrade_definition_is_published
           - canaveral_install::tests::interrupted_rollback_keeps_writes_made_after_the_restore
           - canaveral_install::tests::interrupted_migrating_upgrade_converges_and_rolls_back_with_its_state
   - capabilities:

@@ -480,16 +480,12 @@ impl<'a, H: Host> Installer<'a, H> {
             }
             Some(Operation::Install {
                 target,
-                phase,
                 state_backup,
+                ..
             }) => {
-                // State may already be migrated. Only a completed rollback or
-                // upgrade knows which release can open it, so keep the backup
-                // and its journal until a rerun of install decides.
-                if removal == Removal::KeepState
-                    && state_backup == StateBackup::Saved
-                    && !matches!(phase, Phase::Prepare)
-                {
+                // Publishing the definition permits boot and migration even
+                // while the journal is still in Prepare.
+                if removal == Removal::KeepState && state_backup == StateBackup::Saved {
                     return Err(Error::Invalid(
                         "rerun install to finish or roll back the interrupted state-format upgrade before uninstalling",
                     ));
@@ -585,7 +581,7 @@ impl<'a, H: Host> Installer<'a, H> {
             if state_backup == StateBackup::Required {
                 // The service is stopped, so the copy is quiescent. A partial
                 // copy from an interrupted attempt is discarded first.
-                self.save_state()?;
+                self.save_state(manifest.account.uid)?;
                 state_backup = StateBackup::Saved;
                 self.set_phase(manifest, &target, Phase::Prepare, state_backup)?;
             }
@@ -637,7 +633,7 @@ impl<'a, H: Host> Installer<'a, H> {
             // The previous definition may return only with state it can open.
             self.suspend_boot()?;
             if state_backup == StateBackup::Saved {
-                self.restore_state()?;
+                self.restore_state(manifest.account.uid)?;
                 state_backup = StateBackup::Restored;
                 self.set_phase(manifest, &target, Phase::Restore, state_backup)?;
             }
@@ -682,22 +678,22 @@ impl<'a, H: Host> Installer<'a, H> {
         format!("{}/state", self.backup_root())
     }
 
-    fn save_state(&self) -> Result<()> {
+    fn save_state(&self, service_uid: u32) -> Result<()> {
         let root = self.backup_root();
         self.host.remove_directory(&root, true)?;
         self.host.create_directory(&root)?;
         if self.host.entry(self.layout.state)?.is_some() {
             self.host
-                .copy_tree(self.layout.state, &self.saved_state())?;
+                .copy_tree(self.layout.state, &self.saved_state(), service_uid)?;
         }
         Ok(())
     }
 
-    fn restore_state(&self) -> Result<()> {
+    fn restore_state(&self, service_uid: u32) -> Result<()> {
         self.host.remove_directory(self.layout.state, true)?;
         if self.host.entry(&self.saved_state())?.is_some() {
             self.host
-                .copy_tree(&self.saved_state(), self.layout.state)?;
+                .copy_tree(&self.saved_state(), self.layout.state, service_uid)?;
         }
         Ok(())
     }

@@ -357,9 +357,8 @@ fn remove_contents(directory: &OwnedFd, mount: Mount, depth: usize) -> Result<()
                     }
                 }
                 Node::Other => match sys::unlinkat(directory, &name, AtFlags::empty()) {
-                    // Replaced by a directory since it was opened (EPERM on
-                    // macOS): the next pass sees it.
-                    Ok(()) | Err(Errno::NOENT | Errno::ISDIR | Errno::PERM) => {}
+                    // Retry known races. EPERM can mean the entry is immutable.
+                    Ok(()) | Err(Errno::NOENT | Errno::ISDIR) => {}
                     Err(error) => return Err(errno(error)),
                 },
                 Node::Missing => {}
@@ -389,6 +388,7 @@ fn copy_directory(
     parent: &OwnedFd,
     name: &CStr,
     mount: Mount,
+    service_uid: u32,
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
@@ -399,8 +399,10 @@ fn copy_directory(
     let target = open_dir_at(parent, name).map_err(errno)?;
     for entry in names(source)? {
         match open_child(source, &entry, mount)? {
-            Node::Directory(child) => copy_directory(&child, &target, &entry, mount, depth + 1)?,
-            Node::Other => copy_entry(source, &target, &entry)?,
+            Node::Directory(child) => {
+                copy_directory(&child, &target, &entry, mount, service_uid, depth + 1)?;
+            }
+            Node::Other => copy_entry(source, &target, &entry, service_uid)?,
             Node::Missing => {}
         }
     }
@@ -408,7 +410,7 @@ fn copy_directory(
     sys::fsync(&target).map_err(errno)
 }
 
-fn copy_entry(source: &OwnedFd, target: &OwnedFd, name: &CStr) -> Result<()> {
+fn copy_entry(source: &OwnedFd, target: &OwnedFd, name: &CStr, service_uid: u32) -> Result<()> {
     let stat = match sys::statat(source, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
         Err(Errno::NOENT) => return Ok(()),
@@ -418,7 +420,9 @@ fn copy_entry(source: &OwnedFd, target: &OwnedFd, name: &CStr) -> Result<()> {
         FileType::RegularFile => {
             let input = sys::openat(source, name, open_flags(), Mode::empty()).map_err(errno)?;
             let stat = sys::fstat(&input).map_err(errno)?;
-            if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile {
+            if FileType::from_raw_mode(stat.st_mode as _) != FileType::RegularFile
+                || (stat.st_nlink > 1 && stat.st_uid != service_uid)
+            {
                 return Err(Error::Foreign(name.to_string_lossy().into_owned()));
             }
             let output = sys::openat(
@@ -689,7 +693,7 @@ impl Host for NativeHost {
         }
     }
 
-    fn copy_tree(&self, source: &str, destination: &str) -> Result<()> {
+    fn copy_tree(&self, source: &str, destination: &str, service_uid: u32) -> Result<()> {
         let (from, leaf) = self.required_parent(source)?;
         let name = CString::new(leaf).map_err(|_| Error::Foreign(source.into()))?;
         let Node::Directory(tree) = open_child(&from, &name, mount_of(&from)?)? else {
@@ -697,7 +701,7 @@ impl Host for NativeHost {
         };
         let (to, leaf) = self.required_parent(destination)?;
         let name = CString::new(leaf).map_err(|_| Error::Foreign(destination.into()))?;
-        copy_directory(&tree, &to, &name, mount_of(&tree)?, 0)?;
+        copy_directory(&tree, &to, &name, mount_of(&tree)?, service_uid, 0)?;
         sys::fsync(&to).map_err(errno)
     }
 
@@ -1068,8 +1072,8 @@ mod tests {
             host.remove_file("/alias/target"),
             host.remove_directory("/alias/target", false),
             host.remove_directory("/alias", true),
-            host.copy_tree("/alias", "/copy"),
-            host.copy_tree("/managed", "/alias/copy"),
+            host.copy_tree("/alias", "/copy", host.owner.0),
+            host.copy_tree("/managed", "/alias/copy", host.owner.0),
             host.children("/alias").map(drop),
         ] {
             assert!(matches!(result, Err(Error::Foreign(_))), "{result:?}");
@@ -1190,6 +1194,29 @@ mod tests {
         assert!(host.entry("/managed").unwrap().is_none());
         assert_eq!(host.read("/outside/target", 16).unwrap(), b"preserve");
 
+        #[cfg(target_os = "macos")]
+        {
+            host.create_directory("/immutable").unwrap();
+            host.atomic_write("/immutable/file", b"fixture", 0o600)
+                .unwrap();
+            let file = host.path("/immutable/file");
+            let set_flag = |flag| {
+                assert!(Command::new("/usr/bin/chflags")
+                    .arg(flag)
+                    .arg(&file)
+                    .status()
+                    .unwrap()
+                    .success());
+            };
+            set_flag("uchg");
+            let result = host.remove_directory("/immutable", true);
+            set_flag("nouchg");
+            assert!(
+                matches!(result, Err(Error::Io(error)) if error.raw_os_error() == Some(Errno::PERM.raw_os_error()))
+            );
+            host.remove_directory("/immutable", true).unwrap();
+        }
+
         // The walk opens each child from its parent's descriptor and refuses
         // one on another mount before reading anything below it.
         let root = sys::open("/", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
@@ -1241,7 +1268,8 @@ mod tests {
             .unwrap();
         mode(&host, "/state/store", 0o750);
         let socket = std::os::unix::net::UnixListener::bind(host.path("/state/socket")).unwrap();
-        host.copy_tree("/state", "/backup/state").unwrap();
+        host.copy_tree("/state", "/backup/state", host.owner.0)
+            .unwrap();
         drop(socket);
         for (path, bytes) in [("store/rows", &b"rows"[..]), ("token", b"token")] {
             let copy = format!("/backup/state/{path}");
@@ -1262,7 +1290,26 @@ mod tests {
             host.path("/outside")
         );
         assert!(host.entry("/backup/state/socket").unwrap().is_none());
-        assert!(host.copy_tree("/state", "/backup/state").is_err());
+        assert!(host
+            .copy_tree("/state", "/backup/state", host.owner.0)
+            .is_err());
+    }
+
+    #[test]
+    fn native_copy_tree_refuses_hardlinks_to_foreign_files() {
+        let (_temp, host) = fixture();
+        host.create_directory("/state").unwrap();
+        host.atomic_write("/outside", b"outside", 0o600).unwrap();
+        fs::hard_link(host.path("/outside"), host.path("/state/link")).unwrap();
+        let other_uid = host.owner.0.wrapping_add(1);
+        assert!(matches!(
+            host.copy_tree("/state", "/refused", other_uid),
+            Err(Error::Foreign(_))
+        ));
+        assert!(host.entry("/refused/link").unwrap().is_none());
+        assert_eq!(host.read("/outside", 16).unwrap(), b"outside");
+        host.copy_tree("/state", "/copied", host.owner.0).unwrap();
+        assert_eq!(host.read("/copied/link", 16).unwrap(), b"outside");
     }
 
     #[test]

@@ -58,6 +58,7 @@ struct FakeState {
     loaded: bool,
     running: bool,
     foreign_service: bool,
+    systemd_drop_ins: String,
     image: Vec<u8>,
     fail_health: Vec<u8>,
     fail_after: Option<usize>,
@@ -386,7 +387,8 @@ impl Host for Fake {
 
     // Each copied entry is a separate effect, so a crash can stop the copy
     // after any of them.
-    fn copy_tree(&self, source: &str, destination: &str) -> Result<()> {
+    fn copy_tree(&self, source: &str, destination: &str, service_uid: u32) -> Result<()> {
+        assert_eq!(service_uid, self.uid());
         assert!(self.entry(destination)?.is_none());
         let prefix = format!("{source}/");
         let entries: Vec<(String, Entry)> = self
@@ -658,20 +660,23 @@ impl Host for Fake {
                 "/usr/bin/systemctl",
                 ["show", "--all", "--property=LoadState,FragmentPath,DropInPaths,ActiveState,MainPID", UNIT],
             ) => {
-                return Ok(if state.foreign_service {
-                    output(0, "LoadState=loaded\nFragmentPath=/run/systemd/system/canaveral-core.service\nDropInPaths=\nActiveState=active\nMainPID=1\n")
+                let (status, body) = if state.foreign_service {
+                    (0, "LoadState=loaded\nFragmentPath=/run/systemd/system/canaveral-core.service\nDropInPaths=\nActiveState=active\nMainPID=1\n".into())
                 } else if state.running {
-                    output(0, include_str!("../fixtures/systemctl-show.txt"))
+                    (0, include_str!("../fixtures/systemctl-show.txt").into())
                 } else if state.loaded {
-                    let (active, pid) = if state.running {
-                        ("active", 100)
-                    } else {
-                        ("inactive", 0)
-                    };
-                    output(0, format!("LoadState=loaded\nFragmentPath={}\nDropInPaths=\nActiveState={active}\nMainPID={pid}\n", self.layout.definition))
+                    (0, format!("LoadState=loaded\nFragmentPath={}\nDropInPaths=\nActiveState=inactive\nMainPID=0\n", self.layout.definition))
                 } else {
-                    output(1, "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nMainPID=0\n")
-                });
+                    (1, "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nMainPID=0\n".into())
+                };
+                let body: String = body;
+                return Ok(output(
+                    status,
+                    body.replace(
+                        "DropInPaths=\n",
+                        &format!("DropInPaths={}\n", state.systemd_drop_ins),
+                    ),
+                ));
             }
             ("/usr/bin/systemctl", ["daemon-reload"]) => {
                 state.loaded = state.entries.contains_key(self.layout.definition)
@@ -1405,6 +1410,27 @@ fn foreign_account_and_systemd_drop_in_refusal() {
 }
 
 #[test]
+fn systemd_allows_global_drop_ins_and_refuses_unit_drop_ins() {
+    let host = Fake::new(Platform::Linux);
+    let global = "/usr/lib/systemd/system/service.d/10-timeout-abort.conf";
+    host.state.borrow_mut().systemd_drop_ins = global.into();
+    assert_eq!(
+        host.installer().install("1.0.0").unwrap().change,
+        InstallChange::Installed
+    );
+    let mutations = host.state.borrow().mutations;
+    for directory in ["canaveral-core.service.d", "canaveral-.service.d"] {
+        host.state.borrow_mut().systemd_drop_ins =
+            format!("{global} /usr/lib/systemd/system/{directory}/20-override.conf");
+        assert!(matches!(
+            host.installer().install("1.0.0"),
+            Err(Error::Foreign(_))
+        ));
+        assert_eq!(host.state.borrow().mutations, mutations);
+    }
+}
+
+#[test]
 fn incomplete_atomic_write_is_recovered_only_in_owned_namespace() {
     for platform in PLATFORMS {
         let host = Fake::new(platform);
@@ -1686,6 +1712,60 @@ fn rollback_restores_state_saved_before_a_migrating_upgrade() {
             break;
         }
         assert_eq!(host.state.borrow().mutations, start);
+    }
+}
+
+#[test]
+fn keep_state_uninstall_refuses_after_upgrade_definition_is_published() {
+    let allow = InstallOptions {
+        allow_state_format_change: true,
+    };
+    for platform in PLATFORMS {
+        for step in 1.. {
+            let host = install_previous_release(platform);
+            let installer = host.installer();
+            let before = host.snapshot();
+            host.offer(NEW, Some(format(2)));
+            let start = host.state.borrow().mutations;
+            host.state.borrow_mut().fail_after = Some(start + step);
+            assert!(
+                matches!(
+                    installer.install_with_options("1.1.0", allow),
+                    Err(Error::Io(_))
+                ),
+                "{platform:?}: missed the interruption after definition publication"
+            );
+            let journal = installer.load().unwrap().unwrap();
+            if !matches!(
+                journal.operation,
+                Some(Operation::Install {
+                    phase: Phase::Prepare,
+                    state_backup: StateBackup::Saved,
+                    ..
+                })
+            ) || boot_release(&host) != Some(new_release(&host))
+            {
+                continue;
+            }
+
+            host.start().unwrap();
+            assert_eq!(host.stored_schema(), Some(2));
+            let migrated = host.snapshot();
+            assert!(matches!(
+                installer.uninstall(Removal::KeepState),
+                Err(Error::Invalid(_))
+            ));
+            assert!(host.snapshot() == migrated);
+
+            host.state.borrow_mut().fail_health = NEW.into();
+            assert!(matches!(
+                installer.install_with_options("1.1.0", allow),
+                Err(Error::RolledBack)
+            ));
+            assert_eq!(host.stored_schema(), Some(1));
+            assert!(host.snapshot() == before);
+            break;
+        }
     }
 }
 

@@ -57,8 +57,9 @@ pub trait Host {
     /// symlinks and refuses to cross into another mount.
     fn remove_directory(&self, path: &str, recursive: bool) -> Result<()>;
     /// Copies a directory tree with the same walk as recursive removal,
-    /// preserving owners and modes. The destination must not exist.
-    fn copy_tree(&self, source: &str, destination: &str) -> Result<()>;
+    /// preserving owners and modes. Only the service account's regular files
+    /// may have multiple links. The destination must not exist.
+    fn copy_tree(&self, source: &str, destination: &str, service_uid: u32) -> Result<()>;
     fn children(&self, path: &str) -> Result<Vec<String>>;
     fn run(&self, program: &str, args: &[&str]) -> Result<Output>;
     fn run_with_timeout(&self, program: &str, args: &[&str], _timeout: Duration) -> Result<Output> {

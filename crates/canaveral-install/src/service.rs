@@ -11,6 +11,7 @@ use std::{
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const LAUNCHCTL: &str = "/bin/launchctl";
+const UNIT_DROP_IN_DIRECTORIES: [&str; 2] = ["canaveral-core.service.d", "canaveral-.service.d"];
 
 #[derive(Default)]
 pub(crate) struct Service {
@@ -69,7 +70,15 @@ fn inspect_inner(
                     .filter_map(|line| line.split_once('='))
                     .find_map(|(name, value)| (name == key).then_some(value))
             };
-            if field("DropInPaths").is_some_and(|files| !files.is_empty()) {
+            if field("DropInPaths").is_some_and(|paths| {
+                paths.split_ascii_whitespace().any(|path| {
+                    Path::new(path)
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|directory| directory.to_str())
+                        .is_some_and(|directory| UNIT_DROP_IN_DIRECTORIES.contains(&directory))
+                })
+            }) {
                 return Err(foreign());
             }
             if field("LoadState") == Some("not-found")
@@ -167,7 +176,7 @@ fn check_systemd_overrides(host: &impl Host, layout: Layout) -> Result<()> {
         if path != layout.definition && host.entry(&path)?.is_some() {
             return Err(Error::Foreign(path));
         }
-        for directory in [format!("{UNIT}.d"), "canaveral-.service.d".into()] {
+        for directory in UNIT_DROP_IN_DIRECTORIES {
             let path = format!("{base}/{directory}");
             if host.entry(&path)?.is_some() {
                 return Err(Error::Foreign(path));
