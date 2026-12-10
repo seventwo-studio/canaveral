@@ -17,6 +17,7 @@ const packages = await Promise.all(readdirSync(new URL('.', import.meta.url))
   .filter(name => name.endsWith('.coverage.mjs'))
   .sort()
   .map(name => import(new URL(name, import.meta.url))));
+const store = 'crates/canaveral-store/src';
 const rustRuns = [
   {
     job: foundation,
@@ -57,6 +58,14 @@ function rustMembers(path, declaration, memberPattern) {
   return members;
 }
 
+export function configLimits() {
+  return [
+    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_)\w+):/gm),
+    ...rustMembers(`${store}/lib.rs`, 'pub struct CompactionOptions', /^    pub (\w+):/gm)
+      .map(name => `compaction.${name}`),
+  ];
+}
+
 function deriveCapabilities(contract, cli) {
   const sources = {};
   const add = (kind, names) => {
@@ -85,7 +94,7 @@ function deriveCapabilities(contract, cli) {
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
   add('cli', cli);
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
-  add('config-limit', rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_)\w+):/gm));
+  add('config-limit', configLimits());
   const traits = [
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],

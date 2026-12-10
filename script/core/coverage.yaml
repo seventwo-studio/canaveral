@@ -344,6 +344,27 @@ coverage:
         tests:
           - durable::daemon_configuration_applies_transport_limits
   - capabilities:
+      - config-limit:snapshot_total_bytes
+      - config-limit:snapshot_frame_bytes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::config::tests::daemon_reapplies_snapshot_limits_on_startup
+          - canaveral_store::tests::snapshot_install_enforces_configured_receive_limits
+  - capabilities:
+      - config-limit:compaction.entries
+      - config-limit:compaction.retained_entries
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::compaction_restarts_and_receipts_survive_restore
+  - capabilities:
+      - config-limit:compaction.bytes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::byte_trigger_compacts_after_a_failed_probe
+  - capabilities:
       - limit:connections
     checks:
       - job: core/foundation
@@ -518,6 +539,80 @@ coverage:
           - canaveral_store::tests::corrupt_store_refused
           - durable::flat_store_is_refused_without_provisioning
           - durable::state_format_version_is_a_standalone_probe
+          - canaveral_store::tests::phase_zero_layout_can_snapshot_and_restore
+  - capabilities:
+      - feature:snapshot-format
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+          - canaveral_store::tests::independently_applied_log_produces_identical_snapshot
+  - capabilities:
+      - feature:snapshot-build-during-apply
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshot_build_keeps_its_view_while_writes_continue
+  - capabilities:
+      - feature:snapshot-install
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshots_round_trip_conformance
+          - canaveral_store::tests::rejects_invalid_snapshots_without_replacing_state
+          - canaveral_store::snapshot::preflight_rejects_malformed_bodies_with_valid_checksums
+          - canaveral_store::tests::snapshot_install_interruptions_leave_old_state
+  - capabilities:
+      - feature:snapshot-compaction
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::compaction_restarts_and_receipts_survive_restore
+          - canaveral_store::tests::purge_beyond_durable_snapshot_preserves_log_and_boundary
+          - canaveral_store::tests::byte_trigger_compacts_after_a_failed_probe
+          - canaveral_store::tests::log_byte_probe_does_not_take_writer
+  - capabilities:
+      - feature:snapshot-crash-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::kill_on_both_sides_of_snapshot_install_commit
+          - canaveral_store::tests::kill_during_snapshot_publication_and_purge
+    # SIGKILL exercises process recovery. Physical power loss requires separate hardware trials.
+  - capabilities:
+      - feature:bootstrap-resume
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::daemon_resumes_bootstrap_after_sigkill
+          - canaveral_store::tests::create_resumes_only_pending_bootstrap
+  - capabilities:
+      - feature:empty-member-storage
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::empty_member_startup_and_identity
+  - capabilities:
+      - feature:snapshot-build-backoff
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::snapshot_retry_delay_grows_and_caps
+          - canaveral_store::tests::optional_snapshot_build_error_retries_without_stopping_raft
+  - capabilities:
+      - feature:snapshot-health
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::system_install_contract
+          - canaveral_store::tests::optional_snapshot_build_error_retries_without_stopping_raft
+          - canaveral_store::tests::snapshot_install_enforces_configured_receive_limits
+  - capabilities:
+      - feature:snapshot-build-cancellation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::stopping_builder_interrupts_blocking_scan_before_publication
   - capabilities:
       - feature:store-lock-release
     checks:
@@ -562,6 +657,7 @@ coverage:
       - job: validate
         tests:
           - coverage-checker::missing derived capability fails
+          - coverage-checker::snapshot receiver and compaction limits are derived from Rust
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
           - coverage-checker::job missing from ci-required fails
