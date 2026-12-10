@@ -518,6 +518,6 @@ case "${1:-fast}" in
         prepare
         dispatch "$@"
         ;;
-    *) printf 'Usage: %s [fast|full|mutations|witnesses|soak|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
+    *) printf 'Usage: %s [fast|full|proofs|projection|mutations|witnesses|soak|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
        exit 2 ;;
 esac
