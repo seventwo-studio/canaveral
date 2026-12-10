@@ -41,6 +41,8 @@ struct TestGate {
     postpone_campaign: AtomicBool,
     refuse_votes: AtomicBool,
     refuse_appends: AtomicBool,
+    /// Refuses appends whose leader commit reaches this index; 0 is off.
+    withhold_commit: std::sync::atomic::AtomicU64,
     saw_command: AtomicBool,
     empty_appends: std::sync::atomic::AtomicUsize,
     deferred_suffix: tokio::sync::Notify,
@@ -61,7 +63,16 @@ impl ConsensusGate for TestGate {
         {
             return GateDecision::Refuse;
         }
-        if let GateRequest::Append { entries, .. } = request {
+        if let GateRequest::Append {
+            entries,
+            committed_index,
+            ..
+        } = request
+        {
+            let withheld = self.withhold_commit.load(Ordering::Acquire);
+            if withheld != 0 && committed_index.is_some_and(|index| index >= withheld) {
+                return GateDecision::Refuse;
+            }
             if entries.is_empty() {
                 self.empty_appends.fetch_add(1, Ordering::Relaxed);
             }
@@ -1154,9 +1165,23 @@ async fn disjoint_transition_resumes_after_an_interruption_at_each_step() {
         Err(MembershipError::InProgress),
         "seed {seed}"
     );
-    // The old leader is outside its own uncommitted final configuration and
-    // stops sending heartbeats, so a new leader may be elected and discard
-    // that entry. The change is then pending at the joint revision again.
+    // The old leader is outside its own uncommitted final configuration but
+    // still a voter of the committed joint one, so it keeps leading and
+    // commits the entry once the new voters accept it. Had another leader
+    // been elected first, it could have discarded that entry, and the change
+    // would be pending at the joint revision again.
+    let leading = || {
+        let metrics = group.node(0).raft.metrics().borrow_watched().clone();
+        (metrics.state == ServerState::Leader).then_some(metrics.current_term)
+    };
+    let term = leading();
+    assert!(term.is_some(), "seed {seed}");
+    tokio::time::sleep(ELECTION_MIN * 4).await;
+    assert_eq!(
+        leading(),
+        term,
+        "seed {seed}: heartbeats keep the old leader"
+    );
     for index in 3..6 {
         group.gates[index]
             .postpone_uniform
@@ -1188,6 +1213,329 @@ async fn disjoint_transition_resumes_after_a_leader_change() {
     }
     group.serves_clients(&[3, 4, 5]).await;
     group.close().await;
+}
+
+/// Commits the joint configuration of a change to `target` on node 0, the
+/// leader, while every follower refuses the appends that would tell it so,
+/// then stops node 0. Every follower stores the joint configuration as its
+/// effective one and keeps the previous one as its committed one, where the
+/// joining voters are still learners.
+async fn commit_joint_and_stop_the_leader(
+    group: &mut Group,
+    target: &BTreeSet<Uuid>,
+) -> membership::Revision {
+    let seed = group.seed;
+    let revision = group.revision(0).await;
+    let next = group
+        .node(0)
+        .raft
+        .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
+        .await
+        .unwrap()
+        .unwrap()
+        + 1;
+    let followers = 1..group.nodes.len();
+    for index in followers.clone() {
+        group.gates[index]
+            .withhold_commit
+            .store(next, Ordering::Release);
+        // Followers that hear no committing heartbeat would otherwise elect
+        // a leader while node 0 still runs.
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+        // Append replies are lost until every follower holds the joint
+        // entry, so none can miss it after it commits.
+        for _ in 0..64 {
+            group
+                .network
+                .fault_next(group.id(index), group.id(0), FaultAction::DropAppendReply)
+                .unwrap();
+        }
+    }
+    group.gates[0]
+        .postpone_uniform
+        .store(true, Ordering::Release);
+    let stored = async {
+        for index in followers.clone() {
+            group
+                .await_view(index, |view| {
+                    view.effective.revision.map(|revision| revision.index) == Some(next)
+                })
+                .await;
+        }
+        for index in followers.clone() {
+            group.network.clear_faults(group.id(index), group.id(0));
+        }
+    };
+    let (result, ()) = tokio::join!(
+        group.node(0).transition(vec![target.clone()], revision),
+        stored
+    );
+    let joint = group
+        .await_view(0, |view| {
+            view.committed.revision.map(|revision| revision.index) == Some(next)
+        })
+        .await
+        .committed
+        .revision
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(MembershipError::Interrupted(interrupted)) if interrupted == joint
+        ) || result == Err(MembershipError::Unavailable),
+        "seed {seed}: {result:?}"
+    );
+    for index in followers.clone() {
+        let view = group.node(index).view().await.unwrap();
+        assert_eq!(view.effective.revision, Some(joint), "seed {seed}");
+        assert_eq!(
+            view.committed.revision,
+            Some(revision),
+            "seed {seed}: node {index} must not learn the joint commit"
+        );
+        assert_eq!(
+            view.pending,
+            Some(PendingTransition {
+                revision: joint,
+                target: target.clone(),
+                joint_committed: false,
+            }),
+            "seed {seed}: node {index}"
+        );
+    }
+    group.stop(0).await;
+    for index in followers {
+        group.gates[index]
+            .withhold_commit
+            .store(0, Ordering::Release);
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    joint
+}
+
+#[tokio::test(start_paused = true)]
+async fn disjoint_transition_finishes_when_the_leader_stops_before_followers_learn_the_joint_commit(
+) {
+    let seed = 217;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let target = group.ids(&[3, 4, 5]);
+    commit_joint_and_stop_the_leader(&mut group, &target).await;
+    // Electing a leader of the joint configuration needs votes from the
+    // joining voters, whose committed configuration still lists them as
+    // learners. The new leader finishes the change by itself.
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit(
+) {
+    let seed = 218;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    for store in group.nodes.iter().flatten() {
+        store
+            .replication
+            .as_ref()
+            .unwrap()
+            .resume_disabled
+            .store(true, Ordering::Release);
+    }
+    let target = group.ids(&[3, 4, 5]);
+    let joint = commit_joint_and_stop_the_leader(&mut group, &target).await;
+    assert!(
+        group.resume(&target, joint).await,
+        "seed {seed}: with the leader worker off, the caller finishes the change"
+    );
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarted_leader_removed_by_its_uncommitted_final_configuration_commits_it() {
+    let seed = 219;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let target = group.ids(&[3, 4, 5]);
+    let revision = group.revision(0).await;
+    // The joining voters defer the final configuration. Openraft sends it
+    // to its own members only, so node 0 alone stores it: its effective
+    // configuration removes it, and its committed joint configuration
+    // still lists it as a voter.
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(true, Ordering::Release);
+    }
+    // No other node may lead before node 0 restarts.
+    for index in 1..6 {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    let Err(MembershipError::Interrupted(joint)) = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await
+    else {
+        panic!("seed {seed}: the final configuration should not commit");
+    };
+    let view = group.node(0).view().await.unwrap();
+    assert_eq!(
+        view.effective.voter_sets,
+        std::slice::from_ref(&target),
+        "seed {seed}"
+    );
+    assert_eq!(view.committed.revision, Some(joint), "seed {seed}");
+    // Node 2 is down, so a majority of the old voters needs node 0. Its log
+    // is the longest, so it refuses every other candidate: it must campaign
+    // under its final configuration, commit it and leave.
+    group.stop(2).await;
+    group.stop(0).await;
+    group.restart(0).await;
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(false, Ordering::Release);
+    }
+    for index in [1, 3, 4, 5] {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn joint_leader_replicates_to_a_voter_whose_uncommitted_final_configuration_removes_the_leader(
+) {
+    let seed = 220;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    for store in group.nodes.iter().flatten() {
+        store
+            .replication
+            .as_ref()
+            .unwrap()
+            .resume_disabled
+            .store(true, Ordering::Release);
+    }
+    let target = group.ids(&[3, 4, 5]);
+    let revision = group.revision(0).await;
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(true, Ordering::Release);
+    }
+    // Node 1, a voter of the old set only, leads next.
+    for index in 2..6 {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    let Err(MembershipError::Interrupted(joint)) = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await
+    else {
+        panic!("seed {seed}: the final configuration should not commit");
+    };
+    group.stop(0).await;
+    assert_eq!(group.leader(0).await, 1, "seed {seed}");
+    // Node 0 returns holding its final configuration, which removes node 1.
+    // With node 2 down, node 1 commits nothing without node 0, so node 0
+    // must admit the joint configuration's leader and drop that entry.
+    group.stop(2).await;
+    group.restart(0).await;
+    let view = group.node(0).view().await.unwrap();
+    assert_eq!(
+        view.effective.voter_sets,
+        std::slice::from_ref(&target),
+        "seed {seed}"
+    );
+    group
+        .await_view(0, |view| view.effective.revision == Some(joint))
+        .await;
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(false, Ordering::Release);
+    }
+    assert!(
+        group.resume(&target, joint).await,
+        "seed {seed}: with the leader worker off, the caller finishes the change"
+    );
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.close().await;
+}
+
+#[test]
+fn a_failed_joint_append_reports_a_committed_joint_configuration() {
+    use openraft::vote::RaftLeaderId;
+    let id = |n: u128| Uuid::from_u128(n);
+    let nodes = |ids: &[u128]| {
+        ids.iter()
+            .map(|&n| {
+                let peer = Peer {
+                    identity: PeerIdentity {
+                        installation_id: id(1),
+                        node_id: id(n),
+                        epoch: 1,
+                        incarnation: 1,
+                    },
+                    addresses: Vec::new(),
+                };
+                (id(n), crate::raft::Member::from_peer(&peer))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let old = BTreeSet::from([id(10), id(11)]);
+    let target = BTreeSet::from([id(12), id(13)]);
+    let all = nodes(&[10, 11, 12, 13]);
+    let at = |index: u64, voters: Vec<BTreeSet<Uuid>>| {
+        let leader = Vote::new_committed(3, id(10)).leader_id().to_committed();
+        crate::raft::Membership::new(
+            Some(crate::raft::LogId::new(leader, index)),
+            openraft::Membership::new(voters, all.clone()).unwrap(),
+        )
+    };
+    let observed = at(7, vec![old.clone()]);
+    let voters = vec![old.clone(), target.clone()];
+    let joint = at(9, voters.clone());
+    assert_eq!(
+        membership::committed_joint(&observed, &joint, &voters),
+        Some(membership::Revision {
+            term: 3,
+            leader: id(10),
+            index: 9,
+        })
+    );
+    // Not committed here yet, or another change.
+    assert_eq!(
+        membership::committed_joint(&observed, &observed, &voters),
+        None
+    );
+    assert_eq!(
+        membership::committed_joint(&observed, &at(9, vec![old.clone(), old.clone()]), &voters),
+        None
+    );
+    assert_eq!(
+        membership::committed_joint(&observed, &at(11, vec![target.clone()]), &voters),
+        None
+    );
 }
 
 #[tokio::test(start_paused = true)]

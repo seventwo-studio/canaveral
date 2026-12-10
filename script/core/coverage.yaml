@@ -733,12 +733,24 @@ coverage:
           - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
           - canaveral_store::replication::tests::disjoint_transition_resumes_after_a_leader_change
           - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
+          - canaveral_store::replication::tests::manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit
+          - canaveral_store::replication::tests::a_failed_joint_append_reports_a_committed_joint_configuration
   - capabilities:
       - feature:replication-leader-finishes-transition
     checks:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::leader_finishes_an_interrupted_transition_by_itself
+          - canaveral_store::replication::tests::disjoint_transition_finishes_when_the_leader_stops_before_followers_learn_the_joint_commit
+  - capabilities:
+      - feature:replication-joint-raft-eligibility
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::disjoint_transition_finishes_when_the_leader_stops_before_followers_learn_the_joint_commit
+          - canaveral_store::replication::tests::manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit
+          - canaveral_store::replication::tests::restarted_leader_removed_by_its_uncommitted_final_configuration_commits_it
+          - canaveral_store::replication::tests::joint_leader_replicates_to_a_voter_whose_uncommitted_final_configuration_removes_the_leader
   - capabilities:
       - feature:replication-membership-view-for-members
     checks:

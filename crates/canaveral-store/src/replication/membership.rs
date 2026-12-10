@@ -99,6 +99,22 @@ pub(crate) fn pending(committed: &Membership, effective: &Membership) -> Option<
     })
 }
 
+/// The joint configuration with `voter_sets` that follows `observed` and
+/// has committed on this replica. A `transition` whose joint append fails
+/// reports it as `Interrupted`.
+pub(super) fn committed_joint(
+    observed: &Membership,
+    committed: &Membership,
+    voter_sets: &[BTreeSet<Uuid>],
+) -> Option<Revision> {
+    if committed.log_id() <= observed.log_id()
+        || committed.get_joint_config().as_slice() != voter_sets
+    {
+        return None;
+    }
+    committed.log_id().map(Revision::from_log_id)
+}
+
 impl Replication {
     /// This replica's committed and effective membership. With
     /// `require_member`, the local incarnation must be a committed member.
@@ -199,6 +215,14 @@ impl Replication {
     }
 
     async fn resume_once(&self, seen: &mut Option<Revision>) -> Result<(), MembershipError> {
+        #[cfg(test)]
+        if self
+            .resume_disabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            *seen = None;
+            return Ok(());
+        }
         let local = self.local;
         let joint = deadline(self.clock(), RPC_TIMEOUT, async {
             self.node()?
@@ -408,9 +432,20 @@ impl SqliteStore {
                         return Err(MembershipError::LearnerBehind);
                     }
                 }
-                let revision = cluster
-                    .append_config(&observed, vec![old_voters.clone(), target.clone()], members)
-                    .await?;
+                let voters = vec![old_voters.clone(), target.clone()];
+                let revision = match cluster
+                    .append_config(&observed, voters.clone(), members)
+                    .await
+                {
+                    // The reply waits for the local apply, so the deadline
+                    // can pass after Raft has committed the joint entry.
+                    Err(MembershipError::Unavailable) => {
+                        let committed = cluster.memberships(false).await?.0;
+                        return Err(committed_joint(&observed, &committed, &voters)
+                            .map_or(MembershipError::Unavailable, MembershipError::Interrupted));
+                    }
+                    result => result?,
+                };
                 cluster
                     .at_revision(revision)
                     .await

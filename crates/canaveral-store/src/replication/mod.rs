@@ -224,6 +224,8 @@ pub(crate) struct Replication {
     pause_install: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
     pause_snapshot_reply: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
+    resume_disabled: AtomicBool,
 }
 
 impl Replication {
@@ -262,6 +264,8 @@ impl Replication {
             pause_install: StateLock::default(),
             #[cfg(test)]
             pause_snapshot_reply: StateLock::default(),
+            #[cfg(test)]
+            resume_disabled: AtomicBool::new(false),
         }))
     }
 
@@ -351,8 +355,8 @@ impl Replication {
             >= election_age;
         let (campaign, leader, established, is_leader) = node
             .with_raft_state(move |state| {
-                let effective = state.membership_state.effective();
-                let local_voter = raft_voter(local, effective);
+                let (committed, effective) = memberships(state);
+                let local_voter = consensus_voter(local, state);
                 let leader = state
                     .vote_ref()
                     .is_committed()
@@ -361,7 +365,7 @@ impl Replication {
                 let campaign = local_voter && !is_leader && old_contact;
                 let leader = leader
                     .filter(|id| *id != local.node_id)
-                    .and_then(|id| effective.get_node(&id))
+                    .and_then(|id| effective.get_node(&id).or_else(|| committed.get_node(&id)))
                     .map(|member| member.peer(local));
                 (
                     campaign,
@@ -424,8 +428,10 @@ impl Replication {
                     PeerRole::Connection | PeerRole::Consensus if effective.log_id().is_none() => {
                         seeded
                     }
-                    PeerRole::Connection => admission::member(peer, effective),
-                    PeerRole::Consensus => raft_voter(peer, effective),
+                    PeerRole::Connection => {
+                        admission::member(peer, effective) || admission::member(peer, committed)
+                    }
+                    PeerRole::Consensus => consensus_voter(peer, state),
                     PeerRole::Member => {
                         admission::member(peer, committed) && admission::member(peer, effective)
                     }
@@ -464,7 +470,7 @@ impl Replication {
                 (
                     state.vote_ref().leader_id().term(),
                     state.local_committed().map(|id| id.index),
-                    raft_voter(local, state.membership_state.effective()),
+                    consensus_voter(local, state),
                 )
             })
             .await
@@ -702,11 +708,11 @@ impl Replication {
             Request::Vote { request, pre_vote } => {
                 let guard = guard.expect("vote admission guard");
                 let local = self.local;
+                // Raft eligibility, not client authority: a new voter whose
+                // locally committed configuration still names it a learner
+                // must vote for the joint configuration it holds.
                 let may_vote = node
-                    .with_raft_state(move |state| {
-                        let committed = state.membership_state.committed();
-                        raft_voter(local, committed)
-                    })
+                    .with_raft_state(move |state| consensus_voter(local, state))
                     .await
                     .map_err(|_| unavailable())?;
                 if !may_vote
@@ -1392,6 +1398,17 @@ fn memberships(
 // Raft elections and replication use the union while a change is joint.
 fn raft_voter(peer: PeerIdentity, membership: &crate::raft::Membership) -> bool {
     admission::member(peer, membership) && membership.voter_ids().any(|id| id == peer.node_id)
+}
+
+/// Raft eligibility: a voter of the effective configuration, the latest one
+/// in the log, or of the committed one. Openraft lets the same nodes
+/// campaign. A new voter whose locally committed configuration still lists
+/// it as a learner votes for the joint configuration it holds, and a voter
+/// removed by a final configuration that has not committed can still lead
+/// to commit it. Client authority uses `voter_authority` instead.
+fn consensus_voter(peer: PeerIdentity, state: &openraft::RaftState<Types>) -> bool {
+    let (committed, effective) = memberships(state);
+    raft_voter(peer, effective) || raft_voter(peer, committed)
 }
 
 fn voter_authority(peer: PeerIdentity, state: &openraft::RaftState<Types>) -> bool {
