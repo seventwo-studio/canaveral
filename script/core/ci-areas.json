@@ -219,7 +219,8 @@
       "rust"
     ],
     "core/foundation": [
-      "foundation"
+      "foundation",
+      "capability"
     ],
     "core/linux-capabilities": [
       "core",
