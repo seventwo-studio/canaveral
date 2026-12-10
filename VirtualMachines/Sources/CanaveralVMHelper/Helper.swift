@@ -1,4 +1,6 @@
 import CanaveralVMHelperCore
+import CanaveralVMHelperPower
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -41,6 +43,43 @@ struct Rendezvous: Codable, Sendable {
         else { throw POSIXError(.EACCES) }
         return try JSONDecoder().decode(Self.self, from: file.readToEnd() ?? Data())
     }
+
+    /// Read the rendezvous for the generation this helper was launched for.
+    /// The generation comes from the helper's own arguments, which no later
+    /// launch can change, so a helper that wakes after another launch
+    /// replaced `attach.json` refuses that rendezvous instead of adopting it.
+    static func read(path: String, launchedFor generation: UUID) throws -> Self {
+        let record = try read(path: path)
+        guard record.generation == generation else { throw POSIXError(.ESTALE) }
+        return record
+    }
+}
+
+/// The helper's stop proof. It names the helper's own launch generation and
+/// process, so the driver accepts it only from that generation's helper.
+struct StopProof: Codable, Equatable {
+    let generation: String
+    let helper_pid: Int32
+
+    /// Each generation's proof has its own file name, so a helper of one
+    /// generation can never replace another generation's proof.
+    static func fileName(for generation: UUID) -> String {
+        "framework-stopped-\(generation.uuidString.lowercased()).json"
+    }
+}
+
+/// Compare a supervisor token with the verifier configured for the run. The
+/// digest comparison is constant time. Returns the refusal code, if any.
+func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
+    guard let verifier else { return token == nil ? nil : "supervisor_token_mismatch" }
+    guard let token else { return "supervisor_token_required" }
+    guard verifier.count == 32, token.count == 2 else { return "supervisor_token_mismatch" }
+    var digest = SHA256()
+    for part in token {
+        var bytes = part.uuid
+        withUnsafeBytes(of: &bytes) { digest.update(bufferPointer: $0) }
+    }
+    return canaveral_verifier_matches(verifier, Array(digest.finalize())) ? nil : "supervisor_token_mismatch"
 }
 
 /// See "Control ownership" in the Apple driver README.
@@ -71,7 +110,10 @@ enum ControlState: Equatable {
 @MainActor final class Service {
     enum Transport { case standardIO, fifo }
 
-    private var negotiated = false
+    private var negotiated: UInt16?
+    /// Set by a protected run's configuration. Attach and every mutation must
+    /// then carry the matching supervisor token.
+    private(set) var supervisorVerifier: [UInt8]?
     private var reference: Reference?
     var supervisor: Supervisor?
     private(set) var control: ControlState = .launch
@@ -102,6 +144,8 @@ enum ControlState: Equatable {
         Task { @MainActor in await self?.tick() }
     })
     var terminal: Bool { control == .stopped }
+    /// The generation this helper was launched for. Its stop proof names it.
+    var launchGeneration: UUID { rendezvous.generation }
 
     init(rendezvous: Rendezvous,
          directory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true),
@@ -141,6 +185,11 @@ enum ControlState: Equatable {
                   let run = body?.run, run == reference, run.generation == rendezvous.generation,
                   body?.ticket == rendezvous.ticket, let pid = body?.parent_pid
             else { return try failureReply("instance_not_owned") }
+            // An accepted attach revokes the current controller, so a protected
+            // run admits only its supervisor. A refusal changes nothing.
+            if let error = ownerRefusal(supervisorVerifier, token: request.owner) {
+                return try failureReply(error)
+            }
             guard control == .detached ? watchParent(pid) : kill(pid, 0) == 0 else {
                 return try failureReply("instance_not_owned")
             }
@@ -155,7 +204,7 @@ enum ControlState: Equatable {
             let issued = UUID()
             control = .unconfirmed(issued, until: now() + Self.confirmationWindow)
             idleUntil = nil
-            negotiated = false
+            negotiated = nil
             return try Reply.frame(id: request.id, .attached(.init(session: issued.uuidString.lowercased())))
         }
         switch transport {
@@ -165,13 +214,16 @@ enum ControlState: Equatable {
             guard control == .launch else { return try failureReply("instance_not_owned") }
         }
         if request.message.kind == .hello {
-            guard body?.versions?.contains(1) == true else { return try Reply.frame(id: request.id, .unknown) }
+            // Version 2 carries supervisor ownership; a protected run speaks only it.
+            let supported: [UInt16] = supervisorVerifier == nil ? [2, 1] : [2]
+            guard let version = supported.first(where: { body?.versions?.contains($0) == true })
+            else { return try Reply.frame(id: request.id, .unknown) }
             if case .unconfirmed(let session, _) = control { control = .attached(session) }
-            negotiated = true
+            negotiated = version
             renewIdleWindow()
-            return try Reply.frame(id: request.id, .hello(.init(version: 1)))
+            return try Reply.frame(id: request.id, .hello(.init(version: version)))
         }
-        guard negotiated, body != nil, let run = body?.run else {
+        guard let negotiated, body != nil, let run = body?.run else {
             return try Reply.frame(id: request.id, .unknown)
         }
         if let reference, reference != run { return try failureReply("stale_run") }
@@ -186,6 +238,13 @@ enum ControlState: Equatable {
             guard transport == .standardIO, supervisor == nil, let spec = body?.spec, let supervised = body?.supervised else {
                 return try failureReply("instance_ownership_or_spec_differs")
             }
+            let verifier = body?.supervisor_verifier
+            if verifier != nil && (negotiated != 2 || !supervised) {
+                return try failureReply("protected_helper_protocol_unsupported")
+            }
+            if let error = ownerRefusal(verifier, token: request.owner) {
+                return try failureReply(error)
+            }
             guard spec.isKnown else { return try Reply.frame(id: request.id, .unknown) }
             do {
                 let directory = directory
@@ -196,6 +255,7 @@ enum ControlState: Equatable {
                 }
                 let guest = try makeGuest(spec, directory, disk)
                 self.reference = run
+                self.supervisorVerifier = verifier
                 self.supervisor = Supervisor(guest: guest, supervised: supervised, now: now)
                 startFIFO()
             } catch let failure as ConfigurationError {
@@ -210,6 +270,14 @@ enum ControlState: Equatable {
             return try Reply.frame(id: request.id, .ack)
         }
         guard let supervisor, reference == run else { return try failureReply("stale_run") }
+        if request.message.kind != .observe,
+           let error = ownerRefusal(supervisorVerifier, token: request.owner) {
+            return try failureReply(error)
+        }
+        // A protected run executes only through arm, then resume.
+        if request.message.kind == .start && supervisorVerifier != nil {
+            return try failureReply("deadline_required")
+        }
         let generation = run.generation.uuidString.lowercased()
         do {
             switch request.message.kind {
@@ -251,10 +319,11 @@ enum ControlState: Equatable {
     }
 
     func writeStoppedProof() {
-        let path = directory.appendingPathComponent("framework-stopped.json")
+        let path = directory.appendingPathComponent(StopProof.fileName(for: rendezvous.generation))
         let stage = directory.appendingPathComponent(".stopped-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: stage) }
-        if let bytes = try? JSONEncoder().encode(rendezvous.generation.uuidString.lowercased()) {
+        let proof = StopProof(generation: rendezvous.generation.uuidString.lowercased(), helper_pid: getpid())
+        if let bytes = try? JSONEncoder().encode(proof) {
             do {
                 try bytes.write(to: stage, options: .withoutOverwriting)
                 let descriptor = try FileHandle(forWritingTo: stage)
@@ -361,7 +430,7 @@ enum ControlState: Equatable {
     private func revokeControl() {
         idleUntil = nil
         control = .detached
-        negotiated = false
+        negotiated = nil
         watch?.cancel()
         watch = nil
         watchedPID = nil
@@ -412,14 +481,29 @@ enum ControlState: Equatable {
 }
 
 @main struct Helper {
+    /// The only way `main` obtains its service. Arguments: the launching
+    /// parent's PID and the launch generation. The service is built only from
+    /// a rendezvous for that generation in the private instance directory;
+    /// anything else returns nil and the helper exits without proof.
+    @MainActor static func launch(arguments: [String], directory: URL,
+                                  exitAfterSelfStop: @escaping @MainActor () -> Void = {})
+        -> (parent: Int32, service: Service)? {
+        guard arguments.count == 3, let parent = Int32(arguments[1]), parent > 1,
+              let generation = UUID(uuidString: arguments[2]),
+              Rendezvous.privateDirectory(directory.path),
+              let rendezvous = try? Rendezvous.read(
+                  path: directory.appendingPathComponent("attach.json").path, launchedFor: generation)
+        else { return nil }
+        return (parent, Service(rendezvous: rendezvous, directory: directory, exitAfterSelfStop: exitAfterSelfStop))
+    }
+
     @MainActor static func main() async {
-        guard CommandLine.arguments.count == 2, let parent = Int32(CommandLine.arguments[1]), parent > 1,
-              Rendezvous.privateDirectory(FileManager.default.currentDirectoryPath),
-              let rendezvous = try? Rendezvous.read(path: "attach.json")
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        guard let (parent, service) = launch(arguments: CommandLine.arguments, directory: directory,
+                                             exitAfterSelfStop: { exit(0) })
         else { exit(2) }
         umask(0o077)
         signal(SIGPIPE, SIG_IGN)
-        let service = Service(rendezvous: rendezvous, exitAfterSelfStop: { exit(0) })
         guard service.watchParent(parent), getppid() == parent else { exit(2) }
         let power = PowerObserver(service: service)
         guard power.install() else { exit(2) }

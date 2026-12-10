@@ -71,6 +71,8 @@ impl DriverWaitClock for ManualWait {
 #[derive(Clone)]
 pub struct TestVm {
     pub memory: MemoryDriver,
+    /// The instance carries the fixture token's verifier.
+    pub protected: bool,
     pub handle: InstanceHandle,
     /// Helper is gone while the framework's VM service keeps running.
     pub helper_gone: Arc<AtomicBool>,
@@ -100,7 +102,18 @@ impl TestVm {
         Self::with_memory(MemoryDriver::new(INSTALLATION), TARGET.workload)
     }
 
+    /// An instance prepared through an ordinary handle, as before ownership
+    /// enforcement: it has no verifier and accepts no token.
+    pub fn legacy() -> Self {
+        Self::prepare(MemoryDriver::new(INSTALLATION), TARGET.workload, false)
+    }
+
+    /// A protected instance prepared with the fixture's supervisor token.
     pub fn with_memory(memory: MemoryDriver, workload: Uuid) -> Self {
+        Self::prepare(memory, workload, true)
+    }
+
+    fn prepare(memory: MemoryDriver, workload: Uuid, protected: bool) -> Self {
         let spec = VmSpec {
             architecture: Architecture::Aarch64,
             vcpus: 1,
@@ -114,9 +127,16 @@ impl TestVm {
             serial_log: false,
             agent_channel: false,
         };
-        let handle = memory.prepare(workload, &spec).unwrap().instance;
+        let handle = if protected {
+            memory.scoped(&fixture_owner()).prepare(workload, &spec)
+        } else {
+            memory.prepare(workload, &spec)
+        }
+        .unwrap()
+        .instance;
         Self {
             memory,
+            protected,
             handle,
             helper_gone: Arc::new(false.into()),
             timer_blocked: Arc::new(false.into()),
@@ -144,8 +164,17 @@ impl TestVm {
             .push((call, durable));
     }
 
+    /// The test's own control of the instance, outside the supervisor.
+    pub fn control(&self) -> MemoryDriver {
+        if self.protected {
+            self.memory.scoped(&fixture_owner())
+        } else {
+            self.memory.clone()
+        }
+    }
+
     pub fn physical(&self) -> Observation {
-        self.memory.observe(&self.handle).unwrap()
+        self.control().observe(&self.handle).unwrap()
     }
 
     pub fn advance(&self, ns: u64) {
@@ -167,7 +196,7 @@ impl TestVm {
     pub fn interlock_before_wake(&self) {
         let physical = self.physical();
         if physical.state == VmState::Running {
-            self.memory
+            self.control()
                 .pause(&RunRef {
                     instance: self.handle.clone(),
                     generation: physical.generation.unwrap(),
@@ -178,6 +207,11 @@ impl TestVm {
 }
 
 impl Driver for TestVm {
+    fn for_supervisor(&self, owner: &SupervisorToken) -> Box<dyn Driver + '_> {
+        let mut scoped = self.clone();
+        scoped.memory = scoped.memory.scoped(owner);
+        Box::new(scoped)
+    }
     fn probe(&self) -> canaveral_vm::Result<Probe> {
         self.memory.probe()
     }
@@ -343,9 +377,18 @@ pub enum Recovery<'a> {
     Unavailable,
 }
 
+/// The token the fixture's protected instances were prepared with.
+pub fn fixture_owner() -> SupervisorToken {
+    static OWNER: std::sync::OnceLock<SupervisorToken> = std::sync::OnceLock::new();
+    *OWNER.get_or_init(SupervisorToken::issue)
+}
+
 pub fn initial_record(target: Target, placement: Placement) -> Record {
-    FirstPlacement::from_verified_new_placement(AppliedPlacement { target, placement })
-        .initial_record()
+    FirstPlacement::from_verified_new_placement(
+        AppliedPlacement { target, placement },
+        fixture_owner(),
+    )
+    .initial_record()
 }
 
 pub fn binding<'a>(
