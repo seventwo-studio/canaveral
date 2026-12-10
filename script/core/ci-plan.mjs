@@ -639,7 +639,9 @@ export function processCalls(text) {
 // contains are lexed into token lists of their own. Redirections are dropped
 // (their substitutions kept), and a here-document's body is attached to the
 // command that reads it.
-export function lexShell(text) {
+export function lexShell(source) {
+  // A Windows checkout can convert line endings, including after a `\` continuation.
+  const text = source.replace(/\r\n/g, '\n');
   let i = 0;
   const variable = /[A-Za-z_][A-Za-z0-9_]*/y;
   const expands = next => next !== undefined && /[\w({@*#?$!-]/.test(next);

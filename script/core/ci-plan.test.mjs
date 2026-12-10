@@ -386,6 +386,8 @@ test('the shell lexer separates commands from quoting, patterns and here-documen
   assert.deepEqual(commands('a "b; c" \'d|e\' && f $(g "h)") 2>&1 >/dev/null | i'), ['a b; c d|e', 'g h)', 'f ', 'i']);
   assert.deepEqual(commands('[[ $x =~ ^(a|b)$ ]] || cargo test -p "$(echo x)"'), ['[[', 'echo x', 'cargo test -p ']);
   assert.deepEqual(commands('a\fb\vc'), ['a b c']);
+  // CRLF line endings, as a Windows checkout writes them, keep continuations.
+  assert.deepEqual(commands('curl -o x \\\r\n  "https://host/$asset"\r\nnext'), ['curl -o x https://host/', 'next']);
   assert.deepEqual(commands('node <<\'JS\'\nrequire("child_process");\nJS\nnext'), ['node <<JS', 'next']);
   const shell = (text, scopes = { paths: { t: [] }, cargo: {}, jobs: { j: ['t'] } }) => commandScopeIssues({ j: [text] }, { scopes, tracked: [], read: () => '' });
   // Case patterns, function headers, arithmetic and lookups run nothing.
