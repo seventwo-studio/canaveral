@@ -80,6 +80,26 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNotEqual(rendezvous.ticket, successor)
     }
 
+    func testOnlyTheLiveFIFOParentCanAttachAgainOutsideTheGracePeriod() {
+        func decide(lost: Bool, until: UInt64? = nil, now: UInt64 = 10, fifo: Bool = true,
+                    watched: Int32? = 42, presented: Int32? = 42) -> AttachAdmission? {
+            AttachAdmission.decide(parentLost: lost, detachUntil: until, now: now, attachedOverFIFO: fifo,
+                                   watchedPID: watched, presentedPID: presented)
+        }
+        // After parent loss, any parent may attach until the grace period ends.
+        XCTAssertEqual(decide(lost: true, until: 11, presented: 7), .afterParentLoss)
+        XCTAssertNil(decide(lost: true, until: 10, presented: 42))
+        XCTAssertNil(decide(lost: true, until: nil, presented: 42))
+        // A live parent attached over the FIFOs may attach again after its side
+        // invalidated the channel, for example after a lost acknowledgement.
+        XCTAssertEqual(decide(lost: false), .sameParent)
+        XCTAssertNil(decide(lost: false, presented: 7))
+        XCTAssertNil(decide(lost: false, presented: nil))
+        XCTAssertNil(decide(lost: false, watched: nil))
+        // The launching parent on standard I/O never attaches over the FIFOs.
+        XCTAssertNil(decide(lost: false, fifo: false))
+    }
+
     func testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

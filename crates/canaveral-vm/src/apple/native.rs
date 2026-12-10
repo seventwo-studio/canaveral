@@ -206,6 +206,8 @@ impl Backend for NativeBackend {
                 Ok(())
             });
         }
+        // std reaps a child whose exec failed before spawn returns an error,
+        // so an error here means no helper process exists for this generation.
         let mut child = command
             .spawn()
             .map_err(|_| DriverError::Failed(ErrorCode::CannotLaunchWatchdog))?;
@@ -220,10 +222,7 @@ impl Backend for NativeBackend {
                 )
             });
         if let Err(error) = record_identity {
-            // No request has been sent to this child.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
+            return Err(abandon(&mut child, error));
         }
         let mut input = child.stdin.take().ok_or_else(unknown)?;
         let mut output = child.stdout.take().ok_or_else(unknown)?;
@@ -240,9 +239,7 @@ impl Backend for NativeBackend {
             }
         });
         if worker.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(unknown());
+            return Err(abandon(&mut child, unknown()));
         }
         let channel = ProcessChannel {
             child: Arc::new(Mutex::new(child)),
@@ -312,6 +309,16 @@ impl Backend for NativeBackend {
             return Ok(false);
         };
         Ok(record.generation == run.generation && record.boot != self.boot_session()?)
+    }
+}
+
+/// No request has reached the child, so it cannot have configured a guest.
+/// Once it is reaped the generation never ran; otherwise keep the uncertainty.
+fn abandon(child: &mut Child, uncertain: DriverError) -> DriverError {
+    let _ = child.kill();
+    match child.wait() {
+        Ok(_) => DriverError::Failed(ErrorCode::CannotLaunchWatchdog),
+        Err(_) => uncertain,
     }
 }
 
@@ -554,6 +561,46 @@ impl io::Write for Budgeted<'_> {
     }
 }
 
+impl FifoChannel {
+    /// Drop reply bytes left by an exchange an earlier channel abandoned.
+    fn discard_stale_replies(&mut self) -> io::Result<()> {
+        use io::Read;
+        self.verify()?;
+        let mut junk = [0u8; 4096];
+        for _ in 0..256 {
+            match self.reply.read(&mut junk) {
+                Ok(0) => return Ok(()),
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    }
+
+    /// Like `exchange`, but skips whole replies to abandoned requests that the
+    /// helper wrote after the discard. Frames are written in one write each.
+    fn exchange_fresh(
+        &mut self,
+        frame: Frame<Request>,
+        limit: Duration,
+    ) -> io::Result<Frame<Reply>> {
+        let deadline = Instant::now() + limit;
+        self.discard_stale_replies()?;
+        let id = frame.id;
+        let mut reply = self.exchange(frame, deadline.saturating_duration_since(Instant::now()))?;
+        while reply.id != id {
+            self.verify()?;
+            reply = apple_protocol::read(Budgeted {
+                file: &mut self.reply,
+                deadline,
+            })?;
+        }
+        Ok(reply)
+    }
+}
+
 impl Channel for FifoChannel {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
         self.verify()?;
@@ -624,9 +671,14 @@ impl NativeBackend {
             ticket: record.ticket,
             parent_pid: std::process::id(),
         };
-        // A leftover reply from an earlier owner cannot complete a new attachment.
+        // A leftover reply from an earlier owner or an abandoned exchange
+        // cannot complete a new attachment: the ID is fresh and stale frames
+        // are skipped. The helper admits this attach either after it lost its
+        // parent or, while attached over the FIFO, from that same live parent
+        // presenting the current ticket. The latter recovers control after a
+        // timeout or a lost acknowledgement invalidated this side's channel.
         let id = Uuid::new_v4().as_u64_pair().0;
-        match channel.exchange(
+        match channel.exchange_fresh(
             Frame {
                 id,
                 message: request,

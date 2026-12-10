@@ -31,6 +31,27 @@ struct Rendezvous: Codable, Sendable {
     }
 }
 
+/// Who may take control through the attach FIFOs.
+enum AttachAdmission: Equatable {
+    /// The parent was lost and a new one may attach within the grace period.
+    case afterParentLoss
+    /// The live parent already attached over the FIFOs attaches again after
+    /// its side invalidated the channel (a timeout, a lost acknowledgement or
+    /// a reply it could not match). The parent watch stays in place.
+    case sameParent
+
+    /// The caller still checks the run, generation and current ticket.
+    static func decide(parentLost: Bool, detachUntil: UInt64?, now: UInt64, attachedOverFIFO: Bool,
+                       watchedPID: Int32?, presentedPID: Int32?) -> AttachAdmission? {
+        if parentLost {
+            guard let end = detachUntil, now < end else { return nil }
+            return .afterParentLoss
+        }
+        guard attachedOverFIFO, let watchedPID, presentedPID == watchedPID else { return nil }
+        return .sameParent
+    }
+}
+
 @MainActor final class Service {
     private var negotiated = false
     private var reference: Reference?
@@ -71,9 +92,14 @@ struct Rendezvous: Codable, Sendable {
             try Reply.frame(id: request.id, .error([kind: code]))
         }
         if request.message.kind == .attach {
-            guard parentLost, let end = detachUntil, continuousNanoseconds() < end,
+            // fifoStarted is set only once a parent was lost, so while no parent
+            // is lost the current parent attached through the FIFOs.
+            guard let admission = AttachAdmission.decide(
+                      parentLost: parentLost, detachUntil: detachUntil, now: continuousNanoseconds(),
+                      attachedOverFIFO: fifoStarted, watchedPID: watchedPID, presentedPID: body?.parent_pid),
                   let run = body?.run, run == reference, run.generation == rendezvous.generation,
-                  body?.ticket == rendezvous.ticket, let pid = body?.parent_pid, watchParent(pid),
+                  body?.ticket == rendezvous.ticket, let pid = body?.parent_pid,
+                  admission == .sameParent || watchParent(pid),
                   rendezvous.rotateTicket(body?.ticket)
             else { return try failureReply("instance_not_owned") }
             // Publish the next ticket before acknowledging this attachment.

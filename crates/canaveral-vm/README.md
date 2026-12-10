@@ -126,9 +126,23 @@ directory. The helper pauses before accepting the generation-bound ticket.
 It rotates the ticket before acknowledging each attachment, checks both
 FIFO device and inode identities when opening and using them, and detaches
 after a malformed frame. A successor can retry within the grace period.
-The helper watches the successor for exit. Resuming requires an explicit
-request and the existing deadline remains effective throughout. Grace
-defaults to zero.
+The helper watches the successor for exit. While that successor is alive
+and attached, only it can attach again, with the current ticket. This
+recovers control when a timeout, a lost acknowledgement or an unmatched
+reply invalidated the driver's side of the FIFO channel, which the helper
+cannot see because peer closure of a FIFO opened for reading and writing
+produces no end of file. The driver discards stale reply bytes and skips
+whole replies with other IDs before accepting the acknowledgement. No other
+process can take over a live attachment, and the helper still stops the
+guest when the successor exits and the grace period ends unattached.
+Resuming requires an explicit request and the existing deadline remains
+effective throughout. Grace defaults to zero.
+
+A launch the backend refuses before any helper can have run (the helper
+cannot be spawned, or it was reaped before receiving a request) is recorded
+as stopped with explicit proof that the generation never ran, so a retry or
+destroy on the same boot needs no helper identity. A launch that may have
+started a helper stays uncertain.
 
 The service UID and root are trusted. A same-UID process can read the fresh
 ticket, write or interleave frames, pass another process's PID, and tamper

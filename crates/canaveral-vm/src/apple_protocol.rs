@@ -128,7 +128,11 @@ pub fn write<W: Write, T: Serialize>(mut output: W, frame: &Frame<T>) -> io::Res
     if body.len() > MAX_FRAME {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    output.write_all(&(body.len() as u32).to_be_bytes())?;
-    output.write_all(&body)?;
+    // One write per frame: a small frame then reaches a pipe or FIFO whole or
+    // not at all, so an abandoned exchange cannot leave half a frame behind.
+    let mut bytes = Vec::with_capacity(4 + body.len());
+    bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&body);
+    output.write_all(&bytes)?;
     output.flush()
 }

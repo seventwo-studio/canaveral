@@ -925,6 +925,13 @@ coverage:
           - apple_driver::faults_cannot_confirm_a_running_or_stale_guest_stopped
           - apple_driver::helper_exit_cannot_authorize_stop_acknowledgement_or_destroy
   - capabilities:
+      - feature:vm-apple-launch-failure-proof
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::launch_refused_before_any_helper_permits_retry_and_destroy]
+      - job: core/apple-helper
+        tests: [apple_native::native_launch_failure_permits_retry_and_destroy]
+  - capabilities:
       - feature:vm-apple-instance-locks
     checks:
       - job: core/vm-driver
@@ -973,6 +980,13 @@ coverage:
         tests:
           - CanaveralVMHelperTests::ProtocolTests.testAttachTicketCanOnlyBeUsedOnce
           - CanaveralVMHelperTests::ProtocolTests.testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected
+  - capabilities:
+      - feature:vm-apple-same-parent-reattach
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_recovery_and_descriptor_cleanup
+          - CanaveralVMHelperTests::ProtocolTests.testOnlyTheLiveFIFOParentCanAttachAgainOutsideTheGracePeriod
   - capabilities:
       - feature:vm-apple-overlay-identity
     checks:

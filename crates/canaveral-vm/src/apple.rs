@@ -50,6 +50,10 @@ pub trait Backend: Send + Sync + 'static {
     fn release(&self, _run: &RunRef) {}
     fn probe(&self) -> Result<Probe>;
     fn now(&self) -> Result<ContinuousInstant>;
+    /// Return `DriverError::Failed` only when no helper process for this
+    /// generation can have started, or one started and was reaped before any
+    /// request reached it. The driver records that as proof that the
+    /// generation never ran. Any other doubt must be `OutcomeUnknown`.
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>>;
     fn recover(&self, run: &RunRef, directory: &Path) -> Result<Recovery>;
     fn stopped_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
@@ -83,6 +87,9 @@ struct Run {
     state: VmState,
     #[serde(default)]
     framework_stop_confirmed: bool,
+    /// The backend refused the launch before any helper could run.
+    #[serde(default)]
+    never_launched: bool,
 }
 
 struct Session {
@@ -286,7 +293,9 @@ impl<B: Backend> AppleDriver<B> {
     fn has_stop_proof(&self, directory: &Path, run: &Run) -> Result<bool> {
         // Legacy records used Stopped for both confirmed and acknowledged exits.
         if run.state == VmState::Stopped
-            && (run.framework_stop_confirmed || self.backend.helper_exit_proves_containment())
+            && (run.framework_stop_confirmed
+                || run.never_launched
+                || self.backend.helper_exit_proves_containment())
         {
             return Ok(true);
         }
@@ -421,11 +430,15 @@ impl<B: Backend> AppleDriver<B> {
             supervised,
             state: VmState::LaunchUnknown,
             framework_stop_confirmed: false,
+            never_launched: false,
         };
         save(&directory.join("run.json"), &run)?;
         let channel = match self.backend.launch(&reference, &directory) {
             Err(error @ DriverError::Failed(_)) => {
+                // Backend contract: Failed means no helper ran for this
+                // generation, so retry and destroy need no helper identity.
                 run.state = VmState::Stopped;
+                run.never_launched = true;
                 save(&directory.join("run.json"), &run)?;
                 return Err(error);
             }

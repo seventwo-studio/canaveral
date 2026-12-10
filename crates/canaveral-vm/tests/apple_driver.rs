@@ -156,6 +156,8 @@ struct FakeBackend {
     cut: Arc<Mutex<Option<LaunchCut>>>,
     configure_gate: Arc<Mutex<Option<ConfigureGate>>>,
     helper_exit_unknown: bool,
+    /// Refuse the next launch with this error before any helper exists.
+    refuse_launch: Arc<Mutex<Option<DriverError>>>,
 }
 
 impl Backend for FakeBackend {
@@ -180,6 +182,9 @@ impl Backend for FakeBackend {
     }
 
     fn launch(&self, run: &RunRef, _: &Path) -> Result<Box<dyn Channel>> {
+        if let Some(error) = self.refuse_launch.lock().unwrap().take() {
+            return Err(error);
+        }
         let cut = self.cut.lock().unwrap().take();
         let guest = Guest {
             run: run.clone(),
@@ -367,6 +372,43 @@ fn helper_exit_cannot_authorize_stop_acknowledgement_or_destroy() {
         .remove("framework_stop_confirmed");
     fs::write(file, serde_json::to_vec(&legacy).unwrap()).unwrap();
     assert_eq!(successor.force_stop(&run), Err(unknown));
+    assert_eq!(successor.destroy(&instance), Err(unknown));
+}
+
+#[test]
+fn launch_refused_before_any_helper_permits_retry_and_destroy() {
+    let mut fixture = TestFixture::new();
+    // Like Virtualization: helper exit never proves containment.
+    fixture.backend.helper_exit_unknown = true;
+    let driver = fixture.reopen();
+    let id = Uuid::new_v4();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let refused = DriverError::Failed(ErrorCode::CannotLaunchWatchdog);
+    *fixture.backend.refuse_launch.lock().unwrap() = Some(refused);
+    assert_eq!(driver.start(&instance), Err(refused));
+    let successor = fixture.reopen();
+    assert_eq!(
+        successor.observe(&instance).unwrap().state,
+        VmState::Stopped
+    );
+    // A retry reaches the backend again instead of reporting uncertainty.
+    *fixture.backend.refuse_launch.lock().unwrap() = Some(refused);
+    assert_eq!(successor.start_paused(&instance), Err(refused));
+    let run = successor.start(&instance).unwrap();
+    assert_eq!(successor.force_stop(&run), Ok(StopOutcome::Stopped));
+    *fixture.backend.refuse_launch.lock().unwrap() = Some(refused);
+    assert_eq!(successor.start(&instance), Err(refused));
+    successor.destroy(&instance).unwrap();
+
+    // A launch that may have started a helper stays uncertain.
+    let id = Uuid::new_v4();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let interrupted = DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch);
+    *fixture.backend.refuse_launch.lock().unwrap() = Some(interrupted);
+    assert_eq!(driver.start(&instance), Err(interrupted));
+    let unknown = DriverError::OutcomeUnknown(ErrorCode::CannotObserveHypervisorState);
+    assert_eq!(successor.observe(&instance), Err(unknown));
+    assert_eq!(successor.start(&instance), Err(unknown));
     assert_eq!(successor.destroy(&instance), Err(unknown));
 }
 
