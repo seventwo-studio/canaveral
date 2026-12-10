@@ -114,9 +114,11 @@ fn run(start: Start) -> Option<ExitCode> {
 }
 
 /// Serve one diagnostic connection on standard input and output through
-/// non-blocking descriptors driven by the reactor, so no write runs past
-/// the abort-acknowledgement deadline. Blocking mode is restored where it
-/// was changed once the channel has closed.
+/// non-blocking descriptors driven by the reactor, whose every write is
+/// checked against the abort-acknowledgement deadline just before it is
+/// made (see [`crate::server`]). Blocking mode is restored where it was
+/// changed once the channel has closed, but not if a fatal signal kills
+/// the process.
 #[cfg(unix)]
 async fn serve_stdio(
     agent: &Shared<Agent>,

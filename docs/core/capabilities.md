@@ -447,13 +447,40 @@ acknowledge a received abort. The node must acknowledge the agent's aborts in
 turn. Missing these required responses is a protocol violation. Protocol
 violations and transport failures close the channel.
 
-Invariant: the agent closes the channel with `PeerDeadline(AbortAck)` no
-later than 10 seconds after it sends an abort that stays unacknowledged,
-whatever its request loop is doing, and writes no frame after that
-deadline. The deadline starts when the session accepts the abort. Neither
-Pings that keep the channel alive nor a node that stops reading can stretch
-it to the 30-second frame timeout, and neither can a capability call that
-blocks:
+Abort-acknowledgement contract. When the agent sends an abort that the
+node does not acknowledge within 10 seconds, the agent guarantees:
+
+1. Every individual write system call on the transport is immediately
+   preceded by a deadline check, with nothing between the check and the
+   call but the call itself: no await point, no lock and no allocation. A
+   call interrupted by a signal (`EINTR`) is retried only after a fresh
+   check. The agent makes no flush call, because no transport it accepts
+   buffers. After the deadline the agent therefore begins at most one
+   further write call per channel, namely one whose check passed before
+   the deadline; that call is non-blocking and writes at most
+   `MAX_WRITE_BYTES` (4096) bytes.
+2. No new frame is started after the deadline, and a frame in progress is
+   cut short.
+3. The channel is closed with `PeerDeadline(AbortAck)` no later than 10
+   seconds after the unacknowledged abort plus the scheduling delay of the
+   agent process. The node must treat the channel as failed at its own
+   deadline and must not rely on the agent's silence as the only signal.
+   It can receive a frame that was cut short.
+4. This holds on transports whose writes are cancel-safe and
+   non-blocking. The type system carries that requirement: `serve` takes
+   only a writer that implements the sealed `Transport` trait, which the
+   crate implements for its own transports alone (the stdio
+   `NonBlocking` descriptor, the write half of a Tokio Unix stream socket
+   for broker channels, and Tokio's in-memory duplex stream). A writer
+   whose writes run on a background thread, such as Tokio's own standard
+   output, does not compile.
+
+No user-space program can make a clock check atomic with a system call: a
+thread descheduled between a passing check and its call still makes that
+call after the deadline. That is the one bounded call in (1). The deadline
+starts when the session accepts the abort. Neither Pings that keep the
+channel alive nor a node that stops reading can stretch it to the
+30-second frame timeout, and neither can a capability call that blocks:
 
 - Every synchronous target call (an operation, a tick, terminal output and
   detach) runs on a blocking thread. The task that serves the channel only
@@ -463,48 +490,70 @@ blocks:
   wherever it waits, including in a target call, whose result is then
   discarded. A mutation's reply stays in its receipt for a retry.
 - Every frame is encoded first, then the earliest deadline is checked,
-  then its bytes are written. Each individual write call on the transport
-  checks the deadline again at the transport boundary and refuses at or
-  after it, and the whole write is cut off at it. A frame can therefore end
-  short at the deadline; the channel closes then and the frame is never
-  completed.
-- Cutting a write off stops it only on a transport whose writes are
-  cancellable, where dropping the write leaves no system call running. A
-  broker channel is a non-blocking socket driven by the reactor. In stdio
-  mode the agent duplicates standard input and output, sets `O_NONBLOCK`
-  and drives them from the reactor too, so every `write(2)` transfers bytes
-  at once or fails with `EAGAIN`. Tokio's own standard output, which writes
-  on a blocking thread that outlives a dropped write, is not used. A
-  platform without such a transport serves no stdio mode: the Windows
-  executable refuses to serve.
+  then its bytes are written in calls of at most `MAX_WRITE_BYTES`, each
+  through the transport's checked write: the transport waits until the
+  reactor reports it writable, runs the check and, only if it passes,
+  makes one `write(2)`. The whole write is also cut off at the deadline.
+- Cutting a write off stops it because dropping the write leaves no
+  system call running. A broker channel is a non-blocking socket driven by
+  the reactor. In stdio mode the agent duplicates standard input and
+  output, sets `O_NONBLOCK` and drives them from the reactor too, so every
+  `write(2)` transfers bytes at once or fails with `EAGAIN`. A platform
+  without such a transport serves no stdio mode: the Windows executable
+  refuses to serve.
 - The agent releases the transport before disconnect cleanup runs. That
   cleanup is itself a target call and waits for a call still running.
   Releasing a broker channel closes its socket. In stdio mode the agent
   stops writing at once, but standard output closes only when the process
   exits.
 
-`no_byte_after_the_abort_deadline_on_a_real_pipe` fills a real pipe so a
-frame blocks, lets the deadline pass, drains the reader and finds no byte
-of that frame.
+`at_most_one_bounded_write_after_the_abort_deadline_on_a_real_pipe` fills a
+real pipe so a frame blocks, lets the deadline pass, drains the reader and
+finds at most one bounded call after the filler. Unit tests check that a
+failed check makes no write call, that an `EINTR` at or after the deadline
+writes nothing more, and that no call is handed more than
+`MAX_WRITE_BYTES`, on a real pipe, a real socket and the frame writer.
 
 `O_NONBLOCK` belongs to the open file description, so every holder of
 standard input or output sees it while the agent serves. The agent records
 for each description whether the flag was already set and clears it again
 only where it set it, after the channel has closed and before it writes
-anything to standard error. Its children never inherit its standard input
-or output. The supervisor gives stdio mode pipes, sockets or terminals that
-nothing relying on blocking mode shares; a regular file is refused.
+anything to standard error. That restore runs on return and on unwind, but
+not when a fatal signal kills the agent (or it aborts): the description is
+then left in non-blocking mode, and the agent installs no signal handler
+to change that. Its children never inherit its standard input or output.
+The supervisor gives stdio mode pipes, sockets or terminals that nothing
+relying on blocking mode shares; a regular file is refused.
 
-Work after close: closing a channel first sets its closed marker, then
-releases the transport, then runs disconnect cleanup. Every target call
-checks the marker after it has acquired the target and does not start
-once it is set, so a call queued behind a running one never runs after
-close. A call already running when the channel closes may complete; a
-mutation's reply then stays in its receipt for a retry, and it is never
+Work after close: a guard owns the transport for the whole of `serve` and
+closes the channel on every exit, whether `serve` returns, fails, is
+cancelled by dropping its future or panics. Closing sets the channel's
+closed marker, then releases the transport, then schedules disconnect
+cleanup on the blocking pool; a returning `serve` waits for it. Every
+target call checks the marker after it has acquired the target and does
+not start once it is set, so a call queued behind a running one never runs
+after close. A call already running when the channel closes may complete;
+a mutation's reply then stays in its receipt for a retry, and it is never
 written to the closed channel. Disconnect cleanup runs exactly once per
-channel, after any call that was already running returns, and no call of
-that channel starts after it. `queued_call_never_runs_after_close` checks
-this.
+`serve` call, also when the handshake fails, after any call that was
+already running returns, and no call of that channel starts after it.
+Outside a Tokio runtime the cleanup runs inline. When the runtime is
+shutting down, its blocking pool drops the cleanup job unrun, and dropping
+the job runs the cleanup on the dropping thread instead. It is skipped
+only if the process exits before that thread gets there, for example
+right after `Runtime::shutdown_background`; the executable then runs
+`Agent::shutdown` itself. `queued_call_never_runs_after_close` and
+`aborted_serve_never_runs_a_queued_call` check this.
+
+A target call that panics is reported as a failed call: its channel closes
+with `Fault::Io` and starts no further call. The target's lock stays
+poisoned, so every later call through any channel fails the same way and
+closes its channel, and the broker's own tick ends the broker. Disconnect
+cleanup still runs, once for each channel that was open or opens later,
+and the owner can still reach the target through `Shared::lock`, for
+example for `Agent::shutdown`. Both see the target as the panic left it,
+so a target must keep its cleanup state usable when a call stops part
+way. `a_panicking_call_still_disconnects_once` checks this.
 
 The serving task still runs session bookkeeping and the JSON encoding and
 decoding of one frame of at most 128 KiB itself; neither makes a system

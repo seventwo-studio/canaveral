@@ -34,9 +34,10 @@ pub mod executable;
 mod server;
 #[cfg(unix)]
 pub mod stdio;
+mod transport;
 #[cfg(unix)]
 pub use broker::{broker_from_fd, serve_broker};
-pub use server::{serve, serve_with_tick, ServedTarget, Shared, TICK};
+pub use server::{serve, serve_with_tick, ServedTarget, Shared, Transport, MAX_WRITE_BYTES, TICK};
 
 /// Why an agent refused to start.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

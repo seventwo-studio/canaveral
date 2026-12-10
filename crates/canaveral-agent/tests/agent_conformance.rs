@@ -1918,15 +1918,16 @@ fn fill_pipe(filler: &std::io::PipeWriter) -> usize {
     filled
 }
 
-/// No byte of any frame is written after the abort-acknowledgement
-/// deadline, over a real pipe as in stdio mode. The node stops reading
-/// after the agent's abort, the pipe is filled so the agent's next frame
-/// blocks, and the deadline passes. The reader then drains the pipe: it
-/// holds only the filler, and end of file follows, because the agent's
-/// cancelled write left no system call running that could complete once
-/// the pipe has room.
+/// After the abort-acknowledgement deadline the agent begins at most one
+/// further write call, of at most `MAX_WRITE_BYTES`, over a real pipe as in
+/// stdio mode. The node stops reading after the agent's abort, the pipe is
+/// filled so the agent's next frame blocks, and the deadline passes. The
+/// reader then drains the pipe: it holds the filler and at most that one
+/// bounded call, and end of file follows, because the agent's cancelled
+/// write left no system call running that could complete once the pipe has
+/// room.
 #[tokio::test(start_paused = true)]
-async fn no_byte_after_the_abort_deadline_on_a_real_pipe() {
+async fn at_most_one_bounded_write_after_the_abort_deadline_on_a_real_pipe() {
     use std::os::fd::OwnedFd;
     use tokio::io::AsyncReadExt;
     let root = workspace();
@@ -1985,18 +1986,22 @@ async fn no_byte_after_the_abort_deadline_on_a_real_pipe() {
         Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
     );
     assert_eq!(aborted.elapsed(), Duration::from_secs(10));
-    // Drain: the filler, then end of file. Nothing of the Pong arrives,
-    // however long the reader waits for it. Real time from here: a child
-    // forked by a concurrent test can hold the write end until its exec,
-    // and the paused clock would expire the bound at once.
+    // Drain: the filler, at most one bounded call, then end of file.
+    // Real time from here: a child forked by a concurrent test can hold the
+    // write end until its exec, and the paused clock would expire the bound
+    // at once.
     tokio::time::resume();
     let mut drained = Vec::new();
     tokio::time::timeout(OBSERVE, client.reader.read_to_end(&mut drained))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(drained.len(), filled, "no byte after the deadline");
-    assert!(drained.iter().all(|byte| *byte == 0));
+    assert!(
+        drained.len() >= filled && drained.len() - filled <= canaveral_agent::MAX_WRITE_BYTES,
+        "at most one bounded write after the deadline: {} of {filled}",
+        drained.len()
+    );
+    assert!(drained[..filled].iter().all(|byte| *byte == 0));
 }
 
 /// The state a recording target shares with its test.
@@ -2174,4 +2179,212 @@ async fn queued_call_never_runs_after_close() {
         2,
         "exactly once per channel: {events:?}"
     );
+}
+
+/// Work after close when the `serve` future is dropped: channel A runs
+/// mutation 1, which blocks holding the target, and channel B dispatches
+/// mutation 2, which queues behind it. B's task is then aborted. Mutation 2
+/// never runs, and B's `disconnected` runs exactly once, after mutation 1
+/// returns.
+#[tokio::test(start_paused = true)]
+async fn aborted_serve_never_runs_a_queued_call() {
+    let log = Log::default();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let shared = std::sync::Arc::new(Shared::new(Recording {
+        advertisement: Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: Vec::new(),
+            limits: Limits::default(),
+        },
+        log: log.clone(),
+        entered: Some(entered),
+        release: stalled,
+    }));
+    let quiet = Duration::from_secs(3_600);
+    let serve = |shared: std::sync::Arc<Shared<Recording>>| {
+        let (a, b) = tokio::io::duplex(8192);
+        let (a_read, a_write) = tokio::io::split(a);
+        let task = tokio::spawn(async move {
+            canaveral_agent::serve_with_tick(&shared, Some(binding()), a_read, a_write, quiet).await
+        });
+        (b, task)
+    };
+    let mutation = |id: u64, mutation: u64| Message::Request {
+        id,
+        request: Request::new(
+            Operation::FilesWrite,
+            Some(mutation),
+            Path {
+                path: format!("m{mutation}"),
+            },
+        )
+        .unwrap(),
+    };
+    let (a, a_task) = serve(shared.clone());
+    let (a_read, a_write) = tokio::io::split(a);
+    let mut first = Client::connect(a_read, a_write, binding()).await;
+    first.progress().await;
+    let (b, b_task) = serve(shared.clone());
+    let (b_read, b_write) = tokio::io::split(b);
+    let mut second = Client::connect(b_read, b_write, binding()).await;
+    second.progress().await;
+    first.send(mutation(1, 1)).await;
+    started.await.unwrap();
+    // B reads mutation 2, answers the Ping, and in the same step dispatches
+    // the mutation, whose call then waits for the target.
+    second.send(mutation(1, 2)).await;
+    second.progress().await;
+    b_task.abort();
+    assert!(b_task.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    // Give the queued call and the cleanup every chance to run.
+    for _ in 0..50 {
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(10)))
+            .await
+            .unwrap();
+        if log.events().len() >= 3 {
+            break;
+        }
+    }
+    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(100)))
+        .await
+        .unwrap();
+    let events = log.events();
+    assert_eq!(
+        events,
+        ["start 1", "end 1", "disconnected"],
+        "B disconnects once, after mutation 1, and mutation 2 never runs"
+    );
+    assert_eq!(
+        first.receive().await,
+        Message::Reply {
+            id: 1,
+            reply: Reply::Error(Error::Conflict),
+        }
+    );
+    drop(first);
+    assert!(matches!(
+        a_task.await.unwrap(),
+        Err(Fault::Disconnected | Fault::Idle)
+    ));
+}
+
+/// A target whose mutation 1 panics, recording every call.
+struct Panicking {
+    advertisement: Advertisement,
+    log: Log,
+}
+
+impl Target for Panicking {
+    fn advertisement(&self) -> &Advertisement {
+        &self.advertisement
+    }
+
+    fn invoke(&mut self, request: Request) -> Reply {
+        let mutation = request.mutation.unwrap_or(0);
+        self.log.push(format!("start {mutation}"));
+        if mutation == 1 {
+            panic!("mutation 1 panics");
+        }
+        Reply::Error(Error::Conflict)
+    }
+}
+
+impl canaveral_agent::ServedTarget for Panicking {
+    fn accepts(&self, _binding: &Binding) -> bool {
+        true
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.log.push("tick");
+        Ok(())
+    }
+
+    fn disconnected(&mut self) {
+        self.log.push("disconnected");
+    }
+}
+
+/// A target call that panics is a failed call: the channel closes with
+/// `Fault::Io`, the request pipelined behind it never starts, and
+/// `disconnected` still runs exactly once, on the target as the panic left
+/// it. A later channel on the same target starts no call either.
+#[tokio::test]
+async fn a_panicking_call_still_disconnects_once() {
+    let log = Log::default();
+    let shared = std::sync::Arc::new(Shared::new(Panicking {
+        advertisement: Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: Vec::new(),
+            limits: Limits::default(),
+        },
+        log: log.clone(),
+    }));
+    let quiet = Duration::from_secs(3_600);
+    let (a, b) = tokio::io::duplex(8192);
+    let (a_read, a_write) = tokio::io::split(a);
+    let task = tokio::spawn({
+        let shared = shared.clone();
+        async move {
+            canaveral_agent::serve_with_tick(&shared, Some(binding()), a_read, a_write, quiet).await
+        }
+    });
+    let (b_read, b_write) = tokio::io::split(b);
+    let mut client = Client::connect(b_read, b_write, binding()).await;
+    let mutation = |id: u64, mutation: u64| Message::Request {
+        id,
+        request: Request::new(
+            Operation::FilesWrite,
+            Some(mutation),
+            Path {
+                path: format!("m{mutation}"),
+            },
+        )
+        .unwrap(),
+    };
+    client.send(mutation(1, 1)).await;
+    client.send(mutation(2, 2)).await;
+    assert_eq!(
+        tokio::time::timeout(OBSERVE, task).await.unwrap().unwrap(),
+        Err(Fault::Io)
+    );
+    // Ticks before the panic ran; nothing but cleanup runs after it.
+    assert_eq!(since_panic(&log), ["start 1", "disconnected"]);
+    // A later channel: its first call fails, it closes, and it too
+    // disconnects once.
+    let (a, b) = tokio::io::duplex(8192);
+    let (a_read, a_write) = tokio::io::split(a);
+    let later = tokio::spawn({
+        let shared = shared.clone();
+        async move {
+            canaveral_agent::serve_with_tick(&shared, Some(binding()), a_read, a_write, quiet).await
+        }
+    });
+    let (b_read, mut b_write) = tokio::io::split(b);
+    let mut session = Session::new(Side::Node, binding()).unwrap();
+    let hello = Message::Hello {
+        versions: vec![wire::VERSION],
+        contract_versions: vec![canaveral_capability::VERSION],
+        binding: binding(),
+    };
+    session.outgoing(&hello).unwrap();
+    // The channel can already have closed on its first tick.
+    let _ = wire::send(&mut b_write, &hello, OBSERVE).await;
+    assert_eq!(
+        tokio::time::timeout(OBSERVE, later).await.unwrap().unwrap(),
+        Err(Fault::Io)
+    );
+    drop(b_read);
+    assert_eq!(
+        since_panic(&log),
+        ["start 1", "disconnected", "disconnected"]
+    );
+}
+
+/// The events from the panicking call on.
+fn since_panic(log: &Log) -> Vec<String> {
+    let events = log.events();
+    let start = events.iter().position(|event| event == "start 1").unwrap();
+    events[start..].to_vec()
 }

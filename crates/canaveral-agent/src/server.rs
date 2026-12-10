@@ -1,11 +1,36 @@
 //! The agent's side of one channel.
 //!
-//! # Abort-acknowledgement deadline invariant
+//! # Abort-acknowledgement deadline contract
 //!
-//! The channel closes with `PeerDeadline(AbortAck)` no later than the
-//! documented 10 s (`Deadlines::stream_abort_ack`) after this side sends an
-//! abort that the node does not acknowledge, whatever the request loop is
-//! doing, and no frame is written after that deadline.
+//! When this side sends an abort that the node does not acknowledge within
+//! the documented 10 s (`Deadlines::stream_abort_ack`), the agent
+//! guarantees:
+//!
+//! 1. Every individual write system call on the transport is immediately
+//!    preceded by a deadline check, with nothing between the check and the
+//!    call but the call itself: no await point, no lock and no allocation.
+//!    A call interrupted by a signal (`EINTR`) is retried only after a
+//!    fresh check. The agent makes no flush call, because no transport it
+//!    accepts buffers. After the deadline the agent therefore begins at
+//!    most one further write call per channel, namely one whose check
+//!    passed before the deadline; that call is non-blocking and writes at
+//!    most [`MAX_WRITE_BYTES`] (4096) bytes.
+//! 2. No new frame is started after the deadline, and a frame in progress
+//!    is cut short.
+//! 3. The channel is closed with `PeerDeadline(AbortAck)` no later than
+//!    10 s after the unacknowledged abort plus the scheduling delay of the
+//!    agent process. The node must treat the channel as failed at its own
+//!    deadline and must not rely on the agent's silence as the only signal.
+//!    It can receive a frame that was cut short.
+//! 4. This holds on transports whose writes are cancel-safe and
+//!    non-blocking. The sealed [`Transport`] trait carries that
+//!    requirement: [`serve`] accepts only the transports this crate ships.
+//!
+//! No user-space program can make a clock check atomic with a system call:
+//! a thread descheduled between a passing check and its call still makes
+//! that call after the deadline. That is the one bounded call in (1).
+//!
+//! How the agent keeps it:
 //!
 //! - The deadline is taken when the session accepts the abort, before its
 //!   frame is written.
@@ -17,36 +42,55 @@
 //!   drops the request loop wherever it is waiting, including in a target
 //!   call, whose result is then discarded.
 //! - Every frame is encoded first, then the earliest deadline is checked,
-//!   then the bytes are written. Each individual write call on the
-//!   transport checks the deadline again and refuses at or after it, and
-//!   the whole write is cut off at it. A frame can therefore be cut short
-//!   at the deadline; the channel is closed then and the partial frame is
-//!   never completed.
-//! - That cut-off stops writing only on a transport whose writes are
-//!   cancellable: dropping the write leaves no system call running. Broker
-//!   channels are non-blocking sockets driven by the reactor, and the stdio
-//!   transport is [`crate::stdio::NonBlocking`]. Tokio's own standard
-//!   output, whose writes run on a blocking thread, is not used. A platform
-//!   without such a transport serves no stdio mode.
-//! - The transport is dropped before disconnect cleanup runs. That cleanup
-//!   is itself a target call, so it waits for a call still running on the
-//!   blocking thread, after the channel has closed.
+//!   then the bytes are written in calls through the transport's checked
+//!   write ([`crate::transport::checked`]), each handed at most
+//!   [`MAX_WRITE_BYTES`]. The whole write is also cut off at the deadline.
+//! - The transport is released before disconnect cleanup runs. That
+//!   cleanup is itself a target call, so it waits for a call still running
+//!   on the blocking thread, after the channel has closed.
 //!
 //! # Work after close
 //!
-//! Closing a channel first sets its closed marker, then releases the
-//! transport, then runs `disconnected`. Every call checks the marker after
-//! it has acquired the target and does not start once it is set. A call
+//! A guard owns the transport for the whole of [`serve_with_tick`] and
+//! closes the channel on every exit: return, error, cancellation of the
+//! `serve` future and panic. Closing sets the channel's closed marker, then
+//! releases the transport, then schedules `disconnected` on the blocking
+//! pool; on a return `serve` waits for it. Every call checks the marker
+//! after it has acquired the target and does not start once it is set, so
+//! a call queued behind a running one never runs after close. A call
 //! already running when the channel closes may complete; a mutation's
 //! reply then stays in its receipt for a retry, and `disconnected` runs
-//! after it returns. `disconnected` runs exactly once per channel, and no
-//! call of that channel starts after it.
+//! after it returns. `disconnected` runs exactly once per `serve` call,
+//! also when the handshake fails, and no call of that channel starts after
+//! it.
+//!
+//! `disconnected` is not lost when it cannot be scheduled. Outside a Tokio
+//! runtime it runs inline. When the runtime is shutting down, the blocking
+//! pool drops the job without running it, or drains it unrun from its
+//! queue; dropping the job runs `disconnected` on the thread that drops
+//! it, still after any running call. It is skipped only if the process
+//! exits before that thread gets there, for example right after
+//! `Runtime::shutdown_background`; the executable runs `Agent::shutdown`
+//! itself after that.
+//!
+//! # A target call that panicked
+//!
+//! The panic is reported as a failed call: the channel that made the call
+//! closes with `Fault::Io`, and no further call of that channel starts.
+//! The target's lock stays poisoned, so every later call through any
+//! channel fails the same way and closes its channel, and the broker's own
+//! tick ends the broker. The target then receives only `disconnected`,
+//! once for each channel that was open or opens later, and what its owner
+//! does through [`Shared::lock`], such as `Agent::shutdown`. Both see the
+//! target as the panic left it, so a target must keep its cleanup state
+//! usable when a call stops part way.
 //!
 //! What still runs synchronously on the connection task is in-memory
 //! session bookkeeping and the JSON encoding and decoding of one frame of
 //! at most 128 KiB. No target code and no file or process system call runs
 //! there.
 
+pub use crate::transport::{Transport, MAX_WRITE_BYTES};
 use canaveral_agent_protocol::{
     self as protocol, Binding, DeadlineKind, Deadlines, Fault, Message, Session, Side,
     StreamBinding, IO_TIMEOUT,
@@ -54,12 +98,10 @@ use canaveral_agent_protocol::{
 use canaveral_capability::{Advertisement, ByteRange, Error, Reply, Request, Target, TerminalRead};
 use std::collections::BTreeMap;
 use std::io;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncRead;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -168,25 +210,92 @@ impl<T: ServedTarget + Send + 'static> Channel<'_, T> {
             .await?
             .map_err(|_| Fault::Io)
     }
+}
 
+/// Owns a channel's transport and closes the channel on every exit of
+/// `serve`: return, error, cancellation and panic.
+struct Open<T: ServedTarget + Send + 'static, X> {
+    target: Arc<Mutex<T>>,
+    closed: Arc<AtomicBool>,
+    transport: Option<X>,
+    scheduled: bool,
+}
+
+impl<T: ServedTarget + Send + 'static, X> Open<T, X> {
     /// Set the closed marker, so no queued or later call of this channel
-    /// starts, release the transport, then run `disconnected` once, after
-    /// any call that is already running.
-    async fn close(&self, transport: impl Sized) -> protocol::Result<()> {
+    /// starts, release the transport, then schedule `disconnected` once, to
+    /// run after any call that is already running. Later calls do nothing.
+    fn close(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        if std::mem::replace(&mut self.scheduled, true) {
+            return None;
+        }
         self.closed.store(true, Ordering::SeqCst);
-        drop(transport);
-        self.shared.run(None, |target| target.disconnected()).await
+        drop(self.transport.take());
+        let disconnect = Disconnect(Some(Arc::clone(&self.target)));
+        match tokio::runtime::Handle::try_current() {
+            // A pool that is shutting down drops the job unrun; dropping
+            // `disconnect` then runs it on the dropping thread.
+            Ok(runtime) => Some(runtime.spawn_blocking(move || disconnect.run())),
+            Err(_) => {
+                disconnect.run();
+                None
+            }
+        }
+    }
+
+    /// Close on return and wait for `disconnected`.
+    async fn finish(mut self) -> protocol::Result<()> {
+        match self.close() {
+            Some(cleanup) => cleanup.await.map_err(|_| Fault::Io),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<T: ServedTarget + Send + 'static, X> Drop for Open<T, X> {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+/// Runs `disconnected` once: when run, or else when dropped. It takes the
+/// target as a panicked call left it, so cleanup still runs.
+struct Disconnect<T: ServedTarget>(Option<Arc<Mutex<T>>>);
+
+impl<T: ServedTarget> Disconnect<T> {
+    fn run(mut self) {
+        self.now();
+    }
+
+    fn now(&mut self) {
+        if let Some(target) = self.0.take() {
+            target
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .disconnected();
+        }
+    }
+}
+
+impl<T: ServedTarget> Drop for Disconnect<T> {
+    fn drop(&mut self) {
+        self.now();
     }
 }
 
 /// Serve one caller over a driver-provided byte stream. The binding is supplied
 /// by the driver, never inferred from the peer's hello. Keep the same target
 /// alive across connections for reconnect; its generation must stay fixed.
+///
+/// The writer must be a [`Transport`]: one of the non-blocking, cancel-safe
+/// transports this crate ships, on which the abort-acknowledgement contract
+/// holds. Dropping the returned future closes the channel as a return does,
+/// and `disconnected` still runs once.
 pub async fn serve<T: ServedTarget + Send + 'static>(
     target: &Shared<T>,
     binding: Binding,
     reader: impl AsyncRead + Unpin,
-    writer: impl AsyncWrite + Unpin,
+    writer: impl Transport,
 ) -> protocol::Result<()> {
     serve_with_tick(target, Some(binding), reader, writer, TICK).await
 }
@@ -196,18 +305,40 @@ pub async fn serve<T: ServedTarget + Send + 'static>(
 pub async fn serve_with_tick<T: ServedTarget + Send + 'static>(
     shared: &Shared<T>,
     expected: Option<Binding>,
-    mut reader: impl AsyncRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
+    reader: impl AsyncRead + Unpin,
+    writer: impl Transport,
+    interval: Duration,
+) -> protocol::Result<()> {
+    let mut open = Open {
+        target: Arc::clone(&shared.target),
+        closed: Arc::new(AtomicBool::new(false)),
+        transport: Some((reader, writer)),
+        scheduled: false,
+    };
+    let channel = Channel {
+        shared,
+        closed: Arc::clone(&open.closed),
+    };
+    let result = match open.transport.as_mut() {
+        Some((reader, writer)) => session(&channel, expected, reader, writer, interval).await,
+        None => Err(Fault::Unexpected),
+    };
+    // Mark the channel closed, then release the transport: the node sees
+    // the channel close even while a target call is still running.
+    let cleaned = open.finish().await;
+    result.and(cleaned)
+}
+
+async fn session<T: ServedTarget + Send + 'static>(
+    target: &Channel<'_, T>,
+    expected: Option<Binding>,
+    mut reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut impl Transport,
     interval: Duration,
 ) -> protocol::Result<()> {
     if interval.is_zero() {
         return Err(Fault::Limit);
     }
-    let target = Channel {
-        shared,
-        closed: Arc::new(AtomicBool::new(false)),
-    };
-    let target = &target;
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let hello = {
@@ -249,7 +380,7 @@ pub async fn serve_with_tick<T: ServedTarget + Send + 'static>(
     let mut aborts = Aborts::default();
     emit(
         &mut session,
-        &mut writer,
+        writer,
         &aborts,
         Message::Ready {
             version: protocol::VERSION,
@@ -259,20 +390,16 @@ pub async fn serve_with_tick<T: ServedTarget + Send + 'static>(
     )
     .await?;
     let watchdog = aborts.watchdog();
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         () = watchdog.expired() => Err(Fault::PeerDeadline(DeadlineKind::AbortAck)),
-        result = active(target, &mut session, &mut reader, &mut writer, tick, &mut aborts) => result,
-    };
-    // Mark the channel closed, then release the transport: the node sees
-    // the channel close even while a target call is still running.
-    target.close((reader, writer)).await?;
-    result
+        result = active(target, &mut session, reader, writer, tick, &mut aborts) => result,
+    }
 }
 
 async fn emit(
     session: &mut Session,
-    writer: &mut (impl AsyncWrite + Unpin),
+    writer: &mut impl Transport,
     aborts: &Aborts,
     message: Message,
 ) -> protocol::Result<()> {
@@ -341,7 +468,7 @@ impl Aborts {
     async fn send(
         &mut self,
         session: &mut Session,
-        writer: &mut (impl AsyncWrite + Unpin),
+        writer: &mut impl Transport,
         id: u64,
         error: Error,
     ) -> protocol::Result<()> {
@@ -366,17 +493,14 @@ impl Aborts {
 
     /// Write one frame within the frame timeout and before the earliest
     /// outstanding abort deadline. The frame is encoded first, then the
-    /// deadline is checked, then the bytes are written through
-    /// [`Deadlined`], which checks it again at every write call. The whole
+    /// deadline is checked, then the bytes are written by
+    /// [`write_frame`], whose every write call is immediately preceded by
+    /// the same check and is handed at most [`MAX_WRITE_BYTES`]. The whole
     /// write is also cut off at the deadline, so a frame can end short; the
     /// channel then closes. The checks come before the timer because a
     /// timeout polls its future first and a ready writer would otherwise
     /// still send.
-    async fn write(
-        &self,
-        writer: &mut (impl AsyncWrite + Unpin),
-        message: &Message,
-    ) -> protocol::Result<()> {
+    async fn write(&self, writer: &mut impl Transport, message: &Message) -> protocol::Result<()> {
         let frame = protocol::encode(message)?;
         let deadline = self.earliest();
         let expired = || Fault::PeerDeadline(DeadlineKind::AbortAck);
@@ -385,19 +509,19 @@ impl Aborts {
         }
         let budget = Instant::now() + IO_TIMEOUT;
         let cutoff = deadline.map_or(budget, |at| at.min(budget));
-        let mut transport = Deadlined {
-            inner: writer,
-            deadline,
-            refused: false,
+        let refused = AtomicBool::new(false);
+        let mut check = || {
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                refused.store(true, Ordering::Relaxed);
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
         };
-        let written = tokio::time::timeout_at(cutoff, async {
-            transport.write_all(&frame).await?;
-            transport.flush().await
-        })
-        .await;
+        let written =
+            tokio::time::timeout_at(cutoff, write_frame(writer, &frame, &mut check)).await;
         match written {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) if transport.refused => Err(expired()),
+            Ok(Err(_)) if refused.load(Ordering::Relaxed) => Err(expired()),
             Ok(Err(_)) => Err(Fault::Io),
             Err(_) if deadline.is_some_and(|at| at <= budget) => Err(expired()),
             Err(_) => Err(Fault::Deadline),
@@ -405,43 +529,24 @@ impl Aborts {
     }
 }
 
-/// The transport boundary: every write and flush call checks the abort
-/// deadline first and refuses at or after it, so no write call starts
-/// past the deadline even when the writer is ready.
-struct Deadlined<'a, W> {
-    inner: &'a mut W,
-    deadline: Option<Instant>,
-    refused: bool,
-}
-
-impl<W> Deadlined<'_, W> {
-    fn check(&mut self) -> io::Result<()> {
-        if self.deadline.is_some_and(|at| Instant::now() >= at) {
-            self.refused = true;
-            return Err(io::ErrorKind::TimedOut.into());
+/// Write `frame` in write calls of at most [`MAX_WRITE_BYTES`], each
+/// immediately preceded by `check`, which refuses at or after the abort
+/// deadline. No flush follows: a [`Transport`] does not buffer.
+async fn write_frame(
+    writer: &mut impl Transport,
+    frame: &[u8],
+    check: &mut (impl FnMut() -> io::Result<()> + Send),
+) -> io::Result<()> {
+    let mut written = 0;
+    while written < frame.len() {
+        let rest = &frame[written..frame.len().min(written + MAX_WRITE_BYTES)];
+        let bytes = std::future::poll_fn(|cx| writer.poll_write_checked(cx, rest, check)).await?;
+        if bytes == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
         }
-        Ok(())
+        written += bytes;
     }
-}
-
-impl<W: AsyncWrite + Unpin> AsyncWrite for Deadlined<'_, W> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.check()?;
-        Pin::new(&mut *self.inner).poll_write(cx, data)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.check()?;
-        Pin::new(&mut *self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_shutdown(cx)
-    }
+    Ok(())
 }
 
 enum Event {
@@ -454,7 +559,7 @@ async fn active<T: ServedTarget + Send + 'static>(
     target: &Channel<'_, T>,
     session: &mut Session,
     reader: &mut (impl AsyncRead + Unpin),
-    writer: &mut (impl AsyncWrite + Unpin),
+    writer: &mut impl Transport,
     mut tick: tokio::time::Interval,
     aborts: &mut Aborts,
 ) -> protocol::Result<()> {
@@ -556,7 +661,7 @@ async fn active<T: ServedTarget + Send + 'static>(
 async fn pump<T: ServedTarget + Send + 'static>(
     target: &Channel<'_, T>,
     session: &mut Session,
-    writer: &mut (impl AsyncWrite + Unpin),
+    writer: &mut impl Transport,
     terminals: &mut BTreeMap<u64, TerminalRead>,
     aborts: &mut Aborts,
 ) -> protocol::Result<()> {
@@ -629,53 +734,88 @@ async fn pump<T: ServedTarget + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
+    use std::task::{Context, Poll};
 
-    /// A writer that is always ready and accepts one byte per call.
+    /// What a recording transport has seen.
     #[derive(Default)]
-    struct OneByte {
-        calls: usize,
-        written: Vec<u8>,
+    struct Seen {
+        /// Write calls it still accepts before it reports pending.
+        ready: usize,
+        /// The most bytes one call accepts.
+        accept: usize,
+        /// The length of the slice handed to each call that was made.
+        calls: Vec<usize>,
+        /// Checks that refused, so no call was made.
+        refused: usize,
     }
 
-    impl AsyncWrite for OneByte {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
+    /// A transport that checks first, as the shipped ones do, then records
+    /// the call. It reports pending, before checking, once it has accepted
+    /// its ready calls.
+    #[derive(Clone, Default)]
+    struct Recorder(Rc<std::cell::RefCell<Seen>>);
+
+    impl Recorder {
+        fn new(ready: usize, accept: usize) -> Self {
+            Self(Rc::new(std::cell::RefCell::new(Seen {
+                ready,
+                accept,
+                ..Seen::default()
+            })))
+        }
+    }
+
+    impl crate::transport::sealed::Sealed for Recorder {
+        fn poll_write_checked(
+            &mut self,
             _cx: &mut Context<'_>,
             data: &[u8],
+            check: &mut dyn FnMut() -> io::Result<()>,
         ) -> Poll<io::Result<usize>> {
-            self.calls += 1;
-            self.written.extend_from_slice(&data[..1]);
-            Poll::Ready(Ok(1))
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.calls += 1;
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+            let mut seen = self.0.borrow_mut();
+            if seen.ready == 0 {
+                return Poll::Pending;
+            }
+            if let Err(error) = check() {
+                seen.refused += 1;
+                return Poll::Ready(Err(error));
+            }
+            seen.ready -= 1;
+            seen.calls.push(data.len());
+            Poll::Ready(Ok(data.len().min(seen.accept)))
         }
     }
 
-    /// Every individual write and flush call checks the deadline at the
-    /// transport boundary: a ready writer gets no call at or after it, even
-    /// in the middle of a frame.
+    /// Poll `future` once and report whether it finished.
+    async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx))).await
+    }
+
+    /// A frame in progress is cut short at the deadline: the write call
+    /// after it is checked and refused, and no call is made.
     #[tokio::test(start_paused = true)]
     async fn every_write_call_checks_the_deadline() {
-        let mut inner = OneByte::default();
-        let mut transport = Deadlined {
-            inner: &mut inner,
-            deadline: Some(Instant::now() + Duration::from_millis(10)),
-            refused: false,
-        };
-        assert_eq!(transport.write(b"abc").await.unwrap(), 1);
+        let mut aborts = Aborts::default();
+        aborts
+            .pending
+            .insert(1, Instant::now() + Duration::from_millis(10));
+        let recorder = Recorder::new(3, 1);
+        let mut transport = recorder.clone();
+        let message = Message::Pong { nonce: 1 };
+        let mut write = Box::pin(aborts.write(&mut transport, &message));
+        assert!(poll_once(&mut write).await.is_pending());
+        assert_eq!(recorder.0.borrow().calls.len(), 3);
         tokio::time::advance(Duration::from_millis(10)).await;
-        let refused = transport.write(b"bc").await.unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
-        assert!(transport.flush().await.is_err());
-        assert!(transport.refused);
-        assert_eq!((inner.calls, inner.written.as_slice()), (1, &b"a"[..]));
+        // The transport is ready again, so only the check stops the write.
+        recorder.0.borrow_mut().ready = usize::MAX;
+        assert_eq!(
+            poll_once(&mut write).await,
+            Poll::Ready(Err(Fault::PeerDeadline(DeadlineKind::AbortAck)))
+        );
+        drop(write);
+        let seen = recorder.0.borrow();
+        assert_eq!((seen.calls.len(), seen.refused), (3, 1));
     }
 
     /// A frame is encoded before the deadline is checked, and a frame whose
@@ -684,17 +824,117 @@ mod tests {
     async fn an_expired_frame_writes_nothing() {
         let mut aborts = Aborts::default();
         aborts.pending.insert(1, Instant::now());
-        let mut inner = OneByte::default();
+        let recorder = Recorder::new(usize::MAX, usize::MAX);
+        let mut transport = recorder.clone();
         assert_eq!(
-            aborts.write(&mut inner, &Message::Pong { nonce: 1 }).await,
+            aborts
+                .write(&mut transport, &Message::Pong { nonce: 1 })
+                .await,
             Err(Fault::PeerDeadline(DeadlineKind::AbortAck))
         );
-        assert_eq!(inner.calls, 0);
+        assert!(recorder.0.borrow().calls.is_empty());
         let source = include_str!("server.rs");
         let write = &source[source.find("    async fn write(").unwrap()..];
         let encode = write.find("protocol::encode(message)").unwrap();
         let check = write.find("Instant::now() >= at").unwrap();
-        let send = write.find("write_all(&frame)").unwrap();
+        let send = write.find("write_frame(writer, &frame").unwrap();
         assert!(encode < check && check < send, "encode, check, then write");
+    }
+
+    /// No write call is handed more than `MAX_WRITE_BYTES`, so a frame
+    /// with a full data chunk goes out in bounded calls.
+    #[tokio::test(start_paused = true)]
+    async fn write_calls_are_capped() {
+        let mut aborts = Aborts::default();
+        aborts
+            .pending
+            .insert(1, Instant::now() + Duration::from_secs(10));
+        let recorder = Recorder::new(usize::MAX, usize::MAX);
+        let mut transport = recorder.clone();
+        let message = Message::StreamData {
+            id: 1,
+            offset: 0,
+            data: canaveral_capability::Bytes::new(vec![7; canaveral_capability::CHUNK_BYTES])
+                .unwrap(),
+        };
+        let frame = protocol::encode(&message).unwrap();
+        aborts.write(&mut transport, &message).await.unwrap();
+        let seen = recorder.0.borrow();
+        assert!(seen.calls.iter().all(|&bytes| bytes <= MAX_WRITE_BYTES));
+        assert_eq!(seen.calls.iter().sum::<usize>(), frame.len());
+        assert!(seen.calls.len() > frame.len() / MAX_WRITE_BYTES);
+    }
+
+    /// A target whose `disconnected` is counted.
+    struct Counted {
+        advertisement: Advertisement,
+        disconnected: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Target for Counted {
+        fn advertisement(&self) -> &Advertisement {
+            &self.advertisement
+        }
+
+        fn invoke(&mut self, _request: Request) -> Reply {
+            Reply::Error(Error::Io)
+        }
+    }
+
+    impl ServedTarget for Counted {
+        fn accepts(&self, _binding: &Binding) -> bool {
+            true
+        }
+
+        fn disconnected(&mut self) {
+            self.disconnected.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counted(count: &Arc<std::sync::atomic::AtomicUsize>) -> Arc<Mutex<Counted>> {
+        Arc::new(Mutex::new(Counted {
+            advertisement: Advertisement {
+                version: canaveral_capability::VERSION,
+                operations: Vec::new(),
+                limits: Default::default(),
+            },
+            disconnected: Arc::clone(count),
+        }))
+    }
+
+    fn open(target: &Arc<Mutex<Counted>>) -> Open<Counted, ()> {
+        Open {
+            target: Arc::clone(target),
+            closed: Arc::new(AtomicBool::new(false)),
+            transport: Some(()),
+            scheduled: false,
+        }
+    }
+
+    /// `disconnected` is not lost when it cannot be scheduled: outside a
+    /// runtime it runs inline, and on a runtime that is shutting down the
+    /// pool drops the job unrun, which runs it on the dropping thread.
+    /// Either way it runs once, after the marker is set and the transport
+    /// released.
+    #[test]
+    fn disconnect_runs_once_without_a_runtime_and_during_shutdown() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let target = counted(&count);
+        let mut outside = open(&target);
+        assert!(outside.close().is_none());
+        assert!(outside.closed.load(Ordering::SeqCst) && outside.transport.is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        drop(outside);
+        assert_eq!(count.load(Ordering::SeqCst), 1, "exactly once");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let _entered = handle.enter();
+        drop(open(&target));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 }

@@ -6,20 +6,26 @@
 //! deadline. [`NonBlocking`] instead sets `O_NONBLOCK` and drives the
 //! descriptor from the reactor: every `write(2)` either transfers bytes at
 //! once or fails with `EAGAIN`, and no system call is left running when the
-//! future is dropped. Cancelling at the deadline therefore really stops
-//! writing.
+//! future is dropped. It implements [`crate::transport::Transport`]: the
+//! deadline check runs immediately before every `write(2)`, also before the
+//! retry after `EINTR`, and one call writes at most
+//! [`crate::transport::MAX_WRITE_BYTES`]. After the deadline the agent
+//! therefore starts at most that one write whose check passed before it.
 //!
 //! `O_NONBLOCK` is a file status flag of the open file description, not of
 //! the descriptor, so duplicating a descriptor does not isolate it: every
 //! holder of the same description sees the flag. [`standard`] therefore
 //! records, per description, whether the flag was already set and clears
 //! it again only where it set it, when its [`Restore`] guard is dropped
-//! after the channel has closed. The agent's own children never inherit
-//! its standard input or output (commands get pipes or `/dev/null`,
-//! terminals their pseudo-terminal), but another process holding the same
-//! description sees non-blocking mode while the agent serves. The
-//! supervisor must not share stdio-mode descriptors with anything that
-//! relies on blocking mode.
+//! after the channel has closed. The guard runs on return and on unwind,
+//! but not when a fatal signal kills the process (or on `abort`): the
+//! description is then left in non-blocking mode, and the agent installs
+//! no signal handler to change that. The agent's own children never
+//! inherit its standard input or output (commands get pipes or
+//! `/dev/null`, terminals their pseudo-terminal), but another process
+//! holding the same description sees non-blocking mode while the agent
+//! serves, and afterwards if it was killed. The supervisor must not share
+//! stdio-mode descriptors with anything that relies on blocking mode.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -81,21 +87,53 @@ impl AsyncRead for NonBlocking {
     }
 }
 
+impl NonBlocking {
+    /// One `write(2)` once the reactor reports the descriptor writable,
+    /// through [`crate::transport::checked`]: `check` runs immediately
+    /// before each call, also before the retry after `EINTR`, and the call
+    /// is handed at most [`crate::transport::MAX_WRITE_BYTES`].
+    fn poll_write_with(
+        &self,
+        cx: &mut Context<'_>,
+        data: &[u8],
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            let mut guard = ready!(self.0.poll_write_ready(cx))?;
+            match guard.try_io(|fd| {
+                crate::transport::checked(check, data, |data| {
+                    rustix::io::write(fd.get_ref(), data).map_err(Into::into)
+                })
+            }) {
+                Ok(result) => return Poll::Ready(result),
+                // `EAGAIN`: readiness is cleared, so the next pass waits
+                // for the reactor and checks again before writing.
+                Err(_would_block) => {}
+            }
+        }
+    }
+}
+
+impl crate::transport::sealed::Sealed for NonBlocking {
+    fn poll_write_checked(
+        &mut self,
+        cx: &mut Context<'_>,
+        data: &[u8],
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_with(cx, data, check)
+    }
+}
+
+/// Unchecked writes, for the generation the executable announces before
+/// any channel exists.
 impl AsyncWrite for NonBlocking {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        loop {
-            let mut guard = ready!(self.0.poll_write_ready(cx))?;
-            match guard.try_io(|fd| rustix::io::write(fd.get_ref(), data).map_err(Into::into)) {
-                Ok(Ok(bytes)) => return Poll::Ready(Ok(bytes)),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
-                Ok(Err(error)) => return Poll::Ready(Err(error)),
-                Err(_would_block) => {}
-            }
-        }
+        self.poll_write_with(cx, data, &mut || Ok(()))
     }
 
     /// Nothing is buffered: every accepted byte was written.
@@ -154,4 +192,35 @@ pub fn standard() -> io::Result<(NonBlocking, NonBlocking, Restore)> {
     restore.input = set_nonblocking(&input)?;
     restore.output = set_nonblocking(&output)?;
     Ok((NonBlocking::new(input)?, NonBlocking::new(output)?, restore))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::sealed::Sealed;
+    use crate::transport::MAX_WRITE_BYTES;
+    use std::io::Read;
+
+    /// On a real pipe: a failed check makes no `write(2)`, and a passing one
+    /// makes one capped `write(2)`.
+    #[tokio::test]
+    async fn a_pipe_write_is_checked_and_capped() {
+        let (mut read_end, write_end) = std::io::pipe().unwrap();
+        let mut writer = NonBlocking::new(OwnedFd::from(write_end)).unwrap();
+        let frame = vec![7; 3 * MAX_WRITE_BYTES];
+        let refused = std::future::poll_fn(|cx| {
+            writer.poll_write_checked(cx, &frame, &mut || Err(io::ErrorKind::TimedOut.into()))
+        })
+        .await;
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let written =
+            std::future::poll_fn(|cx| writer.poll_write_checked(cx, &frame, &mut || Ok(())))
+                .await
+                .unwrap();
+        assert!(written > 0 && written <= MAX_WRITE_BYTES);
+        drop(writer);
+        let mut received = Vec::new();
+        read_end.read_to_end(&mut received).unwrap();
+        assert_eq!(received.len(), written, "only the checked write arrived");
+    }
 }

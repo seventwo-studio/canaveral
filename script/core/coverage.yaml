@@ -3065,9 +3065,15 @@ coverage:
           - agent_conformance::unacknowledged_agent_abort_closes_the_channel
           - agent_conformance::abort_deadline_caps_a_blocked_write
           - agent_conformance::abort_deadline_holds_while_a_target_call_blocks
-          - agent_conformance::no_byte_after_the_abort_deadline_on_a_real_pipe
+          - agent_conformance::at_most_one_bounded_write_after_the_abort_deadline_on_a_real_pipe
           - canaveral_agent::server::tests::every_write_call_checks_the_deadline
           - canaveral_agent::server::tests::an_expired_frame_writes_nothing
+          - canaveral_agent::server::tests::write_calls_are_capped
+          - canaveral_agent::transport::tests::no_write_call_when_the_check_fails
+          - canaveral_agent::transport::tests::an_interrupted_write_is_retried_only_after_a_fresh_check
+          - canaveral_agent::transport::tests::one_write_call_is_capped
+          - canaveral_agent::transport::tests::a_socket_write_is_checked_and_capped
+          - canaveral_agent::stdio::tests::a_pipe_write_is_checked_and_capped
   - capabilities:
       - feature:agent-no-work-after-close
     checks:
@@ -3075,6 +3081,9 @@ coverage:
         tests:
           - agent_conformance::queued_call_never_runs_after_close
           - agent_conformance::abort_deadline_holds_while_a_target_call_blocks
+          - agent_conformance::aborted_serve_never_runs_a_queued_call
+          - agent_conformance::a_panicking_call_still_disconnects_once
+          - canaveral_agent::server::tests::disconnect_runs_once_without_a_runtime_and_during_shutdown
   - capabilities:
       - feature:agent-node-driver-peer-faults
     checks:
