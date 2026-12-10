@@ -25,7 +25,7 @@ use uuid::Uuid;
 /// Format 3 stores failover provenance on each reservation and validates the
 /// node reservation limit by it. Format 2 images, written before that rule,
 /// are refused rather than installed under it.
-const MAGIC: &[u8; 8] = b"CNVSNP03";
+const MAGIC: &[u8; 8] = b"CNVSNP04";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -826,7 +826,7 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    for earlier in [b"CNVSNP01", b"CNVSNP02"] {
+    for earlier in [b"CNVSNP01", b"CNVSNP02", b"CNVSNP03"] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(earlier).unwrap();
         finish(&mut legacy, || Ok(())).unwrap();
@@ -1060,7 +1060,7 @@ async fn install_refuses_an_image_in_the_earlier_format() {
     )
     .await
     .unwrap();
-    let earlier = reframe(&mut built.snapshot, b"CNVSNP02");
+    let earlier = reframe(&mut built.snapshot, b"CNVSNP03");
     let error = install(&receiver.database, built.meta.clone(), earlier)
         .await
         .unwrap_err();
@@ -1071,6 +1071,281 @@ async fn install_refuses_an_image_in_the_earlier_format() {
     let same = reframe(&mut built.snapshot, MAGIC);
     install(&receiver.database, built.meta, same).await.unwrap();
     assert!(current(&receiver.database).await.unwrap().is_some());
+    receiver.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
+    use crate::tests::{
+        assert_same_snapshot, bootstrap, command, copy_snapshot, create, operator,
+        seed_ephemeral_queue,
+    };
+    use canaveral_domain::{
+        Actor, Applied, Collection, EphemeralPolicy, EphemeralPreemption, EphemeralScope,
+        EphemeralState, Mutation, Outcome, Query, QueryKind, Store, View,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = create(&directory.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let (node, project, _, spec) = seed_ephemeral_queue(&source).await;
+    let lease_id = Uuid::from_u128(110);
+    let waiting_id = Uuid::from_u128(111);
+    let refused_id = Uuid::from_u128(112);
+    let View::EphemeralAdmission(Some(expected)) = source
+        .read(Query {
+            actor: Actor::Node(node),
+            at: 0,
+            kind: QueryKind::PlanEphemeralAdmission,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing candidate")
+    };
+    for (index, (actor, mutation)) in [
+        (
+            operator(),
+            Mutation::SetEphemeralCeiling {
+                organisation_id: project.organisation_id,
+                policy: EphemeralPolicy::default(),
+            },
+        ),
+        (
+            operator(),
+            Mutation::SetEphemeralPolicy {
+                scope: EphemeralScope::Project { project },
+                policy: EphemeralPolicy {
+                    max_queue_seconds: 90,
+                    ..Default::default()
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::AdmitEphemeral { expected, lease_id },
+        ),
+        (
+            operator(),
+            Mutation::SubmitEphemeral {
+                project,
+                request_id: waiting_id,
+                spec: canaveral_domain::EphemeralSpec {
+                    priority: 7,
+                    ..spec.clone()
+                },
+            },
+        ),
+        (
+            operator(),
+            Mutation::SubmitEphemeral {
+                project,
+                request_id: refused_id,
+                spec: canaveral_domain::EphemeralSpec {
+                    resources: canaveral_domain::Resources {
+                        cpu_millicores: 101,
+                        ..spec.resources
+                    },
+                    ..spec.clone()
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::NoticeEphemeralPreemption {
+                trigger: EphemeralPreemption::HigherPriority {
+                    project,
+                    request_id: waiting_id,
+                    // The project's second request: the seeded one is first.
+                    generation: 2,
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::AdvanceClock {
+                expected_at: 10,
+                elapsed_seconds: 1,
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Outcome::V1(outcome) = source
+            .propose(command(actor, index as u64 + 500, None, mutation))
+            .await
+            .unwrap();
+        assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+    }
+    let mut image = build(&source.database).await.unwrap();
+    let limits = crate::SnapshotLimits::default();
+    let (header, size) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
+    let mut entries = Vec::new();
+    let mut present = std::collections::BTreeSet::new();
+    visit(
+        &header,
+        &mut image.snapshot,
+        size,
+        limits.frame_bytes,
+        |row| {
+            if let Row::Record { ref key, ref value } = row {
+                let item = match (key, value) {
+                    (RecordKey::EphemeralQueue, _) => Some("queue"),
+                    (RecordKey::EphemeralUsage(_), _) => Some("usage"),
+                    (RecordKey::EphemeralShapeCount(_), Record::EphemeralShapeCount(1)) => {
+                        Some("shape-count")
+                    }
+                    (RecordKey::EphemeralShapeId { .. }, Record::EphemeralShapeId(_)) => {
+                        Some("shape-id")
+                    }
+                    (RecordKey::EphemeralGeneration(_), Record::EphemeralGeneration(n))
+                        if *n >= 1 =>
+                    {
+                        Some("generation")
+                    }
+                    (RecordKey::EphemeralService(_), _) => Some("service"),
+                    (RecordKey::EphemeralPolicy(_), _) => Some("policy"),
+                    (RecordKey::EphemeralCeiling(_), _) => Some("ceiling"),
+                    (RecordKey::EphemeralHistory(_), _) => Some("history"),
+                    (RecordKey::EphemeralRefusals(_), _) => Some("refusals"),
+                    (RecordKey::EphemeralAssignment(id), _) if *id == lease_id => {
+                        Some("assignment")
+                    }
+                    (RecordKey::EphemeralHold(_), _) => Some("hold"),
+                    (RecordKey::EphemeralTrigger(_), _) => Some("trigger"),
+                    (RecordKey::Maintenance, Record::Maintenance(clock)) if clock.at == 11 => {
+                        Some("clock")
+                    }
+                    (RecordKey::Subject(Subject::Object(object)), value) => match object.collection
+                    {
+                        Collection::EphemeralWaiting => Some("waiting-index"),
+                        Collection::EphemeralRank { .. } => Some("rank-index"),
+                        Collection::EphemeralPriority { .. } => Some("priority-index"),
+                        Collection::EphemeralShapes { .. } => Some("fit-shape-index"),
+                        Collection::EphemeralShapeQueue { .. } => Some("fit-shape-fifo"),
+                        Collection::EphemeralTerminal => Some("terminal-index"),
+                        Collection::EphemeralHoldDeadline => Some("hold-index"),
+                        Collection::Ephemeral { .. } => match value {
+                            Record::Resource(Resource::Ephemeral(request))
+                                if request.state == EphemeralState::PreemptionNotice
+                                    && request.lease.is_some_and(|lease| lease.id == lease_id) =>
+                            {
+                                Some("lease")
+                            }
+                            Record::Resource(Resource::Ephemeral(request))
+                                if request.id == waiting_id
+                                    && request.state == EphemeralState::Waiting =>
+                            {
+                                Some("waiting")
+                            }
+                            Record::Resource(Resource::Ephemeral(request))
+                                if request.id == refused_id
+                                    && request.state == EphemeralState::Refused =>
+                            {
+                                Some("refused")
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                present.extend(item);
+            }
+            entries.push(encode(&row).unwrap());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        present,
+        [
+            "queue",
+            "usage",
+            "shape-count",
+            "shape-id",
+            "generation",
+            "service",
+            "policy",
+            "ceiling",
+            "history",
+            "refusals",
+            "assignment",
+            "hold",
+            "trigger",
+            "clock",
+            "waiting-index",
+            "rank-index",
+            "priority-index",
+            "fit-shape-index",
+            "fit-shape-fifo",
+            "terminal-index",
+            "hold-index",
+            "lease",
+            "waiting",
+            "refused",
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    let destination = tempfile::tempdir().unwrap();
+    let receiver = crate::SqliteStore::create_empty_member(
+        destination.path().join("store.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+    install(
+        &receiver.database,
+        image.meta.clone(),
+        copy_snapshot(&mut image.snapshot),
+    )
+    .await
+    .unwrap();
+    let mut restored = build(&receiver.database).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut restored.snapshot);
+
+    receiver
+        .database
+        .run(|handle| {
+            handle
+                .connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER refuse_snapshot_write BEFORE DELETE ON records
+             BEGIN SELECT RAISE(ABORT, 'snapshot tried to write before validation'); END;",
+                )
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // The same populated body under the previous snapshot format.
+    let mut wrong = tempfile::tempfile().unwrap();
+    wrong.write_all(b"CNVSNP03").unwrap();
+    write_frame(&mut wrong, &[&encode(&header).unwrap()]).unwrap();
+    for row in entries {
+        write_frame(&mut wrong, &[&row]).unwrap();
+    }
+    finish(&mut wrong, || Ok(())).unwrap();
+    assert_eq!(
+        install(&receiver.database, image.meta.clone(), wrong)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "unsupported snapshot format"
+    );
+    let mut unchanged = current(&receiver.database).await.unwrap().unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut unchanged.snapshot);
+    let mut rebuilt = build(&receiver.database).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
     receiver.shutdown().await.unwrap();
     source.shutdown().await.unwrap();
 }
