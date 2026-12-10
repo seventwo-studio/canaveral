@@ -321,6 +321,8 @@
     ]
   },
   "sharedInputs": [
+    ".githooks/commit-msg",
+    ".githooks/pre-commit",
     ".github/workflows/browser-image.yaml",
     ".github/workflows/coordination-shard.yaml",
     ".github/workflows/core.yaml",
