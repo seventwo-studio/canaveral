@@ -511,6 +511,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "canaveral-supervisor"
+version = "0.1.0"
+dependencies = [
+ "canaveral-vm",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "canaveral-vm"
 version = "0.1.0"
 dependencies = [
