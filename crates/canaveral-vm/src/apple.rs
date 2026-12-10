@@ -46,6 +46,13 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// Drop resources once the caller has confirmed a stop or helper exit.
     fn release(&self, _run: &RunRef) {}
+    /// The driver never configured this generation, so its helper holds no
+    /// guest. End a helper this process launched, reaping it within a short
+    /// bound or in the background, and drop the generation's resources. The
+    /// driver's stop proof does not depend on the helper exiting.
+    fn discard(&self, run: &RunRef) {
+        self.release(run);
+    }
     fn probe(&self) -> Result<Probe>;
     fn now(&self) -> Result<ContinuousInstant>;
     /// Return `DriverError::Failed` only when no helper process for this
@@ -95,9 +102,23 @@ struct Run {
     state: VmState,
     #[serde(default)]
     framework_stop_confirmed: bool,
-    /// The backend refused the launch before any helper could run.
+    /// No guest exists for this generation: the backend refused the launch
+    /// before any helper could run, or the driver released the helper without
+    /// configuring it.
     #[serde(default)]
     never_launched: bool,
+}
+
+impl Run {
+    fn unconfigured(reference: &RunRef, supervised: bool) -> Self {
+        Self {
+            reference: reference.clone(),
+            supervised,
+            state: VmState::Stopped,
+            framework_stop_confirmed: false,
+            never_launched: true,
+        }
+    }
 }
 
 struct Session {
@@ -180,6 +201,14 @@ impl Session {
 }
 
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
+
+enum Attached<'a> {
+    Live(&'a mut Session),
+    Reaped,
+    /// The helper speaks only v1 to a protected run, which the driver never
+    /// configures; the run is now durably stopped.
+    NeverConfigured,
+}
 
 pub struct AppleDriver<B> {
     supervisor: Option<SupervisorToken>,
@@ -353,6 +382,19 @@ impl<B: Backend> AppleDriver<B> {
         self.backend.stopped_proof(&run.reference, directory)
     }
 
+    /// Every exit between persisting a launch intent and sending
+    /// configuration ends here. No configuration reached the helper, so no
+    /// guest exists for the generation: record that durably, then release the
+    /// helper. Callers drop the session first and never cache it.
+    fn settle_unconfigured(&self, directory: &Path, run: &Run) -> Result<()> {
+        let saved = save(
+            &directory.join("run.json"),
+            &Run::unconfigured(&run.reference, run.supervised),
+        );
+        self.backend.discard(&run.reference);
+        saved
+    }
+
     fn directory(&self, id: Uuid) -> PathBuf {
         self.root.join(id.to_string())
     }
@@ -381,7 +423,7 @@ impl<B: Backend> AppleDriver<B> {
         sessions: &'a mut HashMap<Uuid, Session>,
         directory: &Path,
         run: &Run,
-    ) -> Result<Option<&'a mut Session>> {
+    ) -> Result<Attached<'a>> {
         use std::collections::hash_map::Entry;
         if sessions
             .get(&run.reference.generation)
@@ -390,17 +432,26 @@ impl<B: Backend> AppleDriver<B> {
             sessions.remove(&run.reference.generation);
         }
         let entry = match sessions.entry(run.reference.generation) {
-            Entry::Occupied(entry) => return Ok(Some(entry.into_mut())),
+            Entry::Occupied(entry) => return Ok(Attached::Live(entry.into_mut())),
             Entry::Vacant(entry) => entry,
         };
-        match self
+        let session = match self
             .backend
             .recover(&run.reference, directory, self.supervisor)?
         {
-            Recovery::Connected(channel) => Ok(Some(entry.insert(Session::open(channel)?))),
-            Recovery::Reaped => Ok(None),
-            Recovery::Unknown => Err(unknown()),
+            Recovery::Connected(channel) => Session::open(channel)?,
+            Recovery::Reaped => return Ok(Attached::Reaped),
+            Recovery::Unknown => return Err(unknown()),
+        };
+        // A protected run's configuration is only ever sent over v2, so a
+        // helper reached over v1 was never configured. This closes a launch
+        // interrupted between negotiation and recording that refusal.
+        if self.supervisor.is_some() && session.version != VERSION {
+            drop(session);
+            self.settle_unconfigured(directory, run)?;
+            return Ok(Attached::NeverConfigured);
         }
+        Ok(Attached::Live(entry.insert(session)))
     }
 
     fn observe_run(
@@ -417,9 +468,13 @@ impl<B: Backend> AppleDriver<B> {
         if run.state == VmState::ExitedUnverified {
             return self.helper_exit().map(|_| VmState::ExitedUnverified);
         }
-        let Some(session) = self.session(sessions, directory, run)? else {
-            self.backend.release(&run.reference);
-            return self.helper_exit().map(|_| VmState::ExitedUnverified);
+        let session = match self.session(sessions, directory, run)? {
+            Attached::Live(session) => session,
+            Attached::Reaped => {
+                self.backend.release(&run.reference);
+                return self.helper_exit().map(|_| VmState::ExitedUnverified);
+            }
+            Attached::NeverConfigured => return Ok(VmState::Stopped),
         };
         if session.channel.reaped().map_err(|_| unknown())? {
             sessions.remove(&run.reference.generation);
@@ -466,9 +521,10 @@ impl<B: Backend> AppleDriver<B> {
                     return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
                 }
                 VmState::Paused if !supervised => {
-                    let session = self
-                        .session(&mut sessions, &directory, &run)?
-                        .ok_or_else(unknown)?;
+                    let Attached::Live(session) = self.session(&mut sessions, &directory, &run)?
+                    else {
+                        return Err(unknown());
+                    };
                     session.start(&run.reference)?;
                     return Ok(run.reference);
                 }
@@ -480,7 +536,7 @@ impl<B: Backend> AppleDriver<B> {
             instance: instance.clone(),
             generation: Uuid::new_v4(),
         };
-        let mut run = Run {
+        let run = Run {
             reference: reference.clone(),
             supervised,
             state: VmState::LaunchUnknown,
@@ -492,14 +548,30 @@ impl<B: Backend> AppleDriver<B> {
             Err(error @ DriverError::Failed(_)) => {
                 // Backend contract: Failed means no helper ran for this
                 // generation, so retry and destroy need no helper identity.
-                run.state = VmState::Stopped;
-                run.never_launched = true;
-                save(&directory.join("run.json"), &run)?;
+                save(
+                    &directory.join("run.json"),
+                    &Run::unconfigured(&reference, supervised),
+                )?;
                 return Err(error);
             }
             result => result?,
         };
-        let mut session = Session::open(channel)?;
+        // Until configuration is sent, every exit releases the helper and
+        // leaves durable proof that the generation never held a guest.
+        let mut session = match Session::open(channel) {
+            Ok(session) => session,
+            Err(_) => {
+                self.settle_unconfigured(&directory, &run)?;
+                return Err(DriverError::Failed(ErrorCode::CannotLaunchWatchdog));
+            }
+        };
+        if self.supervisor.is_some() && session.version != VERSION {
+            drop(session);
+            self.settle_unconfigured(&directory, &run)?;
+            return Err(DriverError::Refused(
+                ErrorCode::ProtectedHelperProtocolUnsupported,
+            ));
+        }
         let configured = session.call_with_bound(
             Request::Configure {
                 run: reference.clone(),
@@ -510,6 +582,16 @@ impl<B: Backend> AppleDriver<B> {
             Duration::from_secs(120),
             self.supervisor,
         );
+        // A refused or failed configuration created no guest; only an
+        // uncertain one keeps the session for observation and stop.
+        let configured = match configured {
+            Err(error @ (DriverError::Refused(_) | DriverError::Failed(_))) => {
+                drop(session);
+                self.settle_unconfigured(&directory, &run)?;
+                return Err(error);
+            }
+            configured => configured,
+        };
         let result = configured.and_then(|reply| {
             if reply != Reply::Ack {
                 return Err(unknown());
@@ -535,7 +617,11 @@ impl<B: Backend> AppleDriver<B> {
         if run.state == VmState::ExitedUnverified {
             return self.helper_exit();
         }
-        let result = if let Some(session) = self.session(&mut sessions, &directory, &run)? {
+        let attached = self.session(&mut sessions, &directory, &run)?;
+        if matches!(attached, Attached::NeverConfigured) {
+            return Ok(StopOutcome::Stopped);
+        }
+        let result = if let Attached::Live(session) = attached {
             if session.channel.reaped().map_err(|_| unknown())? {
                 self.helper_exit()
             } else {
@@ -588,9 +674,9 @@ impl<B: Backend> AppleDriver<B> {
         let (_lock, directory, run) = self.lock_matching(reference)?;
         let cache = self.instance_sessions(reference.instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
-        let session = self
-            .session(&mut sessions, &directory, &run)?
-            .ok_or(DriverError::Refused(ErrorCode::InstanceIsStopped))?;
+        let Attached::Live(session) = self.session(&mut sessions, &directory, &run)? else {
+            return Err(DriverError::Refused(ErrorCode::InstanceIsStopped));
+        };
         match session.call_with_bound(command, RPC_BOUND, self.supervisor)? {
             Reply::Ack => Ok(()),
             _ => Err(unknown()),

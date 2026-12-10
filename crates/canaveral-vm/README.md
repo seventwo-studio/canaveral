@@ -178,11 +178,20 @@ reply, wrong reply ID or ownership refusal breaks stdio and FIFO channels.
 Recovery uses a fresh attach for a broken channel. During attach it can
 skip complete late replies for other IDs. A failed stop remains uncertain.
 Only the helper can stop the guest. The driver closes its descriptors and
-reaps its own child without sending the helper a signal.
+reaps its own child without sending the helper a signal. The one exception
+is a child that never received configuration and so holds no guest: the
+driver closes its input, waits up to a second, then kills and reaps it.
 
-A spawn refusal or an independently exited child reaped before any
-request could create a guest gives explicit never-launched proof. All
-other launch failures can leave uncertainty. Helper exit alone cannot
+Configuration is the only request that creates a guest, and a refused or
+failed configuration creates none. Every exit after the launch intent is
+persisted that leaves no guest therefore gives explicit never-launched
+proof: a spawn refusal, a rendezvous that cannot be written before spawn, a
+child reaped before any request reached it, a failed negotiation, a v1-only
+helper for a protected run, or a configuration the helper refuses or fails.
+The driver records the proof before releasing the helper and caches no
+session, so stop and a retry both succeed without the helper. An uncertain
+configuration, such as a timeout, keeps the session for observation and
+stop and can leave uncertainty. Helper exit alone cannot
 establish stopped vCPUs or a released disk writer because the framework's
 service runs outside the helper. A generation-matched framework stop or a
 recorded prior host boot establishes stopped state. Native qualification
@@ -255,7 +264,9 @@ evidence and see unknown for an unconfirmed protected run without attaching.
 Linux QMP observation does not adopt the process or change its watchdog.
 Ordinary runs negotiate v2 or v1 and send no token. The driver reports
 `ProtectedHelperProtocolUnsupported` when a helper offers only v1 for a
-protected run.
+protected run, records that the generation never held a guest and ends the
+helper. A token holder that later reaches an unconfigured protected run's
+helper over v1, after an interrupted launch, records the same proof.
 
 This capability protects against wrong daemon wiring and other components
 holding an ordinary driver handle. A hostile process with the same user's

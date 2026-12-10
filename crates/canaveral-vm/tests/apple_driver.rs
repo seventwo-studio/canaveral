@@ -27,6 +27,12 @@ enum Fault {
     Garble,
     /// Another controller attached: every request but hello is refused.
     Revoked,
+    /// Negotiation times out with the helper still alive.
+    HangHello,
+    /// The helper exits during negotiation.
+    DieAtHello,
+    /// The helper refuses configuration, for example for a wrong token.
+    RefuseConfigure(DriverError),
 }
 
 struct Guest {
@@ -61,6 +67,20 @@ impl Channel for FakeChannel {
         apple_protocol::write(&mut bytes, &frame)?;
         let frame = apple_protocol::read::<_, Request>(&bytes[..])?;
         let guest = &mut *self.0.lock().unwrap();
+        if matches!(frame.message, Request::Hello { .. }) {
+            match guest.fault {
+                Some(Fault::HangHello) => return Err(io::ErrorKind::TimedOut.into()),
+                Some(Fault::DieAtHello) => {
+                    guest.exited = true;
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                _ => {}
+            }
+        }
+        let refuse_configure = match (&frame.message, guest.fault) {
+            (Request::Configure { .. }, Some(Fault::RefuseConfigure(error))) => Some(error),
+            _ => None,
+        };
         // The same token checks as the Swift helper: configuration binds the
         // verifier, and attach and every mutation of a protected run carry
         // the token. Observation and hello need none.
@@ -90,6 +110,7 @@ impl Channel for FakeChannel {
                 Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
             }
             _ if owner.is_err() => Reply::Error(owner.unwrap_err()),
+            _ if refuse_configure.is_some() => Reply::Error(refuse_configure.unwrap()),
             Request::Attach { run, .. } if run == guest.run && guest.detached => {
                 guest.detached = false;
                 Reply::Attached {
@@ -213,6 +234,8 @@ struct FakeBackend {
     refuse_launch: Arc<Mutex<Option<DriverError>>>,
     /// Launch helpers that speak only protocol version 1.
     legacy_protocol: bool,
+    /// Give the next launched helper this fault.
+    launch_fault: Arc<Mutex<Option<Fault>>>,
 }
 
 impl Backend for FakeBackend {
@@ -251,7 +274,7 @@ impl Backend for FakeBackend {
             exited: cut == Some(LaunchCut::AfterIdentityBeforeExec),
             launch_cut: cut,
             stop_cut: None,
-            fault: None,
+            fault: self.launch_fault.lock().unwrap().take(),
             supervised: false,
             started: false,
             epoch: None,
@@ -269,6 +292,13 @@ impl Backend for FakeBackend {
                 | LaunchCut::AfterIdentityBeforeExec,
             ) => Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch)),
             _ => Ok(Box::new(channel)),
+        }
+    }
+
+    /// The fake helper exits once the driver discards it unconfigured.
+    fn discard(&self, run: &RunRef) {
+        if let Some(channel) = self.live.lock().unwrap().get(&run.generation) {
+            channel.0.lock().unwrap().exited = true;
         }
     }
 
@@ -712,10 +742,54 @@ fn start_requires_a_running_guest_after_ack() {
     assert_eq!(driver.start(&instance).unwrap(), run);
 }
 
+/// The single run this fixture has launched.
+fn only_run(fixture: &TestFixture) -> RunRef {
+    let live = fixture.backend.live.lock().unwrap();
+    assert_eq!(live.len(), 1);
+    let run = live.values().next().unwrap().0.lock().unwrap().run.clone();
+    run
+}
+
+/// After an exit before configuration, a reopened driver proves the run
+/// stopped without its helper, stop succeeds, and the token holder can start
+/// a fresh run with a v2 helper.
+fn assert_stopped_then_retry(fixture: &TestFixture, owner: &SupervisorToken, run: &RunRef) {
+    {
+        let channel = fixture.channel(run);
+        let guest = channel.0.lock().unwrap();
+        assert!(guest.supervisor_verifier.is_none(), "never configured");
+        assert_ne!(guest.state, VmState::Paused);
+        assert!(guest.exited, "the unconfigured helper is released");
+    }
+    let successor = fixture.reopen();
+    let stopped = Observation::new(VmState::Stopped, Some(run.generation));
+    assert_eq!(successor.observe(&run.instance).unwrap(), stopped);
+    let recovered = successor.for_supervisor(owner);
+    assert_eq!(recovered.observe(&run.instance).unwrap(), stopped);
+    assert_eq!(recovered.force_stop(run), Ok(StopOutcome::Stopped));
+    let next = recovered.start_paused(&run.instance).unwrap();
+    assert_ne!(next.generation, run.generation);
+    let deadline = recovered
+        .continuous_now()
+        .unwrap()
+        .checked_add(Duration::from_secs(30))
+        .unwrap();
+    recovered.arm_deadline(&next, deadline, 1).unwrap();
+    recovered.resume(&next).unwrap();
+    assert_eq!(
+        recovered.observe(&run.instance).unwrap().state,
+        VmState::Running
+    );
+    assert_eq!(recovered.force_stop(&next), Ok(StopOutcome::Stopped));
+    recovered.destroy(&run.instance).unwrap();
+}
+
 #[test]
 fn protected_start_never_configures_a_legacy_helper() {
     let mut fixture = TestFixture::new();
     fixture.backend.legacy_protocol = true;
+    // As on the native backend, a helper exit alone proves nothing.
+    fixture.backend.helper_exit_unknown = true;
     let driver = fixture.reopen();
     let owner = SupervisorToken::issue();
     let scoped = driver.for_supervisor(&owner);
@@ -727,10 +801,83 @@ fn protected_start_never_configures_a_legacy_helper() {
             ErrorCode::ProtectedHelperProtocolUnsupported
         ))
     );
-    let live = fixture.backend.live.lock().unwrap();
-    let guest = live.values().next().unwrap().0.lock().unwrap();
-    assert_eq!(guest.state, VmState::LaunchUnknown);
-    assert!(guest.supervisor_verifier.is_none());
+    let run = only_run(&fixture);
+    assert_eq!(
+        fixture.channel(&run).0.lock().unwrap().state,
+        VmState::LaunchUnknown
+    );
+    fixture.backend.legacy_protocol = false;
+    assert_stopped_then_retry(&fixture, &owner, &run);
+}
+
+#[test]
+fn protected_launch_exits_before_configuration_leave_stop_proof() {
+    let exits = [
+        (
+            Fault::HangHello,
+            DriverError::Failed(ErrorCode::CannotLaunchWatchdog),
+        ),
+        (
+            Fault::DieAtHello,
+            DriverError::Failed(ErrorCode::CannotLaunchWatchdog),
+        ),
+        (
+            Fault::RefuseConfigure(DriverError::Refused(ErrorCode::SupervisorTokenMismatch)),
+            DriverError::Refused(ErrorCode::SupervisorTokenMismatch),
+        ),
+        (
+            Fault::RefuseConfigure(DriverError::Failed(
+                ErrorCode::CannotStageInstanceDiskOrBootFiles,
+            )),
+            DriverError::Failed(ErrorCode::CannotStageInstanceDiskOrBootFiles),
+        ),
+    ];
+    for (fault, error) in exits {
+        let mut fixture = TestFixture::new();
+        fixture.backend.helper_exit_unknown = true;
+        let driver = fixture.reopen();
+        let owner = SupervisorToken::issue();
+        let scoped = driver.for_supervisor(&owner);
+        let id = Uuid::new_v4();
+        let instance = scoped.prepare(id, &fixture.spec(id)).unwrap().instance;
+        *fixture.backend.launch_fault.lock().unwrap() = Some(fault);
+        assert_eq!(scoped.start_paused(&instance), Err(error));
+        assert_stopped_then_retry(&fixture, &owner, &only_run(&fixture));
+    }
+}
+
+/// A launch interrupted between negotiating v1 and recording the refusal
+/// leaves an intent whose helper the token holder reaches again over v1.
+#[test]
+fn recovering_a_protected_run_over_v1_records_that_it_was_never_configured() {
+    let mut fixture = TestFixture::new();
+    fixture.backend.helper_exit_unknown = true;
+    let driver = fixture.reopen();
+    let owner = SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&owner);
+    let id = Uuid::new_v4();
+    let instance = scoped.prepare(id, &fixture.spec(id)).unwrap().instance;
+    fixture.interrupt_launch(LaunchCut::AfterSpawnBeforeProcessRecord);
+    assert!(matches!(
+        scoped.start_paused(&instance),
+        Err(DriverError::OutcomeUnknown(_))
+    ));
+    let run = only_run(&fixture);
+    fixture.channel(&run).0.lock().unwrap().protocol_version = 1;
+    assert_eq!(
+        fixture.reopen().observe(&instance).unwrap(),
+        Observation::new(VmState::Unknown, Some(run.generation))
+    );
+    assert_eq!(
+        fixture
+            .reopen()
+            .for_supervisor(&owner)
+            .observe(&instance)
+            .unwrap()
+            .state,
+        VmState::Stopped
+    );
+    assert_stopped_then_retry(&fixture, &owner, &run);
 }
 
 #[test]

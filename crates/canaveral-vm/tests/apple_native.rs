@@ -7,6 +7,7 @@ fn main() {
             println!("native_broken_stdio_recovers_over_fifos: test");
             println!("native_launch_failure_permits_retry_and_destroy: test");
             println!("native_reaped_unrequested_helper_never_ran: test");
+            println!("native_protected_legacy_helper_is_ended_unconfigured: test");
             println!("native_accepted_attach_revokes_the_previous_channel: test");
             println!("native_revoked_channel_never_signals_the_helper: test");
         }
@@ -14,6 +15,7 @@ fn main() {
         _ => {
             native::launch_failure();
             native::reaped_unrequested_helper();
+            native::protected_legacy_helper();
             native::revocation();
             native::revoked_channel();
             native::control_state_transitions();
@@ -273,6 +275,70 @@ mod native {
         assert!(!directory.join("attach.in").exists());
         assert!(!directory.join("helper-process.json").exists());
         assert_eq!(driver.observe(&instance).unwrap().state, VmState::Stopped);
+
+        // A rendezvous that cannot be prepared is refused before any helper
+        // is spawned, so that too proves the generation never ran.
+        let (instance, directory) = prepare(0o700);
+        fs::create_dir(directory.join("attach.in")).unwrap();
+        let refused = Err(DriverError::Failed(ErrorCode::CannotLaunchWatchdog));
+        assert_eq!(driver.start_paused(&instance), refused);
+        assert!(!directory.join("helper-process.json").exists());
+        assert_eq!(driver.observe(&instance).unwrap().state, VmState::Stopped);
+        driver.destroy(&instance).unwrap();
+    }
+
+    /// The fake helper negotiates only v1, which a protected run never
+    /// configures. The driver records that no guest exists and kills and
+    /// reaps the helper, which ignores its closed input, before returning.
+    pub fn protected_legacy_helper() {
+        let root = private_root();
+        let backend = NativeBackend::new(std::env::current_exe().unwrap())
+            .unwrap()
+            .with_test_boot_session(Uuid::new_v4());
+        let installation = Uuid::new_v4();
+        let driver = AppleDriver::new(root.path().to_owned(), installation, backend).unwrap();
+        let instance = InstanceHandle::issue(installation, Uuid::new_v4());
+        let directory = root.path().join(instance.id.to_string());
+        private_dir(&directory);
+        fs::write(
+            directory.join("owner.json"),
+            json!({"instance": instance, "spec": golden_spec()}).to_string(),
+        )
+        .unwrap();
+        let (owner, verifier) = golden_owner();
+        protect(&directory, &verifier);
+        fs::write(directory.join("fd-to-check"), "-1").unwrap();
+        fs::write(directory.join("ignore-eof"), []).unwrap();
+        let scoped = driver.for_supervisor(&owner);
+        assert_eq!(
+            scoped.start_paused(&instance),
+            Err(DriverError::Refused(
+                ErrorCode::ProtectedHelperProtocolUnsupported
+            ))
+        );
+        let (generation, helper): (Uuid, Value) =
+            serde_json::from_slice(&fs::read(directory.join("helper-process.json")).unwrap())
+                .unwrap();
+        let pid = i32::try_from(helper["pid"].as_u64().unwrap()).unwrap();
+        // SAFETY: signal 0 only checks whether the process still exists.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "the helper was killed and reaped");
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        let run: Value =
+            serde_json::from_slice(&fs::read(directory.join("run.json")).unwrap()).unwrap();
+        assert_eq!(run["state"], json!(VmState::Stopped));
+        assert_eq!(run["never_launched"], json!(true));
+        let run = RunRef {
+            instance: instance.clone(),
+            generation,
+        };
+        // Same boot session: only the never-launched record proves the stop.
+        assert_eq!(
+            driver.observe(&instance).unwrap(),
+            Observation::new(VmState::Stopped, Some(generation))
+        );
+        assert_eq!(scoped.force_stop(&run), Ok(StopOutcome::Stopped));
+        scoped.destroy(&instance).unwrap();
     }
 
     /// Launch the fake helper, then make it lose its parent so that it
@@ -1137,6 +1203,11 @@ mod native {
         assert!(matches!(hello.message, Request::Hello { .. }));
         respond(io::stdout().lock(), hello.id, Reply::Hello { version: 1 });
         let Ok(pause) = apple_protocol::read::<_, Request>(io::stdin().lock()) else {
+            if Path::new("ignore-eof").exists() {
+                // An older helper that outlives its closed input must be
+                // killed; give up well after the driver's bound.
+                thread::sleep(Duration::from_secs(30));
+            }
             return;
         };
         let Request::Pause { run } = pause.message else {

@@ -17,6 +17,9 @@ use std::{
 const FIFO_NAMES: [&str; 2] = ["attach.in", "attach.out"];
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const KEEPALIVE_BOUND: Duration = Duration::from_millis(500);
+/// How long an unconfigured helper may take to exit on its own, and then to
+/// be reaped after it is killed.
+const END_BOUND: Duration = Duration::from_secs(1);
 
 /// Serialize the FIFO byte streams within this process. Mark the previous
 /// channel superseded only after the helper acknowledges an attach.
@@ -299,31 +302,36 @@ impl Backend for NativeBackend {
     }
 
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>> {
-        let mut fifos = Vec::new();
         // Nothing has been spawned yet, so refusing here proves the
         // generation never ran.
         private_directory(directory)
             .map_err(|_| DriverError::Failed(ErrorCode::StateDirectoryMustBeOwnerOnly))?;
-        for name in FIFO_NAMES {
-            let path = directory.join(name);
-            if let Err(error) = fs::remove_file(&path) {
-                if error.kind() != io::ErrorKind::NotFound {
-                    return Err(unknown());
+        let rendezvous = || -> Result<Arc<Gate>> {
+            let mut fifos = Vec::new();
+            for name in FIFO_NAMES {
+                let path = directory.join(name);
+                if let Err(error) = fs::remove_file(&path) {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        return Err(unknown());
+                    }
                 }
+                let file = private_fifo(&path, true).map_err(|_| unknown())?;
+                fifos.push(FifoIdentity::of(&file.metadata().map_err(|_| unknown())?));
             }
-            let file = private_fifo(&path, true).map_err(|_| unknown())?;
-            fifos.push(FifoIdentity::of(&file.metadata().map_err(|_| unknown())?));
-        }
-        let gate = gate(run.generation)?;
-        save(
-            &directory.join("attach.json"),
-            &Rendezvous {
-                generation: run.generation,
-                boot: self.boot_session()?,
-                ticket: Uuid::new_v4(),
-                fifos,
-            },
-        )?;
+            let gate = gate(run.generation)?;
+            save(
+                &directory.join("attach.json"),
+                &Rendezvous {
+                    generation: run.generation,
+                    boot: self.boot_session()?,
+                    ticket: Uuid::new_v4(),
+                    fifos,
+                },
+            )?;
+            Ok(gate)
+        };
+        let gate =
+            rendezvous().map_err(|_| DriverError::Failed(ErrorCode::CannotLaunchWatchdog))?;
         let mut command = Command::new(&self.helper);
         command
             .arg(std::process::id().to_string())
@@ -389,8 +397,13 @@ impl Backend for NativeBackend {
             name_controller(&mut current, &channel);
         }
         if ControlChannel::keepalive(&channel).is_err() {
+            // No request has reached the helper yet.
             channel.close();
-            return Err(unknown());
+            return Err(if end_child(channel.process.clone()) {
+                DriverError::Failed(ErrorCode::CannotLaunchWatchdog)
+            } else {
+                unknown()
+            });
         }
         self.live
             .lock()
@@ -446,6 +459,28 @@ impl Backend for NativeBackend {
         }
     }
 
+    /// An attached helper is not this process's child, so it is only
+    /// disconnected; it holds no guest.
+    fn discard(&self, run: &RunRef) {
+        if let Some(channel) = self
+            .attached
+            .lock()
+            .ok()
+            .and_then(|mut attached| attached.remove(&run.generation))
+        {
+            channel.close();
+        }
+        if let Some(channel) = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|mut live| live.remove(&run.generation))
+        {
+            channel.close();
+            end_child(channel.process.clone());
+        }
+    }
+
     fn stopped_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
         if load::<Uuid>(&directory.join("framework-stopped.json"))? == Some(run.generation) {
             return Ok(true);
@@ -474,22 +509,47 @@ fn reap_in_background(process: Arc<Process>) {
     });
 }
 
-/// No request reached the helper. Close its input and wait briefly for it
-/// to exit on its own. A surviving helper leaves the launch uncertain.
+/// End a launched helper whose input is already closed and which holds no
+/// guest: wait briefly for it to exit on its own, then kill it. True once it
+/// is reaped; otherwise it is reaped in the background.
+fn end_child(process: Arc<Process>) -> bool {
+    let Process::Child(child) = &*process else {
+        return false;
+    };
+    let reaped_by = |deadline: Instant| loop {
+        if child
+            .lock()
+            .is_ok_and(|mut child| matches!(child.try_wait(), Ok(Some(_))))
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    if reaped_by(Instant::now() + END_BOUND) {
+        return true;
+    }
+    if let Ok(mut child) = child.lock() {
+        let _ = child.kill();
+    }
+    if reaped_by(Instant::now() + END_BOUND) {
+        return true;
+    }
+    reap_in_background(process);
+    false
+}
+
+/// No request reached the helper, so it holds no guest. Close its input and
+/// end it. A helper that cannot be reaped leaves the launch uncertain.
 fn abandon(mut child: Child, uncertain: DriverError) -> DriverError {
     drop(child.stdin.take());
     drop(child.stdout.take());
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while let Ok(None) = child.try_wait() {
-        if Instant::now() >= deadline {
-            reap_in_background(Arc::new(Process::Child(Mutex::new(child))));
-            return uncertain;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    match child.try_wait() {
-        Ok(Some(_)) => DriverError::Failed(ErrorCode::CannotLaunchWatchdog),
-        _ => uncertain,
+    if end_child(Arc::new(Process::Child(Mutex::new(child)))) {
+        DriverError::Failed(ErrorCode::CannotLaunchWatchdog)
+    } else {
+        uncertain
     }
 }
 
