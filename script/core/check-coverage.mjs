@@ -196,14 +196,14 @@ export function repositoryFiles() {
 }
 
 // The commands each job runs, with the jobs of the workflow it calls and the
-// Dockerfile it builds. A root npm script is expanded only at the root. A step
-// with a working directory starts with `cd` into it, so the scope check
-// resolves the scripts it runs by relative path.
+// Dockerfile it builds. A step with a working directory starts with `cd` into
+// it, so the scope check resolves the scripts and npm packages it runs from
+// there.
 export function jobCommands(validate, core, called, dockerfile = '') {
   const runs = job => (job.steps ?? []).flatMap(step => {
     if (typeof step.run !== 'string') return [];
     const directory = step['working-directory'] ?? job.defaults?.run?.['working-directory'];
-    const text = directory ? `cd ${directory}\n` + step.run.replace(/\bnpm run /g, `npm --prefix ${directory} run `) : step.run;
+    const text = directory ? `cd ${directory}\n` + step.run : step.run;
     return /\bdocker (?:buildx )?build \./.test(text) ? [text, dockerfile] : [text];
   });
   const commands = {};

@@ -454,5 +454,100 @@
     "tools/macos-image/build-guest-app.sh",
     "tools/macos-image/check-image.sh",
     "tools/macos-image/install-guest.sh"
-  ]
+  ],
+  "opaqueScripts": {
+    "script/coordination_tests.mjs": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs `node --test` on the compiled suites it discovers in coordination/dist/test, which are built from coordination/. It starts no other program."
+    },
+    "coordination/native-acceptance/operator-policy.test.ts": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs `node -e` code, built as a template, that imports ./operator-policy.ts beside it."
+    },
+    "coordination/native-acceptance/reconciliation-preflight.test.ts": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs `node -e` code, built as a template, that imports ./failure-boundary.ts and ./reconciliation-preflight.ts beside it."
+    },
+    "coordination/native-acceptance/run.ts": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Launches the controller from coordination/dist and the runner client and satellite binaries named in its operator configuration, and runs codesign, ps, lsof and openssl. It starts no Cargo command."
+    },
+    "tools/linux-guest-builder/signature-gates.test.mjs": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs scripts of tools/linux-guest-builder by resolved path under a stub PATH, plus git archive. build-rust.sh stops at the stubbed signature check before its Cargo commands, as the tests assert."
+    },
+    "tools/linux-guest-builder/verified-mirror.test.mjs": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Runs tools/linux-guest-builder/verified-mirror.mjs by resolved path. That script starts only curl."
+    },
+    "script/check_canaveral_acceptance.test.mjs": {
+      "areas": [
+        "tooling"
+      ],
+      "reason": "Runs script/check_canaveral_acceptance.mjs beside it through a URL variable. That script starts no program, and it is in no area, so a change to it runs the full suite."
+    },
+    "script/package_checks.test.mjs": {
+      "areas": [
+        "typescript"
+      ],
+      "reason": "Its run() helper starts Node on the coordination/dist build and on files of the staged npm package, npm pack with --ignore-scripts and tar. None starts Cargo."
+    },
+    "script/check_dashboard_audit.mjs": {
+      "areas": [
+        "dashboard"
+      ],
+      "reason": "Passes spawnSync as a parameter to run `npm audit --json` in dashboard/. npm audit runs no package script."
+    },
+    "fixtures/model-execution/public-api.mjs": {
+      "areas": [
+        "models",
+        "typescript"
+      ],
+      "reason": "Starts the controller from the coordination build and the canaveral-model-execution binary, both given as arguments. The workflow step builds that binary first; the fixture starts no Cargo command."
+    },
+    "crates/runner-client/tests/tls-conformance.mjs": {
+      "areas": [
+        "runner"
+      ],
+      "reason": "Starts the canaveral-runner-client binary and its lease-route example from target/debug, built by the step before it, and openssl."
+    },
+    "fixtures/apple-satellite/public-api.mjs": {
+      "areas": [
+        "satellite",
+        "typescript"
+      ],
+      "reason": "Starts the controller from the coordination build and the satellite, runner client and fixture binaries given as arguments, plus openssl, codesign and chflags. It starts no Cargo command."
+    },
+    "tools/macos-image/build-guest-app.sh": {
+      "areas": [
+        "swift"
+      ],
+      "reason": "`if $adhoc` runs the shell builtin true or false. The script otherwise runs swift build on VirtualMachines/ and codesign."
+    },
+    "script/check_guest_bootstrap.mjs": {
+      "areas": [
+        "swift",
+        "typescript"
+      ],
+      "reason": "Its run() helper starts `node --test` on coordination/dist/test/control/guest-bootstrap.test.js and `swift test` on a scratch package linking VirtualMachines/ sources."
+    },
+    "script/test_mesh_linux.sh": {
+      "areas": [
+        "mesh"
+      ],
+      "reason": "Runs the local arrays probe (ip netns exec ... ping) and command (ip netns exec ... timeout ... tcpdump). Its one Cargo command is read and is on canaveral-mesh."
+    }
+  }
 }

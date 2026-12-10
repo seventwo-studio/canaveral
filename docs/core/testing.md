@@ -264,24 +264,54 @@ workflow and in the `RUN` lines of the Dockerfile a job builds:
   it matches. Each match must be in an area of the job or be unclassified,
   which selects the full set.
 
-The check also follows each tracked script a job runs by path: `node <file>`,
-the files of `node --test`, `bash <file>` and a script run by its path. It
-resolves them against the step's working directory, and expands `npm run` and
-`npm test` from the root `package.json` or, in a working directory or with
-`--prefix`, from that package's `package.json`. Inside a followed shell
-script it checks each Cargo line, including command substitutions, and follows
-the scripts that one runs. Inside a followed JavaScript or TypeScript file it
-checks each `name('cargo', [...])` call whose arguments are string literals
-and each string literal that starts with `cargo `. It reports any other call
-that starts Cargo, because its packages cannot be checked. A script that tests
-one crate therefore needs a Cargo area for that crate in its job:
-`fixtures/migration/verify_lease_guard.mjs` runs
-`cargo test -p canaveral-execution-core`, so `legacy-validation` has the
+The check also follows what a job runs, and fails closed: it reads a fixed
+set of forms and reports everything else.
+
+- In shell text (a step, a followed shell script, an npm script, `bash -c`
+  code or a here-document fed to `bash`), every command's program must be a
+  literal. `cd` to a literal relative path moves the working directory, and
+  a step's `working-directory` is its starting point. `node`, `tsx`,
+  `bash`, `sh`, `source` and a program given by path run a script, which
+  must resolve to a tracked file; it is followed from the caller's working
+  directory. `npm run`, `npm test` and installs without `--ignore-scripts`
+  expand the scripts of the package in the working directory, or the one
+  `--prefix` names, with their `pre` and `post` scripts, and run them in
+  that package's directory. `npx`, `env`, `exec`, `sudo`, `timeout` and
+  similar wrappers run their operand. Case patterns, conditionals, arithmetic
+  and here-document bodies run nothing.
+- In a followed JavaScript or TypeScript file, and in `node -e` code, every
+  use of a `child_process` function must be a direct call. Its program must
+  be a string literal or `process.execPath`, its arguments an array literal
+  and its `cwd`, if any, a literal; a file beside the script may be named as
+  `new URL('<path>', import.meta.url)`, its `pathname`, or
+  `fileURLToPath` of it. The call is then read as the command it runs, with
+  computed array elements as unknown words: `node` with a literal script and
+  computed script arguments is followed, a computed script is not. Any call
+  `f('cargo', [...])` and any string that starts with `cargo ` is read as a
+  Cargo command, whatever `f` is.
+
+The check reports a script it cannot resolve to a tracked file, a script run
+from a working directory it cannot resolve, a program that is not a literal
+(`"$tool"`, `"${command[@]}"`, `eval`), a Cargo command with a computed
+package or subcommand, and a `child_process` function passed as a value,
+aliased other than by `promisify` or loaded any other way. A job that runs on
+every event needs no area and is not checked.
+
+A file whose unread forms are known to stay within some areas is declared in
+`opaqueScripts` of `script/core/ci-areas.json`, with those areas and the
+reason, which states what the unread commands start. The check then accepts
+that file's unread forms but still reads its literal ones, and every job that
+runs the file must have each declared area. A declaration must name a tracked
+file and a nonempty list of known areas, give a reason, and cover at least one
+unread form; a stale one fails. A script that tests one crate therefore needs a
+Cargo area for that crate in its job: `fixtures/migration/verify_lease_guard.mjs`
+runs `cargo test -p canaveral-execution-core`, so `legacy-validation` has the
 `lease-guard` area, and an edit to that crate or its dependencies selects the
 job. The coverage checker (`script/core/check-coverage.mjs`) is not followed;
 the registry check proves that each Cargo command its inventory runs is a step
-of the same job. Reads other than Cargo inside called scripts, and scripts
-reached only through imports or a computed path, rely on the input scanner
+of the same job. Relative imports are not followed, nor are test runners other
+than `node --test` (vitest, playwright), nor code that `trap` or `xargs`
+runs. Reads other than Cargo inside called scripts rely on the input scanner
 below and on the area map.
 
 Only drafts from a branch of this repository are scoped. A draft from a fork
@@ -405,11 +435,11 @@ and [merge queue configuration](https://docs.github.com/en/repositories/configur
 
 ### Replay accounting
 
-Every figure in this section is a historical projection, measured once on
-2026-12-06 and not re-run. The revisions were PR heads based on `main` at
+The replay figures in this section are a historical projection, measured once
+on 2026-12-06 and not re-run. The revisions were PR heads based on `main` at
 `f9b410bd`, and the job counts are those of the workflows in `b2239d96`, the
-commit that introduced draft scoping. They do not describe the current
-workflows; the current ready-event count is below the table.
+commit that introduced draft scoping. Only the ready-event count after the
+table describes the current workflows.
 
 The sample uses PRs 181, 182, 185–212, in the same 30-PR set as the earlier
 replay. Read `Validate Canaveral` pull-request runs from 2026-12-06 00:00:00
@@ -440,7 +470,7 @@ the PR. A ready event added 23 runner jobs, the full count of the workflows at
 `b2239d96`, so 30 ready events added 690.
 
 A ready event uses no draft proof. With the workflows after `main` at
-`6574e942` it schedules 33 runner jobs, counted the same way: each matrix
+`1aa50e9a` it schedules 36 runner jobs, counted the same way: each matrix
 runner and the jobs of each called workflow, with the detector and the gate,
 and without the on-demand TLS job.
 
@@ -452,15 +482,16 @@ and without the on-demand TLS job.
 | Rust execution (Linux, macOS, Windows) | 3 |
 | Core foundation (Linux, macOS) | 2 |
 | Core VM driver and mesh control (3 platforms each) | 6 |
-| Core Linux capabilities, Linux VM, Linux mesh wire, Apple helper, lease model | 5 |
+| Core Linux capabilities, Linux VM, Linux mesh wire, Apple helper | 4 |
+| Core lease proofs, projection, mutations and witnesses | 4 |
 | Legacy validation, dashboard, model, runner and Apple satellite conformance | 5 |
 | Native compile (Linux, macOS) | 2 |
 | Container images | 1 |
-| Total | 33 |
+| Total | 36 |
 
-The 10 runners beyond the projection are the core jobs that landed on `main`
+The 13 runners beyond the projection are the core jobs that landed on `main`
 after it: VM driver, Linux VM, mesh control, Linux mesh wire, Apple helper and
-the lease protocol model.
+the four lease model jobs.
 
 The replay was computed before three later selection changes and has not been
 re-run: formatting moved to the always-run `validate` job, every `Cargo.lock`

@@ -2673,6 +2673,10 @@ coverage:
           - ci-scoping::member manifests select the workspace graph jobs
           - ci-scoping::a job running a workspace-wide or globbed command must have an area that covers what it reads
           - ci-scoping::the scope check follows the scripts a job runs into the Cargo commands they start
+          - ci-scoping::the scope check reports what it cannot read unless a checked declaration covers it
+          - ci-scoping::a step's working directory reaches the npm scripts and shell scripts it runs
+          - ci-scoping::the shell lexer separates commands from quoting, patterns and here-documents
+          - ci-scoping::child_process calls are found by binding, not by name
           - ci-scoping::a draft edit to a crate that a validation script tests selects that job
           - ci-scoping::planner changes run the full suite
           - ci-scoping::planner helper changes run the full suite

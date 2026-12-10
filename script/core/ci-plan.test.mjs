@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { changedCoverageJobs, changedLockPackages, changedMembers, packageKey, workflowJobs } from './ci-inputs.mjs';
-import { classify, commandScopeIssues, diffPaths, lockAreas, planJobs, rustAreas } from './ci-plan.mjs';
+import { jobCommands } from './check-coverage.mjs';
+import { classify, commandScopeIssues, diffPaths, lexShell, lockAreas, planJobs, processCalls, rustAreas } from './ci-plan.mjs';
 
 const cwd = '/repo';
 const packageAt = (name, source = null) => ({ id: name, name, version: '1', source, manifest_path: `/repo/crates/${name}/Cargo.toml` });
@@ -217,7 +218,7 @@ test('a job running a workspace-wide or globbed command must have an area that c
   const scripts = { 'test:tools': 'node --test script/*.test.mjs' };
   assert.deepEqual(check({ tools: ['npm run test:tools'] }, { tracked, scripts }), []);
   assert.deepEqual(check({ mesh: ['npm run test:tools'] }, { tracked, scripts }),
-    ['Job mesh runs script/publish_release.test.mjs through script/*.test.mjs but no area of the job contains it']);
+    ['Job mesh runs script/publish_release.test.mjs through script/*.test.mjs but no area of the job contains it (through package.json)']);
   assert.deepEqual(check({ mesh: ['npm --prefix dashboard run test:tools'] }, { tracked, scripts }), []);
 });
 
@@ -228,7 +229,7 @@ test('the scope check follows the scripts a job runs into the Cargo commands the
     jobs: { legacy: ['tooling'], guarded: ['tooling', 'guard'], mesh: ['mesh'] },
   };
   const sources = {
-    'fixtures/verify.mjs': "spawnSync('cargo',['test','-p','canaveral-execution-core','--test','lease_guard'],{});",
+    'fixtures/verify.mjs': "import { spawnSync } from 'node:child_process';\nspawnSync('cargo',['test','-p','canaveral-execution-core','--test','lease_guard'],{});",
     'fixtures/dynamic.mjs': "spawn('cargo', command(args), { stdio: 'inherit' });",
     'fixtures/shell-string.mjs': "execSync('cargo test -p canaveral-execution-core --locked');",
     'fixtures/template.mjs': 'execSync(`cargo test -p ${name}`);',
@@ -247,7 +248,7 @@ test('the scope check follows the scripts a job runs into the Cargo commands the
   assert.deepEqual(check({ legacy: ['node fixtures/verify.mjs'] }, { read: undefined }), [], 'without sources nothing is followed');
   assert.deepEqual(check({ legacy: ['node fixtures/shell-string.mjs'] }), [outside('fixtures/shell-string.mjs')]);
   for (const file of ['fixtures/dynamic.mjs', 'fixtures/template.mjs']) {
-    assert.deepEqual(check({ legacy: ['node ' + file] }), [`Job legacy runs ${file}, which starts Cargo with arguments the scope check cannot read`]);
+    assert.deepEqual(check({ legacy: ['node ' + file] }), [`Job legacy starts Cargo with arguments the scope check cannot read (through ${file})`]);
   }
   // Only a call with Cargo as its program counts, not a test asserting the name.
   assert.deepEqual(check({ legacy: ['node --test fixtures/*.test.mjs'] }), []);
@@ -261,7 +262,148 @@ test('the scope check follows the scripts a job runs into the Cargo commands the
   for (const run of ['npm --prefix pkg run build', 'npm run build --prefix pkg', 'cd pkg\nnpm run build', 'cd pkg\nnpm test -- --x']) {
     assert.deepEqual(check({ legacy: [run] }), [outside('fixtures/verify.mjs')], run);
   }
-  assert.deepEqual(check({ legacy: ['cd "$(dirname "$0")"\nnode ../fixtures/verify.mjs'] }), [], 'an unreadable directory resolves nothing');
+  // A directory the check cannot resolve fails closed.
+  assert.deepEqual(check({ legacy: ['cd "$(dirname "$0")"\nnode ../fixtures/verify.mjs'] }),
+    ['Job legacy runs ../fixtures/verify.mjs from a working directory the scope check cannot resolve']);
+  assert.deepEqual(check({ legacy: ['cd "$(dirname "$0")"\nnode ../fixtures/verify.mjs'] }, { always: ['legacy'] }), []);
   // The coverage checker's Cargo commands are proven to be steps of the same job instead.
   assert.deepEqual(check({ mesh: ['node script/core/check-coverage.mjs --job mesh'] }), []);
+});
+
+test('the scope check reports what it cannot read unless a checked declaration covers it', () => {
+  const scopes = {
+    paths: { guard: [], tooling: [], mesh: [] },
+    cargo: { mesh: { packages: ['canaveral-mesh'] }, guard: { packages: ['canaveral-execution-core'] } },
+    jobs: { legacy: ['tooling'], guarded: ['tooling', 'guard'] },
+  };
+  const sources = {
+    'fixtures/guard.mjs': "import { spawnSync } from 'node:child_process';\nspawnSync('cargo', ['test', '-p', 'canaveral-execution-core']);",
+    'fixtures/indirect.mjs': "import { spawnSync } from 'node:child_process';\nconst tool = 'cargo';\nspawnSync(tool, args);",
+    'fixtures/passed.mjs': "import { spawnSync } from 'node:child_process';\nexport const run = (execute = spawnSync) => execute(program, args);",
+    'fixtures/namespace.mjs': "import * as cp from 'node:child_process';\ncp.execFileSync(process.execPath, ['fixtures/guard.mjs']);",
+    'fixtures/required.cjs': "const { execFile: run } = require('child_process');\nrun('bash', ['-c', 'cargo check -p canaveral-execution-core']);",
+    'fixtures/promisified.mjs': "import { execFile } from 'node:child_process';\nimport { promisify } from 'node:util';\nconst exec = promisify(execFile);\nawait exec(name, []);",
+    'fixtures/beside.mjs': "import { spawnSync } from 'node:child_process';\nimport { fileURLToPath } from 'node:url';\nspawnSync(process.execPath, [fileURLToPath(new URL('./guard.mjs', import.meta.url)), input]);\nspawnSync('/usr/bin/codesign', options);",
+    'fixtures/both.mjs': "import { spawnSync } from 'node:child_process';\nspawnSync(tool, []);\nspawnSync('cargo', ['test', '-p', 'canaveral-mesh']);",
+  };
+  const tracked = Object.keys(sources);
+  const check = (commands, options = {}) => commandScopeIssues(commands, { scopes, tracked, read: path => sources[path], ...options });
+  const outside = via => `Job legacy runs \`cargo test\` on canaveral-execution-core outside its areas (through ${via})`;
+  // The reported cases: an opaque target, and a program held in a variable.
+  assert.deepEqual(check({ legacy: ['script=fixtures/guard.mjs\nnode "$script"'] }),
+    ['Job legacy runs "$script", which the scope check cannot resolve to a tracked file']);
+  assert.deepEqual(check({ legacy: ['node fixtures/indirect.mjs'] }),
+    ['Job legacy starts a program the scope check cannot read (through fixtures/indirect.mjs)']);
+  assert.deepEqual(check({ legacy: ['node fixtures/passed.mjs'] }),
+    ['Job legacy uses spawnSync other than in a direct call, which the scope check cannot read (through fixtures/passed.mjs)']);
+  assert.deepEqual(check({ legacy: ['node generated/guard.mjs'] }), ['Job legacy runs generated/guard.mjs, which is not a tracked file']);
+  assert.deepEqual(check({ legacy: ['$RUNNER sh -c true'] }), ['Job legacy runs $RUNNER, a program the scope check cannot read']);
+  assert.deepEqual(check({ legacy: ['eval "$command"'] }), ['Job legacy runs eval, a program the scope check cannot read']);
+  assert.deepEqual(check({ legacy: ['cargo test -p "$crate"'] }), ['Job legacy starts Cargo with arguments the scope check cannot read']);
+  // Literal forms are read: namespaces, require, absolute and file-relative paths.
+  assert.deepEqual(check({ legacy: ['node fixtures/namespace.mjs'] }), [outside('fixtures/guard.mjs')]);
+  assert.deepEqual(check({ legacy: ['node fixtures/required.cjs'] }),
+    ['Job legacy runs `cargo check` on canaveral-execution-core outside its areas (through fixtures/required.cjs)']);
+  assert.deepEqual(check({ legacy: ['node fixtures/promisified.mjs'] }),
+    ['Job legacy starts a program the scope check cannot read (through fixtures/promisified.mjs)']);
+  assert.deepEqual(check({ legacy: ['cd fixtures\nnode beside.mjs'] }), [outside('fixtures/guard.mjs')]);
+  assert.deepEqual(check({ guarded: ['node fixtures/guard.mjs', 'node -e "require(\'child_process\').execSync(\'true\')"'] }),
+    ['Job guarded uses a form of loading child_process, which the scope check cannot read']);
+  // A declaration covers the file's unread forms, never its literal ones.
+  const declare = (areas, reason = 'Starts a tool chosen at run time.') => ({ ...scopes, opaqueScripts: { 'fixtures/both.mjs': { areas, reason } } });
+  assert.deepEqual(check({ guarded: ['node fixtures/both.mjs'] }, { scopes: declare(['tooling']) }),
+    ['Job guarded runs `cargo test` on canaveral-mesh outside its areas (through fixtures/both.mjs)']);
+  assert.deepEqual(check({ legacy: ['node fixtures/both.mjs'] }, { scopes: declare(['guard']) }), [
+    'Job legacy runs fixtures/both.mjs, declared to reach guard, outside its areas',
+    'Job legacy runs `cargo test` on canaveral-mesh outside its areas (through fixtures/both.mjs)',
+  ]);
+  const mesh = { ...scopes, jobs: { mesh: ['mesh'] } };
+  assert.deepEqual(check({ mesh: ['node fixtures/both.mjs'] }, { scopes: { ...declare(['mesh']), jobs: mesh.jobs } }), []);
+  assert.deepEqual(check({ mesh: ['node fixtures/both.mjs'] }, { scopes: mesh }),
+    ['Job mesh starts a program the scope check cannot read (through fixtures/both.mjs)']);
+  // Declarations are validated: a tracked file, known areas, a reason, and a use.
+  const invalid = { ...scopes, jobs: mesh.jobs, opaqueScripts: {
+    'fixtures/both.mjs': { areas: ['mesh'], reason: 'Starts a tool chosen at run time.' },
+    'fixtures/missing.mjs': { areas: ['unknown'], reason: ' ' },
+    'fixtures/guard.mjs': { areas: ['mesh'], reason: 'Nothing here is opaque.' },
+  } };
+  assert.deepEqual(check({ mesh: ['node fixtures/both.mjs', 'node fixtures/guard.mjs'] }, { scopes: invalid }).sort(), [
+    'Declared opaque script fixtures/guard.mjs covers nothing the scope check cannot read',
+    'Declared opaque script fixtures/missing.mjs covers nothing the scope check cannot read',
+    'Declared opaque script fixtures/missing.mjs is not a tracked file',
+    'Declared opaque script fixtures/missing.mjs must reach a nonempty list of known areas',
+    'Declared opaque script fixtures/missing.mjs needs a reason',
+    'Job mesh runs `cargo test` on canaveral-execution-core outside its areas (through fixtures/guard.mjs)',
+  ]);
+});
+
+test('a step\'s working directory reaches the npm scripts and shell scripts it runs', () => {
+  const scopes = { paths: { guard: [], tooling: [] }, cargo: { guard: { packages: ['canaveral-execution-core'] } }, jobs: { legacy: ['tooling'] } };
+  const sources = {
+    'pkg/package.json': JSON.stringify({ scripts: { prebuild: 'bash ../script/outer.sh', build: 'tsc', test: 'node ../fixtures/guard.mjs' } }),
+    'fixtures/guard.mjs': "import { spawnSync } from 'node:child_process';\nspawnSync('cargo', ['test', '-p', 'canaveral-execution-core']);",
+    'script/outer.sh': 'node ../fixtures/guard.mjs\ncd ..\nbash script/inner.sh\n',
+    'script/inner.sh': 'cargo build -p canaveral-execution-core\n',
+    'package.json': JSON.stringify({ scripts: { prepare: 'node fixtures/guard.mjs' } }),
+  };
+  const tracked = Object.keys(sources);
+  const commands = (run, directory = 'pkg') => jobCommands({ jobs: { legacy: { steps: [{ 'working-directory': directory, run }] } } }, { jobs: {} }, {});
+  const check = run => commandScopeIssues(commands(run), { scopes, tracked, read: path => sources[path], scripts: JSON.parse(sources['package.json']).scripts });
+  const guard = via => `Job legacy runs \`cargo test\` on canaveral-execution-core outside its areas (through ${via})`;
+  const inner = 'Job legacy runs `cargo build` on canaveral-execution-core outside its areas (through script/inner.sh)';
+  // npm runs the package in the step's directory, with its pre and post scripts.
+  assert.deepEqual(check('npm test'), [guard('fixtures/guard.mjs')]);
+  assert.deepEqual(check('npm run build'), [guard('fixtures/guard.mjs'), inner]);
+  // A followed shell script keeps the caller's directory and honours its own cd.
+  assert.deepEqual(check('bash ../script/outer.sh'), [guard('fixtures/guard.mjs'), inner]);
+  // The same script from another directory is read again there.
+  assert.deepEqual(commandScopeIssues({ legacy: ['bash script/outer.sh', 'cd pkg\nbash ../script/outer.sh'] }, { scopes, tracked, read: path => sources[path] }), [
+    'Job legacy runs ../fixtures/guard.mjs, outside the repository (through script/outer.sh)',
+    'Job legacy runs script/inner.sh, outside the repository (through script/outer.sh)',
+    guard('fixtures/guard.mjs'),
+    inner,
+  ]);
+  // Installing runs lifecycle scripts unless they are disabled.
+  assert.deepEqual(check('npm --prefix .. ci'), [guard('fixtures/guard.mjs')]);
+  assert.deepEqual(check('npm --prefix .. ci --ignore-scripts'), []);
+});
+
+test('the shell lexer separates commands from quoting, patterns and here-documents', () => {
+  const commands = text => {
+    const found = [];
+    const walk = tokens => {
+      let words = [];
+      for (const token of [...tokens, { type: 'op', value: ';' }]) {
+        if (token.type === 'word') { words.push(token.value); token.subs.forEach(walk); }
+        else if (token.type === 'op') { if (words.length) found.push(words.join(' ')); words = []; }
+        else if (token.type === 'heredoc') words.push('<<' + token.doc.delimiter);
+        else token.subs?.forEach(walk);
+      }
+    };
+    walk(lexShell(text));
+    return found;
+  };
+  assert.deepEqual(commands('a "b; c" \'d|e\' && f $(g "h)") 2>&1 >/dev/null | i'), ['a b; c d|e', 'g h)', 'f ', 'i']);
+  assert.deepEqual(commands('[[ $x =~ ^(a|b)$ ]] || cargo test -p "$(echo x)"'), ['[[', 'echo x', 'cargo test -p ']);
+  assert.deepEqual(commands('a\fb\vc'), ['a b c']);
+  assert.deepEqual(commands('node <<\'JS\'\nrequire("child_process");\nJS\nnext'), ['node <<JS', 'next']);
+  const shell = (text, scopes = { paths: { t: [] }, cargo: {}, jobs: { j: ['t'] } }) => commandScopeIssues({ j: [text] }, { scopes, tracked: [], read: () => '' });
+  // Case patterns, function headers, arithmetic and lookups run nothing.
+  assert.deepEqual(shell('case "$1" in\n  --x|"$y") z ;;\n  *) w ;;\nesac\nf() { :; }\n(( n++ ))\ncommand -v "$tool"'), []);
+  // A here-document fed to Node is read as its code.
+  assert.deepEqual(shell("node <<'JS'\nrequire('child_process').execSync('cargo test');\nJS"),
+    ['Job j uses a form of loading child_process, which the scope check cannot read',
+      'Job j runs workspace-wide `cargo test` but no area covers every workspace member it reads']);
+  assert.deepEqual(shell('node <<JS\nconsole.log("$HOME")\nJS'), ['Job j runs Node code the scope check cannot read']);
+  assert.deepEqual(shell('if cargo test; then :; fi'), ['Job j runs workspace-wide `cargo test` but no area covers every workspace member it reads']);
+});
+
+test('child_process calls are found by binding, not by name', () => {
+  const names = text => processCalls(text).calls.map(call => call.name);
+  assert.deepEqual(names("const m = /x/.exec(s); obj.spawn('git'); const o = { exec: 1 };"), []);
+  assert.deepEqual(names("import { spawn as start, type ChildProcess } from 'node:child_process';\nstart('a', []);"), ['spawn']);
+  assert.equal(processCalls("import * as cp from 'child_process'; cp.spawn('cargo', ['x']);").calls.length, 1);
+  assert.deepEqual(processCalls("export { spawn } from 'node:child_process';").unreadable, ['a re-export of child_process']);
+  assert.deepEqual(processCalls("const cp = await import('node:child_process'); run(cp);").unreadable, ['child_process as cp']);
+  assert.deepEqual(processCalls("// spawn('cargo', ['test'])\nconst s = 'cargo build';").strings.map(token => token.value), ['cargo build']);
 });
