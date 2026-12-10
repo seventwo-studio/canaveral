@@ -621,6 +621,7 @@ pub enum Mutation {
     CancelEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     AdmitEphemeral {
         expected: EphemeralAdmission,
@@ -629,20 +630,24 @@ pub enum Mutation {
     ReadyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     RenewEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         deadline: Timestamp,
     },
     ReleaseEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     ExpireEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     NoticeEphemeralPreemption {
         trigger: EphemeralPreemption,
@@ -654,16 +659,19 @@ pub enum Mutation {
     FinishEphemeralPreemption {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     FailEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     DestroyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
 }

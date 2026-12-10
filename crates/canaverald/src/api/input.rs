@@ -73,7 +73,11 @@ input!(ProjectMemberPut {
     organisation_member_id: Uuid,
     role: ProjectRole
 });
-input!(EphemeralRenew { ttl_seconds: u32 });
+input!(EphemeralRenew {
+    ttl_seconds: u32,
+    generation: u64
+});
+input!(EphemeralGeneration { generation: u64 });
 input!(EphemeralSubmit {
     kind: EphemeralKind,
     image: String,
@@ -253,18 +257,24 @@ pub(super) async fn mutation(
         (CancelEphemeral, &Method::PUT) => Mutation::CancelEphemeral {
             project: ids.project()?,
             request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
         },
-        (RenewEphemeral, &Method::PUT) => timed(
-            Some(body::<EphemeralRenew>(request).await?.ttl_seconds),
-            Mutation::RenewEphemeral {
-                project: ids.project()?,
-                request_id: required(ids.request_id)?,
-                deadline: 0,
-            },
-        ),
+        (RenewEphemeral, &Method::PUT) => {
+            let input: EphemeralRenew = body(request).await?;
+            timed(
+                Some(input.ttl_seconds),
+                Mutation::RenewEphemeral {
+                    project: ids.project()?,
+                    request_id: required(ids.request_id)?,
+                    generation: input.generation,
+                    deadline: 0,
+                },
+            )
+        }
         (ReleaseEphemeral, &Method::PUT) => Mutation::ReleaseEphemeral {
             project: ids.project()?,
             request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
         },
         (OrganisationEphemeralCeiling, &Method::PUT) => Mutation::SetEphemeralCeiling {
             organisation_id: ids.organisation()?,

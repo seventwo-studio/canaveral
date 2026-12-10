@@ -1414,6 +1414,7 @@ async fn ephemeral_queue_and_lease_survive_sqlite_restart() {
             Mutation::ReleaseEphemeral {
                 project,
                 request_id,
+                generation: expected.generation,
             },
         ),
         (
@@ -1421,6 +1422,7 @@ async fn ephemeral_queue_and_lease_survive_sqlite_restart() {
             Mutation::DestroyEphemeral {
                 project,
                 request_id,
+                generation: expected.generation,
                 lease_id,
             },
         ),

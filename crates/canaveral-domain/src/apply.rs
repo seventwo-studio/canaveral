@@ -25,8 +25,14 @@ pub enum RecordKey {
     EphemeralQueue,
     EphemeralHistory(ProjectScope),
     EphemeralShapeCount(ProjectScope),
-    EphemeralShapeId { project: ProjectScope, fit: String },
+    EphemeralShapeId {
+        project: ProjectScope,
+        fit: String,
+    },
     EphemeralRefusals(ProjectScope),
+    /// The last generation a project assigned. Kept after the project is
+    /// deleted so a re-created project never reuses a generation.
+    EphemeralGeneration(ProjectScope),
     EphemeralHold(Uuid),
     EphemeralTrigger(Object),
     NodeDefaults,
@@ -106,6 +112,7 @@ pub enum Record {
         minute: u64,
         count: u16,
     },
+    EphemeralGeneration(u64),
     JoinBinding(Node),
     Resource(Resource),
     Tombstone,
@@ -844,6 +851,10 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             return Err(ErrorCode::ReceiptQuotaExceeded.into());
         }
     }
+    // A lifecycle command's live lookup runs only after its receipt is
+    // checked, so a retried command returns its recorded outcome even once
+    // the request it named has been forgotten.
+    ephemeral::bind(tx, identity, &command.mutation)?;
     let (normalised, expiry) = relative_time(tx, command)?;
     let command = normalised.as_ref().unwrap_or(command);
     let plan = match binding_replay {

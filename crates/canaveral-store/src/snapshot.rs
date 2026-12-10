@@ -1065,6 +1065,8 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
                 trigger: EphemeralPreemption::HigherPriority {
                     project,
                     request_id: waiting_id,
+                    // The project's second request: the seeded one is first.
+                    generation: 2,
                 },
             },
         ),
@@ -1105,6 +1107,11 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
                     }
                     (RecordKey::EphemeralShapeId { .. }, Record::EphemeralShapeId(_)) => {
                         Some("shape-id")
+                    }
+                    (RecordKey::EphemeralGeneration(_), Record::EphemeralGeneration(n))
+                        if *n >= 1 =>
+                    {
+                        Some("generation")
                     }
                     (RecordKey::EphemeralService(_), _) => Some("service"),
                     (RecordKey::EphemeralPolicy(_), _) => Some("policy"),
@@ -1167,6 +1174,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             "usage",
             "shape-count",
             "shape-id",
+            "generation",
             "service",
             "policy",
             "ceiling",

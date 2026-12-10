@@ -2378,11 +2378,17 @@ coverage:
       - state:EphemeralState.expired
       - state:EphemeralState.refused
       - feature:ephemeral-lease-deadlines
+      - feature:ephemeral-deadline-boundary
+      - feature:ephemeral-request-generations
+      - feature:ephemeral-replay-after-eviction
     checks:
       - job: core/foundation
         tests:
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_lifecycle_quota_policy_and_deduplication
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_lifecycle_commands_bind_one_generation_and_replay_after_eviction
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_deadlines_win_at_the_boundary_in_either_commit_order
           - command_roundtrip::command_roundtrip
+          - http::relative_lifetimes_after_downtime
   - capabilities:
       - command:AdmitEphemeral
       - query:PlanEphemeralAdmission
@@ -2391,9 +2397,14 @@ coverage:
       - feature:ephemeral-queue-fairness
       - feature:ephemeral-queue-scale
       - feature:ephemeral-deterministic-admission
+      - feature:ephemeral-saturated-fairness
+      - feature:ephemeral-reservation-limit-waits
+      - feature:ephemeral-distinct-shape-scale
     checks:
       - job: core/foundation
         tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_fairness_holds_after_service_counters_saturate
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_admission_treats_the_reservation_limit_as_no_room
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_lifecycle_quota_policy_and_deduplication
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_fairness_bounds_and_priority_age
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_admission_skips_blocked_head_and_scales
@@ -2412,9 +2423,11 @@ coverage:
       - state:EphemeralState.destroyed
       - feature:ephemeral-preemption
       - feature:ephemeral-fencing
+      - feature:ephemeral-linear-fencing
     checks:
       - job: core/foundation
         tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_fencing_writes_each_scope_once
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_preemption_and_fencing_are_atomic
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_generated_commands_track_quota_and_capacity
           - command_roundtrip::command_roundtrip
@@ -2489,7 +2502,7 @@ coverage:
         tests:
           - canaveral_store::snapshot::populated_ephemeral_snapshot_round_trips_and_refuses_older_format
   - capabilities:
-      - feature:ephemeral-format-seven-layout-refusal
+      - feature:ephemeral-earlier-format-refusal
       - feature:ephemeral-clock-replication-refusal
     checks:
       - job: core/foundation

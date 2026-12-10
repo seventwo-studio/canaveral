@@ -832,13 +832,15 @@ pub(super) fn prepare(
                 ledger.reservations.clear();
             }
             let mut plan = write_ledger(value, ledger, at)?;
+            let mut returned = ephemeral::HeldReturn::default();
             for key in released {
                 let RecordKey::AssignmentNode(workload) = key else {
                     return Err(StoreError::Corrupt.into());
                 };
-                ephemeral::fence_lease(&mut plan, reader, workload, *node)?;
+                ephemeral::fence_lease(&mut plan, &mut returned, reader, workload, *node)?;
                 plan.put(key, Record::Pruned);
             }
+            returned.write(&mut plan);
             Ok(plan)
         }
         Mutation::Unassign {

@@ -6,6 +6,18 @@ Replaying the same operation ID returns its recorded outcome, which may be
 older than the current request. No command in this package starts or stops
 an environment.
 
+Each submission that creates a record gets a generation: a per-project
+number that starts at 1 and is never reused, even after the record is
+forgotten or the project is deleted. Every lifecycle command names the
+generation it acts on: cancel, renew and release in the request body, and
+the host and control commands through the lease they carry. A command for
+another generation returns `ephemeral_transition` and changes nothing, so a
+late retry cannot act on a successor that reuses the request ID or the lease
+ID. Apply checks the operation receipt first, then the generation, so a
+retry with the same operation ID returns its recorded outcome after the
+request has ended, after its record was forgotten and after a successor
+took its ID.
+
 ## Requests, quotas and leases
 
 A request gives its kind, image reference and source, architecture, workload
@@ -25,8 +37,7 @@ separate waiting and held quotas for count, CPU, memory, disk and GPU memory.
 Both policies must allow size, lifetime, image source and network access.
 The default count limits are 100,000 waiting and 1,024 held per scope, with
 each resource dimension bounded by the largest exact JSON integer. The maximum lifetime and the maximum queue horizon each default to 24 hours
-and may be set lower. An edit that would reduce a quota below current
-usage fails. Changes to image, access and size rules apply to new requests
+and may be set lower. Changes to image, access and size rules apply to new requests
 and admission of queued requests. Changes to lifetime also constrain
 renewal. Existing lease deadlines remain valid.
 
@@ -35,13 +46,22 @@ renewal. Existing lease deadlines remain valid.
 | `waiting` | A valid submission fits both waiting quotas and could fit a configured node when empty | Charges waiting quota |
 | `refused` | Policy forbids the request, either quota would prevent queuing or eventual admission, or no configured empty node could fit it | None |
 | `cancelled` | The client cancels a waiting request before its queue deadline | None |
-| `deadline_passed` | The queue deadline is already past at submission, or control expires a waiting request at or after its deadline | None |
+| `deadline_passed` | The queue deadline is already past at submission, or the client cancels or control expires a waiting request at or after its deadline | None |
 | `admitted` | Control commits the current fair candidate and the expected ledger revision | Holds quota and capacity |
 | `ready` | The assigned node incarnation confirms readiness before the lease deadline | Holds quota and capacity |
 | `preemption_notice` | Control selects a preemptible lease and records its notice deadline | Holds quota and capacity |
-| `released` | The client releases an admitted, ready or notified lease | Holds quota and capacity |
-| `expired` | Control expires an admitted, ready or notified lease at or after its lease deadline | Holds quota and capacity |
-| `preempted` | Control completes the notice at or after its deadline | Holds quota and capacity |
+| `released` | The client releases an admitted, ready or notified lease before its lease deadline | Holds quota and capacity |
+| `expired` | Control expires, the client releases, the host reports failure of, or control completes the notice of a lease at or after its lease deadline | Holds quota and capacity |
+| `preempted` | Control completes the notice at or after the notice deadline and before the lease deadline | Holds quota and capacity |
+
+Deadlines follow one rule. Apply compares them with the committed logical
+clock, and a deadline is reached at its own second. A cancel or expiry of a
+waiting request at or after the queue deadline records `deadline_passed`;
+before it, a cancel records `cancelled` and an expiry is refused. A release,
+failure report, preemption completion or expiry of a lease at or after its
+lease deadline records `expired`. Renewal at or after the lease deadline is
+refused. The outcome therefore depends only on committed time, not on which
+of two racing commands commits first.
 | `destroyed` | The assigned node confirms a terminal lease is gone, reports a failed environment is already gone, or control confirms fencing | Returns quota and capacity once |
 
 Refusal reasons are `ephemeral_quota`, `ephemeral_policy_denied` and
@@ -139,9 +159,13 @@ original sequence breaking ties. Cancelling and resubmitting resets request
 age and preserves service debt.
 
 Both scopes pay the sum of CPU rounded up to 100 millicores, memory and GPU
-memory rounded up to 64 MiB each, and disk rounded up to 1 GiB. Work counters
-saturate. Each admission charges at least one unit, and splitting cannot
-reduce the charge. When selected, every scope accounts from at least its
+memory rounded up to 64 MiB each, and disk rounded up to 1 GiB. Each
+admission charges at least one unit, and splitting cannot reduce the charge.
+Work counters saturate at the largest 64-bit value. A served scope also
+moves behind the scopes it tied with, using the queue's admission sequence,
+so saturated peers rotate instead of the lowest ID winning every turn. Every
+replica applies the same committed sequence, so the order is the same
+everywhere. When selected, every scope accounts from at least its
 parent's service floor, even if it kept an unplaceable request waiting.
 It can catch up at the next turn, without collecting credit for every
 admission it missed. Equal-charge continuously fitting peers starting at
@@ -152,6 +176,15 @@ turn bound does not apply to unequal charges or temporarily blocked requests.
 The generated regression prints its seed, which can be replayed with
 `CANAVERAL_EPHEMERAL_FAIRNESS_SEED`.
 
+Once work counters saturate, ties rotate. At each level, organisations and
+then projects within an organisation, a continuously backlogged scope whose
+head fits waits at most A − 1 admissions at that level, where A is the number
+of scopes active at that level when it was last served. Within a project, a
+fitting request reaches priority 7 after at most 8 × (7 − p) project
+admissions, at most 56, and then waits only behind older requests at
+priority 7. A regression seeds saturated counters and fails if one scope
+monopolises admission.
+
 For a project with W waiting requests in S distinct fit groups, one admission
 checks at most S groups against eligible nodes and reads at most W FIFO rows.
 FIFO reads normally stop after one live head per fitting group and can skip
@@ -161,11 +194,19 @@ the sum of W across its projects, and each project's waiting count caps its
 own contribution. Across organisations, add those bounds for each visited
 scope, plus the node scan and reserved-trigger checks. Both count limits are
 at most 100,000 per scope. The fit index is persistent and updated in the
-same transaction as the queue. The bounded waiting sweep backfills older
-format-8 queues. Projects being backfilled use their original priority index
-until their fit index is complete. Tests count group and request reads with
-1,000, 10,000 and 100,000 blocked requests and measure the first 10,000
-admissions from 100,000 fitting requests across 1,000 projects.
+same transaction as the queue. Every supported format writes the index with
+the queue. As a defence, the bounded waiting sweep backfills a waiting row
+that lacks its index entry, and its project uses the priority index until the
+fit index is complete. Tests count group and request reads with 1,000,
+10,000 and 100,000 blocked requests. With 100,000 fitting requests across
+1,000 projects, they require one admission within 100 ms and drain within
+30 seconds: 10,000 admissions when every project repeats one shape, and
+5,000 when each of a project's 100 requests has its own fit group (25 sizes
+by 4 priorities).
+
+A full node counts as no room. That includes a node at the scheduler's limit
+of 1,024 ordinary reservations: the queue skips it, and the request keeps
+waiting until a node fits, never refused for that reason.
 
 A full-node request can still wait behind small requests when no node
 drains. Automatically holding shared nodes for old requests would change the
@@ -197,19 +238,31 @@ that have yet to finish. Hold expiry does the same. Notices last 15 seconds
 or until the original lease deadline, whichever comes first. The assignment
 must still pass revision, quota and capacity checks.
 
-The existing single scheduler function still owns the failover reserve
-rule. Non-preemptible ephemeral workloads can use the reserve today.
-Reclassifying borrowed reserve stays open. The failover package decides
-when to invoke this entry point and must confirm fencing before retrying
-an uncertain workload elsewhere.
+The scheduler owns the failover reserve rule, and admission uses it
+unchanged. A non-preemptible environment may not occupy the reserve: it must
+fit within the ephemeral budget less the reserve. Preemptible environments
+may use the reserve, because failover can reclaim it. Only a failover claim
+borrows from the reserve, and the borrowed part stays charged to the
+ephemeral bucket until that reservation is released
+(`CapacityLedger::usage`). Whether borrowed reserve should be reclassified
+as permanent capacity before release is still open. The failover package
+decides when to invoke this entry point and must confirm fencing before
+retrying an uncertain workload elsewhere.
+
+Fencing a node's leases reads and writes each affected quota scope once,
+however many leases share it. The work is linear in the number of leases on
+the node plus the number of their distinct projects and organisations, and a
+test counts the writes.
 
 ## API and credentials
 
-Under a project, `ephemeral-requests` supports list, submit, read, placement
-explanation, cancel, renew and release. Submission optionally specifies
-`queueTtlSeconds`, which defaults to the effective queue lifetime limit.
-Renewal specifies `ttlSeconds` of remaining time at apply and must extend
-the current deadline within the existing lease and policy limits. A new submission returns the resource
+The API adds 14 operations. Under a project, `ephemeral-requests` supports
+list, submit, read, placement explanation, cancel, renew and release.
+Submission optionally specifies `queueTtlSeconds`, which defaults to the
+effective queue lifetime limit. Cancel, renew and release carry the
+request's `generation` in the body. Renewal also specifies `ttlSeconds` of
+remaining time at apply and must extend the current deadline within the
+existing lease and policy limits. A new submission returns the resource
 with HTTP 201 even when its state is refused. Project owners and members may
 submit and act on leases. Viewers may list, read and see placement readiness.
 A project key can independently carry `ephemeral:use` for these operations.
@@ -222,7 +275,8 @@ quota refusal can reveal that the caller's own organisation lacks capacity
 under its policy. Neither observation includes another organisation's usage. Operators can read
 only the aggregate committed waiting count through `GET /ephemeral-queue`.
 Organisation and project owners read and write their respective
-`ephemeral-policy` resource.
+`ephemeral-policy` resource. Operators read and write each organisation's
+`ephemeral-ceiling`.
 
 A lease key remains deferred. It needs a distinct credential bound to the
 lease ID with a non-reusable lease identity, its own verifier and target-capability grants, checked against
@@ -232,6 +286,7 @@ must settle one-time secret delivery and recovery before issuing it.
 A project key may manage leases through its grant and cannot serve as the
 credential for an individual environment.
 
-This package uses SQLite schema and state format 11 and Raft format 8.
+This package uses SQLite schema and state format 9, Raft format 6 and
+snapshot format `CNVSNP04`.
 Earlier prototype stores are refused before replay. The command envelope
 stays at 2 and the outcome envelope at 1.

@@ -265,6 +265,29 @@ pub(crate) struct MemoryTransaction {
     floor: Cursor,
 }
 
+#[cfg(test)]
+impl MemoryTransaction {
+    /// Every row except receipts, their pruning schedule and the clock, so a
+    /// test can assert that a refused or replayed command changed nothing.
+    pub(crate) fn domain_rows(&self) -> BTreeMap<RecordKey, Record> {
+        self.rows
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key,
+                    RecordKey::Receipt(_)
+                        | RecordKey::ReceiptCount(_)
+                        | RecordKey::Maintenance
+                        | RecordKey::PruneQueue(_)
+                        | RecordKey::SchedulerMaintenance
+                        | RecordKey::SchedulerPruneQueue(_)
+                )
+            })
+            .map(|(key, row)| (key.clone(), row.clone()))
+            .collect()
+    }
+}
+
 impl Reader for MemoryTransaction {
     fn get(&self, key: &RecordKey) -> StorageResult<Option<Record>> {
         Ok(self.rows.get(key).cloned())

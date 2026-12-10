@@ -272,6 +272,12 @@ pub struct EphemeralLease {
 #[serde(rename_all = "camelCase")]
 pub struct EphemeralRequest {
     pub id: Uuid,
+    /// Identifies this request among every request the project has
+    /// submitted under any client ID. A project's generations increase from
+    /// 1 and are never reused, even after the record is forgotten or the
+    /// project is deleted, so a command naming a generation can never act on
+    /// a later request that reuses the client's request ID.
+    pub generation: u64,
     pub project: ProjectScope,
     pub spec: EphemeralSpec,
     pub created_at: Timestamp,
@@ -288,6 +294,7 @@ pub struct EphemeralRequest {
 pub struct EphemeralAdmission {
     pub project: ProjectScope,
     pub request_id: Uuid,
+    pub generation: u64,
     pub node: NodeActor,
     pub expected_revision: Version,
 }
@@ -302,6 +309,7 @@ pub enum EphemeralPreemption {
     HigherPriority {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     Failover {
         node: NodeActor,
@@ -316,6 +324,7 @@ pub enum EphemeralPreemption {
 pub struct EphemeralNotice {
     pub project: ProjectScope,
     pub request_id: Uuid,
+    pub generation: u64,
     pub lease_id: Uuid,
     pub node: NodeActor,
     pub deadline: Timestamp,

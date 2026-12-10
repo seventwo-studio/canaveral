@@ -48,6 +48,7 @@ fn clear_hold(plan: &mut Plan, node: Uuid, hold: &Hold) {
     if let EphemeralPreemption::HigherPriority {
         project,
         request_id,
+        ..
     } = trigger
     {
         plan.put(
@@ -83,9 +84,14 @@ pub(super) fn assignment_hold(
             EphemeralPreemption::HigherPriority {
                 project,
                 request_id,
+                generation,
             },
             Mutation::AdmitEphemeral { expected, .. },
-        ) => expected.project == *project && expected.request_id == *request_id,
+        ) => {
+            expected.project == *project
+                && expected.request_id == *request_id
+                && expected.generation == *generation
+        }
         (
             EphemeralPreemption::Failover {
                 workload_id,
@@ -239,6 +245,33 @@ fn request(
     }
 }
 
+/// The request in the named generation. Another generation under the same
+/// client ID is a different request, which this command must leave alone.
+fn live(
+    reader: &impl Reader,
+    project: ProjectScope,
+    request_id: Uuid,
+    generation: u64,
+) -> Decision<EphemeralRequest> {
+    let value = request(reader, project, request_id)?;
+    if value.generation != generation {
+        return Err(ErrorCode::EphemeralTransition.into());
+    }
+    Ok(value)
+}
+
+fn next_generation(plan: &mut Plan, reader: &impl Reader, project: ProjectScope) -> Decision<u64> {
+    let key = RecordKey::EphemeralGeneration(project);
+    let last = match reader.get(&key)? {
+        None => 0,
+        Some(Record::EphemeralGeneration(last)) => last,
+        _ => return Err(StoreError::Corrupt.into()),
+    };
+    let next = last.checked_add(1).ok_or(StoreError::Corrupt)?;
+    plan.put(key, Record::EphemeralGeneration(next));
+    Ok(next)
+}
+
 fn put_request(plan: &mut Plan, request: EphemeralRequest) -> Decision<()> {
     let mut request = request;
     request.version = request.version.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -308,23 +341,14 @@ pub(super) fn internal_command(mutation: &Mutation) -> bool {
     )
 }
 
+/// Checks who may send a lifecycle command, before its receipt is read.
+/// Nothing here reads the request, so a retried command whose request has
+/// since been forgotten still reaches its receipt.
 pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutation) -> Decision<()> {
     match *mutation {
-        Mutation::ReadyEphemeral {
-            project,
-            request_id,
-            lease_id,
-        }
-        | Mutation::DestroyEphemeral {
-            project,
-            request_id,
-            lease_id,
-        }
-        | Mutation::FailEphemeral {
-            project,
-            request_id,
-            lease_id,
-        } => {
+        Mutation::ReadyEphemeral { .. }
+        | Mutation::DestroyEphemeral { .. }
+        | Mutation::FailEphemeral { .. } => {
             let Identity::Node(actor) = identity else {
                 return Err(ErrorCode::Unauthenticated.into());
             };
@@ -332,15 +356,48 @@ pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutatio
             if node.cluster.state != NodeState::Active {
                 return Err(ErrorCode::Forbidden.into());
             }
-            if !request(reader, project, request_id)?
-                .lease
-                .is_some_and(|lease| lease.node == actor && lease.id == lease_id)
+            Ok(())
+        }
+        _ if internal_command(mutation) => scheduler_control(reader, identity),
+        _ => Ok(()),
+    }
+}
+
+/// Runs after the receipt lookup and before the command is prepared: a host
+/// acts only on the lease assigned to it, in the generation it names.
+pub(super) fn bind(reader: &impl Reader, identity: Identity, mutation: &Mutation) -> Decision<()> {
+    match *mutation {
+        Mutation::ReadyEphemeral {
+            project,
+            request_id,
+            generation,
+            lease_id,
+        }
+        | Mutation::DestroyEphemeral {
+            project,
+            request_id,
+            generation,
+            lease_id,
+        }
+        | Mutation::FailEphemeral {
+            project,
+            request_id,
+            generation,
+            lease_id,
+        } => {
+            let Identity::Node(actor) = identity else {
+                return Err(ErrorCode::Unauthenticated.into());
+            };
+            let value = request(reader, project, request_id)?;
+            if value.generation != generation
+                || !value
+                    .lease
+                    .is_some_and(|lease| lease.node == actor && lease.id == lease_id)
             {
                 return Err(ErrorCode::NotFound.into());
             }
             Ok(())
         }
-        _ if internal_command(mutation) => scheduler_control(reader, identity),
         _ => Ok(()),
     }
 }
@@ -453,8 +510,10 @@ fn admission_fits(state: &ScopeState, value: &EphemeralRequest) -> bool {
             .fits(state.policy.held)
 }
 
+/// Turns wrap rather than saturate, so the age of a waiting request, the
+/// number of its project's admissions since it was submitted, stays exact.
 fn effective_priority(project_turn: u64, submitted: u64, priority: u8) -> u64 {
-    (u64::from(priority) + project_turn.saturating_sub(submitted) / 8).min(7)
+    (u64::from(priority) + project_turn.wrapping_sub(submitted) / 8).min(7)
 }
 
 fn charge(amount: Resources) -> u64 {
@@ -489,7 +548,7 @@ fn shape_id(reader: &impl Reader, key: &RecordKey) -> StorageResult<Option<Uuid>
     }
 }
 
-fn shape_count(reader: &impl Reader, project: ProjectScope) -> StorageResult<u32> {
+pub(super) fn shape_count(reader: &impl Reader, project: ProjectScope) -> StorageResult<u32> {
     match reader.get(&RecordKey::EphemeralShapeCount(project))? {
         None => Ok(0),
         Some(Record::EphemeralShapeCount(count)) => Ok(count),
@@ -516,7 +575,7 @@ pub(super) fn index_shape(
             plan.put(key.clone(), Record::EphemeralShapeId(sequence));
             sequence
         }
-        None => return Ok(()), // A waiting row carried by an older format-8 snapshot.
+        None => return Ok(()), // A waiting row without its fit-index entry.
     };
     let group = Collection::EphemeralShapeQueue { project, shape };
     let member = shape_key(group, sequence);
@@ -529,7 +588,7 @@ pub(super) fn index_shape(
         count.checked_add(1).ok_or(StoreError::Corrupt)?
     } else {
         if reader.get(&member)?.is_none() {
-            return Ok(()); // A waiting row carried by an older format-8 snapshot.
+            return Ok(()); // A waiting row without its fit-index entry.
         }
         plan.put(member, Record::Pruned);
         if reader.objects(group, None, 2)?.len() == 1 {
@@ -616,9 +675,9 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
                     && admission_fits(&org, value)
                     && admission_fits(&child, value)
                 {
-                    let reserved = holds.iter().find_map(|(&node, trigger)| {
-                        matches!(trigger, EphemeralPreemption::HigherPriority { project, request_id } if *project == value.project && *request_id == value.id).then_some(node)
-                    });
+                    let reserved = holds
+                        .iter()
+                        .find_map(|(&node, trigger)| triggered_by(trigger, value).then_some(node));
                     let placements = nodes
                         .iter()
                         .filter(|(node, _)| {
@@ -641,6 +700,7 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
                         chosen = Some(EphemeralAdmission {
                             project,
                             request_id: value.id,
+                            generation: value.generation,
                             node,
                             expected_revision,
                         });
@@ -698,29 +758,27 @@ fn fit_indexed_project(
             } => Some(EphemeralAdmission {
                 project,
                 request_id: value.id,
+                generation: value.generation,
                 node,
                 expected_revision,
             }),
             _ => None,
         };
-    let reserved = |id| {
-        holds.values().any(|trigger| {
-            matches!(trigger,
-        EphemeralPreemption::HigherPriority { project: scope, request_id }
-            if *scope == project && *request_id == id)
-        })
-    };
+    let reserved =
+        |value: &EphemeralRequest| holds.values().any(|trigger| triggered_by(trigger, value));
     for (node_id, trigger) in holds {
         if let EphemeralPreemption::HigherPriority {
             project: scope,
             request_id,
+            ..
         } = trigger
         {
             if *scope != project {
                 continue;
             }
             let value = request(reader, project, *request_id)?;
-            if value.state != EphemeralState::Waiting
+            if !triggered_by(trigger, &value)
+                || value.state != EphemeralState::Waiting
                 || at >= value.spec.queue_deadline
                 || !admission_fits(org, &value)
                 || !admission_fits(child, &value)
@@ -759,13 +817,14 @@ fn fit_indexed_project(
                 let Record::Resource(Resource::Ephemeral(value)) = row else {
                     return Err(StoreError::Corrupt.into());
                 };
-                if at >= value.spec.queue_deadline || reserved(value.id) {
+                if at >= value.spec.queue_deadline || reserved(&value) {
                     after = Some(head.id);
                     continue;
                 }
                 let rank = order(&value);
                 if best.as_ref().is_none_or(|(current, _)| rank < *current) {
                     candidate.request_id = value.id;
+                    candidate.generation = value.generation;
                     best = Some((rank, candidate));
                 }
                 break;
@@ -774,6 +833,12 @@ fn fit_indexed_project(
         },
     )?;
     Ok(best.map(|(_, candidate)| candidate))
+}
+
+/// Whether a hold was taken for this request, in this generation.
+fn triggered_by(trigger: &EphemeralPreemption, value: &EphemeralRequest) -> bool {
+    matches!(trigger, EphemeralPreemption::HigherPriority { project, request_id, generation }
+        if *project == value.project && *request_id == value.id && *generation == value.generation)
 }
 
 fn rank_rows(
@@ -849,9 +914,8 @@ pub(super) fn explain(
     } else {
         let mut available = Vec::new();
         for (node, ledger) in nodes(reader)? {
-            let allowed = recorded_hold(reader, node.id)?.is_none_or(|hold| {
-                at >= hold.expires_at || matches!(hold.trigger, EphemeralPreemption::HigherPriority { project: scope, request_id } if scope == project && request_id == id)
-            });
+            let allowed = recorded_hold(reader, node.id)?
+                .is_none_or(|hold| at >= hold.expires_at || triggered_by(&hold.trigger, &value));
             if allowed {
                 available.push((node, ledger));
             }
@@ -883,6 +947,13 @@ fn remove_waiting(
     queue.waiting = queue.waiting.checked_sub(1).ok_or(StoreError::Corrupt)?;
     let scopes = load_scopes(reader, value.project, queue)?;
     let project_work = scopes[1].service.work;
+    // An admitted scope that keeps waiting work moves behind every peer with
+    // the same work. Work saturates, so once peers saturate this rotation is
+    // what keeps them taking turns; before that it only orders exact ties.
+    let rotation = queue.sequence;
+    if admit {
+        queue.sequence = queue.sequence.checked_add(1).ok_or(StoreError::Corrupt)?;
+    }
     let keys = EphemeralScope::for_project(value.project);
     for (i, (scope, key)) in scopes.into_iter().zip(keys).enumerate() {
         let mut usage = scope.usage;
@@ -902,10 +973,12 @@ fn remove_waiting(
                 service.floor = service.floor.max(project_work);
             }
             service.work = service.work.saturating_add(charge(value.spec.resources));
-            service.turns = service.turns.saturating_add(1);
+            service.turns = service.turns.wrapping_add(1);
         }
         if usage.waiting.count == 0 {
             service.active = None;
+        } else if admit {
+            service.active = Some(rotation);
         }
         if let Some(rank) = rank_key(key, service) {
             plan.put(rank, Record::EphemeralRank(key));
@@ -929,36 +1002,50 @@ fn remove_waiting(
     Ok(())
 }
 
-fn free_held(
-    plan: &mut Plan,
-    reader: &impl Reader,
-    value: &EphemeralRequest,
-    lease_id: Uuid,
-) -> Decision<()> {
-    for scope in EphemeralScope::for_project(value.project) {
-        let key = RecordKey::EphemeralUsage(scope);
-        let pending = plan
-            .writes
-            .iter()
-            .rev()
-            .find(|(pending, _)| *pending == key)
-            .map(|(_, row)| row.clone());
-        let mut current = usage_row(match pending {
-            Some(row) => Some(row),
-            None => reader.get(&key)?,
-        })?;
-        current.held = current
-            .held
-            .remove(value.spec.resources)
-            .ok_or(StoreError::Corrupt)?;
-        plan.put(key, Record::EphemeralUsage(current));
+/// Held quota returned by one command. Each scope's usage row is read once
+/// and written once by [`Self::write`], however many leases the command ends,
+/// so fencing a node is linear in its leases: a command that ends L leases
+/// across S scopes reads and writes S usage rows, not 2L.
+#[derive(Default)]
+pub(super) struct HeldReturn(BTreeMap<EphemeralScope, EphemeralUsage>);
+
+impl HeldReturn {
+    fn free(
+        &mut self,
+        plan: &mut Plan,
+        reader: &impl Reader,
+        value: &EphemeralRequest,
+        lease_id: Uuid,
+    ) -> Decision<()> {
+        for scope in EphemeralScope::for_project(value.project) {
+            let current = match self.0.entry(scope) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(usage(reader, scope)?)
+                }
+            };
+            current.held = current
+                .held
+                .remove(value.spec.resources)
+                .ok_or(StoreError::Corrupt)?;
+        }
+        plan.put(RecordKey::EphemeralAssignment(lease_id), Record::Pruned);
+        Ok(())
     }
-    plan.put(RecordKey::EphemeralAssignment(lease_id), Record::Pruned);
-    Ok(())
+
+    pub(super) fn write(self, plan: &mut Plan) {
+        for (scope, usage) in self.0 {
+            plan.put(
+                RecordKey::EphemeralUsage(scope),
+                Record::EphemeralUsage(usage),
+            );
+        }
+    }
 }
 
 pub(super) fn fence_lease(
     plan: &mut Plan,
+    returned: &mut HeldReturn,
     reader: &impl Reader,
     workload_id: Uuid,
     node: NodeActor,
@@ -978,7 +1065,7 @@ pub(super) fn fence_lease(
     lease.fenced = true;
     lease.ended_as = Some(lease.ended_as.unwrap_or(EphemeralState::Expired));
     value.state = EphemeralState::Destroyed;
-    free_held(plan, reader, &value, workload_id)?;
+    returned.free(plan, reader, &value, workload_id)?;
     let outcome = plan.outcome.clone();
     put_request(plan, *value)?;
     plan.outcome = outcome;
@@ -1135,6 +1222,7 @@ pub(super) fn prepare(
             let value = EphemeralRequest {
                 project: *project,
                 id: *request_id,
+                generation: next_generation(&mut plan, reader, *project)?,
                 spec: spec.clone(),
                 created_at: at,
                 version: 0,
@@ -1178,7 +1266,12 @@ pub(super) fn prepare(
             if choose(reader, at)? != Some(*expected) {
                 return Err(ErrorCode::EphemeralAdmissionChanged.into());
             }
-            let mut value = request(reader, expected.project, expected.request_id)?;
+            let mut value = live(
+                reader,
+                expected.project,
+                expected.request_id,
+                expected.generation,
+            )?;
             let queue = queue(reader)?;
             let max_lifetime = load_scopes(reader, expected.project, queue)?
                 .into_iter()
@@ -1220,26 +1313,27 @@ pub(super) fn prepare(
         Mutation::CancelEphemeral {
             project,
             request_id,
+            generation,
         }
         | Mutation::ExpireEphemeral {
             project,
             request_id,
+            generation,
         } => {
-            let mut value = request(reader, *project, *request_id)?;
+            let mut value = live(reader, *project, *request_id, *generation)?;
             let cancel = matches!(command.mutation, Mutation::CancelEphemeral { .. });
-            if value.state == EphemeralState::Waiting && (cancel || at >= value.spec.queue_deadline)
-            {
+            let lapsed = at >= value.spec.queue_deadline;
+            if value.state == EphemeralState::Waiting && (cancel || lapsed) {
                 remove_waiting(&mut plan, reader, &value, queue(reader)?, false)?;
-                withdraw_request_hold(&mut plan, reader, *project, *request_id)?;
-                value.state = if cancel {
-                    EphemeralState::Cancelled
-                } else {
+                withdraw_request_hold(&mut plan, reader, &value)?;
+                // The deadline wins: a cancellation applied at or after the
+                // queue deadline records the deadline, as the sweep would.
+                value.state = if lapsed {
                     EphemeralState::DeadlinePassed
+                } else {
+                    EphemeralState::Cancelled
                 };
-            } else if !cancel
-                && value.state.running()
-                && value.lease.is_some_and(|lease| at >= lease.deadline)
-            {
+            } else if !cancel && value.state.running() && lease_lapsed(&value, at)? {
                 end(&mut value, EphemeralState::Expired)?;
             } else {
                 return Err(ErrorCode::EphemeralTransition.into());
@@ -1249,9 +1343,10 @@ pub(super) fn prepare(
         Mutation::ReadyEphemeral {
             project,
             request_id,
+            generation,
             ..
         } => {
-            let mut value = request(reader, *project, *request_id)?;
+            let mut value = live(reader, *project, *request_id, *generation)?;
             if value.state != EphemeralState::Admitted
                 || value.lease.is_none_or(|lease| at >= lease.deadline)
             {
@@ -1263,9 +1358,10 @@ pub(super) fn prepare(
         Mutation::RenewEphemeral {
             project,
             request_id,
+            generation,
             deadline,
         } => {
-            let mut value = request(reader, *project, *request_id)?;
+            let mut value = live(reader, *project, *request_id, *generation)?;
             if !matches!(
                 value.state,
                 EphemeralState::Admitted | EphemeralState::Ready
@@ -1300,12 +1396,14 @@ pub(super) fn prepare(
         Mutation::ReleaseEphemeral {
             project,
             request_id,
+            generation,
         } => {
-            let mut value = request(reader, *project, *request_id)?;
+            let mut value = live(reader, *project, *request_id, *generation)?;
             if !value.state.running() {
                 return Err(ErrorCode::EphemeralTransition.into());
             }
-            end(&mut value, EphemeralState::Released)?;
+            let ended = ending(&value, at, EphemeralState::Released)?;
+            end(&mut value, ended)?;
             put_request(&mut plan, value)?;
         }
         Mutation::CancelEphemeralPreemption { node, workload_id } => {
@@ -1322,9 +1420,10 @@ pub(super) fn prepare(
         Mutation::FinishEphemeralPreemption {
             project,
             request_id,
+            generation,
             lease_id,
         } => {
-            let mut value = request(reader, *project, *request_id)?;
+            let mut value = live(reader, *project, *request_id, *generation)?;
             if value.state != EphemeralState::PreemptionNotice
                 || value.lease.is_none_or(|lease| {
                     lease.id != *lease_id
@@ -1333,22 +1432,26 @@ pub(super) fn prepare(
             {
                 return Err(ErrorCode::EphemeralTransition.into());
             }
-            end(&mut value, EphemeralState::Preempted)?;
+            let ended = ending(&value, at, EphemeralState::Preempted)?;
+            end(&mut value, ended)?;
             put_request(&mut plan, value)?;
         }
         Mutation::DestroyEphemeral {
             project,
             request_id,
+            generation,
             lease_id,
         }
         | Mutation::FailEphemeral {
             project,
             request_id,
+            generation,
             lease_id,
         } => {
-            let mut value = request(reader, *project, *request_id)?;
+            let mut value = live(reader, *project, *request_id, *generation)?;
             if matches!(command.mutation, Mutation::FailEphemeral { .. }) && value.state.running() {
-                end(&mut value, EphemeralState::Failed)?;
+                let ended = ending(&value, at, EphemeralState::Failed)?;
+                end(&mut value, ended)?;
             } else if !matches!(
                 value.state,
                 EphemeralState::Released | EphemeralState::Expired | EphemeralState::Preempted
@@ -1357,7 +1460,9 @@ pub(super) fn prepare(
             }
             let lease = value.lease.ok_or(StoreError::Corrupt)?;
             plan = mutation::ephemeral_unassign(reader, lease.node, *lease_id, at)?;
-            free_held(&mut plan, reader, &value, *lease_id)?;
+            let mut returned = HeldReturn::default();
+            returned.free(&mut plan, reader, &value, *lease_id)?;
+            returned.write(&mut plan);
             value.state = EphemeralState::Destroyed;
             put_request(&mut plan, value)?;
         }
@@ -1371,11 +1476,15 @@ pub(super) fn prepare(
                 if let EphemeralPreemption::HigherPriority {
                     project,
                     request_id,
+                    generation,
                 } = trigger
                 {
                     let object = request_object(*project, *request_id);
-                    expires_at =
-                        expires_at.min(request(reader, *project, *request_id)?.spec.queue_deadline);
+                    expires_at = expires_at.min(
+                        live(reader, *project, *request_id, *generation)?
+                            .spec
+                            .queue_deadline,
+                    );
                     plan.put(
                         RecordKey::EphemeralTrigger(object),
                         Record::EphemeralHoldNode(node),
@@ -1415,6 +1524,7 @@ pub(super) fn prepare(
                 leases.push(EphemeralNotice {
                     project: value.project,
                     request_id: value.id,
+                    generation: value.generation,
                     lease_id: lease.id,
                     node: lease.node,
                     deadline,
@@ -1458,6 +1568,28 @@ fn charge_refusal(
     Ok(())
 }
 
+/// Whether the lease deadline has passed at `at`, the committed clock at
+/// apply. Every deadline is inclusive: at the deadline itself it has passed.
+fn lease_lapsed(value: &EphemeralRequest, at: Timestamp) -> Decision<bool> {
+    Ok(at >= value.lease.ok_or(StoreError::Corrupt)?.deadline)
+}
+
+/// The one rule for a running lease that ends at its deadline boundary: the
+/// deadline wins. Release, preemption and a host's failure report applied at
+/// or after the lease deadline record `expired`, as expiry itself would, so
+/// the terminal reason does not depend on which command commits first.
+fn ending(
+    value: &EphemeralRequest,
+    at: Timestamp,
+    requested: EphemeralState,
+) -> Decision<EphemeralState> {
+    Ok(if lease_lapsed(value, at)? {
+        EphemeralState::Expired
+    } else {
+        requested
+    })
+}
+
 fn end(value: &mut EphemeralRequest, state: EphemeralState) -> Decision<()> {
     value.lease.as_mut().ok_or(StoreError::Corrupt)?.ended_as = Some(state);
     value.state = state;
@@ -1479,8 +1611,9 @@ fn victims(
         EphemeralPreemption::HigherPriority {
             project,
             request_id,
+            generation,
         } => {
-            let value = request(reader, *project, *request_id)?;
+            let value = live(reader, *project, *request_id, *generation)?;
             if value.state != EphemeralState::Waiting
                 || at >= value.spec.queue_deadline
                 || !organisation(reader, project.organisation_id)?
@@ -1835,8 +1968,7 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
         if let Some((new_state, refusal)) = declined {
             let mut plan = Plan::new(Applied::Empty);
             remove_waiting(&mut plan, tx, &value, queue(tx)?, false).map_err(projection_failure)?;
-            withdraw_request_hold(&mut plan, tx, value.project, value.id)
-                .map_err(projection_failure)?;
+            withdraw_request_hold(&mut plan, tx, &value).map_err(projection_failure)?;
             value.state = new_state;
             value.refusal = refusal;
             put_request(&mut plan, *value).map_err(projection_failure)?;
@@ -1869,14 +2001,12 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
 fn withdraw_request_hold(
     plan: &mut Plan,
     reader: &impl Reader,
-    project: ProjectScope,
-    request_id: Uuid,
+    value: &EphemeralRequest,
 ) -> Decision<()> {
-    let trigger = RecordKey::EphemeralTrigger(request_object(project, request_id));
+    let trigger = RecordKey::EphemeralTrigger(request_object(value.project, value.id));
     if let Some(Record::EphemeralHoldNode(node)) = reader.get(&trigger)? {
         if let Some(hold) = recorded_hold(reader, node)? {
-            if matches!(hold.trigger, EphemeralPreemption::HigherPriority { project: scope, request_id: id } if scope == project && id == request_id)
-            {
+            if triggered_by(&hold.trigger, value) {
                 withdraw_hold(plan, reader, node, hold)?;
             }
         }

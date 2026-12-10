@@ -923,6 +923,17 @@ fn ephemeral_request_id(actor: &str) -> Uuid {
     })
 }
 
+/// The seed submits one request per role in this order, so each role's
+/// request has the project's generation at its position, counting from 1.
+fn ephemeral_generation(actor: &str) -> u64 {
+    match actor {
+        "member" => 2,
+        "project_key" => 3,
+        "multi_org_member" => 4,
+        _ => 1,
+    }
+}
+
 async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
     if !matches!(
         operation,
@@ -1125,7 +1136,12 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
             spec["queueTtlSeconds"] = json!(1800);
             Some(spec)
         }
-        "renewEphemeral" => Some(json!({"ttlSeconds": 4000})),
+        "renewEphemeral" => {
+            Some(json!({"ttlSeconds": 4000, "generation": ephemeral_generation(actor)}))
+        }
+        "cancelEphemeral" | "releaseEphemeral" => {
+            Some(json!({"generation": ephemeral_generation(actor)}))
+        }
         "setOrganisationEphemeralPolicy"
         | "setProjectEphemeralPolicy"
         | "setOrganisationEphemeralCeiling" => Some(json!(EphemeralPolicy::default())),
@@ -4189,7 +4205,24 @@ async fn relative_lifetimes_after_downtime() {
     put!(&renew_path, &key_auth, json!({"deadline": time() + 300}))
         .await
         .code(ErrorCode::InvalidRequest);
-    let renewed = put!(&renew_path, &key_auth, json!({"ttlSeconds": 900})).await;
+    let generation = waiting.json()["generation"].clone();
+    assert_eq!(generation, 1);
+    put!(&renew_path, &key_auth, json!({"ttlSeconds": 900}))
+        .await
+        .code(ErrorCode::InvalidRequest);
+    put!(
+        &renew_path,
+        &key_auth,
+        json!({"ttlSeconds": 900, "generation": 2})
+    )
+    .await
+    .code(ErrorCode::EphemeralTransition);
+    let renewed = put!(
+        &renew_path,
+        &key_auth,
+        json!({"ttlSeconds": 900, "generation": generation})
+    )
+    .await;
     assert_eq!(renewed.status, 200);
     assert_timing(&renewed, at + 5, 900);
     assert_eq!(renewed.json()["lease"]["deadline"], at + 905);
@@ -4220,7 +4253,7 @@ async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
             Method::PUT,
             &format!("{path}/renew"),
             fixture.auth("project_owner"),
-            Some(json!({"ttlSeconds": 120})),
+            Some(json!({"ttlSeconds": 120, "generation": 1})),
             None,
         )
         .await

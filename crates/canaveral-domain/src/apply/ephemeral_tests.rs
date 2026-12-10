@@ -59,13 +59,93 @@ fn world() -> (MemoryTransaction, Actor, Actor, Uuid) {
     (tx, operator, owner, account)
 }
 
+/// In a test command, stands for the generation the named request has when
+/// the command is sent. Generations start at 1, so no request has this one.
+const LIVE: u64 = 0;
+
+fn generation_of(tx: &impl Reader, project: ProjectScope, request_id: Uuid) -> Option<u64> {
+    match tx
+        .get(&RecordKey::Subject(Subject::Object(obj(
+            Collection::Ephemeral { project },
+            request_id,
+        ))))
+        .unwrap()
+    {
+        Some(Record::Resource(Resource::Ephemeral(value))) => Some(value.generation),
+        _ => None,
+    }
+}
+
+fn bind_live(tx: &impl Reader, mutation: &mut Mutation) {
+    let (project, request_id, generation) = match mutation {
+        Mutation::CancelEphemeral {
+            project,
+            request_id,
+            generation,
+        }
+        | Mutation::ReleaseEphemeral {
+            project,
+            request_id,
+            generation,
+        }
+        | Mutation::ExpireEphemeral {
+            project,
+            request_id,
+            generation,
+        }
+        | Mutation::RenewEphemeral {
+            project,
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::ReadyEphemeral {
+            project,
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::FinishEphemeralPreemption {
+            project,
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::FailEphemeral {
+            project,
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::DestroyEphemeral {
+            project,
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::NoticeEphemeralPreemption {
+            trigger:
+                EphemeralPreemption::HigherPriority {
+                    project,
+                    request_id,
+                    generation,
+                },
+        } => (*project, *request_id, generation),
+        _ => return,
+    };
+    if *generation == LIVE {
+        *generation = generation_of(tx, project, request_id).unwrap_or(LIVE);
+    }
+}
+
 fn send(
     tx: &mut MemoryTransaction,
     actor: Actor,
     op: u64,
     at: Timestamp,
-    mutation: Mutation,
+    mut mutation: Mutation,
 ) -> Applied {
+    bind_live(tx, &mut mutation);
     let mut command = command(actor, op, None, mutation);
     command.at = at;
     command.operation.as_mut().unwrap().fingerprint =
@@ -179,6 +259,7 @@ fn ephemeral_lifecycle_quota_policy_and_deduplication() {
     let ready = Mutation::ReadyEphemeral {
         project: PROJECT,
         request_id,
+        generation: LIVE,
         lease_id,
     };
     assert_eq!(
@@ -192,6 +273,7 @@ fn ephemeral_lifecycle_quota_policy_and_deduplication() {
     let expiry = Mutation::ExpireEphemeral {
         project: PROJECT,
         request_id,
+        generation: LIVE,
     };
     assert_eq!(
         send(&mut tx, CONTROL_ACTOR, 8, 15, expiry.clone()),
@@ -200,6 +282,7 @@ fn ephemeral_lifecycle_quota_policy_and_deduplication() {
     let renew = |deadline| Mutation::RenewEphemeral {
         project: PROJECT,
         request_id,
+        generation: LIVE,
         deadline,
     };
     assert_eq!(
@@ -235,6 +318,7 @@ fn ephemeral_lifecycle_quota_policy_and_deduplication() {
     let destroy = Mutation::DestroyEphemeral {
         project: PROJECT,
         request_id,
+        generation: LIVE,
         lease_id,
     };
     assert_eq!(
@@ -274,6 +358,7 @@ fn ephemeral_lifecycle_quota_policy_and_deduplication() {
             Mutation::CancelEphemeral {
                 project: PROJECT,
                 request_id: id(602),
+                generation: LIVE,
             },
         ),
         EphemeralState::Cancelled,
@@ -295,6 +380,7 @@ fn ephemeral_lifecycle_quota_policy_and_deduplication() {
             Mutation::ExpireEphemeral {
                 project: PROJECT,
                 request_id: id(603),
+                generation: LIVE,
             },
         ),
         EphemeralState::DeadlinePassed,
@@ -416,6 +502,7 @@ fn ephemeral_preemption_and_fencing_are_atomic() {
             EphemeralPreemption::HigherPriority {
                 project: PROJECT,
                 request_id: id(4),
+                generation: LIVE,
             }
         };
         let victim = if failover { 3 } else { 1 };
@@ -433,6 +520,7 @@ fn ephemeral_preemption_and_fencing_are_atomic() {
             Applied::EphemeralNotices(vec![EphemeralNotice {
                 project: PROJECT,
                 request_id: id(victim),
+                generation: generation_of(&tx, PROJECT, id(victim)).unwrap(),
                 lease_id: victim_lease,
                 node: HOST,
                 deadline: 31
@@ -480,6 +568,7 @@ fn ephemeral_preemption_and_fencing_are_atomic() {
         let finish = Mutation::FinishEphemeralPreemption {
             project: PROJECT,
             request_id: id(victim),
+            generation: LIVE,
             lease_id: victim_lease,
         };
         assert_eq!(
@@ -506,6 +595,7 @@ fn ephemeral_preemption_and_fencing_are_atomic() {
                 Mutation::DestroyEphemeral {
                     project: PROJECT,
                     request_id: id(victim),
+                    generation: LIVE,
                     lease_id: victim_lease,
                 },
             ),
@@ -520,6 +610,7 @@ fn ephemeral_preemption_and_fencing_are_atomic() {
                 Mutation::ReleaseEphemeral {
                     project: PROJECT,
                     request_id: id(2),
+                    generation: LIVE,
                 },
             ),
             EphemeralState::Released,
@@ -567,6 +658,7 @@ fn ephemeral_preemption_and_fencing_are_atomic() {
                 Mutation::DestroyEphemeral {
                     project: PROJECT,
                     request_id: id(2),
+                    generation: LIVE,
                     lease_id: id(12)
                 }
             ),
@@ -609,6 +701,7 @@ fn admit_and_clear(tx: &mut MemoryTransaction, owner: Actor, op: u64) -> Ephemer
             Mutation::ReleaseEphemeral {
                 project,
                 request_id,
+                generation: LIVE,
             },
         ),
         EphemeralState::Released,
@@ -622,6 +715,7 @@ fn admit_and_clear(tx: &mut MemoryTransaction, owner: Actor, op: u64) -> Ephemer
             Mutation::DestroyEphemeral {
                 project,
                 request_id,
+                generation: LIVE,
                 lease_id,
             },
         ),
@@ -940,6 +1034,7 @@ fn run_generated(seed: u64, turns: u64) {
                         Mutation::CancelEphemeral {
                             project,
                             request_id,
+                            generation: LIVE,
                         },
                     ),
                     8 => (
@@ -947,6 +1042,7 @@ fn run_generated(seed: u64, turns: u64) {
                         Mutation::ReleaseEphemeral {
                             project,
                             request_id,
+                            generation: LIVE,
                         },
                     ),
                     9 => (
@@ -954,6 +1050,7 @@ fn run_generated(seed: u64, turns: u64) {
                         Mutation::ExpireEphemeral {
                             project,
                             request_id,
+                            generation: LIVE,
                         },
                     ),
                     10 => (
@@ -961,6 +1058,7 @@ fn run_generated(seed: u64, turns: u64) {
                         Mutation::DestroyEphemeral {
                             project,
                             request_id,
+                            generation: LIVE,
                             lease_id,
                         },
                     ),
@@ -969,6 +1067,7 @@ fn run_generated(seed: u64, turns: u64) {
                         Mutation::RenewEphemeral {
                             project,
                             request_id,
+                            generation: LIVE,
                             deadline: at + rng.next(20),
                         },
                     ),
@@ -977,6 +1076,7 @@ fn run_generated(seed: u64, turns: u64) {
                         Mutation::ReadyEphemeral {
                             project,
                             request_id,
+                            generation: LIVE,
                             lease_id,
                         },
                     ),
@@ -985,6 +1085,7 @@ fn run_generated(seed: u64, turns: u64) {
                         Mutation::FailEphemeral {
                             project,
                             request_id,
+                            generation: LIVE,
                             lease_id,
                         },
                     ),
@@ -993,6 +1094,7 @@ fn run_generated(seed: u64, turns: u64) {
                         Mutation::FinishEphemeralPreemption {
                             project,
                             request_id,
+                            generation: LIVE,
                             lease_id,
                         },
                     ),
@@ -1026,6 +1128,7 @@ fn run_generated(seed: u64, turns: u64) {
                             trigger: EphemeralPreemption::HigherPriority {
                                 project,
                                 request_id,
+                                generation: LIVE,
                             },
                         },
                     ),
@@ -1175,9 +1278,27 @@ fn ephemeral_admission_skips_blocked_head_and_scales() {
     assert_eq!(choose(&tx, 10).unwrap().request_id, id(3));
 
     // Seed the indexes and counters directly to exclude submission receipts
-    // and measure only planning, admission and capacity return.
+    // and measure only planning, admission and capacity return. The first
+    // run repeats one shape in every project; the second gives each of a
+    // project's 100 requests its own fit group (25 sizes by 4 priorities),
+    // so each admission checks up to 100 groups in the project it serves.
+    for distinct in [false, true] {
+        measure_admission_at_scale(distinct);
+    }
+}
+
+fn measure_admission_at_scale(distinct: bool) {
     let (mut tx, _, _, _) = world();
     let size = 100_000u64;
+    // Request `index` belongs to project `index % 1,000`, as its `k`th.
+    let shape = |index: u64| {
+        let k = index / 1_000;
+        if distinct {
+            (100 + k % 25, (k / 25) as u8)
+        } else {
+            (100, 1)
+        }
+    };
     tx.put(
         RecordKey::EphemeralQueue,
         Record::EphemeralQueue(ephemeral::Queue {
@@ -1187,14 +1308,20 @@ fn ephemeral_admission_skips_blocked_head_and_scales() {
         }),
     )
     .unwrap();
+    let mut totals = BTreeMap::<EphemeralScope, EphemeralCapacity>::new();
+    for index in 0..size {
+        let child = u128::from(index % 1000);
+        let scope = project(child / 10 + 1, child + 10_000);
+        for level in EphemeralScope::for_project(scope) {
+            let total = totals.entry(level).or_default();
+            *total = total.add(cpu(shape(index).0));
+        }
+    }
     for index in 0..1_000u64 {
         let project = project(u128::from(index / 10 + 1), u128::from(index + 10_000));
         put_tenant(&mut tx, project, &[]);
-        for (scope, count) in EphemeralScope::for_project(project)
-            .into_iter()
-            .zip([1_000, 100])
-        {
-            if count == 1_000 && index % 10 != 0 {
+        for scope in EphemeralScope::for_project(project) {
+            if matches!(scope, EphemeralScope::Organisation { .. }) && index % 10 != 0 {
                 continue;
             }
             let service = ephemeral::Service {
@@ -1214,10 +1341,7 @@ fn ephemeral_admission_skips_blocked_head_and_scales() {
             tx.put(
                 RecordKey::EphemeralUsage(scope),
                 Record::EphemeralUsage(EphemeralUsage {
-                    waiting: EphemeralCapacity {
-                        count,
-                        resources: cpu(u64::from(count) * 100),
-                    },
+                    waiting: totals[&scope],
                     ..EphemeralUsage::default()
                 }),
             )
@@ -1228,11 +1352,16 @@ fn ephemeral_admission_skips_blocked_head_and_scales() {
         let child = u128::from(index % 1000);
         let scope = project(child / 10 + 1, child + 10_000);
         let request_id = id(u128::from(index) + 1);
+        let (size, priority) = shape(index);
         let resource = Resource::Ephemeral(Box::new(EphemeralRequest {
             project: scope,
             id: request_id,
-            spec: spec(100),
+            spec: EphemeralSpec {
+                priority,
+                ..spec(size)
+            },
             created_at: 10,
+            generation: index / 1_000 + 1,
             sequence: index,
             submitted_turn: 0,
             version: 1,
@@ -1246,7 +1375,7 @@ fn ephemeral_admission_skips_blocked_head_and_scales() {
             resource.clone(),
         );
         tx.put(
-            ephemeral::priority_key(scope, 1, index),
+            ephemeral::priority_key(scope, priority, index),
             Record::Resource(resource.clone()),
         )
         .unwrap();
@@ -1255,15 +1384,34 @@ fn ephemeral_admission_skips_blocked_head_and_scales() {
         };
         seed_fit_index(&mut tx, &value);
     }
+    if distinct {
+        assert_eq!(
+            ephemeral::shape_count(&tx, project(1, 10_000)).unwrap(),
+            100
+        );
+    }
     let started = std::time::Instant::now();
-    assert_eq!(admit_and_confirm_failure(&mut tx, 1).request_id, id(1));
+    let first = admit_and_confirm_failure(&mut tx, 1);
     let single = started.elapsed();
+    // The first project in rank order serves its oldest request of the
+    // highest priority.
+    assert_eq!(first.project, project(1, 10_000));
+    assert_eq!(
+        first.request_id,
+        id(if distinct { 75 * 1_000 + 1 } else { 1 })
+    );
+    // Distinct shapes make each admission walk up to 100 fit groups, so that
+    // run drains half as many under the same bound.
+    let turns = if distinct { 5_000 } else { 10_000 };
     let drain = std::time::Instant::now();
-    for turn in 1..=10_000 {
+    for turn in 1..=turns {
         admit_and_confirm_failure(&mut tx, 1 + turn * 2);
     }
     let elapsed = drain.elapsed();
-    eprintln!("100,000 waiting across 1,000 projects: {single:?} single, {elapsed:?} for 10,000");
+    let shapes = if distinct { "distinct" } else { "repeated" };
+    eprintln!(
+        "100,000 waiting across 1,000 projects, {shapes} shapes: {single:?} single, {elapsed:?} for {turns}"
+    );
     assert!(single < std::time::Duration::from_millis(100), "{single:?}");
     assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
 }
@@ -1290,6 +1438,7 @@ fn admit_and_confirm_failure(tx: &mut MemoryTransaction, operation: u64) -> Ephe
             Mutation::FailEphemeral {
                 project: expected.project,
                 request_id: expected.request_id,
+                generation: LIVE,
                 lease_id,
             },
         ),
@@ -1474,6 +1623,7 @@ fn ephemeral_clock_ignores_actor_and_leader_wall_skew() {
         Mutation::ReadyEphemeral {
             project: PROJECT,
             request_id: id(17),
+            generation: generation_of(&tx, PROJECT, id(17)).unwrap(),
             lease_id: id(18),
         },
     );
@@ -1529,6 +1679,7 @@ fn ephemeral_clock_ignores_actor_and_leader_wall_skew() {
                 Mutation::ExpireEphemeral {
                     project: PROJECT,
                     request_id: id(17),
+                    generation: generation_of(&tx, PROJECT, id(17)).unwrap(),
                 },
             );
             premature.at = 1_000_000;
@@ -1551,6 +1702,7 @@ fn ephemeral_clock_ignores_actor_and_leader_wall_skew() {
             Mutation::ExpireEphemeral {
                 project: PROJECT,
                 request_id: id(17),
+                generation: LIVE,
             },
         ),
         EphemeralState::Expired,
@@ -1609,6 +1761,7 @@ fn ephemeral_preemption_is_scoped_minimal_and_cancellable() {
             vec![EphemeralNotice {
                 project: PROJECT,
                 request_id: id(3),
+                generation: generation_of(&tx, PROJECT, id(3)).unwrap(),
                 lease_id: id(103),
                 node: HOST,
                 deadline: 25,
@@ -1635,7 +1788,8 @@ fn ephemeral_preemption_is_scoped_minimal_and_cancellable() {
                 Mutation::NoticeEphemeralPreemption {
                     trigger: EphemeralPreemption::HigherPriority {
                         project: scope,
-                        request_id
+                        request_id,
+                        generation: LIVE,
                     },
                 }
             ),
@@ -1654,6 +1808,7 @@ fn ephemeral_preemption_is_scoped_minimal_and_cancellable() {
             Mutation::CancelEphemeral {
                 project: PROJECT,
                 request_id: id(60),
+                generation: LIVE,
             },
         ),
         EphemeralState::Cancelled,
@@ -1739,6 +1894,7 @@ fn ephemeral_ceiling_stranded_wait_and_host_failure() {
             Mutation::FailEphemeral {
                 project: PROJECT,
                 request_id: id(2),
+                generation: LIVE,
                 lease_id: id(3),
             },
         ),
@@ -1823,6 +1979,7 @@ fn ephemeral_parked_scope_cannot_bank_service_credit() {
                 Mutation::FailEphemeral {
                     project: PROJECT,
                     request_id: id(1),
+                    generation: LIVE,
                     lease_id: id(80),
                 },
             ),
@@ -1858,6 +2015,7 @@ fn ephemeral_terminal_history_has_a_count_and_time_limit() {
             project: PROJECT,
             spec: spec(2000),
             created_at: 10,
+            generation: sequence + 1,
             sequence,
             submitted_turn: 0,
             version: 1,
@@ -2112,6 +2270,7 @@ fn ephemeral_policy_reduction_drains_existing_usage() {
                 Mutation::RenewEphemeral {
                     project: PROJECT,
                     request_id: id(1),
+                    generation: LIVE,
                     deadline: 150,
                 },
             ),
@@ -2302,4 +2461,904 @@ fn ephemeral_admission_skips_whole_nonfitting_shapes() {
         state(applied, EphemeralState::Admitted);
         eprintln!("{waiting} blocked: {planning:?} plan, {applying:?} apply with replay");
     }
+}
+
+/// A lifecycle command as it was first applied, with its recorded outcome.
+struct Step {
+    actor: Actor,
+    op: u64,
+    mutation: Mutation,
+    outcome: Applied,
+}
+
+fn record_step(
+    tx: &mut MemoryTransaction,
+    steps: &mut Vec<Step>,
+    actor: Actor,
+    op: u64,
+    at: Timestamp,
+    mut mutation: Mutation,
+) -> Applied {
+    bind_live(tx, &mut mutation);
+    let outcome = send(tx, actor, op, at, mutation.clone());
+    assert!(
+        !matches!(outcome, Applied::Rejected(_)),
+        "{op}: {outcome:?}"
+    );
+    steps.push(Step {
+        actor,
+        op,
+        mutation,
+        outcome: outcome.clone(),
+    });
+    outcome
+}
+
+/// The same command aimed at another request, in the given generation.
+fn retarget(mutation: &Mutation, target: Uuid, target_generation: u64) -> Mutation {
+    let mut mutation = mutation.clone();
+    match &mut mutation {
+        Mutation::CancelEphemeral {
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::ReleaseEphemeral {
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::ExpireEphemeral {
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::RenewEphemeral {
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::ReadyEphemeral {
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::FinishEphemeralPreemption {
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::FailEphemeral {
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::DestroyEphemeral {
+            request_id,
+            generation,
+            ..
+        }
+        | Mutation::NoticeEphemeralPreemption {
+            trigger:
+                EphemeralPreemption::HigherPriority {
+                    request_id,
+                    generation,
+                    ..
+                },
+        } => {
+            *request_id = target;
+            *generation = target_generation;
+        }
+        Mutation::AdmitEphemeral { expected, .. } => {
+            expected.request_id = target;
+            expected.generation = target_generation;
+        }
+        other => panic!("not a lifecycle command: {other:?}"),
+    }
+    mutation
+}
+
+/// Forget every terminal record the project holds by filling its history
+/// with 1,024 newer terminal records, as count-based retention would.
+fn evict_history(tx: &mut MemoryTransaction, project: ProjectScope, at: Timestamp) {
+    for n in 0..1_024u64 {
+        let object = obj(
+            Collection::Ephemeral { project },
+            id(9_000_000 + u128::from(n)),
+        );
+        let subject = Subject::Object(object);
+        let resource = Resource::Ephemeral(Box::new(EphemeralRequest {
+            id: object.id,
+            generation: 1_000_000 + n,
+            project,
+            spec: spec(2000),
+            created_at: at,
+            sequence: (1 << 40) + n,
+            submitted_turn: 0,
+            version: 1,
+            state: EphemeralState::Refused,
+            refusal: Some(ErrorCode::EphemeralUnsatisfiable),
+            lease: None,
+        }));
+        put_resource(tx, subject, resource.clone());
+        ephemeral::record_terminal(tx, subject, &Change::Upsert { resource }, at).unwrap();
+    }
+}
+
+/// Applies a command under a fresh operation ID and asserts it changed no
+/// domain state: it was refused, or it was a recorded no-op.
+fn assert_inert(tx: &mut MemoryTransaction, step: &Step, op: u64, at: Timestamp, why: &str) {
+    let before = tx.domain_rows();
+    let outcome = send(tx, step.actor, op, at, step.mutation.clone());
+    assert!(
+        matches!(outcome, Applied::Rejected(_)) || outcome == Applied::EphemeralNotices(Vec::new()),
+        "{why}: step {} applied again as {outcome:?}",
+        step.op
+    );
+    assert!(
+        tx.domain_rows() == before,
+        "{why}: step {} changed state",
+        step.op
+    );
+}
+
+fn assert_replays(tx: &mut MemoryTransaction, step: &Step, at: Timestamp, why: &str) {
+    let before = tx.domain_rows();
+    assert_eq!(
+        send(tx, step.actor, step.op, at, step.mutation.clone()),
+        step.outcome,
+        "{why}: step {} did not replay its receipt",
+        step.op
+    );
+    assert!(
+        tx.domain_rows() == before,
+        "{why}: replay of step {} changed state",
+        step.op
+    );
+}
+
+#[test]
+fn ephemeral_lifecycle_commands_bind_one_generation_and_replay_after_eviction() {
+    let (mut tx, _, owner, _) = world();
+    let mut steps = Vec::new();
+    let mut leases = BTreeMap::new();
+    let admit = |tx: &mut MemoryTransaction,
+                 steps: &mut Vec<Step>,
+                 leases: &mut BTreeMap<Uuid, Uuid>,
+                 op: u64,
+                 at: Timestamp| {
+        let expected = choose(tx, at).unwrap();
+        let lease_id = id(8_000 + u128::from(op));
+        leases.insert(expected.request_id, lease_id);
+        state(
+            record_step(
+                tx,
+                steps,
+                CONTROL_ACTOR,
+                op,
+                at,
+                Mutation::AdmitEphemeral { expected, lease_id },
+            ),
+            EphemeralState::Admitted,
+        );
+        (expected.request_id, lease_id)
+    };
+    let lease_command =
+        |kind: fn(ProjectScope, Uuid, u64, Uuid) -> Mutation, request_id: Uuid, lease_id: Uuid| {
+            kind(PROJECT, request_id, LIVE, lease_id)
+        };
+    let ready = |project, request_id, generation, lease_id| Mutation::ReadyEphemeral {
+        project,
+        request_id,
+        generation,
+        lease_id,
+    };
+    let destroy = |project, request_id, generation, lease_id| Mutation::DestroyEphemeral {
+        project,
+        request_id,
+        generation,
+        lease_id,
+    };
+    let fail = |project, request_id, generation, lease_id| Mutation::FailEphemeral {
+        project,
+        request_id,
+        generation,
+        lease_id,
+    };
+    let finish = |project, request_id, generation, lease_id| Mutation::FinishEphemeralPreemption {
+        project,
+        request_id,
+        generation,
+        lease_id,
+    };
+
+    // Release: admit, ready, renew, release, destroy.
+    let released = id(7_001);
+    send(&mut tx, owner, 1, 10, submit(PROJECT, released, spec(100)));
+    let (_, lease) = admit(&mut tx, &mut steps, &mut leases, 2, 10);
+    record_step(
+        &mut tx,
+        &mut steps,
+        HOST_ACTOR,
+        3,
+        11,
+        lease_command(ready, released, lease),
+    );
+    record_step(
+        &mut tx,
+        &mut steps,
+        owner,
+        4,
+        12,
+        Mutation::RenewEphemeral {
+            project: PROJECT,
+            request_id: released,
+            generation: LIVE,
+            deadline: 150,
+        },
+    );
+    record_step(
+        &mut tx,
+        &mut steps,
+        owner,
+        5,
+        13,
+        Mutation::ReleaseEphemeral {
+            project: PROJECT,
+            request_id: released,
+            generation: LIVE,
+        },
+    );
+    record_step(
+        &mut tx,
+        &mut steps,
+        HOST_ACTOR,
+        6,
+        14,
+        lease_command(destroy, released, lease),
+    );
+
+    // Expiry at the lease deadline, then destruction.
+    let expired = id(7_002);
+    send(&mut tx, owner, 10, 20, submit(PROJECT, expired, spec(100)));
+    let (_, lease) = admit(&mut tx, &mut steps, &mut leases, 11, 20);
+    record_step(
+        &mut tx,
+        &mut steps,
+        CONTROL_ACTOR,
+        12,
+        120,
+        Mutation::ExpireEphemeral {
+            project: PROJECT,
+            request_id: expired,
+            generation: LIVE,
+        },
+    );
+    record_step(
+        &mut tx,
+        &mut steps,
+        HOST_ACTOR,
+        13,
+        121,
+        lease_command(destroy, expired, lease),
+    );
+
+    // A host reports a failed environment that is already gone.
+    let failed = id(7_003);
+    send(&mut tx, owner, 20, 130, submit(PROJECT, failed, spec(100)));
+    let (_, lease) = admit(&mut tx, &mut steps, &mut leases, 21, 130);
+    record_step(
+        &mut tx,
+        &mut steps,
+        HOST_ACTOR,
+        22,
+        131,
+        lease_command(fail, failed, lease),
+    );
+
+    // Preemption by a higher-priority request, which is then cancelled.
+    let victim = id(7_004);
+    let trigger = id(7_005);
+    send(&mut tx, owner, 30, 140, submit(PROJECT, victim, blocker()));
+    let (_, lease) = admit(&mut tx, &mut steps, &mut leases, 31, 140);
+    send(
+        &mut tx,
+        owner,
+        32,
+        141,
+        submit(
+            PROJECT,
+            trigger,
+            EphemeralSpec {
+                priority: 7,
+                ..spec(400)
+            },
+        ),
+    );
+    record_step(
+        &mut tx,
+        &mut steps,
+        CONTROL_ACTOR,
+        33,
+        142,
+        Mutation::NoticeEphemeralPreemption {
+            trigger: EphemeralPreemption::HigherPriority {
+                project: PROJECT,
+                request_id: trigger,
+                generation: LIVE,
+            },
+        },
+    );
+    record_step(
+        &mut tx,
+        &mut steps,
+        CONTROL_ACTOR,
+        34,
+        157,
+        lease_command(finish, victim, lease),
+    );
+    record_step(
+        &mut tx,
+        &mut steps,
+        HOST_ACTOR,
+        35,
+        158,
+        lease_command(destroy, victim, lease),
+    );
+    record_step(
+        &mut tx,
+        &mut steps,
+        owner,
+        36,
+        159,
+        Mutation::CancelEphemeral {
+            project: PROJECT,
+            request_id: trigger,
+            generation: LIVE,
+        },
+    );
+
+    // A waiting request reaches its queue deadline.
+    let lapsed = id(7_006);
+    send(
+        &mut tx,
+        owner,
+        40,
+        160,
+        submit(
+            PROJECT,
+            lapsed,
+            EphemeralSpec {
+                queue_deadline: 165,
+                ..spec(100)
+            },
+        ),
+    );
+    record_step(
+        &mut tx,
+        &mut steps,
+        CONTROL_ACTOR,
+        41,
+        165,
+        Mutation::ExpireEphemeral {
+            project: PROJECT,
+            request_id: lapsed,
+            generation: LIVE,
+        },
+    );
+    // A refused request is terminal from the start.
+    let refused = id(7_007);
+    state(
+        send(
+            &mut tx,
+            owner,
+            42,
+            166,
+            submit(PROJECT, refused, spec(2000)),
+        ),
+        EphemeralState::Refused,
+    );
+    let kinds = steps
+        .iter()
+        .map(|step| std::mem::discriminant(&step.mutation))
+        .collect::<std::collections::HashSet<_>>();
+    // Cancel, admit, ready, renew, release, expire, notice, finish, fail
+    // and destroy: every lifecycle command.
+    assert_eq!(kinds.len(), 10);
+
+    // Applied twice: a replay returns the receipt, a new operation is inert.
+    let mut op = 1_000;
+    for step in &steps {
+        assert_replays(&mut tx, step, 170, "twice");
+        op += 1;
+        assert_inert(&mut tx, step, op, 170, "twice");
+    }
+    // Applied after each terminal state: destroyed (after release, expiry,
+    // failure and preemption), cancelled, deadline passed and refused.
+    for (target, terminal) in [
+        (released, EphemeralState::Destroyed),
+        (expired, EphemeralState::Destroyed),
+        (failed, EphemeralState::Destroyed),
+        (victim, EphemeralState::Destroyed),
+        (trigger, EphemeralState::Cancelled),
+        (lapsed, EphemeralState::DeadlinePassed),
+        (refused, EphemeralState::Refused),
+    ] {
+        let View::Resource(Resource::Ephemeral(value)) =
+            read_ephemeral(&tx, owner, PROJECT, target).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(value.state, terminal);
+        for step in &steps {
+            let aimed = Step {
+                actor: step.actor,
+                op: step.op,
+                mutation: retarget(&step.mutation, target, value.generation),
+                outcome: step.outcome.clone(),
+            };
+            op += 1;
+            assert_inert(&mut tx, &aimed, op, 171, "terminal");
+        }
+    }
+
+    // After eviction a replay still returns its receipt, and a new
+    // operation finds nothing to act on.
+    evict_history(&mut tx, PROJECT, 172);
+    for target in [released, expired, failed, victim, trigger, lapsed, refused] {
+        assert_eq!(
+            read_ephemeral(&tx, owner, PROJECT, target),
+            Err(ErrorCode::NotFound)
+        );
+    }
+    for step in &steps {
+        assert_replays(&mut tx, step, 173, "evicted");
+        op += 1;
+        assert_inert(&mut tx, step, op, 173, "evicted");
+    }
+
+    // Successors reuse every client ID. Control even reuses the earlier
+    // lease IDs, so only the generation tells the two requests apart.
+    for (n, target) in [released, expired, failed, victim, trigger, lapsed]
+        .into_iter()
+        .enumerate()
+    {
+        op += 1;
+        let successor = state(
+            send(&mut tx, owner, op, 174, submit(PROJECT, target, spec(100))),
+            EphemeralState::Waiting,
+        );
+        assert!(successor.generation > 7, "{n}: {}", successor.generation);
+    }
+    for n in 0..6 {
+        let expected = choose(&tx, 174).unwrap();
+        op += 1;
+        let lease_id = leases
+            .get(&expected.request_id)
+            .copied()
+            .unwrap_or(id(8_900 + n));
+        state(
+            send(
+                &mut tx,
+                CONTROL_ACTOR,
+                op,
+                174,
+                Mutation::AdmitEphemeral { expected, lease_id },
+            ),
+            EphemeralState::Admitted,
+        );
+    }
+    for step in &steps {
+        assert_replays(&mut tx, step, 175, "successor");
+        op += 1;
+        assert_inert(&mut tx, step, op, 175, "successor");
+    }
+    for target in [released, expired, failed, victim, trigger, lapsed] {
+        let View::Resource(Resource::Ephemeral(value)) =
+            read_ephemeral(&tx, owner, PROJECT, target).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(value.state, EphemeralState::Admitted);
+    }
+}
+
+fn admit_one(tx: &mut MemoryTransaction, op: u64, at: Timestamp) -> (EphemeralAdmission, Uuid) {
+    let expected = choose(tx, at).unwrap();
+    let lease_id = id(6_000_000 + u128::from(op));
+    state(
+        send(
+            tx,
+            CONTROL_ACTOR,
+            op,
+            at,
+            Mutation::AdmitEphemeral { expected, lease_id },
+        ),
+        EphemeralState::Admitted,
+    );
+    (expected, lease_id)
+}
+
+#[test]
+fn ephemeral_deadlines_win_at_the_boundary_in_either_commit_order() {
+    // Queue deadline 50: cancellation before it cancels, at it records the
+    // deadline, and control expiry is refused until the deadline.
+    let (mut tx, _, owner, _) = world();
+    let queued = |deadline| EphemeralSpec {
+        queue_deadline: deadline,
+        ..spec(100)
+    };
+    send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), queued(50)));
+    send(&mut tx, owner, 2, 10, submit(PROJECT, id(2), queued(50)));
+    let cancel = |request_id| Mutation::CancelEphemeral {
+        project: PROJECT,
+        request_id,
+        generation: LIVE,
+    };
+    let expire = |request_id| Mutation::ExpireEphemeral {
+        project: PROJECT,
+        request_id,
+        generation: LIVE,
+    };
+    state(
+        send(&mut tx, owner, 3, 49, cancel(id(1))),
+        EphemeralState::Cancelled,
+    );
+    assert_eq!(
+        send(&mut tx, CONTROL_ACTOR, 4, 49, expire(id(2))),
+        Applied::Rejected(ErrorCode::EphemeralTransition)
+    );
+    // At the deadline both commands record the deadline, whichever commits
+    // first, and the other is refused.
+    for (first, second) in [(true, false), (false, true)] {
+        let (mut tx, _, owner, _) = world();
+        send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), queued(50)));
+        let by = |cancelling: bool| {
+            if cancelling {
+                (owner, cancel(id(1)))
+            } else {
+                (CONTROL_ACTOR, expire(id(1)))
+            }
+        };
+        let (actor, mutation) = by(first);
+        state(
+            send(&mut tx, actor, 2, 50, mutation),
+            EphemeralState::DeadlinePassed,
+        );
+        let (actor, mutation) = by(second);
+        assert_eq!(
+            send(&mut tx, actor, 3, 50, mutation),
+            Applied::Rejected(ErrorCode::EphemeralTransition)
+        );
+    }
+
+    // Lease deadline 110 (admitted at 10 for 100 seconds): a release before
+    // it releases; release, host failure, expiry and preemption at it all
+    // record expiry, whichever commits first.
+    let release = |request_id| Mutation::ReleaseEphemeral {
+        project: PROJECT,
+        request_id,
+        generation: LIVE,
+    };
+    let fail = |request_id, lease_id| Mutation::FailEphemeral {
+        project: PROJECT,
+        request_id,
+        generation: LIVE,
+        lease_id,
+    };
+    {
+        let (mut tx, _, owner, _) = world();
+        send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), spec(100)));
+        send(&mut tx, owner, 2, 10, submit(PROJECT, id(2), spec(100)));
+        admit_one(&mut tx, 3, 10);
+        let (_, lease) = admit_one(&mut tx, 4, 10);
+        let released = state(
+            send(&mut tx, owner, 5, 109, release(id(1))),
+            EphemeralState::Released,
+        );
+        assert_eq!(
+            released.lease.unwrap().ended_as,
+            Some(EphemeralState::Released)
+        );
+        let failed = state(
+            send(&mut tx, HOST_ACTOR, 6, 109, fail(id(2), lease)),
+            EphemeralState::Destroyed,
+        );
+        assert_eq!(failed.lease.unwrap().ended_as, Some(EphemeralState::Failed));
+    }
+    for order in 0..3 {
+        let (mut tx, _, owner, _) = world();
+        send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), spec(100)));
+        let (_, lease) = admit_one(&mut tx, 2, 10);
+        let commands = [
+            (owner, release(id(1))),
+            (CONTROL_ACTOR, expire(id(1))),
+            (HOST_ACTOR, fail(id(1), lease)),
+        ];
+        let (actor, mutation) = commands[order].clone();
+        let Applied::Resource(Resource::Ephemeral(ended)) = send(&mut tx, actor, 3, 110, mutation)
+        else {
+            panic!("order {order} did not end the lease")
+        };
+        assert_eq!(
+            ended.lease.unwrap().ended_as,
+            Some(EphemeralState::Expired),
+            "order {order}"
+        );
+        for (n, (actor, mutation)) in commands.into_iter().enumerate() {
+            if n == order || (order != 2 && n == 2) {
+                // A host may still confirm destruction of an ended lease.
+                continue;
+            }
+            assert!(
+                matches!(
+                    send(&mut tx, actor, 10 + n as u64, 110, mutation),
+                    Applied::Rejected(ErrorCode::EphemeralTransition)
+                ),
+                "order {order}, command {n}"
+            );
+        }
+    }
+
+    // A notice that ends at the lease deadline: completing it at the
+    // deadline records expiry, and completing an earlier notice preempts.
+    for (duration, ended_as) in [
+        (110, EphemeralState::Preempted),
+        (20, EphemeralState::Expired),
+    ] {
+        let (mut tx, _, owner, _) = world();
+        let victim = EphemeralSpec {
+            duration_seconds: duration,
+            ..blocker()
+        };
+        send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), victim));
+        let (_, lease) = admit_one(&mut tx, 2, 10);
+        let urgent = EphemeralSpec {
+            priority: 7,
+            ..spec(400)
+        };
+        send(&mut tx, owner, 3, 15, submit(PROJECT, id(2), urgent));
+        let Applied::EphemeralNotices(notices) = send(
+            &mut tx,
+            CONTROL_ACTOR,
+            4,
+            15,
+            Mutation::NoticeEphemeralPreemption {
+                trigger: EphemeralPreemption::HigherPriority {
+                    project: PROJECT,
+                    request_id: id(2),
+                    generation: LIVE,
+                },
+            },
+        ) else {
+            panic!("no notice")
+        };
+        let deadline = notices[0].deadline;
+        assert_eq!(deadline, 30.min(10 + u64::from(duration)));
+        let finished = state(
+            send(
+                &mut tx,
+                CONTROL_ACTOR,
+                5,
+                deadline,
+                Mutation::FinishEphemeralPreemption {
+                    project: PROJECT,
+                    request_id: id(1),
+                    generation: LIVE,
+                    lease_id: lease,
+                },
+            ),
+            ended_as,
+        );
+        assert_eq!(finished.lease.unwrap().ended_as, Some(ended_as));
+    }
+}
+
+#[test]
+fn ephemeral_fairness_holds_after_service_counters_saturate() {
+    let (mut tx, _, owner, account) = world();
+    let first = project(300, 1);
+    let second = project(301, 1);
+    for scope in [first, second] {
+        put_tenant(
+            &mut tx,
+            scope,
+            &[(account, OrganisationRole::Owner, ProjectRole::Owner)],
+        );
+        // Both levels have already done as much work as the counter holds,
+        // and the project's turn counter is about to wrap.
+        for (level, turns) in EphemeralScope::for_project(scope)
+            .into_iter()
+            .zip([0, u64::MAX - 3])
+        {
+            tx.put(
+                RecordKey::EphemeralService(level),
+                Record::EphemeralService(ephemeral::Service {
+                    active: None,
+                    work: u64::MAX,
+                    turns,
+                    floor: u64::MAX,
+                }),
+            )
+            .unwrap();
+        }
+    }
+    // The first organisation activates first, so a fixed activation order
+    // would hand it every tie. Each project keeps a steady backlog.
+    let mut op = 1;
+    let mut submit_to = |tx: &mut MemoryTransaction, scope, priority, n: &mut u128| {
+        *n += 1;
+        op += 1;
+        state(
+            send(
+                tx,
+                owner,
+                op,
+                20,
+                submit(
+                    scope,
+                    id(*n),
+                    EphemeralSpec {
+                        priority,
+                        ..spec(10)
+                    },
+                ),
+            ),
+            EphemeralState::Waiting,
+        );
+        id(*n)
+    };
+    let mut n = 10_000;
+    let old = submit_to(&mut tx, first, 0, &mut n);
+    for _ in 0..3 {
+        submit_to(&mut tx, first, 1, &mut n);
+        submit_to(&mut tx, second, 1, &mut n);
+    }
+    let mut served = Vec::new();
+    let mut aged = None;
+    for turn in 0..20u64 {
+        let next = admit_and_confirm_failure(&mut tx, 5_000 + turn * 2);
+        served.push(next.project);
+        if next.request_id == old {
+            aged = Some(served.iter().filter(|scope| **scope == first).count());
+        }
+        // Keep both backlogs: each admission is replaced by a newer
+        // priority-1 request in the same project.
+        submit_to(&mut tx, next.project, 1, &mut n);
+    }
+    // Peers at saturated work alternate: neither is served twice in a row.
+    for pair in served.windows(2) {
+        assert_ne!(pair[0], pair[1], "{served:?}");
+    }
+    // The priority-0 request ages across the turn counter's wrap and is
+    // admitted once it reaches priority 1 and is the oldest there: after
+    // at most eight of its project's admissions, plus the three older
+    // priority-1 requests queued ahead of it.
+    let aged = aged.expect("aged request was never admitted");
+    assert!(aged <= 8 + 1, "admitted at project turn {aged}");
+}
+
+#[test]
+fn ephemeral_fencing_writes_each_scope_once() {
+    let (mut tx, _, owner, account) = world();
+    let scopes = [
+        project(400, 1),
+        project(400, 2),
+        project(401, 1),
+        project(401, 2),
+        project(402, 1),
+        project(402, 2),
+    ];
+    let mut op = 0;
+    for scope in scopes {
+        put_tenant(
+            &mut tx,
+            scope,
+            &[(account, OrganisationRole::Owner, ProjectRole::Owner)],
+        );
+        for _ in 0..4 {
+            op += 1;
+            send(
+                &mut tx,
+                owner,
+                op,
+                10,
+                submit(scope, id(op.into()), spec(10)),
+            );
+        }
+    }
+    for _ in 0..scopes.len() * 4 {
+        op += 1;
+        admit_one(&mut tx, op, 10);
+    }
+    let ledger = mutation::node_ledger(&tx, HOST.node_id).unwrap();
+    assert_eq!(ledger.reservations.len(), 24);
+    let fence = command(
+        CONTROL_ACTOR,
+        900,
+        None,
+        Mutation::SetPlacementHold {
+            node: HOST,
+            expected_revision: ledger.revision,
+            hold: PlacementHold {
+                fenced: true,
+                draining: false,
+            },
+        },
+    );
+    let identity = identify(&tx, fence.actor, fence.at).unwrap();
+    let Ok(plan) = prepare(&tx, identity, &fence) else {
+        panic!("fencing was refused")
+    };
+    // 24 leases in six projects of three organisations: nine usage rows,
+    // each written once, where a per-lease update would write 48.
+    let usage_writes = plan
+        .writes
+        .iter()
+        .filter(|(key, _)| matches!(key, RecordKey::EphemeralUsage(_)))
+        .count();
+    assert_eq!(usage_writes, 9);
+    assert!(matches!(run(&mut tx, fence), Applied::Resource(_)));
+    for scope in scopes.into_iter().flat_map(EphemeralScope::for_project) {
+        assert_eq!(
+            ephemeral::usage(&tx, scope).unwrap(),
+            EphemeralUsage::default()
+        );
+    }
+}
+
+#[test]
+fn ephemeral_admission_treats_the_reservation_limit_as_no_room() {
+    let (mut tx, _, owner, _) = world();
+    // HOST, the lowest node ID, holds the full ordinary limit.
+    slot_host(&mut tx, limit_budgets(8, 100));
+    fill_ledger(&mut tx, MAX_NODE_RESERVATIONS);
+    let mut second = fixture_node(&tx, SECOND);
+    second.cluster.roles.host = BTreeSet::from([HostRole::Vm]);
+    second.cluster.budgets = NodeBudgets {
+        ephemeral: cpu(300),
+        ..NodeBudgets::default()
+    };
+    put_node(&mut tx, second.clone());
+    send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), spec(100)));
+    // Admission skips the full node and places on the next one.
+    let (admitted, _) = admit_one(&mut tx, 2, 10);
+    assert_eq!(admitted.node, SECOND);
+
+    // With no other node, the request keeps waiting, survives the sweep
+    // and is admitted once a slot frees up.
+    second.cluster.roles.host.clear();
+    put_node(&mut tx, second);
+    state(
+        send(&mut tx, owner, 3, 10, submit(PROJECT, id(2), spec(100))),
+        EphemeralState::Waiting,
+    );
+    assert_eq!(choose(&tx, 10), None);
+    let at = maintenance::clock(&tx).unwrap().at;
+    ephemeral::maintain(&mut tx, at + 1).unwrap();
+    let View::Resource(Resource::Ephemeral(waiting)) =
+        read_ephemeral(&tx, owner, PROJECT, id(2)).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(waiting.state, EphemeralState::Waiting);
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                CONTROL_ACTOR,
+                4,
+                None,
+                Mutation::Unassign {
+                    node: HOST,
+                    expected_revision: revision,
+                    workload_id: id(1),
+                },
+            ),
+        ),
+        Applied::Resource(Resource::Node(fixture_node(&tx, HOST)))
+    );
+    let (admitted, _) = admit_one(&mut tx, 5, 20);
+    assert_eq!((admitted.request_id, admitted.node), (id(2), HOST));
 }
