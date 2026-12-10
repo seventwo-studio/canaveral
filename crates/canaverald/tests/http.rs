@@ -3625,6 +3625,13 @@ async fn edit_node_budget_refusal_matches_contract() {
     let operator = f.auth("operator");
     let before = server.send(Method::GET, &path, operator, None, None).await;
     before.assert_status(200);
+    assert_eq!(
+        before.json()["cluster"]["reservationLimit"],
+        MAX_NODE_RESERVATIONS
+    );
+    assert!(before.json()["cluster"]
+        .get("failoverReservationSlots")
+        .is_none());
     let version = before.json()["version"].as_u64().unwrap();
     let zero = Resources::default();
     let cases = [
