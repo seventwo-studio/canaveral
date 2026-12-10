@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { proofJobs, stepConditions, failureUpload } from './ci-gate.mjs';
+import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, gateEnv, gateName, planEvent } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -42,9 +44,15 @@ const rustRuns = [
 const nodeRuns = [
   {
     job: 'validate',
-    command: 'node --test script/core/check-coverage.test.mjs',
-    files: ['script/core/check-coverage.test.mjs'],
+    command: 'node --test script/core/check-coverage.test.mjs script/core/workflow-startup.test.mjs',
+    files: ['script/core/check-coverage.test.mjs', 'script/core/workflow-startup.test.mjs'],
     target: 'coverage-checker',
+  },
+  {
+    job: 'validate',
+    command: 'node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs script/core/ci-history.test.mjs script/core/ci-integration.test.mjs',
+    files: ['script/core/ci-plan.test.mjs', 'script/core/ci-gate.test.mjs', 'script/core/ci-history.test.mjs', 'script/core/ci-integration.test.mjs'],
+    target: 'ci-scoping',
   },
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
@@ -185,14 +193,189 @@ function workflowCommands(job) {
     })));
 }
 
-export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, requiredEvidence = {} }) {
+const workflowFile = uses => /^\.\/\.github\/workflows\/([\w.-]+\.ya?ml)$/.exec(uses ?? '')?.[1];
+const expression = value => typeof value === 'string' ? value.trim().replace(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/, '$1') : String(value);
+// Change detection checks out and plans every active pull request event, keeps
+// draft checkpoints, and only reports on other events.
+const detectStepConditions = [planEvent, draftFeedback + " && github.event.action != 'ready_for_review'", "github.event_name != 'pull_request'"];
+const gateStepConditions = ['always() && !cancelled() && ' + draftFeedback, 'cancelled()'];
+const proofStep = 'echo \'completed=true\' >> "$GITHUB_OUTPUT"';
+
+// Every step of a required job either runs or carries a sanctioned condition,
+// and none may fail without failing its job.
+function stepIssues(label, job, allowed = stepConditions) {
   const issues = [];
+  for (const [index, step] of (job?.steps ?? []).entries()) {
+    const name = `${label} step ${step.id ?? step.name ?? index + 1}`;
+    if (Object.hasOwn(step, 'continue-on-error')) issues.push(`${name} is allowed to fail`);
+    if (step.if === undefined) continue;
+    const test = expression(step.if);
+    if (test === failureUpload && /^actions\/upload-artifact@/.test(step.uses ?? '')) continue;
+    if (!allowed.includes(test)) issues.push(`Unsanctioned step condition in ${name}`);
+  }
+  return issues;
+}
+
+// Events that run a base-branch workflow with repository secrets and a write
+// token on a pull request's content. None may start a workflow here: CI for
+// pull requests runs on pull_request, where the plan reads only changed paths
+// on same-repository drafts and nothing else is scoped.
+const untrustedTriggers = ['pull_request_target', 'workflow_run'];
+
+export function repositoryWorkflows() {
+  const directory = resolve(root, '.github/workflows');
+  return Object.fromEntries(readdirSync(directory).filter(name => /\.ya?ml$/.test(name))
+    .map(name => [name, readYaml('.github/workflows/' + name)]));
+}
+
+export function triggerIssues(workflows) {
+  const issues = [];
+  for (const [file, workflow] of Object.entries(workflows)) {
+    const events = typeof workflow?.on === 'string' ? [workflow.on]
+      : Array.isArray(workflow?.on) ? workflow.on : Object.keys(workflow?.on ?? {});
+    for (const event of events.filter(event => untrustedTriggers.includes(event))) {
+      issues.push(`Workflow ${file} must not run on ${event}`);
+    }
+  }
+  return issues;
+}
+
+export function calledWorkflows(validate) {
+  const files = Object.values(validate?.jobs ?? {}).map(job => workflowFile(job.uses)).filter(file => file && file !== 'core.yaml');
+  return Object.fromEntries([...new Set(files)].map(file => [file, readYaml('.github/workflows/' + file)]));
+}
+
+// Jobs that run on every active event and therefore need no row in the area
+// map: change detection, the reusable core caller (each nested job has its own
+// row), the coverage and workflow checks, and the operator-requested TLS check.
+const fixedJobs = new Set(['detect', 'core', 'validate', 'workflow-lint', 'remote-tls-acceptance']);
+
+export function repositoryFiles() {
+  return {
+    tracked: execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean),
+    scripts: JSON.parse(read('package.json')).scripts ?? {},
+    dockerfile: read('Dockerfile'),
+    read,
+  };
+}
+
+// The commands each job runs, with the jobs of the workflow it calls and the
+// Dockerfile it builds. A step with a working directory starts with `cd` into
+// it, so the scope check resolves the scripts and npm packages it runs from
+// there.
+export function jobCommands(validate, core, called, dockerfile = '') {
+  const runs = job => (job.steps ?? []).flatMap(step => {
+    if (typeof step.run !== 'string') return [];
+    const directory = step['working-directory'] ?? job.defaults?.run?.['working-directory'];
+    const text = directory ? `cd ${directory}\n` + step.run : step.run;
+    return /\bdocker (?:buildx )?build \./.test(text) ? [text, dockerfile] : [text];
+  });
+  const commands = {};
+  for (const [id, job] of Object.entries(validate.jobs)) {
+    const file = workflowFile(job.uses);
+    const inner = file && file !== 'core.yaml' ? Object.values(called[file]?.jobs ?? {}) : [];
+    commands[id] = [...runs(job), ...inner.flatMap(runs)];
+  }
+  for (const [id, job] of Object.entries(core.jobs)) commands['core/' + id] = runs(job);
+  return commands;
+}
+
+export function checkScopes(validate, core, scopes = config, called = calledWorkflows(validate), workflows = repositoryWorkflows(), files = repositoryFiles()) {
+  const issues = triggerIssues(workflows);
+  // Jobs that run on every event, or only on operator request, need no area.
+  const always = ['detect', 'core', 'ci-required', 'validate', 'workflow-lint', 'remote-tls-acceptance',
+    ...Object.entries(core.jobs).filter(([, job]) => job.if === undefined).map(([id]) => 'core/' + id)];
+  issues.push(...commandScopeIssues(jobCommands(validate, core, called, files.dockerfile), { scopes, always, ...files }));
+  const top = validate.jobs;
+  const gate = top['ci-required'];
+  const needs = new Set([gate?.needs ?? []].flat());
+  const jobs = { ...top, ...Object.fromEntries(Object.entries(core.jobs).map(([id, job]) => [`core/${id}`, job])) };
+  const indirect = new Set(['core', 'remote-tls-acceptance']);
+  const optionalJobs = scopes.optionalJobs ?? {};
+  const scopedJobs = { ...optionalJobs, ...scopes.jobs };
+  for (const [id, areas] of Object.entries(scopedJobs)) {
+    if (!jobs[id] && Object.hasOwn(scopes.jobs, id)) issues.push(`Unknown area-scoped job ${id}`);
+    if (!Array.isArray(areas) || !areas.length || areas.some(area => !Object.hasOwn(scopes.paths, area))) {
+      issues.push(`Job ${id} must have a nonempty list of known areas`);
+    }
+  }
+  for (const [id, job] of Object.entries(jobs)) {
+    if (id === 'ci-required') continue;
+    // A job the area map does not know would run on every draft push, and the
+    // full gate would not know to require it. Fail here so it is registered.
+    if (!fixedJobs.has(id) && !Object.hasOwn(scopedJobs, id)) {
+      issues.push(`Job ${id} has no inputs in script/core/ci-areas.json`);
+    }
+    if (Object.hasOwn(job, 'continue-on-error')) issues.push(`Job ${id} is allowed to fail`);
+    const nested = id.startsWith('core/');
+    if (!nested && !needs.has(id)) issues.push(`Job ${id} is missing from ci-required accounting`);
+    const scoped = Object.hasOwn(scopedJobs, id) || indirect.has(id);
+    // A job without an area may skip only on an event that changes no input.
+    const allowed = scoped || ['validate', 'workflow-lint'].includes(id) ? [condition(id)]
+      : nested || id === 'detect' ? [undefined] : [undefined, activeEvent];
+    if (!allowed.includes(job.if)) {
+      issues.push(`Unsanctioned condition for job ${id}`);
+    }
+    if (scoped && !nested && (job.needs !== 'detect' || !top.detect)) {
+      issues.push(`Job ${id} must depend on change detection`);
+    }
+    issues.push(...stepIssues(`Job ${id}`, job, id === 'detect' ? detectStepConditions : stepConditions));
+  }
+  for (const [id, job] of Object.entries(top)) {
+    const file = workflowFile(job.uses);
+    if (!job.uses || file === 'core.yaml') continue;
+    const callee = called[file];
+    const inner = Object.entries(callee?.jobs ?? {});
+    for (const [innerId, innerJob] of inner) {
+      const label = `${id}/${innerId}`;
+      if (innerJob.if !== undefined) issues.push(`Unsanctioned condition for job ${label}`);
+      if (Object.hasOwn(innerJob, 'continue-on-error')) issues.push(`Job ${label} is allowed to fail`);
+      if (innerJob.uses) issues.push(`Job ${label} cannot call another workflow`);
+      issues.push(...stepIssues(`Job ${label}`, innerJob));
+    }
+    const [innerId, innerJob] = inner[0] ?? [];
+    const last = innerJob?.steps?.at(-1);
+    if (!proofJobs.includes(id) || inner.length !== 1
+        || callee.on?.workflow_call?.outputs?.completed?.value !== '${{ jobs.' + innerId + '.outputs.completed }}'
+        || innerJob.outputs?.completed !== '${{ steps.proof.outputs.completed }}'
+        || last?.id !== 'proof' || last.run?.trim() !== proofStep || last.if !== undefined) {
+      issues.push(`Job ${id} must return the completion proof of its called workflow`);
+    }
+  }
+  for (const id of proofJobs) {
+    if (top[id] && !top[id].uses) issues.push(`Proof job ${id} must call a reusable workflow`);
+  }
+  if (validate.concurrency?.group !== concurrencyGroup
+      || validate.concurrency?.['cancel-in-progress'] !== "${{ github.event_name == 'pull_request' }}") {
+    issues.push('Validation must cancel only superseded runs with the same input');
+  }
+  if (top.core?.with?.jobs !== coreJobsInput
+      || core.on?.workflow_call?.outputs?.results?.value !== coreResultsOutput) {
+    issues.push('The core reusable workflow must receive the plan and return all job results');
+  }
+  if (gate?.if !== '${{ always() }}' || gate.name !== gateName || Object.hasOwn(gate, 'continue-on-error')
+      || gate.permissions?.['pull-requests'] !== 'read'
+      || !gate.steps?.some(step => step.run === 'node script/core/ci-gate.mjs'
+        && Object.entries(gateEnv).every(([key, value]) => step.env?.[key] === value)
+        && !step.if && !Object.hasOwn(step, 'continue-on-error'))
+      || !gate.steps?.some(step => step.if === 'cancelled()' && step.run === 'exit 1')
+      || stepIssues('Job ci-required', gate, gateStepConditions).length) {
+    issues.push('ci-required must run the shared gate and reject cancellation');
+  }
+  return issues;
+}
+
+export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, requiredEvidence = {}, scopes = config }) {
+  const issues = checkScopes(validate, core, scopes);
   const workflows = { ...validate.jobs };
   for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
   const needs = new Set([validate.jobs['ci-required']?.needs ?? []].flat());
-  const mandatory = job => workflows[job] && !workflows[job].if && !workflows[job]['continue-on-error'];
-  if (!Object.hasOwn(validate.on ?? {}, 'pull_request')
-      || validate.on.pull_request != null
+  const mandatory = id => workflows[id] && !workflows[id]['continue-on-error']
+    && (workflows[id].if === undefined || workflows[id].if === condition(id));
+  const pullRequest = validate.on?.pull_request;
+  const events = ['opened', 'synchronize', 'reopened', 'labeled', 'ready_for_review', 'converted_to_draft', 'edited'];
+  if (!Array.isArray(pullRequest?.types) || !events.every(type => pullRequest.types.includes(type))
+      || Object.keys(pullRequest).some(key => key !== 'types')
       || validate.jobs[caller]?.uses !== './.github/workflows/core.yaml'
       || !Object.hasOwn(core.on ?? {}, 'workflow_call')) {
     issues.push('The unfiltered pull_request workflow must call core.yaml');
