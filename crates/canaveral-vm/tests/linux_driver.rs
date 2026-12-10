@@ -176,6 +176,7 @@ mod linux {
                 network: Network::None,
                 serial_log: true,
                 agent_channel: true,
+                additional_devices: Vec::new(),
             }
         }
 
