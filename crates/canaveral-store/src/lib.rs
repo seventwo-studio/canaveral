@@ -427,8 +427,20 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        raft::is_only_voter(&self.raft, self.marker.node_id)
+            .await
+            .map_err(|_| StoreError::Unavailable)
+    }
+
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
-        if !matches_identity(&command, self.identity()) {
+        // Clock advancement currently has no authenticated proposer and
+        // accepting term in the replicated command. Only the single-voter
+        // store may submit an internal tick, directly to its local Raft.
+        let internal_tick = matches!(&command, Command::V2(command) if command.actor == Actor::Internal
+                && matches!(command.mutation, Mutation::AdvanceClock { .. }));
+        let local_clock = internal_tick && self.ephemeral_clock_available().await?;
+        if !local_clock && !matches_identity(&command, self.identity()) {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
         }
         self.raft
@@ -456,6 +468,8 @@ impl Store for SqliteStore {
 
 fn matches_identity(Command::V2(command): &Command, identity: Identity) -> bool {
     match (command.actor, &command.mutation) {
+        // Forwarded proposals use the same identity check.
+        (_, Mutation::AdvanceClock { .. }) => false,
         (
             Actor::Internal,
             Mutation::Initialise {
