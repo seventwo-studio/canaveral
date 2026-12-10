@@ -200,10 +200,63 @@ jobs:
       - run: swift test --package-path VirtualMachines --disable-sandbox --jobs 2 --filter 'SupervisorTests|ProtocolTests|WatchdogProcessTests'
       - run: node script/core/check-coverage.mjs --job core/apple-helper
 
+  host-supervisor:
+    name: Host supervisor (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: host-supervisor-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo fmt -p canaveral-supervisor --check
+      - run: cargo clippy -p canaveral-supervisor --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-supervisor --locked
+      - run: node script/core/check-coverage.mjs --job core/host-supervisor
+
+  macos-mesh-wire:
+    name: macOS mesh wire
+    runs-on: macos-15
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-mesh-wire-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo test -p canaveral-mesh --lib --locked
+      - run: bash script/test_mesh_macos.sh
+      - run: node script/core/check-coverage.mjs --job core/macos-mesh-wire
+
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
-  lease-protocol-model:
-    name: Lease protocol model (Linux)
+  lease-proofs:
+    name: Lease proofs (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -221,8 +274,69 @@ jobs:
         with:
           path: models/lease/.cache
           key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
-      - run: models/lease/check.sh full
+      - run: models/lease/check.sh proofs
+
+  lease-projection:
+    name: Lease projection (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+      - run: models/lease/check.sh projection
+
+  lease-mutations:
+    name: Lease mutations (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh mutations
+
+  lease-witnesses:
+    name: Lease witnesses (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh witnesses
 
   capability-agent:

@@ -67,6 +67,34 @@ pub trait RelayAuthority {
     ) -> bool;
 }
 
+/// One relay datagram as `Mesh::receive_relay` read it: the listener, the
+/// source from receive metadata, its length in the caller's buffer, and the
+/// adapter's admission generation at the read. Only the mesh makes one, and
+/// `Relay::forward` consumes it, so a payload cannot be forwarded after the
+/// admission it was read under has ended.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RelayReceipt {
+    pub(crate) listener: SocketAddr,
+    pub(crate) source: SocketAddr,
+    pub(crate) size: usize,
+    pub(crate) admission: u64,
+}
+
+impl RelayReceipt {
+    pub fn listener(&self) -> SocketAddr {
+        self.listener
+    }
+
+    pub fn source(&self) -> SocketAddr {
+        self.source
+    }
+
+    /// The payload's length at the start of the receive buffer.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
 /// One opaque datagram handed to native egress. The adapter checks both the
 /// gate and this authorization again at the actual release boundary.
 pub struct RelayDatagram<'a> {
@@ -290,16 +318,27 @@ impl<T: RelayAuthority> Relay<T> {
         Self::drop_egress(mesh, pair)
     }
 
-    /// The listener and source come from UDP receive metadata. Sends at most
-    /// one unchanged datagram and returns false for a dropped packet.
+    /// Forward the datagram `receipt` describes, from the buffer
+    /// `Mesh::receive_relay` filled. Sends at most one unchanged datagram
+    /// and returns false for a dropped packet. A receipt from an admission
+    /// that has since ended (closed, or replaced by a fresh admission) is
+    /// dropped: its generation no longer matches the adapter's.
     pub fn forward<A: Adapter, C: ContinuousClock, S: RevisionStore>(
         &mut self,
         mesh: &mut Mesh<A, C, S>,
-        listener: SocketAddr,
-        source: SocketAddr,
-        payload: &[u8],
+        receipt: RelayReceipt,
+        buffer: &[u8],
     ) -> Result<bool, RelayError> {
         self.update_revision(mesh);
+        if receipt.admission != mesh.adapter.admission() {
+            return Ok(false);
+        }
+        let RelayReceipt {
+            listener, source, ..
+        } = receipt;
+        let Some(payload) = buffer.get(..receipt.size) else {
+            return Ok(false);
+        };
         let now = mesh.clock.now();
         let (Some(gate), Some(enforced)) = (mesh.gate, mesh.enforced()) else {
             return Ok(false);
