@@ -136,3 +136,19 @@ listed in the schedule and provide additional evidence.
 | SQLite failed apply recovery | Bounded polling waits for OpenRaft to report the core stopped. | Await an OpenRaft metrics change or shutdown completion once the test observes that signal. |
 | SQLite crash window sampling | Seed-derived delay follows the child's `GO` marker. Fixed crash points already park on explicit events. | Keep seeded sampling for scheduler interleavings. Convert any reproducible failure to a parked boundary test. |
 | Listener accept backoff | The unit test verifies a monotonic minimum delay inside a two-second outer timeout. | Drive the retry timer with paused Tokio time and assert the retry sequence. |
+
+### Package-specific inventories
+
+Register package-specific sources and suites in a file ending in
+`.coverage.mjs` next to the checker. A registration that sets
+`platformJob: true` must run `node script/core/check-coverage.mjs --job core/JOB`
+after its tests. The central check verifies that the required job has both
+commands. The job inventories its own tests on each runner in its matrix.
+Register a command's checkout-relative `cwd` if it runs below the root.
+Custom Rust harnesses list their executed cases with `--list --format terse`
+and a `: test` suffix on each name.
+
+Record hardware evidence outside CI in the map's `unhosted` list with a
+`capability` and `reason`. These entries are excluded from coverage totals.
+An ignored libtest native trial also belongs in the quarantine file's
+`extended` list, with its platform job if the central inventory cannot see it.

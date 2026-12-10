@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { DashboardPreviews, previewIntent } from "../src/dashboard-previews.ts";
+import { trackPreviewClose } from "./preview-close.ts";
 import {
   ConsumerClient,
   ConsumerServiceError,
@@ -63,8 +64,9 @@ test("owner provisions a nested static asset after mkdir, fences access and wait
   const manager = new DashboardPreviews(config, {
     baseUrl: "https://localhost",
   });
-  t.after(() => {
-    manager.close();
+  const close = trackPreviewClose(t, manager);
+  t.after(async () => {
+    await close();
     rmSync(tmp, { recursive: true, force: true });
   });
   const app = ConsumerClient.prototype,
@@ -190,11 +192,13 @@ test("build publication waits for verified transfer and release, survives restar
     ttlSeconds: 30,
   };
   writeFileSync(config.applicationKeyFile, "a".repeat(43));
-  const open = () =>
-    new DashboardPreviews(config, { baseUrl: "https://localhost" });
-  let manager = open();
-  t.after(() => {
-    manager.close();
+  const open = () => {
+    const manager = new DashboardPreviews(config, { baseUrl: "https://localhost" });
+    return { manager, close: trackPreviewClose(t, manager) };
+  };
+  let { manager, close } = open();
+  t.after(async () => {
+    await close();
     rmSync(tmp, { recursive: true, force: true });
   });
   const app = ConsumerClient.prototype,
@@ -311,8 +315,8 @@ test("build publication waits for verified transfer and release, survives restar
   const interrupted = { ...specs[0]!, id: randomUUID() };
   submit(interrupted);
   await until(interrupted.id, "running");
-  manager.close();
-  manager = open();
+  await close();
+  ({ manager, close } = open());
   clean = true;
   for (const { id, artifact } of specs) {
     await until(id, artifact === "ok" ? "succeeded" : "failed");
@@ -367,9 +371,8 @@ function queuedManager(
   t.mock.method(ConsumerClient.prototype, "inspectRequest", async () => waiting);
   t.mock.method(ConsumerClient.prototype, "cancelRequest", async () => ({ ...waiting, state: "cancelled", reason: "consumer_cancelled" }));
   const manager = new DashboardPreviews(config, { baseUrl: "https://localhost" });
-  let closed = false;
-  const close = () => { if (!closed) { closed = true; manager.close(); } };
-  t.after(() => { close(); rmSync(tmp, { recursive: true, force: true }); });
+  const close = trackPreviewClose(t, manager);
+  t.after(async () => { await close(); rmSync(tmp, { recursive: true, force: true }); });
   const create = (owner: string, extraBody: Record<string, unknown> = {}, id: string = randomUUID()) =>
     manager.handle(owner, "POST", undefined, { id, mode: "static", files: [{ path: "index.html", data: "eA==" }], ...extraBody }) as { id: string; state: string };
   return { manager, config, create, close };
@@ -409,8 +412,7 @@ test("the preview database is owner-only even when it already existed, and stopp
   manager.handle("owner", "DELETE", preview.id);
   for (let i = 0; i < 50 && (manager.handle("owner", "GET", preview.id) as { state: string }).state !== "stopped"; i++) await delay(100);
   assert.equal((manager.handle("owner", "GET", preview.id) as { state: string }).state, "stopped");
-  close();
-  await delay(100);
+  await close();
   const bytes = readFileSync(config.database);
   for (const at of [0, 8000, 16000, data.length - 64]) assert.equal(bytes.includes(Buffer.from(data.slice(at, at + 64))), false, `file bytes at ${at} remain`);
 });
@@ -464,8 +466,7 @@ test("a database written before secure_delete is rebuilt once so files it freed 
     db.close();
     assert.ok(readFileSync(database).includes(Buffer.from(data.slice(8000, 8064))), "fixture must leave freed bytes");
   });
-  close();
-  await delay(100);
+  await close();
   const bytes = readFileSync(config.database);
   for (const at of [0, 8000, 16000, data.length - 64]) assert.equal(bytes.includes(Buffer.from(data.slice(at, at + 64))), false, `file bytes at ${at} remain`);
   const db = new DatabaseSync(config.database, { readOnly: true });

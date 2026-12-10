@@ -344,6 +344,27 @@ coverage:
         tests:
           - durable::daemon_configuration_applies_transport_limits
   - capabilities:
+      - config-limit:snapshot_total_bytes
+      - config-limit:snapshot_frame_bytes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::config::tests::daemon_reapplies_snapshot_limits_on_startup
+          - canaveral_store::tests::snapshot_install_enforces_configured_receive_limits
+  - capabilities:
+      - config-limit:compaction.entries
+      - config-limit:compaction.retained_entries
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::compaction_restarts_and_receipts_survive_restore
+  - capabilities:
+      - config-limit:compaction.bytes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::byte_trigger_compacts_after_a_failed_probe
+  - capabilities:
       - limit:connections
     checks:
       - job: core/foundation
@@ -518,6 +539,80 @@ coverage:
           - canaveral_store::tests::corrupt_store_refused
           - durable::flat_store_is_refused_without_provisioning
           - durable::state_format_version_is_a_standalone_probe
+          - canaveral_store::tests::current_layout_can_snapshot_and_restore
+  - capabilities:
+      - feature:snapshot-format
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+          - canaveral_store::tests::independently_applied_log_produces_identical_snapshot
+  - capabilities:
+      - feature:snapshot-build-during-apply
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshot_build_keeps_its_view_while_writes_continue
+  - capabilities:
+      - feature:snapshot-install
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshots_round_trip_conformance
+          - canaveral_store::tests::rejects_invalid_snapshots_without_replacing_state
+          - canaveral_store::snapshot::preflight_rejects_malformed_bodies_with_valid_checksums
+          - canaveral_store::tests::snapshot_install_interruptions_leave_old_state
+  - capabilities:
+      - feature:snapshot-compaction
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::compaction_restarts_and_receipts_survive_restore
+          - canaveral_store::tests::purge_beyond_durable_snapshot_preserves_log_and_boundary
+          - canaveral_store::tests::byte_trigger_compacts_after_a_failed_probe
+          - canaveral_store::tests::log_byte_probe_does_not_take_writer
+  - capabilities:
+      - feature:snapshot-crash-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::kill_on_both_sides_of_snapshot_install_commit
+          - canaveral_store::tests::kill_during_snapshot_publication_and_purge
+    # SIGKILL exercises process recovery. Physical power loss requires separate hardware trials.
+  - capabilities:
+      - feature:bootstrap-resume
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::daemon_resumes_bootstrap_after_sigkill
+          - canaveral_store::tests::create_resumes_only_pending_bootstrap
+  - capabilities:
+      - feature:empty-member-storage
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::empty_member_startup_and_identity
+  - capabilities:
+      - feature:snapshot-build-backoff
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::snapshot_retry_delay_grows_and_caps
+          - canaveral_store::tests::optional_snapshot_build_error_retries_without_stopping_raft
+  - capabilities:
+      - feature:snapshot-health
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::system_install_contract
+          - canaveral_store::tests::optional_snapshot_build_error_retries_without_stopping_raft
+          - canaveral_store::tests::snapshot_install_enforces_configured_receive_limits
+  - capabilities:
+      - feature:snapshot-build-cancellation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::stopping_builder_interrupts_blocking_scan_before_publication
   - capabilities:
       - feature:store-lock-release
     checks:
@@ -562,6 +657,7 @@ coverage:
       - job: validate
         tests:
           - coverage-checker::missing derived capability fails
+          - coverage-checker::snapshot receiver and compaction limits are derived from Rust
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
           - coverage-checker::job missing from ci-required fails
@@ -569,6 +665,448 @@ coverage:
           - coverage-checker::test command removed from the workflow fails
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
+  - capabilities:
+      - trait:Driver.probe
+      - trait:Driver.list
+      - trait:Driver.prepare
+      - trait:Driver.start
+      - trait:Driver.start_paused
+      - trait:Driver.continuous_now
+      - trait:Driver.arm_deadline
+      - trait:Driver.pause
+      - trait:Driver.resume
+      - trait:Driver.force_stop
+      - trait:Driver.observe
+      - trait:Driver.acknowledge_exit
+      - trait:Driver.destroy
+      - trait:Driver.stop_bound
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+  - capabilities:
+      - state:VmState.Stopped
+      - state:VmState.Running
+      - state:VmState.Paused
+      - state:VmState.LaunchUnknown
+      - state:VmState.ExitedUnverified
+      - state:VmState.NotOwned
+      - state:VmState.Unknown
+      - state:StopOutcome.Stopped
+      - state:StopOutcome.ExitedUnverified
+      - state:StopOutcome.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - state:VmState.Suspended
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - error:VmErrorCode.BaseImageVerificationFailed
+      - error:VmErrorCode.CgroupDelegationUnavailable
+      - error:VmErrorCode.CgroupKillUnavailable
+      - error:VmErrorCode.CloseRangeUnavailable
+      - error:VmErrorCode.PidNamespaceUnverified
+      - error:VmErrorCode.CannotConfirmDurableInstanceDeletion
+      - error:VmErrorCode.CannotConfirmDurableInstanceDirectory
+      - error:VmErrorCode.CannotConfirmLaunchIntentRemoval
+      - error:VmErrorCode.CannotDetachInstanceDirectory
+      - error:VmErrorCode.CannotEmptyInstanceCgroup
+      - error:VmErrorCode.CannotLaunchWatchdog
+      - error:VmErrorCode.CannotObserveHypervisorState
+      - error:VmErrorCode.CannotPersistHaltConfirmation
+      - error:VmErrorCode.CannotPersistLaunchIntent
+      - error:VmErrorCode.CannotReadBootId
+      - error:VmErrorCode.CannotReadHaltConfirmation
+      - error:VmErrorCode.CannotReadLaunchRecord
+      - error:VmErrorCode.CannotReadOwnershipRecord
+      - error:VmErrorCode.CannotRemoveDetachedInstanceFiles
+      - error:VmErrorCode.CannotRemoveEmptyInstanceCgroup
+      - error:VmErrorCode.CannotStageInstanceDeletion
+      - error:VmErrorCode.CannotStageInstanceDiskOrBootFiles
+      - error:VmErrorCode.CannotVerifyEmptyInstanceCgroup
+      - error:VmErrorCode.CannotVerifyProcessIdentity
+      - error:VmErrorCode.CannotVerifyWorkloadStop
+      - error:VmErrorCode.DeadlineEpochStale
+      - error:VmErrorCode.DeadlineIsOutOfRange
+      - error:VmErrorCode.DeadlineOrLaunchGenerationExpired
+      - error:VmErrorCode.DeadlineRequired
+      - error:VmErrorCode.DeadlineUnsupported
+      - error:VmErrorCode.ExitNotAcknowledgeable
+      - error:VmErrorCode.HypervisorDidNotChangeState
+      - error:VmErrorCode.InstanceAlreadyRunning
+      - error:VmErrorCode.InstanceDirectoryIsNotPrivate
+      - error:VmErrorCode.InstanceIsStopped
+      - error:VmErrorCode.InstanceListUnavailable
+      - error:VmErrorCode.InstanceLockUnavailable
+      - error:VmErrorCode.InstanceNotOwned
+      - error:VmErrorCode.InstanceOwnershipOrSpecDiffers
+      - error:VmErrorCode.InstanceStillHasALiveProcess
+      - error:VmErrorCode.InstanceStopIsInProgress
+      - error:VmErrorCode.InterruptedLaunch
+      - error:VmErrorCode.InvalidCgroupV2Subtree
+      - error:VmErrorCode.InvalidHostPath
+      - error:VmErrorCode.KvmIsUnavailable
+      - error:VmErrorCode.KvmRequiresANativeGuestArchitecture
+      - error:VmErrorCode.LaunchNotConfirmedWithinStartupWindow
+      - error:VmErrorCode.LaunchPending
+      - error:VmErrorCode.LaunchWasCancelled
+      - error:VmErrorCode.NoLiveInstanceToArm
+      - error:VmErrorCode.PowerdownUnconfirmed
+      - error:VmErrorCode.ProcessExitedWithoutConfirmedVcpuHalt
+      - error:VmErrorCode.QmpStateChangeUnconfirmed
+      - error:VmErrorCode.QmpUnavailable
+      - error:VmErrorCode.RunContainmentUnverified
+      - error:VmErrorCode.ScriptedFailure
+      - error:VmErrorCode.StaleRun
+      - error:VmErrorCode.StateDirectoryMustBeOwnerOnly
+      - error:VmErrorCode.StopTimedOut
+      - error:VmErrorCode.UnsupportedBoot
+      - error:VmErrorCode.UnsupportedOrInvalidVmSpec
+      - error:VmErrorCode.WatchdogAcknowledgementUnavailable
+      - error:VmErrorCode.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - limit:VmLimits.vcpus
+      - limit:VmLimits.memory_mib
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - feature:vm-wire-contract
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - contract::future_wire_values_stay_unknown
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - feature:vm-memory-lifecycle
+      - feature:vm-memory-recovery
+      - feature:vm-suspend-aware-deadline
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+          - canaveral_vm::testing::tests::simulated_suspend_counts_toward_deadline
+  - capabilities:
+      - feature:vm-linux-qmp
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - feature:vm-linux-ownership
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::script refusal
+          - linux_driver::owned process identity
+          - linux_driver::PID namespace mismatch
+          - linux_driver::invalid cgroup configuration
+  - capabilities:
+      - feature:vm-linux-descriptor-handoff
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::base validation on launch
+          - linux_driver::verified descriptor after pathname swap
+          - linux_driver::inherited FD cleanup
+          - linux_driver::digest cache across reopen
+          - linux_driver::observation during hashing
+  - capabilities:
+      - feature:vm-linux-restart-cuts
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::driver conformance
+          - linux_driver::durable startup failures
+          - linux_driver::interrupted stop proof persistence
+          - linux_driver::launcher death
+  - capabilities:
+      - feature:vm-linux-watchdog
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::independent deadline
+          - linux_driver::held instance lock
+          - linux_driver::bounded caller stop with stalled proof
+          - linux_driver::watchdog with stalled proof
+          - linux_driver::stop escalation
+  - capabilities:
+      - feature:vm-linux-pidfd-process-cleanup
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::process group cleanup
+          - canaveral_vm::qemu::process::tests::only_independent_members_are_excluded_after_leader_exit
+  - capabilities:
+      - feature:vm-linux-qemu-args
+    checks:
+      - job: core/vm-linux
+        tests:
+          - canaveral_vm::qemu::args::tests::kernel_kvm_arguments
+          - canaveral_vm::qemu::args::tests::firmware_tcg_arguments
+          - canaveral_vm::qemu::args::tests::rejects_options_and_artifact_collisions
+
+  - capabilities:
+      - trait:Adapter.configure
+      - trait:Adapter.set_gate
+      - trait:Adapter.install
+      - trait:Adapter.read_back
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+  - capabilities:
+      - trait:Adapter.peer_stats
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::cuts_active_flow_and_backlog_on_removal
+  - capabilities:
+      - trait:Adapter.set_path
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::path_evidence_is_bound_to_the_current_plan_identity_candidate_and_time
+  - capabilities:
+      - trait:Adapter.revoke_relay
+      - trait:Adapter.send_relay
+      - trait:RelayAuthority.authorize_registration
+      - trait:RelayAuthority.authorize_revoke
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+          - mesh::network::relay_binds_pair_revision_and_source_and_drops_on_lease_expiry
+  - capabilities:
+      - trait:ContinuousClock.now
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::gate_waits_for_required_revision_and_drops_after_simulated_suspend
+  - capabilities:
+      - trait:ContinuousClock.boot_id
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::rotation_retries_after_failed_install_and_survives_same_boot_restart
+          - mesh::revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change
+  - capabilities:
+      - trait:RevisionStore.load
+      - trait:RevisionStore.save
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::failed_journal_saves_never_allow_forwarding_or_acknowledge
+          - mesh::revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change
+  - capabilities:
+      - mesh-operation:Mesh.new
+      - mesh-operation:FileRevisionStore.initialize
+      - mesh-operation:FileRevisionStore.initialize_reconciled
+      - mesh-operation:FileRevisionStore.open
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+          - mesh::revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change
+  - capabilities:
+      - mesh-operation:Mesh.apply
+      - mesh-operation:Mesh.enforced
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+  - capabilities:
+      - mesh-operation:Mesh.set_gate
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::gate_waits_for_required_revision_and_drops_after_simulated_suspend
+  - capabilities:
+      - mesh-operation:Mesh.peer
+      - mesh-operation:Mesh.peer_stats
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::cuts_active_flow_and_backlog_on_removal
+  - capabilities:
+      - mesh-operation:Mesh.observe_path
+      - mesh-operation:Mesh.refresh_path
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::path_evidence_is_bound_to_the_current_plan_identity_candidate_and_time
+          - mesh::network::one_way_cut_uses_relay_then_recovers_direct_without_flapping
+  - capabilities:
+      - mesh-operation:Relay.new
+      - mesh-operation:Relay.register
+      - mesh-operation:Relay.revoke
+      - mesh-operation:Relay.forward
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+  - capabilities:
+      - error:MeshError.WrongScope
+      - error:MeshError.InvalidPlan
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::scope_mismatch_and_old_incarnation_do_not_disturb_current_plan
+  - capabilities:
+      - error:MeshError.StaleRevision
+      - error:MeshError.ReadBackMismatch
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+  - capabilities:
+      - error:MeshError.InvalidEvidence
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::path_evidence_is_bound_to_the_current_plan_identity_candidate_and_time
+  - capabilities:
+      - error:MeshError.Adapter
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::gate_close_and_path_mutation_errors_invalidate_verified_state
+  - capabilities:
+      - error:MeshError.Journal
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::failed_journal_saves_never_allow_forwarding_or_acknowledge
+  - capabilities:
+      - error:RelayError.Unauthorized
+      - error:RelayError.InvalidRegistration
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_binds_pair_revision_and_source_and_drops_on_lease_expiry
+  - capabilities:
+      - error:RelayError.StaleRegistration
+      - error:RelayError.Capacity
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+  - capabilities:
+      - error:RelayError.Mesh
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::zero_limits_drop_and_a_failed_revocation_fences_the_revision
+  - capabilities:
+      - state:MeshPeer.Unknown
+      - state:MeshPeer.Revoking
+      - state:MeshPeer.Revoked
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::cuts_active_flow_and_backlog_on_removal
+          - mesh::random_plans_and_fault_schedules_never_admit_a_partial_plan_or_absent_peer
+  - capabilities:
+      - state:MeshPeer.Planned
+      - state:MeshPeer.Enforced
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+          - mesh::slow_install_closes_old_traffic_and_observes_elapsed_deadline
+  - capabilities:
+      - limit:RelayLimits.per_pair
+      - limit:RelayLimits.per_source
+      - limit:RelayLimits.registrations
+      - limit:RelayLimits.sources
+      - limit:Quota.packets
+      - limit:Quota.bytes
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+          - mesh::network::zero_limits_drop_and_a_failed_revocation_fences_the_revision
+  - capabilities:
+      - feature:mesh-rotation-cutover
+      - feature:mesh-rotation-no-grace-extension
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::rotation_releases_only_fresh_inbound_sessions_and_cannot_extend_grace
+          - mesh::rotation_retries_after_failed_install_and_survives_same_boot_restart
+  - capabilities:
+      - feature:mesh-journal-integrity
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::journal::tests::checksums_cover_each_bit_of_every_field
+          - mesh::missing_and_corrupt_journal_never_bootstrap_on_reopen
+  - capabilities:
+      - feature:mesh-journal-fail-closed
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+          - mesh::failed_journal_saves_never_allow_forwarding_or_acknowledge
+  - capabilities:
+      - feature:mesh-path-selection-and-nat
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::observed_addresses_and_outbound_probes_connect_full_cone_and_restricted_nodes
+          - mesh::network::one_way_cut_uses_relay_then_recovers_direct_without_flapping
+  - capabilities:
+      - feature:mesh-relay-revocation-history
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_registration_cannot_skip_a_removal_or_key_change
+  - capabilities:
+      - feature:mesh-relay-payload-bounds
+      - feature:mesh-relay-registration-ttl
+      - mesh-operation:Pair.new
+      - mesh-operation:Pair.peers
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_binds_pair_revision_and_source_and_drops_on_lease_expiry
+  - capabilities:
+      - feature:mesh-relay-loop-prevention
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::rejects_local_listeners_in_both_registration_orders_and_own_interface
+  - capabilities:
+      - feature:mesh-host-prefixes
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::native_address_projection_rejects_wider_and_invalid_prefixes
+  - capabilities:
+      - feature:mesh-seeded-plan-faults
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::random_plans_and_fault_schedules_never_admit_a_partial_plan_or_absent_peer
   - capabilities:
       - command:ConfigureNode
       - command:SetNodeDefaults
@@ -670,7 +1208,6 @@ coverage:
       - job: core/foundation
         tests:
           - http::openapi_conformance
-
   - capabilities:
       - api:explainPlacement
     checks:
@@ -736,6 +1273,16 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::tests::foreign_or_newer_store_refused
+
+unhosted:
+  - capability: vm-native-kvm-boot
+    reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
+  - capability: vm-native-firmware-tap-cgroup
+    reason: Requires native firmware, networking and delegated cgroup trials on approved hosts
+  - capability: mesh-native-packet-enforcement
+    reason: WireGuard adapters and real-machine fencing, sleep and queue trials are outside this package
+  - capability: mesh-physical-nat-and-durability
+    reason: Physical NAT, firewall and power-loss behavior need approved real machines
 
 uncovered:
   - capability: api:removeNode
