@@ -16,7 +16,7 @@ mod watch;
 pub use api::{router, ApiConfig, API_ROUTES};
 pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;
-pub use host::{initialise, initialise_durable, Bootstrap, NodeIdentity};
+pub use host::{initialise, initialise_durable, inventory, Bootstrap, NodeIdentity};
 pub use limits::Limits;
 pub use transport::{serve, serve_with_diagnostics, BoundListener, ListenConfig};
 pub use watch::ChangeSignal;

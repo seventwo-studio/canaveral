@@ -48,7 +48,8 @@ impl ChangeSignal {
         self.0.send_replace(());
     }
 
-    fn subscribe(&self) -> watch::Receiver<()> {
+    /// Subscribe to committed store changes and re-read the relevant snapshot.
+    pub fn subscribe(&self) -> watch::Receiver<()> {
         self.0.subscribe()
     }
 }
@@ -579,7 +580,7 @@ mod tests {
         assert!(frame.is_some());
 
         let delivery = bounded_send(std::future::pending::<Result<(), ()>>());
-        let write = state.propose(CommandV1 {
+        let write = state.propose(CommandV2 {
             actor: Actor::Internal,
             at: now(),
             operation: None,

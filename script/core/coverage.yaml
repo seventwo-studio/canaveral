@@ -344,6 +344,27 @@ coverage:
         tests:
           - durable::daemon_configuration_applies_transport_limits
   - capabilities:
+      - config-limit:snapshot_total_bytes
+      - config-limit:snapshot_frame_bytes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::config::tests::daemon_reapplies_snapshot_limits_on_startup
+          - canaveral_store::tests::snapshot_install_enforces_configured_receive_limits
+  - capabilities:
+      - config-limit:compaction.entries
+      - config-limit:compaction.retained_entries
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::compaction_restarts_and_receipts_survive_restore
+  - capabilities:
+      - config-limit:compaction.bytes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::byte_trigger_compacts_after_a_failed_probe
+  - capabilities:
       - limit:connections
     checks:
       - job: core/foundation
@@ -518,6 +539,80 @@ coverage:
           - canaveral_store::tests::corrupt_store_refused
           - durable::flat_store_is_refused_without_provisioning
           - durable::state_format_version_is_a_standalone_probe
+          - canaveral_store::tests::current_layout_can_snapshot_and_restore
+  - capabilities:
+      - feature:snapshot-format
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+          - canaveral_store::tests::independently_applied_log_produces_identical_snapshot
+  - capabilities:
+      - feature:snapshot-build-during-apply
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshot_build_keeps_its_view_while_writes_continue
+  - capabilities:
+      - feature:snapshot-install
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshots_round_trip_conformance
+          - canaveral_store::tests::rejects_invalid_snapshots_without_replacing_state
+          - canaveral_store::snapshot::preflight_rejects_malformed_bodies_with_valid_checksums
+          - canaveral_store::tests::snapshot_install_interruptions_leave_old_state
+  - capabilities:
+      - feature:snapshot-compaction
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::compaction_restarts_and_receipts_survive_restore
+          - canaveral_store::tests::purge_beyond_durable_snapshot_preserves_log_and_boundary
+          - canaveral_store::tests::byte_trigger_compacts_after_a_failed_probe
+          - canaveral_store::tests::log_byte_probe_does_not_take_writer
+  - capabilities:
+      - feature:snapshot-crash-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::kill_on_both_sides_of_snapshot_install_commit
+          - canaveral_store::tests::kill_during_snapshot_publication_and_purge
+    # SIGKILL exercises process recovery. Physical power loss requires separate hardware trials.
+  - capabilities:
+      - feature:bootstrap-resume
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::daemon_resumes_bootstrap_after_sigkill
+          - canaveral_store::tests::create_resumes_only_pending_bootstrap
+  - capabilities:
+      - feature:empty-member-storage
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::empty_member_startup_and_identity
+  - capabilities:
+      - feature:snapshot-build-backoff
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::snapshot_retry_delay_grows_and_caps
+          - canaveral_store::tests::optional_snapshot_build_error_retries_without_stopping_raft
+  - capabilities:
+      - feature:snapshot-health
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::system_install_contract
+          - canaveral_store::tests::optional_snapshot_build_error_retries_without_stopping_raft
+          - canaveral_store::tests::snapshot_install_enforces_configured_receive_limits
+  - capabilities:
+      - feature:snapshot-build-cancellation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::stopping_builder_interrupts_blocking_scan_before_publication
   - capabilities:
       - feature:store-lock-release
     checks:
@@ -562,15 +657,1680 @@ coverage:
       - job: validate
         tests:
           - coverage-checker::missing derived capability fails
+          - coverage-checker::snapshot receiver and compaction limits are derived from Rust
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
           - coverage-checker::job missing from ci-required fails
           - coverage-checker::job skipped on pull requests fails
           - coverage-checker::test command removed from the workflow fails
+          - coverage-checker::lease inventory rejects a missing suite or duplicate check
+          - coverage-checker::lease inventory rejects a missing configuration before starting TLC
+          - coverage-checker::removing a mapped lease mutation fails coverage
+          - coverage-checker::a hosted lease check without a capability mapping fails coverage
+          - coverage-checker::an uncovered capability requires a reason and cannot also be covered
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
+  - capabilities:
+      - trait:Driver.probe
+      - trait:Driver.list
+      - trait:Driver.prepare
+      - trait:Driver.start
+      - trait:Driver.start_paused
+      - trait:Driver.continuous_now
+      - trait:Driver.arm_deadline
+      - trait:Driver.pause
+      - trait:Driver.resume
+      - trait:Driver.force_stop
+      - trait:Driver.observe
+      - trait:Driver.acknowledge_exit
+      - trait:Driver.destroy
+      - trait:Driver.stop_bound
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+  - capabilities:
+      - state:VmState.Stopped
+      - state:VmState.Running
+      - state:VmState.Paused
+      - state:VmState.LaunchUnknown
+      - state:VmState.ExitedUnverified
+      - state:VmState.NotOwned
+      - state:VmState.Unknown
+      - state:StopOutcome.Stopped
+      - state:StopOutcome.ExitedUnverified
+      - state:StopOutcome.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - state:VmState.Suspended
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - error:VmErrorCode.BaseImageVerificationFailed
+      - error:VmErrorCode.CgroupDelegationUnavailable
+      - error:VmErrorCode.CgroupKillUnavailable
+      - error:VmErrorCode.CloseRangeUnavailable
+      - error:VmErrorCode.PidNamespaceUnverified
+      - error:VmErrorCode.CannotConfirmDurableInstanceDeletion
+      - error:VmErrorCode.CannotConfirmDurableInstanceDirectory
+      - error:VmErrorCode.CannotConfirmLaunchIntentRemoval
+      - error:VmErrorCode.CannotDetachInstanceDirectory
+      - error:VmErrorCode.CannotEmptyInstanceCgroup
+      - error:VmErrorCode.CannotLaunchWatchdog
+      - error:VmErrorCode.CannotObserveHypervisorState
+      - error:VmErrorCode.CannotPersistHaltConfirmation
+      - error:VmErrorCode.CannotPersistLaunchIntent
+      - error:VmErrorCode.CannotReadBootId
+      - error:VmErrorCode.CannotReadHaltConfirmation
+      - error:VmErrorCode.CannotReadLaunchRecord
+      - error:VmErrorCode.CannotReadOwnershipRecord
+      - error:VmErrorCode.CannotRemoveDetachedInstanceFiles
+      - error:VmErrorCode.CannotRemoveEmptyInstanceCgroup
+      - error:VmErrorCode.CannotStageInstanceDeletion
+      - error:VmErrorCode.CannotStageInstanceDiskOrBootFiles
+      - error:VmErrorCode.CannotVerifyEmptyInstanceCgroup
+      - error:VmErrorCode.CannotVerifyProcessIdentity
+      - error:VmErrorCode.CannotVerifyWorkloadStop
+      - error:VmErrorCode.DeadlineEpochStale
+      - error:VmErrorCode.DeadlineIsOutOfRange
+      - error:VmErrorCode.DeadlineOrLaunchGenerationExpired
+      - error:VmErrorCode.DeadlineRequired
+      - error:VmErrorCode.DeadlineUnsupported
+      - error:VmErrorCode.ExitNotAcknowledgeable
+      - error:VmErrorCode.HypervisorDidNotChangeState
+      - error:VmErrorCode.InstanceAlreadyRunning
+      - error:VmErrorCode.InstanceDirectoryIsNotPrivate
+      - error:VmErrorCode.InstanceIsStopped
+      - error:VmErrorCode.InstanceListUnavailable
+      - error:VmErrorCode.InstanceLockUnavailable
+      - error:VmErrorCode.InstanceNotOwned
+      - error:VmErrorCode.InstanceOwnershipOrSpecDiffers
+      - error:VmErrorCode.InstanceStillHasALiveProcess
+      - error:VmErrorCode.InstanceStopIsInProgress
+      - error:VmErrorCode.InterruptedLaunch
+      - error:VmErrorCode.InvalidCgroupV2Subtree
+      - error:VmErrorCode.InvalidHostPath
+      - error:VmErrorCode.KvmIsUnavailable
+      - error:VmErrorCode.KvmRequiresANativeGuestArchitecture
+      - error:VmErrorCode.LaunchNotConfirmedWithinStartupWindow
+      - error:VmErrorCode.LaunchPending
+      - error:VmErrorCode.LaunchWasCancelled
+      - error:VmErrorCode.NoLiveInstanceToArm
+      - error:VmErrorCode.PowerdownUnconfirmed
+      - error:VmErrorCode.ProcessExitedWithoutConfirmedVcpuHalt
+      - error:VmErrorCode.QmpStateChangeUnconfirmed
+      - error:VmErrorCode.QmpUnavailable
+      - error:VmErrorCode.RunContainmentUnverified
+      - error:VmErrorCode.ScriptedFailure
+      - error:VmErrorCode.StaleRun
+      - error:VmErrorCode.StateDirectoryMustBeOwnerOnly
+      - error:VmErrorCode.StopTimedOut
+      - error:VmErrorCode.UnsupportedBoot
+      - error:VmErrorCode.UnsupportedOrInvalidVmSpec
+      - error:VmErrorCode.WatchdogAcknowledgementUnavailable
+      - error:VmErrorCode.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - limit:VmLimits.vcpus
+      - limit:VmLimits.memory_mib
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - feature:vm-wire-contract
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - contract::future_wire_values_stay_unknown
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - feature:vm-memory-lifecycle
+      - feature:vm-memory-recovery
+      - feature:vm-suspend-aware-deadline
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+          - canaveral_vm::testing::tests::simulated_suspend_counts_toward_deadline
+  - capabilities:
+      - feature:vm-linux-qmp
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - feature:vm-linux-ownership
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::script refusal
+          - linux_driver::owned process identity
+          - linux_driver::PID namespace mismatch
+          - linux_driver::invalid cgroup configuration
+  - capabilities:
+      - feature:vm-linux-descriptor-handoff
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::base validation on launch
+          - linux_driver::verified descriptor after pathname swap
+          - linux_driver::inherited FD cleanup
+          - linux_driver::digest cache across reopen
+          - linux_driver::observation during hashing
+  - capabilities:
+      - feature:vm-linux-restart-cuts
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::driver conformance
+          - linux_driver::durable startup failures
+          - linux_driver::interrupted stop proof persistence
+          - linux_driver::launcher death
+  - capabilities:
+      - feature:vm-linux-watchdog
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::independent deadline
+          - linux_driver::held instance lock
+          - linux_driver::bounded caller stop with stalled proof
+          - linux_driver::watchdog with stalled proof
+          - linux_driver::stop escalation
+  - capabilities:
+      - feature:vm-linux-pidfd-process-cleanup
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::process group cleanup
+          - canaveral_vm::qemu::process::tests::only_independent_members_are_excluded_after_leader_exit
+  - capabilities:
+      - feature:vm-linux-qemu-args
+    checks:
+      - job: core/vm-linux
+        tests:
+          - canaveral_vm::qemu::args::tests::kernel_kvm_arguments
+          - canaveral_vm::qemu::args::tests::firmware_tcg_arguments
+          - canaveral_vm::qemu::args::tests::rejects_options_and_artifact_collisions
+  - capabilities:
+      - apple-message:Request.Hello
+      - apple-message:Request.Attach
+      - apple-message:Request.Configure
+      - apple-message:Request.Arm
+      - apple-message:Request.Start
+      - apple-message:Request.Pause
+      - apple-message:Request.Resume
+      - apple-message:Request.Stop
+      - apple-message:Request.Observe
+      - apple-message:Request.Unknown
+      - apple-message:Reply.Hello
+      - apple-message:Reply.Ack
+      - apple-message:Reply.Attached
+      - apple-message:Reply.Observed
+      - apple-message:Reply.Stopped
+      - apple-message:Reply.Error
+      - apple-message:Reply.Unknown
+    checks:
+      - job: core/vm-driver
+        tests: [contract::apple_protocol_v1_frames]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testSharedWireFixtures
+          - CanaveralVMHelperTests::ProtocolTests.testFutureRequestAndSpecAreUnknownWithoutClosingTheChannel
+  - capabilities:
+      - apple-state:configured
+      - apple-state:running
+      - apple-state:paused
+      - apple-state:stopping
+      - apple-state:stopped
+      - apple-state:unknown
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
+          - CanaveralVMHelperTests::SupervisorTests.testForceStopReportsOnlyProvedStop
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::SupervisorTests.testUnknownGuestStateDoesNotProveStop
+  - capabilities:
+      - apple-refusal:staleEpoch
+      - apple-refusal:expired
+      - apple-refusal:unarmed
+      - apple-refusal:transition
+      - apple-refusal:unproven
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
+          - CanaveralVMHelperTests::SupervisorTests.testWakeStaysPausedAndExpiredWakeStops
+          - CanaveralVMHelperTests::SupervisorTests.testUnarmedSleepDoesNotPauseOrFence
+          - CanaveralVMHelperTests::SupervisorTests.testRefusesConcurrentTransitionAndUnprovedPause
+  - capabilities:
+      - feature:vm-apple-driver-lifecycle
+      - feature:vm-apple-driver-refusals
+      - feature:vm-apple-helper-exit-uncertainty
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::apple_driver_conforms
+          - apple_driver::prepare_refuses_unsupported_boot_specs_and_conflicting_owners
+          - apple_driver::faults_cannot_confirm_a_running_or_stale_guest_stopped
+          - apple_driver::helper_exit_cannot_authorize_stop_acknowledgement_or_destroy
+  - capabilities:
+      - feature:vm-apple-launch-failure-proof
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::launch_refused_before_any_helper_permits_retry_and_destroy]
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_launch_failure_permits_retry_and_destroy
+          - apple_native::native_reaped_unrequested_helper_never_ran
+          - CanaveralVMHelperTests::ProtocolTests.testGuestIsCreatedOnlyByConfigure
+  - capabilities:
+      - feature:vm-apple-instance-locks
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::configuring_one_instance_does_not_block_observe_or_stop_of_another
+          - apple_driver::destroy_reclaims_lock_and_old_handle_cannot_touch_recreated_instance
+          - apple_driver::held_instance_lock_reports_uncertainty
+          - canaveral_vm::apple::tests::unknown_handles_do_not_allocate_locks_or_session_entries
+  - capabilities:
+      - feature:vm-apple-recovered-helper-identity
+      - feature:vm-apple-native-descriptor-cleanup
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_recovery_and_descriptor_cleanup
+  - capabilities:
+      - feature:vm-apple-independent-deadline
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::SupervisorTests.testIndependentDeadlineAndStopProof
+          - CanaveralVMHelperTests::WatchdogProcessTests.testRealHardExitWithBlockedActor
+  - capabilities:
+      - feature:vm-apple-parent-loss
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::parent_loss_recovery_follows_the_helpers_proof]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::WatchdogProcessTests.testRealParentExitReachesObserverWithBlockedActor
+  - capabilities:
+      - feature:vm-apple-sleep-wake
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testSleepAcknowledgementWaitsForPause
+          - CanaveralVMHelperTests::SupervisorTests.testUnacknowledgedWakeFencesRunningGuest
+          - CanaveralVMHelperTests::SupervisorTests.testWakeDuringPausePreventsResumeAndStopsAfterPauseCompletes
+          - CanaveralVMHelperTests::SupervisorTests.testWakeStaysPausedAndExpiredWakeStops
+  - capabilities:
+      - feature:vm-apple-attach-tickets-fifos
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::ProtocolTests.testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected
+  - capabilities:
+      - feature:vm-apple-fifo-owner-only-permissions
+    checks:
+      - job: core/apple-helper
+        tests:
+          - canaveral_vm::apple::native::tests::fifo_permissions_are_owner_only_at_creation_and_before_use
+          - apple_native::native_reaped_unrequested_helper_never_ran
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOWireRefusesWiderPermissions
+  - capabilities:
+      - feature:vm-apple-attach-revokes-previous-channel
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_accepted_attach_revokes_the_previous_channel
+          - CanaveralVMHelperTests::ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop
+  - capabilities:
+      - feature:vm-apple-revoked-controller-never-signals-helper
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::a_channel_without_control_never_signals_the_helper]
+      - job: core/apple-helper
+        tests: [apple_native::native_revoked_channel_never_signals_the_helper]
+  - capabilities:
+      - feature:vm-apple-fifo-loop-exit-detaches
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOInvalidatedBetweenRequestsDetachesTheController
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOInvalidatedInsideARequestDetachesTheController
+          - CanaveralVMHelperTests::ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOReplyWriteFailureDetachesTheController
+  - capabilities:
+      - feature:vm-apple-fifo-frame-limit
+    checks:
+      - job: core/vm-driver
+        tests: [contract::apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused]
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testFIFOFramesAreLimitedToPipeBuf]
+  - capabilities:
+      - feature:vm-apple-same-parent-reattach
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_recovery_and_descriptor_cleanup
+          - apple_native::native_broken_stdio_recovers_over_fifos
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+  - capabilities:
+      - feature:vm-apple-control-confirmation-and-lease-independence
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_control_state_transitions
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::ProtocolTests.testLongGuestOperationDoesNotExpireTheControlChannel
+  - capabilities:
+      - feature:vm-apple-start-confirms-running
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::start_requires_a_running_guest_after_ack]
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions]
+  - capabilities:
+      - feature:vm-apple-overlay-identity
+    checks:
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testExistingOverlayRejectsReplacement]
+  - capabilities:
+      - feature:vm-apple-agent-relay
+    checks:
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::SupervisorTests.testRelaySwitchesAnInheritedNonblockingSocket]
+  - capabilities:
+      - trait:Adapter.capabilities
+      - mesh-operation:Mesh.capabilities
+      - error:MeshError.UnsupportedPlan
+    checks:
+      - job: core/mesh-control
+        tests: [mesh::unsupported_overlap_preserves_live_gate_and_does_not_reserve_revision]
+  - capabilities:
+      - trait:Adapter.bind_relay
+      - trait:Adapter.receive_relay
+      - trait:Adapter.kernel_endpoints
+      - trait:Adapter.uninstall
+      - mesh-operation:Mesh.bind_relay
+      - mesh-operation:Mesh.receive_relay
+      - mesh-operation:Mesh.kernel_endpoints
+      - mesh-operation:Mesh.uninstall
+    checks:
+      - job: core/mesh-control
+        tests: [mesh::mesh_exposes_native_listener_endpoint_and_uninstall_lifecycle]
 
-  # The workflows check the generated contract, SDK and dashboard independently of the daemon’s Rust tests.
+  - capabilities:
+      - trait:Adapter.configure
+      - trait:Adapter.set_gate
+      - trait:Adapter.install
+      - trait:Adapter.read_back
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+  - capabilities:
+      - trait:Adapter.peer_stats
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::cuts_active_flow_and_backlog_on_removal
+  - capabilities:
+      - trait:Adapter.set_path
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::path_evidence_is_bound_to_the_current_plan_identity_candidate_and_time
+  - capabilities:
+      - trait:Adapter.revoke_relay
+      - trait:Adapter.send_relay
+      - trait:RelayAuthority.authorize_registration
+      - trait:RelayAuthority.authorize_revoke
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+          - mesh::network::relay_binds_pair_revision_and_source_and_drops_on_lease_expiry
+  - capabilities:
+      - trait:ContinuousClock.now
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::gate_waits_for_required_revision_and_drops_after_simulated_suspend
+  - capabilities:
+      - trait:ContinuousClock.boot_id
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::rotation_retries_after_failed_install_and_survives_same_boot_restart
+          - mesh::revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change
+  - capabilities:
+      - trait:RevisionStore.load
+      - trait:RevisionStore.save
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::failed_journal_saves_never_allow_forwarding_or_acknowledge
+          - mesh::revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change
+  - capabilities:
+      - mesh-operation:Mesh.new
+      - mesh-operation:FileRevisionStore.initialize
+      - mesh-operation:FileRevisionStore.initialize_reconciled
+      - mesh-operation:FileRevisionStore.open
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+          - mesh::revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change
+  - capabilities:
+      - mesh-operation:Mesh.apply
+      - mesh-operation:Mesh.enforced
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+  - capabilities:
+      - mesh-operation:Mesh.set_gate
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::gate_waits_for_required_revision_and_drops_after_simulated_suspend
+  - capabilities:
+      - mesh-operation:Mesh.peer
+      - mesh-operation:Mesh.peer_stats
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::cuts_active_flow_and_backlog_on_removal
+  - capabilities:
+      - mesh-operation:Mesh.observe_path
+      - mesh-operation:Mesh.refresh_path
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::path_evidence_is_bound_to_the_current_plan_identity_candidate_and_time
+          - mesh::network::one_way_cut_uses_relay_then_recovers_direct_without_flapping
+  - capabilities:
+      - mesh-operation:Relay.new
+      - mesh-operation:Relay.register
+      - mesh-operation:Relay.revoke
+      - mesh-operation:Relay.forward
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+  - capabilities:
+      - error:MeshError.WrongScope
+      - error:MeshError.InvalidPlan
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::scope_mismatch_and_old_incarnation_do_not_disturb_current_plan
+  - capabilities:
+      - error:MeshError.StaleRevision
+      - error:MeshError.ReadBackMismatch
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+  - capabilities:
+      - error:MeshError.InvalidEvidence
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::path_evidence_is_bound_to_the_current_plan_identity_candidate_and_time
+  - capabilities:
+      - error:MeshError.Adapter
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::gate_close_and_path_mutation_errors_invalidate_verified_state
+  - capabilities:
+      - error:MeshError.Journal
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::failed_journal_saves_never_allow_forwarding_or_acknowledge
+  - capabilities:
+      - error:RelayError.Unauthorized
+      - error:RelayError.InvalidRegistration
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_binds_pair_revision_and_source_and_drops_on_lease_expiry
+  - capabilities:
+      - error:RelayError.StaleRegistration
+      - error:RelayError.Capacity
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+  - capabilities:
+      - error:RelayError.Mesh
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::zero_limits_drop_and_a_failed_revocation_fences_the_revision
+  - capabilities:
+      - state:MeshPeer.Unknown
+      - state:MeshPeer.Revoking
+      - state:MeshPeer.Revoked
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::cuts_active_flow_and_backlog_on_removal
+          - mesh::random_plans_and_fault_schedules_never_admit_a_partial_plan_or_absent_peer
+  - capabilities:
+      - state:MeshPeer.Planned
+      - state:MeshPeer.Enforced
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+          - mesh::slow_install_closes_old_traffic_and_observes_elapsed_deadline
+  - capabilities:
+      - limit:RelayLimits.per_pair
+      - limit:RelayLimits.per_source
+      - limit:RelayLimits.registrations
+      - limit:RelayLimits.sources
+      - limit:Quota.packets
+      - limit:Quota.bytes
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+          - mesh::network::zero_limits_drop_and_a_failed_revocation_fences_the_revision
+  - capabilities:
+      - feature:mesh-rotation-cutover
+      - feature:mesh-rotation-no-grace-extension
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::rotation_releases_only_fresh_inbound_sessions_and_cannot_extend_grace
+          - mesh::rotation_retries_after_failed_install_and_survives_same_boot_restart
+  - capabilities:
+      - feature:mesh-journal-integrity
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::journal::tests::checksums_cover_each_bit_of_every_field
+          - mesh::missing_and_corrupt_journal_never_bootstrap_on_reopen
+  - capabilities:
+      - feature:mesh-journal-fail-closed
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+          - mesh::failed_journal_saves_never_allow_forwarding_or_acknowledge
+  - capabilities:
+      - feature:mesh-path-selection-and-nat
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::observed_addresses_and_outbound_probes_connect_full_cone_and_restricted_nodes
+          - mesh::network::one_way_cut_uses_relay_then_recovers_direct_without_flapping
+  - capabilities:
+      - feature:mesh-relay-revocation-history
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_registration_cannot_skip_a_removal_or_key_change
+  - capabilities:
+      - feature:mesh-relay-payload-bounds
+      - feature:mesh-relay-registration-ttl
+      - mesh-operation:Pair.new
+      - mesh-operation:Pair.peers
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_binds_pair_revision_and_source_and_drops_on_lease_expiry
+  - capabilities:
+      - feature:mesh-relay-loop-prevention
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::rejects_local_listeners_in_both_registration_orders_and_own_interface
+  - capabilities:
+      - feature:mesh-host-prefixes
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::native_address_projection_rejects_wider_and_invalid_prefixes
+  - capabilities:
+      - feature:mesh-seeded-plan-faults
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::random_plans_and_fault_schedules_never_admit_a_partial_plan_or_absent_peer
+  - capabilities:
+      - command:ConfigureNode
+      - command:SetNodeDefaults
+      - command:CreateJoinToken
+      - command:RevokeJoinToken
+      - command:EnrolNode
+      - command:ActivateNode
+      - command:PublishControlCa
+      - command:RemoveNode
+      - command:RotateNodeIdentity
+      - query:NodeDefaults
+      - query:CapacityLedger
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
+          - canaveral_store::tests::domain_conformance
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - state:NodeState.joining
+      - state:NodeState.active
+      - state:NodeState.removed
+      - state:JoinTokenState.available
+      - state:JoinTokenState.used
+      - state:JoinTokenState.expired
+      - state:JoinTokenState.revoked
+      - error:last_control_node
+      - error:node_has_reservations
+      - error:stale_incarnation
+      - feature:node-incarnation-and-token-lifecycles
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - canaveral_domain::testing::tests::memory_store_conforms
+  - capabilities:
+      - feature:join-credential-receipts-and-rejection-shape
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::enrolment_replays_only_matching_receipts_and_bindings
+          - canaveral_domain::apply::cluster_tests::rejected_join_claims_use_equal_lookup_sequences
+  - capabilities:
+      - error:certificate_change_forbidden
+      - error:node_identity_in_use
+      - error:untrusted_certificate_issuer
+      - feature:replicated-public-ca-trust
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::identity_changes_require_issuance_authority_and_unique_material
+          - canaveral_domain::apply::cluster_tests::control_ca_follows_activation_and_control_membership
+          - canaveral_domain::apply::cluster_tests::public_ca_requires_a_single_x509_ca_and_matching_fingerprint
+  - capabilities:
+      - error:role_has_reservations
+      - error:assignment_already_reserved
+      - error:insufficient_cpu
+      - error:insufficient_memory
+      - error:insufficient_disk
+      - error:insufficient_gpu_memory
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::reservations_distinguish_dimensions_guard_roles_and_have_one_owner
+  - capabilities:
+      - error:node_not_active
+      - error:no_role
+      - error:architecture_mismatch
+      - error:insufficient_failover_reserve
+      - error:budget_cpu_exceeded
+      - error:budget_memory_exceeded
+      - error:budget_disk_exceeded
+      - error:budget_gpu_memory_exceeded
+      - error:invalid_failover_reserve
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::node_admission_rejections_leave_capacity_and_changes_unchanged
+          - http::edit_node_budget_refusal_matches_contract
+  - capabilities:
+      - feature:node-capacity-ledger-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
+  - capabilities:
+      - feature:cluster-store-format-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - durable::state_format_version_is_a_standalone_probe
+  - capabilities:
+      - feature:unserved-contract-route-accounting
+    checks:
+      - job: validate
+        tests:
+          - coverage-checker::unserved API route can be declared uncovered with an owner and reason
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+  - capabilities:
+      - api:explainPlacement
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - canaveral_domain::apply::cluster_tests::placement_explanation_wire_golden
+  - capabilities:
+      - command:Assign
+      - command:Unassign
+      - command:SetPlacementHold
+      - query:ExplainPlacement
+      - query:PlanPlacement
+      - query:AssignmentNode
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
+          - canaveral_domain::apply::cluster_tests::assignment_lookup_and_fencing_reconcile_pruned_receipts
+          - canaveral_store::tests::plan_placement_loads_full_sqlite_snapshot
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - error:no_eligible_node
+      - error:node_affinity_mismatch
+      - error:node_excluded
+      - error:node_fenced
+      - error:node_draining
+      - feature:placement-refusal-order
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::placement_examples_reach_every_contract_refusal
+          - canaveral_domain::apply::cluster_tests::overall_refusal_prefers_the_node_that_reached_capacity
+  - capabilities:
+      - error:node_over_committed
+      - error:preemption_required
+      - feature:failover-reserve-preemption-preview
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::preemptible_capacity_is_reported_without_evicting
+          - canaveral_domain::apply::cluster_tests::failover_prefers_free_permanent_budget_and_never_uses_occupied_ephemeral_space
+          - canaveral_domain::scheduler::tests::only_preemptible_environments_occupy_the_failover_reserve
+  - capabilities:
+      - feature:failover-reserve-preemptible-only
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::scheduler::tests::only_preemptible_environments_occupy_the_failover_reserve
+          - canaveral_domain::apply::cluster_tests::only_preemptible_environments_may_occupy_the_failover_reserve
+          - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
+  - capabilities:
+      - error:failover_reserve_occupied
+      - feature:failover-reserve-cap-holds-after-every-command
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::budget_changes_cannot_push_non_preemptible_usage_into_the_reserve
+          - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - error:node_tenancy_mismatch
+      - error:platform_mismatch
+      - error:macos_guest_limit
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::dedicated_nodes_and_macos_guest_slots_constrain_placement
+  - capabilities:
+      - feature:scheduler-receipt-quota-and-pruning
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::scheduler_quota_is_separate_from_node_actions
+          - canaveral_domain::apply::cluster_tests::placement_revisions_and_scheduler_receipts_survive_interleaved_commands
+          - canaveral_domain::apply::cluster_tests::assignment_lookup_and_fencing_reconcile_pruned_receipts
+  - capabilities:
+      - feature:scheduler-store-format-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::fresh_store_reaches_the_scheduler_format_with_earlier_state
+  - capabilities:
+      - error:reservation_limit_exceeded
+      - feature:node-reservation-count-limit
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ordinary_reservations_stop_at_the_limit_and_failover_claims_are_exempt
+          - canaveral_domain::apply::cluster_tests::reserve_enforces_the_limit_and_the_claim_rule_without_the_scheduler
+          - http::edit_node_budget_refusal_matches_contract
+  - capabilities:
+      - feature:failover-claims-exempt-from-reservation-limit
+      - feature:failover-claim-provenance
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ordinary_reservations_stop_at_the_limit_and_failover_claims_are_exempt
+          - canaveral_domain::apply::cluster_tests::reserve_enforces_the_limit_and_the_claim_rule_without_the_scheduler
+  - capabilities:
+      - feature:reservation-limit-restore-and-fencing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshot_install_checks_the_ordinary_reservation_limit_by_provenance
+          - canaveral_domain::apply::cluster_tests::ordinary_reservations_stop_at_the_limit_and_failover_claims_are_exempt
+          - canaveral_domain::apply::cluster_tests::fencing_completes_on_a_ledger_past_the_limit
+  - capabilities:
+      - feature:reservation-limit-snapshot-format-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::install_refuses_an_image_in_the_earlier_format
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+  - capabilities:
+      - feature:reservation-limit-store-format-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::fresh_store_reaches_the_scheduler_format_with_earlier_state
+  - capabilities:
+      - api:removeNode
+      - api:getNodeDefaults
+      - api:setNodeDefaults
+      - api:rotateNodeIdentity
+      - api:listJoinTokens
+      - api:createJoinToken
+      - api:revokeJoinToken
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+  - capabilities:
+      - command:ReplaceNodeEnrolmentKey
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::activated_join_recovery_requires_the_original_token_and_current_enrolled_key
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - query:LocalCluster
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - cli:join
+      - cli:node
+      - cli:node list
+      - cli:node show
+      - cli:node update
+      - cli:node remove
+      - cli:node identity
+      - cli:node-defaults
+      - cli:node-defaults show
+      - cli:node-defaults update
+      - cli:join-token
+      - cli:join-token list
+      - cli:join-token create
+      - cli:join-token revoke
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - config-limit:node_certificate_seconds
+      - config-limit:node_renew_before_seconds
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::enrolment_configuration_rejects_bad_intervals
+  - capabilities:
+      - feature:enrolment-isolated-listener
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::enrolment_bind_failure_keeps_control_plane_ready
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-join-admission
+      - feature:enrolment-member-admission
+      - feature:enrolment-reanchor-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::enrolment_admission_limits_prefixes_and_total
+          - canaverald-bin::node_enrolment::control::tests::member_budgets_are_independent_of_join_prefixes_and_other_nodes
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-handshake-prefix-admission
+      - feature:enrolment-global-handshake-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::handshake_prefix_slots_are_bounded_and_released
+          - canaverald-bin::node_enrolment::control::tests::listener_handshake_pool_holds_32_permits
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-pinned-tls
+      - feature:enrolment-client-cert-revocation
+      - feature:enrolment-bound-request-proof
+      - feature:enrolment-frame-limits
+      - feature:enrolment-cached-handshake-admission
+      - feature:enrolment-certificate-reanchoring
+      - feature:enrolment-clock-skew
+      - feature:enrolment-local-ca-custody
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-durable-join
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::recovery_tests::enrolment_survives_sigkill_at_every_durable_boundary
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - feature:enrolment-member-trust-fails-closed
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::member::tests::member_refuses_a_removed_control_trust_proposal
+          - canaverald-bin::node_enrolment::member::tests::member_accepts_the_committed_view_that_matches_its_pins
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-expired-token-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::bound_join_replays_recover_after_token_expiry_only_with_the_bound_key
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_a_lost_activation_reply_after_token_expiry
+  - capabilities:
+      - feature:enrolment-private-state-path
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::private_file::tests::node_state_directory_rejects_unsafe_ancestors_and_leaf
+
+
+  # Bounded model evidence. The lease acceptance table records the remaining gates.
+  - capabilities:
+      - feature:lease-model-proof-ordinary-renewal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/OrdinaryRenewal/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-ordinary-renewal-deadline
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/OrdinaryRenewal/receipt-clock/Deadline
+  - capabilities:
+      - feature:lease-model-mutation-ordinary-renewal-signing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/OrdinaryRenewal/ignore-effective/Certified
+          - lease-model::mutations/OrdinaryRenewal/sign-inherited/Certified
+  - capabilities:
+      - feature:lease-model-witness-ordinary-renewal-delivery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/OrdinaryRenewal/none/NoDelayed/NoDelayed
+          - lease-model::witnesses/OrdinaryRenewal/none/NoReorder/NoReorder
+  - capabilities:
+      - feature:lease-model-witness-ordinary-renewal-turnover
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/OrdinaryRenewal/none/NoInherited/NoInherited
+          - lease-model::witnesses/OrdinaryRenewal/none/NoTermRetry/NoTermRetry
+          - lease-model::witnesses/OrdinaryRenewal/none/NoCommittedBeforeReplyCrash/NoCommittedBeforeReplyCrash
+  - capabilities:
+      - feature:lease-model-witness-ordinary-renewal-roster-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/OrdinaryRenewal/none/NoJointInFlight/NoJointInFlight
+          - lease-model::witnesses/OrdinaryRenewal/none/NoLearnerAfterRestart/NoLearnerAfterRestart
+          - lease-model::witnesses/OrdinaryRenewal/none/NoOverwrittenAfterRestart/NoOverwrittenAfterRestart
+  - capabilities:
+      - feature:lease-model-proof-reservation-kernel
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/KernelBase/none/pass
+          - lease-model::full/KernelInduction/none/pass
+          - lease-model::full/KernelRun/none/pass
+          - lease-model::full/KernelPairBase/none/pass
+          - lease-model::full/KernelPairInduction/none/pass
+  - capabilities:
+      - feature:lease-model-proof-slot-refinement
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/StoreRefinement/none/pass
+          - lease-model::full/DecisionRefinement/none/pass
+  - capabilities:
+      - feature:lease-model-proof-adapter-admission
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/AdapterAdmission/none/pass
+  - capabilities:
+      - feature:lease-model-proof-epoch-and-revocation-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/EpochAdmission/none/pass
+  - capabilities:
+      - feature:lease-model-proof-joint-clock-bounds
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/JointTiming/none/pass
+  - capabilities:
+      - feature:lease-model-proof-durable-target-pins
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/PinBase/none/pass
+          - lease-model::full/PinInduction/none/pass
+          - lease-model::full/RebootedMinority/none/pass
+  - capabilities:
+      - feature:lease-model-proof-timed-surrender-and-recovery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/RecoveryProofBase/none/pass
+          - lease-model::full/RecoveryProofInduction/none/pass
+          - lease-model::full/RecoveryProofRun/none/pass
+          - lease-model::full/RecoveryPairBase/none/pass
+          - lease-model::full/RecoveryPairInduction/none/pass
+          - lease-model::full/RecoveryCrash/none/pass
+          - lease-model::full/DelayedSurrender/none/pass
+  - capabilities:
+      - feature:lease-model-proof-recovery-cut
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/RecoveryJointBase/none/pass
+          - lease-model::full/RecoveryJointInduction/none/pass
+          - lease-model::full/RecoveryJointRun/none/pass
+          - lease-model::full/RecoveryWeakCut/none/pass
+          - lease-model::full/RecoverySingleFence/none/pass
+  - capabilities:
+      - feature:lease-model-proof-promise-hold-timing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/PromiseTimingBase/none/pass
+          - lease-model::full/PromiseTimingInduction/none/pass
+          - lease-model::full/PromiseTimingRun/none/pass
+  - capabilities:
+      - feature:lease-model-proof-loss-timing-and-stop-tail
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/TimingWide4/none/pass/TimingPermit
+          - lease-model::full/TimingWide4Base/none/pass
+          - lease-model::full/TimingWide4Induction/none/pass
+          - lease-model::full/TimingReal4/none/pass/TimingPermit
+          - lease-model::full/TimingReal4Base/none/pass
+          - lease-model::full/TimingReal4Induction/none/pass
+          - lease-model::full/BoundWide/none/pass
+          - lease-model::full/BoundRealistic/none/pass
+  - capabilities:
+      - feature:lease-model-proof-bounded-wire-projection
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/RaftProjection/none/pass
+          - lease-model::full/RaftSmallFree/none/pass
+          - lease-model::full/RaftProjectionFree/none/pass
+          - lease-model::full/RaftProjectionPair/none/pass
+          - lease-model::full/RaftProjectionPairSix/none/pass
+  - capabilities:
+      - feature:lease-model-proof-ordinary-grant-cutoff-and-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/GrantRace/none/pass
+          - lease-model::full/InheritedGrant/none/pass
+          - lease-model::full/DelayedGrant/none/pass
+  - capabilities:
+      - feature:lease-model-proof-signing-freshness
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/StaleGrant/none/pass/NoIsolatedGrant
+  - capabilities:
+      - feature:lease-model-proof-isolated-grant-delivery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/SameTickGrant/none/pass
+  - capabilities:
+      - feature:lease-model-proof-loss-storage-and-inheritance
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/LeaderStorage/none/pass
+          - lease-model::full/FollowerStorage/none/pass
+          - lease-model::full/MinorityCommit/none/pass
+  - capabilities:
+      - feature:lease-model-proof-term-fencing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/DeposedHeartbeat/none/pass
+  - capabilities:
+      - feature:lease-model-proof-abort-and-retry
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/OverwrittenMinority/none/pass
+          - lease-model::full/RetryLaterIndex/none/pass
+  - capabilities:
+      - feature:lease-model-proof-joint-wire-and-seal-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/JointAbort/none/pass
+          - lease-model::full/JointBlocking/none/pass
+          - lease-model::full/JointBlockingProjection/none/pass
+          - lease-model::full/UnsealedFinal/none/pass
+          - lease-model::full/JointLeaderLoss/none/pass
+  - capabilities:
+      - feature:lease-model-proof-blocking-set-threshold
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/ThreeBlocking/none/pass
+  - capabilities:
+      - feature:lease-model-proof-fresh-contact-and-drain
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/MajoritySilence/none/pass/NoMajorityPromise
+          - lease-model::full/MajorityDrain/none/pass/NoRefreshedStall
+  - capabilities:
+      - feature:lease-model-proof-bounded-return
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/ReturnVoter/none/pass
+  - capabilities:
+      - feature:lease-model-proof-two-voter-split
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/TwoSplit/none/pass
+  - capabilities:
+      - feature:lease-model-proof-recovery-fence-and-roster-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/JointRecovery/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-slot-refinement
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/DecisionRefinement/wrong-key-apply/Persistence
+  - capabilities:
+      - feature:lease-model-mutation-adapter-admission
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/AdapterAdmission/serialize-probe/IndependentProgress
+          - lease-model::mutations/AdapterAdmission/write-held/Exclusion
+          - lease-model::mutations/AdapterAdmission/vote/FenceReplies
+          - lease-model::mutations/AdapterAdmission/covered-snapshot/FenceReplies
+  - capabilities:
+      - feature:lease-model-mutation-epoch-and-revocation-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/EpochAdmission/ignore-epoch/Guarantee
+          - lease-model::mutations/EpochAdmission/ignore-incarnation/Guarantee
+          - lease-model::mutations/EpochAdmission/ignore-generation/Guarantee
+          - lease-model::mutations/EpochAdmission/skip-revocations/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-joint-clock-bounds
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/JointTiming/unscaled/Guarantee
+          - lease-model::mutations/JointTiming/only-old/Guarantee
+          - lease-model::mutations/JointTiming/one-short/pass
+  - capabilities:
+      - feature:lease-model-mutation-reservation-kernel
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/KernelInduction/reserve-over-pin/Inv
+          - lease-model::mutations/KernelSafety/reserve-over-pin/Guarantee
+          - lease-model::mutations/KernelInduction/timed-pin/Inv
+          - lease-model::mutations/KernelSafety/timed-pin/Guarantee
+          - lease-model::mutations/KernelInduction/store-over-reserve/Inv
+          - lease-model::mutations/KernelSafety/store-over-reserve/Guarantee
+          - lease-model::mutations/KernelInduction/insufficient-blockers/Inv
+          - lease-model::mutations/KernelSafety/insufficient-blockers/Guarantee
+          - lease-model::mutations/KernelInduction/early-append/Inv
+          - lease-model::mutations/KernelSafety/early-append/Guarantee
+          - lease-model::mutations/KernelInduction/expire-support/Inv
+          - lease-model::mutations/KernelSafety/expire-support/Guarantee
+          - lease-model::mutations/KernelInduction/carry-starts/Inv
+          - lease-model::mutations/KernelSafety/carry-starts/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-scoped-membership
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/KernelInduction/unsealed/Inv
+          - lease-model::mutations/KernelSafety/unsealed/Guarantee
+          - lease-model::mutations/KernelInduction/no-seal/Inv
+          - lease-model::mutations/KernelSafety/no-seal/Guarantee
+          - lease-model::mutations/KernelInduction/old-only/Inv
+          - lease-model::mutations/KernelSafety/old-only/Guarantee
+          - lease-model::mutations/KernelInduction/untagged/Inv
+          - lease-model::mutations/KernelSafety/untagged/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-durable-target-pins
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/PinInduction/volatile-pin/Retention
+          - lease-model::mutations/PinInduction/forget-on-overwrite/Retention
+          - lease-model::mutations/PinInduction/reserve-over-pin/Inv
+          - lease-model::mutations/PinInduction/store-over-reserve/Inv
+          - lease-model::mutations/RebootedMinority/volatile-pin/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-recovery-cut
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/RecoveryWeakCut/ignore-cut/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-timed-surrender-and-recovery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/RecoveryProofSafety/repeat-surrender/Guarantee
+          - lease-model::mutations/RecoveryProofSafety/forget-surrender/Guarantee
+          - lease-model::mutations/RecoveryProofSafety/missing-reply/Guarantee
+          - lease-model::mutations/RecoveryProofSafety/skip-recovery-wait/Guarantee
+          - lease-model::mutations/RecoveryCrashSafety/missing-reply/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-single-recovery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/RecoverySingle/missing-reply/SingleRecovery
+          - lease-model::mutations/RecoverySingle/repeat-surrender/SingleRecovery
+          - lease-model::mutations/RecoverySingle/forget-surrender/SingleRecovery
+          - lease-model::mutations/RecoveryCrash/missing-reply/SingleRecovery
+  - capabilities:
+      - feature:lease-model-mutation-recovery-fence-and-roster-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/RecoveryProofSafety/joint-recovery/Guarantee
+          - lease-model::mutations/RecoveryProofSafety/false-list/Guarantee
+          - lease-model::mutations/FalseList/false-list/Guarantee
+          - lease-model::mutations/ExceptionTwo/false-list/NoDuplicatePhysical
+          - lease-model::mutations/JointRecovery/joint-recovery/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-promise-hold-timing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/PromiseTimingSafety/unscaled-promise/Guarantee
+          - lease-model::mutations/PromiseTimingSafety/one-short/pass
+  - capabilities:
+      - feature:lease-model-mutation-loss-timing-and-stop-tail
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/TimingWide4/short-wait/Guarantee
+          - lease-model::mutations/TimingWide4/no-latency/Guarantee
+          - lease-model::mutations/TimingReal4/short-wait/Guarantee
+          - lease-model::mutations/TimingReal4/no-latency/Guarantee
+          - lease-model::mutations/TimingWide4/no-step/Guarantee
+          - lease-model::mutations/TimingWide4/resume-expired/Guarantee
+          - lease-model::mutations/TimingWide4Induction/short-wait/Inv
+          - lease-model::mutations/TimingWide4Induction/no-latency/Inv
+          - lease-model::mutations/TimingWide4Induction/no-step/Inv
+          - lease-model::mutations/TimingWide4Induction/resume-expired/Inv
+          - lease-model::mutations/BoundWide/one-unit-short/SafeRelease
+          - lease-model::mutations/BoundRealistic/one-unit-short/SafeRelease
+  - capabilities:
+      - feature:lease-model-mutation-watchdog-and-wake
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/TimingWide4/late-watch/Guarantee
+          - lease-model::mutations/TimingWide4/unsafe-wake/Guarantee
+          - lease-model::mutations/TimingReal4/late-watch/Guarantee
+          - lease-model::mutations/TimingReal4/unsafe-wake/Guarantee
+          - lease-model::mutations/TimingWide4/sleep-stalls-watch/Guarantee
+          - lease-model::mutations/TimingWide4Induction/late-watch/Inv
+          - lease-model::mutations/TimingWide4Induction/unsafe-wake/Inv
+          - lease-model::mutations/TimingWide4Induction/sleep-stalls-watch/Inv
+  - capabilities:
+      - feature:lease-model-mutation-joint-wire-and-seal-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/JointBlocking/joint-old-only/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-target-pin-isolation
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/TargetPin/global-pin/pass/NoUnrelatedCarry
+  - capabilities:
+      - feature:lease-model-mutation-blocking-set-threshold
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/ThreeBlocking/single-promise/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-fresh-contact-and-drain
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/MajoritySilence/promise-with-majority/NoMajorityPromise/NoMajorityPromise
+          - lease-model::mutations/MajorityDrain/promise-with-majority/NoRefreshedStall/NoRefreshedStall
+  - capabilities:
+      - feature:lease-model-mutation-signing-freshness
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/StaleGrant/stale-sign/NoIsolatedGrant/NoIsolatedGrant
+  - capabilities:
+      - feature:lease-model-mutation-stale-sign-delivery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/StaleGrant/stale-sign/pass
+  - capabilities:
+      - feature:lease-model-mutation-own-term-signing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/InheritedGrant/sign-inherited/OwnTermGrant
+  - capabilities:
+      - feature:lease-model-mutation-loss-storage-and-inheritance
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/InheritedMinority/timed-pin/Guarantee
+          - lease-model::mutations/EarlyMajority/legacy-gates/Guarantee
+          - lease-model::mutations/LeaderStorage/leader-over-promise/Guarantee
+          - lease-model::mutations/FollowerStorage/follower-over-promise/Guarantee
+          - lease-model::mutations/MinorityCommit/commit-minority/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-ordinary-grant-cutoff-and-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/GrantRaceSafety/ignore-grant-cutoff/Guarantee
+          - lease-model::mutations/DelayedGrant/receipt-clock/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-term-fencing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/DeposedHeartbeat/stale-append/Guarantee
+  - capabilities:
+      - feature:lease-model-witness-reservation-kernel
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/KernelRun/none/NoPendingMembership/NoPendingMembership
+  - capabilities:
+      - feature:lease-model-witness-adapter-admission
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/AdapterAdmission/none/NoOtherProgress/NoOtherProgress
+  - capabilities:
+      - feature:lease-model-witness-epoch-and-revocation-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/EpochAdmission/none/NoPromoted/NoPromoted
+  - capabilities:
+      - feature:lease-model-witness-recovery-cut
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/RecoveryJointRun/none/NoJointStart/NoJointStart
+  - capabilities:
+      - feature:lease-model-witness-promise-hold-timing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/PromiseTimingRun/none/NoRelease/NoRelease
+  - capabilities:
+      - feature:lease-model-witness-loss-storage-and-inheritance
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/InheritedMinority/none/NoInherited/NoInherited
+  - capabilities:
+      - feature:lease-model-witness-ordinary-grant-cutoff-and-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/InheritedGrant/none/NoReplaced/NoReplaced
+  - capabilities:
+      - feature:lease-model-witness-fresh-signed-renewal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/GrantRace/none/NoRenewal/NoRenewal
+  - capabilities:
+      - feature:lease-model-witness-same-reading-signature
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/SameTickGrant/none/NoIsolatedGrant/NoIsolatedGrant
+          - lease-model::witnesses/SameTickGrant/none/NoRenewal/NoRenewal
+          - lease-model::witnesses/SameTickGrant/none/NoReplaced/NoReplaced
+  - capabilities:
+      - feature:lease-model-witness-term-fencing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/DeposedHeartbeat/none/NoDeposedAttempt/NoDeposedAttempt
+          - lease-model::witnesses/HigherTermOnly/none/NoTermRiseWithoutVote/NoTermRiseWithoutVote
+  - capabilities:
+      - feature:lease-model-witness-bounded-wire-projection
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/RaftProjectionPair/none/NoSecondLeader/NoSecondLeader
+          - lease-model::witnesses/RaftProjectionPairSix/none/NoFollowerLossStore/NoFollowerLossStore
+  - capabilities:
+      - feature:lease-model-witness-joint-wire-and-seal-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/JointAbort/none/NoJointAbort/NoJointAbort
+          - lease-model::witnesses/UnsealedFinal/none/NoUnsealedFinalAttempt/NoUnsealedFinalAttempt
+          - lease-model::witnesses/JointLeaderLoss/none/NoReplaced/NoReplaced
+  - capabilities:
+      - feature:lease-model-witness-abort-and-retry
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/RetryLaterIndex/none/NoRetryAfterAbort/NoRetryAfterAbort
+  - capabilities:
+      - feature:lease-model-witness-target-pin-isolation
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/TargetPin/none/NoUnrelatedCarry/NoUnrelatedCarry
+          - lease-model::witnesses/TargetPin/none/NoTargetStopped/NoTargetStopped
+  - capabilities:
+      - feature:lease-model-witness-fresh-contact-and-drain
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/MajorityDrain/none/NoReplaced/NoReplaced
+  - capabilities:
+      - feature:lease-model-witness-bounded-return
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/ReturnVoter/none/NoReturnedVoter/NoReturnedVoter
+  - capabilities:
+      - feature:lease-model-witness-recovery-snapshot-position
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/RecoveryCrash/none/NoRecoveredSnapshot/NoRecoveredSnapshot
+  - capabilities:
+      - feature:lease-model-witness-timed-surrender-and-recovery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/DelayedSurrender/none/NoRecoveredSnapshot/NoRecoveredSnapshot
+  - capabilities:
+      - feature:lease-model-witness-two-voter-split
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/TwoSplit/none/NoContinuedSplit/NoContinuedSplit
+  - capabilities:
+      - feature:lease-model-witness-watchdog-and-wake
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/TimingWide4/none/NoAwakeReplacement/NoAwakeReplacement
+
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.open
+      - mesh-linux-operation:LinuxAdapter.configure
+      - mesh-linux-operation:LinuxAdapter.uninstall
+      - mesh-linux-operation:LinuxAdapter.resume_uninstall
+      - mesh-linux-operation:LinuxConfig.ownership_marker
+      - mesh-linux-operation:LinuxConfig.owner_directory
+      - feature:linux-mesh-ownership
+      - feature:linux-mesh-fenced-restart
+      - feature:linux-mesh-refuses-unproven-adoption
+      - feature:linux-mesh-interrupted-creation-recovery
+    checks:
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::wireguard_ownership_distinguishes_existing_and_unmarked_links
+          - canaveral_mesh::linux::wire::tests::abandoned_link_requires_matching_intent_and_inert_native_state
+          - canaveral_mesh::linux::wire::tests::creation_intent_binds_boot_interface_and_nonce
+  - capabilities:
+      - feature:linux-mesh-private-key-buffer-scrub
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::device_key_buffer_is_exact_and_private_key_is_not_copied_out
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.install
+      - mesh-linux-operation:LinuxAdapter.capabilities
+      - mesh-linux-operation:LinuxAdapter.read_back
+      - mesh-linux-operation:LinuxAdapter.peer_stats
+      - mesh-linux-operation:LinuxAdapter.set_path
+      - mesh-linux-operation:LinuxAdapter.kernel_endpoints
+      - feature:linux-mesh-key-rotation-zero-overlap
+      - feature:linux-mesh-native-read-back
+    checks:
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+  - capabilities:
+      - feature:linux-mesh-reconnect-after-session-flush
+      - feature:linux-mesh-wire-grant-after-drift-recovery
+      - feature:linux-mesh-live-drift-fence-at-release
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
+          - linux-mesh-fixture::a rebuilt WireGuard peer initiates before reverse delivery is tested
+          - linux-mesh-fixture::the fixture grants the acknowledged revision after drift recovery
+          - linux-mesh-fixture::the drift probe uses a fresh capture only after the fence acknowledgement
+          - linux-mesh-fixture::failure footer identifies the assertion command status and stderr
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.set_gate
+      - mesh-linux-operation:LinuxClock.open
+      - mesh-linux-operation:LinuxClock.now
+      - mesh-linux-operation:LinuxClock.boot_id
+      - feature:linux-mesh-kernel-default-drop
+      - feature:linux-mesh-kernel-deadline-and-revision
+      - feature:linux-mesh-deny-outlives-daemon
+      - feature:linux-mesh-managed-queue-release-fence
+      - feature:linux-mesh-live-renewal
+      - feature:linux-mesh-egress-mutation-checks
+      - feature:linux-mesh-event-bounded-wire-captures
+      - feature:linux-mesh-pin-integrity
+      - feature:linux-mesh-downstream-qdisc-refusal
+      - feature:linux-mesh-restart-capture-before-start
+      - feature:linux-mesh-kernel-renewal-commit
+      - feature:linux-mesh-adapter-level-wire-mutations
+      - feature:linux-mesh-overlay-mtu
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_kernel_preflight
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::renews_only_across_continuous_admission
+          - canaveral_mesh::linux::wire::tests::downstream_accepts_only_one_owned_queue_free_uplink
+          - canaveral_mesh::linux::wire::tests::sets_and_reads_back_the_mesh_mtu
+          - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
+          - canaveral_mesh::linux::program::tests::paused_renewal_cannot_revive_a_queued_packet_of_an_expired_grant
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.bind_relay
+      - mesh-linux-operation:LinuxAdapter.receive_relay
+      - mesh-linux-operation:LinuxAdapter.send_relay
+      - mesh-linux-operation:LinuxAdapter.revoke_relay
+    checks:
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+  - capabilities:
+      - feature:linux-mesh-netlink-codec
+      - feature:linux-mesh-gate-rule-generation
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::encodes_exclusive_owned_link_and_validates_frames
+          - canaveral_mesh::linux::wire::tests::capped_ack_validates_request_header_and_exposes_extended_error
+          - canaveral_mesh::linux::wire::tests::peer_batches_replace_once_and_preserve_every_host_route
+          - canaveral_mesh::linux::wire::tests::decodes_wireguard_dump_and_rejects_wider_native_prefix
+          - canaveral_mesh::linux::program::tests::gate_program_checks_deadline_revision_epoch_generation_and_relay_permit
+          - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
+          - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
   - capabilities: ["sdk-method:getInstallation"]
     checks:
       - job: core/foundation-web
@@ -1105,3 +2865,36 @@ coverage:
     checks:
       - job: core/foundation-browser
         tests: *foundation-ui-variants
+
+unhosted:
+  - capability: vm-native-kvm-boot
+    reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
+  - capability: vm-native-firmware-tap-cgroup
+    reason: Requires native firmware, networking and delegated cgroup trials on approved hosts
+  - capability: linux-mesh-physical-suspend
+    reason: Architecture trial 3 needs real suspend and resume with packets queued before the deadline
+  - capability: linux-mesh-downstream-nic-buffering
+    reason: The namespace fixture measures the managed veth queue and cannot observe physical NIC buffering
+  - capability: linux-mesh-integrated-trials
+    reason: The authority lane and VM supervisor must run together on approved hosts for trials 5 and 9
+  - capability: mesh-native-packet-enforcement
+    reason: Native macOS WireGuard and full real-machine fencing trials are outside this package
+  - capability: mesh-physical-nat-and-durability
+    reason: Physical NAT, firewall and power-loss behavior need approved real machines
+  - capability: vm-apple-native-boot-and-guest-relay
+    reason: Requires an authorized physical Mac, an entitled helper, and pinned Linux boot inputs
+  - capability: vm-apple-native-fencing-sleep-and-failover
+    reason: Requires physical host sleep, Virtualization XPC lifetime measurements, and guest and disk progress evidence from the Apple trial
+
+uncovered:
+  # These packages remain gated in the lease acceptance table.
+  - capability: feature:lease-declare-loss
+    reason: Exact-entry matching-prefix induction and the composed grant cutoff are still open.
+  - capability: feature:lease-promises
+    reason: Repeated challenges and independently drifting clocks still need to compose with the wire protocol.
+  - capability: feature:lease-control-membership
+    reason: Seal production and new-only final activation are absent from the concrete wire proof.
+  - capability: feature:lease-failover-execution
+    reason: Controller authority does not yet compose with native physical stop, mesh, placement and storage fencing.
+  - capability: feature:lease-recovery-and-return
+    reason: Authenticated roster discovery, recovered-group voting and native return are still open.

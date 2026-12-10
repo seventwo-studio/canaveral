@@ -2,15 +2,15 @@ use crate::{
     cli::{Failure, Output},
     local,
     local_status::{self, Monitor},
-    private_file,
+    node_enrolment, private_file,
 };
 use canaveral_domain::ErrorCode;
-use canaveral_store::{OpenOptions, SqliteStore};
+use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
     initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
 };
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     env, fs,
     net::SocketAddr,
@@ -26,6 +26,12 @@ const CORE: &str = "canaveral-core";
 pub struct Settings {
     #[arg(long, env = "CANAVERAL_CORE_BIND")]
     pub bind: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_BIND")]
+    pub enrolment_bind: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_NODE_CERTIFICATE_SECONDS")]
+    pub node_certificate_seconds: Option<u64>,
+    #[arg(long, env = "CANAVERAL_CORE_NODE_RENEW_BEFORE_SECONDS")]
+    pub node_renew_before_seconds: Option<u64>,
     #[arg(long, env = "CANAVERAL_CORE_ORIGIN")]
     pub origin: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_TLS_CERT")]
@@ -58,6 +64,26 @@ pub struct Settings {
     pub watch_ping_seconds: Option<u64>,
     #[arg(long, env = "CANAVERAL_CORE_WATCH_MISSED_PONGS")]
     pub watch_missed_pongs: Option<u32>,
+    #[arg(long, env = "CANAVERAL_CORE_SNAPSHOT_TOTAL_BYTES")]
+    pub snapshot_total_bytes: Option<u64>,
+    #[arg(long, env = "CANAVERAL_CORE_SNAPSHOT_FRAME_BYTES")]
+    pub snapshot_frame_bytes: Option<u64>,
+}
+
+impl Settings {
+    fn snapshot_limits(&self, file: &Self) -> SnapshotLimits {
+        let defaults = SnapshotLimits::default();
+        SnapshotLimits {
+            total_bytes: self
+                .snapshot_total_bytes
+                .or(file.snapshot_total_bytes)
+                .unwrap_or(defaults.total_bytes),
+            frame_bytes: self
+                .snapshot_frame_bytes
+                .or(file.snapshot_frame_bytes)
+                .unwrap_or(defaults.frame_bytes),
+        }
+    }
 }
 
 #[derive(Args)]
@@ -144,6 +170,13 @@ pub fn session_path() -> Result<PathBuf, Failure> {
     Ok(paths(false)?.state.join("session.json"))
 }
 
+pub(crate) fn state_path(system: bool, path: Option<PathBuf>) -> Result<PathBuf, Failure> {
+    match path {
+        Some(path) => Ok(path),
+        None => Ok(paths(system)?.state),
+    }
+}
+
 impl Serve {
     pub async fn run(self, output: Output) -> Result<(), Failure> {
         let started = Instant::now();
@@ -151,8 +184,21 @@ impl Serve {
         let paths = paths(self.system)?;
         let file = read_settings(self.config, &paths.config)?;
         let flags = self.overrides;
+        let snapshot_limits = flags.snapshot_limits(&file);
         let control = flags.control.or(file.control).unwrap_or(true);
         let host = flags.host.or(file.host).unwrap_or(true);
+        let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
+        let _state_lock = node_enrolment::lock_state(&state)?;
+        let renewal = flags
+            .node_renew_before_seconds
+            .or(file.node_renew_before_seconds)
+            .unwrap_or(node_enrolment::RENEW_BEFORE_SECONDS);
+        if !(15..=86_400).contains(&renewal) {
+            return Err(local("invalid node certificate renewal interval"));
+        }
+        if let Some(member) = node_enrolment::MemberState::read(&state)? {
+            return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
+        }
         if !control && !host {
             return Err(local("enable at least one role"));
         }
@@ -204,17 +250,27 @@ impl Serve {
             None
         };
         let change_signal = listener.as_ref().map(BoundListener::change_signal);
-        let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
+        let enrolment_address = flags.enrolment_bind.or(file.enrolment_bind);
+        if enrolment_address.is_some() && !control {
+            return Err(local("the enrolment listener requires the control role"));
+        }
+        let certificate_seconds = flags
+            .node_certificate_seconds
+            .or(file.node_certificate_seconds)
+            .unwrap_or(node_enrolment::CERTIFICATE_SECONDS);
+        if !(60..=86_400).contains(&certificate_seconds) {
+            return Err(local("invalid node certificate lifetime"));
+        }
         let runtime = flags
             .runtime_dir
             .or(file.runtime_dir)
             .or(paths.runtime)
             .unwrap_or_else(|| state.join("runtime"));
-        private_file::private_dir(&state).map_err(|_| local("could not create state directory"))?;
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
-        let store = Arc::new(open_store(&state).await?);
+        let store = open_store(&state, snapshot_limits).await?;
+        let store = Arc::new(store);
         let result = async {
             let path = state.join("operator-setup.token");
             let bootstrap = initialise_durable(
@@ -240,6 +296,11 @@ impl Serve {
             )
             .await
             .map_err(Failure::Api)?;
+            let mut enrolment = node_enrolment::Listener::new(enrolment_address);
+            enrolment.bind().await;
+            let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
+            let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
+                certificate_seconds, change_signal.clone(), stop_receiver);
             if !self.system && bootstrap.setup_credential.is_some() {
                 match output {
                     Output::Json => {
@@ -251,7 +312,7 @@ impl Serve {
 
             let inventory = async {
                 if host {
-                    bootstrap.node.report(&*store, &state, change_signal).await;
+                    bootstrap.node.report(&*store, &state, change_signal.clone()).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -276,11 +337,17 @@ impl Serve {
                 }
                 Ok(())
             };
-            tokio::select! {
-                _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
-                result = control_plane => result,
-                _ = inventory => Err(local("host role stopped")),
-            }
+            let run = async {
+                let result = tokio::select! {
+                    _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
+                    result = control_plane => result,
+                    _ = inventory => Err(local("host role stopped")),
+                };
+                let _ = stop_enrolment.send(());
+                result
+            };
+            let (result, ()) = tokio::join!(run, transport);
+            result
         }
         .await;
 
@@ -335,29 +402,33 @@ pub fn inspect_local(
     local_status::inspect(&state, &runtime)
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct StoreIdentity {
-    installation_id: uuid::Uuid,
-    node_id: uuid::Uuid,
+async fn open_store(state: &Path, snapshot_limits: SnapshotLimits) -> Result<SqliteStore, Failure> {
+    let store = open_store_with_identity(state).await?;
+    store.set_snapshot_limits(snapshot_limits);
+    Ok(store)
 }
 
-async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
+async fn open_store_with_identity(state: &Path) -> Result<SqliteStore, Failure> {
     let path = local_status::store_path(state)?;
     let marker = state.join("identity.json");
     let startup_error = |error: canaveral_store::OpenError| Failure::Startup(error.to_string());
     match private_file::read(&marker) {
         Ok(contents) => {
-            let identity: StoreIdentity = serde_json::from_str(&contents)
+            let identity: StoreMarker = serde_json::from_str(&contents)
                 .map_err(|_| local("invalid store identity marker"))?;
-            return SqliteStore::open(
-                path,
-                OpenOptions {
-                    installation_id: Some(identity.installation_id),
-                    node_id: Some(identity.node_id),
-                },
-            )
-            .await
+            return match SqliteStore::open(&path, identity).await {
+                Err(OpenError::BootstrapPending) if identity.epoch == 1 => {
+                    SqliteStore::create(
+                        &path,
+                        OpenOptions {
+                            installation_id: Some(identity.installation_id),
+                            node_id: Some(identity.node_id),
+                        },
+                    )
+                    .await
+                }
+                result => result,
+            }
             .map_err(startup_error);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -367,7 +438,12 @@ async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
     // Without a marker, an existing database can mean the previous process
     // stopped after create but before publishing its identity.
     let store = match fs::symlink_metadata(&path) {
-        Ok(_) => SqliteStore::open(&path, OpenOptions::default()).await,
+        Ok(_) => match SqliteStore::open(&path, OpenOptions::default()).await {
+            Err(OpenError::BootstrapPending) => {
+                SqliteStore::create(&path, OpenOptions::default()).await
+            }
+            result => result,
+        },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let directory = path.parent().expect("store directory");
             private_file::private_dir(directory)
@@ -377,12 +453,7 @@ async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
         Err(_) => return Err(local("could not inspect the store database path")),
     }
     .map_err(startup_error)?;
-    let id = store.identity();
-    let identity = StoreIdentity {
-        installation_id: id.installation_id,
-        node_id: id.node_id,
-    };
-    let bytes = serde_json::to_vec(&identity).expect("serializable store identity");
+    let bytes = serde_json::to_vec(&store.marker()).expect("serializable store identity");
     if private_file::write_durable(&marker, &bytes, false).is_err() {
         let _ = store.shutdown().await;
         return Err(local("could not persist the store identity marker"));
@@ -410,5 +481,48 @@ impl Signals {
             _ = self.interrupt.recv() => {}
             _ = self.terminate.recv() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn daemon_reapplies_snapshot_limits_on_startup() {
+        let state = tempfile::tempdir().unwrap();
+        let file: Settings =
+            serde_json::from_str(r#"{"snapshot_total_bytes":8192,"snapshot_frame_bytes":2048}"#)
+                .unwrap();
+        let store = open_store(state.path(), Settings::default().snapshot_limits(&file))
+            .await
+            .unwrap();
+        let marker = store.marker();
+        assert_eq!(
+            store.snapshot_limits(),
+            SnapshotLimits {
+                total_bytes: 8192,
+                frame_bytes: 2048,
+            }
+        );
+        store.shutdown().await.unwrap();
+
+        let overrides = Settings {
+            snapshot_total_bytes: Some(4096),
+            snapshot_frame_bytes: Some(1024),
+            ..Settings::default()
+        };
+        let store = open_store(state.path(), overrides.snapshot_limits(&file))
+            .await
+            .unwrap();
+        assert_eq!(store.marker(), marker);
+        assert_eq!(
+            store.snapshot_limits(),
+            SnapshotLimits {
+                total_bytes: 4096,
+                frame_bytes: 1024,
+            }
+        );
+        store.shutdown().await.unwrap();
     }
 }
