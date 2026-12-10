@@ -51,18 +51,18 @@ AdapterAdmission inv:Exclusion inv:FenceReplies inv:IndependentProgress spec:Spe
 BoundRealistic inv:SafeRelease spec:Spec
 BoundWide inv:SafeRelease spec:Spec
 DecisionRefinement inv:Guarantee inv:Inv prop:Persistence prop:Simulation spec:Spec
-DelayedGrant inv:Guarantee spec:Spec
+DelayedGrant inv:Guarantee inv:OwnTermGrant spec:Spec
 DelayedSurrender inv:Guarantee inv:SingleRecovery spec:Spec
-DeposedHeartbeat inv:Guarantee spec:Spec
+DeposedHeartbeat inv:Guarantee inv:OwnTermGrant spec:Spec
 EarlyMajority inv:Guarantee spec:Spec
 EpochAdmission inv:Guarantee spec:Spec
 ExceptionTwo inv:NoDuplicatePhysical spec:Spec
 FalseList inv:Guarantee spec:Spec
 FollowerStorage inv:Guarantee spec:Spec
-GrantRace inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant spec:Spec
+GrantRace inv:Agreement inv:Guarantee inv:LocalPins inv:OwnTermGrant inv:ProjectionInvariant spec:Spec
 GrantRaceSafety inv:Guarantee spec:Spec
 HigherTermOnly inv:Guarantee spec:Spec
-InheritedGrant inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant spec:Spec
+InheritedGrant inv:Agreement inv:Guarantee inv:LocalPins inv:OwnTermGrant inv:ProjectionInvariant spec:Spec
 InheritedMinority inv:Guarantee spec:Spec
 JointAbort inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
 JointBlocking inv:Guarantee spec:Spec
@@ -110,7 +110,8 @@ RecoverySingleFence inv:Guarantee inv:NoCutCandidate inv:SingleRecovery spec:Bas
 RecoveryWeakCut inv:Guarantee inv:SingleRecovery spec:Run
 RetryLaterIndex inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
 ReturnVoter inv:Guarantee inv:SingleRecovery spec:Spec
-StaleGrant inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant spec:Spec
+SameTickGrant inv:Agreement inv:Guarantee inv:LocalPins inv:OwnTermGrant inv:ProjectionInvariant spec:Spec
+StaleGrant inv:Agreement inv:Guarantee inv:LocalPins inv:OwnTermGrant inv:ProjectionInvariant spec:Spec
 StoreRefinement inv:Inv prop:Simulation spec:Spec
 TargetPin inv:Guarantee spec:Spec
 ThreeBlocking inv:Guarantee spec:Spec
@@ -277,15 +278,20 @@ proofs() {
 
 regressions() {
     for name in RaftProjection GrantRace InheritedGrant RebootedMinority LeaderStorage FollowerStorage \
-        MinorityCommit DeposedHeartbeat DelayedGrant; do
+        MinorityCommit DeposedHeartbeat DelayedGrant SameTickGrant; do
         check "$name" RaftLease none pass
     done
     check InheritedMinority RaftLease none NoInherited NoInherited
     check InheritedGrant RaftLease none NoReplaced NoReplaced
+    check InheritedGrant RaftLease sign-inherited OwnTermGrant
     check DeposedHeartbeat RaftLease none NoDeposedAttempt NoDeposedAttempt
     check GrantRace RaftLease none NoRenewal NoRenewal
     check StaleGrant RaftLease none pass NoIsolatedGrant
     check StaleGrant RaftLease stale-sign NoIsolatedGrant NoIsolatedGrant
+    check StaleGrant RaftLease stale-sign pass
+    check SameTickGrant RaftLease none NoIsolatedGrant NoIsolatedGrant
+    check SameTickGrant RaftLease none NoRenewal NoRenewal
+    check SameTickGrant RaftLease none NoReplaced NoReplaced
     check RaftSmallFree RaftLease none pass
     check HigherTermOnly RaftLease none NoTermRiseWithoutVote NoTermRiseWithoutVote
     check RaftProjectionPair RaftLease none NoSecondLeader NoSecondLeader

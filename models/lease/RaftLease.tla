@@ -188,28 +188,39 @@ CommitPrefix(c,i) ==
     /\ nodes' = [nodes EXCEPT ![c].commit = i]
     /\ UNCHANGED <<host,net,cut,now,owner,running,storedLoss>>
 
-(* Signing freshness: the leader signs an applied grant only while a
-   majority has acknowledged a round it sent at its current clock reading,
-   so after the heartbeat arrived and after any earlier loss of contact.
-   Without that contact the entry still applies and records its cutoff,
-   but no grant is sent; the host must retry with a new heartbeat. *)
+(* Signing freshness, defined at the granularity of the leader's clock
+   reading: the leader signs an applied grant only while a majority,
+   counting itself, has acknowledged a round it sent at its current clock
+   reading. That round was sent after the heartbeat arrived, and
+   acknowledgements of rounds sent at an earlier reading never count.
+   The leader observes no link state, so a cut made after the
+   acknowledgements within the same reading is not distinguished
+   (SameTickGrant witnesses this). Without that contact the entry still
+   applies and records its cutoff, but no grant is sent; the host must
+   retry with a new heartbeat. *)
 FreshMajority(c) ==
     LET x == nodes[c] IN
     Mutation = "stale-sign" \/ Quorum(x.recent[x.clock] \cup {c},JointIn(x.log))
+
+(* Own-term signing: a leader signs only a grant entry carrying its
+   current term, which in Raft only that leader appended, after it heard
+   the heartbeat. An inherited grant still applies with the committed
+   prefix and records its cutoff, but it is never signed. *)
+OwnTerm(c,entry) == Mutation = "sign-inherited" \/ entry.term = nodes[c].term
 
 Apply(c) ==
     LET x == nodes[c] i == x.applied + 1 IN
     /\ Allow("apply",c,0) /\ x.up /\ i <= x.commit
     /\ LET entry == x.log[i]
-           grant == [Packet EXCEPT !.kind = "grant", !.from = c,
-                                   !.to = entry.target, !.stamp = entry.stamp]
+           grant == [Packet EXCEPT !.kind = "grant", !.from = c, !.term = x.term,
+                                   !.index = i, !.to = entry.target, !.stamp = entry.stamp]
            placement == [Packet EXCEPT !.kind = "placement", !.from = c,
                                        !.to = entry.target, !.index = i]
        IN /\ nodes' = [nodes EXCEPT ![c].applied = i, ![c].pin = ApplyPins(@,i),
                ![c].grantCutoff = IF entry.kind = "grant" THEN x.clock ELSE @,
                ![c].assignment = IF entry.kind = "loss" THEN entry.target ELSE @]
           /\ owner' = IF entry.kind = "loss" THEN entry.target ELSE owner
-          /\ net' = CASE x.leader /\ entry.kind = "grant" /\ FreshMajority(c) -> net \cup {grant}
+          /\ net' = CASE x.leader /\ entry.kind = "grant" /\ OwnTerm(c,entry) /\ FreshMajority(c) -> net \cup {grant}
                       [] entry.kind = "loss" -> net \cup {placement}
                       [] OTHER -> net
     /\ UNCHANGED <<host,cut,now,running,storedLoss>>
@@ -427,13 +438,22 @@ NoDeposedAttempt ==
     ~(nodes[1].leader /\ nodes[1].term < nodes[2].term /\ Authorised # {} /\
       \E m \in net: m.kind = "append" /\ m.from = 1 /\ m.to = 3)
 (* Scheduled check of FreshMajority: on StaleGrant the leader loses both
-   directions to the other voter before it applies, so it must not emit a
-   grant. Removing the guard (stale-sign) emits one. A cut made after
-   signing can still isolate a grant already in flight. *)
+   directions to the other voter and its clock advances before it applies,
+   so it must not emit a grant. Removing the guard (stale-sign) emits one.
+   On SameTickGrant the cut falls within the clock reading of the
+   acknowledgements, so the guard passes and this witness is violated.
+   A cut made after signing can likewise isolate a grant in flight. *)
 NoIsolatedGrant ==
     ~\E m \in net:
         /\ m.kind = "grant"
         /\ \A v \in Voters \ {m.from}: <<m.from,v>> \in cut /\ <<v,m.from>> \in cut
+(* Every grant in flight was signed in the term of the entry it signs.
+   Committed entries are never overwritten, so the signer's log still
+   holds that entry. *)
+OwnTermGrant ==
+    \A m \in net: m.kind = "grant" =>
+        /\ m.index \in DOMAIN nodes[m.from].log
+        /\ nodes[m.from].log[m.index].term = m.term
 (* Witness: a grant signed with fresh contact still extends the host. *)
 NoRenewal == host[OldHost].validUntil <= Lease
 NoInherited ==

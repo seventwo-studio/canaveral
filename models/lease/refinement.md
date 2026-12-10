@@ -16,7 +16,7 @@ tests. The tables describe obligations for a later implementation.
 | `SendAppend` | Local predecessor index and term, suffix and commit index. | Send the payload from the local log. An acknowledgement must correspond to this exact prefix in the current term. |
 | `StoreAppend` | Sender term, matching local predecessor, local commit prefix, newly written loss entries and local reservations. | Persist term, the matching log splice and any new pins before the success response. Enforce the reservation gate on the actual durable write, including bulk replication. An overwritten but unresolved index retains its pin. |
 | `HearAppend`, `CommitPrefix` | Authenticated term/prefix match evidence already received and local voter configuration. | Advance the commit index through a current-term index with a quorum under Raft. Acks have one identity per voter. Commit advances over earlier entries without lease checks. |
-| `Apply` | Next local committed entry. | Apply effects and resolve that slot's pin before advancing application. Persist the grant/owner state and the safe grant cutoff before acknowledging or opening another lease-sensitive slot. Recover the cutoff conservatively if the local monotonic origin changes. Keep the grant's original host timestamp in the reply. |
+| `Apply` | Next local committed entry. For a grant reply, the leader's current term and the acknowledgements it has received. | Apply effects and resolve that slot's pin before advancing application. Persist the grant/owner state and the safe grant cutoff before acknowledging or opening another lease-sensitive slot. Recover the cutoff conservatively if the local monotonic origin changes. Keep the grant's original host timestamp in the reply. Reply only for an entry in the leader's own term and only with fresh majority contact; an inherited grant records its cutoff and gets no reply. |
 | `Campaign`, `Ballot` | Local term, durable vote and log freshness, candidate term and last-log evidence. | Persist term and one vote per term before responding; keep term and log across restart. |
 | `HearBallot`, `Install` | Authenticated term-bound election replies for the active campaign. | Install from the local quorum certificate and take a new local wait anchor. Clear volatile leadership evidence on restart. The stored entries and pins survive. |
 | `Challenge`, `Promise` | Host send stamp and running-authority status. Voter's current membership authority, local reservation clock and unresolved pins. | Bind signed promises to their originating challenge, incarnation, epoch and list. Persist the reservation, including its physical stop tail, before reply. Use the same durable exclusion as the AppendEntries store path. |
@@ -161,7 +161,12 @@ recovery. The supervisor rejects every non-ordinary authority envelope.
    inherited uncommitted record confers no signing authority. After
    election, commit and apply the new term's leadership entry and an
    exact renewal in that term before replying to a retried request.
-   Never re-sign the inherited entry. An earlier grant already installed
+   Never re-sign the inherited entry. The wire model checks this on the
+   `InheritedGrant` schedule: the successor applies the inherited grant
+   and sends nothing, and the `sign-inherited` mutation sends it and
+   violates `OwnTermGrant`. `OrdinaryRenewal` checks the same rule
+   exhaustively within its bounds (`sign-inherited` fails `Certified`).
+   An earlier grant already installed
    on the host retains its deadline until expiry or a locally applied
    fence. After controller restart, refuse until durable epoch, roster,
    restriction state, term, and applied authority have been recovered
@@ -198,21 +203,40 @@ recovery. The supervisor rejects every non-ordinary authority envelope.
    started after the renewal's heartbeat arrived and within the
    freshness bound of signing, measured on the leader's local elapsed
    clock. Acknowledgements for the round that stored the renewal count
-   only while they are that fresh; contact recorded before a later loss
-   of contact never counts. The concrete bound belongs to the timing
+   only while they are that fresh. Once the leader observes a loss of
+   contact with a voter, such as a transport error or a timed-out
+   round, that voter's earlier acknowledgements no longer count. A cut
+   the leader has not observed cannot be told apart from contact, so
+   the freshness bound, not observation, limits how long an isolated
+   leader can still sign; the host deadline still runs from the
+   heartbeat's send time. The concrete bound belongs to the timing
    decision D30. Without fresh contact, keep the applied entry and its
    cut-off, send no reply, and let the host retry with a new heartbeat.
    This condition is necessary, not sufficient: item 3 still applies,
-   and a quorum-contact time alone confers no signing authority. The
-   wire model guards its grant this way (`FreshMajority`) but checks it
-   only on the `StaleGrant` schedule. `OrdinaryRenewal` does not model
-   it, so the tests below carry this obligation for package (c).
+   and a quorum-contact time alone confers no signing authority.
+
+   **What the model checks.** The wire model's `FreshMajority` guard is
+   defined at the granularity of the leader's clock reading: a majority
+   must have acknowledged a round sent at the reading at which the
+   leader signs. It is checked on two schedules. On `StaleGrant` the
+   leader loses both directions to the other voter and its clock
+   advances before it applies, and it sends no grant
+   (`NoIsolatedGrant`); `stale-sign` removes the guard and sends one.
+   On `SameTickGrant` the cut falls within the reading of the
+   acknowledgements; the guard cannot see it, the isolated leader signs
+   (witness `NoIsolatedGrant`), the host uses the grant (witness
+   `NoRenewal`), and `Guarantee` still holds through the replacement.
+   The model does not check the freshness bound, the observed-loss
+   rule, any schedule beyond these two, or the guard inside
+   `OrdinaryRenewal`, so the tests below carry those obligations for
+   package (c).
 
 ### Required implementation tests
 
 | Scenario | Required observation |
 | --- | --- |
-| Stale contact at signing | Commit a renewal with a majority, then cut the leader off in both directions before it signs, separately for each direction and with a delayed acknowledgement that arrives after the freshness bound. No signature is sent and the host stops at its existing deadline. Restore contact and show that a new heartbeat is signed. Remove the freshness check and the test fails. |
+| Stale contact at signing | Commit a renewal with a majority, then cut the leader off in both directions before it signs, separately for each direction and with a delayed acknowledgement that arrives after the freshness bound. Hold signing until the bound has passed, and separately until the transport reports the loss. No signature is sent and the host stops at its existing deadline. Restore contact and show that a new heartbeat is signed. Remove the freshness check, and separately the observed-loss rule, and the test fails. |
+| Unobserved cut inside the freshness bound | Cut the leader off after the acknowledgements and let it sign within the bound before any loss is observed. The host may use that grant, and a successor's replacement still waits until the host has stopped at the deadline from the heartbeat's send time. |
 | Deposed leader | A host reaching only the old leader sends a heartbeat after the election and gets no signature for it. It stops at the deadline from the last valid send stamp. |
 | Delayed, duplicated, and reordered grants | The deadline is the maximum of valid send stamps plus `D`. Reject a reply that reaches the host at or after its own stamp plus `D`. A deadline based on receipt time fails the test. |
 | Controller crashes between commit and reply | The new leader grants in its own term for the retried ID and original send stamp. It never signs the old entry again. |

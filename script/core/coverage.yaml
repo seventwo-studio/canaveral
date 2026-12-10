@@ -1491,6 +1491,12 @@ coverage:
         tests:
           - lease-model::full/StaleGrant/none/pass/NoIsolatedGrant
   - capabilities:
+      - feature:lease-model-proof-isolated-grant-delivery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/SameTickGrant/none/pass
+  - capabilities:
       - feature:lease-model-proof-loss-storage-and-inheritance
     checks:
       - job: core/lease-protocol-model
@@ -1730,6 +1736,18 @@ coverage:
         tests:
           - lease-model::mutations/StaleGrant/stale-sign/NoIsolatedGrant/NoIsolatedGrant
   - capabilities:
+      - feature:lease-model-mutation-stale-sign-delivery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/StaleGrant/stale-sign/pass
+  - capabilities:
+      - feature:lease-model-mutation-own-term-signing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/InheritedGrant/sign-inherited/OwnTermGrant
+  - capabilities:
       - feature:lease-model-mutation-loss-storage-and-inheritance
     checks:
       - job: core/lease-protocol-model
@@ -1800,6 +1818,14 @@ coverage:
       - job: core/lease-protocol-model
         tests:
           - lease-model::witnesses/GrantRace/none/NoRenewal/NoRenewal
+  - capabilities:
+      - feature:lease-model-witness-same-reading-signature
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/SameTickGrant/none/NoIsolatedGrant/NoIsolatedGrant
+          - lease-model::witnesses/SameTickGrant/none/NoRenewal/NoRenewal
+          - lease-model::witnesses/SameTickGrant/none/NoReplaced/NoReplaced
   - capabilities:
       - feature:lease-model-witness-term-fencing
     checks:

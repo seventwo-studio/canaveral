@@ -306,19 +306,29 @@ cases, each of which a review raised:
 [lease model](../models/lease/README.md) checks the following under its stated
 finite bounds. D30 and D31 remain the timing and cut-off decisions.
 
-- **Only a leader with a current majority renews.** A control node that
-  loses its majority stops renewing leases: it signs a grant only with
-  contact to a majority confirmed after the renewal's heartbeat arrived.
-  Checked: a grant needs a renewal entry that the leader appended in its
-  own term after it received the heartbeat, that a majority stored, and
-  that the leader committed and applied. The model also guards the grant
-  on fresh majority contact; on a schedule where the leader loses contact
-  after the acknowledgements, it sends no grant, and removing the guard
-  sends one. **Not checked:** that guard beyond that schedule, or in the
-  ordinary-renewal model, which takes commit and apply as inputs. The
-  signing contract makes it an implementation requirement with tests.
-  The checked guarantee does not rest on it, since deadlines run from
-  the heartbeat's send time.
+- **Only a leader with a current majority renews.** Design requirement:
+  a control node that loses its majority stops renewing leases. It signs
+  a grant only for a renewal entry it appended in its own term, that a
+  majority stored and that it committed and applied, and only with
+  contact to a majority confirmed after the renewal's heartbeat arrived
+  and within a freshness bound. Checked on bounded schedules: the leader
+  never signs an inherited grant entry (signing one breaks the check),
+  and it signs only when a majority acknowledged a round sent at its
+  current clock reading, so a leader whose contact predates that reading
+  sends no grant and removing the guard sends one. The model sends a
+  grant only on applying a committed entry whose stamp is a heartbeat
+  the leader received; that ordering is part of the model's structure,
+  not a separate mutation check. The ordinary-renewal model checks the
+  own-term rule exhaustively within its bounds, with commit and apply as
+  inputs. **Not checked:** freshness finer than one clock reading (a cut
+  within that reading is not distinguished, and a witness shows the
+  isolated leader signing), the freshness bound itself, discarding
+  acknowledgements after an observed loss of contact, and freshness in
+  the ordinary-renewal model. The signing contract makes these
+  implementation requirements with tests. On the checked schedules the
+  guarantee does not rest on freshness, including when the isolated
+  grant is delivered, since deadlines run from the heartbeat's send
+  time.
 - **Armed only where it matters.** Self-stop applies only to
   failover-protected workloads in an installation with at least one other
   node. A single machine never stops its workloads because its daemon restarted.
@@ -326,7 +336,7 @@ finite bounds. D30 and D31 remain the timing and cut-off decisions.
   A renewal binds a heartbeat the leader has already received. The host
   uses the original send time and rejects authority for a previous
   incarnation or epoch. An inherited entry applies with the committed log
-  prefix.
+  prefix; an inherited grant records its cut-off but is never signed.
 - **No majority, no stopping (D31).** A voter without fresh proof of
   majority contact can promise to a host. Half the voters in one list
   must answer the same challenge for that host to continue an already
