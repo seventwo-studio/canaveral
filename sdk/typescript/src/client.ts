@@ -123,9 +123,17 @@ export class CanaveralClient {
   getInstallation = this.bind("getInstallation");
   getInstallationDiagnostics = this.bind("getInstallationDiagnostics");
   editInstallation = this.bind("editInstallation");
+  getNodeDefaults = this.bind("getNodeDefaults");
+  setNodeDefaults = this.bind("setNodeDefaults");
+  explainPlacement = this.bind("explainPlacement");
   listNodes = this.bind("listNodes");
   getNode = this.bind("getNode");
   editNode = this.bind("editNode");
+  removeNode = this.bind("removeNode");
+  rotateNodeIdentity = this.bind("rotateNodeIdentity");
+  listJoinTokens = this.bind("listJoinTokens");
+  createJoinToken = this.bind("createJoinToken", "joinTokenId");
+  revokeJoinToken = this.bind("revokeJoinToken");
   listOrganisations = this.bind("listOrganisations");
   getOrganisation = this.bind("getOrganisation");
   createOrganisation = this.bind("createOrganisation", "organisationId", "firstOwnerId");
@@ -192,6 +200,7 @@ export class CanaveralClient {
         return value;
       }));
       for (const field of query) {
+        // Array parameters use OpenAPI's form style without explode: one comma-separated value.
         if (input[field] != null) url.searchParams.set(field, String(input[field]));
       }
       const body = input.body as Record<string, unknown> | undefined;

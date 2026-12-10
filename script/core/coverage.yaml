@@ -2379,6 +2379,70 @@ coverage:
         tests: ["sdk-unit::contract methods editNode"]
       - job: core/foundation-browser
         tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getNodeDefaults"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getNodeDefaults"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getNodeDefaults"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:setNodeDefaults"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods setNodeDefaults"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods setNodeDefaults"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:explainPlacement"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods explainPlacement"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods explainPlacement"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:removeNode"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods removeNode"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods removeNode"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:rotateNodeIdentity"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods rotateNodeIdentity"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods rotateNodeIdentity"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listJoinTokens"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listJoinTokens"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listJoinTokens"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createJoinToken"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createJoinToken"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createJoinToken"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:revokeJoinToken"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods revokeJoinToken"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods revokeJoinToken"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
   - capabilities: ["sdk-method:listOrganisations"]
     checks:
       - job: core/foundation-web
@@ -2655,6 +2719,12 @@ coverage:
     checks:
       - job: core/foundation-web
         commands: ["npm --prefix sdk/typescript run check:generated","npm --prefix sdk/typescript run docs:api"]
+  - capabilities: ["feature:sdk.form-query-encoding","feature:sdk.field-problems","feature:sdk.join-credentials"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::encodes placement arrays and booleans in OpenAPI form style","sdk-unit::exposes the field pointer of an invalid node budget","sdk-unit::generates join tokens in the documented format"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::encodes placement arrays and booleans in OpenAPI form style","sdk-unit::exposes the field pointer of an invalid node budget","sdk-unit::generates join tokens in the documented format"]
   - capabilities: ["feature:sdk.pagination","feature:sdk.credentials","feature:sdk.uncertain-mutations"]
     checks:
       - job: core/foundation-web

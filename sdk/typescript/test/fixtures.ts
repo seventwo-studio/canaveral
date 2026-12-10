@@ -9,11 +9,30 @@ export const diagnostics = {
   nodeId: id(2), daemonVersion: "1.0.0-test", uptimeSeconds: 42, roles: ["control", "host"],
   store: { schemaVersion: 1, sizeBytes: 4096, lastApplied: null },
 } satisfies Schemas["InstallationDiagnostics"];
-export const node = { ...meta(2), name: "Local node", inventory: {
+const amounts = (cpuMillicores: number) => ({ cpuMillicores, memoryBytes: 1024 ** 3, diskBytes: 1024 ** 3, gpuMemoryBytes: 0 });
+export const roles = { control: true, host: ["vm", "container"] } satisfies Schemas["NodeRoles"];
+export const budgets = {
+  permanent: amounts(4000), ephemeral: amounts(2000), headroom: amounts(1000), failoverReserve: null,
+} satisfies Schemas["NodeBudgets"];
+export const identity = { meshPublicKey: "bWVzaCBwdWJsaWMga2V5", endpoints: ["192.0.2.10:51820"] } satisfies Schemas["NodeIdentityPatch"];
+export const node = { ...meta(2), name: "Local node", cluster: {
+  state: "active", incarnation: 1, roles, budgets,
+  identity: { ...identity, certificateFingerprint: null, revision: 1 },
+  controlCa: null, joinedAt: now, updatedAt: now, ledgerRevision: 1, overCommitted: false,
+  placement: { fenced: false, draining: false }, tenancy: { kind: "shared" }, reservationLimit: 1024,
+}, inventory: {
   platform: "linux", architecture: "aarch64", logicalCpus: 8, memoryBytes: 1024 ** 3,
   reportedAt: now, osName: "Linux", osVersion: "1", disk: { totalBytes: 1024 ** 3, availableBytes: 512 ** 3 },
   virtualisation: { kvm: true, nested: false }, health: { healthy: true, reportedAt: now },
 } } satisfies Schemas["Node"];
+export const nodeDefaults = { roles, budgets, version: 1 } satisfies Schemas["NodeDefaults"];
+export const joinToken = {
+  ...meta(11), name: "Rack two", roles, state: "available", usedBy: null, expiresAt: now + 900,
+} satisfies Schemas["JoinToken"];
+const placed = { node: { nodeId: id(2), incarnation: 1 }, decision: {
+  kind: "place", node: { nodeId: id(2), incarnation: 1 }, expectedRevision: 1, resources: amounts(500), borrowed: amounts(0),
+} } satisfies Schemas["PlacementExplanation"]["nodes"][number];
+export const placement = { decision: placed.decision, nodes: [placed] } satisfies Schemas["PlacementExplanation"];
 export const organisation = {
   id: id(3), createdAt: now, name: "Atlas", state: "active", memberCount: 1, projectCount: 1, ownerSetup: "complete",
 } satisfies Schemas["Organisation"];

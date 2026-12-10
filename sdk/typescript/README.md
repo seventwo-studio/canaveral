@@ -57,6 +57,18 @@ while it is pending. Pass the organisation ID, a fresh setup token and an expiry
 The SDK generates the audit record ID unless you supply one. If the owner
 already accepted, the call returns `first_owner_setup_complete`.
 
+## Nodes and join tokens
+
+Operators edit a node's name, roles, budgets and tenancy with `editNode`.
+An invalid budget returns 422 with a JSON Pointer in `error.problem.field`.
+`getNodeDefaults` and `setNodeDefaults` hold the roles and budgets a joining
+node starts with. Call `createJoinToken` with `generateCredential("join")`
+and a `ttlSeconds` between 60 and 86400. The generated type requires it
+because the contract gives it a default. The SDK generates the token ID unless
+you supply one, and the token is never returned. `explainPlacement` previews a placement without reserving anything.
+Pass `excludedNodes` as an array; the SDK sends it as one comma-separated
+query value.
+
 ## Grant candidates
 
 Call `listGrantCandidates({ organisationId, projectId, cursor })` to list

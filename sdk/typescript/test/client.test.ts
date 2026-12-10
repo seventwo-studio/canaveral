@@ -3,7 +3,7 @@ import { CanaveralClient, collectPages, generateCredential, paginate, setupAccou
 import type { Operation } from "../src/index.js";
 import { operationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
-import { account, audit, candidate, diagnostics, grant, id, installation, issue, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
+import { account, audit, budgets, candidate, diagnostics, grant, id, identity, installation, issue, joinToken, key, listedOrganisation, me, node, nodeDefaults, now, organisation, orgMember, page, placement, project, roles, scope, session } from "./fixtures.js";
 
 const baseUrl = "http://127.0.0.1/api/v1";
 const org = { organisationId: organisation.id };
@@ -22,9 +22,22 @@ const cases = {
   getInstallation: [c => c.getInstallation(), ok(installation)],
   getInstallationDiagnostics: [c => c.getInstallationDiagnostics(), ok(diagnostics)],
   editInstallation: [c => c.editInstallation({ ...version, ...name }), ok(installation)],
+  getNodeDefaults: [c => c.getNodeDefaults(), { ...ok(nodeDefaults), headers: { ETag: '"1"' } }],
+  setNodeDefaults: [c => c.setNodeDefaults({ ...version, body: { roles, budgets } }), ok(nodeDefaults)],
+  explainPlacement: [c => c.explainPlacement({
+    architecture: "aarch64", role: "vm", bucket: "permanent", cpuMillicores: 500, memoryBytes: 1024 ** 3,
+    diskBytes: 1024 ** 3, gpuMemoryBytes: 0, preemptible: true, excludedNodes: [id(98), id(99)],
+  }), ok(placement)],
   listNodes: [c => c.listNodes({ limit: 5, cursor: "previous" }), ok(page([node]))],
   getNode: [c => c.getNode({ nodeId: node.id }), ok(node)],
-  editNode: [c => c.editNode({ nodeId: node.id, ...version, ...name }), ok(node)],
+  editNode: [c => c.editNode({ nodeId: node.id, ...version, body: { name: "Example", roles, budgets } }), ok(node)],
+  removeNode: [c => c.removeNode({ nodeId: node.id, ...version, force: true }), empty],
+  rotateNodeIdentity: [c => c.rotateNodeIdentity({ nodeId: node.id, ...version, body: identity }), ok(node)],
+  listJoinTokens: [c => c.listJoinTokens({ limit: 5 }), ok({ items: [joinToken], nextCursor: null, watchCursor: null })],
+  createJoinToken: [c => c.createJoinToken({ body: {
+    token: generateCredential("join"), ttlSeconds: 900, name: joinToken.name, roles,
+  } }), created(joinToken)],
+  revokeJoinToken: [c => c.revokeJoinToken({ joinTokenId: joinToken.id, ...version }), empty],
   listOrganisations: [c => c.listOrganisations(), ok(page([listedOrganisation]))],
   getOrganisation: [c => c.getOrganisation(org), { ...ok(organisation), headers: { ETag: '"17"' } }],
   createOrganisation: [c => c.createOrganisation({ ...name }), created(organisation)],
@@ -131,6 +144,32 @@ it("honors caller-supplied IDs, preconditions, and typed conflicts", async () =>
     .rejects.toMatchObject({ code: "version_conflict", status: 412 });
   fixture.assertValid();
   expect(fixture.calls).toHaveLength(1);
+});
+
+it("encodes placement arrays and booleans in OpenAPI form style", async () => {
+  const fixture = validatedFetch(call => {
+    expect(call.url.searchParams.get("excludedNodes")).toBe(`${id(98)},${id(99)}`);
+    expect(call.url.searchParams.get("preemptible")).toBe("true");
+    expect(call.url.searchParams.has("failover")).toBe(false);
+    return ok(placement);
+  });
+  await cases.explainPlacement[0](new CanaveralClient({ baseUrl, fetch: fixture.fetch }));
+  fixture.assertValid();
+});
+
+it("exposes the field pointer of an invalid node budget", async () => {
+  const fixture = validatedFetch(() => ({ status: 422, data: {
+    status: 422, code: "budget_cpu_exceeded", type: "urn:canaveral:problem:budget_cpu_exceeded",
+    title: "Test response", field: "/budgets/permanent/cpuMillicores",
+  } }));
+  const client = new CanaveralClient({ baseUrl, fetch: fixture.fetch });
+  await expect(client.editNode({ nodeId: node.id, ...version, body: { budgets } }))
+    .rejects.toMatchObject({ status: 422, code: "budget_cpu_exceeded", problem: { field: "/budgets/permanent/cpuMillicores" } });
+  fixture.assertValid();
+});
+
+it("generates join tokens in the documented format", () => {
+  expect(/^cnv_join_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(generateCredential("join"))).toBe(true);
 });
 
 it("never retries sign-in, setup redemption or sign-out automatically", async () => {

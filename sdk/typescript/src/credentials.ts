@@ -1,10 +1,12 @@
-export function generateCredential(kind: "setup" | "projectKey"): string {
+const prefixes = { setup: "cnv_setup_", projectKey: "cnv_key_", join: "cnv_join_" } as const;
+
+export function generateCredential(kind: keyof typeof prefixes): string {
   let bytes: Uint8Array;
   do {
     bytes = crypto.getRandomValues(new Uint8Array(32));
   } while (new Set(bytes).size < 16);
   const encoded = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  return `${kind === "setup" ? "cnv_setup_" : "cnv_key_"}${encoded}`;
+  return prefixes[kind] + encoded;
 }
 
 export async function setupAccountId(token: string): Promise<string> {

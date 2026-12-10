@@ -35,6 +35,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/placement": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Explain placement for an operator-supplied request
+         * @description Returns a decision for each node in UUID order and the selected node, if any. This read does not reserve anything or return assignment data.
+         */
+        get: operations["explainPlacement"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/nodes": {
         parameters: {
             query?: never;
@@ -42,7 +62,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List nodes */
+        /**
+         * List nodes
+         * @description Each active control node with a published CA carries one entry in the cluster trust bundle.
+         */
         get: operations["listNodes"];
         put?: never;
         post?: never;
@@ -65,10 +88,11 @@ export interface paths {
         get: operations["getNode"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** Remove a node from the installation */
+        delete: operations["removeNode"];
         options?: never;
         head?: never;
-        /** Rename a node */
+        /** Edit a node’s name, roles or budgets */
         patch: operations["editNode"];
         trace?: never;
     };
@@ -480,10 +504,200 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/installation/node-defaults": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read defaults for joining nodes */
+        get: operations["getNodeDefaults"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set the defaults applied to joining nodes */
+        patch: operations["setNodeDefaults"];
+        trace?: never;
+    };
+    "/nodes/{nodeId}/identity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                nodeId: components["parameters"]["nodeId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Replace a node’s public identity material */
+        patch: operations["rotateNodeIdentity"];
+        trace?: never;
+    };
+    "/join-tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List join token metadata */
+        get: operations["listJoinTokens"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/join-tokens/{joinTokenId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                joinTokenId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** Create a join token */
+        put: operations["createJoinToken"];
+        post?: never;
+        /** Revoke a join token */
+        delete: operations["revokeJoinToken"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ResourceAmounts: {
+            cpuMillicores: number;
+            memoryBytes: number;
+            diskBytes: number;
+            gpuMemoryBytes: number;
+        };
+        /** @enum {string} */
+        HostRoleV1: "vm" | "container" | "mobile-device" | "browser" | "model" | "volume" | "bucket" | "database" | "share" | "ingress" | "relay";
+        NodeRoles: {
+            control: boolean;
+            host: components["schemas"]["HostRoleV1"][];
+        };
+        NodeBudgets: {
+            permanent: components["schemas"]["ResourceAmounts"];
+            ephemeral: components["schemas"]["ResourceAmounts"];
+            headroom: components["schemas"]["ResourceAmounts"];
+            failoverReserve?: components["schemas"]["ResourceAmounts"] | null;
+        };
+        PublicNodeIdentity: {
+            /** @description The enrolled TLS subject public key in standard base64-encoded DER. */
+            readonly enrolmentPublicKey?: string;
+            certificateFingerprint: string | null;
+            readonly certificateIssuer?: components["schemas"]["ControlCaIssuer"] | null;
+            /** @description Empty for a bootstrap node before identity is provisioned. */
+            meshPublicKey: string;
+            endpoints: string[];
+            revision: number;
+        };
+        ControlCaIssuer: {
+            nodeId: components["schemas"]["Id"];
+            caFingerprint: components["schemas"]["CaFingerprint"];
+        };
+        /** @description Lowercase hexadecimal SHA-256 of the certificate DER. */
+        CaFingerprint: string;
+        PublicControlCa: {
+            fingerprint: components["schemas"]["CaFingerprint"];
+            /** @description A public X.509 CA certificate in standard base64-encoded DER. */
+            certificate: string;
+        };
+        NodeIdentityPatch: {
+            meshPublicKey: string;
+            endpoints: string[];
+        };
+        /** @enum {string} */
+        NodeState: "joining" | "active" | "removed";
+        NodeCluster: {
+            state: components["schemas"]["NodeState"];
+            incarnation: components["schemas"]["Version"];
+            roles: components["schemas"]["NodeRoles"];
+            budgets: components["schemas"]["NodeBudgets"];
+            identity: components["schemas"]["PublicNodeIdentity"];
+            /** @description This node's trust-bundle entry. Null until published and after removal or loss of the control role. */
+            readonly controlCa: components["schemas"]["PublicControlCa"] | null;
+            joinedAt: components["schemas"]["Timestamp"];
+            updatedAt: components["schemas"]["Timestamp"];
+            ledgerRevision: components["schemas"]["Version"];
+            overCommitted: boolean;
+            placement: {
+                fenced: boolean;
+                draining: boolean;
+            };
+            /**
+             * @description Maximum number of simultaneous ordinary reservations on this node, which is every reservation except failover claims. Failover claims do not count toward it and are never refused by it; they remain subject to capacity, the failover reserve and the other admission checks.
+             * @constant
+             */
+            readonly reservationLimit: 1024;
+            tenancy: components["schemas"]["NodeTenancy"];
+        };
+        NodeTenancy: {
+            /** @constant */
+            kind: "shared";
+        } | {
+            /** @constant */
+            kind: "dedicated";
+            organisationId: components["schemas"]["Id"];
+        };
+        NodePatch: {
+            name?: components["schemas"]["Name"];
+            roles?: components["schemas"]["NodeRoles"];
+            budgets?: components["schemas"]["NodeBudgets"];
+            tenancy?: components["schemas"]["NodeTenancy"];
+        };
+        NodeDefaults: {
+            roles: components["schemas"]["NodeRoles"];
+            budgets: components["schemas"]["NodeBudgets"];
+            version: components["schemas"]["Version"];
+        };
+        NodeDefaultsPatch: {
+            roles: components["schemas"]["NodeRoles"];
+            budgets: components["schemas"]["NodeBudgets"];
+        };
+        /** @enum {string} */
+        JoinTokenState: "available" | "used" | "expired" | "revoked";
+        JoinToken: {
+            id: components["schemas"]["Id"];
+            name: components["schemas"]["Name"] | null;
+            roles: components["schemas"]["NodeRoles"] | null;
+            state: components["schemas"]["JoinTokenState"];
+            usedBy: components["schemas"]["Id"] | null;
+            createdAt: components["schemas"]["Timestamp"];
+            expiresAt: components["schemas"]["Timestamp"];
+            version: components["schemas"]["Version"];
+        };
+        JoinTokenPut: {
+            /** @description Generate 32 CSPRNG bytes and encode as canonical unpadded base64url. */
+            token: string;
+            /** @default 900 */
+            ttlSeconds: number;
+            name?: components["schemas"]["Name"] | null;
+            roles?: components["schemas"]["NodeRoles"] | null;
+        };
+        JoinTokenPage: {
+            items: components["schemas"]["JoinToken"][];
+            nextCursor: components["schemas"]["Cursor"] | null;
+            watchCursor: null;
+        };
         /** Format: uuid */
         Id: string;
         /** @description UTC Unix seconds. */
@@ -493,13 +707,55 @@ export interface components {
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "internal" | "unavailable";
+        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "internal" | "unavailable";
+        /** @description Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle. */
+        EnrolmentProblem: components["schemas"]["Problem"] & {
+            /** @constant */
+            status?: 409;
+            /** @constant */
+            code?: "untrusted_certificate_issuer";
+        };
+        PlacementNode: {
+            nodeId: components["schemas"]["Id"];
+            incarnation: components["schemas"]["Version"];
+        };
+        PlacementDecision: {
+            /** @constant */
+            kind: "place";
+            node: components["schemas"]["PlacementNode"];
+            expectedRevision: components["schemas"]["Version"];
+            resources: components["schemas"]["ResourceAmounts"];
+            borrowed: components["schemas"]["ResourceAmounts"];
+        } | {
+            /** @constant */
+            kind: "blocked";
+            /** @description Minimum resource shortfall that preemptible reservations could free. The scheduler has not selected or stopped any workloads. */
+            preemption?: components["schemas"]["ResourceAmounts"];
+            /** @enum {unknown} */
+            reason: "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "assignment_already_reserved" | "reservation_limit_exceeded";
+        };
+        PlacementExplanation: {
+            decision: components["schemas"]["PlacementDecision"];
+            nodes: {
+                node: components["schemas"]["PlacementNode"];
+                decision: components["schemas"]["PlacementDecision"];
+            }[];
+        };
+        /** @description Internal scheduler admission refusal. This schema is not returned by public routes. */
+        PlacementProblem: components["schemas"]["Problem"] & {
+            /** @constant */
+            status?: 409;
+            /** @enum {unknown} */
+            code?: "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "assignment_already_reserved" | "reservation_limit_exceeded";
+        };
         Problem: {
             /** Format: uri */
             type: string;
             title: string;
             status: number;
             code: components["schemas"]["ErrorCode"];
+            /** @description JSON Pointer to the invalid field when supplied. */
+            field?: string;
         };
         ProjectScope: {
             organisationId: components["schemas"]["Id"];
@@ -541,6 +797,7 @@ export interface components {
             architecture: string;
             logicalCpus: number;
             memoryBytes: number;
+            gpuMemoryBytes?: number;
             reportedAt: components["schemas"]["Timestamp"];
             disk?: {
                 totalBytes: number;
@@ -563,6 +820,7 @@ export interface components {
             createdAt: components["schemas"]["Timestamp"];
             version: components["schemas"]["Version"];
             name: components["schemas"]["Name"];
+            cluster: components["schemas"]["NodeCluster"];
             inventory: components["schemas"]["NodeInventory"];
         };
         /** @description The operator sees seven fields (id, name, state, createdAt, memberCount, projectCount and ownerSetup) plus the version via ETag and watch metadata. The version changes only when one of the visible fields changes. */
@@ -895,7 +1153,7 @@ export interface components {
                     /** @constant */
                     status?: 403;
                     /** @enum {unknown} */
-                    code?: "forbidden" | "origin_rejected";
+                    code?: "forbidden" | "origin_rejected" | "certificate_change_forbidden";
                 };
             };
         };
@@ -927,7 +1185,7 @@ export interface components {
                 };
             };
         };
-        /** @description Request headers or body did not arrive in time. Clients may retry with the same operation ID. */
+        /** @description The request body arrived late or the operation exceeded its deadline. Clients may retry with the same operation ID. */
         Problem408: {
             headers: {
                 [name: string]: unknown;
@@ -951,7 +1209,7 @@ export interface components {
                     /** @constant */
                     status?: 409;
                     /** @enum {unknown} */
-                    code?: "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner";
+                    code?: "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_identity_in_use" | "role_has_reservations" | "node_not_active" | "failover_reserve_occupied";
                 };
             };
         };
@@ -1008,6 +1266,20 @@ export interface components {
                     status?: 415;
                     /** @enum {unknown} */
                     code?: "unsupported_media_type";
+                };
+            };
+        };
+        /** @description Invalid node budget. The field pointer identifies the offending budget. */
+        Problem422: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @constant */
+                    status?: 422;
+                    /** @enum {unknown} */
+                    code?: "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve";
                 };
             };
         };
@@ -1208,6 +1480,50 @@ export interface operations {
             503: components["responses"]["Problem503"];
         };
     };
+    explainPlacement: {
+        parameters: {
+            query: {
+                architecture: string;
+                role: components["schemas"]["HostRoleV1"];
+                bucket: "permanent" | "ephemeral";
+                cpuMillicores: number;
+                memoryBytes: number;
+                diskBytes: number;
+                gpuMemoryBytes: number;
+                organisationId?: components["schemas"]["Id"];
+                workloadKind?: "general" | "macos_guest" | "ios_simulator";
+                preemptible?: boolean;
+                /** @description Simulate an eligible permanent failover. */
+                failover?: boolean;
+                requiredNode?: components["schemas"]["Id"];
+                excludedNodes?: components["schemas"]["Id"][];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A placement preview at a consistent snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlacementExplanation"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
     listNodes: {
         parameters: {
             query?: {
@@ -1273,6 +1589,47 @@ export interface operations {
             503: components["responses"]["Problem503"];
         };
     };
+    removeNode: {
+        parameters: {
+            query?: {
+                /** @description Allow removal with outstanding reservations. Reservations remain recorded. */
+                force?: boolean;
+            };
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                nodeId: components["parameters"]["nodeId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Completed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
     editNode: {
         parameters: {
             query?: never;
@@ -1289,7 +1646,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["NamePatch"];
+                "application/json": components["schemas"]["NodePatch"];
             };
         };
         responses: {
@@ -1314,6 +1671,7 @@ export interface operations {
             412: components["responses"]["Problem412"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
+            422: components["responses"]["Problem422"];
             428: components["responses"]["Problem428"];
             429: components["responses"]["Problem429"];
             500: components["responses"]["Problem500"];
@@ -2630,6 +2988,232 @@ export interface operations {
             405: components["responses"]["Problem405"];
             408: components["responses"]["Problem408"];
             426: components["responses"]["Problem426"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getNodeDefaults: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeDefaults"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setNodeDefaults: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NodeDefaultsPatch"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeDefaults"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            422: components["responses"]["Problem422"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    rotateNodeIdentity: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                nodeId: components["parameters"]["nodeId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NodeIdentityPatch"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Node"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    listJoinTokens: {
+        parameters: {
+            query?: {
+                /** @description nextCursor of the previous page, omitted for the first page. */
+                cursor?: components["parameters"]["ListCursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JoinTokenPage"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            410: components["responses"]["Problem410"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    createJoinToken: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                joinTokenId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["JoinTokenPut"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JoinToken"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    revokeJoinToken: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                joinTokenId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Completed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
             429: components["responses"]["Problem429"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];

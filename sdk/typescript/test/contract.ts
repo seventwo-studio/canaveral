@@ -5,6 +5,15 @@ import addFormats from "ajv-formats";
 import { parse } from "yaml";
 
 interface Schema { $ref?: string; type?: string }
+
+// Query parameters arrive as text. Arrays use OpenAPI's default form style
+// without explode, so they are one comma-separated value.
+function parameterValue(schema: Schema, value: string): unknown {
+  if (schema.type === "integer") return Number(value);
+  if (schema.type === "boolean") return value === "true" ? true : value === "false" ? false : value;
+  if (schema.type === "array") return value.split(",");
+  return value;
+}
 interface Parameter {
   $ref?: string;
   name: string;
@@ -104,7 +113,7 @@ function request(input: string | URL | Request, init?: RequestInit): ValidatedRe
     const value = parameter.in === "path" ? params[name]
       : parameter.in === "query" ? url.searchParams.get(name) : headers.get(name);
     if (value != null) {
-      validate(schema, schema.type === "integer" ? Number(value) : value, `${operation} ${name}`);
+      validate(schema, parameterValue(schema, value), `${operation} ${name}`);
     } else if (parameter.required) {
       throw new ContractError(`${operation} missing ${name}`);
     }
