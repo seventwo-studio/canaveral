@@ -103,6 +103,22 @@ from the failover reserve. Admission refuses any other reservation marked as
 a claim with `invalid_request`, so the count of ordinary reservations is read
 from stored records and never from a caller's argument.
 
+The `failover` mark is the active control node's assertion. This package
+does not check it against a prior assignment, a fenced source node or a
+recovery record, because the failover package that commits those records does
+not exist yet. An active control node can therefore admit a fresh permanent,
+non-preemptible reservation as a claim, and a restored snapshot is trusted on
+the stored mark. Tenants and nodes without the control role cannot set it.
+When the failover package lands it must derive the mark from committed
+recovery state and carry that evidence through snapshot and restore.
+
+Because claims are not counted, their number on one node is bounded by the
+capacity they fit, not by a fixed count. A ledger with very many small claims
+can exceed the default 32 MiB snapshot frame and makes one fencing commit
+correspondingly large. A surviving quorum can still unassign or fence, and
+receivers can raise the frame limit. Bounded snapshot frames for reservation
+records and chunked cleanup after fencing are follow-up work.
+
 What this guarantees: a failover claim is not refused because of the
 reservation count. It still passes every other admission check, including
 architecture, role, tenancy, fencing and draining, and it needs free permanent
