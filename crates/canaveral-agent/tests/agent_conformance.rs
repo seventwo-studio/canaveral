@@ -14,6 +14,11 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const OBSERVE: Duration = Duration::from_secs(30);
+/// The shipped executable, which verifies the workspace mount root.
+const AGENT: &str = env!("CARGO_BIN_EXE_canaveral-agent");
+/// The test-only executable on an unverified workspace, for running the
+/// suites against temporary directories.
+const UNVERIFIED_AGENT: &str = env!("CARGO_BIN_EXE_canaveral-agent-unverified-test");
 
 fn binding() -> Binding {
     Binding {
@@ -265,8 +270,7 @@ async fn child_process_conformance() {
     let (uid, gid) = identity();
     use tokio::io::AsyncReadExt;
     let mut binding = binding();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"))
-        .env("CANAVERAL_AGENT_UNVERIFIED_WORKSPACE", "1")
+    let mut child = tokio::process::Command::new(UNVERIFIED_AGENT)
         .arg(root.path())
         .args([uid.to_string(), gid.to_string(), binding.target.to_string()])
         .stdin(Stdio::piped())
@@ -980,9 +984,8 @@ impl BrokerHarness {
         let inherited = guest.as_raw_fd();
         let (uid, gid) = identity();
         let mut binding = binding();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"));
+        let mut command = tokio::process::Command::new(UNVERIFIED_AGENT);
         command
-            .env("CANAVERAL_AGENT_UNVERIFIED_WORKSPACE", "1")
             .arg(root)
             .args([
                 uid.to_string(),
@@ -1821,17 +1824,18 @@ async fn abort_deadline_holds_while_a_target_call_blocks() {
     assert!(rest.is_empty(), "no frame after the deadline");
 }
 
-/// The executable checks the mount precondition at startup: without the
-/// test-only opt-out it refuses a temporary directory, before announcing a
-/// generation, and names the reason.
+/// The shipped executable checks the mount precondition at startup and
+/// has no opt-out: with the former opt-out variable set, it still refuses
+/// a temporary directory, before announcing a generation, and names the
+/// reason.
 #[tokio::test]
 async fn executable_refuses_a_workspace_that_is_not_a_mount_root() {
     let root = workspace();
     let (uid, gid) = identity();
     let output = tokio::time::timeout(
         OBSERVE,
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"))
-            .env_remove("CANAVERAL_AGENT_UNVERIFIED_WORKSPACE")
+        tokio::process::Command::new(AGENT)
+            .env("CANAVERAL_AGENT_UNVERIFIED_WORKSPACE", "1")
             .arg(root.path())
             .args([
                 uid.to_string(),
@@ -1849,5 +1853,325 @@ async fn executable_refuses_a_workspace_that_is_not_a_mount_root() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr).trim(),
         StartError::WorkspaceNotMountRoot.to_string()
+    );
+}
+
+/// The shipped binary has no path around the mount check under any feature
+/// combination. This test build enables `unverified-workspace`, so it also
+/// covers the case where the feature is on: the binary's source names no
+/// opt-out and reads no environment, and the built artifact contains
+/// neither the former opt-out variable nor the test helper's name.
+#[test]
+fn shipped_binary_has_no_workspace_opt_out() {
+    let source = include_str!("../src/main.rs");
+    let code: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(code.contains("executable::main(canaveral_agent::Agent::new)"));
+    for forbidden in ["unverified", "Unverified", "env::", "env!", "cfg(", "with_"] {
+        assert!(!code.contains(forbidden), "main.rs contains {forbidden}");
+    }
+    let executable = include_str!("../src/executable.rs");
+    for forbidden in ["unverified", "env::var", "Precondition"] {
+        assert!(
+            !executable.contains(forbidden),
+            "executable.rs contains {forbidden}"
+        );
+    }
+    let artifact = std::fs::read(AGENT).unwrap();
+    for forbidden in [
+        &b"CANAVERAL_AGENT_UNVERIFIED_WORKSPACE"[..],
+        b"canaveral-agent-unverified-test",
+    ] {
+        assert!(
+            !artifact
+                .windows(forbidden.len())
+                .any(|window| window == forbidden),
+            "the shipped artifact contains {}",
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+}
+
+/// Fill a pipe through `filler`, a descriptor that shares the write end's
+/// open file description, until a write of even one byte would block. The
+/// description's mode is left as it was. Returns the number of bytes.
+fn fill_pipe(filler: &std::io::PipeWriter) -> usize {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    use std::io::Write;
+    let flags = fcntl_getfl(filler).unwrap();
+    fcntl_setfl(filler, flags | OFlags::NONBLOCK).unwrap();
+    let mut filled = 0;
+    let mut writer = filler;
+    for size in [4096, 1] {
+        loop {
+            match writer.write(&vec![0; size]) {
+                Ok(bytes) => filled += bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+    fcntl_setfl(filler, flags).unwrap();
+    filled
+}
+
+/// No byte of any frame is written after the abort-acknowledgement
+/// deadline, over a real pipe as in stdio mode. The node stops reading
+/// after the agent's abort, the pipe is filled so the agent's next frame
+/// blocks, and the deadline passes. The reader then drains the pipe: it
+/// holds only the filler, and end of file follows, because the agent's
+/// cancelled write left no system call running that could complete once
+/// the pipe has room.
+#[tokio::test(start_paused = true)]
+async fn no_byte_after_the_abort_deadline_on_a_real_pipe() {
+    use std::os::fd::OwnedFd;
+    use tokio::io::AsyncReadExt;
+    let root = workspace();
+    let (read_end, write_end) = std::io::pipe().unwrap();
+    let filler = write_end.try_clone().unwrap();
+    let writer = canaveral_agent::stdio::NonBlocking::new(OwnedFd::from(write_end)).unwrap();
+    let reader = canaveral_agent::stdio::NonBlocking::new(OwnedFd::from(read_end)).unwrap();
+    let (a, b) = tokio::io::duplex(8192);
+    let task = tokio::spawn({
+        let agent = agent(root.path(), Limits::default());
+        async move {
+            canaveral_agent::serve_with_tick(
+                &agent,
+                Some(binding()),
+                a,
+                writer,
+                Duration::from_millis(1),
+            )
+            .await
+        }
+    });
+    let mut client = Client::connect(reader, b, binding()).await;
+    client
+        .send(Message::StreamOpen {
+            id: 1,
+            binding: wire::StreamBinding::Transfer {
+                transfer: 1,
+                source: Side::Agent,
+                manifest: None,
+            },
+        })
+        .await;
+    assert!(matches!(
+        client.receive().await,
+        Message::StreamAbort { id: 1, .. }
+    ));
+    let aborted = tokio::time::Instant::now();
+    let filled = fill_pipe(&filler);
+    drop(filler);
+    assert!(filled > 0);
+    // The agent's Pong now blocks on the full pipe.
+    let ping = Message::Ping { nonce: 1 };
+    client.session.outgoing(&ping).unwrap();
+    wire::send(&mut client.writer, &ping, OBSERVE)
+        .await
+        .unwrap();
+    // Let the agent read the Ping and start its Pong, which blocks; time
+    // does not move meanwhile. Then step the clock to the deadline (a
+    // blocking-thread writer would hold the paused clock still).
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(
+        task.await.unwrap(),
+        Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
+    );
+    assert_eq!(aborted.elapsed(), Duration::from_secs(10));
+    // Drain: the filler, then end of file. Nothing of the Pong arrives,
+    // however long the reader waits for it. Real time from here: a child
+    // forked by a concurrent test can hold the write end until its exec,
+    // and the paused clock would expire the bound at once.
+    tokio::time::resume();
+    let mut drained = Vec::new();
+    tokio::time::timeout(OBSERVE, client.reader.read_to_end(&mut drained))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained.len(), filled, "no byte after the deadline");
+    assert!(drained.iter().all(|byte| *byte == 0));
+}
+
+/// The state a recording target shares with its test.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Log {
+    fn push(&self, event: impl Into<String>) {
+        self.0.lock().unwrap().push(event.into());
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A target that records every call. The mutation with ID 1 reports that
+/// it started and then blocks until released.
+struct Recording {
+    advertisement: Advertisement,
+    log: Log,
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl Target for Recording {
+    fn advertisement(&self) -> &Advertisement {
+        &self.advertisement
+    }
+
+    fn invoke(&mut self, request: Request) -> Reply {
+        let mutation = request.mutation.unwrap_or(0);
+        self.log.push(format!("start {mutation}"));
+        if mutation == 1 {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            let _ = self.release.recv_timeout(OBSERVE);
+        }
+        self.log.push(format!("end {mutation}"));
+        Reply::Error(Error::Conflict)
+    }
+}
+
+impl canaveral_agent::ServedTarget for Recording {
+    fn accepts(&self, _binding: &Binding) -> bool {
+        true
+    }
+
+    fn disconnected(&mut self) {
+        self.log.push("disconnected");
+    }
+}
+
+/// Work after close. Channel A runs mutation 1, which blocks holding the
+/// target. Channel B has an unacknowledged abort and dispatches mutation 2,
+/// which queues behind it. B's deadline passes and B closes. Mutation 2
+/// never runs, and B's `disconnected` runs exactly once, after mutation 1
+/// returns.
+#[tokio::test(start_paused = true)]
+async fn queued_call_never_runs_after_close() {
+    use tokio::io::AsyncReadExt;
+    let log = Log::default();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let shared = std::sync::Arc::new(Shared::new(Recording {
+        advertisement: Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: Vec::new(),
+            limits: Limits::default(),
+        },
+        log: log.clone(),
+        entered: Some(entered),
+        release: stalled,
+    }));
+    // Ticks would also queue behind mutation 1; keep them out of the way.
+    let quiet = Duration::from_secs(3_600);
+    let serve = |shared: std::sync::Arc<Shared<Recording>>| {
+        let (a, b) = tokio::io::duplex(8192);
+        let (a_read, a_write) = tokio::io::split(a);
+        let task = tokio::spawn(async move {
+            canaveral_agent::serve_with_tick(&shared, Some(binding()), a_read, a_write, quiet).await
+        });
+        (b, task)
+    };
+    let mutation = |id: u64, mutation: u64| Message::Request {
+        id,
+        request: Request::new(
+            Operation::FilesWrite,
+            Some(mutation),
+            Path {
+                path: format!("m{mutation}"),
+            },
+        )
+        .unwrap(),
+    };
+    let (a, a_task) = serve(shared.clone());
+    let (a_read, a_write) = tokio::io::split(a);
+    let mut first = Client::connect(a_read, a_write, binding()).await;
+    first.progress().await;
+    let (b, b_task) = serve(shared.clone());
+    let (b_read, b_write) = tokio::io::split(b);
+    let mut second = Client::connect(b_read, b_write, binding()).await;
+    second.progress().await;
+    second
+        .send(Message::StreamOpen {
+            id: 1,
+            binding: wire::StreamBinding::Transfer {
+                transfer: 1,
+                source: Side::Agent,
+                manifest: None,
+            },
+        })
+        .await;
+    assert!(matches!(
+        second.receive().await,
+        Message::StreamAbort { id: 1, .. }
+    ));
+    first.send(mutation(1, 1)).await;
+    started.await.unwrap();
+    // B reads mutation 2, answers the Ping, and in the same step dispatches
+    // the mutation, whose call then waits for the target.
+    second.send(mutation(1, 2)).await;
+    second.progress().await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let mut byte = [0; 1];
+    assert_eq!(
+        tokio::time::timeout(OBSERVE, second.reader.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "channel B closed at its deadline"
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        b_task.await.unwrap(),
+        Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
+    );
+    // Give a queued call every chance to run.
+    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(200)))
+        .await
+        .unwrap();
+    let events = log.events();
+    assert_eq!(
+        events[..3],
+        ["start 1", "end 1", "disconnected"],
+        "B disconnects after mutation 1 returns"
+    );
+    assert!(
+        !events.iter().any(|event| event.ends_with(" 2")),
+        "mutation 2 never runs: {events:?}"
+    );
+    // Channel A's call completed and its reply was written. Once the test
+    // is idle the paused clock reaches A's idle deadline, and A closes too.
+    assert_eq!(
+        first.receive().await,
+        Message::Reply {
+            id: 1,
+            reply: Reply::Error(Error::Conflict),
+        }
+    );
+    drop(first);
+    assert!(matches!(
+        a_task.await.unwrap(),
+        Err(Fault::Disconnected | Fault::Idle)
+    ));
+    let events = log.events();
+    assert!(!events.iter().any(|event| event.ends_with(" 2")));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == "disconnected")
+            .count(),
+        2,
+        "exactly once per channel: {events:?}"
     );
 }

@@ -100,10 +100,7 @@ impl Agent {
         if target.is_nil() || generation == 0 || !valid_limits(&limits) {
             return Err(StartError::Arguments);
         }
-        let files = Files::new(root, precondition).map_err(|refusal| match refusal {
-            Refusal::Open(error) => StartError::Workspace(error),
-            Refusal::NotMountRoot => StartError::WorkspaceNotMountRoot,
-        })?;
+        let files = Files::new(root, precondition).map_err(start_error)?;
         Ok(Self {
             target,
             generation,
@@ -294,6 +291,14 @@ impl ServedTarget for Agent {
     }
 }
 
+fn start_error(refusal: Refusal) -> StartError {
+    match refusal {
+        Refusal::Open(error) => StartError::Workspace(error),
+        Refusal::NotMountRoot => StartError::WorkspaceNotMountRoot,
+        Refusal::MountUnverified => StartError::WorkspaceMountUnverified,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +319,23 @@ mod tests {
             Some(StartError::WorkspaceNotMountRoot)
         );
         assert!(Agent::new(OsPath::new("/dev"), uid, gid, target, 1).is_ok());
+    }
+
+    /// A root the kernel could not verify refuses with its own typed error,
+    /// distinct from a root the kernel reports is not a mount root.
+    #[test]
+    fn unverified_mount_root_refuses_with_a_typed_error() {
+        assert_eq!(
+            start_error(Refusal::MountUnverified),
+            StartError::WorkspaceMountUnverified
+        );
+        assert_eq!(
+            start_error(Refusal::NotMountRoot),
+            StartError::WorkspaceNotMountRoot
+        );
+        assert!(StartError::WorkspaceMountUnverified
+            .to_string()
+            .contains("could not be verified"));
     }
 
     #[tokio::test]

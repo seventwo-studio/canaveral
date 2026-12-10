@@ -69,22 +69,30 @@ such as the source directory of a bind mount. A rename cannot cross a
 mount, so under the precondition no directory can be moved out of the
 workspace.
 
-The agent checks the first part at startup. `Agent::new` and the
-executable refuse a root that is not a mount root with
-`StartError::WorkspaceNotMountRoot` and serve no capability.
+The agent checks the first part at startup, and only a positive answer
+from the kernel counts. Nothing is inferred from the root's `..` or its
+device: a `chroot` directory on an ordinary mount has a `..` that resolves
+to itself. `Agent::new` and the executable refuse a root the kernel reports
+is not a mount root with `StartError::WorkspaceNotMountRoot`, and a root
+the kernel gives no answer for with `StartError::WorkspaceMountUnverified`.
+Either way they serve no capability.
 
-| Platform | Startup check | Left to the supervisor |
-| --- | --- | --- |
-| Linux 5.8 and later | `statx` on the root descriptor reports `STATX_ATTR_MOUNT_ROOT`. This recognizes a bind mount of a directory on the same filesystem. | Nothing else mounts inside the workspace, and the same directories are not reachable by another party through another mount. |
-| Older Linux, or `statx` filtered | The root's `..` is on another device, or is the root itself. A same-device bind mount root is not recognized and is refused. | As above. |
-| macOS | The same device comparison: the root is a volume's mount point. | Nothing else mounts inside the workspace (resolution also refuses to cross a device, below), and the volume is not reachable by another party through another path. |
-| Windows | None. The agent advertises no Files operations. | Not applicable. |
+| Platform | Startup check | Refused as unverified | Left to the supervisor |
+| --- | --- | --- | --- |
+| Linux | `statx` on the root descriptor reports `STATX_ATTR_MOUNT_ROOT` as supported in `stx_attributes_mask` and set in `stx_attributes`. This recognizes a bind mount of a directory on the same filesystem. | A kernel before 5.8 (the attribute is not in the mask), a sandbox that filters `statx`, and every `statx` error. | Nothing else mounts inside the workspace, and the same directories are not reachable by another party through another mount. |
+| macOS | `fgetattrlist` on the root descriptor returns `ATTR_DIR_MOUNTSTATUS` (confirmed through `ATTR_CMN_RETURNED_ATTRS`) with `DIR_MNTSTATUS_MNTPOINT`, which the kernel sets when a file system is mounted on the directory. It is set for `/`, `/dev` and `/System/Volumes/Data`, and clear for a firmlink such as `/Users` and for an ordinary directory. | A status the kernel does not return, and every error. | Nothing else mounts inside the workspace (resolution also refuses to cross a device, below), and the volume is not reachable by another party through another path. |
+| Windows | None. The agent advertises no Files operations. | Not applicable. | Not applicable. |
 
-Test builds of the agent crate can serve temporary directories that are
-not mount roots, through `Agent::with_unverified_workspace` and an
-environment variable of the executable. Both exist only with the
-`unverified-workspace` feature, which the crate enables solely through its
-own dev-dependency, so no production build has them.
+Tests of the agent crate serve temporary directories that are not mount
+roots through `Agent::with_unverified_workspace`, and run a process through
+the separate `canaveral-agent-unverified-test` binary built on it. Both
+exist only with the `unverified-workspace` feature, which the crate enables
+solely through its own dev-dependency, and the crate fails to compile with
+that feature unless debug assertions are on. The helper is test-only and is
+never installed or packaged. The shipped `canaveral-agent` binary has no
+opt-out under any feature combination and reads no environment variable;
+`shipped_binary_has_no_workspace_opt_out` checks its source and the built
+artifact.
 
 Every file operation (list, stat, read, write, upload begin and finish,
 download open, mkdir, delete, and the working directory of a command or
@@ -213,7 +221,7 @@ Three invariants hold for every command and terminal:
    before its cleanup finishes stays tracked until it does. A signal round
    that fails does not skip the other steps and is retried on each later
    tick, up to eight rounds in all. When the rounds run out with a failure,
-   the leader is still not collected after 10 seconds, or a wait on the
+   the leader is still not collected after 10 seconds, or any wait on the
    leader fails unexpectedly, the cleanup is handed to the supervisor and
    recorded: the process reports `failed` with the failure
    (`deadline_exceeded` for a leader that did not exit, `io` for a failed
@@ -231,9 +239,16 @@ The executable resets `SIGCHLD` to its default disposition at startup and
 verifies it (`establish_child_reaping`), and exits otherwise. An embedder of
 the library must guarantee exclusive reaping of the agent's children
 itself; `sigchld_leaves_children_waitable` checks the disposition, not
-other reapers. After any unexpected wait error, such as `ECHILD`, the agent
-no longer holds the ID: it sends no further signal by process or group
-number for that process and records the cleanup as unresolved.
+other reapers. Cleanup probes the leader with non-blocking waits at five
+points: the liveness check of a running process, the start of each signal
+round, after a refused group signal, after the group signal before the
+leader is signalled itself, and the collecting wait. An unexpected error at
+any of them, such as `ECHILD`, means the agent no longer holds the ID. The
+cleanup is then lost: the agent sends no further signal by process or
+group number for that process, never waits on that ID again (another of
+its children may hold it by now), and records the cleanup as unresolved.
+That record stays for the incarnation and is in every later
+`Agent::shutdown` result, whatever happens to the process afterwards.
 
 Before discarding an agent, the embedder calls `Agent::shutdown`. It stops
 every command and terminal, collects within the bounded window and returns
@@ -447,13 +462,49 @@ blocks:
   earliest outstanding deadline. When it fires, it drops the request loop
   wherever it waits, including in a target call, whose result is then
   discarded. A mutation's reply stays in its receipt for a retry.
-- Every frame write checks the earliest deadline before it starts and is
-  cut off at it.
+- Every frame is encoded first, then the earliest deadline is checked,
+  then its bytes are written. Each individual write call on the transport
+  checks the deadline again at the transport boundary and refuses at or
+  after it, and the whole write is cut off at it. A frame can therefore end
+  short at the deadline; the channel closes then and the frame is never
+  completed.
+- Cutting a write off stops it only on a transport whose writes are
+  cancellable, where dropping the write leaves no system call running. A
+  broker channel is a non-blocking socket driven by the reactor. In stdio
+  mode the agent duplicates standard input and output, sets `O_NONBLOCK`
+  and drives them from the reactor too, so every `write(2)` transfers bytes
+  at once or fails with `EAGAIN`. Tokio's own standard output, which writes
+  on a blocking thread that outlives a dropped write, is not used. A
+  platform without such a transport serves no stdio mode: the Windows
+  executable refuses to serve.
 - The agent releases the transport before disconnect cleanup runs. That
   cleanup is itself a target call and waits for a call still running.
   Releasing a broker channel closes its socket. In stdio mode the agent
   stops writing at once, but standard output closes only when the process
   exits.
+
+`no_byte_after_the_abort_deadline_on_a_real_pipe` fills a real pipe so a
+frame blocks, lets the deadline pass, drains the reader and finds no byte
+of that frame.
+
+`O_NONBLOCK` belongs to the open file description, so every holder of
+standard input or output sees it while the agent serves. The agent records
+for each description whether the flag was already set and clears it again
+only where it set it, after the channel has closed and before it writes
+anything to standard error. Its children never inherit its standard input
+or output. The supervisor gives stdio mode pipes, sockets or terminals that
+nothing relying on blocking mode shares; a regular file is refused.
+
+Work after close: closing a channel first sets its closed marker, then
+releases the transport, then runs disconnect cleanup. Every target call
+checks the marker after it has acquired the target and does not start
+once it is set, so a call queued behind a running one never runs after
+close. A call already running when the channel closes may complete; a
+mutation's reply then stays in its receipt for a retry, and it is never
+written to the closed channel. Disconnect cleanup runs exactly once per
+channel, after any call that was already running returns, and no call of
+that channel starts after it. `queued_call_never_runs_after_close` checks
+this.
 
 The serving task still runs session bookkeeping and the JSON encoding and
 decoding of one frame of at most 128 KiB itself; neither makes a system
@@ -482,7 +533,7 @@ listener. Every private channel still binds its Hello to the selected target
 and generation. The agent serializes channels and keeps transfer offsets,
 terminal replay and bounded mutation receipts across connections. A new
 broker process has a fresh generation and refuses a prior incarnation.
-Stdio mode serves a single diagnostic connection. It sends its initial
+Stdio mode, on Unix only, serves a single diagnostic connection. It sends its initial
 incarnation on stdout before framed messages. In either mode, the node
 discards the observed generation after process exit.
 

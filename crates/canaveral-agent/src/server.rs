@@ -16,11 +16,31 @@
 //!   sleeps until the earliest outstanding deadline and, when it fires,
 //!   drops the request loop wherever it is waiting, including in a target
 //!   call, whose result is then discarded.
-//! - Every frame write first checks the earliest deadline and refuses to
-//!   start after it; a write already in progress is cut off at it.
+//! - Every frame is encoded first, then the earliest deadline is checked,
+//!   then the bytes are written. Each individual write call on the
+//!   transport checks the deadline again and refuses at or after it, and
+//!   the whole write is cut off at it. A frame can therefore be cut short
+//!   at the deadline; the channel is closed then and the partial frame is
+//!   never completed.
+//! - That cut-off stops writing only on a transport whose writes are
+//!   cancellable: dropping the write leaves no system call running. Broker
+//!   channels are non-blocking sockets driven by the reactor, and the stdio
+//!   transport is [`crate::stdio::NonBlocking`]. Tokio's own standard
+//!   output, whose writes run on a blocking thread, is not used. A platform
+//!   without such a transport serves no stdio mode.
 //! - The transport is dropped before disconnect cleanup runs. That cleanup
 //!   is itself a target call, so it waits for a call still running on the
 //!   blocking thread, after the channel has closed.
+//!
+//! # Work after close
+//!
+//! Closing a channel first sets its closed marker, then releases the
+//! transport, then runs `disconnected`. Every call checks the marker after
+//! it has acquired the target and does not start once it is set. A call
+//! already running when the channel closes may complete; a mutation's
+//! reply then stays in its receipt for a retry, and `disconnected` runs
+//! after it returns. `disconnected` runs exactly once per channel, and no
+//! call of that channel starts after it.
 //!
 //! What still runs synchronously on the connection task is in-memory
 //! session bookkeeping and the JSON encoding and decoding of one frame of
@@ -33,9 +53,13 @@ use canaveral_agent_protocol::{
 };
 use canaveral_capability::{Advertisement, ByteRange, Error, Reply, Request, Target, TerminalRead};
 use std::collections::BTreeMap;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -87,16 +111,20 @@ impl<T: ServedTarget + Send + 'static> Shared<T> {
         &self.advertisement
     }
 
+    /// A tick outside any channel: the broker's, between channels.
+    #[cfg(unix)]
     pub(crate) async fn tick(&self) -> protocol::Result<()> {
-        self.call(|target| target.tick())
+        self.run(None, |target| target.tick())
             .await?
             .map_err(|_| Fault::Io)
     }
 
-    /// Run `work` on a blocking thread. Dropping the returned future leaves
-    /// the call running and discards its result.
-    async fn call<R: Send + 'static>(
+    /// Run `work` on a blocking thread once it holds the target, unless
+    /// `closed` is set by then. Dropping the returned future leaves the
+    /// call running, or queued for the target, and discards its result.
+    async fn run<R: Send + 'static>(
         &self,
+        closed: Option<Arc<AtomicBool>>,
         work: impl FnOnce(&mut T) -> R + Send + 'static,
     ) -> protocol::Result<R> {
         let target = Arc::clone(&self.target);
@@ -104,10 +132,50 @@ impl<T: ServedTarget + Send + 'static> Shared<T> {
             // A call that panicked may have left the target inconsistent;
             // the channel closes instead of serving it.
             let mut target = target.lock().map_err(|_| Fault::Io)?;
+            // Checked while holding the target: a call that sees the marker
+            // clear runs to completion before `disconnected` can start.
+            if closed.is_some_and(|closed| closed.load(Ordering::SeqCst)) {
+                return Err(Fault::Disconnected);
+            }
             Ok(work(&mut target))
         })
         .await
         .map_err(|_| Fault::Io)?
+    }
+}
+
+/// One channel's access to the target. Calls of a closed channel never
+/// start.
+struct Channel<'a, T> {
+    shared: &'a Shared<T>,
+    closed: Arc<AtomicBool>,
+}
+
+impl<T: ServedTarget + Send + 'static> Channel<'_, T> {
+    fn advertisement(&self) -> &Advertisement {
+        self.shared.advertisement()
+    }
+
+    async fn call<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut T) -> R + Send + 'static,
+    ) -> protocol::Result<R> {
+        self.shared.run(Some(Arc::clone(&self.closed)), work).await
+    }
+
+    async fn tick(&self) -> protocol::Result<()> {
+        self.call(|target| target.tick())
+            .await?
+            .map_err(|_| Fault::Io)
+    }
+
+    /// Set the closed marker, so no queued or later call of this channel
+    /// starts, release the transport, then run `disconnected` once, after
+    /// any call that is already running.
+    async fn close(&self, transport: impl Sized) -> protocol::Result<()> {
+        self.closed.store(true, Ordering::SeqCst);
+        drop(transport);
+        self.shared.run(None, |target| target.disconnected()).await
     }
 }
 
@@ -126,7 +194,7 @@ pub async fn serve<T: ServedTarget + Send + 'static>(
 /// With a private broker, the transport's authenticated node provides the
 /// connection UUID. The target still checks its own target and incarnation.
 pub async fn serve_with_tick<T: ServedTarget + Send + 'static>(
-    target: &Shared<T>,
+    shared: &Shared<T>,
     expected: Option<Binding>,
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
@@ -135,6 +203,11 @@ pub async fn serve_with_tick<T: ServedTarget + Send + 'static>(
     if interval.is_zero() {
         return Err(Fault::Limit);
     }
+    let target = Channel {
+        shared,
+        closed: Arc::new(AtomicBool::new(false)),
+    };
+    let target = &target;
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let hello = {
@@ -191,11 +264,9 @@ pub async fn serve_with_tick<T: ServedTarget + Send + 'static>(
         () = watchdog.expired() => Err(Fault::PeerDeadline(DeadlineKind::AbortAck)),
         result = active(target, &mut session, &mut reader, &mut writer, tick, &mut aborts) => result,
     };
-    // Release the transport first: the node sees the channel close even
-    // while a target call is still running.
-    drop(reader);
-    drop(writer);
-    target.call(|target| target.disconnected()).await?;
+    // Mark the channel closed, then release the transport: the node sees
+    // the channel close even while a target call is still running.
+    target.close((reader, writer)).await?;
     result
 }
 
@@ -294,22 +365,82 @@ impl Aborts {
     }
 
     /// Write one frame within the frame timeout and before the earliest
-    /// outstanding abort deadline. No frame starts at or after it: the
-    /// check comes first, because a timeout polls its future before its
-    /// timer and a ready writer would otherwise still send.
+    /// outstanding abort deadline. The frame is encoded first, then the
+    /// deadline is checked, then the bytes are written through
+    /// [`Deadlined`], which checks it again at every write call. The whole
+    /// write is also cut off at the deadline, so a frame can end short; the
+    /// channel then closes. The checks come before the timer because a
+    /// timeout polls its future first and a ready writer would otherwise
+    /// still send.
     async fn write(
         &self,
         writer: &mut (impl AsyncWrite + Unpin),
         message: &Message,
     ) -> protocol::Result<()> {
+        let frame = protocol::encode(message)?;
+        let deadline = self.earliest();
         let expired = || Fault::PeerDeadline(DeadlineKind::AbortAck);
-        match self.earliest() {
-            Some(at) if Instant::now() >= at => Err(expired()),
-            Some(at) => tokio::time::timeout_at(at, protocol::send(writer, message, IO_TIMEOUT))
-                .await
-                .map_err(|_| expired())?,
-            None => protocol::send(writer, message, IO_TIMEOUT).await,
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(expired());
         }
+        let budget = Instant::now() + IO_TIMEOUT;
+        let cutoff = deadline.map_or(budget, |at| at.min(budget));
+        let mut transport = Deadlined {
+            inner: writer,
+            deadline,
+            refused: false,
+        };
+        let written = tokio::time::timeout_at(cutoff, async {
+            transport.write_all(&frame).await?;
+            transport.flush().await
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) if transport.refused => Err(expired()),
+            Ok(Err(_)) => Err(Fault::Io),
+            Err(_) if deadline.is_some_and(|at| at <= budget) => Err(expired()),
+            Err(_) => Err(Fault::Deadline),
+        }
+    }
+}
+
+/// The transport boundary: every write and flush call checks the abort
+/// deadline first and refuses at or after it, so no write call starts
+/// past the deadline even when the writer is ready.
+struct Deadlined<'a, W> {
+    inner: &'a mut W,
+    deadline: Option<Instant>,
+    refused: bool,
+}
+
+impl<W> Deadlined<'_, W> {
+    fn check(&mut self) -> io::Result<()> {
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            self.refused = true;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Deadlined<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check()?;
+        Pin::new(&mut *self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check()?;
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }
 
@@ -320,7 +451,7 @@ enum Event {
 }
 
 async fn active<T: ServedTarget + Send + 'static>(
-    target: &Shared<T>,
+    target: &Channel<'_, T>,
     session: &mut Session,
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
@@ -423,7 +554,7 @@ async fn active<T: ServedTarget + Send + 'static>(
 /// Tick the target and read every attached terminal's output in one call,
 /// then write the frames.
 async fn pump<T: ServedTarget + Send + 'static>(
-    target: &Shared<T>,
+    target: &Channel<'_, T>,
     session: &mut Session,
     writer: &mut (impl AsyncWrite + Unpin),
     terminals: &mut BTreeMap<u64, TerminalRead>,
@@ -493,4 +624,77 @@ async fn pump<T: ServedTarget + Send + 'static>(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A writer that is always ready and accepts one byte per call.
+    #[derive(Default)]
+    struct OneByte {
+        calls: usize,
+        written: Vec<u8>,
+    }
+
+    impl AsyncWrite for OneByte {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.calls += 1;
+            self.written.extend_from_slice(&data[..1]);
+            Poll::Ready(Ok(1))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.calls += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Every individual write and flush call checks the deadline at the
+    /// transport boundary: a ready writer gets no call at or after it, even
+    /// in the middle of a frame.
+    #[tokio::test(start_paused = true)]
+    async fn every_write_call_checks_the_deadline() {
+        let mut inner = OneByte::default();
+        let mut transport = Deadlined {
+            inner: &mut inner,
+            deadline: Some(Instant::now() + Duration::from_millis(10)),
+            refused: false,
+        };
+        assert_eq!(transport.write(b"abc").await.unwrap(), 1);
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let refused = transport.write(b"bc").await.unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
+        assert!(transport.flush().await.is_err());
+        assert!(transport.refused);
+        assert_eq!((inner.calls, inner.written.as_slice()), (1, &b"a"[..]));
+    }
+
+    /// A frame is encoded before the deadline is checked, and a frame whose
+    /// deadline has passed writes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_frame_writes_nothing() {
+        let mut aborts = Aborts::default();
+        aborts.pending.insert(1, Instant::now());
+        let mut inner = OneByte::default();
+        assert_eq!(
+            aborts.write(&mut inner, &Message::Pong { nonce: 1 }).await,
+            Err(Fault::PeerDeadline(DeadlineKind::AbortAck))
+        );
+        assert_eq!(inner.calls, 0);
+        let source = include_str!("server.rs");
+        let write = &source[source.find("    async fn write(").unwrap()..];
+        let encode = write.find("protocol::encode(message)").unwrap();
+        let check = write.find("Instant::now() >= at").unwrap();
+        let send = write.find("write_all(&frame)").unwrap();
+        assert!(encode < check && check < send, "encode, check, then write");
+    }
 }

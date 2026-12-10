@@ -242,9 +242,12 @@ struct Running {
     /// A leader that never exits as far as collection can tell.
     #[cfg(test)]
     hold: bool,
-    /// Injected error of the next wait on the leader.
+    /// Injected error of the next wait on the leader at one probe point.
     #[cfg(test)]
-    wait_error: Option<rustix::io::Errno>,
+    wait_error: Option<(Probe, rustix::io::Errno)>,
+    /// Injected refusal of the next group signal, as Seatbelt can give.
+    #[cfg(test)]
+    refuse_group: bool,
     /// Signal steps that used a process or group number.
     #[cfg(test)]
     numeric_signals: u32,
@@ -345,6 +348,8 @@ impl Running {
             #[cfg(test)]
             wait_error: None,
             #[cfg(test)]
+            refuse_group: false,
+            #[cfg(test)]
             numeric_signals: 0,
         })
     }
@@ -437,12 +442,16 @@ impl Running {
         let Some(pid) = self.leader() else {
             return first.map_or(Ok(()), Err);
         };
-        if let Err(error) = self.exited(pid) {
-            // Collected outside this cleanup, or no longer waitable: its IDs
-            // may have been recycled, so nothing is signalled.
-            self.lose(error);
-            note(&mut first, Err(os_error(error)));
-            return first.map_or(Ok(()), Err);
+        // Every probe that fails means the leader's IDs may have been
+        // recycled (collected outside this cleanup, or no longer waitable):
+        // the cleanup is lost and nothing more is signalled.
+        let lost = |this: &mut Self, first: &mut Option<Error>, error| {
+            this.lose(error);
+            note(first, Err(os_error(error)));
+            first.map_or(Ok(()), Err)
+        };
+        if let Err(error) = self.exited(Probe::Round, pid) {
+            return lost(self, &mut first, error);
         }
         #[cfg(target_os = "linux")]
         if self.session && !skipped {
@@ -451,30 +460,66 @@ impl Running {
         }
         // The group first, which holds the leader unless it moved itself.
         self.count_signal();
-        match signal_leader_group(pid) {
+        let group = signal_leader_group(pid);
+        match self.injected_group_refusal(group) {
             // Seatbelt can refuse a group that holds only its exited leader.
-            Err(Error::PermissionDenied)
-                if child_exited(pid) == Ok(true) && only_exited_leader(pid) => {}
+            Err(Error::PermissionDenied) => match self.exited(Probe::GroupRefused, pid) {
+                Ok(true) if only_exited_leader(pid) => {}
+                Ok(_) => note(&mut first, Err(Error::PermissionDenied)),
+                Err(error) => return lost(self, &mut first, error),
+            },
             result => note(&mut first, result),
         }
-        if child_exited(pid) == Ok(false) {
-            self.count_signal();
-            note(&mut first, self.child.kill().map_err(io_error));
+        match self.exited(Probe::AfterGroup, pid) {
+            Ok(false) => {
+                self.count_signal();
+                note(&mut first, self.child.kill().map_err(io_error));
+            }
+            Ok(true) => {}
+            Err(error) => return lost(self, &mut first, error),
         }
         first.map_or(Ok(()), Err)
     }
 
-    /// Whether the unreaped leader has exited, leaving it waitable.
-    fn exited(&mut self, pid: Pid) -> rustix::io::Result<bool> {
+    /// Whether the unreaped leader has exited, leaving it waitable. Every
+    /// caller hands an error to `lose`.
+    fn exited(&mut self, _at: Probe, pid: Pid) -> rustix::io::Result<bool> {
         #[cfg(test)]
-        if let Some(error) = self.wait_error.take() {
+        if let Some(error) = self.injected_wait_error(_at) {
             return Err(error);
         }
         child_exited(pid)
     }
 
+    #[cfg(test)]
+    fn injected_wait_error(&mut self, at: Probe) -> Option<rustix::io::Errno> {
+        match self.wait_error {
+            Some((probe, error)) if probe == at => {
+                self.wait_error = None;
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn injected_group_refusal(&mut self, result: Result<()>) -> Result<()> {
+        if std::mem::take(&mut self.refuse_group) {
+            Err(Error::PermissionDenied)
+        } else {
+            result
+        }
+    }
+
+    #[cfg(not(test))]
+    fn injected_group_refusal(&mut self, result: Result<()>) -> Result<()> {
+        result
+    }
+
     /// A wait failed unexpectedly: the agent no longer holds the leader's
-    /// ID. Signal nothing more and hand the cleanup over.
+    /// ID. Signal nothing more, never wait on that ID again (another child
+    /// of the agent may hold it by now), and hand the cleanup over. The
+    /// record stays whatever happens to the process afterwards.
     fn lose(&mut self, error: rustix::io::Errno) {
         self.lost = true;
         self.record(os_error(error));
@@ -520,6 +565,10 @@ impl Running {
         if self.reaped || self.lost {
             return;
         }
+        #[cfg(test)]
+        if let Some(error) = self.injected_wait_error(Probe::Collect) {
+            return self.lose(error);
+        }
         match self.child.try_wait() {
             Ok(Some(status)) => {
                 self.code = status.code();
@@ -559,7 +608,7 @@ impl Running {
         let Some(pid) = self.leader() else {
             return self.finish(ProcessState::Exited);
         };
-        match self.exited(pid) {
+        match self.exited(Probe::Running, pid) {
             Ok(true) => self.finish(ProcessState::Exited),
             Ok(false) => Ok(()),
             Err(error) => {
@@ -626,6 +675,22 @@ fn settle<'a>(processes: impl IntoIterator<Item = &'a mut Running>) {
     for process in processes {
         process.hand_over();
     }
+}
+
+/// The points where cleanup probes the leader with a non-blocking wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Probe {
+    /// A running process's liveness check on a tick.
+    Running,
+    /// The start of a signal round.
+    Round,
+    /// After the group signal was refused.
+    GroupRefused,
+    /// After the group signal, before signalling the leader itself.
+    AfterGroup,
+    /// The collecting wait (`try_wait`). Only tests name it.
+    #[cfg(test)]
+    Collect,
 }
 
 fn child_exited(pid: Pid) -> rustix::io::Result<bool> {
@@ -1405,41 +1470,81 @@ mod tests {
     }
 
     /// Invariant 1 rests on exclusive reaping. A leader collected by
-    /// something else (`ECHILD`), or any other unexpected wait error, means
-    /// the agent no longer holds its ID: no process or group number is
-    /// signalled, and the cleanup is recorded as unresolved.
+    /// something else (`ECHILD`), or any other unexpected wait error at any
+    /// probe point of the cleanup, means the agent no longer holds its ID:
+    /// no process or group number is signalled after the failed probe, the
+    /// leader is never waited on again, and the cleanup is recorded as
+    /// unresolved and returned by `shutdown`, even when the process exits
+    /// (the group signal sent before the failed probe kills it) and a wait
+    /// would now succeed.
     #[test]
     fn unexpected_wait_error_signals_nothing_and_is_unresolved() {
         let limits = Limits::default();
-        for external in [true, false] {
+        let cases = [
+            (None, false),
+            (Some(Probe::Running), false),
+            (Some(Probe::Round), false),
+            (Some(Probe::GroupRefused), true),
+            (Some(Probe::AfterGroup), false),
+            (Some(Probe::Collect), false),
+        ];
+        for (probe, refuse_group) in cases {
             let mut processes = Processes::default();
             processes
                 .run(fixture("/bin/sleep", &["30"]), directory(), &limits, 1)
                 .unwrap();
             let process = &mut processes.commands.get_mut(&1).unwrap().process;
             let pid = process.leader().unwrap();
-            if external {
-                // Another reaper collects the leader behind the agent's back.
-                process.child.kill().unwrap();
-                process::waitpid(Some(pid), process::WaitOptions::empty())
-                    .unwrap()
-                    .unwrap();
-            } else {
-                process.wait_error = Some(rustix::io::Errno::INVAL);
+            match probe {
+                None => {
+                    // Another reaper collects the leader behind the agent's back.
+                    process.child.kill().unwrap();
+                    process::waitpid(Some(pid), process::WaitOptions::empty())
+                        .unwrap()
+                        .unwrap();
+                }
+                Some(probe) => {
+                    process.wait_error = Some((probe, rustix::io::Errno::INVAL));
+                    process.refuse_group = refuse_group;
+                }
             }
-            assert!(processes.cancel(CommandId { command: 1 }).is_err());
+            if probe == Some(Probe::Running) {
+                processes.tick(Instant::now(), &limits).unwrap();
+            }
+            let _ = processes.cancel(CommandId { command: 1 });
             let process = &processes.commands.get(&1).unwrap().process;
-            assert_eq!(process.numeric_signals, 0, "external reaper: {external}");
-            assert!(process.leader().is_none());
-            assert!(process.settled());
-            processes.tick(Instant::now(), &limits).unwrap();
-            assert_eq!(
-                processes.unresolved(),
-                vec![UnresolvedCleanup {
-                    resource: Resource::Command(1),
-                    failure: Error::Io,
-                }]
+            assert!(process.lost, "probe {probe:?}");
+            assert!(process.leader().is_none(), "probe {probe:?}");
+            assert!(process.settled(), "probe {probe:?}");
+            assert!(process.wait_error.is_none(), "probe {probe:?} was reached");
+            let signalled = process.numeric_signals;
+            // Signals before the failed probe: none when the leader was
+            // already gone or the first probe failed, the group signal when
+            // a later probe failed, at most group and leader before the
+            // collecting wait.
+            let expected = match probe {
+                None | Some(Probe::Running | Probe::Round) => 0..=0,
+                Some(Probe::GroupRefused | Probe::AfterGroup) => 1..=1,
+                Some(Probe::Collect) => 1..=2,
+            };
+            assert!(
+                expected.contains(&signalled),
+                "probe {probe:?}: {signalled}"
             );
+            // The leader exits (the group signal killed it), but nothing
+            // waits on it, signals it or drops its record.
+            std::thread::sleep(Duration::from_millis(50));
+            for _ in 0..5 {
+                processes.tick(Instant::now(), &limits).unwrap();
+            }
+            let process = &processes.commands.get(&1).unwrap().process;
+            assert_eq!(process.numeric_signals, signalled, "probe {probe:?}");
+            assert!(!process.reaped, "probe {probe:?}: never waited on again");
+            let record = vec![UnresolvedCleanup {
+                resource: Resource::Command(1),
+                failure: Error::Io,
+            }];
+            assert_eq!(processes.unresolved(), record, "probe {probe:?}");
             let status = processes
                 .inspect(
                     Inspect {
@@ -1452,12 +1557,13 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 (status.state, status.failure),
-                (ProcessState::Failed, Some(Error::Io))
+                (ProcessState::Failed, Some(Error::Io)),
+                "probe {probe:?}"
             );
-            if !external {
-                // The agent signalled nothing; end the fixture here.
-                let process = &mut processes.commands.get_mut(&1).unwrap().process;
-                process.child.kill().unwrap();
+            assert_eq!(processes.shutdown(), record, "probe {probe:?}");
+            if probe.is_some() {
+                // The agent no longer touches the fixture; end it here.
+                let _ = process::kill_process(pid, Signal::KILL);
                 process::waitpid(Some(pid), process::WaitOptions::empty()).unwrap();
             }
         }
@@ -1933,7 +2039,12 @@ mod tests {
         }
         assert_eq!(code.matches("kill_process_group(").count(), 1);
         assert_eq!(code.matches("signal_leader_group(").count(), 2);
-        assert!(code.contains("match signal_leader_group(pid)"));
+        assert!(code.contains("let group = signal_leader_group(pid);"));
+        assert!(code.contains("match self.injected_group_refusal(group)"));
+        // Every probe of the leader goes through `exited`, whose errors
+        // each caller hands to `lose`.
+        assert_eq!(code.matches("child_exited(").count(), 2);
+        assert_eq!(code.matches("self.exited(").count(), 4);
         assert!(code.contains("let Some(pid) = self.leader() else"));
     }
 }

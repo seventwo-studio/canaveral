@@ -2869,8 +2869,18 @@ coverage:
       - job: core/capability-agent
         tests:
           - canaveral_agent::files::tests::workspace_must_be_a_mount_root
+          - canaveral_agent::files::tests::mount_root_accepts_only_a_positive_kernel_answer
+          - canaveral_agent::files::tests::mount_root_check_infers_nothing_from_the_parent
           - canaveral_agent::files::tests::reverification_does_not_traverse_a_leaf_mount
           - canaveral_agent::unix::tests::agent_refuses_a_workspace_that_is_not_a_mount_root
+          - canaveral_agent::unix::tests::unverified_mount_root_refuses_with_a_typed_error
+          - agent_conformance::executable_refuses_a_workspace_that_is_not_a_mount_root
+  - capabilities:
+      - feature:agent-shipped-binary-has-no-workspace-opt-out
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::shipped_binary_has_no_workspace_opt_out
           - agent_conformance::executable_refuses_a_workspace_that_is_not_a_mount_root
   - capabilities:
       - feature:agent-workspace-boundary
@@ -3054,6 +3064,16 @@ coverage:
         tests:
           - agent_conformance::unacknowledged_agent_abort_closes_the_channel
           - agent_conformance::abort_deadline_caps_a_blocked_write
+          - agent_conformance::abort_deadline_holds_while_a_target_call_blocks
+          - agent_conformance::no_byte_after_the_abort_deadline_on_a_real_pipe
+          - canaveral_agent::server::tests::every_write_call_checks_the_deadline
+          - canaveral_agent::server::tests::an_expired_frame_writes_nothing
+  - capabilities:
+      - feature:agent-no-work-after-close
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::queued_call_never_runs_after_close
           - agent_conformance::abort_deadline_holds_while_a_target_call_blocks
   - capabilities:
       - feature:agent-node-driver-peer-faults

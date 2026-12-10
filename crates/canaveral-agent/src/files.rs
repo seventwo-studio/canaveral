@@ -244,6 +244,107 @@ struct Root {
     identity: Stat,
 }
 
+/// The kernel's answer to whether the workspace root is a mount root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MountRoot {
+    /// The kernel reports that a filesystem is mounted on this directory.
+    Yes,
+    /// The kernel reports that it is not a mount root.
+    No,
+    /// The kernel gave no answer: an old kernel, a filtered call, an
+    /// unsupported attribute or any error.
+    Unverified,
+}
+
+/// Linux: only `statx` reporting `STATX_ATTR_MOUNT_ROOT` as supported in
+/// the attributes mask counts, set or clear. A kernel before 5.8, a
+/// sandbox that filters `statx`, and every error leave the root unverified.
+#[cfg(target_os = "linux")]
+fn statx_mount_root(
+    answer: std::result::Result<(rustix::fs::StatxAttributes, rustix::fs::StatxAttributes), Errno>,
+) -> MountRoot {
+    use rustix::fs::StatxAttributes;
+    match answer {
+        Ok((mask, attributes)) if mask.contains(StatxAttributes::MOUNT_ROOT) => {
+            if attributes.contains(StatxAttributes::MOUNT_ROOT) {
+                MountRoot::Yes
+            } else {
+                MountRoot::No
+            }
+        }
+        Ok(_) | Err(_) => MountRoot::Unverified,
+    }
+}
+
+/// macOS: `fgetattrlist` with `ATTR_CMN_RETURNED_ATTRS` and
+/// `ATTR_DIR_MOUNTSTATUS`. `Ok(None)` when the kernel did not return the
+/// mount status.
+#[cfg(target_os = "macos")]
+fn dir_mount_status(fd: &File) -> std::result::Result<Option<u32>, Errno> {
+    #[repr(C, packed(4))]
+    struct Reply {
+        length: u32,
+        returned: libc::attribute_set_t,
+        status: u32,
+    }
+    let mut list = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: libc::ATTR_DIR_MOUNTSTATUS,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut reply = Reply {
+        length: 0,
+        returned: libc::attribute_set_t {
+            commonattr: 0,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        },
+        status: 0,
+    };
+    // SAFETY: both pointers refer to live, initialized values of the sizes
+    // passed; the kernel writes at most `size_of::<Reply>()` bytes.
+    let result = unsafe {
+        libc::fgetattrlist(
+            std::os::fd::AsRawFd::as_raw_fd(fd),
+            (&raw mut list).cast(),
+            (&raw mut reply).cast(),
+            std::mem::size_of::<Reply>(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO));
+    }
+    let returned = reply.returned.dirattr;
+    let length = reply.length;
+    if returned & libc::ATTR_DIR_MOUNTSTATUS == 0
+        || (length as usize) < std::mem::size_of::<Reply>()
+    {
+        return Ok(None);
+    }
+    Ok(Some(reply.status))
+}
+
+/// macOS: only a returned mount status with `DIR_MNTSTATUS_MNTPOINT` set
+/// counts. The kernel sets it for the root directory of every mounted
+/// filesystem, including `/`, and not for a firmlink or an ordinary
+/// directory. An unreturned status and every error leave the root
+/// unverified.
+#[cfg(target_os = "macos")]
+fn mount_status_mount_root(answer: std::result::Result<Option<u32>, Errno>) -> MountRoot {
+    match answer {
+        Ok(Some(status)) if status & libc::DIR_MNTSTATUS_MNTPOINT != 0 => MountRoot::Yes,
+        Ok(Some(_)) => MountRoot::No,
+        Ok(None) | Err(_) => MountRoot::Unverified,
+    }
+}
+
 /// A leaf whose type was checked. On Linux with `openat2` it holds the
 /// inode open with `O_PATH`, so no other file can take its inode number
 /// before the re-verification.
@@ -277,31 +378,22 @@ impl Root {
         Ok(Self { file, identity })
     }
 
-    /// Whether the root directory is the root of a mount. Linux 5.8 and later
-    /// report `STATX_ATTR_MOUNT_ROOT`, which also recognizes a bind mount of
-    /// a directory on the same filesystem. Elsewhere, and on older kernels,
-    /// the root counts as a mount root when its parent is on another device
-    /// or is the root itself; a same-device bind mount root is then not
-    /// recognized and is refused.
-    fn is_mount_root(&self) -> std::result::Result<bool, Errno> {
+    /// The kernel's own answer to whether the root directory is the root
+    /// of a mount. Nothing is inferred: anything but a positive answer from
+    /// the kernel is a refusal.
+    fn mount_root(&self) -> MountRoot {
         #[cfg(target_os = "linux")]
         {
-            use rustix::fs::{StatxAttributes, StatxFlags};
-            match fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS) {
-                Ok(status)
-                    if status
-                        .stx_attributes_mask
-                        .contains(StatxAttributes::MOUNT_ROOT) =>
-                {
-                    return Ok(status.stx_attributes.contains(StatxAttributes::MOUNT_ROOT));
-                }
-                // An older kernel, or a sandbox that filters statx.
-                Ok(_) | Err(Errno::NOSYS | Errno::PERM) => {}
-                Err(error) => return Err(error),
-            }
+            use rustix::fs::StatxFlags;
+            statx_mount_root(
+                fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS)
+                    .map(|status| (status.stx_attributes_mask, status.stx_attributes)),
+            )
         }
-        let parent = fs::statat(&self.file, "..", AtFlags::SYMLINK_NOFOLLOW)?;
-        Ok(parent.st_dev != self.identity.st_dev || same_inode(&parent, &self.identity))
+        #[cfg(target_os = "macos")]
+        {
+            mount_status_mount_root(dir_mount_status(&self.file))
+        }
     }
 
     /// Resolve `path` beneath the root descriptor. Every operation resolves
@@ -504,20 +596,19 @@ pub(crate) enum Refusal {
     Open(Error),
     /// The root is not the root of its own mount.
     NotMountRoot,
+    /// The kernel gave no answer whether the root is a mount root.
+    MountUnverified,
 }
 
 impl Files {
     pub fn new(path: &OsPath, precondition: Precondition) -> std::result::Result<Self, Refusal> {
         let root = Root::open(path).map_err(Refusal::Open)?;
         match precondition {
-            Precondition::Verify => {
-                if !root
-                    .is_mount_root()
-                    .map_err(|error| Refusal::Open(os_error(error)))?
-                {
-                    return Err(Refusal::NotMountRoot);
-                }
-            }
+            Precondition::Verify => match root.mount_root() {
+                MountRoot::Yes => {}
+                MountRoot::No => return Err(Refusal::NotMountRoot),
+                MountRoot::Unverified => return Err(Refusal::MountUnverified),
+            },
             #[cfg(any(test, feature = "unverified-workspace"))]
             Precondition::Unverified => {}
         }
@@ -1063,8 +1154,8 @@ mod tests {
 
     /// The mount precondition is checked when the workspace is opened. A
     /// temporary directory is not the root of a mount and is refused; the
-    /// filesystem root and `/dev` are mount roots on Linux and macOS and are
-    /// accepted. This needs no privileges.
+    /// filesystem root and `/dev` (and the data volume on macOS) are mount
+    /// roots on Linux and macOS and are accepted. This needs no privileges.
     #[test]
     fn workspace_must_be_a_mount_root() {
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -1077,13 +1168,118 @@ mod tests {
             Files::new(&root.path().join("nested"), Precondition::Verify),
             Err(Refusal::NotMountRoot)
         ));
-        for mount in ["/", "/dev"] {
+        let mut mounts = vec!["/", "/dev"];
+        if cfg!(target_os = "macos") {
+            // The data volume has the same `st_dev` as `/` and its `..` is
+            // on that device: only the kernel's answer recognizes it.
+            mounts.push("/System/Volumes/Data");
+        }
+        for mount in mounts {
             assert!(
                 Files::new(OsPath::new(mount), Precondition::Verify).is_ok(),
                 "{mount} is a mount root"
             );
         }
         assert!(Files::new(root.path(), Precondition::Unverified).is_ok());
+    }
+
+    /// A `chroot` directory on an ordinary mount has `..` resolving to
+    /// itself, which an inference from `..` accepted. The kernel's answer
+    /// is the only evidence: nothing in the check reads `..` or compares
+    /// devices.
+    #[test]
+    fn mount_root_check_infers_nothing_from_the_parent() {
+        let source = include_str!("files.rs");
+        let check = &source[source.find("fn mount_root(&self)").unwrap()..];
+        let check = &check[..check.find("\n    }\n").unwrap()];
+        assert!(!check.contains("\"..\""), "{check}");
+        assert!(!check.contains("st_dev"), "{check}");
+        assert!(!check.contains("same_inode"), "{check}");
+    }
+
+    /// Linux: only `STATX_ATTR_MOUNT_ROOT` reported as supported and set
+    /// accepts. An old kernel without the attribute in the mask, a sandbox
+    /// that filters `statx`, and every error refuse as unverified.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_root_accepts_only_a_positive_kernel_answer() {
+        use rustix::fs::StatxAttributes as A;
+        let mount = A::MOUNT_ROOT;
+        let other = A::IMMUTABLE;
+        assert_eq!(statx_mount_root(Ok((mount, mount))), MountRoot::Yes);
+        assert_eq!(statx_mount_root(Ok((mount | other, mount))), MountRoot::Yes);
+        assert_eq!(statx_mount_root(Ok((mount, A::empty()))), MountRoot::No);
+        assert_eq!(statx_mount_root(Ok((mount, other))), MountRoot::No);
+        // Not in the mask: the kernel does not report the attribute, even
+        // if the bit happens to be set.
+        assert_eq!(
+            statx_mount_root(Ok((A::empty(), A::empty()))),
+            MountRoot::Unverified
+        );
+        assert_eq!(
+            statx_mount_root(Ok((A::empty(), mount))),
+            MountRoot::Unverified
+        );
+        assert_eq!(statx_mount_root(Ok((other, mount))), MountRoot::Unverified);
+        for error in [
+            Errno::NOSYS,
+            Errno::PERM,
+            Errno::ACCESS,
+            Errno::INVAL,
+            Errno::IO,
+        ] {
+            assert_eq!(
+                statx_mount_root(Err(error)),
+                MountRoot::Unverified,
+                "{error:?}"
+            );
+        }
+    }
+
+    /// macOS: only a returned mount status with `DIR_MNTSTATUS_MNTPOINT`
+    /// accepts. A status the kernel did not return and every error refuse
+    /// as unverified; a trigger flag alone is not a mount point.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mount_root_accepts_only_a_positive_kernel_answer() {
+        const TRIGGER: u32 = 0x2;
+        assert_eq!(
+            mount_status_mount_root(Ok(Some(libc::DIR_MNTSTATUS_MNTPOINT))),
+            MountRoot::Yes
+        );
+        assert_eq!(
+            mount_status_mount_root(Ok(Some(libc::DIR_MNTSTATUS_MNTPOINT | TRIGGER))),
+            MountRoot::Yes
+        );
+        assert_eq!(mount_status_mount_root(Ok(Some(0))), MountRoot::No);
+        assert_eq!(mount_status_mount_root(Ok(Some(TRIGGER))), MountRoot::No);
+        assert_eq!(mount_status_mount_root(Ok(None)), MountRoot::Unverified);
+        for error in [
+            Errno::NOSYS,
+            Errno::PERM,
+            Errno::ACCESS,
+            Errno::INVAL,
+            Errno::IO,
+        ] {
+            assert_eq!(
+                mount_status_mount_root(Err(error)),
+                MountRoot::Unverified,
+                "{error:?}"
+            );
+        }
+        // The live kernel answer for a firmlink and an ordinary directory.
+        for directory in ["/Users", "/Applications", "/private/tmp"] {
+            let file = File::open(directory).unwrap();
+            assert_eq!(dir_mount_status(&file), Ok(Some(0)), "{directory}");
+        }
+        for mount in ["/", "/dev", "/System/Volumes/Data"] {
+            let file = File::open(mount).unwrap();
+            assert_eq!(
+                mount_status_mount_root(dir_mount_status(&file)),
+                MountRoot::Yes,
+                "{mount}"
+            );
+        }
     }
 
     /// The re-verification before a mutation uses the same lookup as the

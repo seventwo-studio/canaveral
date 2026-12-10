@@ -2,6 +2,12 @@
 
 //! A capability adapter for an already isolated guest. It opens no listener.
 
+// The opt-out from the mount check exists for tests only.
+#[cfg(all(feature = "unverified-workspace", not(debug_assertions)))]
+compile_error!(
+    "the unverified-workspace feature is for test builds only and needs debug assertions"
+);
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod files;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -24,7 +30,10 @@ pub use unsupported::Agent;
 
 #[cfg(unix)]
 mod broker;
+pub mod executable;
 mod server;
+#[cfg(unix)]
+pub mod stdio;
 #[cfg(unix)]
 pub use broker::{broker_from_fd, serve_broker};
 pub use server::{serve, serve_with_tick, ServedTarget, Shared, TICK};
@@ -42,6 +51,11 @@ pub enum StartError {
     /// The workspace root is not the root of its own mount. File
     /// confinement rests on that precondition, so the agent serves nothing.
     WorkspaceNotMountRoot,
+    /// The kernel gave no positive answer whether the workspace root is the
+    /// root of its own mount (an old kernel, a filtered call, an
+    /// unsupported attribute or an error). The agent infers nothing and
+    /// serves nothing.
+    WorkspaceMountUnverified,
 }
 
 impl std::fmt::Display for StartError {
@@ -54,6 +68,9 @@ impl std::fmt::Display for StartError {
             Self::Workspace(error) => write!(f, "cannot open the workspace root: {error:?}"),
             Self::WorkspaceNotMountRoot => {
                 f.write_str("the workspace root is not the root of its own mount")
+            }
+            Self::WorkspaceMountUnverified => {
+                f.write_str("the workspace root could not be verified as the root of its own mount")
             }
         }
     }
