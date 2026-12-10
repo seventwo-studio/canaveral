@@ -10,6 +10,7 @@ let package = Package(
         .executable(name: "CanaveralAssignedGuest", targets: ["CanaveralAssignedGuest"]),
         .executable(name: "CanaveralGuest", targets: ["CanaveralGuest"]),
         .executable(name: "CanaveralVMCheck", targets: ["CanaveralVMCheck"]),
+        .executable(name: "CanaveralVMHelper", targets: ["CanaveralVMHelper"]),
         .executable(name: "CanaveralVMRunner", targets: ["CanaveralVMRunner"])
     ], targets: [
         .target(name: "CanaveralGuestPTYSupport"),
@@ -22,5 +23,13 @@ let package = Package(
         .executableTarget(name: "CanaveralGuest", dependencies: ["CanaveralVMCore", "CanaveralGuestDesktop"], path: "Apps/GuestHelper"),
         .executableTarget(name: "CanaveralVMCheck", dependencies: ["CanaveralMachines"], path: "Tests/VMConfigurationCheck"),
         .executableTarget(name: "CanaveralVMRunner", dependencies: ["CanaveralVMCore", "CanaveralMachines"], path: "Apps/VMRunner"),
+        .target(name: "CanaveralVMHelperCore"),
+        .target(name: "CanaveralVMHelperPower", linkerSettings: [.linkedFramework("IOKit")]),
+        .executableTarget(name: "CanaveralVMHelper", dependencies: ["CanaveralVMHelperCore", "CanaveralVMHelperPower"]),
+        .executableTarget(name: "CanaveralVMWatchdogFixture", dependencies: ["CanaveralVMHelperCore"],
+                          path: "Tests/VMWatchdogFixture"),
+        .testTarget(name: "CanaveralVMHelperTests", dependencies: [
+            "CanaveralVMHelper", "CanaveralVMHelperCore", "CanaveralVMWatchdogFixture"
+        ]),
         .testTarget(name: "CanaveralMachineTests", dependencies: ["CanaveralVMCore", "CanaveralMachines"])
     ])

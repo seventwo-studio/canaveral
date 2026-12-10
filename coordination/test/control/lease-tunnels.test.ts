@@ -1306,20 +1306,33 @@ test("a replayed open after a lost reply attaches the one tunnel; runner and con
 
 test("the isolation probe still fences a leaky guest on a host that offers tunnels, before any tunnel can exist", { skip, timeout: 120000 }, async t => {
   const h = await harness(t, 1, { tunnels: true, guest: "leaky" }), app = await h.application(2);
+  const provider = h.runner().runtimes.get("android");
+  assert.ok(provider instanceof AndroidProvider);
+  const remove = provider.removeOwnedStorage.bind(provider);
+  let launch: RecordValue | undefined, isolationPassed: boolean | undefined;
+  t.mock.method(provider, "removeOwnedStorage", async (...args: Parameters<typeof remove>) => {
+    const storage = h.storage(String(args[0].id));
+    const file = join(storage, "launch.json");
+    if (existsSync(file)) {
+      launch = JSON.parse(readFileSync(file, "utf8"));
+      isolationPassed = existsSync(join(storage, "lease-isolation.json"));
+    }
+    return remove(...args);
+  });
   const id = randomUUID();
   assert.equal((await h.api("POST", "/v1/requests", { id, kind: "lease", intent: { templateId: h.image.id, templateRevision: "1", arch, ttlSeconds: 60 } }, app)).status, 201);
   let machineId = "";
   await until(async () => { const lease = (await h.api("GET", `/v1/leases/${id}`, undefined, app)).body; machineId = lease.members?.[0]?.machineId ?? ""; return !!machineId; }, "admitted member");
-  // The launch still carries every isolation argument.
-  await until(() => existsSync(join(h.storage(machineId), "launch.json")), "the launch record");
-  assert.deepEqual(JSON.parse(readFileSync(join(h.storage(machineId), "launch.json"), "utf8")).argv.slice(-LEASE_ISOLATION_ARGUMENTS.length), LEASE_ISOLATION_ARGUMENTS);
   const views: string[] = [];
   await until(async () => { const lease = (await h.api("GET", `/v1/leases/${id}`, undefined, app)).body; views.push(lease.state); return lease.state === "failed"; }, "failed lease", 30000);
   assert.ok(!views.includes("ready"), "the lease never became ready");
-  assert.equal(existsSync(join(h.storage(machineId), "lease-isolation.json")), false);
   assert.ok((await h.api("POST", `/v1/leases/${id}/credential`, {}, app)).status >= 400, "no key is issued for a fenced lease");
   assert.equal(h.calls(machineId, "reverse --no-rebind") + h.calls(machineId, "forward --no-rebind"), 0, "no mapping was ever installed");
   await cleaned(h, app, id);
+  assert.equal(launch?.machineId, machineId);
+  assert.ok(Array.isArray(launch?.argv));
+  assert.deepEqual(launch.argv.slice(-LEASE_ISOLATION_ARGUMENTS.length), LEASE_ISOLATION_ARGUMENTS);
+  assert.equal(isolationPassed, false);
   assert.deepEqual(await h.reserved(), { cpu: 0, memoryMiB: 0, diskGiB: 0 });
 });
 
