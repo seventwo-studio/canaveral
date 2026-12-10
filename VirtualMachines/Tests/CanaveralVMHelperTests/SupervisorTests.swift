@@ -25,6 +25,7 @@ private final class Clock: @unchecked Sendable {
     var installationGate: CheckedContinuation<Bool, Never>?
     var onInstall: (() -> Void)?
     var onInstallExit: (() -> Void)?
+    var completedInstallError: PolicyError?
     var installationRecords: [InstallPhase] = []
     var failingOutcome: InstallPhase?
     var onOutcomeWriteFailure: (() -> Void)?
@@ -37,6 +38,7 @@ private final class Clock: @unchecked Sendable {
         }
         defer { onInstallExit?() }
         guard completed else { throw PolicyError.installFailed }
+        if let completedInstallError { throw completedInstallError }
     }
     func cancelInstallation() { events.append("cancel install") }
     func recordInstallation(_ phase: InstallPhase, reason: PolicyError?) throws {
@@ -137,6 +139,56 @@ final class SupervisorTests: XCTestCase {
         XCTAssertTrue(guest.requiresInstallation)
         XCTAssertEqual(guest.installationRecords, [.installing, .install_cancelled])
         XCTAssertThrowsError(try supervisor.install()) { XCTAssertEqual($0 as? PolicyError, .expired) }
+    }
+
+    @MainActor func testDetachDuringInstallCancelsAndWaitsForInstaller() async throws {
+        let guest = FakeGuest()
+        guest.requiresInstallation = true
+        let supervisor = Supervisor(guest: guest, supervised: true)
+        try supervisor.arm(instant: UInt64.max, epoch: 1)
+        let entered = expectation(description: "installer entered")
+        guest.onInstall = { entered.fulfill() }
+        try supervisor.install()
+        await fulfillment(of: [entered], timeout: 2)
+        guest.state = .running
+        let paused = await supervisor.detach()
+        XCTAssertFalse(paused)
+        let pending = await supervisor.parentDied()
+        XCTAssertFalse(pending)
+        XCTAssertEqual(guest.events, ["install", "cancel install"])
+        let exited = expectation(description: "installer callback after control loss")
+        guest.onInstallExit = { exited.fulfill() }
+        guest.state = .stopped
+        guest.installationGate?.resume(returning: true)
+        await fulfillment(of: [exited], timeout: 2)
+        XCTAssertEqual(guest.installationRecords, [.installing, .install_cancelled])
+        XCTAssertTrue(supervisor.stopConfirmed)
+    }
+
+    @MainActor func testInstallHaltTimeoutFencesButPreservesUnknownOutcome() async throws {
+        let guest = FakeGuest()
+        guest.requiresInstallation = true
+        guest.completedInstallError = .installOutcomeUnavailable
+        let supervisor = Supervisor(guest: guest, supervised: true)
+        try supervisor.arm(instant: UInt64.max, epoch: 1)
+        let entered = expectation(description: "installer entered")
+        guest.onInstall = { entered.fulfill() }
+        try supervisor.install()
+        await fulfillment(of: [entered], timeout: 2)
+        let exited = expectation(description: "proved installer completion without proved halt")
+        guest.onInstallExit = { exited.fulfill() }
+        guest.state = .running
+        guest.installationGate?.resume(returning: true)
+        await fulfillment(of: [exited], timeout: 2)
+        XCTAssertEqual(supervisor.state, .unknown)
+        XCTAssertFalse(supervisor.stopConfirmed)
+        XCTAssertTrue(supervisor.needsFence)
+        let stopped = await supervisor.tick()
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(guest.events, ["install", "stop"])
+        XCTAssertTrue(supervisor.stopConfirmed)
+        XCTAssertEqual(supervisor.state, .unknown)
+        XCTAssertEqual(guest.installationRecords, [.installing])
     }
 
     @MainActor func testSuccessfulInstallReplaysBeforeExplicitBoot() async throws {

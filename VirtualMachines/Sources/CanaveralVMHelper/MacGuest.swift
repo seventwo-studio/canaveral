@@ -32,11 +32,23 @@ private func ownedMacFile(_ path: URL) throws -> stat {
     return info
 }
 
-private func readOptional<T: Decodable>(_ type: T.Type, at url: URL) throws -> T? {
+private func readOptional<T: Decodable>(_ type: T.Type, at url: URL,
+                                        flushIn directory: URL? = nil) throws -> T? {
+    let access = directory == nil ? O_RDONLY : O_RDWR
+    let fd = open(url.path, access | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    if fd < 0 && errno == ENOENT { return nil }
+    guard fd >= 0 else { throw ConfigurationError.invalidBase }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     var info = stat()
-    if lstat(url.path, &info) != 0 && errno == ENOENT { return nil }
-    _ = try ownedMacFile(url)
-    return try JSONDecoder().decode(type, from: Data(contentsOf: url))
+    guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
+          info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0
+    else { throw ConfigurationError.invalidBase }
+    let value = try JSONDecoder().decode(type, from: file.readToEnd() ?? Data())
+    if let directory {
+        try file.synchronize()
+        try syncVMReceiptDirectory(directory)
+    }
+    return value
 }
 
 func openRestore(_ media: Spec.RestoreBoot.Image) throws -> FileHandle {
@@ -326,9 +338,15 @@ private struct MacInstallOutcome: Codable {
         let auxiliary = directory.appendingPathComponent(auxiliaryName)
         let prior = try readOptional(OwnedMacPlatform.self, at: platformURL)
         guard prior?.instance == run.instance || prior == nil else { throw ConfigurationError.invalidBase }
+        let entries = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let attempts = entries.filter { $0.lastPathComponent.hasPrefix("mac-install-") }
+        let completion = try prior.flatMap { try installedReceipt($0, in: directory, attempts: attempts) }
+        // An attempt without a completion receipt can still have written a bootable disk.
+        guard completion != nil || attempts.isEmpty else { throw PolicyError.installOutcomeUnavailable }
+
         let platform = VZMacPlatformConfiguration()
         let disk: FileHandle
-        if let prior, let completion = try installedReceipt(prior, in: directory) {
+        if let prior, let completion {
             guard completion.matches(auxiliary, owner: run.instance),
                   let hardware = VZMacHardwareModel(dataRepresentation: prior.hardware), hardware.isSupported,
                   let identity = VZMacMachineIdentifier(dataRepresentation: prior.identifier)
@@ -373,8 +391,8 @@ private struct MacInstallOutcome: Codable {
             try persistVMReceipt(record, named: platformName, in: directory)
         }
         try await Task.detached {
-            // A prior interrupted install can only reach this point after its
-            // generation received framework stop proof. The partial disk is disposable.
+            // Prior configuration can leave artifacts before an install is
+            // requested. A durable install attempt above blocks this rebuild.
             for path in ["disk.raw", "disk-identity.json", auxiliaryName, "mac-restore.ipsw"] {
                 let url = directory.appendingPathComponent(path)
                 if unlink(url.path) != 0 && errno != ENOENT { throw ConfigurationError.invalidBase }
@@ -389,10 +407,10 @@ private struct MacInstallOutcome: Codable {
         return Self(platform: platform, disk: disk, image: staged, directory: directory, run: run)
     }
 
-    private static func installedReceipt(_ platform: OwnedMacPlatform, in directory: URL) throws -> MacInstallReceipt? {
-        for path in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            where path.lastPathComponent.hasPrefix("mac-install-") {
-            guard let status = try readOptional(MacInstallOutcome.self, at: path), status.state == .installed else { continue }
+    private static func installedReceipt(_ platform: OwnedMacPlatform, in directory: URL,
+                                         attempts: [URL]) throws -> MacInstallReceipt? {
+        for path in attempts {
+            guard let status = try readOptional(MacInstallOutcome.self, at: path, flushIn: directory), status.state == .installed else { continue }
             guard let completion = status.completion, completion.run.instance == platform.instance,
                   completion.run.generation == status.generation else { throw ConfigurationError.invalidBase }
             return completion

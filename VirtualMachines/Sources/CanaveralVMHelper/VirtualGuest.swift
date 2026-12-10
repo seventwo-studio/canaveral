@@ -2,7 +2,10 @@ import CanaveralVMHelperCore
 import CryptoKit
 import Darwin
 import Foundation
+import struct OSLog.Logger
 import Virtualization
+
+private let installLog = Logger(subsystem: "studio.seventwo.canaveral.vmhelper", category: "install")
 
 enum ConfigurationError: String, Error {
     case unsupportedBoot = "unsupported_boot"
@@ -213,7 +216,7 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     private var agent: AgentRelay?
     #if arch(arm64)
     private let macMedia: MacGuestMaterial?
-    private var installer: VZMacOSInstaller?
+
     private var installed: Bool
     #endif
 
@@ -334,8 +337,12 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     }
     func stop() async throws {
         agent?.suspend()
-        if vm.state != .stopped { try await vm.stop() }
+        if vm.state == .stopped { return }
+        guard vm.canStop else { throw PolicyError.unproven }
+        try await vm.stop()
     }
+
+    let installOperation = MacInstallerOperation()
 
     var requiresInstallation: Bool {
         #if arch(arm64)
@@ -352,29 +359,19 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         let installer = try image.withVerifiedURL {
             VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: $0)
         }
-        self.installer = installer
-        defer { self.installer = nil }
+        let observation = MacInstallVMObservation(vm)
+        defer { withExtendedLifetime(observation) {} }
         do {
-            // Start the installer synchronously on the VM's queue before
-            // permitting cancellation to interleave on the main actor.
-            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
-                installer.install { completion.resume(with: $0) }
+            try await installOperation.run(installer) {
+                installLog.notice("checking for install halt; framework state=\(self.vm.state.rawValue, privacy: .public)")
+                return await observation.stop.wait()
             }
         }
         catch let error as VZError where error.code == .virtualMachineLimitExceeded {
             throw PolicyError.guestLimit
         }
-        guard vm.state == .stopped else { throw PolicyError.unproven }
         #else
         throw ConfigurationError.wrongOS
-        #endif
-    }
-
-    var activeInstallerProgress: Progress? {
-        #if arch(arm64)
-        installer?.progress
-        #else
-        nil
         #endif
     }
 
@@ -388,12 +385,137 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     }
 }
 
+/// A delegate or a state notification can wake the waiter. Only the current
+/// framework state supplies proof, including when a notification arrives early.
+@MainActor final class MacInstallStopWait {
+    private let events: AsyncStream<Void>
+    let changed: AsyncStream<Void>.Continuation
+    private let isStopped: () -> Bool
+
+    init(isStopped: @escaping () -> Bool) {
+        (events, changed) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.isStopped = isStopped
+    }
+
+    func wait(for budget: Duration = .seconds(2)) async -> Bool {
+        if isStopped() { return true }
+        let deadline = ContinuousClock.now + budget
+        let changed = self.changed
+        let timeout = Task {
+            do {
+                try await ContinuousClock().sleep(until: deadline)
+                changed.finish()
+            } catch {}
+        }
+        defer {
+            timeout.cancel()
+            changed.finish()
+        }
+        for await _ in events {
+            guard ContinuousClock.now < deadline else { break }
+            if isStopped() { return true }
+        }
+        // Confirm the current state at the cutoff even if a notification
+        // was coalesced with the deadline.
+        return isStopped()
+    }
+}
+
+#if arch(arm64)
+@MainActor private final class MacInstallVMObservation: NSObject, VZVirtualMachineDelegate {
+    let stop: MacInstallStopWait
+    private nonisolated let changed: AsyncStream<Void>.Continuation
+    private var observation: NSKeyValueObservation?
+
+    init(_ vm: VZVirtualMachine) {
+        let stop = MacInstallStopWait { vm.state == .stopped }
+        self.stop = stop
+        let changed = stop.changed
+        self.changed = changed
+        super.init()
+        vm.delegate = self
+        // Explicit framework stops may have a state notification without a
+        // guest-initiated stop delegate event.
+        observation = vm.observe(\.state, options: [.new]) { _, change in
+            if let state = change.newValue {
+                installLog.notice("install framework state=\(state.rawValue, privacy: .public)")
+            }
+            changed.yield(())
+        }
+    }
+
+    nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        installLog.notice("install guest-stop delegate called")
+        changed.yield(())
+    }
+
+    nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: any Error) {
+        installLog.error("install error-stop delegate called; code=\((error as NSError).code, privacy: .public)")
+        changed.yield(())
+    }
+}
+#endif
+
+@MainActor protocol MacInstaller {
+    var progress: Progress { get }
+    func beginInstallation(_ completion: @escaping MacInstallerOperation.Completion)
+}
+
+#if arch(arm64)
+extension VZMacOSInstaller: MacInstaller {
+    func beginInstallation(_ completion: @escaping MacInstallerOperation.Completion) {
+        let report: @MainActor @Sendable (Result<Void, Error>) -> Void = { result in
+            let state = self.virtualMachine.state.rawValue
+            let progress = self.progress.fractionCompleted
+            switch result {
+            case .success:
+                installLog.notice("installer callback succeeded; state=\(state, privacy: .public) progress=\(progress, privacy: .public)")
+            case .failure(let error):
+                installLog.error("installer callback failed; state=\(state, privacy: .public) progress=\(progress, privacy: .public) code=\((error as NSError).code, privacy: .public)")
+            }
+        }
+        install { result in
+            // Virtualization invokes this callback on the VM's main queue.
+            MainActor.assumeIsolated { report(result) }
+            completion(result)
+        }
+    }
+}
+#endif
+
+@MainActor final class MacInstallerOperation {
+    typealias Completion = @Sendable (Result<Void, Error>) -> Void
+    private var active: Progress?
+
+    func run(_ installer: any MacInstaller, waitForStop: () async -> Bool) async throws {
+        guard active == nil else { throw PolicyError.transition }
+        active = installer.progress
+        do {
+            defer { active = nil }
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                installer.beginInstallation { completion.resume(with: $0) }
+            }
+        }
+        guard await waitForStop() else {
+            installLog.error("installer callback succeeded; framework stop wait expired")
+            throw PolicyError.installOutcomeUnavailable
+        }
+        installLog.notice("installer callback succeeded; framework halt verified")
+    }
+
+    /// False means no framework operation has started, or its callback ran.
+    /// The supervisor fences the task before asking it to cancel.
+    @discardableResult func cancel() -> Bool {
+        guard let active else { return false }
+        if !active.isCancelled { active.cancel() }
+        return true
+    }
+}
+
 @MainActor protocol MacInstallerCancellation: Guest {
-    var activeInstallerProgress: Progress? { get }
+    var installOperation: MacInstallerOperation { get }
 }
 
 extension MacInstallerCancellation {
-    func cancelInstallation() {
-        if let progress = activeInstallerProgress, !progress.isCancelled { progress.cancel() }
-    }
+    func cancelInstallation() { installOperation.cancel() }
 }

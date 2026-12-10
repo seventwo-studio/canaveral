@@ -404,7 +404,10 @@ impl Backend for NativeBackend {
                 && !boot.is_nil()
                 && session.host == host
                 && !session.boot.is_nil()
-                && session.boot != boot);
+                && session.boot != boot
+                && self
+                    .run_slot_tool("--macos-verify-reboot", run, directory)
+                    .is_ok());
         }
         let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
             return Ok(false);
@@ -496,7 +499,7 @@ impl NativeBackend {
         let result = (|| {
             serde_json::to_writer(helper.stdin.take().ok_or_else(unknown)?, run)
                 .map_err(|_| unknown())?;
-            let deadline = Instant::now() + Duration::from_millis(350);
+            let deadline = Instant::now() + Duration::from_millis(2500);
             while Instant::now() < deadline {
                 if let Some(status) = helper.try_wait().map_err(|_| unknown())? {
                     return if status.success() {
@@ -886,7 +889,7 @@ mod tests {
     use std::io::Read;
 
     #[test]
-    fn macos_accepts_only_same_host_verified_boot_changes_or_generation_proof() {
+    fn macos_requires_verification_of_the_slot_anchor_after_reboot() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         let host = Uuid::new_v4();
@@ -935,7 +938,10 @@ mod tests {
         );
         assert!(!backend.stopped_proof(&run, path).unwrap());
         backend.test_boot_session = Some(Uuid::new_v4());
-        assert!(backend.stopped_proof(&run, path).unwrap());
+        assert!(
+            !backend.stopped_proof(&run, path).unwrap(),
+            "owner alone cannot prove reboot"
+        );
         backend.test_host_identity = Some(Uuid::new_v4());
         assert!(!backend.stopped_proof(&run, path).unwrap());
         backend.test_host_identity = Some(host);

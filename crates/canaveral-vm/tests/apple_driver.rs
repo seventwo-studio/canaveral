@@ -25,6 +25,7 @@ enum Fault {
     StaleGeneration,
     Garble,
     ProofThenDisconnect(bool),
+    LateMacStopProof,
 }
 
 struct Guest {
@@ -38,6 +39,7 @@ struct Guest {
     launch_cut: Option<LaunchCut>,
     stop_cut: Option<StopCut>,
     proof: Option<Uuid>,
+    proof_checks_remaining: Option<usize>,
     fault: Option<Fault>,
     supervised: bool,
     started: bool,
@@ -158,6 +160,16 @@ impl Channel for FakeChannel {
                     }
                 }
                 Request::Stop { run } if run == guest.run => {
+                    if guest.fault == Some(Fault::LateMacStopProof) {
+                        guest.proof_checks_remaining = Some(3);
+                        return Ok(Frame {
+                            id: frame.id,
+                            owner: None,
+                            message: Reply::Error(DriverError::OutcomeUnknown(
+                                ErrorCode::CannotVerifyWorkloadStop,
+                            )),
+                        });
+                    }
                     if guest.fault == Some(Fault::IgnoreStop) {
                         return Err(io::ErrorKind::TimedOut.into());
                     }
@@ -248,7 +260,18 @@ impl Backend for FakeBackend {
             .lock()
             .unwrap()
             .get(&run.generation)
-            .is_some_and(|channel| channel.0.lock().unwrap().proof == Some(run.generation)))
+            .is_some_and(|channel| {
+                let mut guest = channel.0.lock().unwrap();
+                // Model a late fsync deterministically, after the old
+                // implementation's immediate proof checks have passed.
+                if let Some(remaining) = guest.proof_checks_remaining {
+                    guest.proof_checks_remaining = remaining.checked_sub(1);
+                    if remaining == 0 {
+                        guest.proof = Some(run.generation);
+                    }
+                }
+                guest.proof == Some(run.generation)
+            }))
     }
     fn probe(&self) -> Result<Probe> {
         Ok(Probe {
@@ -280,6 +303,7 @@ impl Backend for FakeBackend {
             launch_cut: cut,
             stop_cut: None,
             proof: None,
+            proof_checks_remaining: None,
             fault: None,
             supervised: false,
             started: false,
@@ -783,6 +807,22 @@ fn macos_prepare_checks_shape_digest_and_host_before_writing() {
     );
     assert_eq!(*fixture.backend.mac_preflights.lock().unwrap(), 1);
     assert_eq!(fs::read_dir(fixture.root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn macos_stop_waits_for_a_late_generation_proof() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let token = SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&token);
+    let instance = scoped
+        .prepare(Uuid::new_v4(), &mac_spec(&fixture))
+        .unwrap()
+        .instance;
+    let run = scoped.start_paused(&instance).unwrap();
+    fixture.channel(&run).0.lock().unwrap().fault = Some(Fault::LateMacStopProof);
+    assert_eq!(scoped.force_stop(&run), Ok(StopOutcome::Stopped));
+    assert_eq!(scoped.observe(&instance).unwrap().state, VmState::Stopped);
 }
 
 #[test]
