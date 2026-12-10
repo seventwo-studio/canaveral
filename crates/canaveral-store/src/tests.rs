@@ -55,7 +55,7 @@ fn command(actor: Actor, seq: u64, if_match: Option<u64>, mutation: Mutation) ->
     })
 }
 
-fn initialise(identity: Identity) -> Command {
+pub(super) fn initialise(identity: Identity) -> Command {
     command(
         Actor::Internal,
         0,

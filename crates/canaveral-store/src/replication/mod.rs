@@ -1,5 +1,6 @@
 //! Internal cluster API for control-node replication.
 
+mod admission;
 mod membership;
 mod memory;
 mod persistence;
@@ -818,11 +819,7 @@ impl Replication {
             }
             Request::Propose(command) => {
                 self.authorize(from).await?;
-                let identity = crate::Identity {
-                    installation_id: from.installation_id,
-                    node_id: from.node_id,
-                };
-                if !crate::matches_identity(&command, identity) || !bounded_command(&command) {
+                if !admission::peer_may_propose(&command, from) || !bounded_command(&command) {
                     return Err(refused());
                 }
                 Ok(Response::Outcome(self.write_local(command).await?))

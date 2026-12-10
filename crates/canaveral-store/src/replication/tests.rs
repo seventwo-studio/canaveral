@@ -938,6 +938,99 @@ async fn frame_and_membership_identity_are_checked_before_dispatch() {
     group.close().await;
 }
 
+fn report(actor: canaveral_domain::Actor, node: canaveral_domain::NodeActor, at: u64) -> Command {
+    use canaveral_domain::{CommandV2, HostPlatform, Mutation, NodeInventory};
+    Command::V2(CommandV2 {
+        actor,
+        at: 10,
+        operation: None,
+        if_match: None,
+        mutation: Mutation::ReportInventory {
+            node_id: node.node_id,
+            incarnation: node.incarnation,
+            inventory: NodeInventory {
+                platform: HostPlatform::Linux,
+                architecture: "aarch64".into(),
+                logical_cpus: 1,
+                memory_bytes: 4096,
+                gpu_memory_bytes: None,
+                reported_at: at,
+                disk: None,
+                os_name: None,
+                os_version: None,
+                virtualisation: None,
+                health: None,
+            },
+        },
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_cannot_propose_node_authority_for_another_node() {
+    use canaveral_domain::{Actor, Applied, NodeActor};
+    let seed = 30;
+    let group = Group::start(seed, 3).await;
+    group.converge(0).await;
+    let leader = group.node(0);
+    let lane = leader.replication.as_ref().unwrap();
+    // Initialise created the leader's node record; the members have none.
+    let owner = NodeActor {
+        node_id: group.id(0),
+        incarnation: 1,
+    };
+    let member = NodeActor {
+        node_id: group.id(1),
+        incarnation: 1,
+    };
+    let sender = group.identities[1];
+    let before = leader.health().await.unwrap().last_applied;
+    // The domain accepts the forged node report; the peer check must refuse
+    // it, and internal authority for another node, before it is proposed.
+    let initialise = crate::tests::initialise(leader.identity());
+    for (label, command) in [
+        ("node actor", report(Actor::Node(owner), owner, 7_000)),
+        ("internal actor", report(Actor::Internal, owner, 7_001)),
+        ("initialise", initialise),
+    ] {
+        let result = lane
+            .dispatch(sender, Request::Propose(command), &mut None)
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some(REFUSED),
+            "seed {seed}: {label}"
+        );
+    }
+    assert_eq!(
+        leader.health().await.unwrap().last_applied,
+        before,
+        "seed {seed}: a refused proposal reached the log"
+    );
+    // The member's own report is admitted and the domain decides it.
+    let own = lane
+        .dispatch(
+            sender,
+            Request::Propose(report(Actor::Node(member), member, 7_002)),
+            &mut None,
+        )
+        .await;
+    assert!(
+        matches!(
+            own,
+            Ok(Response::Outcome(Outcome::V1(Applied::Rejected(_))))
+        ),
+        "seed {seed}: own report"
+    );
+    // The leader's daemon may still report for itself.
+    assert!(matches!(
+        leader
+            .propose(report(Actor::Node(owner), owner, 7_003))
+            .await,
+        Ok(Outcome::V1(Applied::Resource(_)))
+    ));
+    group.close().await;
+}
+
 #[tokio::test]
 async fn replication_bounds_frames_appends_commands_and_peers() {
     let network = MemoryNetwork::new(197, Arc::new(TokioClock));
