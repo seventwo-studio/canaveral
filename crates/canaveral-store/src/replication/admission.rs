@@ -39,9 +39,9 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> bool {
         Mutation::PublishControlCa { node, .. } | Mutation::RotateNodeIdentity { node, .. } => {
             *node == actor
         }
-        // The actor is the activating control node; the domain checks the
-        // activated node and the certificate issuer.
-        Mutation::ActivateNode { .. } => true,
+        // The actor is the acting control node; the domain checks its control
+        // role, the target node and, for activation, the certificate issuer.
+        Mutation::ActivateNode { .. } | Mutation::ReplaceNodeEnrolmentKey { .. } => true,
         _ => false,
     }
 }
@@ -74,6 +74,7 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::ReportInventory { .. }
         | Mutation::ActivateNode { .. }
         | Mutation::PublishControlCa { .. }
+        | Mutation::ReplaceNodeEnrolmentKey { .. }
         | Mutation::Reserve { .. }
         | Mutation::Release { .. }
         | Mutation::SignIn { .. } => false,
@@ -111,12 +112,13 @@ mod tests {
     use canaveral_domain::Verifier;
     use uuid::Uuid;
 
-    const NODE_AUTHORITY: [&str; 8] = [
+    const NODE_AUTHORITY: [&str; 9] = [
         "initialise",
         "refresh_operator_setup",
         "report_inventory",
         "activate_node",
         "publish_control_ca",
+        "replace_node_enrolment_key",
         "rotate_node_identity",
         "reserve",
         "release",
@@ -170,6 +172,7 @@ mod tests {
             }
             Mutation::ActivateNode { node, .. }
             | Mutation::PublishControlCa { node, .. }
+            | Mutation::ReplaceNodeEnrolmentKey { node, .. }
             | Mutation::RotateNodeIdentity { node, .. }
             | Mutation::Reserve { node, .. }
             | Mutation::Release { node, .. } => *node = other,
@@ -194,7 +197,7 @@ mod tests {
         let commands = fixtures();
         let kinds: std::collections::BTreeSet<_> =
             commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 33, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 34, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let node_authority = NODE_AUTHORITY.contains(&kind.as_str());
             // As recorded: node and internal authority are refused from any
@@ -213,7 +216,10 @@ mod tests {
             if node_authority && kind != "refresh_operator_setup" {
                 assert_eq!(
                     peer_may_propose(&with_node(command, other_node), own),
-                    kind == "activate_node",
+                    matches!(
+                        kind.as_str(),
+                        "activate_node" | "replace_node_enrolment_key"
+                    ),
                     "{kind} naming another node"
                 );
             }
@@ -234,6 +240,7 @@ mod tests {
                         "report_inventory"
                             | "activate_node"
                             | "publish_control_ca"
+                            | "replace_node_enrolment_key"
                             | "rotate_node_identity"
                     );
                 assert_eq!(
