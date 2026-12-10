@@ -275,6 +275,13 @@ impl MemoryTransaction {
     pub(crate) fn rows(&self) -> &BTreeMap<RecordKey, Record> {
         &self.rows
     }
+
+    pub(crate) fn from_rows(rows: impl IntoIterator<Item = (RecordKey, Record)>) -> Self {
+        Self {
+            rows: rows.into_iter().collect(),
+            ..Self::default()
+        }
+    }
 }
 
 #[cfg(test)]
