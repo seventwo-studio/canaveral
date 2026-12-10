@@ -603,7 +603,15 @@ fn ingress_dropped(tunnel: &mut Tunnel, receiver: &UdpSocket, label: &str) {
         );
     }
     let received = received(receiver, from, &payload, SENT);
-    pfctl(&["-a", &pass_anchor(2), "-v", "-s", "rules"], None);
+    // Node 2's utun passes were in force throughout, so the check tested
+    // them (and a widened pass, under the mutation).
+    let passes = filter::anchor_rules(&pfctl(&["-a", &pass_anchor(2), "-v", "-s", "rules"], None))
+        .map(Anchor::rules)
+        .unwrap_or_default();
+    assert!(
+        passes.iter().any(|rule| rule.starts_with("pass in quick")),
+        "fixture failure: node 2's pass anchor held no utun pass during {label}: {passes:?}"
+    );
     println!(
         "EVIDENCE {label}: {received} of {SENT} overlay datagrams written into {} reached {to}",
         tunnel.name().to_string_lossy()
@@ -1846,6 +1854,13 @@ fn macos_wire_fixture() {
         b.packet_filter().utun_pass,
         "node 2 holds an open grant here"
     );
+    // Into node 2's address from the overlay prefix, arriving on the
+    // foreign utun: only node 2's own utun may pass such a packet in. This
+    // runs before the scoped default below, whose kernel clone inside the
+    // prefix closes node 2's gate and withdraws its utun passes.
+    let receiver = UdpSocket::bind(SocketAddr::new(ip(2), 0))
+        .expect("bind a UDP socket to node 2's overlay address");
+    ingress_dropped(&mut foreign, &receiver, "foreign-ingress-dropped");
     let interface = foreign.name().to_str().unwrap().to_owned();
     let outsider = system::bind_udp(SocketAddr::new(FOREIGN, 0), foreign_index)
         .expect("bind a UDP socket to the foreign utun");
@@ -1873,11 +1888,6 @@ fn macos_wire_fixture() {
             ip(78),
             "scoped-default-dropped",
         );
-        // Into node 2's address from the overlay prefix, arriving on the
-        // foreign utun: only node 2's own utun may pass such a packet in.
-        let receiver = UdpSocket::bind(SocketAddr::new(ip(2), 0))
-            .expect("bind a UDP socket to node 2's overlay address");
-        ingress_dropped(&mut foreign, &receiver, "foreign-ingress-dropped");
         // The dropped sends leave a kernel clone of the scoped default
         // inside the prefix. The scan leaves it to the filter.
         if let Err(error) = b.read_back() {
