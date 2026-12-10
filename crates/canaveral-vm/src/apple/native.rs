@@ -74,8 +74,8 @@ impl ControlChannel {
             if channel.broken.load(Ordering::Acquire) {
                 break;
             }
-            // Traffic and keepalive share the same gate. Skip a busy wire
-            // rather than adding work behind an in-flight operation.
+            // The helper measures idleness after an operation completes.
+            // A busy gate therefore needs no concurrent keepalive.
             let Ok(_gate) = channel.gate.try_lock() else {
                 continue;
             };
@@ -199,7 +199,6 @@ fn name_controller(current: &mut Option<Weak<AtomicBool>>, channel: &ControlChan
 #[derive(Clone)]
 pub struct NativeBackend {
     helper: PathBuf,
-    grace: Duration,
     live: Arc<Mutex<HashMap<Uuid, Arc<ControlChannel>>>>,
     attached: Arc<Mutex<HashMap<Uuid, Arc<ControlChannel>>>>,
     #[cfg(feature = "testing")]
@@ -213,7 +212,6 @@ impl NativeBackend {
         }
         Ok(Self {
             helper,
-            grace: Duration::from_secs(5),
             live: Arc::default(),
             attached: Arc::default(),
             #[cfg(feature = "testing")]
@@ -308,10 +306,8 @@ impl Backend for NativeBackend {
                     return Err(unknown());
                 }
             }
-            if !self.grace.is_zero() {
-                let file = private_fifo(&path, true).map_err(|_| unknown())?;
-                fifos.push(FifoIdentity::of(&file.metadata().map_err(|_| unknown())?));
-            }
+            let file = private_fifo(&path, true).map_err(|_| unknown())?;
+            fifos.push(FifoIdentity::of(&file.metadata().map_err(|_| unknown())?));
         }
         let gate = gate(run.generation)?;
         save(
@@ -320,7 +316,6 @@ impl Backend for NativeBackend {
                 generation: run.generation,
                 boot: self.boot_session()?,
                 ticket: Uuid::new_v4(),
-                grace_nanos: self.grace.as_nanos() as u64,
                 fifos,
             },
         )?;
@@ -493,7 +488,6 @@ struct Rendezvous {
     generation: Uuid,
     boot: Uuid,
     ticket: Uuid,
-    grace_nanos: u64,
     #[serde(default)]
     fifos: Vec<FifoIdentity>,
 }
@@ -787,14 +781,6 @@ impl FifoChannel {
 }
 
 impl NativeBackend {
-    pub fn with_reconnect_grace(mut self, grace: Duration) -> Result<Self> {
-        if grace > Duration::from_secs(5) {
-            return Err(DriverError::Refused(ErrorCode::DeadlineIsOutOfRange));
-        }
-        self.grace = grace;
-        Ok(self)
-    }
-
     fn attach(&self, run: &RunRef, directory: &Path) -> Result<Recovery> {
         let gate = gate(run.generation)?;
         let mut current = gate.try_lock().map_err(|_| unknown())?;
@@ -818,9 +804,6 @@ impl NativeBackend {
         let Ok(identities) = record.fifos.try_into() else {
             return Ok(Recovery::Unknown);
         };
-        if record.grace_nanos == 0 {
-            return Ok(Recovery::Unknown);
-        }
         let mut channel = FifoChannel {
             directory: directory.to_owned(),
             request: private_fifo(&directory.join("attach.in"), false).map_err(|_| unknown())?,
@@ -896,10 +879,7 @@ mod tests {
         set(directory, 0o710);
         assert!(private_fifo(&input, true).is_err());
         assert!(!input.exists());
-        let backend = NativeBackend::new(directory.join("unused-helper"))
-            .unwrap()
-            .with_reconnect_grace(Duration::from_secs(1))
-            .unwrap();
+        let backend = NativeBackend::new(directory.join("unused-helper")).unwrap();
         let run = RunRef {
             instance: InstanceHandle::issue(Uuid::new_v4(), Uuid::new_v4()),
             generation: Uuid::new_v4(),

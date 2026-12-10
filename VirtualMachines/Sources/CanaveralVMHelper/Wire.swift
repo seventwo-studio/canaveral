@@ -243,13 +243,9 @@ struct FIFOWire: ControlWire {
     }
 }
 
-/// Serves attach requests until the FIFOs stop being valid. A malformed,
-/// truncated or stalled frame detaches the current controller, and the loop
-/// keeps serving so it can attach again within the grace period. However the
-/// loop ends, whether the FIFOs became invalid during a request or between
-/// two of them, it leaves through the same detach: the session is cleared,
-/// the guest is paused and the grace period runs, and with no FIFO left to
-/// attach through the helper stops the guest when it ends.
+/// Serves attach requests while the FIFO identities and permissions hold.
+/// A broken frame or response revokes the current FIFO session. Guest
+/// execution and its lease are independent of this channel.
 func serveFIFO(_ service: Service, wire: some ControlWire) async {
     while wire.valid {
         do {

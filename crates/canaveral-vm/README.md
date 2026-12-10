@@ -135,34 +135,39 @@ attach and every detach. Replaying a ticket from a replaced record fails.
 
 ### Control ownership
 
-The helper serializes admission and guest operations. The state table is
-the control contract for the Swift helper and the Rust process fixture.
+The helper serializes admission and guest operations. The
+[shared transition scenarios](tests/apple-control-transitions.json) exercise
+the control contract in the Swift helper and the Rust process fixture.
 
-| State | Event | Next state and effect |
+| Control state | Event | Next state and effect |
 | --- | --- | --- |
-| Unattached | Launch | The watched launch parent controls the inherited stdio channel. Only `configure` can create a guest, and it starts the control deadline. |
-| Unattached | Configuration fails before installing a guest | Stopped. Publish the generation-matched proof and report the configuration failure. |
-| Unattached, attached-unconfirmed, attached | Current ticket and run, valid FIFO, same watched PID, no guest command in flight | Attached-unconfirmed. Rotate the ticket, revoke the old channel, return a fresh session and start a five-second confirmation deadline. A same-parent replacement can recover from a broken stdio or FIFO exchange. |
-| Grace | Current ticket and run, valid FIFO, live parent and arrival before grace expires | Attached-unconfirmed. Watch the new parent, rotate the ticket and issue the new session with the same five-second confirmation deadline. |
-| Attached-unconfirmed | Version 1 `hello` with the current session before its deadline | Attached. Start the 30-second control window. A guest paused in grace stays paused until an explicit resume. |
-| Unattached with a configured guest, attached | Valid request on the current channel before its deadline | Remain in the current state and renew the 30-second control window. The driver sends `hello` on an idle channel every five seconds. |
-| Unattached, attached-unconfirmed, attached | Watched parent exit, current control deadline, or current transport failure | Revoke the channel and rotate the ticket. Verify the pause before opening grace. With no grace, an unverified pause or a ticket publication failure, enter stopping instead. |
-| Grace | Another transport failure or stale request | Keep the existing grace deadline. |
-| Unattached, attached | Authorized `stop` after negotiation | Stopping. Refuse further control and ask the framework to force-stop. |
-| Any live state | Expired workload deadline, failed sleep fence, or expired grace | Stopping. Refuse further control and ask the framework to force-stop. |
-| Stopping | Framework confirms stop or the guest was never started | Stopped. Write the generation-matched stop proof. For a requested stop, return `stopped` with the generation. |
-| Stopping | Framework cannot confirm stop before the hard deadline | Exit without proof. The driver keeps the run uncertain. |
+| Launch | Negotiated inherited stdio | The launch parent controls stdio. Only `configure` creates a guest. A failed configuration publishes stop proof. |
+| Launch, attached-unconfirmed, attached | Current ticket and run, valid FIFO, same watched PID, no guest operation in flight | Attached-unconfirmed. Revoke the old channel, publish a new ticket, then return a new session with a five-second confirmation deadline. |
+| Detached | Current ticket and run, valid FIFO, live controller PID | Attached-unconfirmed. Watch the new PID and use the same ticket and confirmation rules. |
+| Attached-unconfirmed | Version 1 `hello` with the current session before its deadline | Attached. Leave the guest and its lease unchanged. |
+| Launch, attached-unconfirmed, attached | Watched parent exit, current transport failure, or attach confirmation expires | Detached. Revoke control and rotate the ticket. An existing guest keeps its current state. With no guest, the helper can exit with proof. |
+| Detached | Ticket publication fails on attach or detach | Keep the guest and revoke control. Refuse all attaches and retry publishing the new in-memory ticket. A failed write never extends or cancels an armed lease. |
+| Launch with a guest, attached | No traffic for 30 seconds outside a guest operation | Detached. Revoke control and rotate the ticket. Guest execution and any lease deadline are unaffected. |
+| Any live state | Authorized stop, armed lease expiry, or failed armed sleep fence | Stopping. Refuse further control and force-stop. If force-stop fails at lease expiry and the guest still runs, attempt a pause while stop remains unproved. |
+| Stopping | Framework confirms stop or the guest was never started | Stopped. Publish generation-matched stop proof and acknowledge a requested stop. |
+| Stopping | No positive stop proof by the hard deadline | Exit without proof. The driver keeps the run uncertain. |
+
+An unarmed guest can run indefinitely across daemon restarts. An armed guest
+has a suspend-inclusive workload deadline established by `arm`. Detach and
+reattach leave it in force. Only an authorized `arm` before expiry can renew
+it. At expiry the helper refuses attachment and starts fencing, even with no
+controller. Planned sleep pauses armed guests and wake never resumes them.
+A paused guest resumes only by an authorized `resume`. `start` starts a
+configured guest or acknowledges a running one. The driver also verifies a
+generation-matched running observation before returning from an issued start.
 
 Every FIFO request after attach carries the issued `session`. Requests
 without the current session and stale stdio requests receive
 `instance_not_owned`. The helper checks expiry before admitting a request.
-It uses the suspend-inclusive clock for confirmation, keepalive, grace and
-the independent workload deadline. The 30-second window tolerates short
-controller stalls. Grace defaults to five seconds and can be set to zero.
-A controller that vanishes mid-attach or loses its FIFO endpoints cannot
-keep an unconfirmed or silent session indefinitely, even while its process
-lives. Current transport failure includes stdio EOF, malformed or stalled
-input, invalid FIFO identity or permissions, and a failed reply write.
+It uses the suspend-inclusive clock for attach confirmation and the workload
+lease. A half-completed frame, invalid FIFO identity or permissions, failed
+reply write or stdio EOF revokes the affected channel. Idle channels need no
+keepalives, including during long framework operations.
 
 In the driver, a matched attach acknowledgement supersedes the previous
 local channel. A refused attach leaves it usable. A timeout, malformed
@@ -187,15 +192,13 @@ the watched process and keeps honest callers apart. A multi-tenant Mac
 requires a socket that authenticates the peer's audit token and code
 signature or a dedicated service UID. Use matching driver and helper builds.
 
-The helper polls the continuous clock off the VM actor every 5 ms. If the
-actor cannot handle loss of control, the helper calls `_exit` one second
-after the control deadline or parent loss. A verified pause extends this
-fallback through grace plus one second. A workload deadline independently
-requests a framework stop with the same one-second hard fallback. Host
-scheduling governs latency. IOKit sleep is acknowledged after a verified
-pause or stop. On wake an expired guest or one whose sleep was never
-acknowledged is fenced. Resuming after acknowledged sleep requires an
-explicit request.
+The helper polls the continuous clock off the VM actor every 5 ms. An
+expired lease requests a framework stop with a one-second hard fallback.
+An explicit stop also has a one-second hard fallback while proof is
+outstanding. The fallback exits the helper without publishing stop proof.
+Host scheduling governs latency. For an armed guest, IOKit sleep is
+acknowledged after a verified pause or stop. On wake an expired guest or one
+whose sleep was never acknowledged is fenced.
 
 Off the VM actor, the helper hashes an APFS clone of the base descriptor or the bytes
 it copies from that descriptor when cloning is unavailable. It never uses the

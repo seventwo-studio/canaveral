@@ -25,14 +25,12 @@ import Foundation
             // reported readiness.
             guard readLine() == "exit" else { _exit(3) }
         case ["watch-parent"]:
-            let fence = FenceWatch(notice: {}, hardExit: {
-                emit("parent fallback")
-                _exit(1)
-            })
-            guard let source = fence.observeParent(getppid(), token: UUID(), onExit: { emit("parent exit") })
-            else { _exit(2) }
+            guard let source = FenceWatch.observeParent(getppid(), onExit: {
+                emit("parent exit")
+                _exit(0)
+            }) else { _exit(2) }
             emit("ready")
-            withExtendedLifetime((fence, source)) { blockActor() }
+            withExtendedLifetime(source) { blockActor() }
         default:
             _exit(2)
         }

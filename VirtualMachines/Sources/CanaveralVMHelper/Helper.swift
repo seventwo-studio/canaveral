@@ -29,7 +29,6 @@ struct Rendezvous: Codable, Sendable {
     let generation: UUID
     var ticket: UUID
     let boot: UUID
-    let grace_nanos: UInt64
     let fifos: [FIFOIdentity]
 
     static func read(path: String) throws -> Self {
@@ -46,33 +45,24 @@ struct Rendezvous: Codable, Sendable {
 
 /// See "Control ownership" in the Apple driver README.
 enum ControlState: Equatable {
-    case unattached(until: UInt64?)
+    case launch
+    case detached
     case unconfirmed(UUID, until: UInt64)
-    case attached(UUID, until: UInt64)
-    case grace(until: UInt64?)
+    case attached(UUID)
     case stopping
     case stopped
 
     var session: UUID? {
         switch self {
-        case .unconfirmed(let session, _), .attached(let session, _): session
+        case .unconfirmed(let session, _), .attached(let session): session
         default: nil
         }
     }
 
-    var deadline: UInt64? {
+    func admitsAttach(sameParent: Bool) -> Bool {
         switch self {
-        case .unattached(let until): until
-        case .unconfirmed(_, let until), .attached(_, let until): until
-        default: nil
-        }
-    }
-
-    func admitsAttach(now: UInt64, sameParent: Bool) -> Bool {
-        switch self {
-        case .unattached(let until): sameParent && (until.map { now < $0 } ?? true)
-        case .unconfirmed(_, let until), .attached(_, let until): sameParent && now < until
-        case .grace(let until): until.map { now < $0 } ?? false
+        case .detached: true
+        case .launch, .unconfirmed, .attached: sameParent
         case .stopping, .stopped: false
         }
     }
@@ -84,13 +74,17 @@ enum ControlState: Equatable {
     private var negotiated = false
     private var reference: Reference?
     var supervisor: Supervisor?
-    private(set) var control: ControlState = .unattached(until: nil)
+    private(set) var control: ControlState = .launch
     var session: UUID? { control.session }
     let directory: URL
     private let now: @Sendable () -> UInt64
     private let exitAfterSelfStop: @MainActor () -> Void
     private static let confirmationWindow: UInt64 = 5_000_000_000
-    private static let controlWindow: UInt64 = 30_000_000_000
+    private static let idleWindow: UInt64 = 30_000_000_000
+    private var idleUntil: UInt64?
+    private var ticketPublished = true
+    private var retryTicketAt: UInt64 = 0
+    private var retryFIFOAt: UInt64?
     private var operationInProgress = false
     private var stopInProgress = false
     /// Staging and guest creation happen only for `configure`. Tests replace
@@ -107,11 +101,6 @@ enum ControlState: Equatable {
     lazy var fence = FenceWatch(now: now, notice: { [weak self] in
         Task { @MainActor in await self?.tick() }
     })
-    /// Set while detached: the end of the grace period for a new attach.
-    var detachUntil: UInt64? {
-        if case .grace(let until) = control { return until }
-        return nil
-    }
     var terminal: Bool { control == .stopped }
 
     init(rendezvous: Rendezvous,
@@ -126,7 +115,7 @@ enum ControlState: Equatable {
 
     func watchParent(_ pid: Int32) -> Bool {
         let token = UUID()
-        let source = fence.observeParent(pid, token: token) { [weak self] in
+        let source = FenceWatch.observeParent(pid) { [weak self] in
             Task { @MainActor [weak self] in
                 if self?.parentToken == token { await self?.parentDied(pid) }
             }
@@ -147,26 +136,25 @@ enum ControlState: Equatable {
         }
         await tick()
         if request.message.kind == .attach {
-            let time = now()
-            guard transport == .fifo, !operationInProgress,
-                  control.admitsAttach(now: time, sameParent: body?.parent_pid == watchedPID),
+            guard transport == .fifo, !operationInProgress, ticketPublished, fence.permitsResume,
+                  control.admitsAttach(sameParent: body?.parent_pid == watchedPID),
                   let run = body?.run, run == reference, run.generation == rendezvous.generation,
                   body?.ticket == rendezvous.ticket, let pid = body?.parent_pid
             else { return try failureReply("instance_not_owned") }
-            let graceEnd = detachUntil
-            if graceEnd != nil && !watchParent(pid) { return try failureReply("instance_not_owned") }
-            let until = time + Self.confirmationWindow
-            guard fence.renewControl(until: until, recoveringUntil: graceEnd) else {
+            guard control == .detached ? watchParent(pid) : kill(pid, 0) == 0 else {
                 return try failureReply("instance_not_owned")
             }
-            do {
-                try rotateTicket()
-            } catch {
-                await terminate()
-                throw error
+            guard rotateTicket() else {
+                revokeControl()
+                return try failureReply("instance_not_owned")
+            }
+            guard fence.permitsResume else {
+                await tick()
+                return try failureReply("instance_not_owned")
             }
             let issued = UUID()
-            control = .unconfirmed(issued, until: until)
+            control = .unconfirmed(issued, until: now() + Self.confirmationWindow)
+            idleUntil = nil
             negotiated = false
             return try Reply.frame(id: request.id, .attached(.init(session: issued.uuidString.lowercased())))
         }
@@ -174,13 +162,13 @@ enum ControlState: Equatable {
         case .fifo:
             guard let session, request.session == session else { return try failureReply("instance_not_owned") }
         case .standardIO:
-            guard case .unattached = control else { return try failureReply("instance_not_owned") }
+            guard control == .launch else { return try failureReply("instance_not_owned") }
         }
         if request.message.kind == .hello {
             guard body?.versions?.contains(1) == true else { return try Reply.frame(id: request.id, .unknown) }
-            guard renewControl() else { return try failureReply("instance_not_owned") }
+            if case .unconfirmed(let session, _) = control { control = .attached(session) }
             negotiated = true
-            supervisor?.reattach()
+            renewIdleWindow()
             return try Reply.frame(id: request.id, .hello(.init(version: 1)))
         }
         guard negotiated, body != nil, let run = body?.run else {
@@ -188,9 +176,11 @@ enum ControlState: Equatable {
         }
         if let reference, reference != run { return try failureReply("stale_run") }
         guard !operationInProgress else { return try failureReply("instance_stop_is_in_progress") }
-        guard renewControl() else { return try failureReply("instance_not_owned") }
         operationInProgress = true
-        defer { operationInProgress = false }
+        defer {
+            operationInProgress = false
+            renewIdleWindow()
+        }
         if request.message.kind == .configure {
             guard run.generation == rendezvous.generation else { return try failureReply("stale_run") }
             guard transport == .standardIO, supervisor == nil, let spec = body?.spec, let supervised = body?.supervised else {
@@ -201,14 +191,9 @@ enum ControlState: Equatable {
                 let directory = directory
                 let stage = stageDisk
                 let disk = try await Task.detached { try stage(spec.disk, directory) }.value
-                guard case .unattached = control, fence.permitsResume else {
+                guard control == .launch, fence.permitsResume else {
                     return try failureReply("instance_stop_is_in_progress")
                 }
-                let until = now() + Self.controlWindow
-                guard fence.renewControl(until: until) else {
-                    return try failureReply("instance_stop_is_in_progress")
-                }
-                control = .unattached(until: until)
                 let guest = try makeGuest(spec, directory, disk)
                 self.reference = run
                 self.supervisor = Supervisor(guest: guest, supervised: supervised, now: now)
@@ -241,7 +226,7 @@ enum ControlState: Equatable {
                 }
             case .start:
                 guard fence.permitsResume else { throw PolicyError.expired }
-                if supervisor.state == .configured { try await supervisor.resume() }
+                try await supervisor.start()
             case .resume:
                 guard fence.permitsResume else { throw PolicyError.expired }
                 try await supervisor.resume()
@@ -285,18 +270,23 @@ enum ControlState: Equatable {
         }
     }
 
-    private func renewControl() -> Bool {
-        // Before configure there is no guest to keep alive.
-        guard supervisor != nil else { return true }
-        let until = now() + Self.controlWindow
-        guard fence.renewControl(until: until) else { return false }
-        if let session { control = .attached(session, until: until) }
-        else { control = .unattached(until: until) }
-        return true
+    private func rotateTicket() -> Bool {
+        rendezvous.ticket = UUID()
+        ticketPublished = false
+        return publishTicket()
     }
 
-    private func rotateTicket() throws {
-        rendezvous.ticket = UUID()
+    private func publishTicket() -> Bool {
+        do {
+            try writeTicket()
+            ticketPublished = true
+        } catch {
+            retryTicketAt = now() + 1_000_000_000
+        }
+        return ticketPublished
+    }
+
+    private func writeTicket() throws {
         guard Rendezvous.privateDirectory(directory.path) else { throw POSIXError(.EACCES) }
         let path = directory.appendingPathComponent("attach.json").path
         let temporary = directory.appendingPathComponent(".attach-\(UUID().uuidString)").path
@@ -315,6 +305,7 @@ enum ControlState: Equatable {
         stopInProgress = true
         defer { stopInProgress = false }
         guard await supervisor?.forceStop() ?? true else { return false }
+        guard fence.confirmStop() else { return false }
         writeStoppedProof()
         control = .stopped
         return true
@@ -337,7 +328,7 @@ enum ControlState: Equatable {
     }
 
     func stdioEnded() async {
-        guard case .unattached = control else { return }
+        guard control == .launch else { return }
         await detach()
     }
 
@@ -348,55 +339,74 @@ enum ControlState: Equatable {
 
     private func detach() async {
         switch control {
-        case .unattached, .unconfirmed, .attached: break
-        case .grace, .stopping, .stopped: return
+        case .launch, .unconfirmed, .attached: break
+        case .detached, .stopping, .stopped: return
         }
-        fence.controlLost()
-        control = .grace(until: nil)
+        revokeControl()
+        if supervisor == nil {
+            await terminate()
+        } else {
+            _ = rotateTicket()
+        }
+    }
+
+    private func renewIdleWindow() {
+        guard supervisor != nil else { return }
+        switch control {
+        case .launch, .attached: idleUntil = now() + Self.idleWindow
+        default: break
+        }
+    }
+
+    private func revokeControl() {
+        idleUntil = nil
+        control = .detached
         negotiated = false
-        do {
-            try rotateTicket()
-        } catch {
-            await terminate()
-            return
-        }
-        guard rendezvous.grace_nanos > 0, let supervisor,
-              await supervisor.detach() else {
-            await terminate()
-            return
-        }
-        // A deadline or another terminal event can fence the guest while
-        // the framework pause is in flight.
-        guard control == .grace(until: nil) else { return }
-        let until = now() + rendezvous.grace_nanos
-        control = .grace(until: until)
-        fence.parentPaused(until: until)
+        watch?.cancel()
+        watch = nil
+        watchedPID = nil
+        parentToken = nil
     }
 
     private func startFIFO() {
         let identities = rendezvous.fifos
         let directory = directory
+        guard identities.count == 2 else { return }
+        retryFIFOAt = nil
         fifoTask = Task.detached {
-            guard identities.count == 2, Rendezvous.privateDirectory(directory.path) else { return }
-            let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
-            let input = open(directory.appendingPathComponent("attach.in").path, flags)
-            guard input >= 0 else { return }
-            defer { close(input) }
-            let output = open(directory.appendingPathComponent("attach.out").path, flags)
-            guard output >= 0 else { return }
-            defer { close(output) }
-            let wire = FIFOWire(input: input, output: output, identities: identities, directory: directory)
-            await serveFIFO(self, wire: wire)
+            await self.openFIFO(identities: identities, directory: directory)
+            await self.fifoEnded()
         }
     }
 
+    private nonisolated func openFIFO(identities: [Rendezvous.FIFOIdentity], directory: URL) async {
+        guard Rendezvous.privateDirectory(directory.path) else { return }
+        let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        let input = open(directory.appendingPathComponent("attach.in").path, flags)
+        guard input >= 0 else { return }
+        defer { close(input) }
+        let output = open(directory.appendingPathComponent("attach.out").path, flags)
+        guard output >= 0 else { return }
+        defer { close(output) }
+        let wire = FIFOWire(input: input, output: output, identities: identities, directory: directory)
+        await serveFIFO(self, wire: wire)
+    }
+
+    private func fifoEnded() {
+        retryFIFOAt = now() + 1_000_000_000
+    }
+
     func tick() async {
-        let time = now()
-        if supervisor?.needsFence == true || control == .stopping
-            || detachUntil.map({ time >= $0 }) == true {
+        if control == .stopped { return }
+        if retryFIFOAt.map({ now() >= $0 }) == true, control != .stopping { startFIFO() }
+        if supervisor?.needsFence == true || control == .stopping {
             await terminate()
-        } else if control.deadline.map({ time >= $0 }) == true {
+        } else if case .unconfirmed(_, let until) = control, now() >= until {
             await detach()
+        } else if !operationInProgress, idleUntil.map({ now() >= $0 }) == true {
+            await detach()
+        } else if control == .detached, !ticketPublished, now() >= retryTicketAt {
+            _ = publishTicket()
         }
     }
 }

@@ -899,8 +899,8 @@ coverage:
       - job: core/apple-helper
         tests:
           - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
-          - CanaveralVMHelperTests::SupervisorTests.testParentDeathReportsOnlyProvedStop
-          - CanaveralVMHelperTests::SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically
+          - CanaveralVMHelperTests::SupervisorTests.testForceStopReportsOnlyProvedStop
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
           - CanaveralVMHelperTests::SupervisorTests.testUnknownGuestStateDoesNotProveStop
   - capabilities:
       - apple-refusal:staleEpoch
@@ -913,6 +913,7 @@ coverage:
         tests:
           - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
           - CanaveralVMHelperTests::SupervisorTests.testWakeStaysPausedAndExpiredWakeStops
+          - CanaveralVMHelperTests::SupervisorTests.testUnarmedSleepDoesNotPauseOrFence
           - CanaveralVMHelperTests::SupervisorTests.testRefusesConcurrentTransitionAndUnprovedPause
   - capabilities:
       - feature:vm-apple-driver-lifecycle
@@ -956,7 +957,8 @@ coverage:
     checks:
       - job: core/apple-helper
         tests:
-          - CanaveralVMHelperTests::SupervisorTests.testIndependentDeadlineAndParentFallbackWhileActorIsBlocked
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::SupervisorTests.testIndependentDeadlineAndStopProof
           - CanaveralVMHelperTests::WatchdogProcessTests.testRealHardExitWithBlockedActor
   - capabilities:
       - feature:vm-apple-parent-loss
@@ -965,8 +967,8 @@ coverage:
         tests: [apple_driver::parent_loss_recovery_follows_the_helpers_proof]
       - job: core/apple-helper
         tests:
-          - CanaveralVMHelperTests::SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically
-          - CanaveralVMHelperTests::WatchdogProcessTests.testRealParentExitReachesBlockedActorWatchdog
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::WatchdogProcessTests.testRealParentExitReachesObserverWithBlockedActor
   - capabilities:
       - feature:vm-apple-sleep-wake
     checks:
@@ -1031,13 +1033,20 @@ coverage:
           - apple_native::native_broken_stdio_recovers_over_fifos
           - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
   - capabilities:
-      - feature:vm-apple-control-confirmation-and-liveness
+      - feature:vm-apple-control-confirmation-and-lease-independence
     checks:
       - job: core/apple-helper
         tests:
           - apple_native::native_control_state_transitions
           - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
-          - CanaveralVMHelperTests::SupervisorTests.testControlTimeoutHasIndependentFallbackAndCannotBeRenewedLate
+          - CanaveralVMHelperTests::ProtocolTests.testLongGuestOperationDoesNotExpireTheControlChannel
+  - capabilities:
+      - feature:vm-apple-start-confirms-running
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::start_requires_a_running_guest_after_ack]
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions]
   - capabilities:
       - feature:vm-apple-overlay-identity
     checks:

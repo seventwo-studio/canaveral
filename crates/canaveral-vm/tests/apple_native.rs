@@ -168,9 +168,7 @@ mod native {
         for helper in [root.path().join("missing-helper"), invalid] {
             let backend = NativeBackend::new(helper)
                 .unwrap()
-                .with_test_boot_session(Uuid::new_v4())
-                .with_reconnect_grace(BOUND)
-                .unwrap();
+                .with_test_boot_session(Uuid::new_v4());
             let installation = Uuid::new_v4();
             let driver = AppleDriver::new(root.path().to_owned(), installation, backend).unwrap();
             let instance = InstanceHandle::issue(installation, Uuid::new_v4());
@@ -204,9 +202,7 @@ mod native {
         let executable = std::env::current_exe().unwrap();
         let backend = NativeBackend::new(executable)
             .unwrap()
-            .with_test_boot_session(Uuid::new_v4())
-            .with_reconnect_grace(BOUND)
-            .unwrap();
+            .with_test_boot_session(Uuid::new_v4());
         let installation = Uuid::new_v4();
         let driver = AppleDriver::new(root.path().to_owned(), installation, backend).unwrap();
         let spec = golden_spec();
@@ -327,9 +323,7 @@ mod native {
         let boot = Uuid::new_v4();
         let launcher = NativeBackend::new(executable.clone())
             .unwrap()
-            .with_test_boot_session(boot)
-            .with_reconnect_grace(BOUND)
-            .unwrap();
+            .with_test_boot_session(boot);
         let first_backend = NativeBackend::new(executable.clone())
             .unwrap()
             .with_test_boot_session(boot);
@@ -421,9 +415,7 @@ mod native {
         let boot = Uuid::new_v4();
         let launcher = NativeBackend::new(executable.clone())
             .unwrap()
-            .with_test_boot_session(boot)
-            .with_reconnect_grace(BOUND)
-            .unwrap();
+            .with_test_boot_session(boot);
         let backend = NativeBackend::new(executable)
             .unwrap()
             .with_test_boot_session(boot);
@@ -498,9 +490,7 @@ mod native {
         let boot = Uuid::new_v4();
         let backend = NativeBackend::new(executable.clone())
             .unwrap()
-            .with_test_boot_session(boot)
-            .with_reconnect_grace(BOUND)
-            .unwrap();
+            .with_test_boot_session(boot);
         let successor = NativeBackend::new(executable.clone())
             .unwrap()
             .with_test_boot_session(boot);
@@ -712,233 +702,344 @@ mod native {
         apple_protocol::read_limited(input, FIFO_FRAME_LIMIT).unwrap()
     }
 
-    // Mirrors the control transitions in the README. Time is supplied by
-    // the caller, which can drive a lost acknowledgement or silent peer
-    // to the exact deadline without a subprocess or a wall-clock sleep.
+    // The subprocess and the shared transition scenarios drive the same
+    // fixture model. Only the subprocess supplies real elapsed time.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Control {
-        Unattached(Option<Duration>),
+        Launch,
+        Detached,
         Unconfirmed(Uuid, Duration),
-        Attached(Uuid, Duration),
-        Grace(Duration),
+        Attached(Uuid),
         Stopping,
         Stopped,
     }
 
     impl Control {
-        fn admits(self, now: Duration, same_parent: bool) -> bool {
+        fn admits(self, same_parent: bool) -> bool {
             match self {
-                Self::Unattached(until) => same_parent && until.is_none_or(|end| now < end),
-                Self::Unconfirmed(_, until) | Self::Attached(_, until) => {
-                    same_parent && now < until
-                }
-                Self::Grace(until) => now < until,
+                Self::Launch | Self::Unconfirmed(..) | Self::Attached(..) => same_parent,
+                Self::Detached => true,
                 Self::Stopping | Self::Stopped => false,
             }
         }
 
         fn session(self) -> Option<Uuid> {
             match self {
-                Self::Unconfirmed(session, _) | Self::Attached(session, _) => Some(session),
+                Self::Unconfirmed(session, _) | Self::Attached(session) => Some(session),
                 _ => None,
             }
         }
+    }
 
-        fn accepted(session: Uuid, now: Duration) -> Self {
-            Self::Unconfirmed(session, now + Duration::from_secs(5))
-        }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Guest {
+        Configured,
+        Running,
+        Paused,
+        Stopped,
+    }
 
-        fn renew(self, session: Uuid, hello: bool, now: Duration) -> Self {
-            match self {
-                Self::Unconfirmed(current, until) if hello && session == current && now < until => {
-                    Self::Attached(session, now + Duration::from_secs(30))
-                }
-                Self::Attached(current, until) if session == current && now < until => {
-                    Self::Attached(session, now + Duration::from_secs(30))
-                }
-                _ => self,
+    struct FixtureRun {
+        control: Control,
+        guest: Guest,
+        idle_until: Option<Duration>,
+        deadline: Option<Duration>,
+        stop_limit: Option<Duration>,
+        fail_stop: bool,
+        hard_exited: bool,
+        ticket: Uuid,
+        ticket_published: bool,
+    }
+
+    impl FixtureRun {
+        fn new(ticket: Uuid, guest: Guest) -> Self {
+            Self {
+                control: Control::Launch,
+                guest,
+                idle_until: Some(Duration::from_secs(30)),
+                deadline: None,
+                stop_limit: None,
+                fail_stop: false,
+                hard_exited: false,
+                ticket,
+                ticket_published: true,
             }
         }
 
-        fn detach(self, now: Duration, grace: Duration) -> Self {
-            match self {
-                Self::Unattached(..) | Self::Unconfirmed(..) | Self::Attached(..)
-                    if grace.is_zero() =>
-                {
-                    Self::Stopping
+        fn rotate(&mut self, publish: &mut impl FnMut(Uuid) -> bool) {
+            self.ticket = Uuid::new_v4();
+            self.ticket_published = publish(self.ticket);
+        }
+
+        fn attach(
+            &mut self,
+            now: Duration,
+            ticket: Uuid,
+            same_parent: bool,
+            publish: &mut impl FnMut(Uuid) -> bool,
+        ) -> Option<Uuid> {
+            if !self.control.admits(same_parent) || !self.ticket_published || self.ticket != ticket
+            {
+                return None;
+            }
+            self.rotate(publish);
+            self.idle_until = None;
+            if !self.ticket_published {
+                self.control = Control::Detached;
+                return None;
+            }
+            let session = Uuid::new_v4();
+            self.control = Control::Unconfirmed(session, now + Duration::from_secs(5));
+            Some(session)
+        }
+
+        fn hello(&mut self, session: Option<Uuid>, now: Duration) -> bool {
+            let accepted = match (self.control, session) {
+                (Control::Launch, None) => true,
+                (Control::Unconfirmed(current, _), Some(session)) if current == session => {
+                    self.control = Control::Attached(session);
+                    true
                 }
-                Self::Unattached(..) | Self::Unconfirmed(..) | Self::Attached(..) => {
-                    Self::Grace(now + grace)
-                }
-                _ => self,
+                (Control::Attached(current), Some(session)) => current == session,
+                _ => false,
+            };
+            if accepted {
+                self.renew_idle(now);
+            }
+            accepted
+        }
+
+        fn renew_idle(&mut self, now: Duration) {
+            if matches!(self.control, Control::Launch | Control::Attached(_)) {
+                self.idle_until = Some(now + Duration::from_secs(30));
             }
         }
 
-        fn tick(self, now: Duration, grace: Duration) -> Self {
-            match self {
-                Self::Unattached(Some(until))
-                | Self::Unconfirmed(_, until)
-                | Self::Attached(_, until)
-                    if now >= until =>
-                {
-                    self.detach(now, grace)
-                }
-                Self::Grace(until) if now >= until => Self::Stopping,
-                _ => self,
+        fn detach(&mut self, publish: &mut impl FnMut(Uuid) -> bool) {
+            if self.control == Control::Launch || self.control.session().is_some() {
+                self.control = Control::Detached;
+                self.idle_until = None;
+                self.rotate(publish);
             }
         }
 
-        fn stop(self) -> Self {
-            match self {
-                Self::Unattached(..) | Self::Attached(..) => Self::Stopping,
-                _ => self,
+        fn arm(&mut self, now: Duration, until: Duration) {
+            assert!(self.deadline.is_none_or(|previous| now < previous));
+            self.deadline = Some(until);
+        }
+
+        fn stop(&mut self, now: Duration) {
+            self.control = Control::Stopping;
+            self.stop_limit.get_or_insert(now + Duration::from_secs(1));
+            if !self.fail_stop {
+                self.control = Control::Stopped;
+                self.guest = Guest::Stopped;
+            } else if self.deadline.is_some_and(|deadline| now >= deadline)
+                && self.guest == Guest::Running
+            {
+                self.guest = Guest::Paused;
             }
         }
 
-        fn stopped(self) -> Self {
-            assert_eq!(self, Self::Stopping);
-            Self::Stopped
+        fn tick(&mut self, now: Duration, publish: &mut impl FnMut(Uuid) -> bool) {
+            if self.control == Control::Stopped || self.hard_exited {
+                return;
+            }
+            let hard_limit = self.deadline.map(|end| end + Duration::from_secs(1));
+            if [self.stop_limit, hard_limit]
+                .into_iter()
+                .flatten()
+                .any(|end| now >= end)
+            {
+                self.hard_exited = true;
+            } else if self.control == Control::Stopping
+                || self.deadline.is_some_and(|end| now >= end)
+            {
+                self.stop(now);
+            } else if matches!(self.control, Control::Unconfirmed(_, end) if now >= end)
+                || self.idle_until.is_some_and(|end| now >= end)
+            {
+                self.detach(publish);
+            } else if self.control == Control::Detached && !self.ticket_published {
+                self.ticket_published = publish(self.ticket);
+            }
         }
     }
 
     pub fn control_state_transitions() {
-        use Control::{Attached, Grace, Stopped, Stopping, Unattached, Unconfirmed};
-        let at = Duration::from_secs;
-        let zero = Duration::ZERO;
-        let grace = at(5);
-        let session = Uuid::new_v4();
-        let other = Uuid::new_v4();
-        for (name, state, expected) in [
-            ("launch", Unattached(None), Unattached(None)),
-            (
-                "parent loss",
-                Unattached(Some(at(30))).detach(zero, grace),
-                Grace(at(5)),
-            ),
-            (
-                "stdio silence",
-                Unattached(Some(at(30))).tick(at(30), grace),
-                Grace(at(35)),
-            ),
-            (
-                "no grace",
-                Unattached(Some(at(30))).detach(zero, zero),
-                Stopping,
-            ),
-            (
-                "first attach",
-                Control::accepted(session, zero),
-                Unconfirmed(session, at(5)),
-            ),
-            (
-                "confirmed",
-                Unconfirmed(session, at(5)).renew(session, true, at(4)),
-                Attached(session, at(34)),
-            ),
-            (
-                "stale session",
-                Unconfirmed(session, at(5)).renew(other, true, at(4)),
-                Unconfirmed(session, at(5)),
-            ),
-            (
-                "unnegotiated",
-                Unconfirmed(session, at(5)).renew(session, false, at(4)),
-                Unconfirmed(session, at(5)),
-            ),
-            (
-                "lost attach ack",
-                Unconfirmed(session, at(5)).tick(at(5), grace),
-                Grace(at(10)),
-            ),
-            (
-                "already detached",
-                Grace(at(10)).detach(at(6), grace),
-                Grace(at(10)),
-            ),
-            (
-                "renewal",
-                Attached(session, at(30)).renew(session, false, at(29)),
-                Attached(session, at(59)),
-            ),
-            (
-                "silent peer",
-                Attached(session, at(30)).tick(at(30), grace),
-                Grace(at(35)),
-            ),
-            (
-                "failed write",
-                Attached(session, at(30)).detach(at(2), grace),
-                Grace(at(7)),
-            ),
-            ("grace elapsed", Grace(at(10)).tick(at(10), grace), Stopping),
-            ("explicit stop", Attached(session, at(30)).stop(), Stopping),
-            ("stop proof", Stopping.stopped(), Stopped),
-        ] {
-            assert_eq!(state, expected, "{name}");
-        }
-        for (state, time, same_parent, expected) in [
-            (Unattached(Some(at(30))), zero, true, true),
-            (Unconfirmed(session, at(5)), at(4), true, true),
-            (Attached(session, at(30)), at(4), true, true),
-            (Attached(session, at(30)), at(4), false, false),
-            (Grace(at(5)), at(4), false, true),
-            (Grace(at(5)), at(5), false, false),
-            (Stopping, zero, true, false),
-            (Stopped, zero, true, false),
-        ] {
-            assert_eq!(state.admits(time, same_parent), expected, "{state:?}");
-        }
-    }
-
-    struct Attachment {
-        state: Control,
-        watched: u32,
-        record: Value,
-    }
-
-    impl Attachment {
-        fn admits(&self, run: &RunRef, attach: &Request, now: Duration) -> bool {
-            let Request::Attach {
-                run: presented,
-                ticket,
-                parent_pid,
-            } = attach
-            else {
-                return false;
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("apple-control-transitions.json")).unwrap();
+        for case in cases {
+            let at = Duration::from_secs;
+            let mut now = Duration::ZERO;
+            let first = Uuid::new_v4();
+            let guest = if case["supervised"].as_bool().unwrap() {
+                Guest::Configured
+            } else {
+                Guest::Running
             };
-            self.state.admits(now, *parent_pid == self.watched)
-                && presented == run
-                && self.record["ticket"] == ticket.to_string()
-                && !Path::new("deny-attach").exists()
-        }
-
-        fn rotate(&mut self) {
-            use std::os::unix::fs::OpenOptionsExt;
-            self.record["ticket"] = json!(Uuid::new_v4());
-            let mut stage = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open("next-attach.json")
-                .unwrap();
-            stage.write_all(self.record.to_string().as_bytes()).unwrap();
-            fs::rename("next-attach.json", "attach.json").unwrap();
-        }
-
-        fn attach(&mut self, parent: u32, now: Duration) -> Uuid {
-            self.rotate();
-            let session = Uuid::new_v4();
-            self.state = Control::accepted(session, now);
-            self.watched = parent;
-            session
-        }
-
-        fn move_to(&mut self, next: Control) {
-            if matches!(next, Control::Grace(..)) && self.state != next {
-                self.rotate();
+            let mut run = FixtureRun::new(first, guest);
+            let mut published = first;
+            let mut blocked = false;
+            let (mut latest, mut stale) = (None, None);
+            for step in case["steps"].as_array().unwrap() {
+                let event = step["event"].as_str().unwrap();
+                let seconds = || at(step["seconds"].as_u64().unwrap());
+                let context = format!("{}: {event}", case["name"]);
+                let previous_ticket = published;
+                let mut publish = |ticket| {
+                    if blocked {
+                        return false;
+                    }
+                    published = ticket;
+                    true
+                };
+                let response = match event {
+                    "silence" => {
+                        now += seconds();
+                        run.tick(now, &mut publish);
+                        None
+                    }
+                    "parentLoss" => {
+                        run.detach(&mut publish);
+                        None
+                    }
+                    "transportFailure" | "stdioEOF" => {
+                        if (event == "transportFailure" && run.control.session().is_some())
+                            || (event == "stdioEOF" && run.control == Control::Launch)
+                        {
+                            run.detach(&mut publish);
+                        }
+                        None
+                    }
+                    "hello" | "staleHello" | "stdioHello" => {
+                        let session = match event {
+                            "hello" => latest,
+                            "staleHello" => stale,
+                            _ => None,
+                        };
+                        Some(if run.hello(session, now) {
+                            "hello"
+                        } else {
+                            "error"
+                        })
+                    }
+                    "attach" | "replace" | "replay" | "otherParent" | "lateAttach" => {
+                        if event == "lateAttach" {
+                            now += seconds();
+                        }
+                        run.tick(now, &mut publish);
+                        let ticket = if event == "replay" {
+                            first
+                        } else {
+                            previous_ticket
+                        };
+                        if let Some(session) =
+                            run.attach(now, ticket, event != "otherParent", &mut publish)
+                        {
+                            stale = latest;
+                            latest = Some(session);
+                            Some("attached")
+                        } else {
+                            Some("error")
+                        }
+                    }
+                    "arm" => {
+                        run.arm(now, now + seconds());
+                        run.renew_idle(now);
+                        Some("ack")
+                    }
+                    "resume" | "pause" | "start" => {
+                        run.renew_idle(now);
+                        if event == "start" && run.guest == Guest::Paused {
+                            Some("error")
+                        } else {
+                            run.guest = if event == "pause" {
+                                Guest::Paused
+                            } else {
+                                Guest::Running
+                            };
+                            Some("ack")
+                        }
+                    }
+                    "stop" => {
+                        run.stop(now);
+                        Some(if run.control == Control::Stopped {
+                            "stopped"
+                        } else {
+                            "error"
+                        })
+                    }
+                    "failStop" => {
+                        run.fail_stop = true;
+                        None
+                    }
+                    "recoverStop" => {
+                        run.fail_stop = false;
+                        run.tick(now, &mut publish);
+                        None
+                    }
+                    "blockPublish" => {
+                        blocked = true;
+                        None
+                    }
+                    "restorePublish" => {
+                        blocked = false;
+                        now += seconds();
+                        run.tick(now, &mut |ticket| {
+                            published = ticket;
+                            true
+                        });
+                        None
+                    }
+                    _ => panic!("unknown transition event {event}"),
+                };
+                let phase = match run.control {
+                    Control::Launch => "launch",
+                    Control::Detached => "detached",
+                    Control::Unconfirmed(..) => "unconfirmed",
+                    Control::Attached(..) => "attached",
+                    Control::Stopping => "stopping",
+                    Control::Stopped => "stopped",
+                };
+                let guest = match run.guest {
+                    Guest::Configured => "configured",
+                    Guest::Running => "running",
+                    Guest::Paused => "paused",
+                    Guest::Stopped => "stopped",
+                };
+                assert_eq!(step["phase"], phase, "{context}");
+                assert_eq!(step["guest"], guest, "{context}");
+                assert_eq!(step["reply"].as_str(), response, "{context}");
+                assert_eq!(
+                    step["rotated"].as_bool().unwrap_or(false),
+                    published != previous_ticket,
+                    "{context}"
+                );
+                assert_eq!(
+                    step["hardExits"].as_u64().unwrap_or(0),
+                    u64::from(run.hard_exited),
+                    "{context}"
+                );
             }
-            self.state = next;
         }
+    }
+
+    fn publish_ticket(record: &mut Value, ticket: Uuid) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        record["ticket"] = json!(ticket);
+        let stage = format!(".attach-{ticket}");
+        let result = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&stage)
+            .and_then(|mut file| file.write_all(record.to_string().as_bytes()))
+            .and_then(|()| fs::rename(&stage, "attach.json"));
+        if result.is_err() {
+            let _ = fs::remove_file(stage);
+        }
+        result.is_ok()
     }
 
     fn prove_stop(run: &RunRef) {
@@ -954,14 +1055,12 @@ mod native {
         // SAFETY: fcntl only inspects the designated descriptor number.
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
         let parent: u32 = std::env::args().nth(1).unwrap().parse().unwrap();
-        let record: Value = serde_json::from_slice(&fs::read("attach.json").unwrap()).unwrap();
-        let grace = Duration::from_nanos(record["grace_nanos"].as_u64().unwrap());
+        let mut record: Value = serde_json::from_slice(&fs::read("attach.json").unwrap()).unwrap();
         let scenario = Scenario::current();
-        let mut state = Attachment {
-            state: Control::Unattached(None),
-            watched: parent,
-            record,
-        };
+        let mut watched = parent;
+        let ticket = record["ticket"].as_str().unwrap().parse().unwrap();
+        let mut state = FixtureRun::new(ticket, Guest::Paused);
+        let mut publish = |ticket| publish_ticket(&mut record, ticket);
         let Ok(hello) = apple_protocol::read::<_, Request>(io::stdin().lock()) else {
             return;
         };
@@ -974,7 +1073,7 @@ mod native {
             panic!("expected detach trigger");
         };
         let clock = Instant::now();
-        state.move_to(state.state.detach(clock.elapsed(), grace));
+        state.detach(&mut publish);
         if Path::new("break-stdio").exists() {
             io::stdout().lock().write_all(&[0, 0, 0, 0]).unwrap();
         } else {
@@ -985,13 +1084,7 @@ mod native {
         let (mut attaches, mut observes) = (0, 0);
         let mut late = None;
         loop {
-            let now = clock.elapsed();
-            state.move_to(state.state.tick(now, grace));
-            if state.state == Control::Stopping {
-                state.move_to(state.state.stopped());
-                prove_stop(&run);
-                return;
-            }
+            state.tick(clock.elapsed(), &mut publish);
             let mut descriptor = libc::pollfd {
                 fd: input.as_raw_fd(),
                 events: libc::POLLIN,
@@ -1003,12 +1096,20 @@ mod native {
             }
             let request = next_fifo(&mut input);
             let now = clock.elapsed();
-            let next = state.state.tick(now, grace);
-            state.move_to(next);
+            state.tick(now, &mut publish);
             let reply = match &request.message {
-                Request::Attach { parent_pid, .. } => {
-                    if state.admits(&run, &request.message, now) {
-                        let session = state.attach(*parent_pid, now);
+                Request::Attach {
+                    run: presented,
+                    ticket,
+                    parent_pid,
+                } => {
+                    let session = if presented == &run && !Path::new("deny-attach").exists() {
+                        state.attach(now, *ticket, *parent_pid == watched, &mut publish)
+                    } else {
+                        None
+                    };
+                    if let Some(session) = session {
+                        watched = *parent_pid;
                         attaches += 1;
                         if scenario == Scenario::LoseAttachAck && attaches == 1 {
                             continue;
@@ -1021,8 +1122,8 @@ mod native {
                         Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
                     }
                 }
-                _ if state.state.session().is_none()
-                    || request.session != state.state.session() =>
+                _ if state.control.session().is_none()
+                    || request.session != state.control.session() =>
                 {
                     if Path::new("mute-stale").exists() {
                         continue;
@@ -1030,12 +1131,12 @@ mod native {
                     Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
                 }
                 Request::Hello { versions } if versions.contains(&1) => {
-                    state.state = state.state.renew(request.session.unwrap(), true, now);
+                    assert!(state.hello(request.session, now));
                     Reply::Hello { version: 1 }
                 }
-                _ if matches!(state.state, Control::Unconfirmed(..)) => Reply::Unknown,
+                _ if matches!(state.control, Control::Unconfirmed(..)) => Reply::Unknown,
                 Request::Observe { run: observed } if *observed == run => {
-                    state.state = state.state.renew(request.session.unwrap(), false, now);
+                    state.renew_idle(now);
                     observes += 1;
                     if observes == 1 && scenario == Scenario::Garble {
                         output.write_all(&[0, 0, 0, 0]).unwrap();
@@ -1059,8 +1160,8 @@ mod native {
                     if Path::new("hang-stop").exists() {
                         continue;
                     }
-                    state.move_to(state.state.stop());
-                    state.move_to(state.state.stopped());
+                    state.stop(now);
+                    assert_eq!(state.control, Control::Stopped);
                     prove_stop(&run);
                     respond_fifo(
                         &mut output,

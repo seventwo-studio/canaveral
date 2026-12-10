@@ -318,6 +318,13 @@ impl Fixture for TestFixture {
     fn set_stop_cut(&self, run: &RunRef, cut: Option<StopCut>) {
         self.channel(run).0.lock().unwrap().stop_cut = cut;
     }
+    fn check_start_of_paused_run(&self, run: &RunRef) {
+        assert!(matches!(
+            self.reopen().start(&run.instance),
+            Err(DriverError::OutcomeUnknown(_))
+        ));
+    }
+
     fn process_has_exited(&self, run: &RunRef) -> bool {
         self.channel(run).0.lock().unwrap().exited
     }
@@ -618,4 +625,22 @@ fn prepare_refuses_unsupported_boot_specs_and_conflicting_owners() {
             ErrorCode::InstanceOwnershipOrSpecDiffers
         ))
     );
+}
+
+#[test]
+fn start_requires_a_running_guest_after_ack() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let id = Uuid::new_v4();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let run = driver.start(&instance).unwrap();
+    driver.pause(&run).unwrap();
+    // An older helper could acknowledge Start while leaving the guest paused.
+    assert!(matches!(
+        driver.start(&instance),
+        Err(DriverError::OutcomeUnknown(_))
+    ));
+    assert_eq!(driver.observe(&instance).unwrap().state, VmState::Paused);
+    driver.resume(&run).unwrap();
+    assert_eq!(driver.start(&instance).unwrap(), run);
 }

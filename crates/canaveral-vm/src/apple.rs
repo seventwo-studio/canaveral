@@ -112,6 +112,20 @@ impl Session {
         self.call_with_bound(message, RPC_BOUND)
     }
 
+    fn start(&mut self, run: &RunRef) -> Result<()> {
+        if self.call(Request::Start { run: run.clone() })? != Reply::Ack {
+            return Err(unknown());
+        }
+        match self.call(Request::Observe { run: run.clone() })? {
+            Reply::Observed(state)
+                if state.generation == Some(run.generation) && state.state == VmState::Running =>
+            {
+                Ok(())
+            }
+            _ => Err(unknown()),
+        }
+    }
+
     fn call_with_bound(&mut self, message: Request, bound: Duration) -> Result<Reply> {
         self.sequence = self.sequence.checked_add(1).ok_or_else(unknown)?;
         let frame = self
@@ -407,12 +421,7 @@ impl<B: Backend> AppleDriver<B> {
                     let session = self
                         .session(&mut sessions, &directory, &run)?
                         .ok_or_else(unknown)?;
-                    if session.call(Request::Start {
-                        run: run.reference.clone(),
-                    })? != Reply::Ack
-                    {
-                        return Err(unknown());
-                    }
+                    session.start(&run.reference)?;
                     return Ok(run.reference);
                 }
                 VmState::Running | VmState::Paused => return Ok(run.reference),
@@ -455,12 +464,8 @@ impl<B: Backend> AppleDriver<B> {
             if reply != Reply::Ack {
                 return Err(unknown());
             }
-            if !supervised
-                && session.call(Request::Start {
-                    run: reference.clone(),
-                })? != Reply::Ack
-            {
-                return Err(unknown());
+            if !supervised {
+                session.start(&reference)?;
             }
             Ok(reference.clone())
         });
