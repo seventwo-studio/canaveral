@@ -50,8 +50,10 @@ stream aborts.
 Lists sort by UTF-8 bytes and cap entries and encoded size. A cursor names the
 last entry and its directory. Pagination observes the live directory.
 `Page.skipped` counts names that had no wire representation across the scan.
-Symlinks, special files and multiply-linked regular files appear as `other`
-and are denied for reads and mutations. Colons and backslashes are legal
+Symlinks, special files and multiply-linked regular files appear as `other`.
+Reads refuse them. Delete and replacement refuse them when the call checks
+the leaf; that check holds at the time of the call, as
+[type checks on the leaf](#type-checks-on-the-leaf) states. Colons and backslashes are legal
 segment characters on Unix. A Windows target rejects them. Paths never
 contain `.` or `..` segments or names starting with `.canaveral-`, which
 the agent reserves for staging. Writes, upload begin and mkdir accept
@@ -87,6 +89,34 @@ volume on macOS), so the kernel refuses to rename a directory out of it with
 `EXDEV`, or nothing else in the guest renames directories out of the
 workspace. The supervisor also confines untrusted workloads and excludes
 access to other mounts and device creation.
+
+### Type checks on the leaf
+
+Held under any concurrent change: the agent never follows a symbolic link
+and never leaves the root or crosses a mount, as the table above states for
+each platform.
+
+Held only at the time of the call: the check that a leaf is a regular file
+or a directory before a delete, or a regular file or absent before a write
+or upload replaces it. `unlinkat`, `renameat` and `linkat` act on a name,
+not on the inode that was checked, and no platform offers a variant that
+acts on a checked inode. The check therefore holds only if no other party
+changes that directory entry concurrently. The supervisor that exposes a
+tree to several writers is responsible for excluding that.
+
+The agent narrows the window as far as the platform allows. Immediately
+before it removes or replaces a name, it re-verifies that the name still
+refers to the checked inode, or is still absent, and otherwise refuses with
+`conflict` and leaves the entry alone. On Linux with `openat2` the checked
+inode is the one the agent holds open with `O_PATH`, so its number cannot be
+reused by another file meanwhile. Without `openat2`, and on macOS, the
+comparison uses the device and inode number from the earlier check. A
+window of a few system calls remains between that re-verification and the
+mutation. In it, an entry swapped for another type can be removed (delete)
+or replaced (write or upload with replacement). For a symbolic link that is
+the link itself, never its target. Publication without replacement never
+removes an entry, because `linkat` refuses an existing name. Reads are not
+affected: they open the checked inode itself.
 
 ### Transfers
 

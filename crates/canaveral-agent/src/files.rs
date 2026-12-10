@@ -1,3 +1,25 @@
+//! Files beneath one workspace root.
+//!
+//! # Boundary and type-check invariants
+//!
+//! Held under any concurrent change: the agent never follows a symbolic
+//! link and never leaves the root or crosses a mount, at any component.
+//!
+//! Held only at the time of the call: the check that a leaf is a regular
+//! file or a directory before it is read, removed or replaced. `unlinkat`,
+//! `renameat` and `linkat` act on a name, not on the inode that was checked,
+//! so the check holds only if no other party changes that directory entry
+//! concurrently. The agent narrows the window as far as the platform allows:
+//! immediately before it removes or replaces a name it re-verifies that the
+//! name still refers to the checked inode (on Linux the inode it holds open
+//! with `O_PATH`, so the number cannot be reused meanwhile) and refuses with
+//! `conflict` otherwise. A window of a few system calls remains between that
+//! re-verification and the mutation. In it, an entry swapped for another
+//! type, such as a symbolic link, can be removed or replaced: the link
+//! itself, never its target. The supervisor that exposes a tree to several
+//! writers is responsible for excluding that. Reads are not affected: they
+//! open the checked inode itself.
+
 use crate::lifetime::Lifetime;
 use canaveral_capability::*;
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat};
@@ -110,8 +132,17 @@ impl Staging {
     }
 
     /// Publish into `parent`, which the caller resolved from the root in this
-    /// same operation.
-    fn publish(&mut self, parent: &File, name: &str, replace: bool, mode: Mode) -> Result<()> {
+    /// same operation. `unchanged` runs immediately before a replacement
+    /// acts on `name`; publication without replacement never removes an
+    /// entry, because `linkat` refuses an existing name.
+    fn publish(
+        &mut self,
+        parent: &File,
+        name: &str,
+        replace: bool,
+        mode: Mode,
+        unchanged: impl Fn() -> Result<()>,
+    ) -> Result<()> {
         fs::fchmod(&self.file, mode).map_err(os_error)?;
         self.file.sync_all().map_err(io_error)?;
         #[cfg(target_os = "linux")]
@@ -131,9 +162,12 @@ impl Staging {
             )
             .map_err(os_error)?;
             if replace {
-                if let Err(error) = fs::renameat(parent, destination.as_str(), parent, name) {
+                let result = unchanged().and_then(|()| {
+                    fs::renameat(parent, destination.as_str(), parent, name).map_err(os_error)
+                });
+                if let Err(error) = result {
                     let _ = fs::unlinkat(parent, destination.as_str(), AtFlags::empty());
-                    return Err(os_error(error));
+                    return Err(error);
                 }
             }
         }
@@ -147,6 +181,7 @@ impl Staging {
                 return Err(Error::Conflict);
             }
             if replace {
+                unchanged()?;
                 fs::renameat(&self.root, staging, parent, name).map_err(os_error)?;
                 self.name = None;
             } else {
@@ -195,6 +230,15 @@ struct Transfer<T> {
 struct Root {
     file: File,
     identity: Stat,
+}
+
+/// A leaf whose type was checked. On Linux with `openat2` it holds the
+/// inode open with `O_PATH`, so no other file can take its inode number
+/// before the re-verification.
+struct Checked {
+    stat: Stat,
+    #[cfg(target_os = "linux")]
+    _pin: Option<File>,
 }
 
 fn same_inode(a: &Stat, b: &Stat) -> bool {
@@ -330,6 +374,11 @@ impl Root {
     /// with a device check is used, which cannot see a same-device bind
     /// mount.
     fn leaf(&self, parent: &File, name: &str) -> std::result::Result<Stat, Errno> {
+        self.checked_leaf(parent, name).map(|checked| checked.stat)
+    }
+
+    /// `leaf`, keeping the `O_PATH` descriptor where there is one.
+    fn checked_leaf(&self, parent: &File, name: &str) -> std::result::Result<Checked, Errno> {
         #[cfg(target_os = "linux")]
         {
             use rustix::fs::ResolveFlags;
@@ -337,19 +386,58 @@ impl Root {
             let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             match fs::openat2(parent, name, flags, Mode::empty(), resolve) {
                 Err(Errno::NOSYS | Errno::PERM) => {}
-                result => return result.and_then(|leaf| fs::fstat(&leaf)),
+                result => {
+                    let pin = File::from(result?);
+                    return Ok(Checked {
+                        stat: fs::fstat(&pin)?,
+                        _pin: Some(pin),
+                    });
+                }
             }
         }
-        fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        Ok(Checked {
+            stat: fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?,
+            #[cfg(target_os = "linux")]
+            _pin: None,
+        })
     }
 
-    fn allow_destination(&self, parent: &File, name: &str) -> Result<()> {
-        match self.leaf(parent, name) {
-            Ok(stat) if self.info(name, &stat)?.kind == FileKind::File => Ok(()),
+    /// The destination of a write or upload: absent, or a regular file.
+    fn allow_destination(&self, parent: &File, name: &str) -> Result<Option<Checked>> {
+        match self.checked_leaf(parent, name) {
+            Ok(checked) if self.info(name, &checked.stat)?.kind == FileKind::File => {
+                Ok(Some(checked))
+            }
             Ok(_) => Err(Error::InvalidPath),
-            Err(Errno::NOENT) => Ok(()),
+            Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(os_error(error)),
         }
+    }
+
+    /// Re-verify, immediately before a mutation by name, that `name` still
+    /// refers to the checked inode, or is still absent. Narrows the window
+    /// described in the module documentation; it cannot close it.
+    fn unchanged(&self, parent: &File, name: &str, expected: Option<&Checked>) -> Result<()> {
+        match (
+            fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW),
+            expected,
+        ) {
+            (Err(Errno::NOENT), None) => Ok(()),
+            (Ok(now), Some(checked)) if same_inode(&now, &checked.stat) => Ok(()),
+            (Err(error), _) if error != Errno::NOENT => Err(os_error(error)),
+            _ => Err(Error::Conflict),
+        }
+    }
+
+    /// Remove a checked leaf by name after re-verifying it.
+    fn remove(&self, parent: &File, name: &str, checked: &Checked) -> Result<()> {
+        let flags = match self.info(name, &checked.stat)?.kind {
+            FileKind::File => AtFlags::empty(),
+            FileKind::Directory => AtFlags::REMOVEDIR,
+            FileKind::Other | FileKind::Unknown => return Err(Error::InvalidPath),
+        };
+        self.unchanged(parent, name, Some(checked))?;
+        fs::unlinkat(parent, name, flags).map_err(os_error)
     }
 }
 
@@ -496,8 +584,10 @@ impl Files {
     /// Resolve the destination's parent afresh and publish into it.
     fn publish(&self, path: &str, stage: &mut Staging, replace: bool, mode: Mode) -> Result<()> {
         let (parent, name) = self.root.parent(path)?;
-        self.root.allow_destination(&parent, name)?;
-        stage.publish(&parent, name, replace, mode)
+        let expected = self.root.allow_destination(&parent, name)?;
+        stage.publish(&parent, name, replace, mode, || {
+            self.root.unchanged(&parent, name, expected.as_ref())
+        })
     }
 
     pub fn mkdir(&self, args: Mkdir) -> Result<Empty> {
@@ -509,13 +599,8 @@ impl Files {
 
     pub fn delete(&self, path: &str) -> Result<Empty> {
         let (parent, name) = self.root.parent(path)?;
-        let stat = self.root.leaf(&parent, name).map_err(os_error)?;
-        let flags = match self.root.info(name, &stat)?.kind {
-            FileKind::File => AtFlags::empty(),
-            FileKind::Directory => AtFlags::REMOVEDIR,
-            FileKind::Other | FileKind::Unknown => return Err(Error::InvalidPath),
-        };
-        fs::unlinkat(&parent, name, flags).map_err(os_error)?;
+        let checked = self.root.checked_leaf(&parent, name).map_err(os_error)?;
+        self.root.remove(&parent, name, &checked)?;
         parent.sync_all().map_err(io_error)?;
         Ok(Empty {})
     }
@@ -816,6 +901,92 @@ mod tests {
             )
             .unwrap();
         assert!(page.entries.iter().all(|info| info.name != mount));
+    }
+
+    /// The leaf type check holds at the time of the call. The agent narrows
+    /// the window by re-verifying the name immediately before it removes or
+    /// replaces it: an entry swapped after the check, for a symbolic link or
+    /// for another regular file, is refused with `conflict` and left alone.
+    /// The window between that re-verification and the mutation remains and
+    /// is the supervisor's to exclude.
+    #[test]
+    fn mutations_by_name_reverify_the_checked_leaf() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        std::fs::write(outside.path().join("sentinel"), b"outside").unwrap();
+        let files = Files::new(root.path()).unwrap();
+        let swaps: [(&str, fn(&OsPath, &OsPath)); 2] = [
+            ("link", |victim, outside| {
+                std::fs::remove_file(victim).unwrap();
+                std::os::unix::fs::symlink(outside.join("sentinel"), victim).unwrap();
+            }),
+            ("other", |victim, _| {
+                std::fs::remove_file(victim).unwrap();
+                std::fs::write(victim, b"another file").unwrap();
+            }),
+        ];
+        for (label, swap) in swaps {
+            let victim = root.path().join("victim");
+            std::fs::write(&victim, b"inside").unwrap();
+            let (parent, name) = files.root.parent("victim").unwrap();
+            let checked = files.root.checked_leaf(&parent, name).unwrap();
+            assert_eq!(
+                files.root.info(name, &checked.stat).unwrap().kind,
+                FileKind::File
+            );
+            swap(&victim, outside.path());
+            assert_eq!(
+                files.root.remove(&parent, name, &checked),
+                Err(Error::Conflict),
+                "delete after a swap for {label}"
+            );
+            assert!(std::fs::symlink_metadata(&victim).is_ok(), "{label} kept");
+
+            // Replacement publication re-verifies the destination too.
+            std::fs::remove_file(&victim).unwrap();
+            std::fs::write(&victim, b"inside").unwrap();
+            let expected = files.root.allow_destination(&parent, name).unwrap();
+            assert!(expected.is_some());
+            swap(&victim, outside.path());
+            let mut stage = Staging::new(&files.root).unwrap();
+            stage.file.write_all(b"published").unwrap();
+            let result = stage.publish(&parent, name, true, file_mode(0o600).unwrap(), || {
+                files.root.unchanged(&parent, name, expected.as_ref())
+            });
+            assert_eq!(
+                result,
+                Err(Error::Conflict),
+                "replace after a swap for {label}"
+            );
+            assert_ne!(
+                std::fs::read(&victim).ok().as_deref(),
+                Some(&b"published"[..])
+            );
+            drop(stage);
+            std::fs::remove_file(&victim).unwrap();
+        }
+        // An absent destination that appears before publication is refused.
+        let (parent, name) = files.root.parent("late").unwrap();
+        let expected = files.root.allow_destination(&parent, name).unwrap();
+        assert!(expected.is_none());
+        std::os::unix::fs::symlink(outside.path().join("sentinel"), root.path().join("late"))
+            .unwrap();
+        let mut stage = Staging::new(&files.root).unwrap();
+        let result = stage.publish(&parent, name, true, file_mode(0o600).unwrap(), || {
+            files.root.unchanged(&parent, name, expected.as_ref())
+        });
+        assert_eq!(result, Err(Error::Conflict));
+        drop(stage);
+        assert_eq!(
+            std::fs::read(outside.path().join("sentinel")).unwrap(),
+            b"outside"
+        );
+        // No staging name is left behind.
+        let left: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("late")]);
     }
 
     #[test]
