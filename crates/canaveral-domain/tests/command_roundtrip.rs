@@ -253,6 +253,7 @@ fn samples() -> Golden {
         certificate_fingerprint: Some("fingerprint".into()),
         certificate_issuer: Some(issuer.clone()),
         mesh_public_key: "public".into(),
+        enrolment_public_key: None,
         endpoints: vec!["endpoint".into()],
         revision: 1,
     };
@@ -292,6 +293,7 @@ fn samples() -> Golden {
                 name: "fixture".into(),
                 inventory: inventory.clone(),
                 mesh_public_key: "public".into(),
+                enrolment_public_key: Some("enrolled-public-key".into()),
                 endpoints: vec!["endpoint".into()],
             },
         ),
@@ -309,6 +311,14 @@ fn samples() -> Golden {
             Mutation::PublishControlCa {
                 node,
                 ca: ca.clone(),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ReplaceNodeEnrolmentKey {
+                node,
+                previous_key: "enrolled-public-key".into(),
+                replacement_key: "other-public-key".into(),
             },
         ),
         (
