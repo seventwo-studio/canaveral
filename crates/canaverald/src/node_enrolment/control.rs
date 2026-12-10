@@ -2400,6 +2400,15 @@ mod tests {
 
     #[tokio::test]
     async fn two_hosts_pull_durable_service_placement_over_mtls() {
+        remote_placement_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn registry_lookup_does_not_delay_placement_or_cleanup() {
+        remote_placement_fixture(true).await;
+    }
+
+    async fn remote_placement_fixture(registry_test: bool) {
         use crate::node_enrolment::member::{contact_placement, MemberState};
         use crate::remote_placement::{boot_time, submit, PlacementReconciler};
         use std::cell::Cell;
@@ -2428,7 +2437,7 @@ mod tests {
                 project,
                 resource_kind: PermanentKind::Service,
             },
-            id: Uuid::new_v4(),
+            id: Uuid::from_u128(3),
         };
         let image_id = Uuid::new_v4();
         let resources = Resources {
@@ -2487,12 +2496,16 @@ mod tests {
             (
                 Mutation::CreatePermanent {
                     object,
-                    spec: Box::new(spec),
+                    spec: Box::new(spec.clone()),
                     manager: PermanentManager::Direct,
                 },
                 "service",
             ),
         ] {
+            // The registry regression creates its own two services.
+            if registry_test && label == "service" {
+                continue;
+            }
             assert!(
                 matches!(
                     propose(
@@ -2575,6 +2588,77 @@ mod tests {
             hosts.push((signing, certificate));
         }
         hosts.sort_by_key(|(_, certificate)| certificate.subject.node_id);
+        let blob = RegistryBlob {
+            digest: format!("sha256:{}", "bc".repeat(32)),
+            size: 900,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        };
+        let images: ServiceImages = [(
+            image_id,
+            RegistryImageDescriptor {
+                name: RegistryRepository {
+                    registry: "registry.example".into(),
+                    repository: "fixture/hello".into(),
+                },
+                root: blob.clone(),
+                manifest: blob,
+                platform: RegistryPlatform::Arm64,
+            },
+        )]
+        .into();
+        if registry_test {
+            let _ = stop.send(());
+            listener.await.unwrap();
+            let time = boot_time().unwrap();
+            let expires_at = placement::committed_clock(&store).await.unwrap() + 5;
+            let nodes = cluster(store.as_ref()).await.unwrap().nodes;
+            for (_, host) in &hosts {
+                let node = host.subject.actor();
+                let identity_revision = nodes
+                    .iter()
+                    .find(|row| row.id == node.node_id)
+                    .unwrap()
+                    .cluster
+                    .identity
+                    .revision;
+                crate::remote_placement::submit_at(
+                    &store,
+                    false,
+                    controller,
+                    RemotePlacement::AttestMesh {
+                        node,
+                        identity_revision,
+                        expires_at,
+                        observed: time,
+                    },
+                    None,
+                    time,
+                )
+                .await
+                .unwrap();
+            }
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                registry_lookup_isolated_from_reconciliation(
+                    &store,
+                    operator,
+                    PlacementReconciler::new_at(controller, time),
+                    controller,
+                    object,
+                    spec,
+                    &images,
+                ),
+            )
+            .await
+            .expect("registry lookup stalled unrelated reconciliation");
+            Arc::try_unwrap(store)
+                .ok()
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+            return;
+        }
         let [(first_key, first), (second_key, second)] = hosts.as_slice() else {
             unreachable!()
         };
@@ -2621,24 +2705,6 @@ mod tests {
             matches!(reply.value, View::PermanentExecution(view) if view.permit.is_none()
             && view.resource.conditions.iter().any(|entry| entry.reason == "registry_resolution_unconfirmed"))
         );
-        let blob = RegistryBlob {
-            digest: format!("sha256:{}", "bc".repeat(32)),
-            size: 900,
-            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
-        };
-        let images: ServiceImages = [(
-            image_id,
-            RegistryImageDescriptor {
-                name: RegistryRepository {
-                    registry: "registry.example".into(),
-                    repository: "fixture/hello".into(),
-                },
-                root: blob.clone(),
-                manifest: blob,
-                platform: RegistryPlatform::Arm64,
-            },
-        )]
-        .into();
         submit(
             &store,
             false,
@@ -3019,6 +3085,213 @@ mod tests {
             .shutdown()
             .await
             .unwrap();
+    }
+
+    // Exercise the real durable scan and mutations against the two admitted
+    // hosts before the mTLS test uses their capacity for its own service.
+    async fn registry_lookup_isolated_from_reconciliation(
+        store: &SqliteStore,
+        operator: Actor,
+        mut planner: crate::remote_placement::PlacementReconciler,
+        controller: NodeActor,
+        template: Object,
+        spec: PermanentSpec,
+        images: &ServiceImages,
+    ) {
+        let slow = Object {
+            id: Uuid::from_u128(1),
+            ..template
+        };
+        let other = Object {
+            id: Uuid::from_u128(2),
+            ..template
+        };
+        assert!(other.id < template.id);
+        let change = |version, mutation| async move {
+            let Outcome::V1(applied) = store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at: 0,
+                    if_match: version,
+                    operation: operation(Uuid::new_v4().as_bytes()),
+                    mutation,
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(applied, Applied::Resource(_)), "{applied:?}");
+        };
+        let execution = |object, replica| async move {
+            store
+                .read(Query {
+                    actor: Actor::Node(controller),
+                    at: 0,
+                    kind: QueryKind::PermanentExecution { object, replica },
+                })
+                .await
+                .unwrap()
+                .map(|view| {
+                    let View::PermanentExecution(execution) = view.value else {
+                        panic!("expected execution view");
+                    };
+                    execution
+                })
+        };
+        for (object, name, replicas) in [(slow, "slow-registry", 1), (other, "other-registry", 2)] {
+            let mut desired = spec.clone();
+            desired.name = name.into();
+            let PermanentConfig::Service(service) = &mut desired.workload else {
+                panic!("expected service spec");
+            };
+            service.replicas = replicas;
+            change(
+                None,
+                Mutation::CreatePermanent {
+                    object,
+                    manager: PermanentManager::Direct,
+                    spec: Box::new(desired),
+                },
+            )
+            .await;
+        }
+
+        // A's reply is driven by the test. The durable store runs on
+        // real time so its background I/O does not advance a mock clock.
+        let (reply, delayed) = tokio::sync::oneshot::channel();
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let mut delayed = Some((delayed, completed));
+        let mut resolve = |_, spec: &ServiceSpec| {
+            let wait = (spec.replicas == 1).then(|| delayed.take()).flatten();
+            let ready = images.clone();
+            Some(async move {
+                match wait {
+                    Some((wait, completed)) => {
+                        let result = wait.await.ok();
+                        completed.send(()).unwrap();
+                        result
+                    }
+                    None => Some(ready),
+                }
+            })
+        };
+        assert!(planner
+            .step_with_resolver(store, false, None, &mut resolve)
+            .await
+            .unwrap());
+        let view = store
+            .read(Query {
+                actor: operator,
+                at: 0,
+                kind: QueryKind::Get(Subject::Object(slow)),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(view.value, View::Resource(Resource::Permanent(service))
+            if service.replica_steps[0].remote_placement == RemotePlacementStep::Pending)
+        );
+        for _ in 0..16 {
+            if execution(other, 0).await.unwrap().permit.is_some()
+                && execution(other, 1).await.unwrap().permit.is_some()
+            {
+                break;
+            }
+            planner
+                .step_with_resolver(store, false, None, &mut resolve)
+                .await
+                .unwrap();
+        }
+        let placed = execution(other, 0).await.unwrap();
+        let second = execution(other, 1).await.unwrap();
+        assert!(
+            placed.permit.is_some() && second.permit.is_some(),
+            "unrelated placement stalled: conditions={:?}, reservations={:?}",
+            placed.resource.conditions,
+            [placed.reservation, second.reservation],
+        );
+        change(
+            Some(placed.resource.version),
+            Mutation::EditPermanent {
+                object: other,
+                patch: serde_json::json!({"workload": {"config": {"replicas": 1}}}),
+                manager: PermanentManager::Direct,
+            },
+        )
+        .await;
+        assert_eq!(execution(other, 0).await.unwrap().retiring_replica, Some(1));
+        for _ in 0..16 {
+            if execution(other, 0)
+                .await
+                .unwrap()
+                .retiring_replica
+                .is_none()
+            {
+                break;
+            }
+            planner
+                .step_with_resolver(store, false, None, &mut resolve)
+                .await
+                .unwrap();
+        }
+        let scaled = execution(other, 0).await.unwrap();
+        assert!(scaled.retiring_replica.is_none());
+        assert!(scaled.permit.is_some());
+        change(
+            Some(scaled.resource.version),
+            Mutation::DeletePermanent { object: other },
+        )
+        .await;
+        for _ in 0..16 {
+            if matches!(execution(other, 0).await, Err(ErrorCode::NotFound)) {
+                break;
+            }
+            planner
+                .step_with_resolver(store, false, None, &mut resolve)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            execution(other, 0).await,
+            Err(ErrorCode::NotFound)
+        ));
+        assert!(!reply.is_closed(), "the slow lookup is still outstanding");
+
+        let previous = execution(slow, 0).await.unwrap().resource;
+        change(
+            Some(previous.version),
+            Mutation::EditPermanent {
+                object: slow,
+                patch: serde_json::json!({"name": "edited-registry"}),
+                manager: PermanentManager::Direct,
+            },
+        )
+        .await;
+        let edited = execution(slow, 0).await.unwrap().resource;
+        assert_ne!(edited.generation, previous.generation);
+        reply.send(images.clone()).unwrap();
+        completion.await.unwrap();
+        // A completion is recorded even if this step reaches the end of the scan.
+        planner
+            .step_with_resolver(store, false, None, |_, _| Some(std::future::pending()))
+            .await
+            .unwrap();
+        let current = execution(slow, 0).await.unwrap().resource;
+        assert_eq!(
+            current.version, edited.version,
+            "stale registry reply changed the service"
+        );
+        change(
+            Some(current.version),
+            Mutation::DeletePermanent { object: slow },
+        )
+        .await;
+        for _ in 0..16 {
+            if matches!(execution(slow, 0).await, Err(ErrorCode::NotFound)) {
+                break;
+            }
+            planner.step(store, false, None, None).await.unwrap();
+        }
+        assert!(matches!(execution(slow, 0).await, Err(ErrorCode::NotFound)));
     }
 
     #[test]

@@ -314,6 +314,20 @@ resolves only for clients on a host that runs a replica of that service, and
 then only to the replicas on that host; cross-host resolution is not built.
 A client on a host without a replica cannot reach the service by name.
 
+### Registry resolution during placement
+
+The controller scans placement and cleanup while registry lookups run in
+background tasks. Each controller keeps at most four service lookups in
+flight, one per service, with an eight-second timeout for all images in
+one lookup. A full pool defers new lookups to later scans. Placement of
+already pinned services, scale-down and deletion continue.
+
+A failed lookup retries after 4, 8, 16, 32, then at most 60 seconds,
+rounded up to the next service scan. A committed pin or a spec edit
+resets that service's backoff. The backoff is local to the controller
+process. Control commits a lookup's result only if the service is still
+desired at that generation.
+
 ### Placement status
 
 A single service read (`GET` on the service, `cnv permanent ... service show`) carries
@@ -338,7 +352,7 @@ vocabulary:
 | `reason` | Cause |
 | --- | --- |
 | `image_source_not_allowed` | Project policy does not allow registry images. |
-| `images_unresolved` | The current generation has no image pin and control has committed `registry_resolution_unconfirmed` after a failed or refused resolution. A new generation clears the failure. Project policy that disallows registry images uses `image_source_not_allowed`. |
+| `images_unresolved` | The current generation has no image pin and control has committed `registry_resolution_unconfirmed` after a failed or refused resolution. A first lookup leaves placement pending. A committed failure remains visible while control retries, until a pin commits or a new generation clears it. Project policy that disallows registry images uses `image_source_not_allowed`. |
 | `volume_unavailable` | An attached volume is not ready or is held by another writer. |
 | `no_eligible_host` | No host dedicated to the organisation, and no shared container host, exists. |
 | `tenancy_not_dedicated` | A container host is shared, not dedicated to the organisation. |
