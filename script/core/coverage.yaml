@@ -3290,6 +3290,262 @@ coverage:
           - node_driver::backpressured_tunnel_survives_exhausted_send_credit
           - node_driver::bidirectional_data_refreshes_idle_but_not_absolute_lifetime
   - capabilities:
+      - api:listEphemeral
+      - api:getEphemeral
+      - api:submitEphemeral
+      - api:cancelEphemeral
+      - api:renewEphemeral
+      - api:releaseEphemeral
+      - api:explainEphemeral
+      - api:getOrganisationEphemeralPolicy
+      - api:setOrganisationEphemeralPolicy
+      - api:getProjectEphemeralPolicy
+      - api:setProjectEphemeralPolicy
+      - api:getEphemeralQueue
+      - query:EphemeralPolicy
+      - query:EphemeralQueue
+      - query:ExplainEphemeral
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+  - capabilities:
+      - feature:ephemeral-tenant-isolation
+      - feature:ephemeral-project-key-action
+    checks:
+      - job: core/foundation
+        tests:
+          - http::ephemeral_http_hides_foreign_requests_and_reservations
+          - http::tenant_matrix
+  - capabilities:
+      - command:SubmitEphemeral
+      - command:SetEphemeralPolicy
+      - command:CancelEphemeral
+      - command:ReadyEphemeral
+      - command:RenewEphemeral
+      - command:ExpireEphemeral
+      - error:ephemeral_intent_conflict
+      - error:ephemeral_transition
+      - error:ephemeral_policy_denied
+      - error:ephemeral_unsatisfiable
+      - state:EphemeralState.waiting
+      - state:EphemeralState.ready
+      - state:EphemeralState.cancelled
+      - state:EphemeralState.deadline_passed
+      - state:EphemeralState.expired
+      - state:EphemeralState.refused
+      - feature:ephemeral-lease-deadlines
+      - feature:ephemeral-deadline-boundary
+      - feature:ephemeral-request-generations
+      - feature:ephemeral-replay-after-eviction
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_lifecycle_quota_policy_and_deduplication
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_lifecycle_commands_bind_one_generation_and_replay_after_eviction
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_deadlines_win_at_the_boundary_in_either_commit_order
+          - command_roundtrip::command_roundtrip
+          - http::relative_lifetimes_after_downtime
+  - capabilities:
+      - command:AdmitEphemeral
+      - query:PlanEphemeralAdmission
+      - state:EphemeralState.admitted
+      - error:ephemeral_admission_changed
+      - feature:ephemeral-queue-fairness
+      - feature:ephemeral-queue-scale
+      - feature:ephemeral-deterministic-admission
+      - feature:ephemeral-saturated-fairness
+      - feature:ephemeral-reservation-limit-waits
+      - feature:ephemeral-distinct-shape-scale
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_fairness_holds_after_service_counters_saturate
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_admission_treats_the_reservation_limit_as_no_room
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_lifecycle_quota_policy_and_deduplication
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_fairness_bounds_and_priority_age
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_admission_skips_blocked_head_and_scales
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_admission_skips_whole_nonfitting_shapes
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::clock_backfills_pre_index_waiting_rows_without_changing_admission
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_admission_is_deterministic_with_permuted_fixture_order
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - command:NoticeEphemeralPreemption
+      - command:FinishEphemeralPreemption
+      - command:ReleaseEphemeral
+      - command:DestroyEphemeral
+      - state:EphemeralState.preemption_notice
+      - state:EphemeralState.preempted
+      - state:EphemeralState.released
+      - state:EphemeralState.destroyed
+      - feature:ephemeral-preemption
+      - feature:ephemeral-fencing
+      - feature:ephemeral-linear-fencing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_fencing_writes_each_scope_once
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_preemption_and_fencing_are_atomic
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_generated_commands_track_quota_and_capacity
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - error:ephemeral_quota
+      - feature:ephemeral-capacity-quotas
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_quotas_enforce_each_dimension_independently
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_generated_commands_track_quota_and_capacity
+  - capabilities:
+      - feature:ephemeral-format-gate
+      - feature:ephemeral-durable-queue
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::ephemeral_queue_and_lease_survive_sqlite_restart
+
+  - capabilities:
+      - command:AdvanceClock
+      - query:Clock
+      - feature:lease-clock-skew
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_clock_ignores_actor_and_leader_wall_skew
+          - canaverald-bin::config::tests::clock_step_consumes_elapsed_time_even_when_a_tick_fails
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - api:getOrganisationEphemeralCeiling
+      - api:setOrganisationEphemeralCeiling
+      - command:SetEphemeralCeiling
+      - query:EphemeralCeiling
+      - command:FailEphemeral
+      - feature:ephemeral-stranded-requests
+      - feature:ephemeral-quota-reduction
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - command_roundtrip::command_roundtrip
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_ceiling_stranded_wait_and_host_failure
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_policy_reduction_drains_existing_usage
+  - capabilities:
+      - command:CancelEphemeralPreemption
+      - feature:ephemeral-preemption-hold
+      - feature:ephemeral-minimal-preemption
+    checks:
+      - job: core/foundation
+        tests:
+          - command_roundtrip::command_roundtrip
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_preemption_is_scoped_minimal_and_cancellable
+  - capabilities:
+      - feature:ephemeral-banked-credit
+      - feature:ephemeral-terminal-retention
+      - feature:ephemeral-refusal-rate
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_parked_scope_cannot_bank_service_credit
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_equal_charge_bounds_hold_for_generated_arrivals
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_terminal_history_has_a_count_and_time_limit
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_refusal_limit_resets_by_logical_minute
+
+  - capabilities:
+      - feature:ephemeral-replicated-snapshot
+      - feature:ephemeral-snapshot-format-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::populated_ephemeral_snapshot_round_trips_and_refuses_older_format
+  - capabilities:
+      - feature:ephemeral-earlier-format-refusal
+      - feature:ephemeral-clock-replication-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::format_six_refuses_the_format_five_store_before_replay
+          - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
+  - capabilities:
+      - command:RelativeTime
+      - feature:relative-lifetimes-after-downtime
+    checks:
+      - job: core/foundation
+        tests:
+          - http::relative_lifetimes_after_downtime
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - trait:Store.ephemeral_clock_available
+      - error:ephemeral_clock_unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - http::ephemeral_api_refuses_new_work_without_a_clock_driver
+          - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
+  - capabilities:
+      - query:Replay
+      - feature:ephemeral-frozen-clock-replays-receipts
+    checks:
+      - job: core/foundation
+        tests:
+          - http::ephemeral_api_replays_committed_work_while_the_clock_is_frozen
+  - capabilities:
+      - feature:ephemeral-hold-victim-identity
+      - feature:ephemeral-hold-trigger-index-identity
+      - feature:ephemeral-state-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_withdrawn_hold_leaves_a_successor_notice
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_expired_hold_sweep_keeps_a_replacement_index
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_generated_commands_track_quota_and_capacity
+  - capabilities:
+      - feature:ephemeral-hold-id-on-cancel
+      - feature:ephemeral-hold-id-on-finish
+      - feature:ephemeral-hold-grant-on-retry
+      - feature:ephemeral-stale-hold-ids-inert
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_delayed_failover_cancel_leaves_a_replacement_hold
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_delayed_finish_leaves_a_replacement_notice
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_stale_hold_ids_are_inert_on_every_hold_command
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_preemption_and_fencing_are_atomic
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - feature:ephemeral-failover-hold-recovery-across-revisions
+      - feature:ephemeral-unnamed-hold-expiry-restores-notices
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_failover_retry_recovers_its_hold_after_a_victim_is_destroyed
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_unnamed_failover_hold_expires_and_restores_its_notices
+  - capabilities:
+      - feature:ephemeral-expired-hold-gone-before-sweep
+      - feature:ephemeral-finish-requires-in-force-hold
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_expired_unswept_hold_is_gone_for_hold_commands
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_expired_unswept_hold_is_not_consumed_by_placement
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_expired_hold_sweep_keeps_a_replacement_index
+  - capabilities:
+      - feature:ephemeral-index-reverse-invariants
+      - feature:ephemeral-drop-project-history-identity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_drop_project_follows_history_by_sequence
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_generated_commands_track_quota_and_capacity
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_lifecycle_quota_policy_and_deduplication
+  - capabilities:
+      - feature:ephemeral-memory-store-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - http::ephemeral_http_hides_foreign_requests_and_reservations
+          - http::relative_lifetimes_after_downtime
+  - capabilities:
       - mesh-macos-operation:OverlayPrefix.new
       - mesh-macos-operation:OverlayPrefix.contains
       - feature:macos-mesh-exact-overlay-routes
