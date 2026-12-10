@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
-  rmSync, realpathSync, statSync, symlinkSync, writeFileSync,
+  rmSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -390,7 +390,7 @@ test('clean refuses pending records that are symlinked, shared or malformed', t 
   renameSync(journal, `${journal}.real`);
   symlinkSync(`${journal}.real`, journal);
   refused(/pending journal is not a private directory/);
-  rmSync(journal);
+  unlinkSync(journal);
   renameSync(`${journal}.real`, journal);
 
   const cleaned = lab.run(['clean', name]);
