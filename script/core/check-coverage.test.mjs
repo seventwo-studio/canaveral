@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, swiftTestNames, workloadCapabilities } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, repositoryWorkflows, swiftTestNames, triggerIssues, workloadCapabilities } from './check-coverage.mjs';
+import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
 
 test('workload driver methods, reconciliation states and limits are derived from Rust', () => {
   const { trait, state, limit } = workloadCapabilities();
@@ -18,10 +19,21 @@ function fixture() {
     sources: { api: ['api:list'] },
     inventories: { 'core/foundation': { commands: [command], tests: new Set(['http::verified']) } },
     validate: {
-      on: { pull_request: null },
-      jobs: { core: { uses: './.github/workflows/core.yaml' }, 'ci-required': { needs: ['core'] } },
+      on: { pull_request: { types: ['opened', 'synchronize', 'reopened', 'labeled', 'ready_for_review', 'converted_to_draft', 'edited'] } },
+      concurrency: { group: concurrencyGroup, 'cancel-in-progress': "${{ github.event_name == 'pull_request' }}" },
+      jobs: {
+        detect: {},
+        core: { uses: './.github/workflows/core.yaml', needs: 'detect', if: condition('core'), with: { jobs: coreJobsInput } },
+        'ci-required': { name: gateName, needs: ['detect', 'core'], if: '${{ always() }}', permissions: { contents: 'read', 'pull-requests': 'read' }, steps: [
+          { run: 'node script/core/ci-gate.mjs', env: { ...gateEnv } },
+          { if: 'cancelled()', run: 'exit 1' },
+        ] },
+      },
     },
-    core: { on: { workflow_call: null }, jobs: { foundation: { steps: [{ run: command }] } } },
+    core: { on: { workflow_call: { outputs: { results: { value: coreResultsOutput } } } },
+      jobs: { foundation: { if: condition('core/foundation'), steps: [{ run: command }] } } },
+    // The fixture area covers the whole Cargo workspace, as its commands read it.
+    scopes: { paths: { core: [] }, cargo: { core: { workspaceExcept: [] } }, jobs: { 'core/foundation': ['core'] } },
   };
 }
 
@@ -39,6 +51,12 @@ test('pinned hosted evidence rejects omitted capabilities and unrelated tests', 
   assert.throws(() => checkRegistry(setup), /feature:stop-proof requires http::positive_stop/);
   setup.map.coverage[0].checks[0].tests.push('http::positive_stop');
   checkRegistry(setup);
+});
+
+test('default pull request events omit required review and retarget runs', () => {
+  const data = fixture();
+  data.validate.on.pull_request = null;
+  assert.throws(() => checkRegistry(data), /The unfiltered pull_request workflow must call core.yaml/);
 });
 
 test('missing derived capability fails', () => {
@@ -107,6 +125,47 @@ test('job skipped on pull requests fails', () => {
   assert.throws(() => checkRegistry(data), /core\/foundation is missing from the mandatory ci-required set/);
 });
 
+test('a registered area flag is a sanctioned hosted job condition', () => {
+  const data = fixture();
+  assert.doesNotThrow(() => checkRegistry(data));
+  delete data.core.jobs.foundation.if;
+  assert.throws(() => checkRegistry(data), /Unsanctioned condition for job core\/foundation/);
+});
+
+test('a workflow job missing from the area map fails the check', () => {
+  const data = fixture();
+  delete data.scopes.jobs['core/foundation'];
+  assert.throws(() => checkRegistry(data), /Job core\/foundation has no inputs in script\/core\/ci-areas.json/);
+  const top = fixture();
+  top.validate.jobs.sibling = { needs: 'detect', if: condition('sibling') };
+  top.validate.jobs['ci-required'].needs.push('sibling');
+  assert.throws(() => checkRegistry(top), /Job sibling has no inputs in script\/core\/ci-areas.json/);
+  top.scopes.jobs.sibling = ['core'];
+  assert.doesNotThrow(() => checkRegistry(top));
+});
+
+test('scoped jobs must have at least one known area', () => {
+  const data = fixture();
+  data.scopes.jobs['core/foundation'] = [];
+  assert.throws(() => checkRegistry(data), /nonempty list of known areas/);
+});
+
+test('optional core jobs must use their scope when present', () => {
+  const data = fixture();
+  data.scopes.optionalJobs = { 'core/lab': ['core'] };
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.core.jobs.lab = {};
+  assert.throws(() => checkRegistry(data), /Unsanctioned condition for job core\/lab/);
+  data.core.jobs.lab.if = condition('core/lab');
+  assert.doesNotThrow(() => checkRegistry(data));
+});
+
+test('a sibling job outside coverage must still be accounted for', () => {
+  const data = fixture();
+  data.validate.jobs.sibling = {};
+  assert.throws(() => checkRegistry(data), /Job sibling is missing from ci-required accounting/);
+});
+
 test('test command removed from the workflow fails', () => {
   const data = fixture();
   data.core.jobs.foundation.steps.pop();
@@ -156,4 +215,18 @@ test('platform inventory must run in its job and rejects missing tests there', (
 test('platform test inventory honors the selected Swift target and filter', () => {
   const output = 'Canaveral.DriverTests/boots\nCanaveral.DriverTests/ignores\nOther.DriverTests/boots';
   assert.deepEqual(swiftTestNames(output, 'Canaveral', 'boots$'), ['Canaveral::DriverTests.boots']);
+});
+
+test('no workflow runs on pull_request_target or workflow_run', () => {
+  assert.deepEqual(triggerIssues(repositoryWorkflows()), []);
+  assert.deepEqual(triggerIssues({
+    'a.yaml': { on: { pull_request_target: { types: ['opened'] } } },
+    'b.yaml': { on: ['push', 'workflow_run'] },
+    'c.yaml': { on: 'pull_request_target' },
+    'd.yaml': { on: { pull_request: null, push: null } },
+  }), [
+    'Workflow a.yaml must not run on pull_request_target',
+    'Workflow b.yaml must not run on workflow_run',
+    'Workflow c.yaml must not run on pull_request_target',
+  ]);
 });
