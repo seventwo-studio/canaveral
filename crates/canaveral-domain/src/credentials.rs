@@ -22,6 +22,7 @@ pub enum CredentialError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CredentialKind {
     Setup,
+    Join,
     Session,
     ProjectKey,
 }
@@ -30,6 +31,7 @@ impl CredentialKind {
     pub const fn prefix(self) -> &'static str {
         match self {
             Self::Setup => "cnv_setup_",
+            Self::Join => "cnv_join_",
             Self::Session => "cnv_session_",
             Self::ProjectKey => "cnv_key_",
         }

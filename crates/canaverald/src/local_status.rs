@@ -22,6 +22,8 @@ struct Report {
     reported_at: u64,
     schema_version: Option<u32>,
     last_applied: Option<u64>,
+    snapshot_build_failures: Option<u32>,
+    snapshot_last_index: Option<u64>,
     raft_running: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     installation_name: Option<String>,
@@ -74,7 +76,11 @@ impl Monitor {
                 state_directory: self.state_directory.clone(),
                 reported_at: now(),
                 schema_version: health.as_ref().map(|health| health.schema_version),
-                last_applied: health.and_then(|health| health.last_applied),
+                last_applied: health.as_ref().and_then(|health| health.last_applied),
+                snapshot_build_failures: health
+                    .as_ref()
+                    .map(|health| health.snapshot_build_failures),
+                snapshot_last_index: health.and_then(|health| health.snapshot_last_index),
                 raft_running: running,
                 installation_name,
             };
@@ -184,6 +190,8 @@ pub(crate) fn inspect(state: &Path, runtime: &Path) -> Result<Value, Failure> {
         "formatVersion": sqlite_format,
         "sizeBytes": size,
         "lastApplied": report.as_ref().and_then(|report| report.last_applied),
+        "snapshotBuildFailures": report.as_ref().filter(|_| live).and_then(|report| report.snapshot_build_failures),
+        "snapshotLastIndex": report.as_ref().filter(|_| live).and_then(|report| report.snapshot_last_index),
         "observedAt": report.as_ref().map(|report| report.reported_at),
         "daemonRunning": daemon_running,
         "raftRunning": report.as_ref().filter(|_| live).and_then(|report| report.raft_running),
