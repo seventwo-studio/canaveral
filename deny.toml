@@ -1,0 +1,21 @@
+[graph]
+# Audit the new core. The 0.9 roots retain their existing checks.
+exclude = [
+    "canaveral-apple-native",
+    "canaveral-apple-satellite",
+    "canaveral-boot-bundle",
+    "canaveral-execution-core",
+    "canaveral-guest-agent",
+    "canaveral-guest-protocol",
+    "canaveral-host-installer",
+    "canaveral-libvirt-native",
+    "canaveral-mobile-native",
+    "canaveral-model-execution",
+    "canaveral-runner-client",
+]
+
+[licenses]
+# Permissive licences compatible with this MIT project. Nothing copyleft and
+# no data licences: a dependency that needs another licence is replaced or
+# argued for here.
+allow = ["MIT", "MIT-0", "Apache-2.0", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0"]

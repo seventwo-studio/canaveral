@@ -1,0 +1,400 @@
+use crate::Action;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HttpRoute {
+    pub method: &'static str,
+    pub template: &'static str,
+    pub operation_id: &'static str,
+    pub binding: &'static str,
+    pub actions: &'static [Action],
+}
+
+impl HttpRoute {
+    pub(crate) fn path(self, ids: &[Uuid]) -> String {
+        let mut ids = ids.iter();
+        let mut path = String::new();
+        for segment in self.template.split('/').skip(1) {
+            path.push('/');
+            if segment.starts_with('{') {
+                path.push_str(&ids.next().expect("route parameter").to_string());
+            } else {
+                path.push_str(segment);
+            }
+        }
+        assert!(ids.next().is_none(), "extra route parameter");
+        path
+    }
+
+    pub(crate) fn action(self) -> Action {
+        let [action] = self.actions else {
+            panic!("use the action for the watch scope")
+        };
+        *action
+    }
+}
+
+macro_rules! route {
+    ($name:ident, $method:literal, $path:literal, $operation:literal, $binding:literal, [$($action:ident),+]) => {
+        pub(crate) const $name: HttpRoute = HttpRoute {
+            method: $method, template: $path, operation_id: $operation, binding: $binding,
+            actions: &[$(Action::$action),+],
+        };
+    };
+}
+
+route!(
+    GET_INSTALLATION,
+    "GET",
+    "/installation",
+    "getInstallation",
+    "QueryKind::Get(Installation)",
+    [ReadInstallation]
+);
+route!(
+    EDIT_INSTALLATION,
+    "PATCH",
+    "/installation",
+    "editInstallation",
+    "Mutation::EditInstallation",
+    [EditInstallation]
+);
+route!(
+    LIST_NODES,
+    "GET",
+    "/nodes",
+    "listNodes",
+    "QueryKind::List(Nodes)",
+    [ReadNode]
+);
+route!(
+    GET_NODE,
+    "GET",
+    "/nodes/{nodeId}",
+    "getNode",
+    "QueryKind::Get(Nodes)",
+    [ReadNode]
+);
+route!(
+    EDIT_NODE,
+    "PATCH",
+    "/nodes/{nodeId}",
+    "editNode",
+    "Mutation::EditNode",
+    [EditNode]
+);
+route!(
+    LIST_ORGANISATIONS,
+    "GET",
+    "/organisations",
+    "listOrganisations",
+    "QueryKind::List(Organisations)",
+    [ListOrganisations]
+);
+route!(
+    GET_ORGANISATION,
+    "GET",
+    "/organisations/{organisationId}",
+    "getOrganisation",
+    "QueryKind::Get(Organisations)",
+    [ReadOrganisation]
+);
+route!(
+    CREATE_ORGANISATION,
+    "PUT",
+    "/organisations/{organisationId}",
+    "createOrganisation",
+    "Mutation::CreateOrganisation",
+    [CreateOrganisation]
+);
+route!(
+    EDIT_ORGANISATION,
+    "PATCH",
+    "/organisations/{organisationId}",
+    "editOrganisation",
+    "Mutation::EditOrganisation",
+    [EditOrganisation]
+);
+route!(
+    LIST_ORGANISATION_MEMBERS,
+    "GET",
+    "/organisations/{organisationId}/members",
+    "listOrganisationMembers",
+    "QueryKind::List(OrganisationMembers)",
+    [ReadOrganisationMembers]
+);
+route!(
+    GET_ORGANISATION_MEMBER,
+    "GET",
+    "/organisations/{organisationId}/members/{organisationMemberId}",
+    "getOrganisationMember",
+    "QueryKind::Get(OrganisationMembers)",
+    [ReadOrganisationMembers]
+);
+route!(
+    CREATE_ORGANISATION_MEMBER,
+    "PUT",
+    "/organisations/{organisationId}/members/{organisationMemberId}",
+    "createOrganisationMember",
+    "Mutation::CreateOrganisationMember",
+    [ManageOrganisationMembers]
+);
+route!(
+    EDIT_ORGANISATION_MEMBER,
+    "PATCH",
+    "/organisations/{organisationId}/members/{organisationMemberId}",
+    "editOrganisationMember",
+    "Mutation::EditOrganisationMember",
+    [ManageOrganisationMembers]
+);
+route!(
+    DELETE_ORGANISATION_MEMBER,
+    "DELETE",
+    "/organisations/{organisationId}/members/{organisationMemberId}",
+    "deleteOrganisationMember",
+    "Mutation::Delete(OrganisationMembers)",
+    [ManageOrganisationMembers]
+);
+route!(
+    LIST_SETUP_AUDIT,
+    "GET",
+    "/organisations/{organisationId}/setup-credentials",
+    "listSetupAudit",
+    "QueryKind::List(SetupCredentials)",
+    [ReadSetupAudit]
+);
+route!(
+    GET_SETUP_AUDIT,
+    "GET",
+    "/organisations/{organisationId}/setup-credentials/{setupId}",
+    "getSetupAudit",
+    "QueryKind::Get(SetupCredentials)",
+    [ReadSetupAudit]
+);
+route!(
+    ISSUE_SETUP_CREDENTIAL,
+    "PUT",
+    "/organisations/{organisationId}/setup-credentials/{setupId}",
+    "issueSetupCredential",
+    "Mutation::IssueSetup",
+    [IssueSetup]
+);
+route!(
+    ISSUE_FIRST_OWNER_SETUP,
+    "PUT",
+    "/organisations/{organisationId}/first-owner-setup",
+    "issueFirstOwnerSetup",
+    "Mutation::IssueFirstOwnerSetup",
+    [IssueFirstOwnerSetup]
+);
+route!(
+    LIST_PROJECTS,
+    "GET",
+    "/organisations/{organisationId}/projects",
+    "listProjects",
+    "QueryKind::List(Projects)",
+    [ListProjects]
+);
+route!(
+    GET_PROJECT,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}",
+    "getProject",
+    "QueryKind::Get(Projects)",
+    [ReadProject]
+);
+route!(
+    CREATE_PROJECT,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}",
+    "createProject",
+    "Mutation::CreateProject",
+    [ManageProjects]
+);
+route!(
+    EDIT_PROJECT,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}",
+    "editProject",
+    "Mutation::EditProject",
+    [ManageProjects]
+);
+route!(
+    DELETE_PROJECT,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}",
+    "deleteProject",
+    "Mutation::Delete(Projects)",
+    [ManageProjects]
+);
+route!(
+    LIST_PROJECT_MEMBERS,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/members",
+    "listProjectMembers",
+    "QueryKind::List(ProjectMembers)",
+    [ReadProjectMembers]
+);
+route!(
+    GET_PROJECT_MEMBER,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}",
+    "getProjectMember",
+    "QueryKind::Get(ProjectMembers)",
+    [ReadProjectMembers]
+);
+route!(
+    CREATE_PROJECT_MEMBER,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}",
+    "createProjectMember",
+    "Mutation::CreateProjectMember",
+    [ManageProjectMembers]
+);
+route!(
+    EDIT_PROJECT_MEMBER,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}",
+    "editProjectMember",
+    "Mutation::EditProjectMember",
+    [ManageProjectMembers]
+);
+route!(
+    DELETE_PROJECT_MEMBER,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}",
+    "deleteProjectMember",
+    "Mutation::Delete(ProjectMembers)",
+    [ManageProjectMembers]
+);
+route!(
+    LIST_PROJECT_KEYS,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/keys",
+    "listProjectKeys",
+    "QueryKind::List(ProjectKeys)",
+    [ReadProjectKeys]
+);
+route!(
+    GET_PROJECT_KEY,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}",
+    "getProjectKey",
+    "QueryKind::Get(ProjectKeys)",
+    [ReadProjectKeys]
+);
+route!(
+    CREATE_PROJECT_KEY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}",
+    "createProjectKey",
+    "Mutation::CreateProjectKey",
+    [ManageProjectKeys]
+);
+route!(
+    DELETE_PROJECT_KEY,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}",
+    "deleteProjectKey",
+    "Mutation::Delete(ProjectKeys)",
+    [ManageProjectKeys]
+);
+route!(
+    LIST_GRANT_CANDIDATES,
+    "GET",
+    "/projects/{projectId}/grant-candidates",
+    "listGrantCandidates",
+    "QueryKind::GrantCandidates",
+    [ReadGrantCandidates]
+);
+route!(GET_ME, "GET", "/me", "getMe", "QueryKind::Me", [ReadMe]);
+route!(
+    EDIT_ME,
+    "PATCH",
+    "/me",
+    "editMe",
+    "Mutation::EditMe",
+    [EditMe]
+);
+route!(
+    REDEEM_SETUP,
+    "PUT",
+    "/auth/setup",
+    "redeemSetup",
+    "Mutation::RedeemSetup | Mutation::AcceptSetup",
+    [RedeemSetup]
+);
+route!(
+    SIGN_IN,
+    "PUT",
+    "/auth/sessions/{sessionId}",
+    "signIn",
+    "Mutation::SignIn",
+    [SignIn]
+);
+route!(
+    SIGN_OUT,
+    "DELETE",
+    "/auth/sessions/current",
+    "signOut",
+    "Mutation::SignOut",
+    [SignOut]
+);
+route!(
+    WATCH_RESOURCES,
+    "GET",
+    "/watch",
+    "watchResources",
+    "QueryKind::WatchCheckpoint / Store::changes",
+    [WatchInstallation, WatchOrganisation, WatchProject]
+);
+route!(
+    GET_INSTALLATION_DIAGNOSTICS,
+    "GET",
+    "/installation/diagnostics",
+    "getInstallationDiagnostics",
+    "NodeLocal::InstallationDiagnostics",
+    [ReadInstallationDiagnostics]
+);
+pub const HTTP_ROUTES: &[HttpRoute] = &[
+    LIST_GRANT_CANDIDATES,
+    GET_INSTALLATION_DIAGNOSTICS,
+    GET_INSTALLATION,
+    EDIT_INSTALLATION,
+    LIST_NODES,
+    GET_NODE,
+    EDIT_NODE,
+    LIST_ORGANISATIONS,
+    GET_ORGANISATION,
+    CREATE_ORGANISATION,
+    EDIT_ORGANISATION,
+    LIST_ORGANISATION_MEMBERS,
+    GET_ORGANISATION_MEMBER,
+    CREATE_ORGANISATION_MEMBER,
+    EDIT_ORGANISATION_MEMBER,
+    DELETE_ORGANISATION_MEMBER,
+    LIST_SETUP_AUDIT,
+    GET_SETUP_AUDIT,
+    ISSUE_SETUP_CREDENTIAL,
+    ISSUE_FIRST_OWNER_SETUP,
+    LIST_PROJECTS,
+    GET_PROJECT,
+    CREATE_PROJECT,
+    EDIT_PROJECT,
+    DELETE_PROJECT,
+    LIST_PROJECT_MEMBERS,
+    GET_PROJECT_MEMBER,
+    CREATE_PROJECT_MEMBER,
+    EDIT_PROJECT_MEMBER,
+    DELETE_PROJECT_MEMBER,
+    LIST_PROJECT_KEYS,
+    GET_PROJECT_KEY,
+    CREATE_PROJECT_KEY,
+    DELETE_PROJECT_KEY,
+    GET_ME,
+    EDIT_ME,
+    REDEEM_SETUP,
+    SIGN_IN,
+    SIGN_OUT,
+    WATCH_RESOURCES,
+];

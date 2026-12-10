@@ -1,0 +1,75 @@
+#![forbid(unsafe_code)]
+
+mod cli;
+mod config;
+#[cfg(any(feature = "installer", test))]
+mod install_cli;
+mod local_status;
+mod private_file;
+
+use clap::{CommandFactory, Parser};
+use cli::{Args, Failure, Output};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    // This installer probe must bypass CLI environment and config parsing.
+    if std::env::args_os().skip(1).eq(["--state-format-version"]) {
+        println!("{}", canaveral_store::STATE_FORMAT_VERSION);
+        return ExitCode::SUCCESS;
+    }
+    let options = || std::env::args_os().skip(1);
+    if options().eq(["--version", "--verbose"]) || options().eq(["--verbose", "--version"]) {
+        println!("canaverald {}", env!("CARGO_PKG_VERSION"));
+        match canaverald::embedded_digest() {
+            Some(digest) => println!("embedded dashboard: yes (sha256:{digest})"),
+            None => println!("embedded dashboard: no"),
+        }
+        return ExitCode::SUCCESS;
+    }
+    let args = Args::parse();
+    if !args.has_command() {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::MissingSubcommand,
+                "a subcommand is required",
+            )
+            .exit();
+    }
+    run(args)
+}
+
+#[tokio::main]
+async fn run(args: Args) -> ExitCode {
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("install daemon logger");
+    let output = args.output;
+    match cli::run(args).await {
+        Ok(Some(value)) => {
+            match output {
+                Output::Json => println!("{value}"),
+                Output::Text => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).expect("JSON value")
+                ),
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(None) => ExitCode::SUCCESS,
+        Err(failure) => {
+            if matches!(output, Output::Json) {
+                eprintln!("{}", failure.json());
+            } else {
+                eprintln!("{failure}");
+            }
+            ExitCode::from(failure.exit_code())
+        }
+    }
+}
+
+fn local(message: &'static str) -> Failure {
+    Failure::Local(message)
+}
