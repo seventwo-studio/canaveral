@@ -644,6 +644,108 @@ fn enrolment_replays_only_matching_receipts_and_bindings() {
 }
 
 #[test]
+fn bound_join_replays_recover_after_token_expiry_only_with_the_bound_key() {
+    let (mut tx, _) = fixture();
+    // Commands run at AT + seq, so these tokens expire after sequence 4.
+    let expires_at = AT + 5;
+    let keyed = token(&mut tx, 40, JoinTokenState::Available, expires_at);
+    let keyless = token(&mut tx, 50, JoinTokenState::Available, expires_at);
+    let unused = token(&mut tx, 60, JoinTokenState::Available, expires_at);
+    let node = NodeActor {
+        node_id: id(41),
+        incarnation: 1,
+    };
+    let with_key = |key: Option<&str>| {
+        let mut claim = join_claim(node.node_id, "joining-mesh-key");
+        let Mutation::EnrolNode {
+            enrolment_public_key,
+            ..
+        } = &mut claim
+        else {
+            unreachable!()
+        };
+        *enrolment_public_key = key.map(str::to_owned);
+        claim
+    };
+    let bound = with_key(Some("bound-enrolment-key"));
+    let Applied::Resource(Resource::Node(joining)) =
+        run(&mut tx, command(keyed, 1, None, bound.clone()))
+    else {
+        panic!("claim failed")
+    };
+    assert_eq!(joining.cluster.state, NodeState::Joining);
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(keyless, 2, None, join_claim(id(51), "keyless-mesh-key"))
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+
+    // The tokens have expired. New claims stay refused, and a replay of a
+    // bound claim needs the bound enrolment key.
+    assert_eq!(
+        run(
+            &mut tx,
+            command(unused, 10, None, join_claim(id(61), "late-mesh-key"))
+        ),
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    assert_eq!(
+        run(
+            &mut tx,
+            command(keyless, 11, None, join_claim(id(51), "keyless-mesh-key"))
+        ),
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    for claim in [with_key(Some("other-key")), with_key(None)] {
+        assert_eq!(
+            run(&mut tx, command(keyed, 12, None, claim)),
+            Applied::Rejected(ErrorCode::InvalidCredentials)
+        );
+    }
+    let Applied::Resource(Resource::Node(resumed)) =
+        run(&mut tx, command(keyed, 13, None, bound.clone()))
+    else {
+        panic!("bound claim did not resume after expiry")
+    };
+    assert_eq!(resumed.cluster.state, NodeState::Joining);
+    assert_eq!(resumed.cluster.incarnation, joining.cluster.incarnation);
+
+    // Activation commits and its reply is lost. After expiry the bound key
+    // still recovers the committed identity without another write.
+    let Applied::Resource(Resource::Node(active)) = run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            14,
+            None,
+            Mutation::ActivateNode {
+                node,
+                certificate_fingerprint: "first-leaf".into(),
+                certificate_issuer: fixture_issuer(),
+                control_ca: None,
+            },
+        ),
+    ) else {
+        panic!("activation failed")
+    };
+    let bounds = tx.change_bounds().unwrap();
+    assert_eq!(
+        run(&mut tx, command(keyed, 15, None, bound)),
+        Applied::Resource(Resource::Node(active))
+    );
+    assert_eq!(
+        run(
+            &mut tx,
+            command(keyed, 16, None, with_key(Some("other-key")))
+        ),
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    assert_eq!(tx.change_bounds().unwrap(), bounds);
+}
+
+#[test]
 fn activated_join_recovery_requires_the_original_token_and_current_enrolled_key() {
     let (mut tx, _) = fixture();
     let join = token(&mut tx, 40, JoinTokenState::Available, 1000);

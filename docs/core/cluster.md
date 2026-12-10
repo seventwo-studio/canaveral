@@ -43,8 +43,8 @@ default of 900. Lists expose metadata and the consuming node ID.
 | Token state | Entry | Redeemer response |
 | --- | --- | --- |
 | Available | Operator creation before the deadline. | Enrol the node and atomically bind the token to its node ID and public mesh key. |
-| Used | Successful enrolment. | An unexpired, unrevoked token can replay its original claim while the same incarnation remains joining or active with the enrolled key. The same operation ID still requires the original fingerprint. An active replay has no side effects. Other claims return invalid credentials. |
-| Expired | The deadline passes. Expiry is derived from read time for lists. | Invalid credentials. |
+| Used | Successful enrolment. | An unrevoked token can replay its original claim while the same incarnation remains joining or active with the enrolled key. Before the deadline this also covers a claim without an enrolment key. After it, a replay must name the bound enrolment key, whose possession the transport proves. The same operation ID still requires the original fingerprint. An active replay has no side effects. Other claims return invalid credentials. |
+| Expired | The deadline passes before the token is used. Expiry is derived from read time for lists. | Invalid credentials. |
 | Revoked | Operator revocation, with the current version. | Invalid credentials, including on an otherwise matching retry. |
 
 The transport package connects to a reachable control node over TLS with the
@@ -60,14 +60,16 @@ or operator can rotate the mesh key and endpoints. The certificate
 fingerprint and issuer stay fixed during rotation. A certificate fingerprint
 or mesh key already held by another non-removed node is refused.
 Enrolment can be retried after a lost reply using the same token, UUID and keys
-while the bound incarnation remains joining or active and the token is unexpired
-and unrevoked. Reusing the original operation ID with a different fingerprint
+while the bound incarnation remains joining or active and the token is
+unrevoked. Expiry ends new claims only: after the deadline, a retry must carry
+the bound enrolment key, so a member whose activation reply was lost recovers
+its committed identity by proving possession of that key. Reusing the original operation ID with a different fingerprint
 returns operation conflict. A receipt can contain the earlier joining outcome,
 so the transport reads the current node before activation. After activation it
 can reissue a certificate for the enrolled public key without a second
 activation. Reject an unknown token, a
-revoked or expired token, or a token used by another claim with the same
-invalid-credentials response. A valid claim can separately fail due to
+revoked token, an expired token for a new claim, or a token used by another
+claim with the same invalid-credentials response. A valid claim can separately fail due to
 incarnation, control-role, reservation, or inventory and budget constraints.
 Public identity fields and revisions are durable. Signing, private keys,
 trust distribution and mesh behavior belong to the transport and mesh
@@ -144,6 +146,13 @@ version 1. SQLite schema and state format are both 6. Raft format 3 identifies
 the merged persisted values. The foundation and cluster prototypes both used
 Raft format 2 for different data. The store rejects those prototypes and older
 stores at open. For development, use a fresh state directory.
+
+Members cannot yet verify that a trust bundle or endpoint change was
+committed, so a member keeps the authorities and endpoints from its join
+string and refuses every change (fail closed). A member therefore keeps a
+removed control's CA until re-enrolment and cannot learn a new control. The
+form of a verifiable commit proof, such as a quorum of control CA signatures
+over the bundle, is an open question for the owner.
 
 The scheduler needs a throughput and retention policy before using the
 internal receipt principal. The foundation quota of 256 receipts cannot

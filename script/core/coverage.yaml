@@ -1287,7 +1287,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::tests::handshake_prefix_slots_are_bounded_and_released
-          - canaverald-bin::node_enrolment::control::tests::listener_handshake_pool_admits_32_and_refuses_33
+          - canaverald-bin::node_enrolment::control::tests::listener_handshake_pool_holds_32_permits
           - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
   - capabilities:
       - feature:enrolment-pinned-tls
@@ -1310,18 +1310,20 @@ coverage:
           - canaverald-bin::node_enrolment::control::recovery_tests::enrolment_survives_sigkill_at_every_durable_boundary
           - durable::joined_daemon_reports_over_mtls_and_survives_restart
   - capabilities:
-      - feature:enrolment-monotonic-trust
-      - feature:enrolment-committed-endpoints
+      - feature:enrolment-member-trust-fails-closed
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::node_enrolment::member::tests::member_accepts_only_monotonic_overlapping_trust_and_updates_endpoints
+          - canaverald-bin::node_enrolment::member::tests::member_refuses_a_removed_control_trust_proposal
+          - canaverald-bin::node_enrolment::member::tests::member_accepts_the_committed_view_that_matches_its_pins
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
   - capabilities:
-      - feature:enrolment-trust-overlap-known-limit
+      - feature:enrolment-expired-token-recovery
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::node_enrolment::member::tests::former_control_can_forge_a_higher_revision_until_quorum_proofs_exist
+          - canaveral_domain::apply::cluster_tests::bound_join_replays_recover_after_token_expiry_only_with_the_bound_key
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_a_lost_activation_reply_after_token_expiry
   - capabilities:
       - feature:enrolment-private-state-path
     checks:
