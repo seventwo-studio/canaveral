@@ -8,7 +8,9 @@ use std::{
 };
 
 const MAGIC: &[u8; 4] = b"CNVS";
-const VERSION: u8 = 2;
+// Version 3 added the superseded run and the inventory's dispatch time. An
+// older record is refused, and refusal fences the workload like any load failure.
+const VERSION: u8 = 3;
 const HEADER: usize = MAGIC.len() + 1 + 32;
 const MAX_SIZE: usize = 8192;
 

@@ -26,11 +26,16 @@ pub struct Arm {
 /// cannot be read as evidence about another. Dispatching an operation that can
 /// change what runs makes the value uncertain before the call, and only a
 /// generation-matched reply or observation makes it definite again.
+///
+/// No halt or pause time is ever earlier than the latest dispatch to this run:
+/// a proof stamped before the operation that produced it is refused, so the
+/// value carries no time for it rather than a backdated one.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Inventory {
     state: VmState,
     generation: Option<Uuid>,
     uncertain: Option<Dispatched>,
+    dispatched_at: Option<Instant>,
     observed_at: Option<Instant>,
     paused_at: Option<Instant>,
     stop_initiated_at: Option<Instant>,
@@ -50,6 +55,7 @@ impl Inventory {
             state,
             generation,
             uncertain: None,
+            dispatched_at: None,
             observed_at: at,
             paused_at: None,
             stop_initiated_at: None,
@@ -86,6 +92,11 @@ impl Inventory {
     pub fn uncertain(&self) -> Option<Dispatched> {
         self.uncertain
     }
+    /// When the supervisor last dispatched an operation that can change this
+    /// run or its timer. Every later halt or pause time is at or after it.
+    pub fn dispatched_at(&self) -> Option<Instant> {
+        self.dispatched_at
+    }
     /// When the supervisor established this value for this generation.
     pub fn observed_at(&self) -> Option<Instant> {
         self.observed_at
@@ -119,9 +130,18 @@ impl Inventory {
         }
     }
 
+    /// A time for evidence about this run, refused if it predates the latest
+    /// dispatch. Proof cannot be older than the operation that produced it.
+    fn stamp(&self, at: Option<Instant>) -> Option<Instant> {
+        at.filter(|at| {
+            self.dispatched_at
+                .is_none_or(|dispatched| *at >= dispatched)
+        })
+    }
+
     fn set(&mut self, state: VmState, at: Option<Instant>) {
         self.state = state;
-        self.observed_at = at;
+        self.observed_at = self.stamp(at);
         if state == VmState::Running {
             self.paused_at = None;
             self.last_execution_by = None;
@@ -156,9 +176,11 @@ impl Inventory {
         if operation == Dispatched::Start {
             *self = Self::fresh(VmState::LaunchUnknown, None, Some(at));
             self.uncertain = Some(operation);
+            self.dispatched_at = Some(at);
             return;
         }
         self.scope(generation);
+        self.dispatched_at = self.dispatched_at.max(Some(at));
         self.set(VmState::Unknown, Some(at));
         self.uncertain = Some(operation);
         match operation {
@@ -174,8 +196,12 @@ impl Inventory {
         }
     }
 
+    /// The start's dispatch time carries over to the run it created.
     pub(crate) fn started(&mut self, generation: Uuid, at: Instant) {
-        *self = Self::fresh(VmState::Paused, Some(generation), Some(at));
+        let dispatched = self.dispatched_at;
+        *self = Self::fresh(VmState::Paused, Some(generation), None);
+        self.dispatched_at = dispatched;
+        self.set(VmState::Paused, Some(at));
     }
 
     pub(crate) fn resumed(&mut self, at: Instant) {
@@ -186,13 +212,16 @@ impl Inventory {
     pub(crate) fn paused(&mut self, at: Instant) {
         self.set(VmState::Paused, Some(at));
         self.uncertain = None;
-        self.paused_at = Some(at);
-        self.last_execution_by = Some(at);
+        self.paused_at = self.observed_at;
+        self.last_execution_by = self.observed_at;
     }
 
     /// Halt proof for this generation at `at`, or without a clock reading.
+    /// Without one the value carries no time at all: an earlier sample would
+    /// date the halt before the operation that proved it.
     pub(crate) fn halted(&mut self, at: Option<Instant>) {
-        self.set(VmState::Stopped, at.or(self.observed_at));
+        let at = self.stamp(at);
+        self.set(VmState::Stopped, at);
         self.uncertain = None;
         if let Some(at) = at {
             self.last_execution_by.get_or_insert(at);
@@ -234,8 +263,9 @@ impl Inventory {
         self.unsettled(None);
     }
 
-    pub(crate) fn arm_dispatched(&mut self, generation: Uuid, arm: Arm) {
+    pub(crate) fn arm_dispatched(&mut self, generation: Uuid, arm: Arm, at: Instant) {
         self.scope(Some(generation));
+        self.dispatched_at = self.dispatched_at.max(Some(at));
         self.arming = Some(arm);
     }
 
@@ -249,5 +279,47 @@ impl Inventory {
             observed_at: other.observed_at,
             ..*self
         } == *other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RUN: Uuid = Uuid::from_u128(7);
+
+    #[test]
+    fn halt_and_pause_times_never_precede_the_latest_dispatch() {
+        let mut inventory = Inventory::unknown(Some(RUN));
+        inventory.dispatch(Dispatched::Stop, Some(RUN), Instant(10));
+        inventory.halted(Some(Instant(5)));
+        assert_eq!(inventory.state(), VmState::Stopped);
+        assert_eq!(inventory.observed_at(), None);
+        assert_eq!(inventory.stop_completed(), None);
+        assert_eq!(inventory.last_execution_by(), None);
+
+        let mut inventory = Inventory::unknown(Some(RUN));
+        inventory.dispatch(Dispatched::Pause, Some(RUN), Instant(10));
+        inventory.paused(Instant(9));
+        assert_eq!(inventory.paused_at(), None);
+        assert_eq!(inventory.last_execution_by(), None);
+        inventory.dispatch(Dispatched::Stop, Some(RUN), Instant(12));
+        inventory.halted(Some(Instant(12)));
+        assert_eq!(inventory.stop_completed(), Some(Instant(12)));
+        assert_eq!(inventory.observed_at(), Some(Instant(12)));
+    }
+
+    #[test]
+    fn escalated_halt_without_a_clock_carries_no_earlier_sample() {
+        let mut inventory = Inventory::unknown(Some(RUN));
+        inventory.dispatch(Dispatched::Stop, Some(RUN), Instant(10));
+        // A driver timeout keeps the dispatch sample on the unknown value.
+        inventory.unsettled(inventory.observed_at());
+        assert_eq!(inventory.observed_at(), Some(Instant(10)));
+        inventory.escalated(Some(RUN), true);
+        assert_eq!(inventory.state(), VmState::Stopped);
+        assert_eq!(inventory.observed_at(), None);
+        assert_eq!(inventory.stop_completed(), None);
+        assert_eq!(inventory.stop_initiated_at(), Some(Instant(10)));
     }
 }

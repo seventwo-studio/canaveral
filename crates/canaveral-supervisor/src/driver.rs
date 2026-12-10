@@ -2,7 +2,9 @@ use crate::{
     Command, Completion, Config, Decision, EmergencyStopResult, Event, Instant, Machine, Outcome,
     Report, Request, Store,
 };
-use canaveral_vm::{ContinuousInstant, Driver, InstanceHandle, RunRef, StopOutcome, VmState};
+use canaveral_vm::{
+    ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, RunRef, StopOutcome, VmState,
+};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 use uuid::Uuid;
@@ -507,10 +509,9 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                     }
                     Command::Pause(generation) => acknowledge(driver.pause(&run(generation))),
                     Command::Resume(generation) => acknowledge(driver.resume(&run(generation))),
-                    Command::ForceStop(generation) => driver
-                        .force_stop(&run(generation))
-                        .map(Completion::Stopped)
-                        .unwrap_or(Completion::Failed),
+                    Command::ForceStop(generation) => {
+                        settle(driver.force_stop(&run(generation)), Completion::Stopped)
+                    }
                     Command::Persist | Command::EmergencyStop(_) => {
                         unreachable!("command is handled outside the driver worker")
                     }
@@ -530,9 +531,18 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
 }
 
 fn acknowledge(result: canaveral_vm::Result<()>) -> Completion {
-    if result.is_ok() {
-        Completion::Acknowledged
-    } else {
-        Completion::Failed
+    settle(result, |()| Completion::Acknowledged)
+}
+
+/// A run mutation's result. The driver contract refuses a stale generation
+/// before changing the current run, so that refusal is kept apart: retrying
+/// it cannot succeed and the machine reconciles by observing. Every other
+/// error, including other refusals, leaves the outcome for the machine to
+/// treat as unknown.
+fn settle<T>(result: canaveral_vm::Result<T>, done: impl FnOnce(T) -> Completion) -> Completion {
+    match result {
+        Ok(value) => done(value),
+        Err(DriverError::Refused(ErrorCode::StaleRun)) => Completion::StaleRun,
+        Err(_) => Completion::Failed,
     }
 }

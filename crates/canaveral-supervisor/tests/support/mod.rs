@@ -81,6 +81,9 @@ pub struct TestVm {
     pub watchdog_pad: Arc<AtomicU64>,
     pub block_observe: Arc<Mutex<Option<Block>>>,
     pub block_start: Arc<Mutex<Option<Block>>>,
+    pub block_stop: Arc<Mutex<Option<Block>>>,
+    /// Every force stop the driver received.
+    pub stops: Arc<AtomicU64>,
     /// Start the run, then lose the reply.
     pub start_reply_lost: Arc<AtomicBool>,
     pub stop_fails: Arc<AtomicBool>,
@@ -121,6 +124,8 @@ impl TestVm {
             watchdog_pad: Arc::new(PAD.into()),
             block_observe: Arc::default(),
             block_start: Arc::default(),
+            block_stop: Arc::default(),
+            stops: Arc::default(),
             start_reply_lost: Arc::default(),
             stop_fails: Arc::default(),
             durable: Arc::default(),
@@ -232,6 +237,12 @@ impl Driver for TestVm {
         self.memory.resume(run)
     }
     fn force_stop(&self, run: &RunRef) -> canaveral_vm::Result<StopOutcome> {
+        self.stops.fetch_add(1, Relaxed);
+        let block = self.block_stop.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         if self.stop_fails.swap(false, Relaxed) {
             return Err(DriverError::OutcomeUnknown(ErrorCode::ScriptedFailure));
         }

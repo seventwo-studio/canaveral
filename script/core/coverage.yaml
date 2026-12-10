@@ -2546,6 +2546,36 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [supervision::sequences::oracle_covers_a_lost_start_reply_and_a_failed_observation]
+  - capabilities:
+      - feature:supervisor-halt-time-not-before-dispatch
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - canaveral_supervisor::inventory::tests::halt_and_pause_times_never_precede_the_latest_dispatch
+          - canaveral_supervisor::inventory::tests::escalated_halt_without_a_clock_carries_no_earlier_sample
+          - supervision::escalated_halt_after_a_timed_out_stop_is_not_dated_before_its_proof
+  - capabilities:
+      - supervisor-completion:StaleRun
+      - supervisor-condition:RunSuperseded
+      - feature:supervisor-stale-generation-reconciliation
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::stale_generation_refusal_on_recovery_reconciles_once_and_keeps_the_old_run_apart]
+  - capabilities:
+      - feature:supervisor-older-record-version-fences
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::version_2_records_are_refused_and_fence]
+  - capabilities:
+      - feature:supervisor-oracle-escalated-halt-time
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_dates_an_escalated_halt_no_earlier_than_the_escalation]
+  - capabilities:
+      - feature:supervisor-oracle-stale-refusal-progress
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_requires_progress_after_a_stale_generation_refusal]
 
 unhosted:
   - capability: vm-native-kvm-boot

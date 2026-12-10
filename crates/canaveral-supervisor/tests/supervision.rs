@@ -2,7 +2,7 @@ mod support;
 
 use canaveral_supervisor::*;
 use canaveral_vm::testing::{Injection, Operation, RecoveryCut};
-use canaveral_vm::{Driver, DriverError, ErrorCode, Observation, VmState};
+use canaveral_vm::{Driver, DriverError, ErrorCode, Observation, RunRef, StopOutcome, VmState};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering::Relaxed;
 use support::*;
@@ -1803,4 +1803,223 @@ fn reports_persisted_between_dispatch_and_reply_admit_the_dispatched_effect() {
     assert_eq!(vm.physical(), first.inventory.observation());
     assert_ne!(refused.report.inventory.state(), VmState::Stopped);
     assert_eq!(durable_inventory(&vm), first.inventory);
+}
+
+#[test]
+fn escalated_halt_after_a_timed_out_stop_is_not_dated_before_its_proof() {
+    use std::{sync::mpsc, time::Duration};
+
+    let vm = TestVm::new();
+    let mut store = MemoryStore {
+        record: Some(initial_record(TARGET, PLACEMENT)),
+        ..MemoryStore::default()
+    };
+    let clock = std::sync::Arc::new(ManualWait::default());
+    let mut runner = open_manual(&vm, &mut store, clock.clone()).unwrap();
+    launch(&mut runner, 2 * SECOND);
+    let run = vm.physical().generation;
+    vm.advance(2 * SECOND);
+    // The expiry stop blocks past its wait budget.
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    *vm.block_stop.lock().unwrap() = Some((entered, blocked));
+    clock.expire_after(1, started);
+    let timed_out = runner.dispatch(Event::Tick);
+    assert_eq!(timed_out.outcome, Some(Outcome::DriverTimedOut));
+    assert_eq!(
+        timed_out.report.emergency_stop,
+        Some(EmergencyStopResult::MutationPending)
+    );
+    let dispatched = timed_out.report.inventory.dispatched_at().unwrap();
+    assert_eq!(timed_out.report.inventory.observed_at(), Some(dispatched));
+
+    // The proof comes from an escalation that runs a second later.
+    vm.advance(SECOND);
+    let proven_after = vm.now();
+    release.send(()).unwrap();
+    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    let proven = loop {
+        let report = runner.dispatch(Event::Tick).report;
+        if report.emergency_stop == Some(EmergencyStopResult::Driver(StopOutcome::Stopped)) {
+            break report;
+        }
+        assert!(
+            std::time::Instant::now() < limit,
+            "escalation never proved the halt"
+        );
+    };
+    assert_eq!(
+        proven.inventory.observation(),
+        Observation::new(VmState::Stopped, run)
+    );
+    for at in [
+        proven.inventory.observed_at(),
+        proven.inventory.stop_completed(),
+    ] {
+        assert!(
+            at.is_none_or(|at| at >= proven_after),
+            "halt dated {at:?}, before the escalation at {proven_after:?} that proved it"
+        );
+    }
+    assert_eq!(proven.inventory.stop_initiated_at(), Some(dispatched));
+}
+
+#[test]
+fn stale_generation_refusal_on_recovery_reconciles_once_and_keeps_the_old_run_apart() {
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    let first = {
+        let mut supervisor = binding(
+            &vm,
+            &mut store,
+            origin(8, 1),
+            true,
+            true,
+            Recovery::Provision,
+        );
+        launch(&mut supervisor, 8 * SECOND);
+        supervisor.report().inventory.generation().unwrap()
+    };
+    let record = store.record.unwrap();
+    assert_eq!(
+        record.last_report.unwrap().inventory.generation(),
+        Some(first)
+    );
+    // Outside this supervisor the run halts and the instance moves on to a
+    // new, stopped generation. Nothing gives halt proof for the first run.
+    let old = RunRef {
+        instance: vm.handle.clone(),
+        generation: first,
+    };
+    vm.memory.force_stop(&old).unwrap();
+    let current = vm.memory.start_paused(&vm.handle).unwrap();
+    vm.memory.force_stop(&current).unwrap();
+    let stops = vm.stops.load(Relaxed);
+
+    let mut supervisor = binding(
+        &vm,
+        &mut store,
+        origin(8, 2),
+        true,
+        true,
+        Recovery::Restored(&record),
+    );
+    let report = supervisor.report();
+    let superseded = report.superseded.expect("the refused run is kept apart");
+    assert_eq!(superseded.generation(), Some(first));
+    assert_eq!(superseded.state(), VmState::Unknown);
+    assert_eq!(superseded.stop_completed(), None);
+    assert_eq!(
+        report.inventory.observation(),
+        Observation::new(VmState::Stopped, Some(current.generation))
+    );
+    assert_eq!(report.inventory.stop_initiated_at(), None);
+    assert_eq!(report.condition, Some(Condition::RunSuperseded));
+    for _ in 0..5 {
+        vm.advance(SECOND);
+        supervisor.dispatch(Event::Tick);
+    }
+    // One stop of the first run, refused as stale; never retried.
+    assert_eq!(vm.stops.load(Relaxed) - stops, 1);
+    assert_eq!(supervisor.record_request(), Err(Outcome::StartRefused));
+    assert_eq!(
+        supervisor.dispatch(Event::Start).outcome,
+        Some(Outcome::StartRefused)
+    );
+    drop(supervisor);
+
+    // The unresolved run is durable for the rest of this boot.
+    let saved = store.record.unwrap();
+    let mut restarted = binding(
+        &vm,
+        &mut store,
+        origin(8, 3),
+        true,
+        true,
+        Recovery::Restored(&saved),
+    );
+    assert_eq!(
+        restarted.report().superseded.map(|run| run.generation()),
+        Some(Some(first))
+    );
+    assert_eq!(restarted.report().condition, Some(Condition::RunSuperseded));
+    assert_eq!(restarted.record_request(), Err(Outcome::StartRefused));
+    assert_eq!(vm.stops.load(Relaxed) - stops, 1);
+    drop(restarted);
+
+    // The driver contract stops a previous boot's generations.
+    let saved = store.record.unwrap();
+    let mut rebooted = binding(
+        &vm,
+        &mut store,
+        origin(9, 4),
+        true,
+        true,
+        Recovery::Restored(&saved),
+    );
+    assert_eq!(rebooted.report().superseded, None);
+    assert!(rebooted.record_request().is_ok());
+}
+
+#[test]
+fn version_2_records_are_refused_and_fence() {
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    {
+        let mut supervisor = binding(
+            &vm,
+            &mut store,
+            origin(8, 1),
+            true,
+            true,
+            Recovery::Provision,
+        );
+        launch(&mut supervisor, 5 * SECOND);
+    }
+    let with_report = store.record.unwrap();
+    assert!(with_report.last_report.is_some());
+    let without_report = initial_record(TARGET, PLACEMENT);
+    for record in [with_report, without_report] {
+        let mut bytes = record.encode().unwrap();
+        assert_eq!(bytes[4], 3);
+        assert_eq!(Record::decode(&bytes).unwrap(), record);
+        // Only the version byte differs; the checksum covers the payload.
+        bytes[4] = 2;
+        assert!(matches!(
+            Record::decode(&bytes),
+            Err(RecordError::UnsupportedVersion(2))
+        ));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority");
+    let mut file_store = FileStore::new(path.clone());
+    file_store.provision(first_placement(TARGET)).unwrap();
+    let mut older = std::fs::read(&path).unwrap();
+    older[4] = 2;
+    std::fs::write(&path, &older).unwrap();
+    assert!(matches!(
+        file_store.load(),
+        Err(RecordError::UnsupportedVersion(2))
+    ));
+    let vm = TestVm::new();
+    vm.memory.start(&vm.handle).unwrap();
+    let mut supervisor = open(
+        &vm,
+        &mut file_store,
+        origin(8, 0).boot,
+        limits(),
+        true,
+        true,
+        std::time::Duration::from_secs(2),
+    );
+    assert_eq!(vm.physical().state, VmState::Stopped);
+    assert_eq!(
+        supervisor.record_request(),
+        Err(Outcome::DurableStateUnavailable)
+    );
+    assert_eq!(
+        supervisor.dispatch(Event::Start).outcome,
+        Some(Outcome::StartRefused)
+    );
 }
