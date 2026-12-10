@@ -92,16 +92,10 @@ if [[ $EUID != 0 ]]; then
 fi
 fixture=$1
 if [[ ${MESH_FIXTURE_SUITE_CHILD:-0} == 0 ]]; then
-  # Every run reuses the one fixture binary built above; only the
-  # environment selects the mutation. Durations show where the job's time
-  # goes as the list grows.
-  started=$SECONDS
   MESH_FIXTURE_SUITE_CHILD=1 bash "$0" "$fixture"
-  echo "FIXTURE passed in $((SECONDS - started))s"
   mutation_log=$(mktemp)
   trap 'rm -f "$mutation_log"' EXIT
   for mutation in default revision removal rotation drift egress deadline generation late-renewal downstream-qdisc relay-deadline killed restart missing-pin; do
-    started=$SECONDS
     if MESH_FIXTURE_SUITE_CHILD=1 MESH_FIXTURE_MUTATION="$mutation" bash "$0" "$fixture" >"$mutation_log" 2>&1; then
       echo "FAILED: $mutation mutation: expected its wire assertion to fail / fixture passed" >&2
       exit 1
@@ -111,9 +105,8 @@ if [[ ${MESH_FIXTURE_SUITE_CHILD:-0} == 0 ]]; then
       cat "$mutation_log" >&2
       exit 1
     fi
-    echo "MUTATION caught $mutation in $((SECONDS - started))s"
+    echo "MUTATION caught $mutation"
   done
-  echo "WIRE SUITE finished in ${SECONDS}s"
   exit
 fi
 for tool in ip wg tc tcpdump ping mount umount stat modprobe timeout awk xxd; do

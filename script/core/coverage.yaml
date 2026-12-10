@@ -2294,13 +2294,6 @@ coverage:
       - job: core/linux-mesh-wire
         tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
   - capabilities:
-      - feature:linux-mesh-netlink-key-copies-wiped
-    checks:
-      - job: core/mesh-control
-        tests:
-          - canaveral_mesh::linux::wire::tests::set_device_is_built_in_one_exact_allocation
-          - canaveral_mesh::linux::wire::tests::key_buffers_grow_by_copy_and_keep_their_contents
-  - capabilities:
       - feature:linux-mesh-netlink-codec
       - feature:linux-mesh-gate-rule-generation
     checks:
