@@ -273,6 +273,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/container-native
 
   host-executor-native:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['host-executor-native'] == true
     name: Enrolled Linux container executor (Ubuntu)
     runs-on: ubuntu-24.04
     timeout-minutes: 18

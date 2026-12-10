@@ -51,6 +51,9 @@
       "script/core/container-fixture.sh",
       "crates/host-installer/src/pins.json"
     ],
+    "host-executor": [
+      "script/core/host-executor-fixture.sh"
+    ],
     "network": [],
     "capability": [],
     "images": [
@@ -263,6 +266,11 @@
     "core/container-native": [
       "container"
     ],
+    "core/host-executor-native": [
+      "host-executor",
+      "container",
+      "foundation"
+    ],
     "core/mesh-control": [
       "mesh"
     ],
@@ -399,6 +407,7 @@
     "coordination/src/runtime-process.ts",
     "coordination/src/sdk/browser-core.ts",
     "coordination/src/sqlite.ts",
+    "crates/canaveral-container/tests/support/registry.rs",
     "crates/canaveral-domain/tests/command_v2.json",
     "crates/canaveral-domain/tests/fixtures/control-ca-1.b64",
     "crates/canaveral-domain/tests/fixtures/control-ca-2.b64",
@@ -430,6 +439,7 @@
     "docs/architecture.md",
     "docs/cluster-hosts.md",
     "docs/cold-storage.md",
+    "docs/core/containers.md",
     "docs/core/permanent.md",
     "docs/dashboard.md",
     "docs/doctor.md",
@@ -486,6 +496,7 @@
     "script/core/ci-plan.test.mjs",
     "script/core/container-fixture.sh",
     "script/core/coverage.yaml",
+    "script/core/host-executor-fixture.sh",
     "script/core/linux-mesh-fixture.test.mjs",
     "script/core/repeat-tests.sh",
     "script/core/run-firecracker-fixture.sh",
@@ -630,6 +641,12 @@
         "mesh"
       ],
       "reason": "mesh_run runs the command it is given; every caller passes ip. It starts no Cargo command."
+    },
+    "script/core/host-executor-fixture.sh": {
+      "areas": [
+        "foundation"
+      ],
+      "reason": "Runs, through sudo env and unshare --net sh -ec, the canaverald test binary that its literal Cargo command builds, with the fixture path in the environment. It starts no other Cargo command."
     }
   }
 }
