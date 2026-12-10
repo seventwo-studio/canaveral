@@ -604,7 +604,20 @@ pub fn apply(
     }
 }
 
-fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
+/// The result of every check that runs before an operation's receipt lookup.
+struct Admission {
+    identity: Identity,
+    binding_replay: Option<Outcome>,
+    receipt_key: Option<ReceiptKey>,
+}
+
+/// Everything that runs before the receipt lookup: authentication, authorization and the
+/// cluster guards. Nothing here is recorded, so a same-ID retry can get a different answer
+/// after an earlier attempt committed. A client must therefore never treat a code this can
+/// return as establishing an operation's outcome. The daemon's `receipt_codes` test scans
+/// this function's call graph and the HTTP adapter against the codes that OpenAPI lists
+/// under `x-canaveral-establishes-outcome`.
+fn admit(tx: &impl Reader, command: &CommandV2) -> Decision<Admission> {
     let identity = identify(tx, command.actor, command.at)?;
     let access = mutation_access(&command.mutation)?;
     match command.mutation {
@@ -684,6 +697,20 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }),
         _ => None,
     };
+    Ok(Admission {
+        identity,
+        binding_replay,
+        receipt_key,
+    })
+}
+
+fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
+    let Admission {
+        identity,
+        binding_replay,
+        receipt_key,
+    } = admit(tx, command)?;
+    let operation = command.operation.as_ref();
     let mut receipt_count = 0;
     if let Some(key) = &receipt_key {
         if let Some(record) = tx.get(&RecordKey::Receipt(key.clone()))? {

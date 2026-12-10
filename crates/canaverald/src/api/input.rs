@@ -175,10 +175,33 @@ pub(super) fn fingerprint(
         Mutation::RedeemSetup { display_name, .. } => {
             serde_json::to_vec(&(version, actor, display_name))
         }
-        _ => serde_json::to_vec(&(version, mutation)),
+        _ => serde_json::to_vec(&(version, client_intent(mutation))),
     }
     .map_err(|_| ErrorCode::Internal)?;
     Ok(Fingerprint::of(&canonical))
+}
+
+/// The mutation as the client sent it. Node routes also carry values the adapter reads
+/// from the current snapshot: the node's incarnation and, for an identity rotation, the
+/// certificate and enrolment identity it keeps. Those can change between a lost reply and
+/// its replay, so the fingerprint leaves them out and the same request still matches its
+/// receipt. Apply checks them separately before the receipt lookup.
+fn client_intent(mutation: &Mutation) -> Mutation {
+    let mut intent = mutation.clone();
+    match &mut intent {
+        Mutation::EditNode { incarnation, .. } => *incarnation = 0,
+        Mutation::ConfigureNode { node, .. } | Mutation::RemoveNode { node, .. } => {
+            node.incarnation = 0;
+        }
+        Mutation::RotateNodeIdentity { node, identity } => {
+            node.incarnation = 0;
+            identity.certificate_fingerprint = None;
+            identity.certificate_issuer = None;
+            identity.enrolment_public_key = None;
+        }
+        _ => {}
+    }
+    intent
 }
 
 fn name(value: String) -> ApiResult<String> {
@@ -411,4 +434,127 @@ pub(super) async fn mutation(
         }
         _ => return Err(ErrorCode::Internal.into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(incarnation: u64) -> NodeActor {
+        NodeActor {
+            node_id: Uuid::from_u128(7),
+            incarnation,
+        }
+    }
+
+    fn rotation(incarnation: u64, mesh_public_key: &str, retained: bool) -> Mutation {
+        Mutation::RotateNodeIdentity {
+            node: node(incarnation),
+            identity: PublicNodeIdentity {
+                mesh_public_key: mesh_public_key.to_owned(),
+                endpoints: vec!["198.51.100.7:4100".to_owned()],
+                enrolment_public_key: retained.then(|| "enrolment-key".to_owned()),
+                certificate_fingerprint: retained.then(|| "certificate".to_owned()),
+                certificate_issuer: retained.then(|| ControlCaIssuer {
+                    node_id: Uuid::from_u128(8),
+                    ca_fingerprint: "ca".to_owned(),
+                }),
+                revision: 0,
+            },
+        }
+    }
+
+    fn print(mutation: &Mutation, version: Option<u64>) -> Fingerprint {
+        fingerprint(mutation, Actor::Anonymous, version).expect("fingerprint")
+    }
+
+    /// A replay of the same request must match its receipt after the node's incarnation or
+    /// retained identity changed, and a different request must not.
+    #[test]
+    fn node_route_fingerprints_cover_only_what_the_client_sent() {
+        let pairs = [
+            (rotation(1, "mesh-a", false), rotation(2, "mesh-a", true)),
+            (
+                Mutation::EditNode {
+                    node_id: Uuid::from_u128(7),
+                    incarnation: 1,
+                    name: "edge".to_owned(),
+                },
+                Mutation::EditNode {
+                    node_id: Uuid::from_u128(7),
+                    incarnation: 2,
+                    name: "edge".to_owned(),
+                },
+            ),
+            (
+                Mutation::ConfigureNode {
+                    node: node(1),
+                    name: None,
+                    roles: None,
+                    budgets: None,
+                    tenancy: None,
+                },
+                Mutation::ConfigureNode {
+                    node: node(3),
+                    name: None,
+                    roles: None,
+                    budgets: None,
+                    tenancy: None,
+                },
+            ),
+            (
+                Mutation::RemoveNode {
+                    node: node(1),
+                    force: false,
+                },
+                Mutation::RemoveNode {
+                    node: node(4),
+                    force: false,
+                },
+            ),
+        ];
+        for (first, replay) in &pairs {
+            assert_eq!(print(first, Some(3)), print(replay, Some(3)));
+            assert_ne!(print(first, Some(3)), print(replay, Some(4)));
+        }
+        assert_ne!(
+            print(&rotation(1, "mesh-a", true), Some(3)),
+            print(&rotation(1, "mesh-b", true), Some(3))
+        );
+        assert_ne!(
+            print(
+                &Mutation::RemoveNode {
+                    node: node(1),
+                    force: false
+                },
+                Some(3)
+            ),
+            print(
+                &Mutation::RemoveNode {
+                    node: node(1),
+                    force: true
+                },
+                Some(3)
+            )
+        );
+        assert_ne!(
+            print(
+                &Mutation::RemoveNode {
+                    node: node(1),
+                    force: false
+                },
+                Some(3)
+            ),
+            print(
+                &Mutation::RemoveNode {
+                    node: NodeActor {
+                        node_id: Uuid::from_u128(9),
+                        incarnation: 1,
+                    },
+                    force: false
+                },
+                Some(3)
+            )
+        );
+    }
 }

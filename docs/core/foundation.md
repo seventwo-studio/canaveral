@@ -33,7 +33,13 @@ look up the receipt. Reusing an ID in a different receipt scope creates a
 separate operation. In the same scope, an authorised replay returns the original
 result, including committed application rejections. A different fingerprint
 returns 409. Authorization runs before receipt lookup and precondition checks run
-only for an operation without a receipt. Receipts contain the committed command
+only for an operation without a receipt. The cluster guards, such as the
+incarnation check that returns 409 `stale_incarnation`, also run before it. A
+code from a check before the lookup is not recorded, so it says nothing about
+an earlier attempt with the same operation ID. OpenAPI lists the codes that do
+establish an operation's outcome under `x-canaveral-establishes-outcome` on
+`ErrorCode`, and a daemon test fails if one becomes reachable before the
+lookup. Receipts contain the committed command
 time, a fingerprint and a safe outcome. The replay window is 24 hours. An
 authorised principal can store 256 receipts, including committed application
 rejections. At capacity, existing receipts still replay and a new operation
@@ -44,7 +50,10 @@ The HTTP adapter builds the fingerprint from canonical validated intent. Use
 canonical serialisation of typed input, including the requested version and
 client-supplied values that affect the outcome. Replace token material with its
 verifier before hashing. Exclude timestamps, random values and hashes prepared
-by the server. Setup passwords are excluded because a used setup credential
+by the server. Also exclude values the adapter reads from the current snapshot,
+such as a node's incarnation and the certificate and enrolment identity a
+rotation keeps, so a replay of the same request still matches its receipt
+after the node changed. Apply checks them separately. Setup passwords are excluded because a used setup credential
 cannot replay. For signed-in invitation acceptance include the invitation
 verifier and the acceptance mode in the fingerprint. Sign-in requires an operation ID and never creates a receipt.
 After a lost sign-in reply, use new operation and session IDs. The orphaned

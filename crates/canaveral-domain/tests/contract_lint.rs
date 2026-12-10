@@ -483,6 +483,8 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
                 pattern => panic!("unsupported pattern {pattern}"),
             },
             "description" | "readOnly" | "contentEncoding" | "contentMediaType" => true,
+            // OpenAPI extensions annotate a schema without constraining values.
+            extension if extension.starts_with("x-") => true,
             other => panic!("unsupported schema keyword {other}"),
         };
         if !passed {

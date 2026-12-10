@@ -366,7 +366,7 @@ fn ephemeral_admission_limit(
     preemptible: bool,
     free: Resources,
     budget: Resources,
-    reserve: Resources,
+    failover_reserve: Resources,
     non_preemptible_usage: impl FnOnce() -> Resources,
 ) -> Resources {
     if preemptible {
@@ -374,7 +374,7 @@ fn ephemeral_admission_limit(
     }
     free.component_min(
         budget
-            .saturating_subtract(reserve)
+            .saturating_subtract(failover_reserve)
             .saturating_subtract(non_preemptible_usage()),
     )
 }

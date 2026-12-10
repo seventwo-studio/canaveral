@@ -26,6 +26,8 @@ use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
 mod input;
+#[cfg(test)]
+mod receipt_codes;
 
 #[derive(Clone)]
 pub struct ApiConfig {

@@ -2452,6 +2452,26 @@ components:
         - invalid_failover_reserve
         - internal
         - unavailable
+      # Codes that establish a mutation's outcome when they answer a same-ID retry after
+      # an earlier dispatch's outcome was unknown: the daemon returns them only from the
+      # receipt lookup or as a rejection it records in the receipt. Every other code can
+      # come from a check that runs before the lookup. The daemon's receipt_codes test
+      # fails if a listed code becomes reachable before the lookup, and the SDK is
+      # generated from this list.
+      x-canaveral-establishes-outcome:
+        - operation_conflict
+        - already_exists
+        - first_owner_setup_complete
+        - parent_not_empty
+        - membership_fanout_exceeded
+        - last_owner
+        - version_conflict
+        - precondition_required
+        - certificate_change_forbidden
+        - node_identity_in_use
+        - role_has_reservations
+        - last_control_node
+        - node_has_reservations
     EnrolmentProblem:
       description: Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle.
       allOf:
