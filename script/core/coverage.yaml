@@ -1845,6 +1845,11 @@ coverage:
       - job: core/host-supervisor
         tests: [supervision::arm_with_unknown_ack_fences_and_cannot_replay_into_execution]
   - capabilities:
+      - feature:supervisor-resume-acknowledgement-uncertainty
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::resume_with_unknown_ack_drops_the_pause_bound]
+  - capabilities:
       - supervisor-event:Start
       - supervisor-command:StartPaused
       - supervisor-command:Arm
@@ -1948,6 +1953,11 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [supervision::sequences::oracle_rejects_a_machine_that_omits_stop_after_admission_denial]
+  - capabilities:
+      - feature:supervisor-oracle-checks-last-execution-bound
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_checks_the_bound_after_a_resume_whose_reply_is_lost]
 
 unhosted:
   - capability: vm-native-kvm-boot

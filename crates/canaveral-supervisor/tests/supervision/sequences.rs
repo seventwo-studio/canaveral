@@ -27,6 +27,7 @@ enum Action {
     Regress(u64),
     HelperMissing(bool),
     TimerBlocked(bool),
+    ResumeAckLost(bool),
 }
 
 impl Action {
@@ -159,6 +160,10 @@ struct Scenario {
     crashed: bool,
     missing_helper: bool,
     timer_blocked: bool,
+    // A resume that executes but whose acknowledgement is lost.
+    resume_ack_lost: bool,
+    // The latest host instant at which each physical run could execute.
+    last_ran: Option<(Uuid, u64)>,
     interlocks: bool,
     mutate_denial_stop: bool,
     halt_required: bool,
@@ -215,6 +220,8 @@ impl Scenario {
             crashed: false,
             missing_helper: false,
             timer_blocked: false,
+            resume_ack_lost: false,
+            last_ran: None,
         }
     }
 
@@ -277,12 +284,42 @@ impl Scenario {
         if self.halt_required && self.physical.state == VmState::Running && !self.missing_helper {
             return Err("guest kept executing after the scripted authority was revoked");
         }
+        self.check_execution_bound()
+    }
+
+    /// A reported last-execution bound must come from proof about the run it
+    /// names, never from a pause that a later uncertain resume undid.
+    fn check_execution_bound(&self) -> Result<(), &'static str> {
+        let report = self.machine.report();
+        let Some(bound) = report.last_execution_by else {
+            return Ok(());
+        };
+        let run = report.inventory.generation;
+        if run.is_none() || run != self.physical.generation {
+            return Ok(());
+        }
+        if self.physical.state == VmState::Running {
+            return Err("last-execution bound reported for a running guest");
+        }
+        if self
+            .last_ran
+            .is_some_and(|(last, at)| Some(last) == run && at > bound.0)
+        {
+            return Err("last-execution bound precedes the guest's execution");
+        }
         Ok(())
+    }
+
+    fn note_execution(&mut self) {
+        if self.physical.state == VmState::Running {
+            self.last_ran = self.physical.generation.map(|run| (run, self.host));
+        }
     }
 
     fn advance(&mut self, host: u64, physical: u64) -> Result<(), &'static str> {
         self.host += host;
         self.elapsed += physical;
+        self.note_execution();
         // The modeled watchdog only drives physical state. The command oracle
         // below runs with it disabled in a second variant.
         if self.interlocks
@@ -410,7 +447,12 @@ impl Scenario {
                     }
                     self.physical.state = VmState::Running;
                     self.execution = Some(arm);
-                    Completion::Acknowledged
+                    self.note_execution();
+                    if self.resume_ack_lost {
+                        Completion::Failed
+                    } else {
+                        Completion::Acknowledged
+                    }
                 }
                 Command::Pause(generation) => {
                     if self.physical.generation != Some(generation) {
@@ -478,10 +520,16 @@ impl Scenario {
             self.host = 0;
             self.elapsed = 0;
             self.missing = 0;
-            self.physical = Observation::new(VmState::Stopped, None);
+            // The reboot halts the surviving run, which keeps its identity.
+            self.physical = Observation::new(VmState::Stopped, self.physical.generation);
+            // Anything that run executed precedes the new boot's clock origin.
+            self.last_ran = self.last_ran.map(|(run, _)| (run, 0));
             self.execution = None;
             self.armed = None;
         } else if self.interlocks && self.physical.state == VmState::Running {
+            // The service-level supervisor-loss interlock. Driver control
+            // loss alone leaves the guest running, as the mode without
+            // interlocks models.
             self.physical.state = VmState::Paused;
             self.execution = None;
         }
@@ -641,6 +689,7 @@ impl Scenario {
             Action::Regress(_) => {}
             Action::HelperMissing(missing) => self.missing_helper = missing,
             Action::TimerBlocked(blocked) => self.timer_blocked = blocked,
+            Action::ResumeAckLost(lost) => self.resume_ack_lost = lost,
         }
         if self.crashed {
             self.crashed = false;
@@ -674,7 +723,7 @@ fn history(seed: u64) -> (Parameters, Vec<Action>) {
         Action::Reply(0),
         Action::Start,
     ];
-    actions.extend((0..110).map(|_| match number() % 28 {
+    actions.extend((0..110).map(|_| match number() % 30 {
         0..=4 => Action::Request {
             field: (number() % 3) as u8,
             epoch: 2 + number() % 4,
@@ -698,6 +747,8 @@ fn history(seed: u64) -> (Parameters, Vec<Action>) {
         24 => Action::HelperMissing(false),
         25 => Action::TimerBlocked(true),
         26 => Action::TimerBlocked(false),
+        27 => Action::ResumeAckLost(true),
+        28 => Action::ResumeAckLost(false),
         _ => Action::LostTime(number() % 8 + 1),
     }));
     (parameters, actions)
@@ -816,5 +867,40 @@ fn oracle_rejects_a_machine_that_omits_stop_after_admission_denial() {
                 assert_eq!(scenario.physical.state, VmState::Stopped);
             }
         }
+    }
+}
+
+#[test]
+fn oracle_checks_the_bound_after_a_resume_whose_reply_is_lost() {
+    let parameters = Parameters {
+        lost: 0,
+        quantum: 1,
+        fast: 1_000_000,
+    };
+    let request = Action::Request {
+        field: 0,
+        epoch: 2,
+        ticks: 20,
+        applied: 4,
+        admitted: true,
+    };
+    let trace = [
+        Action::Poll,
+        request,
+        Action::Reply(0),
+        Action::Start,
+        Action::Sleep(0),
+        Action::Wake,
+        Action::Advance(1),
+        request,
+        Action::Reply(0),
+        Action::ResumeAckLost(true),
+        Action::Advance(1),
+        Action::Start,
+        Action::Poll,
+    ];
+    // Generated histories rarely pause, resume and lose the reply in order.
+    for interlocks in [false, true] {
+        assert_eq!(run(parameters, interlocks, &trace), Ok(()));
     }
 }

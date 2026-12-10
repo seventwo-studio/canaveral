@@ -838,6 +838,14 @@ impl Machine {
         clock_valid: bool,
     ) {
         self.report.emergency_stop = Some(result);
+        if generation != self.report.inventory.generation {
+            // Timestamps of another run say nothing about this one, and the
+            // escalation worker records proof without inventing new ones.
+            self.report.paused_at = None;
+            self.report.stop_initiated_at = None;
+            self.report.stop_completed = None;
+            self.report.last_execution_by = None;
+        }
         self.report.inventory.generation = generation;
         if result == EmergencyStopResult::Driver(StopOutcome::Stopped) {
             self.report.inventory.state = VmState::Stopped;
@@ -937,6 +945,12 @@ impl Machine {
     }
 
     fn issue(&mut self, command: Command) -> Decision {
+        if let Command::Resume(_) = command {
+            // A dispatched resume can execute even when its reply is lost.
+            // From here the pause no longer bounds execution.
+            self.report.paused_at = None;
+            self.report.last_execution_by = None;
+        }
         self.pending = Some(command);
         Decision {
             command: Some(command),

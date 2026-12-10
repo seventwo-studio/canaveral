@@ -124,7 +124,11 @@ including the armed epoch. They include inventory and its sample time, pause
 proof time, supervisor stop dispatch time, and time of proven stop. The last
 physical execution field is an upper bound obtained from proof, because
 `Driver` does not expose the time of the last guest instruction or watchdog
-initiation. A failed operation or a missing halt proof is a named condition. A sampled
+initiation. A pause bounds execution only until the binding dispatches a
+resume. A resume whose reply is lost may still have run the guest, so
+dispatching one clears the pause time and the bound. Halt evidence describes
+only the generation it names. An escalation that proves another generation
+halted reports no timestamps for it. A failed operation or a missing halt proof is a named condition. A sampled
 completion beyond the bound leaves the physical timing unproven.
 `ExitedUnverified` is mapped to possible execution. If stop or observation is
 unconfirmed, the binding leaves the workload ineligible and retries with a
@@ -156,7 +160,10 @@ when qualifying the `L` and `S` budgets. Use a dedicated privileged boundary
 or service identity and prevent daemon or hypervisor auto-start. Daemon crash
 leaves this process, its durable floor, and the independently armed timer in place.
 Supervisor crash requires a service-level interlock that inhibits an existing
-VM before any replacement supervisor takes requests. The replacement forces
+VM before any replacement supervisor takes requests. The driver does not
+supply it: losing driver control neither pauses nor stops a guest. An unarmed
+guest keeps running, and an armed one is fenced only by its armed deadline.
+The replacement forces
 stop on surviving execution and takes fresh authority only after proof. The
 driver watchdog or helper is the final enforcement layer if the supervisor
 stalls. A supervisor tick also enforces expiration even if that timer is
@@ -166,7 +173,7 @@ unresponsive.
 | --- | --- | --- |
 | Protected mutation handles | Restrict them to the supervisor process. | A second holder can call ordinary `Driver::start` on a prepared instance before supervised start, and can call `arm_deadline` with a later instant in the same epoch. The driver needs durable supervised configuration and caller-bound renewal authority to reject those bypasses. |
 | Linux QEMU | The supervisor owns the paused start, arm and resume sequence. The QEMU watchdog uses a boot-time timer and the VM must run outside any auto-restart unit. | Qualify the generation-bound stop and timer checks at arm and resume, supervise helper and VM containment, and provide pre-wake and supervisor-loss interlocks. A userspace timerfd can react only after an unannounced wake. Test dedicated identity and common-cgroup freeze behavior. |
-| Apple Virtualization | The supervisor configures a supervised, unstarted VM, arms it and then resumes it through the helper. Sleep notifications leave it paused until checked. A successor must never resume on attach alone. | A dead helper does not prove its separate VM service stopped. Qualify an independently runnable timer and physical power-off path even if the helper's main actor blocks. Lost helper and cross-instance contention can leave driver calls uncertain. |
+| Apple Virtualization | The supervisor configures a supervised, unstarted VM, arms it and then resumes it through the helper. Planned sleep pauses an armed guest and wake never resumes it. Only an explicit `resume` continues a paused guest; `start` and attach never do. Detach and reattach leave the guest and its armed deadline as they were. | A dead helper does not prove its separate VM service stopped. Qualify an independently runnable timer and physical power-off path even if the helper's main actor blocks. Lost helper and cross-instance contention can leave driver calls uncertain. |
 
 The daemon wiring package must quiesce or contain every outstanding driver
 worker before replacing its binding. A timeout alone does not establish that
@@ -179,7 +186,10 @@ use a script-derived authority ledger and check each physical generation and its
 removes both interlocks and the fixture watchdog and audits the supervisor's
 execution and stop commands. The oracle derives request identity and execution
 permission from the script, tries supervisor and machine restarts at each event
-boundary, and rejects a mutation that omits stop after admission denial. A real blocked call test runs two bindings against
+boundary, and rejects a mutation that omits stop after admission denial. A
+reboot halts the surviving run under its own generation. A fault lets a resume
+run the guest while losing its reply, and every reported last-execution bound
+must cover the run it names. A real blocked call test runs two bindings against
 the same in-memory driver. Native timing and containment require hardware trials.
 
 Promise carrying, membership activation, recovery and maintenance grants
