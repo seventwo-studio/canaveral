@@ -255,8 +255,25 @@ workflow and in the `RUN` lines of the Dockerfile a job builds:
   it matches. Each match must be in an area of the job or be unclassified,
   which selects the full set.
 
-Commands inside the shell and Node scripts a job calls are not parsed; those
-reads rely on the input scanner below and on the area map.
+The check also follows each tracked script a job runs by path: `node <file>`,
+the files of `node --test`, `bash <file>` and a script run by its path. It
+resolves them against the step's working directory, and expands `npm run` and
+`npm test` from the root `package.json` or, in a working directory or with
+`--prefix`, from that package's `package.json`. Inside a followed shell
+script it checks each Cargo line, including command substitutions, and follows
+the scripts that one runs. Inside a followed JavaScript or TypeScript file it
+checks each `name('cargo', [...])` call whose arguments are string literals
+and each string literal that starts with `cargo `. It reports any other call
+that starts Cargo, because its packages cannot be checked. A script that tests
+one crate therefore needs a Cargo area for that crate in its job:
+`fixtures/migration/verify_lease_guard.mjs` runs
+`cargo test -p canaveral-execution-core`, so `legacy-validation` has the
+`lease-guard` area, and an edit to that crate or its dependencies selects the
+job. The coverage checker (`script/core/check-coverage.mjs`) is not followed;
+the registry check proves that each Cargo command its inventory runs is a step
+of the same job. Reads other than Cargo inside called scripts, and scripts
+reached only through imports or a computed path, rely on the input scanner
+below and on the area map.
 
 Only drafts from a branch of this repository are scoped. A draft from a fork
 runs the full set, so the plan does not depend on the fork's files or on
@@ -379,6 +396,12 @@ and [merge queue configuration](https://docs.github.com/en/repositories/configur
 
 ### Replay accounting
 
+Every figure in this section is a historical projection, measured once on
+2026-12-06 and not re-run. The revisions were PR heads based on `main` at
+`f9b410bd`, and the job counts are those of the workflows in `b2239d96`, the
+commit that introduced draft scoping. They do not describe the current
+workflows; the current ready-event count is below the table.
+
 The sample uses PRs 181, 182, 185–212, in the same 30-PR set as the earlier
 replay. Read `Validate Canaveral` pull-request runs from 2026-12-06 00:00:00
 through 19:50:52 UTC. Group by PR head branch and PR association when
@@ -396,15 +419,39 @@ no success proof. Browser image success is never inferred from an older green
 run because that job was optional. This replay models draft pushes and adds
 one ready event per PR as a separate projection.
 
-| Mode | Runner jobs |
+| Mode (2026-12-06 projection, workflows at `b2239d96`) | Runner jobs |
 | --- | ---: |
 | Unscoped across 142 revisions | 3,266 |
 | Scoped drafts across the same revisions | 2,457 |
 | Full validation added if all 30 PRs are marked ready once | 690 |
 
-Draft scoping saves 809 jobs, about 25%. The replay reused one successful job proof.
-Most of the saving comes from skipping jobs unaffected by the PR.
-A ready event adds 23 runner jobs and uses no draft proof.
+In that projection draft scoping saved 809 jobs, about 25%, and reused one
+successful job proof. Most of the saving came from skipping jobs unaffected by
+the PR. A ready event added 23 runner jobs, the full count of the workflows at
+`b2239d96`, so 30 ready events added 690.
+
+A ready event uses no draft proof. With the workflows after `main` at
+`6574e942` it schedules 33 runner jobs, counted the same way: each matrix
+runner and the jobs of each called workflow, with the detector and the gate,
+and without the on-demand TLS job.
+
+| Jobs on a ready event | Runner jobs |
+| --- | ---: |
+| `detect`, `validate`, `workflow-lint`, `ci-required` | 4 |
+| Browser image build | 1 |
+| TypeScript shards (`coordination-shard.yaml`, 4 callers) | 4 |
+| Rust execution (Linux, macOS, Windows) | 3 |
+| Core foundation (Linux, macOS) | 2 |
+| Core VM driver and mesh control (3 platforms each) | 6 |
+| Core Linux capabilities, Linux VM, Linux mesh wire, Apple helper, lease model | 5 |
+| Legacy validation, dashboard, model, runner and Apple satellite conformance | 5 |
+| Native compile (Linux, macOS) | 2 |
+| Container images | 1 |
+| Total | 33 |
+
+The 10 runners beyond the projection are the core jobs that landed on `main`
+after it: VM driver, Linux VM, mesh control, Linux mesh wire, Apple helper and
+the lease protocol model.
 
 The replay was computed before three later selection changes and has not been
 re-run: formatting moved to the always-run `validate` job, every `Cargo.lock`
