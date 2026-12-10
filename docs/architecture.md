@@ -306,6 +306,11 @@ cases, each of which a review raised:
 [lease model](../models/lease/README.md) checks the following under its stated
 finite bounds. D30 and D31 remain the timing and cut-off decisions.
 
+- **Only a leader with a current majority renews.** A control node that
+  loses its majority stops renewing leases.
+- **Armed only where it matters.** Self-stop applies only to
+  failover-protected workloads in an installation with at least one other
+  node. A single machine never stops its workloads because its daemon restarted.
 - **Pending Raft refinement.** Renewal and loss are immutable log entries.
   A renewal binds a heartbeat the leader has already received. The host
   uses the original send time and rejects authority for a previous
@@ -315,8 +320,8 @@ finite bounds. D30 and D31 remain the timing and cut-off decisions.
   majority contact can promise to a host. Half the voters in one list
   must answer the same challenge for that host to continue an already
   running workload. One promise suffices with two voters and is
-  insufficient with three. A promise cannot start a stopped workload
-  (A11). Before replying, the voter durably reserves the host through the
+  insufficient with three. A promise cannot start a stopped workload.
+  Before replying, the voter durably reserves the host through the
   promised deadline and forced-stop tail. It cannot store a loss for
   that host while the reservation is live.
 - **Durable pins.** A voter storing a loss pins its log index and the host
@@ -362,6 +367,26 @@ finite bounds. D30 and D31 remain the timing and cut-off decisions.
   schedule and still needs a refinement for actual Raft admission.
   Native storage exclusion, mesh enforcement and wake behaviour still
   need acceptance on real machines.
+
+In practice, subject to the model and native acceptance gates:
+
+- **One control node.** If it goes down unexpectedly, hosts cannot distinguish
+  its failure from their own isolation. They stop protected workloads about
+  90 seconds after their last renewal and can start them again when the
+  control node returns. An installation that protects workloads should run
+  three control nodes.
+- **Two control nodes.** If they lose contact or one goes down, a host can
+  keep an already-running protected workload running with a valid promise
+  from either voter. A host that reaches neither stops at its deadline.
+  The pending-loss case follows the durable-pin rule above.
+- **Three or more control nodes.** Hosts that can renew through the majority
+  carry on. A host on an isolated minority side stops its protected workloads
+  when it can obtain neither a renewal nor the required set of promises.
+  The majority can replace them after the loss and fencing requirements are met.
+
+A host that reaches no control node follows its own lease deadline. The
+alternative of relying on what peer hosts can see is deferred until after
+the phase 1 proofs (A11).
 
 ### Recovery by approval
 
