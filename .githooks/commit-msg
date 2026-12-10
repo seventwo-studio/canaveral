@@ -1,0 +1,3 @@
+#!/bin/sh
+# Installed by `npm run hooks`; the logic is in script/githooks.mjs.
+exec node "$(git rev-parse --show-toplevel)/script/githooks.mjs" commit-msg "$@"
