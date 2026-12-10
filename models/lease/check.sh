@@ -34,6 +34,97 @@ prepare() {
     verify "$jar"
 }
 
+# Each configuration's specification and checked properties are pinned, so
+# dropping one from a .cfg fails here even when TLC still completes.
+declared() {
+    awk '$1 == "SPECIFICATION" { print "spec:" $2 }
+         $1 ~ /^INVARIANTS?$/ { for (i = 2; i <= NF; i++) print "inv:" $i }
+         $1 ~ /^PROPERT(Y|IES)$/ { for (i = 2; i <= NF; i++) print "prop:" $i }' "$1.cfg" |
+        LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'
+}
+
+pinned() {
+    while read -r cfg properties; do
+        if [ "$cfg" = "$1" ]; then printf '%s\n' "$properties"; return 0; fi
+    done <<'DECLARATIONS'
+AdapterAdmission inv:Exclusion inv:FenceReplies inv:IndependentProgress spec:Spec
+BoundRealistic inv:SafeRelease spec:Spec
+BoundWide inv:SafeRelease spec:Spec
+DecisionRefinement inv:Guarantee inv:Inv prop:Persistence prop:Simulation spec:Spec
+DelayedGrant inv:Guarantee spec:Spec
+DelayedSurrender inv:Guarantee inv:SingleRecovery spec:Spec
+DeposedHeartbeat inv:Guarantee spec:Spec
+EarlyMajority inv:Guarantee spec:Spec
+EpochAdmission inv:Guarantee spec:Spec
+ExceptionTwo inv:NoDuplicatePhysical spec:Spec
+FalseList inv:Guarantee spec:Spec
+FollowerStorage inv:Guarantee spec:Spec
+GrantRace inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant spec:Spec
+GrantRaceSafety inv:Guarantee spec:Spec
+HigherTermOnly inv:Guarantee spec:Spec
+InheritedGrant inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant spec:Spec
+InheritedMinority inv:Guarantee spec:Spec
+JointAbort inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
+JointBlocking inv:Guarantee spec:Spec
+JointBlockingProjection inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
+JointLeaderLoss inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
+JointRecovery inv:Guarantee inv:SingleRecovery spec:Spec
+JointTiming inv:Guarantee spec:Spec
+KernelBase inv:Guarantee inv:Inv spec:Base
+KernelInduction inv:Guarantee inv:Inv spec:Induction
+KernelPairBase inv:Guarantee inv:Inv spec:Base
+KernelPairInduction inv:Guarantee inv:Inv spec:Induction
+KernelRun inv:Guarantee inv:Inv spec:Run
+KernelSafety inv:Guarantee spec:Run
+LeaderStorage inv:Guarantee spec:Spec
+MajorityDrain inv:Guarantee spec:Spec
+MajoritySilence inv:Guarantee spec:Spec
+MinorityCommit inv:Guarantee spec:Spec
+OrdinaryRenewal inv:Certified inv:Deadline spec:Spec
+OverwrittenMinority inv:Guarantee prop:ProjectionStep spec:Spec
+PinBase inv:Inv prop:Retention spec:Base
+PinInduction inv:Inv prop:Retention spec:Induction
+PromiseTimingBase inv:Guarantee inv:Inv spec:Base
+PromiseTimingInduction inv:Guarantee inv:Inv spec:Induction
+PromiseTimingRun inv:Guarantee inv:Inv spec:Spec
+PromiseTimingSafety inv:Guarantee spec:Spec
+RaftProjection inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant spec:Spec
+RaftProjectionFree inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
+RaftProjectionPair inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
+RaftProjectionPairSix inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
+RaftSmallFree inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
+RebootedMinority inv:Guarantee spec:Spec
+RecoveryCrash inv:Guarantee inv:SingleRecovery spec:Spec
+RecoveryJointBase inv:Guarantee inv:Inv inv:SingleRecovery spec:Base
+RecoveryJointInduction inv:Guarantee inv:Inv inv:SingleRecovery spec:Induction
+RecoveryJointRun inv:Guarantee inv:Inv inv:SingleRecovery spec:Run
+RecoveryPairBase inv:Guarantee inv:Inv inv:SingleRecovery spec:Base
+RecoveryPairInduction inv:Guarantee inv:Inv inv:SingleRecovery spec:Induction
+RecoveryProofBase inv:Guarantee inv:Inv inv:SingleRecovery spec:Base
+RecoveryProofInduction inv:Guarantee inv:Inv inv:SingleRecovery spec:Induction
+RecoveryProofRun inv:Guarantee inv:Inv inv:SingleRecovery spec:Run
+RecoveryProofSafety inv:Guarantee spec:Run
+RecoverySingle inv:SingleRecovery spec:Run
+RecoverySingleFence inv:Guarantee inv:NoCutCandidate inv:SingleRecovery spec:Base
+RecoveryWeakCut inv:Guarantee inv:SingleRecovery spec:Run
+RetryLaterIndex inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
+ReturnVoter inv:Guarantee inv:SingleRecovery spec:Spec
+StaleGrant inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant spec:Spec
+StoreRefinement inv:Inv prop:Simulation spec:Spec
+TargetPin inv:Guarantee spec:Spec
+ThreeBlocking inv:Guarantee spec:Spec
+TimingReal4 inv:ClockEnvelope inv:Guarantee spec:Spec
+TimingReal4Base inv:Guarantee inv:Inv inv:TimingPermit spec:Base
+TimingReal4Induction inv:Guarantee inv:Inv inv:TimingPermit spec:Induction
+TimingWide4 inv:ClockEnvelope inv:Guarantee spec:Spec
+TimingWide4Base inv:Guarantee inv:Inv inv:TimingPermit spec:Base
+TimingWide4Induction inv:Guarantee inv:Inv inv:TimingPermit spec:Induction
+TwoSplit inv:Guarantee inv:SingleRecovery spec:Spec
+UnsealedFinal inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
+DECLARATIONS
+    return 1
+}
+
 check() (
     name=$1
     module=$2
@@ -47,6 +138,12 @@ check() (
     esac
     if [ ! -f "$name.cfg" ] || [ ! -f "$module.tla" ]; then
         printf 'Missing TLC configuration or module: %s.cfg / %s.tla\n' "$name" "$module" >&2
+        return 1
+    fi
+    actual=$(declared "$name")
+    if ! expected_properties=$(pinned "$name") || [ "$actual" != "$expected_properties" ]; then
+        printf 'Configuration %s.cfg declares "%s", pinned "%s"\n' "$name" "$actual" \
+            "${expected_properties:-}" >&2
         return 1
     fi
     if [ "${inventory:-false}" = true ]; then
@@ -147,6 +244,9 @@ proofs() {
     for mutation in repeat-surrender forget-surrender missing-reply skip-recovery-wait joint-recovery false-list; do
         check RecoveryProofSafety RecoveryProof "$mutation" Guarantee
     done
+    for mutation in missing-reply repeat-surrender forget-surrender; do
+        check RecoverySingle RecoveryProof "$mutation" SingleRecovery
+    done
     for name in PromiseTimingBase PromiseTimingInduction PromiseTimingRun; do
         check "$name" PromiseTiming none pass
     done
@@ -176,12 +276,13 @@ proofs() {
 
 regressions() {
     for name in RaftProjection GrantRace InheritedGrant RebootedMinority LeaderStorage FollowerStorage \
-        MinorityCommit DeposedHeartbeat DelayedGrant; do
+        MinorityCommit DeposedHeartbeat DelayedGrant StaleGrant; do
         check "$name" RaftLease none pass
     done
     check InheritedMinority RaftLease none NoInherited NoInherited
     check InheritedGrant RaftLease none NoReplaced NoReplaced
     check DeposedHeartbeat RaftLease none NoDeposedAttempt NoDeposedAttempt
+    check StaleGrant RaftLease none NoIsolatedGrant NoIsolatedGrant
     check RaftSmallFree RaftLease none pass
     check HigherTermOnly RaftLease none NoTermRiseWithoutVote NoTermRiseWithoutVote
     check RaftProjectionPair RaftLease none NoSecondLeader NoSecondLeader
@@ -227,7 +328,7 @@ MUTATIONS
     check RecoveryCrash RecoveryEpoch none NoRecoveredSnapshot NoRecoveredSnapshot
     check DelayedSurrender RecoveryEpoch none NoRecoveredSnapshot NoRecoveredSnapshot
     check TwoSplit RecoveryEpoch none NoContinuedSplit NoContinuedSplit
-    check RecoveryCrash RecoveryEpoch missing-reply Guarantee
+    check RecoveryCrash RecoveryEpoch missing-reply SingleRecovery
     check FalseList RecoveryEpoch false-list Guarantee
     check ExceptionTwo RecoveryEpoch false-list NoDuplicatePhysical
     check JointRecovery RecoveryEpoch joint-recovery Guarantee

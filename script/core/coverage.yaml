@@ -1364,6 +1364,7 @@ coverage:
           - lease-model::full/GrantRace/none/pass
           - lease-model::full/InheritedGrant/none/pass
           - lease-model::full/DelayedGrant/none/pass
+          - lease-model::full/StaleGrant/none/pass
   - capabilities:
       - feature:lease-model-proof-loss-storage-and-inheritance
     checks:
@@ -1515,7 +1516,15 @@ coverage:
           - lease-model::mutations/RecoveryProofSafety/forget-surrender/Guarantee
           - lease-model::mutations/RecoveryProofSafety/missing-reply/Guarantee
           - lease-model::mutations/RecoveryProofSafety/skip-recovery-wait/Guarantee
-          - lease-model::mutations/RecoveryCrash/missing-reply/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-single-recovery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/RecoverySingle/missing-reply/SingleRecovery
+          - lease-model::mutations/RecoverySingle/repeat-surrender/SingleRecovery
+          - lease-model::mutations/RecoverySingle/forget-surrender/SingleRecovery
+          - lease-model::mutations/RecoveryCrash/missing-reply/SingleRecovery
   - capabilities:
       - feature:lease-model-mutation-recovery-fence-and-roster-refusal
     checks:
@@ -1653,6 +1662,12 @@ coverage:
       - job: core/lease-protocol-model
         tests:
           - lease-model::witnesses/InheritedGrant/none/NoReplaced/NoReplaced
+  - capabilities:
+      - feature:lease-model-witness-unchecked-renewal-freshness
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/StaleGrant/none/NoIsolatedGrant/NoIsolatedGrant
   - capabilities:
       - feature:lease-model-witness-term-fencing
     checks:

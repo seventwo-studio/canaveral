@@ -44,6 +44,13 @@ GrantRace ==
     O("ack",2,1) \o O("commit",1,0) \o O("apply",1,0) \o
     T \o A("loss",1,0) \o Replicate(1,2) \o A("commit",1,0) \o A("apply",1,0)
 
+(* The leader's acknowledgements arrive, then it loses both directions to
+   the other voter before it commits, applies and sends the grant. *)
+StaleGrant ==
+    T \o A("heartbeat",1,0) \o A("request",1,0) \o A("grant-entry",1,0) \o
+    Replicate(1,2) \o A("flip",1,2) \o A("flip",2,1) \o Ticks2 \o
+    A("commit",1,0) \o A("apply",1,0) \o A("grant",1,0)
+
 InheritedGrant ==
     T \o A("heartbeat",1,0) \o A("request",1,0) \o A("grant-entry",1,0) \o
     A("propose",1,2) \o A("store",1,2) \o VoteFor(2,1) \o A("barrier",2,0) \o

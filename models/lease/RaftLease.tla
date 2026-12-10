@@ -417,6 +417,12 @@ NoRefreshedStall ==
 NoDeposedAttempt ==
     ~(nodes[1].leader /\ nodes[1].term < nodes[2].term /\ Authorised # {} /\
       \E m \in net: m.kind = "append" /\ m.from = 1 /\ m.to = 3)
+(* Witness only: no wire action checks majority contact when a grant is
+   sent. A leader cut off from every other voter can still emit one. *)
+NoIsolatedGrant ==
+    ~\E m \in net:
+        /\ m.kind = "grant"
+        /\ \A v \in Voters \ {m.from}: <<m.from,v>> \in cut /\ <<v,m.from>> \in cut
 NoInherited ==
     ~\E c \in Voters: nodes[c].applied >= 2 /\ nodes[c].log[1].kind = "loss"
                                      /\ nodes[c].log[2].term > nodes[c].log[1].term

@@ -47,7 +47,8 @@ checksum of the cached TLC artifact before running the three suites.
 The coverage checker lists the model checks using the same shell
 dispatch as the hosted job, without starting TLC. It rejects missing
 configuration files, removed checks, and checks without a coverage
-mapping. Mutation and witness runs assert their expected TLC result in
+mapping. The runner also rejects a configuration whose specification,
+invariants or properties differ from the list pinned in `check.sh`. Mutation and witness runs assert their expected TLC result in
 the runner.
 
 Add a bounded, unconditional package job at the marker in `core.yaml`.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -118,6 +118,26 @@ test('lease inventory rejects a missing configuration before starting TLC', () =
     const result = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /^Missing TLC configuration or module: \w+\.cfg \/ \w+\.tla\n$/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('lease inventory rejects a configuration that drops a pinned property', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lease-declarations-'));
+  try {
+    const source = new URL('../../models/lease/', import.meta.url);
+    for (const file of readdirSync(source)) {
+      if (/\.(cfg|tla|sh)$/.test(file)) copyFileSync(new URL(file, source), join(directory, file));
+    }
+    const config = join(directory, 'RaftProjectionPairSix.cfg');
+    const original = readFileSync(config, 'utf8');
+    assert.match(original, /^PROPERTY ProjectionStep$/m);
+    assert.equal(spawnSync('sh', [join(directory, 'check.sh'), 'inventory'], { encoding: 'utf8' }).status, 0);
+    writeFileSync(config, original.replace(/^PROPERTY ProjectionStep\n/m, ''));
+    const result = spawnSync('sh', [join(directory, 'check.sh'), 'inventory'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^Configuration RaftProjectionPairSix\.cfg declares ".*", pinned ".*prop:ProjectionStep.*"\n$/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
