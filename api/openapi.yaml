@@ -2253,7 +2253,7 @@ components:
     NodeCluster:
       type: "object"
       additionalProperties: false
-      required: ["state","incarnation","roles","budgets","identity","controlCa","joinedAt","updatedAt","ledgerRevision","overCommitted","placement","tenancy"]
+      required: ["state","incarnation","roles","budgets","identity","controlCa","joinedAt","updatedAt","ledgerRevision","overCommitted","placement","tenancy","reservationLimit"]
       properties:
         state: {$ref: "#/components/schemas/NodeState"}
         incarnation: {"$ref":"#/components/schemas/Version"}
@@ -2276,6 +2276,11 @@ components:
           properties:
             fenced: {type: boolean}
             draining: {type: boolean}
+        reservationLimit:
+          type: integer
+          const: 1024
+          readOnly: true
+          description: Maximum number of simultaneous ordinary reservations on this node, which is every reservation except failover claims. Failover claims do not count toward it and are never refused by it; they remain subject to capacity, the failover reserve and the other admission checks.
         tenancy: {$ref: "#/components/schemas/NodeTenancy"}
     NodeTenancy:
       oneOf:
@@ -2417,6 +2422,7 @@ components:
         - untrusted_certificate_issuer
         - role_has_reservations
         - assignment_already_reserved
+        - reservation_limit_exceeded
         - stale_incarnation
         - last_control_node
         - node_has_reservations
@@ -2479,7 +2485,7 @@ components:
             preemption:
               description: Minimum resource shortfall that preemptible reservations could free. The scheduler has not selected or stopped any workloads.
               $ref: '#/components/schemas/ResourceAmounts'
-            reason: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, node_over_committed, node_tenancy_mismatch, platform_mismatch, macos_guest_limit, preemption_required, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved]}
+            reason: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, node_over_committed, node_tenancy_mismatch, platform_mismatch, macos_guest_limit, preemption_required, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved, reservation_limit_exceeded]}
     PlacementExplanation:
       type: object
       additionalProperties: false
@@ -2501,7 +2507,7 @@ components:
         - {$ref: '#/components/schemas/Problem'}
         - properties:
             status: {const: 409}
-            code: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, node_over_committed, node_tenancy_mismatch, platform_mismatch, macos_guest_limit, preemption_required, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved]}
+            code: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, node_over_committed, node_tenancy_mismatch, platform_mismatch, macos_guest_limit, preemption_required, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved, reservation_limit_exceeded]}
     Problem:
       type: object
       additionalProperties: false
