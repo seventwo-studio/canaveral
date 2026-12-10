@@ -2745,3 +2745,93 @@ async fn plan_placement_loads_full_sqlite_snapshot() {
     );
     store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
+    use canaveral_domain::{NodeActor, Transaction};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    let marker = store.marker();
+    let Outcome::V1(Applied::Resource(Resource::Node(node))) =
+        store.propose(initialise(store.identity())).await.unwrap()
+    else {
+        panic!("initialise did not return the node");
+    };
+    // A scheduler row written at the final format survives a restart.
+    let workload_id = Uuid::from_u128(77);
+    store
+        .database
+        .run(move |handle| {
+            let tx = handle
+                .connection
+                .unchecked_transaction()
+                .map_err(database::sql_error)?;
+            Rows::new(&tx, None).put(
+                RecordKey::AssignmentNode(workload_id),
+                Record::AssignmentNode(node.id),
+            )?;
+            tx.commit().map_err(database::sql_error)
+        })
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+
+    let db =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let version: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!((version, database::SCHEMA_VERSION), (7, 7));
+    // Schema 3 epoch, schema 4 bootstrap flag, then the scheduler's Raft format.
+    let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
+        .query_row(
+            "SELECT epoch, bootstrap_pending, raft_format FROM identity WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (epoch, bootstrap_pending, raft_format),
+        (database::sql_index(marker.epoch).unwrap(), false, 4)
+    );
+    for table in [
+        "identity",
+        "raft_log",
+        "raft_state",
+        "snapshot_chunks",
+        "records",
+        "changes",
+        "change_bounds",
+    ] {
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(exists, "missing table {table}");
+    }
+    drop(db);
+
+    let reopened = SqliteStore::open(&path, marker).await.unwrap();
+    let result = reopened
+        .read(Query {
+            actor: Actor::Node(NodeActor {
+                node_id: marker.node_id,
+                incarnation: 1,
+            }),
+            at: AT,
+            kind: QueryKind::AssignmentNode { workload_id },
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result.value,
+        View::AssignmentNode(Some(NodeActor { node_id, .. })) if node_id == marker.node_id
+    ));
+    reopened.shutdown().await.unwrap();
+}

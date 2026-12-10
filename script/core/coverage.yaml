@@ -1281,6 +1281,7 @@ unhosted:
     reason: Requires native firmware, networking and delegated cgroup trials on approved hosts
   - capability: mesh-native-packet-enforcement
     reason: WireGuard adapters and real-machine fencing, sleep and queue trials are outside this package
+          - canaveral_store::tests::fresh_store_reaches_the_scheduler_format_with_earlier_state
   - capability: mesh-physical-nat-and-durability
     reason: Physical NAT, firewall and power-loss behavior need approved real machines
 
