@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 14;
-pub(crate) const RAFT_FORMAT: u32 = 11;
+pub(crate) const SCHEMA_VERSION: u32 = 10;
+pub(crate) const RAFT_FORMAT: u32 = 7;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -38,16 +38,10 @@ struct Connections {
     writer: Mutex<Option<Handle>>,
     snapshot_limits: Mutex<SnapshotLimits>,
     snapshot_build: snapshot::BuildQueue,
-    gate: std::sync::OnceLock<(
-        crate::replication::PeerIdentity,
-        Arc<dyn crate::replication::ConsensusGate>,
-    )>,
-    vote_context:
-        Mutex<std::collections::VecDeque<(crate::raft::Vote, Option<crate::raft::LogId>)>>,
-    gate_fault: std::sync::atomic::AtomicBool,
-    append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    size_probe_held: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct Handle {
@@ -242,18 +236,6 @@ impl Database {
                 matches!(mode, OpenMode::Bootstrap(_)),
             )?;
         }
-        let directory = path.parent().ok_or_else(unavailable)?;
-        for entry in fs::read_dir(directory).map_err(|_| unavailable())? {
-            let entry = entry.map_err(|_| unavailable())?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(".snapshot-receive-"))
-                && entry.file_type().map_err(|_| unavailable())?.is_file()
-            {
-                fs::remove_file(entry.path()).map_err(|_| unavailable())?;
-            }
-        }
         let reader = || {
             Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(open_sql)
@@ -276,12 +258,10 @@ impl Database {
                 writer: Mutex::new(Some(handle)),
                 snapshot_limits: Mutex::default(),
                 snapshot_build: snapshot::BuildQueue::default(),
-                gate: Default::default(),
-                vote_context: Default::default(),
-                gate_fault: Default::default(),
-                append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
+                #[cfg(test)]
+                size_probe_held: Default::default(),
             }),
         })
     }
@@ -386,79 +366,6 @@ impl Database {
         .map_err(|_| StoreError::Unavailable)?
     }
 
-    pub(crate) fn set_gate(
-        &self,
-        local: crate::replication::PeerIdentity,
-        gate: Arc<dyn crate::replication::ConsensusGate>,
-    ) {
-        let _ = self.connections.gate.set((local, gate));
-    }
-
-    pub(crate) fn gate_faulted(&self) -> bool {
-        self.connections
-            .gate_fault
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub(crate) fn mark_gate_fault(&self) {
-        if !self
-            .connections
-            .gate_fault
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            eprintln!("consensus gate refused at persistence; Raft is stopping");
-        }
-    }
-
-    pub(crate) fn flushed_appends(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Option<crate::raft::LogId>> {
-        self.connections.append_flushed.subscribe()
-    }
-
-    pub(crate) fn append_flushed(&self, id: crate::raft::LogId) {
-        self.connections.append_flushed.send_replace(Some(id));
-    }
-
-    pub(crate) fn gate(
-        &self,
-    ) -> Option<&(
-        crate::replication::PeerIdentity,
-        Arc<dyn crate::replication::ConsensusGate>,
-    )> {
-        self.connections.gate.get()
-    }
-
-    pub(crate) fn remember_candidate(
-        &self,
-        vote: crate::raft::Vote,
-        position: Option<crate::raft::LogId>,
-    ) {
-        let mut recent = self.connections.vote_context.lock().unwrap();
-        recent.retain(|(candidate, _)| *candidate != vote);
-        if recent.len() >= 64 {
-            recent.pop_front();
-        }
-        recent.push_back((vote, position));
-    }
-
-    pub(crate) fn candidate_last(
-        &self,
-        vote: crate::raft::Vote,
-    ) -> Option<Option<crate::raft::LogId>> {
-        self.connections
-            .vote_context
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(candidate, _)| *candidate == vote)
-            .map(|(_, position)| *position)
-    }
-
-    pub(crate) fn directory(&self) -> PathBuf {
-        self.path.parent().expect("store directory").to_owned()
-    }
-
     pub(crate) async fn snapshot_io<T: Send + 'static>(
         &self,
         read: impl FnOnce(&mut Connection, &Path) -> io::Result<T> + Send + 'static,
@@ -504,6 +411,11 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn size_probe_failures(&self) -> &std::sync::atomic::AtomicUsize {
         &self.connections.size_probe_failures
+    }
+
+    #[cfg(test)]
+    pub(crate) fn size_probe_held(&self) -> &std::sync::atomic::AtomicBool {
+        &self.connections.size_probe_held
     }
 
     pub(crate) async fn health(
@@ -639,8 +551,10 @@ fn inspect_existing(
     };
     if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
         return Err(OpenError::UnsupportedRaftFormat {
-            found: raft_format,
-            supported: RAFT_FORMAT,
+            found_schema: version,
+            expected_schema: SCHEMA_VERSION,
+            found_format: raft_format,
+            expected_format: RAFT_FORMAT,
         });
     }
     let identity = read_identity(db, version)?;
@@ -783,7 +697,31 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            5..=13 => {}
+            5 => {}
+            6 => {
+                tx.execute("UPDATE identity SET raft_format = 3", [])
+                    .map_err(open_sql)?;
+            }
+            // Placement holds, assignment commands, the scheduler receipt queue
+            // and assignment tenancy change the replicated values: Raft format 4.
+            7 => {
+                tx.execute("UPDATE identity SET raft_format = 4", [])
+                    .map_err(open_sql)?;
+            }
+            // The ordinary reservation limit and stored failover provenance
+            // change how a committed assignment applies: Raft format 5.
+            8 => {
+                tx.execute("UPDATE identity SET raft_format = 5", [])
+                    .map_err(open_sql)?;
+            }
+            // Ephemeral requests, leases, quotas and the replicated clock change
+            // the replicated values: Raft format 6.
+            9 => {
+                tx.execute("UPDATE identity SET raft_format = 6", [])
+                    .map_err(open_sql)?;
+            }
+            // Permanent resource records, report permits and their quota
+            // totals change the replicated values: Raft format 7.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

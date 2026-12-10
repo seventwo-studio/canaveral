@@ -214,7 +214,9 @@ The joining machine reads the string from standard input or
 user-only. Run `canaverald serve --state-dir PATH` on that machine after join
 succeeds. It reads the saved node identity and reports inventory over mTLS.
 It runs without a tenant API or replica. Join can resume an incomplete
-attempt with the original join string. To enrol a removed ID with a fresh
+attempt with the original join string, also after the token has expired
+once the token has bound this node's key: the resumed request proves
+possession of that key. A new claim needs an unexpired token. To enrol a removed ID with a fresh
 token, use `join --node-id UUID --previous-incarnation N` in a fresh state
 directory. The recovery path for previous workloads and data is separate.
 
@@ -259,9 +261,12 @@ The logical clock driver requires a standalone Raft voter. With multiple
 voters the clock stands still until the store can prove the issuing node
 led the term that committed the tick. Leases, sessions, setup credentials,
 join tokens, preemption holds and notices do not expire while it stands
-still. Refusal windows do not reopen. The daemon refuses ephemeral
+still. Refusal windows do not reopen. The daemon refuses new ephemeral
 submissions, renewals and placement explanations with
-`ephemeral_clock_unavailable` (503) when the store cannot advance time.
+`ephemeral_clock_unavailable` (503) when the store cannot advance time. A
+retried submission or renewal whose operation already committed still
+returns its recorded outcome: the receipt is looked up before the clock
+check.
 
 The listener permits up to 32 simultaneous TLS handshakes, four per IPv4
 /24 or IPv6 /64, with a two-second deadline. It then allows up to six
@@ -306,22 +311,17 @@ trusted public CA entries with `QueryKind::LocalCluster`. A
 committed change. Use the persisted local identity and replace TLS roots
 from a fresh snapshot before a new connection. A contact returns the
 trust bundle and advertised endpoints from the same committed snapshot.
-The member persists the committed change-stream cursor as its trust revision.
-It rejects older revisions, conflicting bundles at the same revision, and
-updates without any overlap with its existing pins. It uses committed
-control endpoints when advertised and keeps its existing endpoints otherwise.
-A former control that retains its key can still claim a higher revision
-and retain itself as the overlapping CA. The replication wiring package
-must attach a verifiable proof to each trust update. The proof must bind
-the installation, committed log position, control membership, and exact
-trust bundle and endpoints. The member must verify the commit and any
-membership transition from the authorities and membership it already
-trusts, using a quorum of control signatures or equivalent verifiable
-evidence from replicated state. On a fork, the member must retain its
-current bundle and endpoints, report the conflicting update, and stay
-fenced from the forged side. The regression test
-`former_control_can_forge_a_higher_revision_until_quorum_proofs_exist`
-records today's behaviour and must be turned around in that package.
+A member cannot yet verify that the cluster committed a change to the
+bundle or the control endpoints: a removed control keeps its CA key and can
+claim any revision. The member therefore fails closed. It keeps the
+authorities and endpoints from its join string, refuses any differing
+view, verifies issued certificates against its own pins and logs one
+warning per refusal streak. It still renews through any control it pins.
+As a result it does not drop a removed control's CA either, and it learns
+no new control until re-enrolled. Accepting committed changes needs a proof
+that the member can verify from the authorities it already pins, bound to
+the installation, committed log position, control membership and exact
+bundle and endpoints. The architecture does not yet define that proof.
 Store replication, workload recovery, setting
 up WireGuard, and the proof-authorized TLS key replacement exchange are
 separate. The domain supports deliberate replacement of the enrolled TLS

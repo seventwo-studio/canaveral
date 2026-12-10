@@ -32,8 +32,14 @@ pub enum RecordKey {
     EphemeralQueue,
     EphemeralHistory(ProjectScope),
     EphemeralShapeCount(ProjectScope),
-    EphemeralShapeId { project: ProjectScope, fit: String },
+    EphemeralShapeId {
+        project: ProjectScope,
+        fit: String,
+    },
     EphemeralRefusals(ProjectScope),
+    /// The last generation a project assigned. Kept after the project is
+    /// deleted so a re-created project never reuses a generation.
+    EphemeralGeneration(ProjectScope),
     EphemeralHold(Uuid),
     EphemeralTrigger(Object),
     NodeDefaults,
@@ -137,7 +143,7 @@ pub enum Record {
     EphemeralService(ephemeral::Service),
     EphemeralQueue(ephemeral::Queue),
     EphemeralHold(ephemeral::Hold),
-    EphemeralHoldNode(Uuid),
+    EphemeralHoldRef(ephemeral::HoldRef),
     EphemeralRank(EphemeralScope),
     EphemeralShapeCount(u32),
     EphemeralShapeId(Uuid),
@@ -146,6 +152,7 @@ pub enum Record {
         minute: u64,
         count: u16,
     },
+    EphemeralGeneration(u64),
     JoinBinding(Node),
     Resource(Resource),
     Tombstone,
@@ -727,6 +734,18 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
     Ok(())
 }
 
+/// Panics if the ephemeral state breaks one of its invariants. Test and
+/// fixture stores run it after every command they apply.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn assert_ephemeral_invariants(
+    tx: &crate::store::MemoryTransaction,
+    after: &dyn std::fmt::Debug,
+) {
+    if let Err(problem) = ephemeral::check_invariants(tx) {
+        panic!("ephemeral invariant broken after {after:?}: {problem}");
+    }
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn advance_fixture_clock(tx: &mut impl Transaction, at: Timestamp) -> StorageResult<()> {
     let at = at.max(maintenance::clock(tx)?.at);
@@ -779,7 +798,22 @@ pub fn apply(
     }
 }
 
-fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
+/// What a command's operation already settled, before any new work.
+enum Settled {
+    /// The operation committed before: its recorded outcome.
+    Replay(Outcome),
+    /// New work, authenticated and authorised, with its receipt key.
+    New {
+        identity: Identity,
+        receipt_key: Option<ReceiptKey>,
+        binding_replay: Option<Outcome>,
+    },
+}
+
+/// Authenticates and authorises a command, then resolves its operation
+/// receipt. Apply runs this first; a read runs it alone to replay a committed
+/// operation while new work is refused, so both resolve a replay the same way.
+fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
     let identity = identify(tx, command.actor, command.at)?;
     let access = mutation_access(&command.mutation)?;
     match command.mutation {
@@ -864,10 +898,6 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }),
         _ => None,
     };
-    let budget = receipt_key
-        .as_ref()
-        .map(|key| receipt_budget(key.principal, &command.mutation));
-    let mut receipt_count = None;
     if let Some(key) = &receipt_key {
         if let Some(record) = tx.get(&RecordKey::Receipt(key.clone()))? {
             let Record::Receipt {
@@ -881,25 +911,64 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             if Some(fingerprint) == operation.map(|op| op.fingerprint) {
                 // A replay returns the recorded outcome unchanged, whatever
                 // has happened to the resource since.
-                return Ok(outcome);
+                return Ok(Settled::Replay(outcome));
             }
             return Err(ErrorCode::OperationConflict.into());
         }
         if matches!(&binding_replay, Some(Outcome::V1(Applied::Resource(Resource::Node(node))))
             if node.cluster.state == NodeState::Active)
         {
-            return Ok(binding_replay.expect("active enrolment replay"));
-        }
-        if let Some((budget, quota)) =
-            budget.and_then(|budget| maintenance::quota(budget).map(|quota| (budget, quota)))
-        {
-            let count = maintenance::count(tx, budget)?;
-            if count >= quota {
-                return Err(ErrorCode::ReceiptQuotaExceeded.into());
-            }
-            receipt_count = Some(count + 1);
+            return Ok(Settled::Replay(
+                binding_replay.expect("active enrolment replay"),
+            ));
         }
     }
+    Ok(Settled::New {
+        identity,
+        receipt_key,
+        binding_replay,
+    })
+}
+
+/// The committed outcome of `command`'s operation, if it has one. The daemon
+/// asks before refusing new work, so a retry of a committed operation still
+/// gets its outcome while the work itself would be refused.
+fn replay(reader: &impl Reader, command: &CommandV2) -> Decision<Option<Outcome>> {
+    Ok(match settle(reader, command)? {
+        Settled::Replay(outcome) => Some(outcome),
+        Settled::New { .. } => None,
+    })
+}
+
+fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
+    let (identity, receipt_key, binding_replay) = match settle(tx, command)? {
+        Settled::Replay(outcome) => return Ok(outcome),
+        Settled::New {
+            identity,
+            receipt_key,
+            binding_replay,
+        } => (identity, receipt_key, binding_replay),
+    };
+    let operation = command.operation.as_ref();
+    // Receipt accounting follows the command's budget; the receipt key, and
+    // so the operation's identity, never includes it.
+    let budget = receipt_key
+        .as_ref()
+        .map(|key| receipt_budget(key.principal, &command.mutation));
+    let mut receipt_count = None;
+    if let Some((budget, quota)) =
+        budget.and_then(|budget| maintenance::quota(budget).map(|quota| (budget, quota)))
+    {
+        let count = maintenance::count(tx, budget)?;
+        if count >= quota {
+            return Err(ErrorCode::ReceiptQuotaExceeded.into());
+        }
+        receipt_count = Some(count + 1);
+    }
+    // A lifecycle command's live lookup runs only after its receipt is
+    // checked, so a retried command returns its recorded outcome even once
+    // the request it named has been forgotten.
+    ephemeral::bind(tx, identity, &command.mutation)?;
     let (normalised, expiry) = relative_time(tx, command)?;
     let command = normalised.as_ref().unwrap_or(command);
     let plan = match binding_replay {
@@ -1269,6 +1338,17 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         }
         QueryKind::WatchCheckpoint(scope) => {
             View::WatchCheckpoint(check_watch(reader, identity, scope)?)
+        }
+        QueryKind::Replay(command) => {
+            // The query's actor must be the command's: a caller can replay
+            // only its own operations. Apply judges a command at the
+            // committed clock, and so does this lookup.
+            if command.actor != query.actor {
+                return Err(ErrorCode::Forbidden.into());
+            }
+            let mut command = *command;
+            command.at = at;
+            View::Replay(replay(reader, &command)?)
         }
     };
     Ok(Versioned {
