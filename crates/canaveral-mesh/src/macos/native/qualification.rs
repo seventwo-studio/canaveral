@@ -1432,6 +1432,28 @@ fn macos_wire_child() {
                 minimum.parse().unwrap(),
                 lifetime.parse().unwrap(),
             ),
+            // After SIGSTOP and SIGCONT the stalled watcher's heartbeat
+            // keeps admission closed until it has verified pf again. The
+            // daemon renews once it has; so does this node, within a bound.
+            ["gate-after-stall", minimum, lifetime] => {
+                let started = Instant::now();
+                while adapter.shared.watched_epoch().is_none() {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(5),
+                        "the watcher did not verify pf again after the continue"
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+                println!(
+                    "WATCHER verified pf again {} ms after the renewal was due",
+                    started.elapsed().as_millis()
+                );
+                grant(
+                    &mut adapter,
+                    minimum.parse().unwrap(),
+                    lifetime.parse().unwrap(),
+                );
+            }
             ["control", to] => {
                 let devices = adapter.shared.devices.lock().unwrap();
                 let udp = &devices.as_ref().unwrap().udp;
@@ -1611,7 +1633,7 @@ fn macos_wire_fixture() {
         "deadline-after-continue"
     };
     require_silence(capture, &mut a.control(), label, stopped.or(resumed));
-    a.command("gate 3 60000");
+    a.command("gate-after-stall 3 60000");
     delivery(&source, &destination, "renewed-after-continue");
 
     println!("ASSERT SIGKILL removes the owned utun and restart starts fenced, captured on lo0");
