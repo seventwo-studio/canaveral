@@ -55,7 +55,14 @@ const ALTQ: [&str; 2] = [
 /// What pfctl prints on its diagnostic stream when it enables, releases
 /// and flushes.
 const ENABLED: &str = "pf enabled";
-const RELEASED: [&str; 2] = ["pf disabled", "disable request successful"];
+/// What `pfctl -X` prints when it released the last enable reference.
+const RELEASED_LAST: &str = "pf disabled";
+/// What hosted macOS 15 `pfctl -X` prints around the count when other
+/// enable references remain, as in `recorded::RELEASE_SHARED`.
+const RELEASED_SHARED: (&str, &str) = (
+    "disable request successful. ",
+    " more pf enable reference(s) remaining, pf still enabled.",
+);
 pub(super) const CLEARED: &str = "rules cleared";
 /// What pfctl prints, with a zero exit, for an anchor that does not exist.
 pub(super) const NO_ANCHOR: &str = "pfctl: DIOCGETRULES: Invalid argument";
@@ -635,9 +642,26 @@ pub(super) fn parse_token(run: &Run) -> Result<u64, FilterRefusal> {
     token.ok_or_else(|| FilterRefusal::Unavailable("pfctl -E printed no reference token".into()))
 }
 
-/// `pfctl -X`: the reference was released.
+/// `pfctl -X`: the reference was released, as the last one or with a
+/// count of others remaining. Exactly one of those lines, beside the ALTQ
+/// notice, and nothing on standard output.
 pub(super) fn parse_release(run: &Run) -> Result<(), FilterRefusal> {
-    quiet("-X", run, &RELEASED)?;
+    if !run.success {
+        return Err(failed("-X", run));
+    }
+    let released = |line: &str| {
+        line == RELEASED_LAST
+            || line
+                .strip_prefix(RELEASED_SHARED.0)
+                .and_then(|rest| rest.strip_suffix(RELEASED_SHARED.1))
+                .is_some_and(numeric)
+    };
+    let mut lines = notices(run);
+    match (lines.next(), lines.next()) {
+        (Some(line), None) if released(line) => {}
+        (None, _) => return Err(unrecognised("-X", "")),
+        (Some(line), None) | (_, Some(line)) => return Err(unrecognised("-X", line)),
+    }
     match run.stdout.lines().find(|line| !line.is_empty()) {
         Some(line) => Err(unrecognised("-X", line)),
         None => Ok(()),
@@ -1359,6 +1383,8 @@ pub(super) mod tests {
         /// `pfctl -X <token>` releasing the last reference.
         pub const RELEASE: &str =
             "No ALTQ support in kernel\nALTQ related functions disabled\npf disabled\n";
+        /// `pfctl -X <token>` releasing one of several references.
+        pub const RELEASE_SHARED: &str = "No ALTQ support in kernel\nALTQ related functions disabled\ndisable request successful. 2 more pf enable reference(s) remaining, pf still enabled.\n";
         /// `pfctl -a <anchor> -f -`: the diagnostic stream of every load.
         pub const LOAD: &str = "pfctl: Use of -f option, could result in flushing of rules\npresent in the main ruleset added by the system at startup.\nSee /etc/pf.conf for further details.\n\nNo ALTQ support in kernel\nALTQ related functions disabled\n";
         /// The block anchor read back after loading IPv4 and IPv6 prefixes.
@@ -1652,7 +1678,13 @@ pub(super) mod tests {
                     let token: u64 = token.parse().unwrap();
                     pf.tokens.retain(|&held| held != token);
                     pf.enabled = !pf.tokens.is_empty();
-                    ok(String::new(), "pf disabled\n")
+                    let released = match pf.tokens.len() {
+                        0 => "pf disabled\n".to_owned(),
+                        left => format!(
+                            "disable request successful. {left} more pf enable reference(s) remaining, pf still enabled.\n"
+                        ),
+                    };
+                    ok(String::new(), &released)
                 }
                 other => panic!("unexpected pfctl call {other:?}"),
             }
@@ -1746,10 +1778,19 @@ pub(super) mod tests {
         assert!(parse_token(&Run::default()).is_err());
 
         assert_eq!(parse_release(&run("", "pf disabled\n")), Ok(()));
-        assert_eq!(
-            parse_release(&run("", "disable request successful\n")),
-            Ok(())
-        );
+        assert_eq!(parse_release(&run("", recorded::RELEASE)), Ok(()));
+        assert_eq!(parse_release(&run("", recorded::RELEASE_SHARED)), Ok(()));
+        for bad in [
+            "",
+            "disable request successful\n",
+            "disable request successful.  more pf enable reference(s) remaining, pf still enabled.\n",
+            "disable request successful. one more pf enable reference(s) remaining, pf still enabled.\n",
+            "disable request successful. 1 more pf enable reference(s) remaining, pf still enabled\n",
+            "pf disabled\npf disabled\n",
+            "pf disabled\nsomething else\n",
+        ] {
+            assert!(parse_release(&run("", bad)).is_err(), "{bad:?}");
+        }
         assert!(parse_release(&run("", "pfctl: DIOCSTOPREF: Invalid argument\n")).is_err());
         assert!(parse_release(&run("anything\n", "")).is_err());
 
