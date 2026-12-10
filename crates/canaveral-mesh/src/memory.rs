@@ -55,6 +55,8 @@ struct State {
     stats: BTreeMap<PublicKey, PeerStats>,
     fault: Option<Fault>,
     last_relay: Option<RelayedPacket>,
+    /// Datagrams waiting at bound relay listeners: listener, source, bytes.
+    relay_inbox: std::collections::VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
     bad_readback: bool,
 }
 
@@ -157,6 +159,17 @@ impl<C: ContinuousClock + Clone> MemoryHandle<C> {
                 Some(queued.admitted_under),
             )
             && self.release_overlay(queued.packet)
+    }
+
+    /// A datagram arrives at a relay listener. Nothing listens on an
+    /// unbound address, so the datagram is lost there.
+    pub fn deliver_relay(&self, listener: SocketAddr, source: SocketAddr, payload: &[u8]) {
+        let mut state = self.state.borrow_mut();
+        if state.listeners.contains(&listener) {
+            state
+                .relay_inbox
+                .push_back((listener, source, payload.to_vec()));
+        }
     }
 
     pub fn take_relay(&self) -> Option<RelayedPacket> {
@@ -304,12 +317,28 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
         listener: SocketAddr,
         buffer: &mut [u8],
     ) -> io::Result<Option<(usize, SocketAddr)>> {
-        if buffer.len() <= crate::MAX_DATAGRAM_BYTES
-            || !self.handle.state.borrow().listeners.contains(&listener)
-        {
+        let mut state = self.handle.state.borrow_mut();
+        if buffer.len() <= crate::MAX_DATAGRAM_BYTES || !state.listeners.contains(&listener) {
             return Err(io::Error::other("invalid simulated relay receive"));
         }
-        Ok(None)
+        let Some(position) = state
+            .relay_inbox
+            .iter()
+            .position(|(to, _, _)| *to == listener)
+        else {
+            return Ok(None);
+        };
+        let (_, source, payload) = state.relay_inbox.remove(position).unwrap();
+        // Empty and oversized datagrams are read and dropped, as from a socket.
+        if !(1..=crate::MAX_DATAGRAM_BYTES).contains(&payload.len()) {
+            return Ok(None);
+        }
+        buffer[..payload.len()].copy_from_slice(&payload);
+        Ok(Some((payload.len(), source)))
+    }
+
+    fn admission(&self) -> u64 {
+        self.handle.state.borrow().generation
     }
 
     fn uninstall(&mut self) -> io::Result<()> {
@@ -318,6 +347,7 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
         state.native = None;
         state.paths.clear();
         state.listeners.clear();
+        state.relay_inbox.clear();
         state.stats.clear();
         state.last_relay = None;
         Ok(())
