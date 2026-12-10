@@ -191,11 +191,28 @@ recovery. The supervisor rejects every non-ordinary authority envelope.
    refusal even for a request already in flight. Only the later
    membership and admission packages may establish a new epoch with
    authenticated admission and matching placement.
+6. **Freshness at signing (required by the architecture).** A leader
+   that has lost its majority signs no renewal. Immediately before
+   signing, require round-trip acknowledgements from a majority of the
+   pinned configuration, counting the leader, for a round the leader
+   started after the renewal's heartbeat arrived and within the
+   freshness bound of signing, measured on the leader's local elapsed
+   clock. Acknowledgements for the round that stored the renewal count
+   only while they are that fresh; contact recorded before a later loss
+   of contact never counts. The concrete bound belongs to the timing
+   decision D30. Without fresh contact, keep the applied entry and its
+   cut-off, send no reply, and let the host retry with a new heartbeat.
+   This condition is necessary, not sufficient: item 3 still applies,
+   and a quorum-contact time alone confers no signing authority. The
+   wire model guards its grant this way (`FreshMajority`) but checks it
+   only on the `StaleGrant` schedule. `OrdinaryRenewal` does not model
+   it, so the tests below carry this obligation for package (c).
 
 ### Required implementation tests
 
 | Scenario | Required observation |
 | --- | --- |
+| Stale contact at signing | Commit a renewal with a majority, then cut the leader off in both directions before it signs, separately for each direction and with a delayed acknowledgement that arrives after the freshness bound. No signature is sent and the host stops at its existing deadline. Restore contact and show that a new heartbeat is signed. Remove the freshness check and the test fails. |
 | Deposed leader | A host reaching only the old leader sends a heartbeat after the election and gets no signature for it. It stops at the deadline from the last valid send stamp. |
 | Delayed, duplicated, and reordered grants | The deadline is the maximum of valid send stamps plus `D`. Reject a reply that reaches the host at or after its own stamp plus `D`. A deadline based on receipt time fails the test. |
 | Controller crashes between commit and reply | The new leader grants in its own term for the retried ID and original send stamp. It never signs the old entry again. |

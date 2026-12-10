@@ -307,15 +307,18 @@ cases, each of which a review raised:
 finite bounds. D30 and D31 remain the timing and cut-off decisions.
 
 - **Only a leader with a current majority renews.** A control node that
-  loses its majority stops renewing leases. Checked so far: a grant needs
-  a renewal entry that the leader appended in its own term after it
-  received the heartbeat, that a majority stored, and that the leader
-  committed and applied. A node without a majority commits no new
-  renewal. **Pending:** no model action checks that the majority is still
-  reachable when the grant is sent. A leader that collected the
-  acknowledgements and then lost contact can still send that grant. Its
-  deadline still runs from the heartbeat's send time, and the checked
-  guarantee still holds on the schedule that reaches it.
+  loses its majority stops renewing leases: it signs a grant only with
+  contact to a majority confirmed after the renewal's heartbeat arrived.
+  Checked: a grant needs a renewal entry that the leader appended in its
+  own term after it received the heartbeat, that a majority stored, and
+  that the leader committed and applied. The model also guards the grant
+  on fresh majority contact; on a schedule where the leader loses contact
+  after the acknowledgements, it sends no grant, and removing the guard
+  sends one. **Not checked:** that guard beyond that schedule, or in the
+  ordinary-renewal model, which takes commit and apply as inputs. The
+  signing contract makes it an implementation requirement with tests.
+  The checked guarantee does not rest on it, since deadlines run from
+  the heartbeat's send time.
 - **Armed only where it matters.** Self-stop applies only to
   failover-protected workloads in an installation with at least one other
   node. A single machine never stops its workloads because its daemon restarted.

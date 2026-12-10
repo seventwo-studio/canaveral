@@ -95,6 +95,7 @@ RaftProjectionPairSix inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionIn
 RaftSmallFree inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
 RebootedMinority inv:Guarantee spec:Spec
 RecoveryCrash inv:Guarantee inv:SingleRecovery spec:Spec
+RecoveryCrashSafety inv:Guarantee spec:Spec
 RecoveryJointBase inv:Guarantee inv:Inv inv:SingleRecovery spec:Base
 RecoveryJointInduction inv:Guarantee inv:Inv inv:SingleRecovery spec:Induction
 RecoveryJointRun inv:Guarantee inv:Inv inv:SingleRecovery spec:Run
@@ -276,13 +277,15 @@ proofs() {
 
 regressions() {
     for name in RaftProjection GrantRace InheritedGrant RebootedMinority LeaderStorage FollowerStorage \
-        MinorityCommit DeposedHeartbeat DelayedGrant StaleGrant; do
+        MinorityCommit DeposedHeartbeat DelayedGrant; do
         check "$name" RaftLease none pass
     done
     check InheritedMinority RaftLease none NoInherited NoInherited
     check InheritedGrant RaftLease none NoReplaced NoReplaced
     check DeposedHeartbeat RaftLease none NoDeposedAttempt NoDeposedAttempt
-    check StaleGrant RaftLease none NoIsolatedGrant NoIsolatedGrant
+    check GrantRace RaftLease none NoRenewal NoRenewal
+    check StaleGrant RaftLease none pass NoIsolatedGrant
+    check StaleGrant RaftLease stale-sign NoIsolatedGrant NoIsolatedGrant
     check RaftSmallFree RaftLease none pass
     check HigherTermOnly RaftLease none NoTermRiseWithoutVote NoTermRiseWithoutVote
     check RaftProjectionPair RaftLease none NoSecondLeader NoSecondLeader
@@ -328,6 +331,7 @@ MUTATIONS
     check RecoveryCrash RecoveryEpoch none NoRecoveredSnapshot NoRecoveredSnapshot
     check DelayedSurrender RecoveryEpoch none NoRecoveredSnapshot NoRecoveredSnapshot
     check TwoSplit RecoveryEpoch none NoContinuedSplit NoContinuedSplit
+    check RecoveryCrashSafety RecoveryEpoch missing-reply Guarantee
     check RecoveryCrash RecoveryEpoch missing-reply SingleRecovery
     check FalseList RecoveryEpoch false-list Guarantee
     check ExceptionTwo RecoveryEpoch false-list NoDuplicatePhysical

@@ -1364,7 +1364,12 @@ coverage:
           - lease-model::full/GrantRace/none/pass
           - lease-model::full/InheritedGrant/none/pass
           - lease-model::full/DelayedGrant/none/pass
-          - lease-model::full/StaleGrant/none/pass
+  - capabilities:
+      - feature:lease-model-proof-signing-freshness
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/StaleGrant/none/pass/NoIsolatedGrant
   - capabilities:
       - feature:lease-model-proof-loss-storage-and-inheritance
     checks:
@@ -1516,6 +1521,7 @@ coverage:
           - lease-model::mutations/RecoveryProofSafety/forget-surrender/Guarantee
           - lease-model::mutations/RecoveryProofSafety/missing-reply/Guarantee
           - lease-model::mutations/RecoveryProofSafety/skip-recovery-wait/Guarantee
+          - lease-model::mutations/RecoveryCrashSafety/missing-reply/Guarantee
   - capabilities:
       - feature:lease-model-mutation-single-recovery
     checks:
@@ -1598,6 +1604,12 @@ coverage:
           - lease-model::mutations/MajoritySilence/promise-with-majority/NoMajorityPromise/NoMajorityPromise
           - lease-model::mutations/MajorityDrain/promise-with-majority/NoRefreshedStall/NoRefreshedStall
   - capabilities:
+      - feature:lease-model-mutation-signing-freshness
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/StaleGrant/stale-sign/NoIsolatedGrant/NoIsolatedGrant
+  - capabilities:
       - feature:lease-model-mutation-loss-storage-and-inheritance
     checks:
       - job: core/lease-protocol-model
@@ -1663,11 +1675,11 @@ coverage:
         tests:
           - lease-model::witnesses/InheritedGrant/none/NoReplaced/NoReplaced
   - capabilities:
-      - feature:lease-model-witness-unchecked-renewal-freshness
+      - feature:lease-model-witness-fresh-signed-renewal
     checks:
       - job: core/lease-protocol-model
         tests:
-          - lease-model::witnesses/StaleGrant/none/NoIsolatedGrant/NoIsolatedGrant
+          - lease-model::witnesses/GrantRace/none/NoRenewal/NoRenewal
   - capabilities:
       - feature:lease-model-witness-term-fencing
     checks:

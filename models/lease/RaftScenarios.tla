@@ -45,7 +45,8 @@ GrantRace ==
     T \o A("loss",1,0) \o Replicate(1,2) \o A("commit",1,0) \o A("apply",1,0)
 
 (* The leader's acknowledgements arrive, then it loses both directions to
-   the other voter before it commits, applies and sends the grant. *)
+   the other voter before it commits and applies. FreshMajority then
+   withholds the grant; stale-sign sends it. *)
 StaleGrant ==
     T \o A("heartbeat",1,0) \o A("request",1,0) \o A("grant-entry",1,0) \o
     Replicate(1,2) \o A("flip",1,2) \o A("flip",2,1) \o Ticks2 \o

@@ -188,6 +188,15 @@ CommitPrefix(c,i) ==
     /\ nodes' = [nodes EXCEPT ![c].commit = i]
     /\ UNCHANGED <<host,net,cut,now,owner,running,storedLoss>>
 
+(* Signing freshness: the leader signs an applied grant only while a
+   majority has acknowledged a round it sent at its current clock reading,
+   so after the heartbeat arrived and after any earlier loss of contact.
+   Without that contact the entry still applies and records its cutoff,
+   but no grant is sent; the host must retry with a new heartbeat. *)
+FreshMajority(c) ==
+    LET x == nodes[c] IN
+    Mutation = "stale-sign" \/ Quorum(x.recent[x.clock] \cup {c},JointIn(x.log))
+
 Apply(c) ==
     LET x == nodes[c] i == x.applied + 1 IN
     /\ Allow("apply",c,0) /\ x.up /\ i <= x.commit
@@ -200,7 +209,7 @@ Apply(c) ==
                ![c].grantCutoff = IF entry.kind = "grant" THEN x.clock ELSE @,
                ![c].assignment = IF entry.kind = "loss" THEN entry.target ELSE @]
           /\ owner' = IF entry.kind = "loss" THEN entry.target ELSE owner
-          /\ net' = CASE x.leader /\ entry.kind = "grant" -> net \cup {grant}
+          /\ net' = CASE x.leader /\ entry.kind = "grant" /\ FreshMajority(c) -> net \cup {grant}
                       [] entry.kind = "loss" -> net \cup {placement}
                       [] OTHER -> net
     /\ UNCHANGED <<host,cut,now,running,storedLoss>>
@@ -417,12 +426,16 @@ NoRefreshedStall ==
 NoDeposedAttempt ==
     ~(nodes[1].leader /\ nodes[1].term < nodes[2].term /\ Authorised # {} /\
       \E m \in net: m.kind = "append" /\ m.from = 1 /\ m.to = 3)
-(* Witness only: no wire action checks majority contact when a grant is
-   sent. A leader cut off from every other voter can still emit one. *)
+(* Scheduled check of FreshMajority: on StaleGrant the leader loses both
+   directions to the other voter before it applies, so it must not emit a
+   grant. Removing the guard (stale-sign) emits one. A cut made after
+   signing can still isolate a grant already in flight. *)
 NoIsolatedGrant ==
     ~\E m \in net:
         /\ m.kind = "grant"
         /\ \A v \in Voters \ {m.from}: <<m.from,v>> \in cut /\ <<v,m.from>> \in cut
+(* Witness: a grant signed with fresh contact still extends the host. *)
+NoRenewal == host[OldHost].validUntil <= Lease
 NoInherited ==
     ~\E c \in Voters: nodes[c].applied >= 2 /\ nodes[c].log[1].kind = "loss"
                                      /\ nodes[c].log[2].term > nodes[c].log[1].term

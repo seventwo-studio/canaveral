@@ -67,16 +67,26 @@ has stopped. `GrantRace` and `InheritedGrant` cover an applied grant
 cutoff and a grant inherited under a barrier. Removing the applied
 grant cutoff permits a loss while that grant remains physically live.
 
-Majority contact when a grant is sent is **not checked**. `CommitPrefix`
-counts the leader's recorded replication matches and `Apply` sends the
-grant without a new contact check; `OrdinaryRenewal` takes commit and
-apply as trusted inputs. `StaleGrant` witnesses a leader that collects
-its acknowledgement, loses both directions to the other voter, waits two
-ticks and still commits, applies and sends the grant
-(`NoIsolatedGrant`). `Guarantee` holds on that schedule; the grant's
-deadline still runs from the heartbeat's send time. The architecture's "only a leader with a
-current majority renews" is therefore checked only as "a majority stored
-the renewal entry in the leader's term"; freshness at signing is pending.
+Signing freshness is modelled as a guard on the wire action and checked
+on a schedule. `CommitPrefix` counts the leader's recorded replication
+matches, so commit alone says nothing about current contact. `Apply`
+sends a grant only under `FreshMajority`: a majority, counting the
+leader, has acknowledged a round the leader sent at its current clock
+reading, which is necessarily after the heartbeat arrived. Without that
+contact the entry still applies and records its cutoff, but no grant is
+sent and the host must retry. On `StaleGrant` the leader collects its
+acknowledgement, loses both directions to the other voter, waits two
+ticks and then commits and applies; `NoIsolatedGrant` holds. The
+`stale-sign` mutation removes the guard and the grant is sent.
+`GrantRace / NoRenewal` witnesses that a grant signed with fresh contact
+still extends the host's deadline. Limits: the guard is a scheduled
+check, not an unrestricted proof. The free configurations either have
+one voter, where the guard is vacuous, or stop before a two-voter grant.
+`OrdinaryRenewal` still takes commit and apply as trusted inputs, and a
+cut made after signing can still isolate a grant already in flight.
+`Guarantee` does not rest on the guard in the checked bounds: running
+`stale-sign` against `Guarantee` alone on `StaleGrant` passes, because
+the deadline still runs from the heartbeat's send time.
 
 D31 now scopes a pin to the subject of the loss. One replica can
 retain several `(index, subject)` pins across conflicting splices.
@@ -296,7 +306,9 @@ approvals, a durable surrender followed by crash and restart, and a
 successful recovery from the higher survivor snapshot on the
 noncompeting branch. A timed mutation allowing a missing reply boots
 competing groups and fails `SingleRecovery` directly in both
-`RecoveryCrash` and `RecoverySingle`. `ReturnVoter` raises the incarnation, rejects
+`RecoveryCrash` and `RecoverySingle`. `RecoveryCrashSafety` is the same
+schedule checking `Guarantee` alone, so the same mutation still reaches
+the later duplicate execution as a separate run. `ReturnVoter` raises the incarnation, rejects
 a command for the old epoch, requires cleanup, and records the
 new-group promotion. That promotion is not itself a model of
 Raft membership commit. `TwoSplit` shows a representative protected
@@ -334,7 +346,7 @@ joint cut violated `Guarantee` in the checked layers.
 | 1. Staggered acknowledgements and promises | The arbitrary kernel states include historical partial storage and concurrent reservations on other voters. `InheritedMinority` witnesses the pivot while an old loss is unresolved. |
 | 2. Clock skew and forced stop | Both `HostTiming` clock ratios include a physical stop tail. The fast clock and wake/latency mutations reach `Guarantee`. |
 | 3. Old, joint and removed voter lists | The kernel inducts over all three phases. Removing the seal, list tags, or one scoped majority reaches `Guarantee` in the unrestricted kernel. Raft membership refinement is pending. |
-| 4. Delayed or replayed renewal | `DelayedGrant` delivers an old grant after replacement. Using receipt time fails `Guarantee`. `InheritedGrant` covers the original send stamp under inheritance. `StaleGrant` shows a grant sent after its leader lost majority contact; freshness at signing is not checked. Cross-incarnation renewal and message replay in the executable Raft layer remain pending. |
+| 4. Delayed or replayed renewal | `DelayedGrant` delivers an old grant after replacement. Using receipt time fails `Guarantee`. `InheritedGrant` covers the original send stamp under inheritance. `StaleGrant` checks that a leader that lost majority contact before signing sends no grant; `stale-sign` sends one. That freshness check is scheduled, not unrestricted. Cross-incarnation renewal and message replay in the executable Raft layer remain pending. |
 | 5. Deposed leader still receives heartbeats | `DeposedHeartbeat` elects a successor through a third voter. The former leader opens a renewal using a heartbeat it still receives. Accepting its stale-term append fails `Guarantee`. |
 | 6. Maintenance request, installation and stop | Pending. The clock proof starts with an ordinary grant. |
 | 7. Expiry, missed revocation and readmission | `ReturnVoter` witnesses clean admission in a new recovery epoch. Ordinary renewal after expiry with a missed revocation remains pending. |
@@ -518,7 +530,7 @@ distinct TLC states unless the entry is marked native or contract-only.
 | --- | --- | --- | --- |
 | (a) Ordinary-grant supervisor | **Cleared to build.** Verify authority for an existing placement and enforce send-time deadlines, physical start and resume gating, and the restart fence. | `HostTiming` checks deadline, pause and stop within its physical bounds. Supervisor rows 1–8 and the [required supervisor tests](refinement.md#supervisor-contract-for-the-independent-work) govern enablement. P2, P3 and P10b still require native clock, wake and physical stop evidence for the applicable paths. | **Open.** Promise and maintenance authority, mesh and returning-node readmission are gated by (e), P10a, (g) and (h). |
 | (b) Restricted store gate | **Cleared to build.** Opt into durable admission for the pinned epoch and refuse loss, promises, membership activation and recovery. | Store inspection at `3907d144` verifies assigned-index preflight for local command batches and durable stale-vote denial. `AdapterAdmission` checks enabledness and reply fencing at 60 distinct states. Test the initial gate against actual command batches, deterministic re-evaluation, persistence failure, restart and the P4 stale-term path before integration. See the [store contract](refinement.md#store-adapter-contract). | **Open.** Membership-at-index and seals, atomic application/pin retirement, retryable loss admission with independent probes, native durable fast paths, and cross-epoch admission gate (d), (e), (f) and (h). |
-| (c) Ordinary heartbeat renewal | **Cleared to build.** Renew only already-authorised execution in one epoch and exact pinned configuration. Refuse every change and every other form of authority. | `OrdinaryRenewal` exhausts 34,680 states and reaches delayed and reordered grants, inherited and retried requests, joint and learner changes in flight, and restart. It takes commit and apply as inputs and does not check majority contact at signing; `StaleGrant` witnesses a grant sent after that contact is lost. `DeposedHeartbeat` covers the old leader in a schedule. The [renewal contract's tests](refinement.md#required-implementation-tests) still govern enablement, including P4, the restart part of P10b, and conservative per-replica cut-off recovery. | **Open.** Renewal with a changing roster, across epochs or after readmission needs the unrestricted grant cut-off, repeated-clock composition, authenticated roster and cross-incarnation replay proofs. Those also gate (d), (f) and (h). |
+| (c) Ordinary heartbeat renewal | **Cleared to build.** Renew only already-authorised execution in one epoch and exact pinned configuration. Refuse every change and every other form of authority. | `OrdinaryRenewal` exhausts 34,680 states and reaches delayed and reordered grants, inherited and retried requests, joint and learner changes in flight, and restart. It takes commit and apply as inputs and does not model majority contact at signing. The wire layer checks that guard only on the `StaleGrant` schedule, so the [signing freshness rule](refinement.md#commit-and-signing) is an implementation obligation with its own tests. `DeposedHeartbeat` covers the old leader in a schedule. The [renewal contract's tests](refinement.md#required-implementation-tests) still govern enablement, including P4, the restart part of P10b, and conservative per-replica cut-off recovery. | **Open.** Renewal with a changing roster, across epochs or after readmission needs the unrestricted grant cut-off, repeated-clock composition, authenticated roster and cross-incarnation replay proofs. Those also gate (d), (f) and (h). |
 
 | Criterion | Module / configuration and bounds | Result and measured evidence | Broader work still gated |
 | --- | --- | --- | --- |
@@ -547,7 +559,7 @@ distinct TLC states unless the entry is marked native or contract-only.
 | Ledger: maintenance grant and install acknowledgement | — | **Open.** No maintenance envelope or pending installation state. | maintenance grants and failover (g) |
 | Ledger: timed stable and joint recovery plus cross-group transfer | RecoveryProof / RecoveryJointInduction and RecoveryWeakCut; old/new lists, two genuine fences, four ticks | **Open.** Induction 170,736 distinct / 08s now uses actual possible signers and last renewal. The cut mutant fails 38,759 distinct / 00s. Wire roster discovery and new-group voting remain open. | recovery, membership, return |
 | Ledger: highest committed recovery snapshot payload | RecoveryEpoch / RecoveryCrash; four voters, one higher reply | Witness 52 distinct / 00s. Native proof of highest committed payload versus longer uncommitted suffix open. | recovery |
-| Ledger: majority contact when a grant is sent | RaftLease / StaleGrant; two voters, eight ticks | **Open.** Witness 15 distinct / 00s reaches a grant from a leader cut off from every other voter. No action or invariant checks majority freshness at signing. | unrestricted renewal and failover (d, g) |
+| Ledger: majority contact when a grant is sent | RaftLease / StaleGrant and GrantRace; two voters, eight ticks | **Open beyond the schedule.** `FreshMajority` guards the grant; `StaleGrant` passes `NoIsolatedGrant` at 15 distinct / 00s, `stale-sign` violates it, and `GrantRace / NoRenewal` shows a fresh grant still renews. No unrestricted two-voter grant check, no composition with `OrdinaryRenewal`, no native evidence. | unrestricted renewal and failover (d, g) |
 | Ledger: network availability, pinned target and fresh contact | RaftLease / MajorityDrain; AdapterAdmission / AdapterAdmission | **Open.** Scripted drain 279 distinct / 00s and local enabledness 60 distinct / 00s leave unrestricted contact, gate retry, and fair delivery unproved. | loss-sensitive store and promises (d, e) |
 | Ledger: retryable pre-consumption admission, repeat-vote and covered snapshots | AdapterAdmission / AdapterAdmission; two hosts, symmetric retry inputs | Adapter abstraction 60 distinct / 00s. Stock OpenRaft integration and durable fast-path evidence open. | loss-sensitive store and recovery (d, h) |
 | Ledger: durable write, pin, snapshot and clock persistence | PinProof / PinInduction; two positions, three terms, two hosts | Local induction 16,406 distinct / 02s. Native crash/store transactions, compaction, snapshot coverage, and time-origin persistence open. | loss-sensitive writes and renewal cut-offs (d) |
@@ -572,7 +584,7 @@ distinct TLC states unless the entry is marked native or contract-only.
 Iteration 8 baseline on a local arm64 Mac with pinned TLC, Java 21,
 two workers and a 1 GiB heap. The hosted inventory also includes the
 six-step pair check and the focused cases documented above.
-Wall times were `full` 63 checks in 278 s, `mutations` 91 checks in 71 s, `witnesses` 32 checks in 25 s. Full contains passing
+Wall times were `full` 63 checks in 311 s, `mutations` 93 checks in 74 s, `witnesses` 32 checks in 25 s. Full contains passing
 configurations only. Negative counts are the explored prefix of the
 mutation or witness search. TLC rounds elapsed time to seconds.
 The shorter timing variants are diagnostics and passed as noted above.
@@ -581,7 +593,8 @@ For an individual row use `check.sh one CONFIG MODULE MUTATION EXPECTED`.
 For a `No*` witness repeat the target after EXPECTED. Positive timing
 rows add `TimingPermit`, `TargetPin/global-pin` adds
 `NoUnrelatedCarry`, and the positive majority checks add
-`NoMajorityPromise` or `NoRefreshedStall`. The standing runner includes
+`NoMajorityPromise` or `NoRefreshedStall`, and the positive `StaleGrant`
+check adds `NoIsolatedGrant`. The standing runner includes
 those invariants. Set `LEASE_TRACE=1` to print the complete trace.
 
 | Configuration | Module | Mutation | Expected | Generated | Distinct | TLC time | Trace states |
@@ -639,7 +652,7 @@ those invariants. Set `LEASE_TRACE=1` to print the complete trace.
 | `MinorityCommit` | `RaftLease` | `none` | `pass` | 36 | 13 | 00s | — |
 | `DeposedHeartbeat` | `RaftLease` | `none` | `pass` | 140 | 52 | 00s | — |
 | `DelayedGrant` | `RaftLease` | `none` | `pass` | 69 | 34 | 00s | — |
-| `StaleGrant` | `RaftLease` | `none` | `pass` | 33 | 16 | 00s | — |
+| `StaleGrant` | `RaftLease` | `none` | `pass` | 31 | 15 | 00s | — |
 | `RaftSmallFree` | `RaftLease` | `none` | `pass` | 22,453 | 6,264 | 01s | — |
 | `OverwrittenMinority` | `RaftLease` | `none` | `pass` | 53 | 26 | 00s | — |
 | `JointAbort` | `RaftLease` | `none` | `pass` | 62 | 35 | 00s | — |
@@ -742,7 +755,9 @@ those invariants. Set `LEASE_TRACE=1` to print the complete trace.
 | `GrantRaceSafety` | `RaftLease` | `ignore-grant-cutoff` | `Guarantee` | 238 | 78 | 00s | 18 |
 | `DeposedHeartbeat` | `RaftLease` | `stale-append` | `Guarantee` | 236 | 81 | 00s | 25 |
 | `DelayedGrant` | `RaftLease` | `receipt-clock` | `Guarantee` | 67 | 34 | 00s | 21 |
-| `RecoveryCrash` | `RecoveryEpoch` | `missing-reply` | `SingleRecovery` | 237 | 73 | 00s | 15 |
+| `StaleGrant` | `RaftLease` | `stale-sign` | `NoIsolatedGrant` | 30 | 15 | 00s | 14 |
+| `RecoveryCrashSafety` | `RecoveryEpoch` | `missing-reply` | `Guarantee` | 281 | 86 | 00s | 17 |
+| `RecoveryCrash` | `RecoveryEpoch` | `missing-reply` | `SingleRecovery` | 265 | 80 | 00s | 15 |
 | `FalseList` | `RecoveryEpoch` | `false-list` | `Guarantee` | 24 | 9 | 00s | 9 |
 | `ExceptionTwo` | `RecoveryEpoch` | `false-list` | `NoDuplicatePhysical` | 26 | 10 | 00s | 10 |
 | `JointRecovery` | `RecoveryEpoch` | `joint-recovery` | `Guarantee` | 68 | 21 | 00s | 11 |
@@ -753,8 +768,8 @@ those invariants. Set `LEASE_TRACE=1` to print the complete trace.
 | `PromiseTimingRun` | `PromiseTiming` | `none` | `NoRelease` | 90,200 | 32,688 | 00s | 8 |
 | `InheritedMinority` | `RaftLease` | `none` | `NoInherited` | 106 | 47 | 00s | 25 |
 | `InheritedGrant` | `RaftLease` | `none` | `NoReplaced` | 82 | 43 | 00s | 28 |
+| `GrantRace` | `RaftLease` | `none` | `NoRenewal` | 22 | 12 | 00s | 11 |
 | `DeposedHeartbeat` | `RaftLease` | `none` | `NoDeposedAttempt` | 58 | 30 | 00s | 20 |
-| `StaleGrant` | `RaftLease` | `none` | `NoIsolatedGrant` | 30 | 15 | 00s | 14 |
 | `JointAbort` | `RaftLease` | `none` | `NoJointAbort` | 61 | 35 | 00s | 19 |
 | `RetryLaterIndex` | `RaftLease` | `none` | `NoRetryAfterAbort` | 240 | 128 | 02s | 57 |
 | `UnsealedFinal` | `RaftLease` | `none` | `NoUnsealedFinalAttempt` | 74 | 46 | 01s | 41 |
