@@ -1479,7 +1479,11 @@ mod tests {
             assert!(Instant::now() < limit, "the killed child still runs");
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(matches!(child.try_wait(), Ok(Some(_))));
+        // macOS can report that the process is gone before waitpid can reap it.
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < limit, "the killed child was not reapable");
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(!probe.running(&identity).unwrap());
     }
 
