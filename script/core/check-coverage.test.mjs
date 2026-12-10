@@ -4,7 +4,7 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory, selectRustTests, swiftTestNames } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory, selectRustTests, swiftTestNames } from './check-coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
   const inventory = [
@@ -111,20 +111,22 @@ test('test command removed from the workflow fails', () => {
 });
 
 const leaseChecks = [
-  'lease-model::full/PinInduction/none/pass',
+  'lease-model::proofs/PinInduction/none/pass',
+  'lease-model::projection/RaftProjectionPairSix/none/pass',
   'lease-model::mutations/PinInduction/volatile-pin/Retention',
   'lease-model::witnesses/TargetPin/none/NoUnrelatedCarry/NoUnrelatedCarry',
 ];
 
 function leaseFixture() {
   const data = fixture();
-  const target = 'core/lease-protocol-model';
-  const commands = ['full', 'mutations', 'witnesses'].map(mode => `models/lease/check.sh ${mode}`);
-  data.inventories[target] = { commands, tests: parseLeaseInventory(leaseChecks.join('\n')) };
-  data.core.jobs['lease-protocol-model'] = { steps: commands.map(run => ({ run })) };
+  const suites = leaseInventories(leaseChecks.join('\n'));
+  Object.assign(data.inventories, suites);
+  for (const [job, suite] of Object.entries(suites)) {
+    data.core.jobs[job.slice(5)] = { steps: suite.commands.map(run => ({ run })) };
+  }
   data.map.coverage.push({
     capabilities: ['feature:lease-fixture'],
-    checks: [{ job: target, tests: leaseChecks }],
+    checks: Object.entries(suites).map(([job, suite]) => ({ job, tests: [...suite.tests] })),
   });
   return data;
 }
@@ -169,15 +171,30 @@ test('lease inventory rejects a configuration that drops a pinned property', () 
 
 test('removing a mapped lease mutation fails coverage', () => {
   const data = leaseFixture();
-  data.inventories['core/lease-protocol-model'].tests.delete(leaseChecks[1]);
+  data.inventories['core/lease-mutations'].tests.delete(leaseChecks[2]);
   assert.throws(() => checkRegistry(data), /Unknown or ignored test .*volatile-pin/);
 });
 
 test('a hosted lease check without a capability mapping fails coverage', () => {
   const data = leaseFixture();
   assert.doesNotThrow(() => checkRegistry(data));
-  data.map.coverage.at(-1).checks[0].tests = leaseChecks.slice(0, 2);
+  data.map.coverage.at(-1).checks.pop();
   assert.throws(() => checkRegistry(data), /Missing coverage mapping .*NoUnrelatedCarry/);
+});
+
+test('a selected lease job checks only its own suite mappings', () => {
+  const data = leaseFixture();
+  const selectedJob = 'core/lease-proofs';
+  // The --job run keeps only the selected job's checks, as main() does.
+  data.sources = {};
+  data.map.coverage = data.map.coverage.flatMap(group => {
+    const checks = group.checks.filter(check => check.job === selectedJob);
+    return checks.length ? [{ ...group, checks }] : [];
+  });
+  assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob }));
+  data.map.coverage.at(-1).checks[0].tests = [];
+  assert.throws(() => checkRegistry({ ...data, selectedJob }), /Missing coverage mapping .*proofs\/PinInduction/);
+  assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation', map: fixture().map }));
 });
 
 test('an uncovered capability requires a reason and cannot also be covered', () => {
