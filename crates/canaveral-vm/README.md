@@ -266,11 +266,18 @@ stands, but `start` waits up to a second and then refuses with
 for the instance or the recorded helper identity is still live.
 
 Another daemon process holds no child handle for that helper, so the
-decision rests on the kernel's process information, and it fails closed.
-The recorded helper is gone only when its rendezvous is from an earlier
-host boot, or the kernel reports no process at its PID (`ESRCH`, which
-Darwin also returns for a zombie), or a zombie, or a different process at
-the PID. A different process is identified by its kernel unique ID
+decision rests on recorded evidence and the kernel's process information,
+and it fails closed. Admission first applies the earlier-boot rule that
+observation uses: when `attach.json` is readable and valid and records a
+boot session other than the current one, which must also be readable, the
+previous helper is gone, whatever `helper-process.json` holds. Every
+launch rewrites `attach.json` before it spawns a helper, so no helper for
+the instance has been spawned in this boot. When the rendezvous or the
+current boot session cannot be read, or the rendezvous is from the current
+boot, the identity record decides. Without one, no helper was recorded and
+the launch proceeds. Otherwise the recorded helper is gone only when the
+kernel reports no process at its PID (`ESRCH`, which Darwin also returns
+for a zombie), or a zombie, or a different process at the PID. A different process is identified by its kernel unique ID
 (`p_uniqueid` from `PROC_PIDUNIQIDENTIFIERINFO`), which is never reused
 within a boot and which the kernel reports for any user's process. An
 identity record from an earlier driver build has only the start time,
@@ -285,7 +292,10 @@ uncertainty instead of exit.
 Helper exit alone cannot
 establish stopped vCPUs or a released disk writer because the framework's
 service runs outside the helper. A generation-matched framework stop or a
-recorded prior host boot establishes stopped state. Native qualification
+recorded prior host boot establishes stopped state. Observation also checks
+the earlier-boot rule first: a readable, valid `attach.json` for the run's
+generation from an earlier boot establishes the stop even when the stop
+proof or `helper-process.json` cannot be read. Native qualification
 must establish service lifetime and stop latency before failover or storage
 reuse.
 
@@ -327,28 +337,49 @@ cannot settle the run, because helper exit is not containment.
 
 `AppleDriver::upgrade_preflight` finds these runs. Call it after upgrading
 and again after any helper launched by an earlier build has exited. It
-changes nothing and returns an `UpgradeFinding` with the state
-`UpgradeState::LegacyStopProofOnly` for every owned instance whose current
-run has no stop evidence this build accepts and whose generation the
-legacy proof names. A stop already confirmed in `run.json`, a never-launched
-record and an earlier-boot rendezvous still count, so those runs are not
-reported.
+changes nothing and scans every instance directory under the driver root.
+Each `UpgradeFinding` carries the instance ID, the run when `run.json` is
+readable, and one of these states:
 
-To recover a reported run, reboot the host. After the reboot the
-earlier-boot rule applies: observation reports the run stopped, and stop,
-exit acknowledgement, a new launch and `destroy` proceed. Until then keep
-these readable and unchanged in the instance directory:
+- `UpgradeState::LegacyStopProofOnly`: the owned instance's current run
+  has no stop evidence this build accepts, and the legacy proof names its
+  generation. A stop already confirmed in `run.json`, a never-launched
+  record and an earlier-boot rendezvous still count, so those runs are not
+  reported.
+- `UpgradeState::UnreadableEvidence`: evidence the preflight needs cannot
+  be read or parsed. It names the `EvidenceFile` (`owner.json`,
+  `instance.lock`, `run.json`, `attach.json`, `helper-process.json`, the
+  per-generation or legacy stop proof, or the current boot session) and the
+  `EvidenceFault` (unreadable, malformed, or not private). The driver
+  cannot tell whether such a run stopped and never treats it as stopped. An
+  unreadable `owner.json` is reported by the directory's instance ID with
+  no run.
+
+One instance's unreadable evidence does not end the scan. Only failing to
+read the driver root or to take its namespace lock fails the call.
+
+To recover a run reported as `LegacyStopProofOnly`, reboot the host. After
+the reboot the earlier-boot rule applies to observation and relaunch
+admission alike: observation reports the run stopped, and stop, exit
+acknowledgement, a new launch and `destroy` proceed. Until then keep these
+readable and unchanged in the instance directory:
 
 - `owner.json`, the owner record for the instance handle;
 - `run.json`, naming the run's generation;
-- `attach.json`, a regular file owned by the service user with no group or
-  other permissions, in the owner-only instance directory, holding that
-  generation and the boot session it was launched in.
+- `attach.json`, a regular file, not a symbolic link, owned by the service
+  user with no group or other permissions, in the owner-only instance
+  directory, holding that generation and the boot session it was launched
+  in.
 
 The driver must also be able to read the current boot session
-(`kern.bootsessionuuid`). Without a readable matching `attach.json` the run
-stays uncertain after the reboot too. `helper-process.json` and the legacy
-proof are not needed for recovery; a later launch removes the legacy proof.
+(`kern.bootsessionuuid`). If either cannot be read, the run stays uncertain
+after the reboot too, and relaunch admission falls back to
+`helper-process.json`.
+Once the rule holds, recovery does not read `helper-process.json`, the
+per-generation stop proof or the legacy proof, so they may be missing or
+unreadable. A new launch rewrites `helper-process.json` and removes the
+legacy proof. For a run reported as `UnreadableEvidence`, restore the named
+file first and run the preflight again.
 
 ## Supervised instance ownership
 

@@ -3753,6 +3753,20 @@ coverage:
     checks:
       - job: core/apple-helper
         tests: [apple_native::native_legacy_stop_proof_is_reported_until_a_reboot]
+  - capabilities:
+      - feature:vm-apple-upgrade-preflight-reports-unreadable-evidence
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_upgrade_preflight_reports_every_instance
+          - apple_native::native_unreadable_boot_id_refuses_recovery
+  - capabilities:
+      - feature:vm-apple-earlier-boot-recovery-admits-relaunch
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_reboot_recovery_admission_matches_observation
+          - apple_native::native_unreadable_boot_id_refuses_recovery
 
 unhosted:
   - capability: vm-native-kvm-boot

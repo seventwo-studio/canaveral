@@ -7,6 +7,9 @@ fn main() {
             println!("native_unverifiable_previous_helper_refuses_relaunch: test");
             println!("native_stale_helper_cannot_replace_a_later_generations_proof: test");
             println!("native_legacy_stop_proof_is_reported_until_a_reboot: test");
+            println!("native_upgrade_preflight_reports_every_instance: test");
+            println!("native_reboot_recovery_admission_matches_observation: test");
+            println!("native_unreadable_boot_id_refuses_recovery: test");
             println!("native_recovery_and_descriptor_cleanup: test");
             println!("native_control_state_transitions: test");
             println!("native_broken_stdio_recovers_over_fifos: test");
@@ -24,6 +27,9 @@ fn main() {
             native::stale_proof();
             native::unverifiable_helper();
             native::legacy_stop_proof();
+            native::upgrade_preflight_scan();
+            native::reboot_recovery_table();
+            native::unreadable_boot_id();
             native::launch_failure();
             native::reaped_unrequested_helper();
             native::protected_legacy_helper();
@@ -794,18 +800,20 @@ mod native {
 
         let driver = driver_on(before);
         let mut findings = driver.upgrade_preflight().unwrap();
-        findings.sort_by_key(|finding| finding.run.instance.id);
+        findings.sort_by_key(|finding| finding.instance);
         let mut expected = vec![
             UpgradeFinding {
-                run: stranded.clone(),
+                instance: stranded.instance.id,
+                run: Some(stranded.clone()),
                 state: UpgradeState::LegacyStopProofOnly,
             },
             UpgradeFinding {
-                run: unreadable.clone(),
+                instance: unreadable.instance.id,
+                run: Some(unreadable.clone()),
                 state: UpgradeState::LegacyStopProofOnly,
             },
         ];
-        expected.sort_by_key(|finding| finding.run.instance.id);
+        expected.sort_by_key(|finding| finding.instance);
         assert_eq!(findings, expected);
         assert_eq!(
             driver.observe(&confirmed.instance).unwrap(),
@@ -835,7 +843,8 @@ mod native {
         assert_eq!(
             driver.upgrade_preflight().unwrap(),
             vec![UpgradeFinding {
-                run: unreadable.clone(),
+                instance: unreadable.instance.id,
+                run: Some(unreadable.clone()),
                 state: UpgradeState::LegacyStopProofOnly,
             }]
         );
@@ -852,6 +861,386 @@ mod native {
             assert!(!root.path().join(run.instance.id.to_string()).exists());
         }
         assert!(driver.upgrade_preflight().unwrap().len() == 1);
+    }
+
+    /// Write a file as an owner-only regular file, as the driver does.
+    fn write_private(path: &Path, contents: impl AsRef<[u8]>) {
+        fs::write(path, contents).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// The records a daemon leaves for a run it has not seen stop: the
+    /// owner record, an unconfirmed run record and, unless `boot` is
+    /// `None`, a rendezvous written in that host boot.
+    fn seed_unconfirmed(root: &Path, installation: Uuid, boot: Option<Uuid>) -> (RunRef, PathBuf) {
+        let run = RunRef {
+            instance: InstanceHandle::issue(installation, Uuid::new_v4()),
+            generation: Uuid::new_v4(),
+        };
+        let directory = root.join(run.instance.id.to_string());
+        private_dir(&directory);
+        seed(&directory, &run, &golden_spec());
+        if let Some(boot) = boot {
+            write_private(
+                &directory.join("attach.json"),
+                json!({
+                    "generation": run.generation,
+                    "boot": boot,
+                    "ticket": Uuid::new_v4(),
+                    "fifos": [],
+                })
+                .to_string(),
+            );
+        }
+        (run, directory)
+    }
+
+    /// This test process's identity in the form the driver records for a
+    /// helper: a live process the kernel can describe.
+    fn own_identity() -> Value {
+        let pid = std::process::id();
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap();
+        // SAFETY: proc_pidinfo writes at most size bytes into our storage.
+        let count = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        assert_eq!(count, size);
+        // SAFETY: a full record was delivered above.
+        let info = unsafe { info.assume_init() };
+        // `struct proc_uniqidentifierinfo`: a 16-byte executable UUID, then
+        // the unique ID, in 56 bytes. 17 is `PROC_PIDUNIQIDENTIFIERINFO`.
+        let mut unique = [0u64; 7];
+        // SAFETY: proc_pidinfo writes at most 56 bytes into our 56 bytes.
+        let count =
+            unsafe { libc::proc_pidinfo(pid as i32, 17, 0, unique.as_mut_ptr().cast(), 56) };
+        assert_eq!(count, 56);
+        json!({
+            "pid": pid,
+            "start_seconds": info.pbi_start_tvsec,
+            "start_micros": info.pbi_start_tvusec,
+            "unique_id": unique[2],
+        })
+    }
+
+    /// The preflight scans every instance. Evidence it cannot read or parse
+    /// is reported for that instance alone, naming the file and the fault,
+    /// and is never taken for a stop. Legacy proof does not hide such a
+    /// fault. A stop confirmed in the run record needs no other evidence.
+    /// Only failing to list the instances fails the call.
+    pub fn upgrade_preflight_scan() {
+        use canaveral_vm::apple::{
+            EvidenceFault, EvidenceFile, UnreadableEvidence, UpgradeFinding, UpgradeState,
+        };
+        let root = private_root();
+        let installation = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        let backend = NativeBackend::new(std::env::current_exe().unwrap())
+            .unwrap()
+            .with_test_boot_session(boot);
+        let driver = AppleDriver::new(root.path().to_owned(), installation, backend).unwrap();
+        let legacy = |directory: &Path, run: &RunRef| {
+            fs::write(
+                directory.join("framework-stopped.json"),
+                json!(run.generation).to_string(),
+            )
+            .unwrap();
+        };
+
+        let (bad_rendezvous, directory) = seed_unconfirmed(root.path(), installation, None);
+        write_private(&directory.join("attach.json"), "{");
+        legacy(&directory, &bad_rendezvous);
+        let (bad_run, directory) = seed_unconfirmed(root.path(), installation, Some(boot));
+        fs::write(directory.join("run.json"), "{").unwrap();
+        legacy(&directory, &bad_run);
+        let (shared_rendezvous, directory) =
+            seed_unconfirmed(root.path(), installation, Some(boot));
+        fs::set_permissions(
+            directory.join("attach.json"),
+            fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        let bad_owner = Uuid::new_v4();
+        let directory = root.path().join(bad_owner.to_string());
+        private_dir(&directory);
+        fs::write(directory.join("owner.json"), "{").unwrap();
+        let (stranded, directory) = seed_unconfirmed(root.path(), installation, Some(boot));
+        legacy(&directory, &stranded);
+        let (clean, _) = seed_unconfirmed(root.path(), installation, Some(boot));
+        let (confirmed, directory) = seed_unconfirmed(root.path(), installation, None);
+        fs::write(
+            directory.join("run.json"),
+            json!({
+                "reference": confirmed,
+                "supervised": true,
+                "state": VmState::Stopped,
+                "framework_stop_confirmed": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_private(&directory.join("attach.json"), "{");
+
+        let unreadable =
+            |file, fault| UpgradeState::UnreadableEvidence(UnreadableEvidence { file, fault });
+        let mut expected = vec![
+            UpgradeFinding {
+                instance: bad_rendezvous.instance.id,
+                run: Some(bad_rendezvous.clone()),
+                state: unreadable(EvidenceFile::Rendezvous, EvidenceFault::Malformed),
+            },
+            UpgradeFinding {
+                instance: bad_run.instance.id,
+                run: None,
+                state: unreadable(EvidenceFile::Run, EvidenceFault::Malformed),
+            },
+            UpgradeFinding {
+                instance: shared_rendezvous.instance.id,
+                run: Some(shared_rendezvous.clone()),
+                state: unreadable(EvidenceFile::Rendezvous, EvidenceFault::NotPrivate),
+            },
+            UpgradeFinding {
+                instance: bad_owner,
+                run: None,
+                state: unreadable(EvidenceFile::Owner, EvidenceFault::Malformed),
+            },
+            UpgradeFinding {
+                instance: stranded.instance.id,
+                run: Some(stranded.clone()),
+                state: UpgradeState::LegacyStopProofOnly,
+            },
+        ];
+        expected.sort_by_key(|finding| finding.instance);
+        assert_eq!(driver.upgrade_preflight().unwrap(), expected);
+        for run in [&bad_rendezvous, &shared_rendezvous, &stranded, &clean] {
+            assert!(
+                matches!(
+                    driver.observe(&run.instance),
+                    Err(DriverError::OutcomeUnknown(_))
+                ),
+                "{run:?} was taken for stopped"
+            );
+        }
+        assert_eq!(
+            driver.observe(&confirmed.instance).unwrap(),
+            Observation::new(VmState::Stopped, Some(confirmed.generation))
+        );
+
+        // Without a readable root there is no listing.
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let listed = driver.upgrade_preflight();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(listed, Err(DriverError::OutcomeUnknown(_))));
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum BootEvidence {
+        /// The rendezvous names an earlier host boot.
+        Earlier,
+        /// The rendezvous names the current host boot.
+        Same,
+        /// The rendezvous cannot be parsed.
+        MalformedRendezvous,
+        /// Reading the current boot session fails.
+        UnreadableBootId,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum IdentityRecord {
+        /// `helper-process.json` names a live process.
+        Valid,
+        Malformed,
+        Missing,
+    }
+
+    /// Observation and relaunch admission apply the same earlier-boot rule
+    /// first, from the rendezvous and the current boot session. Where it
+    /// establishes an earlier boot, observation reports the run stopped and
+    /// admission admits, whatever `helper-process.json` and stop proof
+    /// hold. Elsewhere the identity rules apply unchanged: a live or
+    /// unreadable identity record refuses, and only a missing one admits on
+    /// its own. Relaunch observes before it admits and launches only where
+    /// observation reports a definite stop.
+    pub fn reboot_recovery_table() {
+        let root = private_root();
+        let installation = Uuid::new_v4();
+        let current = Uuid::new_v4();
+        for boot in [
+            BootEvidence::Earlier,
+            BootEvidence::Same,
+            BootEvidence::MalformedRendezvous,
+            BootEvidence::UnreadableBootId,
+        ] {
+            for identity in [
+                IdentityRecord::Valid,
+                IdentityRecord::Malformed,
+                IdentityRecord::Missing,
+            ] {
+                let label = format!("{boot:?} boot, {identity:?} identity record");
+                let rendezvous = if boot == BootEvidence::Earlier {
+                    Uuid::new_v4()
+                } else {
+                    current
+                };
+                let (run, directory) =
+                    seed_unconfirmed(root.path(), installation, Some(rendezvous));
+                fs::write(directory.join("fd-to-check"), "-1").unwrap();
+                if boot == BootEvidence::MalformedRendezvous {
+                    write_private(&directory.join("attach.json"), "{");
+                }
+                let record = directory.join("helper-process.json");
+                match identity {
+                    IdentityRecord::Valid => {
+                        fs::write(&record, json!([run.generation, own_identity()]).to_string())
+                            .unwrap();
+                    }
+                    IdentityRecord::Malformed => {
+                        fs::write(&record, "{").unwrap();
+                        // Proof whose helper cannot be checked against the
+                        // unreadable record.
+                        fs::write(
+                            directory.join(proof_name(run.generation)),
+                            json!({"generation": run.generation, "helper_pid": 2}).to_string(),
+                        )
+                        .unwrap();
+                    }
+                    IdentityRecord::Missing => {}
+                }
+                let backend = NativeBackend::new(std::env::current_exe().unwrap())
+                    .unwrap()
+                    .with_test_boot_session(current);
+                let backend = if boot == BootEvidence::UnreadableBootId {
+                    backend.with_test_boot_session_unreadable()
+                } else {
+                    backend
+                };
+                let driver =
+                    AppleDriver::new(root.path().to_owned(), installation, backend.clone())
+                        .unwrap();
+
+                let observed = driver.observe(&run.instance).map(|seen| seen.state);
+                let stopped = observed == Ok(VmState::Stopped);
+                assert_eq!(
+                    stopped,
+                    boot == BootEvidence::Earlier,
+                    "{label}: observed {observed:?}"
+                );
+                if !stopped {
+                    assert!(
+                        matches!(observed, Err(DriverError::OutcomeUnknown(_))),
+                        "{label}: observed {observed:?}"
+                    );
+                }
+                let admitted = backend.admit_launch(&directory);
+                let expected = match (boot, identity) {
+                    (BootEvidence::Earlier, _) | (_, IdentityRecord::Missing) => Ok(()),
+                    (_, IdentityRecord::Valid) => Err(DriverError::Refused(
+                        ErrorCode::InstanceStillHasALiveProcess,
+                    )),
+                    (_, IdentityRecord::Malformed) => {
+                        Err(DriverError::Refused(ErrorCode::CannotVerifyProcessIdentity))
+                    }
+                };
+                assert_eq!(admitted, expected, "{label}");
+                // Admission alone admits only in the earlier-boot rows and
+                // where no helper identity was ever recorded.
+                if admitted.is_ok() && !stopped {
+                    assert_eq!(identity, IdentityRecord::Missing, "{label}");
+                }
+
+                let relaunch = driver.start_paused(&run.instance);
+                assert_eq!(relaunch.is_ok(), stopped, "{label}: relaunch {relaunch:?}");
+                match relaunch {
+                    Ok(next) => {
+                        assert_ne!(next.generation, run.generation, "{label}");
+                        assert_eq!(driver.force_stop(&next), Ok(StopOutcome::Stopped));
+                        driver.destroy(&run.instance).unwrap();
+                    }
+                    Err(_) => {
+                        let recorded: Value =
+                            serde_json::from_slice(&fs::read(directory.join("run.json")).unwrap())
+                                .unwrap();
+                        assert_eq!(
+                            recorded["reference"]["generation"],
+                            json!(run.generation),
+                            "{label}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// When the current boot session cannot be read, no boot comparison is
+    /// possible: an earlier-boot rendezvous establishes nothing.
+    /// Observation, stop and reattachment report unknown, relaunch admission
+    /// falls back to the identity record and refuses a live or unreadable
+    /// one, and the preflight names the boot session.
+    pub fn unreadable_boot_id() {
+        use canaveral_vm::apple::{
+            EvidenceFault, EvidenceFile, UnreadableEvidence, UpgradeFinding, UpgradeState,
+        };
+        let root = private_root();
+        let installation = Uuid::new_v4();
+        let exe = std::env::current_exe().unwrap();
+        let readable = NativeBackend::new(exe.clone())
+            .unwrap()
+            .with_test_boot_session(Uuid::new_v4());
+        let unreadable = readable.clone().with_test_boot_session_unreadable();
+        let driver =
+            AppleDriver::new(root.path().to_owned(), installation, unreadable.clone()).unwrap();
+        let (run, directory) = seed_unconfirmed(root.path(), installation, Some(Uuid::new_v4()));
+        let record = directory.join("helper-process.json");
+        fs::write(&record, json!([run.generation, own_identity()]).to_string()).unwrap();
+        fs::write(
+            directory.join("framework-stopped.json"),
+            json!(run.generation).to_string(),
+        )
+        .unwrap();
+        // With a readable boot session the rendezvous is from an earlier boot.
+        assert!(readable.stopped_proof(&run, &directory).unwrap());
+
+        let boot_id = DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId);
+        assert_eq!(unreadable.stopped_proof(&run, &directory), Err(boot_id));
+        assert_eq!(
+            driver.observe(&run.instance).map(|seen| seen.state),
+            Err(boot_id)
+        );
+        assert_eq!(driver.force_stop(&run), Err(boot_id));
+        assert!(matches!(
+            unreadable.recover(&run, &directory, None),
+            Err(DriverError::OutcomeUnknown(_))
+        ));
+        assert_eq!(
+            unreadable.admit_launch(&directory),
+            Err(DriverError::Refused(
+                ErrorCode::InstanceStillHasALiveProcess
+            ))
+        );
+        assert!(driver.start_paused(&run.instance).is_err());
+        assert_eq!(
+            driver.upgrade_preflight().unwrap(),
+            vec![UpgradeFinding {
+                instance: run.instance.id,
+                run: Some(run.clone()),
+                state: UpgradeState::UnreadableEvidence(UnreadableEvidence {
+                    file: EvidenceFile::BootSession,
+                    fault: EvidenceFault::Unreadable,
+                }),
+            }]
+        );
+        fs::write(&record, "{").unwrap();
+        assert_eq!(
+            unreadable.admit_launch(&directory),
+            Err(DriverError::Refused(ErrorCode::CannotVerifyProcessIdentity))
+        );
+        assert_eq!(readable.admit_launch(&directory), Ok(()));
     }
 
     /// Launch the fake helper, then make it lose its parent so that it

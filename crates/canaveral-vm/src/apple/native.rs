@@ -249,6 +249,8 @@ pub struct NativeBackend {
     #[cfg(feature = "testing")]
     test_boot_session: Option<Uuid>,
     #[cfg(feature = "testing")]
+    test_boot_session_unreadable: bool,
+    #[cfg(feature = "testing")]
     test_signal_fails: bool,
     #[cfg(feature = "testing")]
     test_process_error: Option<i32>,
@@ -266,6 +268,8 @@ impl NativeBackend {
             #[cfg(feature = "testing")]
             test_boot_session: None,
             #[cfg(feature = "testing")]
+            test_boot_session_unreadable: false,
+            #[cfg(feature = "testing")]
             test_signal_fails: false,
             #[cfg(feature = "testing")]
             test_process_error: None,
@@ -275,6 +279,13 @@ impl NativeBackend {
     #[cfg(feature = "testing")]
     pub fn with_test_boot_session(mut self, boot: Uuid) -> Self {
         self.test_boot_session = Some(boot);
+        self
+    }
+
+    /// Behave as if reading the current boot session failed.
+    #[cfg(feature = "testing")]
+    pub fn with_test_boot_session_unreadable(mut self) -> Self {
+        self.test_boot_session_unreadable = true;
         self
     }
 
@@ -336,30 +347,83 @@ impl NativeBackend {
         if pending || live()? {
             return Ok(true);
         }
-        let (generation, helper) =
+        // The earlier-boot rule comes first, from the evidence observation
+        // uses. Every launch rewrites `attach.json` before it spawns a
+        // helper, so a rendezvous from an earlier host boot means no helper
+        // for this instance has been spawned in this boot, whatever
+        // `helper-process.json` holds. Unreadable boot evidence establishes
+        // nothing and leaves the identity rules below.
+        if self.earlier_boot(directory, None) == Ok(true) {
+            return Ok(false);
+        }
+        let (_, helper) =
             match load::<(Uuid, HelperIdentity)>(&directory.join("helper-process.json")) {
                 Ok(None) => return Ok(false),
                 Ok(Some(recorded)) => recorded,
                 Err(_) => return Err(io::ErrorKind::InvalidData.into()),
             };
-        // The same launch wrote the rendezvous: a helper from an earlier host
-        // boot is gone.
-        if load_rendezvous(directory)
-            .ok()
-            .flatten()
-            .is_some_and(|record| {
-                record.generation == generation
-                    && self.boot_session().is_ok_and(|boot| record.boot != boot)
-            })
-        {
-            return Ok(false);
-        }
         // Any doubt, including a refused query, is an error and refuses
         // the launch: see `ProcessProbe::running`.
         self.probe().running(&helper)
     }
 
+    /// The earlier-boot rule shared by observation and relaunch admission:
+    /// true only when `attach.json` is readable and valid, names
+    /// `generation` (any generation when `None`), and records a boot
+    /// session other than the current one, which must also be readable.
+    fn earlier_boot(
+        &self,
+        directory: &Path,
+        generation: Option<Uuid>,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        let Some(record) = load_rendezvous(directory)
+            .map_err(|fault| evidence(EvidenceFile::Rendezvous, fault))?
+        else {
+            return Ok(false);
+        };
+        if generation.is_some_and(|generation| generation != record.generation) {
+            return Ok(false);
+        }
+        let boot = self
+            .boot_session()
+            .map_err(|_| evidence(EvidenceFile::BootSession, EvidenceFault::Unreadable))?;
+        Ok(record.boot != boot)
+    }
+
+    /// Whether this build's stop evidence establishes the run stopped, or
+    /// which evidence could not be used. The earlier-boot rule comes first,
+    /// as in relaunch admission, so an earlier-boot rendezvous establishes
+    /// the stop whatever the proof and identity files hold.
+    fn stop_evidence(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        let earlier = self.earlier_boot(directory, Some(run.generation));
+        if earlier == Ok(true) {
+            return Ok(true);
+        }
+        let proof = read_evidence::<serde_json::Value>(&stop_proof_path(directory, run.generation))
+            .map_err(|fault| evidence(EvidenceFile::StopProof, fault))?
+            .and_then(|value| serde_json::from_value::<StopProof>(value).ok());
+        if let Some(proof) = proof.filter(|proof| proof.generation == run.generation) {
+            if read_evidence::<(Uuid, HelperIdentity)>(&directory.join("helper-process.json"))
+                .map_err(|fault| evidence(EvidenceFile::HelperProcess, fault))?
+                .is_some_and(|(generation, helper)| {
+                    generation == run.generation && helper.pid == proof.helper_pid
+                })
+            {
+                return Ok(true);
+            }
+        }
+        earlier
+    }
+
     fn boot_session(&self) -> Result<Uuid> {
+        #[cfg(feature = "testing")]
+        if self.test_boot_session_unreadable {
+            return Err(DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId));
+        }
         #[cfg(feature = "testing")]
         if let Some(boot) = self.test_boot_session {
             return Ok(boot);
@@ -646,32 +710,50 @@ impl Backend for NativeBackend {
     /// only for the generation it names, and only when it names the helper
     /// process recorded for that generation.
     fn stopped_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
-        let proof = load::<serde_json::Value>(&stop_proof_path(directory, run.generation))?
-            .and_then(|value| serde_json::from_value::<StopProof>(value).ok());
-        if let Some(proof) = proof.filter(|proof| proof.generation == run.generation) {
-            if load::<(Uuid, HelperIdentity)>(&directory.join("helper-process.json"))?.is_some_and(
-                |(generation, helper)| {
-                    generation == run.generation && helper.pid == proof.helper_pid
-                },
-            ) {
-                return Ok(true);
-            }
-        }
-        let Some(record) = load_rendezvous(directory)? else {
-            return Ok(false);
-        };
-        Ok(record.generation == run.generation && record.boot != self.boot_session()?)
+        self.stop_evidence(run, directory).map_err(driver_error)
     }
 
     /// Earlier helper builds wrote only the bare generation to the shared
     /// `framework-stopped.json`. A stale helper could have written it, so
     /// it is never stop proof; the upgrade preflight reports it.
     fn legacy_stop_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
+        self.legacy_evidence(run, directory).map_err(driver_error)
+    }
+
+    fn legacy_proof_only(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        Ok(!self.stop_evidence(run, directory)? && self.legacy_evidence(run, directory)?)
+    }
+}
+
+impl NativeBackend {
+    fn legacy_evidence(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
         Ok(
-            load::<serde_json::Value>(&directory.join(LEGACY_STOP_PROOF))?
+            read_evidence::<serde_json::Value>(&directory.join(LEGACY_STOP_PROOF))
+                .map_err(|fault| evidence(EvidenceFile::LegacyStopProof, fault))?
                 .and_then(|value| serde_json::from_value::<Uuid>(value).ok())
                 == Some(run.generation),
         )
+    }
+}
+
+fn evidence(file: EvidenceFile, fault: EvidenceFault) -> UnreadableEvidence {
+    UnreadableEvidence { file, fault }
+}
+
+/// The error observation has always reported for evidence it cannot use.
+fn driver_error(evidence: UnreadableEvidence) -> DriverError {
+    if evidence.file == EvidenceFile::BootSession {
+        DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId)
+    } else {
+        unknown()
     }
 }
 
@@ -833,9 +915,9 @@ struct Rendezvous {
     fifos: Vec<FifoIdentity>,
 }
 
-fn load_rendezvous(directory: &Path) -> Result<Option<Rendezvous>> {
+fn load_rendezvous(directory: &Path) -> std::result::Result<Option<Rendezvous>, EvidenceFault> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    private_directory(directory).map_err(|_| unknown())?;
+    private_directory(directory).map_err(|_| EvidenceFault::NotPrivate)?;
     let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -843,16 +925,14 @@ fn load_rendezvous(directory: &Path) -> Result<Option<Rendezvous>> {
     {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(unknown()),
+        Err(_) => return Err(EvidenceFault::Unreadable),
     };
-    let info = file.metadata().map_err(|_| unknown())?;
+    let info = file.metadata().map_err(|_| EvidenceFault::Unreadable)?;
     // SAFETY: geteuid has no arguments or preconditions.
     if !info.is_file() || info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
-        return Err(unknown());
+        return Err(EvidenceFault::NotPrivate);
     }
-    serde_json::from_reader(file)
-        .map(Some)
-        .map_err(|_| unknown())
+    serde_json::from_reader(file).map(Some).map_err(json_fault)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
@@ -1232,7 +1312,7 @@ impl NativeBackend {
     ) -> Result<Recovery> {
         let gate = gate(run.generation)?;
         let mut current = gate.try_lock().map_err(|_| unknown())?;
-        let Some(record) = load_rendezvous(directory)? else {
+        let Some(record) = load_rendezvous(directory).map_err(|_| unknown())? else {
             return Ok(Recovery::Unknown);
         };
         if record.generation != run.generation || record.boot != self.boot_session()? {

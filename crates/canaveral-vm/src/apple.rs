@@ -85,16 +85,40 @@ pub trait Backend: Send + Sync + 'static {
     fn legacy_stop_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
         Ok(false)
     }
+    /// For the upgrade preflight: true when the backend's stop evidence does
+    /// not establish the run stopped and legacy proof names it. Instead of
+    /// failing, names the evidence that could not be read or parsed.
+    fn legacy_proof_only(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        let unreadable = |file| UnreadableEvidence {
+            file,
+            fault: EvidenceFault::Unreadable,
+        };
+        if self
+            .stopped_proof(run, directory)
+            .map_err(|_| unreadable(EvidenceFile::StopProof))?
+        {
+            return Ok(false);
+        }
+        self.legacy_stop_proof(run, directory)
+            .map_err(|_| unreadable(EvidenceFile::LegacyStopProof))
+    }
 }
 
-/// A run the upgrade preflight reports, with the reason.
+/// An instance the upgrade preflight reports, with the reason.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpgradeFinding {
-    pub run: RunRef,
+    /// The instance ID, which names its directory under the driver root.
+    pub instance: Uuid,
+    /// The current run, when the run record could be read.
+    pub run: Option<RunRef>,
     pub state: UpgradeState,
 }
 
-/// Why the upgrade preflight reports a run.
+/// Why the upgrade preflight reports an instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpgradeState {
     /// The run's only stop evidence is a proof written by an earlier helper
@@ -104,6 +128,51 @@ pub enum UpgradeState {
     /// reboot the earlier-boot rule establishes the stop. See the Apple
     /// helper README section on upgrading.
     LegacyStopProofOnly,
+    /// Evidence the preflight needs could not be read or parsed, so it
+    /// cannot tell whether the run is stopped. The instance is not safe to
+    /// treat as stopped; repair or restore the named file.
+    UnreadableEvidence(UnreadableEvidence),
+}
+
+/// Evidence the upgrade preflight could not use, and why.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnreadableEvidence {
+    pub file: EvidenceFile,
+    pub fault: EvidenceFault,
+}
+
+/// A piece of instance evidence. Each names a file in the instance
+/// directory, except the instance lock, which could not be taken, and the
+/// host's current boot session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceFile {
+    /// `owner.json`.
+    Owner,
+    /// `instance.lock`.
+    InstanceLock,
+    /// `run.json`.
+    Run,
+    /// `attach.json`.
+    Rendezvous,
+    /// `helper-process.json`.
+    HelperProcess,
+    /// `framework-stopped-<generation>.json`.
+    StopProof,
+    /// `framework-stopped.json`, from an earlier helper build.
+    LegacyStopProof,
+    /// The host's current boot session (`kern.bootsessionuuid`).
+    BootSession,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceFault {
+    /// It exists but could not be opened or read.
+    Unreadable,
+    /// It was read but is not valid.
+    Malformed,
+    /// It is not an owner-only regular file of the service user in an
+    /// owner-only directory.
+    NotPrivate,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -267,20 +336,37 @@ fn unknown() -> DriverError {
 }
 
 fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    read_evidence(path).map_err(|_| unknown())
+}
+
+/// Like `load`, but says why a present file could not be used.
+fn read_evidence<T: DeserializeOwned>(
+    path: &Path,
+) -> std::result::Result<Option<T>, EvidenceFault> {
     match File::open(path) {
-        Ok(file) => serde_json::from_reader(file)
-            .map(Some)
-            .map_err(|_| unknown()),
+        Ok(file) => serde_json::from_reader(file).map(Some).map_err(json_fault),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(unknown()),
+        Err(_) => Err(EvidenceFault::Unreadable),
+    }
+}
+
+fn json_fault(error: serde_json::Error) -> EvidenceFault {
+    if error.is_io() {
+        EvidenceFault::Unreadable
+    } else {
+        EvidenceFault::Malformed
     }
 }
 
 fn load_owner(directory: &Path) -> Result<Option<Record>> {
-    load::<OwnerFile<Record>>(&directory.join("owner.json"))?
+    read_owner(directory).map_err(|_| unknown())
+}
+
+fn read_owner(directory: &Path) -> std::result::Result<Option<Record>, EvidenceFault> {
+    read_evidence::<OwnerFile<Record>>(&directory.join("owner.json"))?
         .map(|file| file.into_record(|record| record.supervisor_verifier.is_some()))
         .transpose()
-        .map_err(|_| unknown())
+        .map_err(|_| EvidenceFault::Malformed)
 }
 
 fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -403,15 +489,19 @@ impl<B: Backend> AppleDriver<B> {
     }
 
     fn has_stop_proof(&self, directory: &Path, run: &Run) -> Result<bool> {
-        // Legacy records used Stopped for both confirmed and acknowledged exits.
-        if run.state == VmState::Stopped
-            && (run.framework_stop_confirmed
-                || run.never_launched
-                || self.backend.helper_exit_proves_containment())
-        {
+        if self.recorded_stop(run) {
             return Ok(true);
         }
         self.backend.stopped_proof(&run.reference, directory)
+    }
+
+    /// The run record alone establishes the stop.
+    fn recorded_stop(&self, run: &Run) -> bool {
+        // Legacy records used Stopped for both confirmed and acknowledged exits.
+        run.state == VmState::Stopped
+            && (run.framework_stop_confirmed
+                || run.never_launched
+                || self.backend.helper_exit_proves_containment())
     }
 
     /// Every exit between persisting a launch intent and sending
@@ -705,28 +795,90 @@ impl<B: Backend> AppleDriver<B> {
         Ok(result)
     }
     /// Run once after upgrading the driver, and again after any helper
-    /// launched by an earlier build exits. Reports every owned instance whose
+    /// launched by an earlier build exits. Reports every instance whose
     /// current run has no stop evidence this build accepts and whose only
     /// stop evidence is an earlier helper build's proof. A stop already
     /// confirmed in the run record, a never-launched record and an earlier
-    /// boot each still count, so such runs are not reported. Changes nothing.
+    /// boot each still count, so such runs are not reported. Every instance
+    /// is scanned: one whose evidence cannot be read or parsed is reported
+    /// as `UpgradeState::UnreadableEvidence`, never as stopped. Only failing
+    /// to list the instances or to take the root namespace lock fails the
+    /// call. Changes nothing.
     pub fn upgrade_preflight(&self) -> Result<Vec<UpgradeFinding>> {
         let mut findings = Vec::new();
-        for prepared in self.list()? {
-            let (_lock, directory, _owner) = self.lock_owned(&prepared.instance)?;
-            let Some(run) = load::<Run>(&directory.join("run.json"))? else {
-                continue;
-            };
-            if !self.has_stop_proof(&directory, &run)?
-                && self.backend.legacy_stop_proof(&run.reference, &directory)?
-            {
-                findings.push(UpgradeFinding {
-                    run: run.reference,
-                    state: UpgradeState::LegacyStopProofOnly,
-                });
-            }
+        for (id, directory) in self.instance_directories()? {
+            findings.extend(self.preflight_instance(id, &directory)?);
         }
         Ok(findings)
+    }
+
+    /// One instance of the preflight. Only a failure to take the namespace
+    /// lock, which every instance needs, is an error.
+    fn preflight_instance(&self, id: Uuid, directory: &Path) -> Result<Option<UpgradeFinding>> {
+        let finding = |run, state| {
+            Ok(Some(UpgradeFinding {
+                instance: id,
+                run,
+                state,
+            }))
+        };
+        let unreadable = |run, file, fault| {
+            finding(
+                run,
+                UpgradeState::UnreadableEvidence(UnreadableEvidence { file, fault }),
+            )
+        };
+        let owner = {
+            let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
+            read_owner(directory)
+        };
+        let owner = match owner {
+            Ok(Some(owner)) if owner.instance.installation == self.installation => owner,
+            Ok(_) => return Ok(None),
+            Err(fault) => return unreadable(None, EvidenceFile::Owner, fault),
+        };
+        let _lock = match self.lock_owned(&owner.instance) {
+            Ok((lock, _, _)) => lock,
+            // Destroyed since it was listed.
+            Err(DriverError::Refused(ErrorCode::InstanceNotOwned)) => return Ok(None),
+            Err(_) => {
+                return unreadable(None, EvidenceFile::InstanceLock, EvidenceFault::Unreadable)
+            }
+        };
+        let run = match read_evidence::<Run>(&directory.join("run.json")) {
+            Ok(Some(run)) => run,
+            Ok(None) => return Ok(None),
+            Err(fault) => return unreadable(None, EvidenceFile::Run, fault),
+        };
+        if self.recorded_stop(&run) {
+            return Ok(None);
+        }
+        match self.backend.legacy_proof_only(&run.reference, directory) {
+            Ok(true) => finding(Some(run.reference), UpgradeState::LegacyStopProofOnly),
+            Ok(false) => Ok(None),
+            Err(evidence) => finding(
+                Some(run.reference),
+                UpgradeState::UnreadableEvidence(evidence),
+            ),
+        }
+    }
+
+    /// Every directory under the root named by an instance ID. Failing to
+    /// read the root fails the listing.
+    fn instance_directories(&self) -> Result<Vec<(Uuid, PathBuf)>> {
+        let mut directories = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(|_| unknown())? {
+            let path = entry.map_err(|_| unknown())?.path();
+            if let Some(id) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<Uuid>().ok())
+            {
+                directories.push((id, path));
+            }
+        }
+        directories.sort_by_key(|(id, _)| *id);
+        Ok(directories)
     }
 
     fn mutate(&self, reference: &RunRef, command: Request) -> Result<()> {
@@ -754,15 +906,7 @@ impl<B: Backend> Driver for AppleDriver<B> {
     }
     fn list(&self) -> Result<Vec<Prepared>> {
         let mut owned = Vec::new();
-        for entry in fs::read_dir(&self.root).map_err(|_| unknown())? {
-            let path = entry.map_err(|_| unknown())?.path();
-            if !path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.parse::<Uuid>().is_ok())
-            {
-                continue;
-            }
+        for (_, path) in self.instance_directories()? {
             let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
             if let Some(record) = load_owner(&path)? {
                 if record.instance.installation == self.installation {
