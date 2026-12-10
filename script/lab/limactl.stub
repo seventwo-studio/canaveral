@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Test double for limactl, used only by lab.test.mjs. It never starts a VM.
+# It records its arguments, models the instance files Lima 2.3 writes on
+# create and reports an effective configuration that tests can patch.
+set -euo pipefail
+printf '%s\0' "$@" >> "$LAB_TEST_CALLS"
+compgen -e | grep -E '^LIMA(CTL)?_' | grep -vx LIMA_HOME >> "$LAB_TEST_CALLS.env" || true
+if [[ ${1:-} == --tty=false ]]; then shift; fi
+verb=$1
+shift
+gib=1073741824
+
+hang() {
+  if [[ ${LAB_TEST_HANG:-} == "$1" ]]; then
+    : > "$LAB_TEST_HANG_MARKER"
+    exec sleep 60
+  fi
+}
+fail() { if [[ ${LAB_TEST_FAIL:-} == "$1" ]]; then exit 9; fi; }
+
+describe() {
+  local dir=$1 status=${LAB_TEST_INSTANCE_STATUS:-Stopped} patch=.
+  local shape="{\"cpus\":4,\"memory\":$((6 * gib)),\"disk\":$((30 * gib)),\"nested\":true}"
+  if [[ -f $dir/.test-status ]]; then status=$(<"$dir/.test-status"); fi
+  if [[ -f $dir/.test-shape ]]; then shape=$(<"$dir/.test-shape"); fi
+  if [[ -f $dir/.test-patch ]]; then patch=$(<"$dir/.test-patch"); fi
+  local location digest
+  location=$(sed -n 's/^  - location: //p' "$dir/lima.yaml")
+  digest=$(sed -n 's/^    digest: //p' "$dir/lima.yaml")
+  jq -cn --arg name "${dir##*/}" --arg dir "$dir" --arg status "$status" --argjson shape "$shape" \
+    --arg location "$location" --arg digest "$digest" '{
+      name: $name, status: $status, dir: $dir, vmType: "vz", arch: "aarch64",
+      cpus: $shape.cpus, memory: $shape.memory, disk: $shape.disk,
+      sshAddress: "127.0.0.1", sshLocalPort: 22022,
+      config: {
+        vmType: "vz", arch: "aarch64", cpus: $shape.cpus, nestedVirtualization: $shape.nested,
+        images: [{location: $location, arch: "aarch64", digest: $digest}],
+        ssh: {localPort: 0, loadDotSSHPubKeys: false, forwardAgent: false, forwardX11: false, forwardX11Trusted: false},
+        networks: [{lima: "user-v2", macAddress: "52:55:55:12:34:56", interface: "lima0", metric: 100}],
+        portForwards: [{guestIPMustBeZero: false, guestIP: "0.0.0.0", guestPortRange: [1, 65535],
+          hostIP: "127.0.0.1", hostPortRange: [1, 65535], proto: "any", ignore: true}],
+        propagateProxyEnv: false, video: {display: "none"}, audio: {device: ""},
+        user: {name: "guest"}
+      }
+    }' | jq -c "$patch"
+}
+
+case $verb in
+  create)
+    name='' template='' cpus=4 memory=6 disk=30 nested=true
+    while (( $# )); do
+      case $1 in
+        --name) name=$2; shift 2 ;;
+        --cpus=*) cpus=${1#*=}; shift ;;
+        --memory=*) memory=${1#*=}; shift ;;
+        --disk=*) disk=${1#*=}; shift ;;
+        --nested-virt=*) nested=${1#*=}; shift ;;
+        *) template=$1; shift ;;
+      esac
+    done
+    pwd -P > "$LAB_TEST_CALLS.cwd"
+    if [[ -e $LIMA_HOME/$name ]]; then echo "instance $name already exists" >&2; exit 1; fi
+    mkdir -m 0700 "$LIMA_HOME/$name"
+    cp "$template" "$LIMA_HOME/$name/lima.yaml"
+    if [[ -n ${LAB_TEST_FOREIGN_CREATE:-} ]]; then
+      sed '/^message:/d' "$template" > "$LIMA_HOME/$name/lima.yaml"
+    fi
+    printf '{"cpus":%d,"memory":%d,"disk":%d,"nested":%s}' \
+      "$cpus" $((memory * gib)) $((disk * gib)) "$nested" > "$LIMA_HOME/$name/.test-shape"
+    if [[ -n ${LAB_TEST_CREATE_PATCH:-} ]]; then printf '%s' "$LAB_TEST_CREATE_PATCH" > "$LIMA_HOME/$name/.test-patch"; fi
+    hang create
+    # Lima 2.3 removes the instance directory when create fails.
+    if [[ ${LAB_TEST_FAIL:-} == create ]]; then rm -rf -- "${LIMA_HOME:?}/$name"; exit 9; fi
+    ;;
+  list)
+    [[ ${1:-} == --json ]] || exit 2
+    if (( $# == 2 )); then
+      [[ -f $LIMA_HOME/$2/lima.yaml ]] || { echo "instance $2 not found" >&2; exit 1; }
+      describe "$LIMA_HOME/$2"
+    else
+      for dir in "$LIMA_HOME"/*/; do
+        if [[ -f $dir/lima.yaml ]]; then describe "${dir%/}"; fi
+      done
+    fi
+    ;;
+  start) hang start; fail start ;;
+  stop) fail stop ;;
+  delete)
+    [[ $1 != -* ]] || exit 2
+    rm -rf -- "${LIMA_HOME:?}/$1"
+    ;;
+  shell)
+    if [[ $2 == / ]]; then hang provision; fail provision; fi
+    if [[ ${LAB_TEST_COMMAND_STATUS:-0} != 0 ]]; then
+      printf 'guest stdout\n'
+      printf 'guest stderr\n' >&2
+      exit "$LAB_TEST_COMMAND_STATUS"
+    fi
+    if [[ $2 == /opt/canaveral-lab ]]; then
+      cat > "$LAB_TEST_ARCHIVE"
+    fi
+    ;;
+esac

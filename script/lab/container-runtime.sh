@@ -4,6 +4,8 @@ set -euo pipefail
 
 [[ $(uname -m) == aarch64 ]] || { printf '%s\n' 'The lab runtime requires ARM64 Linux.' >&2; exit 1; }
 pins=crates/host-installer/src/pins.json
+# Check the synced source before downloading or installing anything.
+[[ -f $pins ]] || { printf 'The guest source lacks %s; sync a ref that has the ARM64 runtime pins.\n' "$pins" >&2; exit 1; }
 destination=/opt/canaveral-container-runtime
 download=$(mktemp -d)
 trap 'rm -rf -- "$download"' EXIT

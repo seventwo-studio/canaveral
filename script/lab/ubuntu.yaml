@@ -25,3 +25,6 @@ portForwards:
     guestIPMustBeZero: false
     proto: any
     ignore: true
+propagateProxyEnv: false
+video:
+  display: none

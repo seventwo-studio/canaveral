@@ -6,9 +6,79 @@ result is a **single-machine rehearsal**. The architecture's
 real machines, and phase 2 requires leasing each environment kind on real
 hardware.
 
+## Harness invariants
+
+`script/lab/lab` holds these invariants. The `core/lab-linux` and
+`core/lab-macos` jobs test each one with a stubbed `limactl` that records
+its arguments and reports a configurable effective configuration. They
+prove the harness's checks and the commands it sends, not Lima's or a
+guest's behaviour.
+
+1. **Host isolation.** A guest never gets a writable host mount. It gets
+   only what [`ubuntu.yaml`](../../script/lab/ubuntu.yaml) defines: no
+   mounts, one port forward rule that ignores every guest port, and the
+   Lima `user-v2` network. See [what is enforced](#what-is-enforced).
+2. **Ownership.** The harness stops, deletes or changes only instances it
+   created. `create` runs under the lab's lifecycle lock and writes a random
+   token into the new instance's own `lima.yaml` (its `message` field).
+   The harness stamps the instance as its own only after its
+   `limactl create` succeeded and the new `lima.yaml` carries that token.
+   Every command that touches an instance checks that the stamp and
+   `lima.yaml` carry the same token.
+3. **Capacity and recovery.** Booting requires free memory and disk
+   headroom, as described below, and a failed or interrupted boot stops the
+   guest the harness started and records a [recovery state](#recovery-states).
+4. **Prerequisites fail before side effects.** `networks-native`,
+   `mesh-native` and `executor-native` resolve the ref and check that it
+   contains every file their suite needs before syncing anything into the
+   guest. The error names each missing file. `container-runtime` checks for
+   the synced runtime pins in the guest before downloading anything.
+5. **Coverage evidence.** Each platform job maps its own test names, so a
+   test that runs only on macOS cannot be satisfied by the Linux job. The
+   native-suite coverage IDs name the stubbed dispatch they test.
+
+### What is enforced
+
+The harness uses only a lab-owned Lima home. It creates the home itself,
+with mode 0700 and a `.canaveral-lab-home` marker, and refuses a home that:
+
+- it did not create (no marker);
+- is a symlink, is owned by another user or is writable by group or others;
+- has a `_config` directory that is not private, or that holds anything
+  other than Lima's generated `user`, `user.pub` and `networks.yaml`.
+
+Lima 2.3 merges `_config/default.yaml` and `_config/override.yaml` into
+every instance whenever it loads one, and embeds `_config/base.yaml` into a
+new instance, so any of them refuses the home. The harness also removes
+every `LIMA_*` and `LIMACTL_*` variable except `LIMA_HOME` before running
+`limactl`.
+
+Before every boot, after `create` and on each `start`, the harness reads the
+effective configuration with `limactl list --json` and refuses to boot when
+any of these differs from the allowed set:
+
+| Setting | Allowed value |
+| --- | --- |
+| `mounts`, `copyToHost`, `additionalDisks`, `blockDevices`, `provision`, `caCerts.files`, `caCerts.certs` | Empty |
+| `base` | Absent |
+| `portForwards` | Exactly one rule: guest IP `0.0.0.0` with `guestIPMustBeZero: false`, guest ports 1 to 65535, protocol `any`, `ignore: true`, and no reverse, static or socket forwarding |
+| `networks` | Exactly one, `lima: user-v2`, with no socket and no `vzNAT` |
+| `ssh.forwardAgent`, `ssh.forwardX11`, `ssh.forwardX11Trusted`, `ssh.loadDotSSHPubKeys` | `false` |
+| `rosetta.enabled`, `vmOpts.vz.rosetta.enabled`, `audio.microphone` | Not enabled |
+| `video.display` and `audio.device` | `none`, and empty or `none` |
+| `propagateProxyEnv` | `false` |
+| `vmType` | `vz` |
+| `images` | Only the pinned Ubuntu image and digest |
+| CPUs, memory, disk and `nestedVirtualization` | The values of the profile and `--no-nested` choice used at creation |
+
+A refused instance stays unbooted in the `config-refused` state. The check
+does not cover settings that grant no access to the host, such as `env`,
+`dns`, `timezone` and the host resolver. Lima's own SSH forward listens
+only on Mac loopback. A guest booted outside the harness is not checked.
+
 ## Start a guest
 
-Use Lima 2.3 or later and Git. Nested KVM requires an M3 or later with macOS 15
+Use Lima 2.3 or later, Git and `jq`. Nested KVM requires an M3 or later with macOS 15
 or later. On a Mac without nested virtualisation, pass `--no-nested` to
 `create` for installer and mesh rehearsals. Verify that the guest can
 open `/dev/kvm` before running a KVM test.
@@ -23,6 +93,8 @@ open `/dev/kvm` before running a KVM test.
 | `script/lab/lab stop cnv-lab-a` | Shut down the guest and retain its disk. |
 | `script/lab/lab start cnv-lab-a` | Boot the retained guest and retry provisioning if it did not finish. |
 | `script/lab/lab destroy cnv-lab-a` | Delete a stopped guest and its disk. |
+| `script/lab/lab list` | Show lab guests, their recovery states and unfinished creates. |
+| `script/lab/lab clean cnv-lab-a` | Remove an unfinished create, or a stopped guest that never became ready. |
 | `script/lab/lab --help` | Show syntax and valid names. |
 
 The template pins Ubuntu 24.04 Server ARM64 release `20261017` at
@@ -37,18 +109,52 @@ through Ubuntu's signed repositories, so record the actual package and
 kernel versions with each trial.
 
 The lab uses its own Lima home at `~/.lima-canaveral`. Override it with
-an absolute `CANAVERAL_LAB_HOME` if needed. Keep that path short for
-macOS's Unix socket limit. The harness requires an instance name beginning
-with `cnv-lab-` and compares its stored ownership copy of the configuration
-before operating on it. Use a dedicated Lima home and let the harness own
-its instance definitions. Lima caches the downloaded image in its usual
-download cache. Each guest has 4 vCPUs, 6 GiB of RAM and a 30 GiB sparse disk.
-The harness checks host memory pressure and disk availability and allows at
-most two active lab guests in a default-profile Lima home. Creation requires 80 GiB free
-to allow the new disk to grow while leaving 50 GiB free.
+an absolute `CANAVERAL_LAB_HOME` naming a directory that does not exist
+yet in an existing parent; the harness creates it. Keep that path short
+for macOS's Unix socket limit. Instance names begin with `cnv-lab-`.
+Lima caches the downloaded image in its usual download cache. Each guest
+has 4 vCPUs, 6 GiB of RAM and a 30 GiB sparse disk.
+
+### Capacity
+
+`create` and `start` refuse to boot unless all of these hold:
+
+- Free memory, from `memory_pressure` and `hw.memsize`, is at least 8 GiB
+  for the host plus the memory of each guest about to boot: this guest in
+  the default profile, the remaining cluster guests in the cluster profile.
+- The one-minute load average is below 12.
+- Free space on the Lima volume covers the maximum disk size of every
+  instance in the lab home, as Lima reports it, plus the requested disk,
+  less the space those disks already occupy, plus a 50 GiB margin. A first
+  default guest needs 80 GiB free. An instance whose disk size cannot be
+  read refuses the boot.
+- At most two guests are active in the default profile. The cluster
+  profile allows three, all created with that profile in a dedicated home,
+  and leaves four logical CPUs for the host after every active VM.
+
+### Recovery states
+
+The harness records each lab guest's state in the instance directory.
+`lab list` prints it with Lima's status. A failed or interrupted (INT or
+TERM) boot or provisioning stops the guest the harness started before the
+command exits.
+
+| State | Meaning | Recovery |
+| --- | --- | --- |
+| `pending` (`creating`, `create-failed`, `interrupted`) | `limactl create` did not finish under this harness. The record holds the create's token; no ownership stamp exists. | `lab clean NAME` deletes the instance only if its `lima.yaml` carries that token, removes an empty directory, and otherwise leaves the instance untouched. |
+| `created` | Created and stamped, not yet booted. | `lab start NAME` or `lab clean NAME`. |
+| `config-refused` | The effective configuration differs from the allowed set. Never booted by the harness. | Fix the Lima home, then `lab start NAME`, or `lab clean NAME`. |
+| `booting`, `provisioning` | The harness was killed without a chance to recover. The guest may be running. | `lab stop NAME`, then `lab start NAME` or `lab clean NAME`. |
+| `boot-failed`, `provision-failed`, `interrupted` | The step failed or was interrupted and the guest was stopped. | `lab start NAME` retries boot and provisioning; `lab clean NAME` removes it. |
+| `ready` | Booted and provisioned. | `lab stop NAME` and `lab destroy NAME`. |
+
+`clean` refuses a ready guest and one that is not stopped. A stale
+`.canaveral-lab-lock` left by a killed harness must be removed by hand
+after checking that no lab command is running.
 
 Use the [three-guest cluster recipe](../../script/lab/cluster.md) for the
-smaller, opt-in cluster profile and direct containerd setup.
+smaller, opt-in cluster profile and direct containerd setup. The recipe
+**requires a compatible ref that main does not yet provide**.
 Its project checks use `script/lab/project-probe.sh` for DNS and HTTP
 from inside a task's network namespace. They use
 `script/lab/capture-http.sh` for a DNS and HTTP capture on the project
@@ -60,7 +166,8 @@ multi-node trial. Lima automatically forwards only its loopback SSH
 listener. Use `run` to reach guest-loopback endpoints or `forward` for one
 explicit Mac-loopback tunnel.
 Run namespace, routing, service and account operations inside the guest.
-The template has no host mounts, SSH agent forwarding or host bridge.
+The guest has only the effective settings listed in
+[what is enforced](#what-is-enforced).
 [Lima user-mode networking](https://lima-vm.io/docs/config/network/user-v2/).
 
 Use only trusted source trees. For worktree snapshots, review unignored files
@@ -77,11 +184,20 @@ streams to a private file outside the repository. Include the commit SHA,
 UTC start and end times, command line, guest OS, kernel and tool versions,
 and exit status. Keep setup credentials, passwords, session files and key
 material inside the guest and out of logs. Stop all guests when finished and
-retain them if another author will reuse them. Local host tests can exercise
-the harness without Lima via `node --test script/lab/lab.test.mjs`, also
-run by the required `core/lab` job on Linux and macOS.
+retain them if another author will reuse them. Local host tests exercise
+the harness against a stubbed `limactl` with
+`node --test script/lab/lab.test.mjs`, which the required `core/lab-linux`
+and `core/lab-macos` jobs also run.
 
 ## Reproduce the Linux suites
+
+**Requires a compatible ref that main does not yet provide.** These suites
+use `script/core/host-executor-fixture.sh`, the `canaveral-network` crate
+and the daemon `mesh_linux_wire` test, none of which is on main. Each
+command resolves REF and checks the files its suite needs before syncing,
+and names any that are missing. The coverage IDs for these commands record
+only the stubbed dispatch; the suites themselves run in their own hosted
+jobs on refs that contain them.
 
 Run the hosted `Linux mesh wire` steps from a trusted source ref. The command
 archives that ref into a running guest and runs the portable checks, wire
@@ -116,7 +232,10 @@ trusted ref and supplies guest scratch space for the fixture.
 script/lab/lab executor-native cnv-lab-c1 /path/to/executor-worktree REF
 ```
 
-For QEMU, follow the verification section in
+The QEMU and installer trials also **require a compatible ref that main
+does not yet provide**: the installer commands are in
+`crates/canaveral-install/TRIAL.md`, which is not on main, and the harness
+does not check these refs. For QEMU, follow the verification section in
 `crates/canaveral-vm/README.md` on the driver ref. Build the helper and
 native test as the Lima user. Run the native test with a KVM-capable
 identity, a checksummed raw base, an ARM64 kernel and initramfs with a
@@ -127,6 +246,12 @@ on the installer ref. An embedded dashboard build allows the installed
 binary to serve the production bundle through the same guest API listener.
 
 ## Rehearse Apple virtualisation
+
+**Requires a compatible ref that main does not yet provide.** The rehearsal
+builds against the `SupervisorToken` type in `canaveral-vm`, and the macOS
+examples also against its `MacOs*` restore and installation types. Neither
+is on main. The command checks REF for them before building, signing or
+writing evidence.
 
 Run `script/lab/apple /path/to/worktree REF /path/to/private-evidence [MODE]`
 as a non-root user in an operator-approved macOS login session. Supply

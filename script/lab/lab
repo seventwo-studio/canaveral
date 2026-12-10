@@ -1,4 +1,40 @@
 #!/usr/bin/env bash
+# Linux rehearsal lab harness. See docs/core/lab.md.
+#
+# The harness holds these invariants. lab.test.mjs tests each one against a
+# stubbed limactl; none of them has been checked against a running Lima here.
+#
+# I.   Host isolation. A guest never gets a writable host mount. It gets only
+#      what ubuntu.yaml defines: no mounts, one ignore-all port forward rule
+#      and the Lima user-v2 network. The harness uses only a lab-owned Lima
+#      home: a directory it created with mode 0700 and a marker, owned by the
+#      user, not a symlink and not writable by group or others. It refuses
+#      the home when _config holds anything except Lima's generated
+#      user, user.pub and networks.yaml, because Lima merges
+#      _config/default.yaml, _config/override.yaml and _config/base.yaml
+#      into every instance. LIMA_* and LIMACTL_* variables other than
+#      LIMA_HOME are removed before Lima runs. Before every boot the harness
+#      reads Lima's effective configuration and refuses any difference from
+#      the allowed set (effective_violations below).
+# II.  Ownership. The harness stops, deletes or changes only instances it
+#      created. Create runs under the lifecycle lock with a random token
+#      written into the instance's own lima.yaml (its message field). The
+#      ownership stamp is written only after this invocation's
+#      limactl create succeeded and the new lima.yaml carries the token.
+#      Every command that touches an instance re-checks that the stamp and
+#      lima.yaml carry the same token.
+# III. Capacity and recovery. Booting requires 8 GiB of free memory plus the
+#      memory of the guests about to boot, and a one-minute load below 12.
+#      The maximum disk sizes of all instances in the home plus the requested
+#      disk, less the space those disks already occupy, plus a 50 GiB margin
+#      must fit in free space on the Lima volume. A failed or interrupted
+#      boot or provisioning stops the guest the harness started and records
+#      the state. An interrupted create keeps a pending record holding the
+#      token; `lab list` shows it and `lab clean` removes only an instance
+#      whose lima.yaml carries that token.
+# IV.  Prerequisites fail before side effects. Native suites check that the
+#      selected ref contains every file they need before anything is synced
+#      or run in the guest.
 set -euo pipefail
 
 usage() {
@@ -7,6 +43,8 @@ Usage: script/lab/lab create NAME [--no-nested]
        script/lab/lab start NAME
        script/lab/lab stop NAME
        script/lab/lab destroy NAME
+       script/lab/lab list
+       script/lab/lab clean NAME
        script/lab/lab sync NAME WORKTREE [REF]
        script/lab/lab run NAME [--root] -- COMMAND [ARG...]
        script/lab/lab forward NAME HOST_PORT GUEST_PORT
@@ -22,15 +60,19 @@ NAME is cnv-lab- followed by 1–24 lowercase letters, digits or hyphens
 a new instance. Start retries any unfinished provisioning. Sync replaces
 the guest source snapshot, keeping the guest-local Cargo target directory.
 Run streams guest output and returns the command's status.
+List shows lab guests, their recovery state and interrupted creates.
+Clean removes an interrupted create, or a lab guest that never became
+ready once it is stopped.
 
 Use --no-nested on Macs without nested virtualisation.
-CANAVERAL_LAB_HOME overrides the dedicated Lima home (~/.lima-canaveral).
+CANAVERAL_LAB_HOME overrides the lab-owned Lima home (~/.lima-canaveral).
+The harness creates that directory itself and refuses one it did not create.
 CANAVERAL_LAB_PROFILE=cluster enables three smaller guests in a dedicated home.
 Forward runs until stopped and binds only to 127.0.0.1 on the Mac.
 Cluster prints the rehearsal recipe without creating guests.
-Networks-native syncs a trusted ref and runs the packet fixture in a running guest.
-Mesh-native syncs a trusted ref and runs the Linux mesh wire job in a running guest.
-Executor-native syncs a trusted ref and runs the enrolled host fixture in a running guest.
+Networks-native, mesh-native and executor-native check that REF holds
+their suite, then sync it and run that suite in a running guest. Main
+does not yet provide those suites; use a compatible ref.
 HELP
 }
 
@@ -55,32 +97,35 @@ if [[ $verb == cluster && ( $# == 1 || ( $# == 2 && $2 == --help ) ) ]]; then
   exit
 fi
 case "$verb" in
-  create|start|stop|destroy|sync|run|forward|container-runtime|networks-native|mesh-native|executor-native)
+  create|start|stop|destroy|list|clean|sync|run|forward|container-runtime|networks-native|mesh-native|executor-native)
     if [[ $# == 2 && $2 == --help ]]; then usage; exit 0; fi ;;
   *) bad_usage "unknown verb: $verb" ;;
 esac
 create_options=(--nested-virt=true)
+nested=true
 case "$verb" in
   create)
     if [[ $# == 3 && $3 == --no-nested ]]; then
       create_options=(--nested-virt=false)
+      nested=false
     else
       [[ $# == 2 ]] || bad_usage 'create requires NAME [--no-nested]'
     fi
     ;;
-  start|stop|destroy|container-runtime) [[ $# == 2 ]] || bad_usage "$verb requires NAME" ;;
+  list) [[ $# == 1 ]] || bad_usage 'list takes no arguments' ;;
+  start|stop|destroy|clean|container-runtime) [[ $# == 2 ]] || bad_usage "$verb requires NAME" ;;
   sync) [[ $# == 3 || $# == 4 ]] || bad_usage 'sync requires NAME WORKTREE [REF]' ;;
   networks-native|mesh-native|executor-native) [[ $# == 4 && -n $4 ]] || bad_usage "$verb requires NAME WORKTREE REF" ;;
   run) [[ $# -ge 4 ]] || bad_usage 'run requires NAME [--root] -- COMMAND [ARG...]' ;;
   forward) [[ $# == 4 ]] || bad_usage 'forward requires NAME HOST_PORT GUEST_PORT' ;;
 esac
-name=$2
-shift 2
+name=${2:-}
+shift "$(($# < 2 ? $# : 2))"
 valid_name() {
   local LC_ALL=C
-  [[ $name =~ ^cnv-lab-[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$ ]]
+  [[ $1 =~ ^cnv-lab-[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$ ]]
 }
-if ! valid_name; then
+if [[ $verb != list ]] && ! valid_name "$name"; then
   bad_usage 'invalid instance name'
 fi
 
@@ -101,7 +146,17 @@ if [[ $verb == run ]]; then
 fi
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-export LIMA_HOME="${CANAVERAL_LAB_HOME:-$HOME/.lima-canaveral}"
+GiB=$((1024 * 1024 * 1024))
+
+# Invariant I: Lima reads these variables (for example LIMA_SSH_OVER_VSOCK,
+# LIMA_INSTANCE, LIMA_WORKDIR). Only the lab home is passed through.
+while IFS= read -r variable; do
+  case $variable in
+    LIMA_*|LIMACTL_*) unset "$variable" ;;
+  esac
+done < <(compgen -e)
+
+LIMA_HOME="${CANAVERAL_LAB_HOME:-$HOME/.lima-canaveral}"
 [[ $LIMA_HOME == /* ]] || die 'CANAVERAL_LAB_HOME must be absolute'
 profile=${CANAVERAL_LAB_PROFILE:-default}
 case "$profile" in
@@ -109,90 +164,316 @@ case "$profile" in
   cluster)
     [[ -n ${CANAVERAL_LAB_HOME:-} ]] || die 'the cluster profile needs an explicit dedicated CANAVERAL_LAB_HOME'
     create_options=(--nested-virt=false --cpus=2 --memory=4 --disk=16)
+    nested=false
     ;;
   *) die 'unknown lab capacity profile' ;;
 esac
-instance="$LIMA_HOME/$name"
-config="$instance/lima.yaml"
-owner="$instance/.canaveral-lab.yaml"
+home_marker=.canaveral-lab-home
+owner_name=.canaveral-lab-owner
+state_name=.canaveral-lab-state
+provisioned_name=.canaveral-lab-provisioned
 guest_lab=/opt/canaveral-lab
+image_location=$(sed -n 's/^  - location: //p' "$script_dir/ubuntu.yaml")
+image_digest=$(sed -n 's/^    digest: //p' "$script_dir/ubuntu.yaml")
+[[ $image_location == https://* && $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] ||
+  die 'cannot read the pinned image from ubuntu.yaml'
 
-check_owner() {
-  if [[ -L $instance || ! -f $owner || -L $owner || ! -f $config || -L $config ]] ||
-    ! cmp -s "$owner" "$config"; then
-    die "instance is not owned by this harness: $name"
+# Invariant I: a lab-owned, private Lima home whose _config holds only files
+# Lima generates. Lima merges _config/default.yaml and override.yaml into
+# every instance on every load, and embeds _config/base.yaml on create.
+private_dir() {
+  [[ -d $1 && ! -L $1 ]] &&
+    [[ -n $(find "$1" -maxdepth 0 -type d -user "$(id -un)" ! -perm -g=w ! -perm -o=w) ]]
+}
+
+check_home() {
+  private_dir "$LIMA_HOME" ||
+    die "Lima home must be a directory owned by you, not a symlink and not writable by group or others: $LIMA_HOME"
+  [[ -f $LIMA_HOME/$home_marker && ! -L $LIMA_HOME/$home_marker ]] ||
+    die "not a lab-owned Lima home (the harness did not create it): $LIMA_HOME"
+  local config_dir="$LIMA_HOME/_config" entry
+  if [[ -e $config_dir || -L $config_dir ]]; then
+    private_dir "$config_dir" || die "Lima configuration directory is not private: $config_dir"
+    for entry in "$config_dir"/* "$config_dir"/.[!.]* "$config_dir"/..?*; do
+      [[ -e $entry || -L $entry ]] || continue
+      case ${entry##*/} in
+        user|user.pub|networks.yaml) [[ -f $entry && ! -L $entry ]] && continue ;;
+      esac
+      die "refusing Lima home with configuration that Lima would merge or that the lab does not use: $entry"
+    done
   fi
 }
-if [[ $verb != create ]]; then check_owner; fi
-command -v limactl >/dev/null || die 'install Lima 2.3 or later'
-limactl() { command limactl --tty=false "$@"; }
 
-lock_lifecycle() {
-  (umask 077; mkdir -p "$LIMA_HOME")
-  local lock="$LIMA_HOME/.canaveral-lab-lock"
-  mkdir "$lock" 2>/dev/null || die 'another lab lifecycle command is active'
-  trap 'rmdir "$LIMA_HOME/.canaveral-lab-lock"' EXIT
+prepare_home() {
+  if [[ ! -e $LIMA_HOME && ! -L $LIMA_HOME ]]; then
+    [[ -d ${LIMA_HOME%/*}/ ]] || die "the parent of the Lima home does not exist: $LIMA_HOME"
+    (umask 077; mkdir -- "$LIMA_HOME" && : > "$LIMA_HOME/$home_marker")
+  fi
+  check_home
 }
 
+if [[ $verb == create ]]; then
+  [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die 'create requires an Apple silicon Mac'
+  prepare_home
+elif [[ $verb == list && ! -e $LIMA_HOME && ! -L $LIMA_HOME ]]; then
+  exit 0
+else
+  check_home
+fi
+LIMA_HOME=$(cd "$LIMA_HOME" && pwd -P)
+export LIMA_HOME
+pending_dir="$LIMA_HOME/.canaveral-lab-pending"
+instance="$LIMA_HOME/$name"
+config="$instance/lima.yaml"
+owner="$instance/$owner_name"
+pending="$pending_dir/$name"
+
+field() { sed -n "s/^$1 //p" "$2" 2>/dev/null | head -n 1; }
+
+# The token written into an instance's own lima.yaml by the create that made it.
+lima_token() {
+  local dir=$1 found
+  [[ -d $dir && ! -L $dir && -f $dir/lima.yaml && ! -L $dir/lima.yaml ]] || return 1
+  found=$(sed -nE 's/^message: "?canaveral-lab-owner-([0-9a-f]{32})"?[[:space:]]*$/\1/p' "$dir/lima.yaml")
+  [[ $found =~ ^[0-9a-f]{32}$ ]] || return 1
+  printf '%s\n' "$found"
+}
+
+# Invariant II: the stamp and the instance's lima.yaml carry the same token.
+owned() {
+  local dir=$1 stamped found
+  [[ -f $dir/$owner_name && ! -L $dir/$owner_name ]] || return 1
+  stamped=$(field token "$dir/$owner_name")
+  found=$(lima_token "$dir") || return 1
+  [[ $stamped =~ ^[0-9a-f]{32}$ && $stamped == "$found" ]]
+}
+
+check_owner() {
+  owned "$instance" || die "instance is not owned by this harness: $name"
+}
+
+state_of() { field state "$1/$state_name"; }
+
+write_state() {
+  printf 'state %s\n' "$1" > "$instance/$state_name.tmp"
+  mv -f -- "$instance/$state_name.tmp" "$instance/$state_name"
+}
+
+case $verb in
+  create|list) ;;
+  clean) [[ -e $pending ]] || check_owner ;;
+  *) check_owner ;;
+esac
+command -v limactl >/dev/null || die 'install Lima 2.3 or later'
+command -v jq >/dev/null || die 'install jq'
+limactl() { command limactl --tty=false "$@"; }
+
+lock_held=false
+cleanup=()
+on_exit() {
+  local path
+  for path in ${cleanup[@]+"${cleanup[@]}"}; do rm -rf -- "$path"; done
+  if $lock_held; then rmdir "$LIMA_HOME/.canaveral-lab-lock" 2>/dev/null || true; fi
+}
+trap on_exit EXIT
+
+lock_lifecycle() {
+  mkdir "$LIMA_HOME/.canaveral-lab-lock" 2>/dev/null ||
+    die "another lab lifecycle command is active (if none is, remove $LIMA_HOME/.canaveral-lab-lock)"
+  lock_held=true
+}
+
+# Invariant III: run a lifecycle step as a child so an interrupt can end it
+# and then recover before releasing the lock.
+child=
+phase=
+started=false
+supervise() {
+  "$@" &
+  child=$!
+  local status=0
+  wait "$child" || status=$?
+  child=
+  return "$status"
+}
+
+stop_started_guest() {
+  if $started && owned "$instance"; then
+    limactl stop "$name" || limactl stop --force "$name" ||
+      printf 'lab: could not stop %s; stop it with lab stop\n' "$name" >&2
+  fi
+}
+
+set_pending_state() {
+  [[ -f $pending ]] || return 0
+  sed "s/^state .*/state $1/" "$pending" > "$pending.tmp" && mv -f -- "$pending.tmp" "$pending"
+}
+
+on_signal() {
+  local signal=$1 code=$2
+  trap '' INT TERM
+  if [[ -n $child ]]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  case $phase in
+    create) set_pending_state interrupted
+      printf 'lab: create interrupted; see lab list and remove it with lab clean %s\n' "$name" >&2 ;;
+    boot|provision)
+      if owned "$instance"; then write_state interrupted; fi
+      stop_started_guest
+      if $started; then
+        printf 'lab: %s interrupted; the guest was stopped and marked interrupted\n' "$name" >&2
+      else
+        printf 'lab: %s interrupted and marked interrupted; it was already running and was left running\n' "$name" >&2
+      fi ;;
+  esac
+  printf 'lab: received SIG%s\n' "$signal" >&2
+  exit "$code"
+}
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+
+# The shape a profile requests, as Lima reports it in bytes.
+shape_json() {
+  case $1 in
+    cluster) printf '{"cpus":2,"memory":%d,"disk":%d,"nested":false}' $((4 * GiB)) $((16 * GiB)) ;;
+    *) printf '{"cpus":4,"memory":%d,"disk":%d,"nested":%s}' $((6 * GiB)) $((30 * GiB)) "$2" ;;
+  esac
+}
+
+# Invariant I: list every effective setting that differs from the allowed set.
+effective_violations() {
+  local shape=$1
+  jq -r --argjson shape "$shape" --arg location "$image_location" --arg digest "$image_digest" '
+    .config as $c |
+    ($c.portForwards // []) as $forwards |
+    ($c.networks // []) as $networks |
+    [
+      (select(($c.mounts // []) != []) | "mounts"),
+      (select(($c.base // null) != null) | "base templates"),
+      (select(($forwards | length) != 1 or ($forwards[0] | (.ignore != true or (.reverse // false)
+        or (.static // false) or (.guestSocket // "") != "" or (.hostSocket // "") != ""
+        or .guestIP != "0.0.0.0" or .guestIPMustBeZero != false
+        or .guestPortRange != [1, 65535] or (.proto // "any") != "any"))) | "port forwards"),
+      (select(($networks | length) != 1 or ($networks[0] | (.lima != "user-v2"
+        or (.socket // "") != "" or (.vzNAT // false)))) | "networks"),
+      (select(($c.copyToHost // []) != []) | "copyToHost"),
+      (select(($c.additionalDisks // []) != []) | "additional disks"),
+      (select(($c.blockDevices // []) != []) | "block devices"),
+      (select(($c.provision // []) != []) | "provision scripts"),
+      (select((($c.caCerts.files // []) + ($c.caCerts.certs // [])) != []) | "CA certificates"),
+      (select(($c.ssh.forwardAgent // false) or ($c.ssh.forwardX11 // false)
+        or ($c.ssh.forwardX11Trusted // false) or ($c.ssh.loadDotSSHPubKeys // false)) | "SSH forwarding"),
+      (select(($c.rosetta.enabled // false) or ($c.vmOpts.vz.rosetta.enabled // false)) | "Rosetta share"),
+      (select(($c.video.display // "none") != "none") | "display"),
+      (select((($c.audio.device // "") | . != "" and . != "none") or ($c.audio.microphone // false)) | "audio"),
+      (select($c.propagateProxyEnv != false) | "host proxy environment"),
+      (select(.vmType != "vz" or $c.vmType != "vz") | "driver"),
+      (select(($c.images // []) | map({location, arch, digest}) != [{location: $location, arch: "aarch64", digest: $digest}]) | "images"),
+      (select(.cpus != $shape.cpus or .memory != $shape.memory or .disk != $shape.disk) | "CPU, memory or disk size"),
+      (select(($c.nestedVirtualization // false) != $shape.nested) | "nested virtualisation")
+    ] | .[]'
+}
+
+validate_effective() {
+  local description violations
+  description=$(limactl list --json "$name") || die "cannot read the effective Lima configuration of $name"
+  violations=$(effective_violations "$(shape_json "$(field profile "$owner")" "$(field nested "$owner")")" <<< "$description") ||
+    die "cannot read the effective Lima configuration of $name"
+  if [[ -n $violations ]]; then
+    write_state config-refused
+    die "refusing to boot $name: its effective Lima configuration differs from the lab template in: ${violations//$'\n'/, }"
+  fi
+}
+
+# Invariant III: memory, load and aggregate disk headroom.
 check_capacity() {
-  local other status active=0 required_kib=$(($1 * 1024 * 1024)) cluster_count=0 allocated=0 blocks
-  for other in "$LIMA_HOME"/cnv-lab-*; do
-    [[ -d $other && ! -L $other ]] || continue
-    if [[ $profile == cluster ]]; then
-      [[ -f $other/.canaveral-lab-cluster && ! -L $other/.canaveral-lab-cluster ]] ||
-        die 'the cluster profile requires a dedicated Lima home'
-      cluster_count=$((cluster_count + 1))
-      if [[ -f $other/disk && ! -L $other/disk ]]; then
-        blocks=$(du -k "$other/disk" | awk 'NR == 1 {print $1}')
-        [[ $blocks =~ ^[0-9]+$ ]] || die 'cannot size the cluster guest disk'
-        if (( blocks > 16 * 1024 * 1024 )); then blocks=$((16 * 1024 * 1024)); fi
-        allocated=$((allocated + blocks))
-      fi
-    fi
-    [[ ${other##*/} != "$name" ]] || continue
-    status=$(limactl list --format '{{.Status}}' "${other##*/}")
-    if [[ $status != Stopped ]]; then
-      active=$((active + 1))
-    fi
+  local requested_disk=$1 guest_memory=$2 listing summary
+  listing=$(limactl list --json) || die 'cannot list Lima instances'
+  summary=$(jq -sr --arg name "$name" '
+    if all(.[]; (.name | type) == "string" and (.disk | type) == "number" and .disk > 0) | not
+    then error("unsized instance") else . end |
+    [length, (map(select(.name != $name and .status != "Stopped")) | length),
+     (map(.disk) | add // 0), (map(select(.name == $name and .status == "Running")) | length)] | @tsv
+  ' <<< "$listing") || die 'cannot read the maximum disk size of every Lima instance in the lab home'
+  local count active disk_total self_running
+  IFS=$'\t' read -r count active disk_total self_running <<< "$summary"
+  local other allocated=0 blocks max
+  for other in "$LIMA_HOME"/*/; do
+    other=${other%/}
+    [[ -f $other/disk && ! -L $other/disk ]] || continue
+    blocks=$(du -k "$other/disk" | awk 'NR == 1 {print $1}')
+    [[ $blocks =~ ^[0-9]+$ ]] || die 'cannot size a guest disk'
+    max=$(jq -sr --arg name "${other##*/}" 'map(select(.name == $name) | .disk) | first // 0' <<< "$listing")
+    if (( blocks * 1024 > max )); then blocks=$((max / 1024)); fi
+    allocated=$((allocated + blocks))
   done
+  local remaining=1
   if [[ $profile == cluster ]]; then
+    for other in "$LIMA_HOME"/cnv-lab-*; do
+      [[ -d $other && ! -L $other ]] || continue
+      { [[ $(field profile "$other/$owner_name") == cluster ]] && owned "$other"; } ||
+        die 'the cluster profile requires a dedicated Lima home'
+    done
     [[ $active -lt 3 ]] || die 'three cluster guests are already active'
-    if [[ $verb == create && $cluster_count -ge 3 ]]; then die 'the cluster already has three guests'; fi
-    local remaining=$((3 - active))
-    if [[ $verb == start ]] && [[ $(limactl list --format '{{.Status}}' "$name") == Running ]]; then
-      remaining=$((remaining - 1))
-    fi
-    local inventory busy_cpus memory total load
+    if [[ $verb == create && $count -ge 3 ]]; then die 'the cluster already has three guests'; fi
+    remaining=$((3 - active - self_running))
+    local inventory busy_cpus total
     inventory=$("$script_dir/apple-host" inventory) || die 'cannot account for active host virtual machines'
     busy_cpus=$(awk -F '\t' '/^Active Lima guest/ { total += $2 } END {print total+0}' <<< "$inventory")
     total=$(sysctl -n hw.logicalcpu)
     [[ $total =~ ^[0-9]+$ && $((busy_cpus + 2 * remaining + 4)) -le $total ]] ||
       die 'cluster plus active VMs must leave four logical CPUs for the host'
-    total=$(sysctl -n hw.memsize)
-    memory=$(memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
-    load=$(sysctl -n vm.loadavg | awk '{ print $2 }')
-    awk -v total="$total" -v free="$memory" -v average="$load" -v remaining="$remaining" 'BEGIN {
-      exit !(total ~ /^[0-9]+$/ && free ~ /^[0-9]+$/ && free <= 100 &&
-             average ~ /^[0-9]+([.][0-9]+)?$/ && average < 12 &&
-             total * free / 100 >= (8 + 4 * remaining) * 1073741824)
-    }' || die 'cluster needs load below 12 and 8 GiB free after its remaining guests'
-    required_kib=$(((50 + 3 * 16) * 1024 * 1024 - allocated))
   else
     [[ $active -lt 2 ]] || die 'two lab instances are already active'
-    memory_pressure -Q
+    remaining=$((1 - self_running))
   fi
-  local available
+  local memsize free_percent average needed_memory
+  memsize=$(sysctl -n hw.memsize)
+  free_percent=$(memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
+  average=$(sysctl -n vm.loadavg | awk '{ print $2 }')
+  [[ $memsize =~ ^[0-9]+$ && $free_percent =~ ^[0-9]+$ && $free_percent -le 100 &&
+    $average =~ ^[0-9]+([.][0-9]+)?$ ]] || die 'cannot read host memory and load'
+  needed_memory=$((8 * GiB + remaining * guest_memory))
+  printf 'lab: free memory %d%% of %d GiB; one-minute load %s\n' "$free_percent" $((memsize / GiB)) "$average" >&2
+  (( memsize * free_percent / 100 >= needed_memory )) ||
+    die "need $(((needed_memory + GiB - 1) / GiB)) GiB of free memory: 8 GiB for the host and $((guest_memory / GiB)) GiB for each of $remaining guest(s) to boot"
+  awk -v average="$average" 'BEGIN { exit !(average < 12) }' ||
+    die 'need a one-minute load below 12'
+  local required_kib available
+  required_kib=$(( (disk_total + requested_disk) / 1024 - allocated + 50 * 1024 * 1024 ))
   available=$(df -Pk "$LIMA_HOME" | awk 'NR == 2 { print $4 }')
-  [[ $available =~ ^[0-9]+$ && $available -ge $required_kib ]] \
-    || die "need at least $(((required_kib + 1048575) / 1048576)) GiB free on the Lima volume"
+  [[ $available =~ ^[0-9]+$ && $available -ge $required_kib ]] ||
+    die "need at least $(((required_kib + 1048575) / 1048576)) GiB free on the Lima volume: every lab disk at its maximum size plus a 50 GiB margin"
 }
 
 boot() {
-  limactl start --timeout=10m "$name"
-  if [[ ! -f $instance/.lab-provisioned ]]; then
-    limactl shell --workdir / "$name" bash -s -- "$profile" < "$script_dir/provision.sh"
-    touch "$instance/.lab-provisioned"
+  local status
+  status=$(limactl list --json "$name" | jq -r .status) || die "cannot read the status of $name"
+  phase=boot
+  write_state booting
+  # Invariant III: recovery stops only a guest this invocation started.
+  if [[ $status != Running ]]; then
+    started=true
+    if ! supervise limactl start --timeout=10m "$name"; then
+      write_state boot-failed
+      stop_started_guest
+      die "boot failed; $name was stopped and marked boot-failed (retry with lab start, remove with lab clean)"
+    fi
   fi
+  if [[ ! -f $instance/$provisioned_name ]]; then
+    phase=provision
+    write_state provisioning
+    if ! supervise limactl shell --workdir / "$name" bash -s -- "$profile" < "$script_dir/provision.sh"; then
+      write_state provision-failed
+      stop_started_guest
+      die "provisioning failed; $name was marked provision-failed and stopped if this command started it (retry with lab start, remove with lab clean)"
+    fi
+    : > "$instance/$provisioned_name"
+  fi
+  write_state ready
+  phase=
 }
 
 snapshot_worktree() {
@@ -205,34 +486,99 @@ snapshot_worktree() {
     ) | (cd "$1" && COPYFILE_DISABLE=1 tar -cf "$2" --null -T -)
 }
 
+# Invariant IV: resolve REF and check that it holds every path a suite needs
+# before anything is synced into or run in the guest. Prints the commit.
+require_ref() {
+  local worktree=$1 ref=$2 commit path missing=()
+  shift 2
+  worktree=$(cd "$worktree" && pwd -P) || die 'cannot open worktree'
+  commit=$(git -C "$worktree" rev-parse --verify --quiet --end-of-options "$ref^{commit}") ||
+    die "cannot resolve REF in the worktree: $ref"
+  for path in "$@"; do
+    case $path in
+      *'#'*)
+        git -C "$worktree" show "$commit:${path%%#*}" 2>/dev/null | grep -Eq "^${path#*#}[[:space:]]*=" ||
+          missing+=("Cargo feature ${path#*#} in ${path%%#*}") ;;
+      *) git -C "$worktree" cat-file -e "$commit:$path" 2>/dev/null || missing+=("$path") ;;
+    esac
+  done
+  if (( ${#missing[@]} )); then
+    die "REF $ref lacks: ${missing[*]}. This suite needs a compatible ref; main does not yet provide it. Nothing was synced."
+  fi
+  printf '%s\n' "$commit"
+}
+
+clean_pending() {
+  local token outcome
+  token=$(field token "$pending")
+  if [[ -e $instance || -L $instance ]]; then
+    if [[ -n $token ]] && [[ $(lima_token "$instance" || true) == "$token" ]]; then
+      [[ $(limactl list --json "$name" | jq -r '.status') != Running ]] ||
+        die "$name is running; stop it with limactl stop after checking it"
+      limactl delete "$name"
+      outcome="deleted $name, created by the interrupted create"
+    elif [[ -d $instance && ! -L $instance && ! -e $config ]] && rmdir -- "$instance" 2>/dev/null; then
+      outcome="removed the empty directory left by the interrupted create"
+    else
+      outcome="left $name untouched: it does not carry the interrupted create's token"
+    fi
+  else
+    outcome="no instance was created"
+  fi
+  rm -f -- "$pending" "$pending.yaml"
+  printf 'lab: cleaned the interrupted create of %s; %s\n' "$name" "$outcome"
+}
+
 case "$verb" in
   create)
-    [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die 'create requires an Apple silicon Mac'
     lock_lifecycle
+    [[ ! -e $pending ]] || die "an earlier create of $name did not finish; see lab list and run lab clean $name"
     [[ ! -e $instance && ! -L $instance ]] || die "instance name already exists: $name"
-    socket_path="$(cd "$LIMA_HOME" && pwd -P)/$name/ssh.sock.1234567890123456"
+    socket_path="$LIMA_HOME/$name/ssh.sock.1234567890123456"
     [[ ${#socket_path} -lt 104 ]] || die 'use a shorter CANAVERAL_LAB_HOME or instance name (Lima socket path limit)'
-    check_capacity 80
+    shape=$(shape_json "$profile" "$nested")
+    check_capacity "$(jq -r .disk <<< "$shape")" "$(jq -r .memory <<< "$shape")"
+    token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    [[ $token =~ ^[0-9a-f]{32}$ ]] || die 'cannot generate an ownership token'
+    (umask 077; mkdir -p -- "$pending_dir")
+    template="$pending.yaml"
+    (umask 077; { cat "$script_dir/ubuntu.yaml"; printf 'message: canaveral-lab-owner-%s\n' "$token"; } > "$template")
+    (umask 077; printf 'token %s\nprofile %s\nnested %s\nstate creating\n' "$token" "$profile" "$nested" > "$pending")
+    phase=create
     create_status=0
-    limactl create --name "$name" "${create_options[@]}" "$script_dir/ubuntu.yaml" || create_status=$?
-    # Lima may leave instance metadata behind if image preparation fails.
-    # Keep it identifiable so the author can inspect or remove that instance.
-    if [[ -f $config && ! -L $config && ! -L $instance ]]; then cp "$config" "$owner"; fi
-    if [[ $profile == cluster && -f $owner && ! -L $owner ]]; then touch "$instance/.canaveral-lab-cluster"; fi
-    if [[ $create_status != 0 ]]; then exit "$create_status"; fi
-    check_owner
+    # Lima writes lima.REJECTED.yaml to its working directory on a refusal.
+    # shellcheck disable=SC2016 # The inner shell expands its own arguments.
+    supervise bash -c 'cd "$1" && shift && exec "$@"' bash "$pending_dir" \
+      limactl --tty=false create --name "$name" "${create_options[@]}" "$template" || create_status=$?
+    if [[ $create_status != 0 ]]; then
+      set_pending_state create-failed
+      die "limactl create failed with status $create_status; see lab list and run lab clean $name"
+    fi
+    # Invariant II: stamp only an instance whose lima.yaml carries this create's token.
+    if [[ $(lima_token "$instance" || true) != "$token" ]]; then
+      set_pending_state create-failed
+      die "the new instance does not carry this create's token; leaving $name untouched"
+    fi
+    (umask 077; printf 'token %s\nprofile %s\nnested %s\n' "$token" "$profile" "$nested" > "$owner.tmp")
+    mv -f -- "$owner.tmp" "$owner"
+    write_state created
+    rm -f -- "$pending" "$template"
+    phase=
+    validate_effective
     boot
     ;;
   start)
     lock_lifecycle
     check_owner
     if [[ $profile == cluster ]]; then
-      [[ -f $instance/.canaveral-lab-cluster && ! -L $instance/.canaveral-lab-cluster ]] ||
-        die 'instance was created without the cluster profile'
-    elif [[ -f $instance/.canaveral-lab-cluster ]]; then
+      [[ $(field profile "$owner") == cluster ]] || die 'instance was created without the cluster profile'
+    elif [[ $(field profile "$owner") == cluster ]]; then
       die 'this instance requires the cluster capacity profile'
     fi
-    check_capacity 50
+    validate_effective
+    guest_memory=$(limactl list --json "$name" | jq -er '.memory | select(type == "number" and . > 0)') ||
+      die "cannot read the memory size of $name"
+    check_capacity 0 "$guest_memory"
     boot
     ;;
   stop)
@@ -246,12 +592,50 @@ case "$verb" in
     # Intentionally omit --force. Require a stopped instance before deleting it.
     limactl delete "$name"
     ;;
+  clean)
+    lock_lifecycle
+    if [[ -e $pending ]]; then
+      clean_pending
+    else
+      check_owner
+      state=$(state_of "$instance")
+      [[ $state != ready ]] || die "$name is ready; use lab stop and lab destroy"
+      [[ $(limactl list --json "$name" | jq -r '.status') == Stopped ]] ||
+        die "$name is not stopped; use lab stop first"
+      check_owner
+      limactl delete "$name"
+      printf 'lab: removed %s (state %s)\n' "$name" "${state:-unknown}"
+    fi
+    ;;
+  list)
+    listing=$(limactl list --json 2>/dev/null) || listing=
+    printf 'NAME\tOWNER\tSTATE\tSTATUS\n'
+    for other in "$LIMA_HOME"/cnv-lab-*/; do
+      other=${other%/}
+      [[ -d $other && ! -L $other ]] || continue
+      other_name=${other##*/}
+      valid_name "$other_name" || continue
+      [[ ! -e $pending_dir/$other_name ]] || continue
+      status=$(jq -sr --arg name "$other_name" 'map(select(.name == $name) | .status) | first // "unknown"' <<< "$listing" 2>/dev/null) || status=unknown
+      if owned "$other"; then
+        printf '%s\tlab\t%s\t%s\n' "$other_name" "$(state_of "$other")" "$status"
+      else
+        printf '%s\tforeign\t-\t%s\n' "$other_name" "$status"
+      fi
+    done
+    for record in "$pending_dir"/cnv-lab-*; do
+      [[ -f $record && ! -L $record ]] || continue
+      other_name=${record##*/}
+      valid_name "$other_name" || continue
+      printf '%s\tpending\t%s\tclean with lab clean %s\n' "$other_name" "$(field state "$record")" "$other_name"
+    done
+    ;;
   sync)
     worktree=$(cd "$1" && pwd -P) || die 'cannot open worktree'
     [[ $(git -C "$worktree" rev-parse --show-toplevel) == "$worktree" ]] \
       || die 'WORKTREE must be the root of a Git worktree'
     archive=$(mktemp "$LIMA_HOME/.source.XXXXXXXX")
-    trap 'rm -f "$archive"' EXIT
+    cleanup+=("$archive")
     if [[ $# == 2 ]]; then
       commit=$(git -C "$worktree" rev-parse --verify --end-of-options "$2^{commit}")
       git -C "$worktree" archive "$commit" > "$archive"
@@ -292,12 +676,19 @@ case "$verb" in
     limactl shell --workdir "$guest_lab/source" "$name" bash -s < "$script_dir/container-runtime.sh"
     ;;
   networks-native)
-    "$script_dir/lab" sync "$name" "$1" "$2"
+    commit=$(require_ref "$1" "$2" rust-toolchain.toml Cargo.lock \
+      crates/canaveral-network/Cargo.toml crates/canaveral-network/tests/project_network_native.rs \
+      'crates/canaveral-network/Cargo.toml#native-fixture')
+    "$script_dir/lab" sync "$name" "$1" "$commit"
     exec "$script_dir/lab" run "$name" -- env CNV_NETWORK_FIXTURE=1 \
       cargo test -p canaveral-network --features native-fixture --test project_network_native --locked
     ;;
   mesh-native)
-    "$script_dir/lab" sync "$name" "$1" "$2"
+    commit=$(require_ref "$1" "$2" rust-toolchain.toml Cargo.lock \
+      script/core/package-lock.json script/core/check-coverage.mjs script/core/linux-mesh.coverage.mjs \
+      script/core/linux-mesh-fixture.test.mjs script/test_mesh_linux.sh \
+      crates/canaverald/tests/mesh_linux_wire.rs)
+    "$script_dir/lab" sync "$name" "$1" "$commit"
     exec "$script_dir/lab" run "$name" -- bash -ec '
       npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       node --test script/core/linux-mesh-fixture.test.mjs
@@ -307,7 +698,9 @@ case "$verb" in
     '
     ;;
   executor-native)
-    "$script_dir/lab" sync "$name" "$1" "$2"
+    commit=$(require_ref "$1" "$2" script/core/package-lock.json script/core/host-executor-fixture.sh)
+    "$script_dir/lab" sync "$name" "$1" "$commit"
+    # shellcheck disable=SC2016 # The guest shell expands these variables.
     exec "$script_dir/lab" run "$name" -- bash -ec '
       npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       scratch=$(mktemp -d)

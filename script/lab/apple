@@ -129,6 +129,19 @@ if ! $fetch_restore; then
   command -v jq >/dev/null || fail 'jq is required to capture sanitized fence events'
   source_tree=$(cd "$1" && pwd -P)
   ref=$(git -C "$source_tree" rev-parse --verify --end-of-options "$2^{commit}")
+  # Check that the ref has the driver types these examples build against
+  # before anything is built, signed or written. Main does not yet have them.
+  required=(SupervisorToken)
+  if [[ ${modes[0]} == macos ]]; then required+=(MacOsInstallation MacOsRestoreImage MacOsRestoreStaging); fi
+  missing=()
+  git -C "$source_tree" cat-file -e "$ref:crates/canaveral-vm/Cargo.toml" 2>/dev/null ||
+    missing+=(crates/canaveral-vm/Cargo.toml)
+  for type in "${required[@]}"; do
+    git -C "$source_tree" grep -qw -e "$type" "$ref" -- crates/canaveral-vm/src 2>/dev/null ||
+      missing+=("$type in crates/canaveral-vm/src")
+  done
+  (( ${#missing[@]} == 0 )) ||
+    fail "REF $2 lacks: ${missing[*]}. These examples need a compatible ref; main does not yet provide it."
 fi
 [[ -d $evidence_arg && ! -L $evidence_arg ]] || fail 'create a private evidence directory outside the repository'
 evidence=$(cd "$evidence_arg" && pwd -P)

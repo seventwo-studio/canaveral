@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
+  realpathSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+// Every test drives the harness against limactl.stub. None starts Lima or a VM.
 const cli = fileURLToPath(new URL('./lab', import.meta.url));
+const stub = fileURLToPath(new URL('./limactl.stub', import.meta.url));
+const template = readFileSync(new URL('./ubuntu.yaml', import.meta.url), 'utf8');
+const GiB = 1024 ** 3;
+const token = 'ab'.repeat(16);
 
 function fixture(t) {
   // Lima's socket path budget applies even with the fake backend.
@@ -16,36 +22,22 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, 'bin');
   mkdirSync(bin);
-  const limaHome = root;
+  const limaHome = join(root, 'h');
+  mkdirSync(limaHome, { mode: 0o700 });
+  writeFileSync(join(limaHome, '.canaveral-lab-home'), '');
   const log = join(root, 'calls');
   const executable = (name, body) => writeFileSync(join(bin, name), body, { mode: 0o755 });
-  executable('limactl', `#!/usr/bin/env bash
-printf '%s\\0' "$@" >> "$LAB_TEST_CALLS"
-case "$2" in
-  create)
-    mkdir -p "$LIMA_HOME/$4"
-    printf 'generated configuration\\n' > "$LIMA_HOME/$4/lima.yaml"
-    ;;
-  list) printf '%s\\n' "\${LAB_TEST_INSTANCE_STATUS:-Stopped}" ;;
-  shell)
-    if [[ \${LAB_TEST_COMMAND_STATUS:-0} != 0 ]]; then
-      printf 'guest stdout\\n'
-      printf 'guest stderr\\n' >&2
-      exit "$LAB_TEST_COMMAND_STATUS"
-    fi
-    if [[ $4 == /opt/canaveral-lab ]]; then
-      cat > "$LAB_TEST_ARCHIVE"
-    fi
-    ;;
-esac
-`);
+  copyFileSync(stub, join(bin, 'limactl'));
+  chmodSync(join(bin, 'limactl'), 0o755);
   executable('uname', `#!/bin/bash
 case "$1" in
   -s) echo Darwin ;;
   -m) echo arm64 ;;
 esac
 `);
-  executable('memory_pressure', '#!/bin/bash\nexit 0\n');
+  executable('memory_pressure', '#!/bin/sh\nprintf "System-wide memory free percentage: %s%%\\n" "${LAB_TEST_MEMORY_FREE:-91}"\n');
+  executable('sysctl', '#!/bin/sh\ncase "$2" in hw.logicalcpu) echo "${LAB_TEST_CPUS:-14}" ;; hw.memsize) echo 38654705664 ;; vm.loadavg) echo "{ ${LAB_TEST_LOAD:-5.32} 5.50 5.47 }" ;; esac\n');
+  executable('ps', '#!/bin/sh\nexit 0\n');
   executable('df', `#!/bin/bash
 echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
 echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
@@ -54,15 +46,39 @@ echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
     ...process.env,
     PATH: `${bin}:${process.env.PATH}`,
     CANAVERAL_LAB_HOME: limaHome,
+    CANAVERAL_LAB_PROFILE: 'default',
     LAB_TEST_CALLS: log,
     LAB_TEST_ARCHIVE: join(root, 'source.tar'),
+    LAB_TEST_HANG_MARKER: join(root, 'hung'),
   };
   return {
     root,
+    home: limaHome,
     executable,
     archive: env.LAB_TEST_ARCHIVE,
+    path: (...parts) => join(limaHome, ...parts),
     run(args, overrides) {
       return spawnSync(cli, args, { env: { ...env, ...overrides }, encoding: 'utf8' });
+    },
+    // Start the harness, wait until the stub reaches the named hang point and
+    // deliver SIGTERM, as an operator's interrupt would.
+    async interrupt(args, overrides) {
+      rmSync(env.LAB_TEST_HANG_MARKER, { force: true });
+      const child = spawn(cli, args, { env: { ...env, ...overrides }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderr = '';
+      child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+      child.stdout.resume();
+      const closed = new Promise(resolve => child.on('close', (status, signal) => resolve({ status, signal })));
+      const deadline = Date.now() + 15_000;
+      while (!existsSync(env.LAB_TEST_HANG_MARKER)) {
+        if (Date.now() > deadline || child.exitCode !== null) {
+          child.kill('SIGKILL');
+          throw new Error(`the harness did not reach the hang point: ${stderr}`);
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      child.kill('SIGTERM');
+      return { ...(await closed), stderr };
     },
     script(name, args, overrides) {
       const path = fileURLToPath(new URL(`./${name}`, import.meta.url));
@@ -71,23 +87,38 @@ echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
     calls() {
       return existsSync(log) ? readFileSync(log, 'utf8').split('\0').slice(0, -1) : [];
     },
-    instance(name, ownership = 'owned') {
+    leakedEnvironment() {
+      return existsSync(`${log}.env`) ? readFileSync(`${log}.env`, 'utf8') : '';
+    },
+    instance(name, ownership = 'owned', { state = 'ready', profile = 'default' } = {}) {
       const dir = join(limaHome, name);
-      mkdirSync(dir, { recursive: true });
-      const config = join(dir, 'lima.yaml');
-      const marker = join(dir, '.canaveral-lab.yaml');
-      writeFileSync(config, 'generated configuration\n');
-      if (ownership === 'owned') writeFileSync(marker, readFileSync(config));
-      if (ownership === 'modified') writeFileSync(marker, 'older configuration\n');
-      if (ownership === 'symlinked') symlinkSync(config, marker);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tokened = !['foreign', 'untokened'].includes(ownership);
+      writeFileSync(join(dir, 'lima.yaml'), tokened ? `${template}message: canaveral-lab-owner-${token}\n` : template);
+      const stamp = value => `token ${value}\nprofile ${profile}\nnested ${profile === 'cluster' ? 'false' : 'true'}\n`;
+      const owner = join(dir, '.canaveral-lab-owner');
+      if (ownership === 'owned' || ownership === 'untokened') writeFileSync(owner, stamp(token));
+      if (ownership === 'modified') writeFileSync(owner, stamp('cd'.repeat(16)));
+      if (ownership === 'symlinked') {
+        writeFileSync(join(dir, 'stamp'), stamp(token));
+        symlinkSync(join(dir, 'stamp'), owner);
+      }
+      writeFileSync(join(dir, '.canaveral-lab-state'), `state ${state}\n`);
+      if (state === 'ready') writeFileSync(join(dir, '.canaveral-lab-provisioned'), '');
+      if (profile === 'cluster') {
+        writeFileSync(join(dir, '.test-shape'), JSON.stringify({ cpus: 2, memory: 4 * GiB, disk: 16 * GiB, nested: false }));
+      }
       return dir;
     },
   };
 }
 
+const read = path => readFileSync(path, 'utf8');
+const stateOf = dir => read(join(dir, '.canaveral-lab-state')).trim();
+
 test('help and invalid arguments never invoke Lima', t => {
   const lab = fixture(t);
-  for (const verb of ['create', 'start', 'stop', 'destroy', 'sync', 'run', 'networks-native', 'mesh-native', 'executor-native']) {
+  for (const verb of ['create', 'start', 'stop', 'destroy', 'clean', 'sync', 'run', 'networks-native', 'mesh-native', 'executor-native']) {
     assert.match(lab.run([verb, '--help']).stdout, /Usage:/);
     assert.equal(lab.run([verb]).status, 2);
   }
@@ -95,7 +126,7 @@ test('help and invalid arguments never invoke Lima', t => {
     ['unknown'], ['unknown', '--help'], ['create', 'cnv-lab-a', '--force'],
     ['start', 'cnv-lab-a', '--force'], ['run', 'cnv-lab-a', 'echo', 'hello'],
     ['run', 'cnv-lab-a', '--root', '--'], ['run', 'cnv-lab-a', '--', ''],
-    ['sync', 'cnv-lab-a', '/worktree', 'HEAD', 'extra'],
+    ['sync', 'cnv-lab-a', '/worktree', 'HEAD', 'extra'], ['list', 'cnv-lab-a'],
     ['networks-native', 'cnv-lab-a', '/worktree'],
     ['mesh-native', 'cnv-lab-a', '/worktree'],
     ['executor-native', 'cnv-lab-a', '/worktree'],
@@ -105,18 +136,19 @@ test('help and invalid arguments never invoke Lima', t => {
   assert.deepEqual(lab.calls(), []);
 });
 
+// Invariant II: only instances whose stamp matches the token in their own lima.yaml.
 test('instance operations reject unsafe names and unowned or edited guests', t => {
   const lab = fixture(t);
   for (const name of ['', 'default', '--force', 'cnv-lab-', 'cnv-lab-..',
     'cnv-lab-a/b', 'cnv-lab--a', 'cnv-lab-a-', 'cnv-lab-A', 'cnv-lab-' + 'a'.repeat(25)]) {
     assert.equal(lab.run(['stop', name]).status, 2, name);
   }
-  for (const ownership of ['foreign', 'modified', 'symlinked']) {
+  for (const ownership of ['foreign', 'modified', 'symlinked', 'untokened']) {
     const name = `cnv-lab-${ownership}`;
     lab.instance(name, ownership);
     for (const args of [
-      ['start', name], ['stop', name], ['destroy', name], ['sync', name, lab.root],
-      ['run', name, '--root', '--', 'true'],
+      ['start', name], ['stop', name], ['destroy', name], ['clean', name], ['sync', name, lab.root],
+      ['run', name, '--root', '--', 'true'], ['container-runtime', name],
       ['networks-native', name, lab.root, 'HEAD'],
       ['mesh-native', name, lab.root, 'HEAD'],
       ['executor-native', name, lab.root, 'HEAD'],
@@ -127,25 +159,173 @@ test('instance operations reject unsafe names and unowned or edited guests', t =
     }
     assert.match(lab.run(['create', name]).stderr, /already exists/);
   }
-  assert.deepEqual(lab.calls(), []);
+  assert.ok(!lab.calls().some(arg => ['start', 'stop', 'delete', 'shell'].includes(arg)));
 });
 
+// Invariant I: the harness creates a private home and refuses any home in
+// which Lima would merge configuration the template does not define.
+test('lab home is created private and refused when Lima would merge other configuration', t => {
+  const lab = fixture(t);
+  const fresh = join(lab.root, 'new');
+  const created = lab.run(['create', 'cnv-lab-a'], { CANAVERAL_LAB_HOME: fresh, LIMA_SSH_OVER_VSOCK: 'true', LIMACTL_DEBUG: '1' });
+  assert.equal(created.status, 0, created.stderr);
+  assert.equal(statSync(fresh).mode & 0o777, 0o700);
+  assert.ok(existsSync(join(fresh, '.canaveral-lab-home')));
+  assert.equal(lab.leakedEnvironment(), '', 'Lima variables other than LIMA_HOME reach limactl');
+
+  const refused = (home, pattern, args = ['create', 'cnv-lab-b']) => {
+    const before = lab.calls().length;
+    const result = lab.run(args, { CANAVERAL_LAB_HOME: home });
+    assert.equal(result.status, 1, `${home}: ${result.stderr}`);
+    assert.match(result.stderr, pattern);
+    assert.equal(lab.calls().length, before, `${home} reached limactl`);
+  };
+  const unmarked = join(lab.root, 'unmarked');
+  mkdirSync(unmarked, { mode: 0o700 });
+  refused(unmarked, /not a lab-owned Lima home/);
+  const shared = join(lab.root, 'shared');
+  mkdirSync(shared, { mode: 0o700 });
+  writeFileSync(join(shared, '.canaveral-lab-home'), '');
+  chmodSync(shared, 0o770);
+  refused(shared, /not writable by group or others/);
+  const linked = join(lab.root, 'linked');
+  symlinkSync(fresh, linked);
+  refused(linked, /not a symlink/);
+  refused(join(lab.root, 'absent', 'home'), /parent of the Lima home does not exist/);
+
+  lab.instance('cnv-lab-c');
+  mkdirSync(lab.path('_config'), { mode: 0o700 });
+  for (const file of ['user', 'user.pub', 'networks.yaml']) writeFileSync(lab.path('_config', file), '');
+  assert.equal(lab.run(['stop', 'cnv-lab-c']).status, 0);
+  for (const file of ['default.yaml', 'override.yaml', 'base.yaml', 'override.yml', '.hidden']) {
+    writeFileSync(lab.path('_config', file), 'mounts: [{location: "~", writable: true}]\n');
+    for (const args of [['create', 'cnv-lab-b'], ['start', 'cnv-lab-c'], ['run', 'cnv-lab-c', '--', 'true'], ['list']]) {
+      refused(lab.home, /configuration that Lima would merge/, args);
+    }
+    rmSync(lab.path('_config', file));
+  }
+  chmodSync(lab.path('_config'), 0o777);
+  refused(lab.home, /not private/, ['start', 'cnv-lab-c']);
+});
+
+// Invariant I: Lima's effective configuration is checked before every boot.
+test('boot refuses an effective Lima configuration outside the template', t => {
+  const lab = fixture(t);
+  assert.doesNotMatch(template, /^message:/m);
+  assert.match(template, /^mounts: \[\]$/m);
+  assert.match(template, /^propagateProxyEnv: false$/m);
+  const dir = lab.instance('cnv-lab-a');
+  for (const [patch, reason] of [
+    ['.config.mounts = [{location: "/Users", writable: true}]', 'mounts'],
+    ['.config.mounts = [{location: "/tmp/lima", writable: false}]', 'mounts'],
+    ['.config.base = ["template://default"]', 'base templates'],
+    ['.config.portForwards += [{guestPort: 22, hostIP: "0.0.0.0", hostPort: 2222}]', 'port forwards'],
+    ['.config.portForwards[0].ignore = false', 'port forwards'],
+    ['.config.portForwards[0].reverse = true', 'port forwards'],
+    ['.config.portForwards[0].guestPortRange = [1, 1024]', 'port forwards'],
+    ['.config.portForwards = []', 'port forwards'],
+    ['.config.networks += [{vzNAT: true}]', 'networks'],
+    ['.config.networks[0] = {lima: "shared"}', 'networks'],
+    ['.config.networks[0].socket = "/var/run/socket_vmnet"', 'networks'],
+    ['.config.copyToHost = [{guest: "/etc/passwd", host: "/tmp/x"}]', 'copyToHost'],
+    ['.config.additionalDisks = [{name: "data"}]', 'additional disks'],
+    ['.config.blockDevices = ["disk4"]', 'block devices'],
+    ['.config.provision = [{mode: "system", script: "true"}]', 'provision scripts'],
+    ['.config.caCerts.files = ["/etc/ssl/cert.pem"]', 'CA certificates'],
+    ['.config.ssh.forwardAgent = true', 'SSH forwarding'],
+    ['.config.ssh.loadDotSSHPubKeys = true', 'SSH forwarding'],
+    ['.config.vmOpts = {vz: {rosetta: {enabled: true}}}', 'Rosetta share'],
+    ['.config.video.display = "default"', 'display'],
+    ['.config.audio.device = "default"', 'audio'],
+    ['.config.propagateProxyEnv = true', 'host proxy environment'],
+    ['del(.config.propagateProxyEnv)', 'host proxy environment'],
+    ['.config.vmType = "qemu"', 'driver'],
+    ['.config.images = [{location: "https://example.invalid/other.img", arch: "aarch64"}] + .config.images', 'images'],
+    [`.disk = ${40 * GiB}`, 'CPU, memory or disk size'],
+    ['.cpus = 8', 'CPU, memory or disk size'],
+    ['.config.nestedVirtualization = false', 'nested virtualisation'],
+  ]) {
+    writeFileSync(join(dir, '.test-patch'), patch);
+    const result = lab.run(['start', 'cnv-lab-a']);
+    assert.equal(result.status, 1, patch);
+    assert.match(result.stderr, new RegExp(`differs from the lab template in: .*${reason}`), patch);
+    assert.equal(stateOf(dir), 'state config-refused');
+  }
+  assert.ok(!lab.calls().includes('start'), 'a refused configuration was booted');
+  rmSync(join(dir, '.test-patch'));
+  assert.equal(lab.run(['start', 'cnv-lab-a']).status, 0);
+  assert.equal(stateOf(dir), 'state ready');
+
+  const created = lab.run(['create', 'cnv-lab-b'], { LAB_TEST_CREATE_PATCH: '.config.mounts = [{location: "~", writable: true}]', LAB_TEST_FREE_KIB: '200000000' });
+  assert.equal(created.status, 1);
+  assert.match(created.stderr, /refusing to boot cnv-lab-b.*mounts/);
+  assert.equal(stateOf(lab.path('cnv-lab-b')), 'state config-refused');
+  assert.equal(lab.calls().filter(arg => arg === 'start').length, 1);
+  assert.match(lab.run(['list']).stdout, /cnv-lab-b\tlab\tconfig-refused\tStopped/);
+  assert.equal(lab.run(['clean', 'cnv-lab-b']).status, 0);
+  assert.equal(existsSync(lab.path('cnv-lab-b')), false);
+});
+
+// Invariant II: the stamp follows only this invocation's successful create.
+test('create stamps ownership only after its own create succeeded', t => {
+  const lab = fixture(t);
+  const name = 'cnv-lab-a';
+  const failed = lab.run(['create', name], { LAB_TEST_FAIL: 'create' });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /limactl create failed/);
+  assert.equal(read(lab.path('.canaveral-lab-pending', name)).match(/^state (.*)$/m)[1], 'create-failed');
+  assert.match(lab.run(['list']).stdout, /cnv-lab-a\tpending\tcreate-failed/);
+  assert.match(lab.run(['create', name]).stderr, /did not finish/);
+  const cleaned = lab.run(['clean', name]);
+  assert.equal(cleaned.status, 0, cleaned.stderr);
+  assert.match(cleaned.stdout, /no instance was created/);
+
+  const foreign = lab.run(['create', name], { LAB_TEST_FOREIGN_CREATE: '1' });
+  assert.equal(foreign.status, 1);
+  assert.match(foreign.stderr, /does not carry this create's token/);
+  assert.equal(existsSync(lab.path(name, '.canaveral-lab-owner')), false);
+  for (const verb of ['start', 'stop', 'destroy']) assert.match(lab.run([verb, name]).stderr, /not owned/);
+  const untouched = lab.run(['clean', name]);
+  assert.equal(untouched.status, 0, untouched.stderr);
+  assert.match(untouched.stdout, /left cnv-lab-a untouched/);
+  assert.ok(existsSync(lab.path(name, 'lima.yaml')));
+  assert.ok(!lab.calls().some(arg => ['start', 'stop', 'delete'].includes(arg)));
+  assert.match(lab.run(['list']).stdout, /cnv-lab-a\tforeign/);
+
+  const created = lab.run(['create', 'cnv-lab-b'], { LAB_TEST_FREE_KIB: '200000000' });
+  assert.equal(created.status, 0, created.stderr);
+  const stamp = read(lab.path('cnv-lab-b', '.canaveral-lab-owner'));
+  const own = /^token ([0-9a-f]{32})$/m.exec(stamp)[1];
+  assert.match(read(lab.path('cnv-lab-b', 'lima.yaml')), new RegExp(`^message: canaveral-lab-owner-${own}$`, 'm'));
+  // Lima writes lima.REJECTED.yaml to its working directory, so create runs in the private pending directory.
+  assert.equal(read(`${join(lab.root, 'calls')}.cwd`).trim(), realpathSync(lab.path('.canaveral-lab-pending')));
+  assert.equal(existsSync(lab.path('.canaveral-lab-pending', 'cnv-lab-b')), false);
+  assert.equal(stateOf(lab.path('cnv-lab-b')), 'state ready');
+
+  mkdirSync(lab.path('.canaveral-lab-lock'));
+  assert.match(lab.run(['create', 'cnv-lab-c']).stderr, /another lab lifecycle command is active/);
+});
+
+// Invariant III: memory, load and aggregate disk headroom are enforced.
 test('creation bounds capacity and subsequent lifecycle operations use the owned instance', t => {
   const lab = fixture(t);
   const name = 'cnv-lab-a';
-  assert.match(lab.run(['create', name], { LAB_TEST_FREE_KIB: '80000000' }).stderr, /80 GiB/);
-  assert.deepEqual(lab.calls(), []);
+  assert.match(lab.run(['create', name], { LAB_TEST_FREE_KIB: String(80 * 1024 * 1024 - 1) }).stderr, /80 GiB free/);
+  assert.match(lab.run(['create', name], { LAB_TEST_MEMORY_FREE: '38' }).stderr, /need 14 GiB of free memory/);
+  assert.match(lab.run(['create', name], { LAB_TEST_LOAD: '12.00' }).stderr, /load below 12/);
+  assert.ok(!lab.calls().includes('create'));
   lab.instance('cnv-lab-b');
   lab.instance('cnv-lab-c');
-  const full = lab.run(['create', name], { LAB_TEST_INSTANCE_STATUS: 'Running' });
+  const full = lab.run(['create', name], { LAB_TEST_INSTANCE_STATUS: 'Running', LAB_TEST_FREE_KIB: '200000000' });
   assert.equal(full.status, 1);
   assert.match(full.stderr, /two lab instances/);
   assert.ok(!lab.calls().includes('create'));
-  const created = lab.run(['create', name, '--no-nested']);
+  const created = lab.run(['create', name, '--no-nested'], { LAB_TEST_MEMORY_FREE: '39', LAB_TEST_FREE_KIB: String(140 * 1024 * 1024) });
   assert.equal(created.status, 0, created.stderr);
   assert.equal(lab.run(['stop', name]).status, 0);
-  assert.equal(lab.run(['start', name]).status, 0);
+  assert.equal(lab.run(['start', name], { LAB_TEST_FREE_KIB: String(140 * 1024 * 1024) }).status, 0);
   assert.equal(lab.run(['destroy', name]).status, 0);
+  assert.equal(existsSync(lab.path(name)), false);
   const calls = lab.calls();
   assert.ok(calls.includes('--nested-virt=false'));
   assert.ok(!calls.includes('--force'));
@@ -153,26 +333,122 @@ test('creation bounds capacity and subsequent lifecycle operations use the owned
   for (const verb of ['create', 'start', 'stop', 'delete']) assert.ok(calls.includes(verb));
 });
 
+test('disk headroom counts every lab disk at its maximum size', t => {
+  const lab = fixture(t);
+  const other = lab.instance('cnv-lab-b');
+  writeFileSync(join(other, '.test-shape'), JSON.stringify({ cpus: 4, memory: 6 * GiB, disk: 10 * GiB, nested: true }));
+  // 10 GiB existing + 30 GiB requested + 50 GiB margin.
+  const needed = 90 * 1024 * 1024;
+  assert.match(lab.run(['create', 'cnv-lab-a'], { LAB_TEST_FREE_KIB: String(needed - 1) }).stderr, /need at least 90 GiB free/);
+  writeFileSync(join(other, 'disk'), Buffer.alloc(4 * 1024 * 1024, 1));
+  const used = Number(spawnSync('du', ['-k', join(other, 'disk')], { encoding: 'utf8' }).stdout.split(/\s/)[0]);
+  assert.ok(used > 0);
+  assert.equal(lab.run(['create', 'cnv-lab-a'], { LAB_TEST_FREE_KIB: String(needed - used - 1) }).status, 1);
+  assert.ok(!lab.calls().includes('create'));
+  const fits = lab.run(['create', 'cnv-lab-a'], { LAB_TEST_FREE_KIB: String(needed - used) });
+  assert.equal(fits.status, 0, fits.stderr);
+  writeFileSync(join(other, '.test-patch'), 'del(.disk)');
+  assert.match(lab.run(['start', 'cnv-lab-a'], { LAB_TEST_FREE_KIB: '900000000' }).stderr, /maximum disk size of every Lima instance/);
+});
+
+// Invariant III: a failed or interrupted boot stops the guest it started.
+test('failed or interrupted boots stop the guest and leave a listed recoverable state', async t => {
+  const lab = fixture(t);
+  const provision = lab.run(['create', 'cnv-lab-a'], { LAB_TEST_FAIL: 'provision' });
+  assert.equal(provision.status, 1);
+  assert.match(provision.stderr, /provisioning failed; cnv-lab-a was marked provision-failed and stopped if this command started it/);
+  assert.deepEqual(lab.calls().slice(-3), ['--tty=false', 'stop', 'cnv-lab-a']);
+  assert.equal(stateOf(lab.path('cnv-lab-a')), 'state provision-failed');
+  assert.equal(existsSync(lab.path('cnv-lab-a', '.canaveral-lab-provisioned')), false);
+  assert.match(lab.run(['list']).stdout, /cnv-lab-a\tlab\tprovision-failed\tStopped/);
+  assert.equal(lab.run(['start', 'cnv-lab-a']).status, 0);
+  assert.equal(stateOf(lab.path('cnv-lab-a')), 'state ready');
+  assert.match(lab.run(['clean', 'cnv-lab-a']).stderr, /is ready; use lab stop and lab destroy/);
+
+  const boot = lab.run(['create', 'cnv-lab-b'], { LAB_TEST_FAIL: 'start', LAB_TEST_FREE_KIB: '200000000' });
+  assert.equal(boot.status, 1);
+  assert.equal(stateOf(lab.path('cnv-lab-b')), 'state boot-failed');
+  assert.deepEqual(lab.calls().slice(-3), ['--tty=false', 'stop', 'cnv-lab-b']);
+
+  const running = lab.instance('cnv-lab-running', 'owned', { state: 'created' });
+  writeFileSync(join(running, '.test-status'), 'Running');
+  const before = lab.calls().length;
+  const kept = lab.run(['start', 'cnv-lab-running'], { LAB_TEST_FAIL: 'provision', LAB_TEST_FREE_KIB: '900000000' });
+  assert.equal(kept.status, 1);
+  assert.ok(!lab.calls().slice(before).some(arg => ['start', 'stop'].includes(arg)), 'a guest the harness did not start was started or stopped');
+  assert.equal(stateOf(running), 'state provision-failed');
+  rmSync(running, { recursive: true });
+
+  for (const point of ['start', 'provision']) {
+    const name = `cnv-lab-${point}`;
+    lab.instance(name, 'owned', { state: 'created' });
+    const interrupted = await lab.interrupt(['start', name], { LAB_TEST_HANG: point, LAB_TEST_FREE_KIB: '900000000' });
+    assert.equal(interrupted.status, 143, interrupted.stderr);
+    assert.match(interrupted.stderr, /interrupted; the guest was stopped/);
+    assert.deepEqual(lab.calls().slice(-3), ['--tty=false', 'stop', name]);
+    assert.equal(stateOf(lab.path(name)), 'state interrupted');
+    assert.equal(existsSync(lab.path('.canaveral-lab-lock')), false, 'the lifecycle lock was not released');
+  }
+  assert.match(lab.run(['list']).stdout, /cnv-lab-provision\tlab\tinterrupted\tStopped/);
+  writeFileSync(lab.path('cnv-lab-provision', '.test-status'), 'Running');
+  assert.match(lab.run(['clean', 'cnv-lab-provision']).stderr, /not stopped/);
+  rmSync(lab.path('cnv-lab-provision', '.test-status'));
+  const cleaned = lab.run(['clean', 'cnv-lab-provision']);
+  assert.equal(cleaned.status, 0, cleaned.stderr);
+  assert.match(cleaned.stdout, /removed cnv-lab-provision \(state interrupted\)/);
+  assert.equal(existsSync(lab.path('cnv-lab-provision')), false);
+});
+
+// Invariants II and III: an interrupted create stays recognisable by its token.
+test('interrupted create leaves a pending record that clean resolves without adopting foreign instances', async t => {
+  const lab = fixture(t);
+  for (const replaced of [false, true]) {
+    const name = replaced ? 'cnv-lab-b' : 'cnv-lab-a';
+    const interrupted = await lab.interrupt(['create', name], { LAB_TEST_HANG: 'create' });
+    assert.equal(interrupted.status, 143, interrupted.stderr);
+    assert.match(interrupted.stderr, /create interrupted/);
+    assert.equal(existsSync(lab.path('.canaveral-lab-lock')), false);
+    const record = read(lab.path('.canaveral-lab-pending', name));
+    assert.match(record, /^state interrupted$/m);
+    const pendingToken = /^token ([0-9a-f]{32})$/m.exec(record)[1];
+    assert.match(read(lab.path(name, 'lima.yaml')), new RegExp(`canaveral-lab-owner-${pendingToken}`));
+    assert.equal(existsSync(lab.path(name, '.canaveral-lab-owner')), false);
+    assert.match(lab.run(['stop', name]).stderr, /not owned/);
+    assert.match(lab.run(['create', name]).stderr, /did not finish/);
+    assert.match(lab.run(['list']).stdout, new RegExp(`${name}\\tpending\\tinterrupted\\tclean with lab clean ${name}`));
+    if (replaced) writeFileSync(lab.path(name, 'lima.yaml'), template);
+    const before = lab.calls().filter(arg => arg === 'delete').length;
+    const cleaned = lab.run(['clean', name]);
+    assert.equal(cleaned.status, 0, cleaned.stderr);
+    assert.equal(lab.calls().filter(arg => arg === 'delete').length, before + (replaced ? 0 : 1));
+    assert.equal(existsSync(lab.path(name)), replaced);
+    assert.equal(existsSync(lab.path('.canaveral-lab-pending', name)), false);
+  }
+  assert.ok(!lab.calls().includes('start'));
+});
+
 test('cluster profile sizes three guests and reserves host resources', t => {
   const lab = fixture(t);
-  lab.executable('ps', '#!/bin/sh\nexit 0\n');
-  lab.executable('memory_pressure', '#!/bin/sh\nprintf "System-wide memory free percentage: 91%%\\n"\n');
-  lab.executable('sysctl', '#!/bin/sh\ncase "$2" in hw.logicalcpu) echo "${LAB_TEST_CPUS:-14}" ;; hw.memsize) echo 38654705664 ;; vm.loadavg) echo "{ ${LAB_TEST_LOAD:-5.32} 5.50 5.47 }" ;; esac\n');
   const profile = { CANAVERAL_LAB_PROFILE: 'cluster', LAB_TEST_FREE_KIB: '110000000' };
   const create = (name, env = {}) => lab.run(['create', name], { ...profile, ...env });
-  assert.match(create('cnv-lab-c1', { LAB_TEST_FREE_KIB: '100000000' }).stderr, /98 GiB/);
+  assert.match(create('cnv-lab-c1', { LAB_TEST_FREE_KIB: String(66 * 1024 * 1024 - 1) }).stderr, /66 GiB/);
   assert.match(create('cnv-lab-c1', { LAB_TEST_CPUS: '9' }).stderr, /four logical CPUs/);
   assert.match(create('cnv-lab-c1', { LAB_TEST_LOAD: '12' }).stderr, /load below 12/);
+  assert.match(create('cnv-lab-c1', { LAB_TEST_MEMORY_FREE: '55' }).stderr, /need 20 GiB of free memory/);
   assert.equal(create('cnv-lab-c1').status, 0);
   assert.equal(create('cnv-lab-c2', { LAB_TEST_INSTANCE_STATUS: 'Running' }).status, 0);
+  assert.match(create('cnv-lab-c3', { LAB_TEST_INSTANCE_STATUS: 'Running', LAB_TEST_FREE_KIB: String(98 * 1024 * 1024 - 1) }).stderr, /98 GiB/);
   assert.equal(create('cnv-lab-c3', { LAB_TEST_INSTANCE_STATUS: 'Running' }).status, 0);
   assert.match(create('cnv-lab-c4', { LAB_TEST_INSTANCE_STATUS: 'Running' }).stderr, /three cluster guests/);
+  assert.match(create('cnv-lab-c4').stderr, /already has three guests/);
   for (const arg of ['--cpus=2', '--memory=4', '--disk=16', '--nested-virt=false']) {
     assert.equal(lab.calls().filter(call => call === arg).length, 3);
   }
   assert.equal(lab.calls().join(' ').match(/bash -s -- cluster/g)?.length, 3);
+  assert.match(lab.run(['start', 'cnv-lab-c1']).stderr, /requires the cluster capacity profile/);
   lab.instance('cnv-lab-legacy');
-  assert.match(create('cnv-lab-c4').stderr, /dedicated Lima home/);
+  assert.match(lab.run(['start', 'cnv-lab-legacy'], profile).stderr, /created without the cluster profile/);
+  assert.match(create('cnv-lab-c5').stderr, /dedicated Lima home/);
 });
 
 test('cluster provisioning supplies network tools and persists IPv4 forwarding', t => {
@@ -223,7 +499,7 @@ test('HTTP forwarding uses only an owned guest and one foreground loopback tunne
   const instance = lab.instance('cnv-lab-a');
   writeFileSync(join(instance, 'ssh.known_hosts'), '');
   writeFileSync(join(lab.root, 'identity'), '');
-  lab.executable('limactl', '#!/bin/sh\njq -cn --arg identity "$LIMA_HOME/identity" --arg address "${LAB_TEST_SSH_ADDRESS:-127.0.0.1}" \'{status:"Running",sshAddress:$address,sshLocalPort:22022,IdentityFile:$identity,config:{user:{name:"guest"}}}\'\n');
+  lab.executable('limactl', `#!/bin/sh\njq -cn --arg identity "${join(lab.root, 'identity')}" --arg address "\${LAB_TEST_SSH_ADDRESS:-127.0.0.1}" '{status:"Running",sshAddress:$address,sshLocalPort:22022,IdentityFile:$identity,config:{user:{name:"guest"}}}'\n`);
   lab.executable('ssh', '#!/bin/sh\nprintf "%s\\0" ssh "$@" >> "$LAB_TEST_CALLS"\nexit 47\n');
   assert.equal(lab.run(['forward', 'cnv-lab-a', '0', '8080']).status, 2);
   assert.equal(lab.run(['forward', 'cnv-lab-a', '18080', '65536']).status, 2);
@@ -248,6 +524,7 @@ test('cluster recipe is read-only and runtime installation is sent only to an ow
   assert.match(recipe.stdout, /service create/);
   assert.match(recipe.stdout, /cargo build --locked -p canaverald/);
   assert.match(recipe.stdout, /require exactly 200/);
+  assert.match(recipe.stdout, /compatible ref that main does not yet provide/);
   assert.equal(lab.run(['container-runtime', 'cnv-lab-foreign']).status, 1);
   assert.deepEqual(lab.calls(), []);
   lab.instance('cnv-lab-a');
@@ -293,11 +570,27 @@ test('sync archives source edits without Git metadata or ignored build products'
   assert.deepEqual(members.stdout.trim().split('\n').sort(), ['./.gitignore', './source file']);
 });
 
-function runPinnedFixture(t, verb) {
-  const lab = fixture(t);
-  const name = 'cnv-lab-a';
-  lab.instance(name);
+// The paths each native suite needs from REF (invariant IV).
+const suiteFiles = {
+  'networks-native': {
+    'rust-toolchain.toml': '', 'Cargo.lock': '',
+    'crates/canaveral-network/Cargo.toml': '[features]\nnative-fixture = []\n',
+    'crates/canaveral-network/tests/project_network_native.rs': '',
+  },
+  'mesh-native': {
+    'rust-toolchain.toml': '', 'Cargo.lock': '', 'script/core/package-lock.json': '',
+    'script/core/check-coverage.mjs': '', 'script/core/linux-mesh.coverage.mjs': '',
+    'script/core/linux-mesh-fixture.test.mjs': '', 'script/test_mesh_linux.sh': '',
+    'crates/canaverald/tests/mesh_linux_wire.rs': '',
+  },
+  'executor-native': {
+    'script/core/package-lock.json': '', 'script/core/host-executor-fixture.sh': '',
+  },
+};
+
+function commitFixture(lab, files) {
   const worktree = join(lab.root, 'fixture source');
+  rmSync(worktree, { recursive: true, force: true });
   mkdirSync(worktree);
   const git = (...args) => {
     const result = spawnSync('git', args, { cwd: worktree, encoding: 'utf8' });
@@ -305,13 +598,23 @@ function runPinnedFixture(t, verb) {
     return result.stdout.trim();
   };
   git('init', '-q');
-  writeFileSync(join(worktree, 'fixture'), 'pinned\n');
-  git('add', 'fixture');
+  for (const [path, content] of Object.entries({ fixture: 'pinned\n', ...files })) {
+    mkdirSync(join(worktree, path, '..'), { recursive: true });
+    writeFileSync(join(worktree, path), content);
+  }
+  git('add', '.');
   const tree = git('write-tree');
   const ref = git('-c', 'user.name=Lab Fixture', '-c', 'user.email=lab@example.invalid',
     '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'Fixture source');
   writeFileSync(join(worktree, 'fixture'), 'unsynced edit\n');
+  return { worktree, ref };
+}
 
+function runPinnedFixture(t, verb) {
+  const lab = fixture(t);
+  const name = 'cnv-lab-a';
+  lab.instance(name);
+  const { worktree, ref } = commitFixture(lab, suiteFiles[verb]);
   const result = lab.run([verb, name, worktree, ref]);
   assert.equal(result.status, 0, result.stderr);
   const source = spawnSync('tar', ['-xOf', lab.archive, 'fixture'], { encoding: 'utf8' });
@@ -323,7 +626,7 @@ function runPinnedFixture(t, verb) {
   return calls;
 }
 
-test('networks-native runs the hosted packet fixture on a pinned guest snapshot', t => {
+test('networks-native dispatches the packet fixture command to a pinned guest snapshot', t => {
   const calls = runPinnedFixture(t, 'networks-native');
   assert.deepEqual(calls.slice(calls.indexOf('CNV_NETWORK_FIXTURE=1')), [
     'CNV_NETWORK_FIXTURE=1', 'cargo', 'test', '-p', 'canaveral-network',
@@ -331,7 +634,7 @@ test('networks-native runs the hosted packet fixture on a pinned guest snapshot'
   ]);
 });
 
-test('mesh-native runs the hosted mesh wire job on a pinned guest snapshot', t => {
+test('mesh-native dispatches the mesh wire job commands to a pinned guest snapshot', t => {
   const calls = runPinnedFixture(t, 'mesh-native');
   assert.deepEqual(calls.slice(-3, -1), ['bash', '-ec']);
   assert.deepEqual(calls.at(-1).trim().split('\n').map(line => line.trim()), [
@@ -343,7 +646,7 @@ test('mesh-native runs the hosted mesh wire job on a pinned guest snapshot', t =
   ]);
 });
 
-test('executor-native runs the enrolled host fixture in guest scratch space', t => {
+test('executor-native dispatches the enrolled host fixture command with guest scratch space', t => {
   const calls = runPinnedFixture(t, 'executor-native');
   assert.deepEqual(calls.slice(-3, -1), ['bash', '-ec']);
   assert.deepEqual(calls.at(-1).trim().split('\n').map(line => line.trim()), [
@@ -352,6 +655,38 @@ test('executor-native runs the enrolled host fixture in guest scratch space', t 
     'trap \'rmdir -- "$scratch"\' EXIT',
     'TMPDIR="$scratch" bash script/core/host-executor-fixture.sh',
   ]);
+});
+
+// Invariant IV: a ref without a suite's files fails before the guest changes.
+test('native suites refuse a ref that lacks their files before syncing', t => {
+  const lab = fixture(t);
+  lab.instance('cnv-lab-a');
+  for (const [verb, files] of Object.entries(suiteFiles)) {
+    const { worktree, ref } = commitFixture(lab, {});
+    const result = lab.run([verb, 'cnv-lab-a', worktree, ref]);
+    assert.equal(result.status, 1, verb);
+    for (const path of Object.keys(files)) assert.ok(result.stderr.includes(path), `${verb}: ${path}`);
+    assert.match(result.stderr, /main does not yet provide it\. Nothing was synced/);
+    const unknown = lab.run([verb, 'cnv-lab-a', worktree, 'no-such-ref']);
+    assert.match(unknown.stderr, /cannot resolve REF/);
+  }
+  const { worktree, ref } = commitFixture(lab, {
+    ...suiteFiles['networks-native'], 'crates/canaveral-network/Cargo.toml': '[features]\n',
+  });
+  assert.match(lab.run(['networks-native', 'cnv-lab-a', worktree, ref]).stderr, /Cargo feature native-fixture/);
+  assert.deepEqual(lab.calls(), []);
+  assert.equal(existsSync(lab.archive), false);
+
+  const guest = join(lab.root, 'guest source');
+  mkdirSync(guest);
+  lab.executable('uname', '#!/bin/sh\necho aarch64\n');
+  lab.executable('curl', '#!/bin/sh\nprintf "%s\\0" curl "$@" >> "$LAB_TEST_CALLS"\nexit 1\n');
+  const runtime = spawnSync('bash', [fileURLToPath(new URL('./container-runtime.sh', import.meta.url))], {
+    cwd: guest, env: { ...process.env, PATH: `${join(lab.root, 'bin')}:${process.env.PATH}`, LAB_TEST_CALLS: join(lab.root, 'calls') }, encoding: 'utf8',
+  });
+  assert.equal(runtime.status, 1);
+  assert.match(runtime.stderr, /lacks crates\/host-installer\/src\/pins\.json/);
+  assert.deepEqual(lab.calls(), []);
 });
 
 test('project probe validates arguments before Lima and runs only in an owned guest', t => {
@@ -608,34 +943,67 @@ test('macOS restore fetch requires caller-provided signing before host operation
   assert.match(run.stderr, /CNV_APPLE_SIGN_IDENTITY is required/);
 });
 
-test('macOS restore staging requires Mac and refuses to replace a destination', (t) => {
-  if (process.platform !== 'darwin') {
+
+// Each platform registers its own test name, so the per-platform coverage
+// jobs cannot satisfy one platform's capability with the other's branch.
+if (process.platform === 'darwin') {
+  test('macOS restore staging clones on one volume and refuses to replace a destination', (t) => {
+    const root = mkdtempSync('/tmp/cnv-clone-test.');
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const swift = fileURLToPath(new URL('./apple-restore.swift', import.meta.url));
+    const tool = join(root, 'apple-restore');
+    const build = spawnSync('swiftc', ['-parse-as-library', '-module-cache-path', join(root, 'cache'), swift, '-o', tool], { encoding: 'utf8' });
+    assert.equal(build.status, 0, build.stderr);
+    const source = join(root, 'source');
+    const destination = join(root, 'destination');
+    writeFileSync(source, 'source data');
+    const clone = () => spawnSync(tool, ['clone', source, destination], { encoding: 'utf8' });
+    const staged = clone();
+    assert.equal(staged.status, 0, staged.stderr);
+    assert.match(staged.stdout, /same volume and clonefile succeeded/);
+    assert.equal(readFileSync(destination, 'utf8'), 'source data');
+    writeFileSync(destination, 'existing data');
+    const refused = clone();
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /clonefile failed/);
+    assert.equal(readFileSync(destination, 'utf8'), 'existing data');
+    assert.equal(readFileSync(source, 'utf8'), 'source data');
+  });
+} else {
+  test('macOS restore rehearsal is refused off macOS before host operations', () => {
     const apple = fileURLToPath(new URL('./apple', import.meta.url));
     const run = spawnSync(apple, ['source', 'ref', 'evidence', 'macos', 'image', 'a'.repeat(64)], {
       env: { ...process.env, CNV_APPLE_SIGN_IDENTITY: 'fixture' }, encoding: 'utf8',
     });
     assert.equal(run.status, 1);
     assert.match(run.stderr, /non-root user on an Apple silicon Mac/);
-    return;
-  }
-  const root = mkdtempSync('/tmp/cnv-clone-test.');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const swift = fileURLToPath(new URL('./apple-restore.swift', import.meta.url));
-  const tool = join(root, 'apple-restore');
-  const build = spawnSync('swiftc', ['-parse-as-library', '-module-cache-path', join(root, 'cache'), swift, '-o', tool], { encoding: 'utf8' });
-  assert.equal(build.status, 0, build.stderr);
-  const source = join(root, 'source');
-  const destination = join(root, 'destination');
-  writeFileSync(source, 'source data');
-  const clone = () => spawnSync(tool, ['clone', source, destination], { encoding: 'utf8' });
-  const staged = clone();
-  assert.equal(staged.status, 0, staged.stderr);
-  assert.match(staged.stdout, /same volume and clonefile succeeded/);
-  assert.equal(readFileSync(destination, 'utf8'), 'source data');
-  writeFileSync(destination, 'existing data');
-  const refused = clone();
-  assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /clonefile failed/);
-  assert.equal(readFileSync(destination, 'utf8'), 'existing data');
-  assert.equal(readFileSync(source, 'utf8'), 'source data');
+  });
+}
+
+// Invariant IV for the Apple examples: the ref is checked before any build.
+test('Apple rehearsal refuses a ref without the VM driver types before building', t => {
+  const lab = fixture(t);
+  const apple = fileURLToPath(new URL('./apple', import.meta.url));
+  const evidence = join(lab.root, 'evidence');
+  mkdirSync(evidence, { mode: 0o700 });
+  const env = { ...process.env, PATH: `${join(lab.root, 'bin')}:${process.env.PATH}`, CNV_APPLE_SIGN_IDENTITY: 'Apple Development: fixture' };
+  const rehearse = (worktree, ref, extra = []) => spawnSync(apple, [worktree, ref, evidence, ...extra], { env, encoding: 'utf8' });
+  const main = commitFixture(lab, { 'crates/canaveral-vm/Cargo.toml': '', 'crates/canaveral-vm/src/lib.rs': 'pub struct VmSpec;\n' });
+  const linux = rehearse(main.worktree, main.ref);
+  assert.equal(linux.status, 1);
+  assert.match(linux.stderr, /lacks: SupervisorToken in crates\/canaveral-vm\/src\. These examples need a compatible ref; main does not yet provide it/);
+  const macos = rehearse(main.worktree, main.ref, ['macos', join(lab.root, 'restore.ipsw'), 'a'.repeat(64)]);
+  assert.match(macos.stderr, /SupervisorToken.*MacOsInstallation.*MacOsRestoreImage.*MacOsRestoreStaging/);
+  const bare = commitFixture(lab, {});
+  assert.match(rehearse(bare.worktree, bare.ref).stderr, /lacks: crates\/canaveral-vm\/Cargo\.toml/);
+  const compatible = commitFixture(lab, {
+    'crates/canaveral-vm/Cargo.toml': '',
+    'crates/canaveral-vm/src/lib.rs': 'pub struct SupervisorToken;\npub struct MacOsRestoreImage;\npub enum MacOsRestoreStaging {}\n',
+    'crates/canaveral-vm/src/apple.rs': 'pub struct MacOsInstallation;\n',
+  });
+  writeFileSync(join(evidence, 'existing'), '');
+  const passed = rehearse(compatible.worktree, compatible.ref, ['macos', join(lab.root, 'restore.ipsw'), 'a'.repeat(64)]);
+  assert.equal(passed.status, 1);
+  assert.doesNotMatch(passed.stderr, /lacks/);
+  assert.match(passed.stderr, /evidence directory must be empty/);
 });

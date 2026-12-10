@@ -1,5 +1,14 @@
 # Three-guest Linux cluster rehearsal
 
+**Requires a compatible ref that main does not yet provide.** This recipe
+uses `script/core/host-executor-fixture.sh`, the `canaveral-network` crate,
+the daemon `mesh_linux_wire` test, `script/provision_mesh_linux.sh` and
+`script/lib/mesh_linux_links.sh`, and none of them is on main. Choose a
+ref that contains them. The `networks-native`, `mesh-native` and
+`executor-native` commands check their own files in the ref and stop before
+syncing when one is missing. The other steps below do not check the ref
+first; check it yourself before running them.
+
 ## Provision and build
 
 Set `CANAVERAL_LAB_PROFILE=cluster` and set `CANAVERAL_LAB_HOME` to a
@@ -63,8 +72,9 @@ runtime pins into each fresh guest before running
 `"$lab" container-runtime "$guest"`. The
 installer checks the sizes and SHA-256 digests in the synced ARM64 pins and installs
 containerd, ctr, containerd-shim-runc-v2 and runc under
-`/opt/canaveral-container-runtime`. This lab verified containerd **2.4.2**
-and runc **1.5.3**. For a retained guest, verify those binaries and their
+`/opt/canaveral-container-runtime`. A prior run on its named ref verified
+containerd **2.4.2** and runc **1.5.3**; that is unverified for this pull
+request. For a retained guest, verify those binaries and their
 versions against the synced pins before reusing them.
 
 ```sh
@@ -115,7 +125,8 @@ done
 
 Check for cgroup v2 CPU, memory and PID controllers. From each guest,
 ping both other guests' displayed Lima `user-v2` addresses and check TCP/22.
-The preparation run passed all six directed ICMP and TCP/22 checks and
+A prior preparation run on its named ref passed all six directed ICMP and
+TCP/22 checks (unverified for this pull request) and
 exchanged UDP/41820 probes between all peers with temporary listeners.
 The baseline sockets included UDP/5353 for mDNS and UDP/68 for DHCP,
 with DNS on loopback. Provisioning leaves no daemon or HTTP listener.
@@ -634,6 +645,11 @@ tasks with PIDs and the workload cgroups with process count and `frozen`.
   Start the control unit again with the same arguments and environment.
   The gate must reopen and every replica must come back.
 
+## Recorded results
+
+Each section below records a prior run on the ref it names. None was rerun
+for this pull request, so none is evidence for it.
+
 ## Result at 021928ad (single-machine rehearsal)
 
 These results come from three guests on one Mac. They are not
@@ -939,7 +955,7 @@ namespace, with a /26 slice per host in a /20 per project.
   logged and traffic stayed down until the routes were added by hand;
   with both drop-ins, nothing was interrupted.
 
-## Result at 28c086b9: phase 6 acceptance (single-machine rehearsal)
+## Historical mesh and container rehearsal at 28c086b9
 
 The same three guests on one Mac ran this result. It is not
 separate-machine acceptance. 28c086b9 contains 17e5ebc1, which adds the
@@ -1016,7 +1032,7 @@ KeepConfiguration=dhcp
 Without them, rerun `provision_mesh_linux.sh prepare` with the host's
 original arguments after networkd restarts.
 
-## Phase 6 follow-up at 4cd7de88 and 9e87f027 (single-machine rehearsal)
+## Historical mesh and executor follow-up
 
 The same three guests on one Mac ran these checks. They are not
 separate-machine acceptance. 9e87f027 replaced 28c086b9 on all three
