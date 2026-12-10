@@ -3629,10 +3629,9 @@ async fn edit_node_budget_refusal_matches_contract() {
         before.json()["cluster"]["reservationLimit"],
         MAX_NODE_RESERVATIONS
     );
-    assert_eq!(
-        before.json()["cluster"]["failoverReservationSlots"],
-        FAILOVER_RESERVATION_SLOTS
-    );
+    assert!(before.json()["cluster"]
+        .get("failoverReservationSlots")
+        .is_none());
     let version = before.json()["version"].as_u64().unwrap();
     let zero = Resources::default();
     let cases = [

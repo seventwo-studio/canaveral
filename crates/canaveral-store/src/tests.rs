@@ -1603,7 +1603,7 @@ async fn rejects_invalid_snapshots_without_replacing_state() {
 }
 
 #[tokio::test]
-async fn snapshot_with_a_ledger_past_the_reservation_limit_is_refused() {
+async fn snapshot_install_checks_the_ordinary_reservation_limit_by_provenance() {
     use canaveral_domain::{
         Bucket, CapacityLedger, HostRole, ReservationRequest, Resources, Transaction, WorkloadKind,
         MAX_NODE_RESERVATIONS,
@@ -1612,9 +1612,10 @@ async fn snapshot_with_a_ledger_past_the_reservation_limit_is_refused() {
     let source = create(&dir.path().join("store.db")).await;
     bootstrap(&source).await;
     let node_id = source.marker().node_id;
-    let ledger = |count: usize| {
+    // `ordinary` permanent reservations, then `claims` failover claims.
+    let ledger = |ordinary: usize, claims: usize| {
         let mut ledger = CapacityLedger::default();
-        for index in 0..count {
+        for index in 0..ordinary + claims {
             let workload_id = Uuid::from_u128(index as u128 + 1);
             ledger.reservations.insert(
                 workload_id,
@@ -1631,6 +1632,7 @@ async fn snapshot_with_a_ledger_past_the_reservation_limit_is_refused() {
                         ..Resources::default()
                     },
                     borrowed: Resources::default(),
+                    failover: index >= ordinary,
                 },
             );
         }
@@ -1660,28 +1662,44 @@ async fn snapshot_with_a_ledger_past_the_reservation_limit_is_refused() {
     .await
     .unwrap();
 
-    // Rows written below admission bypass the limit only to build the image.
-    write(ledger(MAX_NODE_RESERVATIONS + 1)).await.unwrap();
-    let mut over = snapshot::build(&source.database).await.unwrap();
-    let error = snapshot::install(
-        &receiver.database,
-        over.meta.clone(),
-        copy_snapshot(&mut over.snapshot),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "snapshot ledger exceeds the node reservation limit"
-    );
-    assert_eq!(receiver.health().await.unwrap().last_applied, None);
-    assert!(snapshot::current(&receiver.database)
+    // Rows written below admission bypass the limit only to build the images.
+    let mut relabelled = ledger(MAX_NODE_RESERVATIONS, 0);
+    let mut environment = relabelled.reservations.pop_last().unwrap().1;
+    environment.bucket = Bucket::Ephemeral;
+    environment.failover = true;
+    relabelled
+        .reservations
+        .insert(environment.workload_id, environment);
+    for (image, reason) in [
+        (
+            ledger(MAX_NODE_RESERVATIONS + 1, 0),
+            "snapshot ledger exceeds the node reservation limit",
+        ),
+        // An ordinary reservation marked as a failover claim does not
+        // escape the count.
+        (relabelled, "snapshot ledger holds an invalid reservation"),
+    ] {
+        write(image).await.unwrap();
+        let mut refused = snapshot::build(&source.database).await.unwrap();
+        let error = snapshot::install(
+            &receiver.database,
+            refused.meta.clone(),
+            copy_snapshot(&mut refused.snapshot),
+        )
         .await
-        .unwrap()
-        .is_none());
+        .unwrap_err();
+        assert_eq!(error.to_string(), reason);
+        assert_eq!(receiver.health().await.unwrap().last_applied, None);
+        assert!(snapshot::current(&receiver.database)
+            .await
+            .unwrap()
+            .is_none());
+    }
 
-    // A ledger at the limit restores.
-    write(ledger(MAX_NODE_RESERVATIONS)).await.unwrap();
+    // Ordinary reservations at the limit restore with failover claims past
+    // it, and provenance survives the restore.
+    let accepted = ledger(MAX_NODE_RESERVATIONS, 8);
+    write(accepted.clone()).await.unwrap();
     let at_limit = snapshot::build(&source.database).await.unwrap();
     snapshot::install(&receiver.database, at_limit.meta, at_limit.snapshot)
         .await
@@ -1693,10 +1711,7 @@ async fn snapshot_with_a_ledger_past_the_reservation_limit_is_refused() {
         })
         .await
         .unwrap();
-    assert_eq!(
-        restored,
-        Some(Record::CapacityLedger(ledger(MAX_NODE_RESERVATIONS)))
-    );
+    assert_eq!(restored, Some(Record::CapacityLedger(accepted)));
     receiver.shutdown().await.unwrap();
     source.shutdown().await.unwrap();
 }
@@ -2778,6 +2793,7 @@ async fn plan_placement_loads_full_sqlite_snapshot() {
                                 ..Resources::default()
                             },
                             borrowed: Resources::default(),
+                            failover: false,
                         },
                     );
                     rows.put(

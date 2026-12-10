@@ -74,7 +74,6 @@ impl PlacementRequest {
             || self.resources == Resources::default()
             || self.resources != self.resources.min_wire_limit()
             || self.excluded_nodes.len() > 64
-            || (self.failover && self.bucket != Bucket::Permanent)
             || (self.preemptible && self.bucket != Bucket::Ephemeral)
             || (self.workload_kind == WorkloadKind::MacosGuest && self.role != HostRole::Vm)
             || (self.workload_kind == WorkloadKind::IosSimulator
@@ -82,7 +81,11 @@ impl PlacementRequest {
         {
             return Err(ErrorCode::InvalidRequest);
         }
-        Ok(())
+        crate::ReservationRequest::check_failover_claim(
+            self.failover,
+            self.bucket,
+            self.preemptible,
+        )
     }
 }
 

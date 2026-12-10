@@ -49,9 +49,10 @@ Raft format 3 identifies the combined format, which carries first-owner setup
 state, recorded outcomes and changes, and cluster commands and records.
 Raft format 4 adds placement holds, assignment commands, the scheduler
 receipt queue, node tenancy and workload metadata on assignment records.
-Raft format 5 applies the node reservation limit of 1,024 with 64 slots held
-for failover claims, so an assignment that format 4 accepted can be rejected;
-its rejection code is new in outcome version 1. Voter data carries the node
+Raft format 5 stores failover provenance on each reservation and applies
+the limit of 1,024 ordinary reservations per node, from which failover claims
+are exempt, so an assignment that format 4 accepted can be rejected; its
+rejection code is new in outcome version 1. Voter data carries the node
 ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
@@ -64,14 +65,18 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP02`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP03`. Format 3 carries the failover
+provenance of each reservation; the store refuses format 2 and earlier
+images rather than installing them under the reservation limit. Each JSON frame has an eight-byte
 big-endian length. The header holds the installation ID, epoch, last applied
 log ID, committed membership with its log ID, retained change floor, latest
 cursor and number of record frames. Records follow in encoded-key order and
 changes in cursor order. The footer holds the total file length and the
 CRC-64/ECMA-182 of the preceding bytes as eight-byte big-endian integers.
-The store requires format 2 and its record count, and refuses an image whose
-capacity ledger holds more than 1,024 reservations. Files are staged privately
+The store requires format 3 and its record count, and refuses an image whose
+capacity ledger holds more than 1,024 ordinary reservations, counted by
+stored provenance, or a reservation marked as a failover claim that is not
+permanent and non-preemptible, or that borrows without being one. Files are staged privately
 and copied in chunks of at most 64 KiB.
 
 Local builds stream to disk without the receiver's size limits. Receivers

@@ -88,29 +88,41 @@ management, node records and placement previews.
 | Reduction | Lowering a budget or reporting lower physical capacity can put the ledger over commitment. Existing allocations remain. New reservations return `node_over_committed` until usage fits. A budget change that would push non-preemptible usage into the failover reserve is refused with `failover_reserve_occupied` instead (see failover reserve admission). |
 | Unassign | After confirmed stop or fencing, an active control node releases the allocation. Releasing an absent allocation at the current revision is a no-op. |
 
-Each node can hold up to 1,024 reservations. The last 64 of those slots are
-held for failover claims: a placement with `failover` set may use any slot,
-and every other reservation, preemptible or not, stops at 960. The hold
-applies on every node, with or without a failover reserve, so a reserve added
-later, or a failover into free permanent budget, still finds a slot. The
-operator node resource advertises both numbers as `cluster.reservationLimit`
-and `cluster.failoverReservationSlots`. Past either limit, placement and
-`Assign` return `reservation_limit_exceeded` and leave the ledger unchanged.
+Each node holds at most 1,024 ordinary reservations: every reservation that
+is not a failover claim, preemptible or not. Failover claims do not count
+toward that number and are never refused for lack of a slot (owner decision,
+10 December 2026). The operator node resource advertises the number as
+`cluster.reservationLimit`. Past it, placement and `Assign` return
+`reservation_limit_exceeded` for an ordinary reservation and leave the ledger
+unchanged.
 
-What this guarantees: ordinary reservations can never occupy the last 64
-slots, so at least 64 failover claims fit on a node whatever its ordinary
-load, subject to capacity and the failover reserve. It does not guarantee a
-slot for a 65th failover claim when the earlier claims and ordinary
-reservations together reach 1,024, even if reserved capacity is still free.
-Changing either number changes how a committed assignment applies, so it
-needs a new Raft format.
+A failover claim is a permanent, non-preemptible reservation admitted by a
+committed `Assign` whose placement request sets `failover`. Each stored
+reservation records whether it is one, and only a failover claim may borrow
+from the failover reserve. Admission refuses any other reservation marked as
+a claim with `invalid_request`, so the count of ordinary reservations is read
+from stored records and never from a caller's argument.
 
-The limit bounds the work of a fencing commit, which clears every reservation
-and assignment index of the fenced node. Admission enforces it, and snapshot
-install refuses an image whose ledger exceeds it, so no path writes a larger
-ledger. If one is met anyway, a committed fence still clears it in full
-rather than stopping Raft apply, because its rows are consistent; a mismatched
-assignment index remains a corrupt-store error.
+What this guarantees: a failover claim is not refused because of the
+reservation count. It still passes every other admission check, including
+architecture, role, tenancy, fencing and draining, and it needs free permanent
+budget or free failover reserve, with physical capacity and headroom, as
+reported now. A node that reports lower capacity, or whose reserve is already
+borrowed, can still refuse it, or answer `preemption_required` until
+preemptible environments are stopped. Changing the limit or what counts
+toward it changes how a committed assignment applies, so it needs a new Raft
+format.
+
+The work of one fencing commit, which clears every reservation and assignment
+index of the fenced node, is therefore bounded by 1,024 ordinary reservations
+plus the failover claims that the node's free permanent budget and failover
+reserve fit. That is not a fixed number: it depends on the size of the claims.
+Admission enforces the ordinary limit, and snapshot install refuses an image
+whose ledger holds more than 1,024 ordinary reservations or a reservation
+marked as a failover claim without a claim's shape. A committed fence clears a
+ledger in full whatever its size rather than stopping Raft apply, because its
+rows are consistent; only a mismatched assignment index is a corrupt-store
+error.
 
 The ledger and node summary update in the same transaction. The internal
 `CapacityLedger` query returns the assignments and revision for one current
@@ -182,8 +194,11 @@ queue, which is outside this package, keeps it waiting. Preemptible
 environments may use any free ephemeral budget, including the reserve.
 Reason: a non-preemptible environment keeps its allocation until its
 deadline, so letting it into the reserve could block a failover until then.
-A failover can always claim the reserve, at worst after preempting
-preemptible environments (`preemption_required`).
+Non-preemptible environments therefore never hold the reserve's capacity,
+so a failover claim that fits the free reserve never waits on one. It may
+first have to preempt preemptible environments (`preemption_required`), and
+it remains subject to the node's reported capacity and the other admission
+checks. It is never refused for lack of a reservation slot.
 
 The cap is part of the ledger's commitment check, so it holds after every
 command and in every resource dimension. A node budget change that would
@@ -252,8 +267,9 @@ prove that the two reported capacities can be reserved safely together.
 
 The scheduler prototype writes command envelope version 2 and outcome envelope
 version 1. SQLite schema and state format are both 8. Raft format 5 identifies
-the scheduler's persisted values with the node reservation limit and its
-failover slots. The store rejects older prototypes at open, so a log written
+the scheduler's persisted values with the ordinary reservation limit and
+the failover provenance stored on each reservation. Snapshot images use
+format `CNVSNP03`. The store rejects older prototypes at open, so a log written
 before the limit is never replayed under it.
 For development, use a fresh state directory.
 

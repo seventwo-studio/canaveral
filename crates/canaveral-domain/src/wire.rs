@@ -20,7 +20,6 @@ impl Resource {
             Self::Node(value) => {
                 let mut body = serde_json::to_value(value)?;
                 body["cluster"]["reservationLimit"] = MAX_NODE_RESERVATIONS.into();
-                body["cluster"]["failoverReservationSlots"] = FAILOVER_RESERVATION_SLOTS.into();
                 Ok(body)
             }
             Self::NodeDefaults(value) => serde_json::to_value(value),

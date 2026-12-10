@@ -699,8 +699,8 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 4", [])
                     .map_err(open_sql)?;
             }
-            // The node reservation limit and its failover slots change how a
-            // committed assignment applies: Raft format 5.
+            // The ordinary reservation limit and stored failover provenance
+            // change how a committed assignment applies: Raft format 5.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
