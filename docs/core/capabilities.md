@@ -243,17 +243,50 @@ that needs more reconnects.
 A duplex stream has independent credit, cursors, and half-closes for its two
 directions. The connection reserves receive and send windows separately.
 Credit stays charged until the application consumes or discards the bytes.
-A stream stops holding one of the live stream slots once both directions
-have ended, or its abort is acknowledged, and no ticket on it is
-outstanding. Both ends count slots the same way, so an end that still holds
-unread bytes from a closed stream does not refuse the node's next open. Those
-bytes stay charged to that end's connection window, and the stream can no
-longer be aborted, only consumed or discarded. An end holding unread bytes
-from 16 closed streams refuses to grant more credit until the application
-consumes some.
 An abort closes both directions. The peer sends `StreamAborted` after
 processing the abort. Data already in flight can use its existing credit
 until that acknowledgement. The receiver discards it while aborting.
+
+### Stream admission
+
+Invariant: both ends compute the admission count from wire-visible facts
+only, in the same way, so an open or a reserving request that is valid for
+the node is never refused by the agent for the limit. The count is the
+admitted streams plus reservations (a pending reserving request, or an
+approved one not yet opened or cancelled), at most 16. A stream is admitted
+from its `StreamOpen` until both of its directions have ended on the wire,
+each by its producer's `StreamEnd` or by either end's `StreamAbort`, and no
+ticket on it is outstanding. An abort ends both directions and its tickets
+for admission at once.
+
+Each of those facts is a frame, so an end's count only falls as it sees
+more frames. The agent opens nothing and issues a ticket only on a
+direction that has not ended, so its own frames can only lower the count.
+When the agent receives an open, it has seen every frame the node had sent
+before it and every agent frame the node had seen, so its count is never
+above the node's count at the time of the open. Whenever no frame is in
+flight, the two counts are equal.
+
+Abort-acknowledgement bookkeeping is separate and never holds or reclaims a
+slot: an aborted stream stops counting when the abort is sent or received,
+not when it is acknowledged. That bookkeeping has its own bound. An end has
+at most 32 aborts awaiting acknowledgement and refuses to send another
+(locally, `Fault::Limit`; the agent then closes the channel). A receiver
+that would owe more than 32 acknowledgements treats it as a violation.
+
+Unread bytes are separate too. A stream that is no longer admitted keeps
+its unread bytes charged to that end's connection window until the
+application consumes or discards them, and it can no longer be aborted.
+An end refuses to grant credit while it holds unread bytes from 16 streams
+that are no longer admitted. That is a credit-refusal threshold, not a
+bound on such streams: streams admitted at the last grant can still close
+with bytes, so an end holds unread bytes from at most 15 + 16 = 31 of them.
+
+`crates/canaveral-agent-protocol/tests/admission.rs` drives two session ends
+through seeded random interleavings of every stream event at full capacity,
+with frames crossing in both directions, and checks that every frame one
+end accepts to send is accepted by the other and that the counts agree
+whenever nothing is in flight.
 
 ### Crossing messages
 
@@ -267,7 +300,7 @@ and in both sequential orders.
 | Negotiation and anything | Nothing crosses Hello and Ready. The node sends nothing after Hello until Ready arrives, and its session refuses to. The agent sends nothing before Ready. Any other message before negotiation completes is a violation. |
 | Reply and Cancel | The reply is valid and the Cancel is ignored by the agent. Cancel releases any reservation the reply approved, on both ends. |
 | Open and abort of the same stream | The node may abort its own open before Ready arrives. A crossing Ready is accepted and the stream closes once both aborts are acknowledged. A crossing agent abort makes each end acknowledge the other's abort. |
-| Ticket acceptance and the agent's abort of its control stream | The open is valid and orphaned. The agent aborts it with `cancelled`. Only that stream closes. |
+| Ticket acceptance and the agent's abort of its control stream | The open is valid and orphaned. The agent aborts it with `cancelled`. Only that stream closes. The control stream stopped counting for admission at the agent's abort. |
 | Ticket rejection and the agent's abort of its control stream | The rejection is valid. The control stream closes when the node acknowledges. |
 | Ticket issue and the node's abort of its control stream | The node discards the event and releases its credit. The agent's outstanding tickets close with the stream. |
 | Credit and StreamEnd | Credit for a lane that ended, or for a stream that was opened and closed, is discarded. |
@@ -329,7 +362,8 @@ forwarding resource IDs or replay requests.
 | --- | --- |
 | Frame, chunk, frame I/O deadline | 128 KiB, 32 KiB, 30 s |
 | Offered versions per layer, pending calls, live streams | 8, 16, 16 |
-| Closed streams with unread bytes, per end | 16 |
+| Credit-refusal threshold for no-longer-admitted streams with unread bytes, and the bound on such streams, per end | 16, 31 |
+| Aborts awaiting acknowledgement, per end | 32 |
 | Skipped stream ID ranges per connection | 1,024 |
 | Credit per stream direction and per connection direction | 128 KiB, 1 MiB |
 | Credit per control-stream notification | 1 KiB |
