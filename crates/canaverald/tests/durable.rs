@@ -443,6 +443,33 @@ async fn durable_request_latency() {
 }
 
 #[tokio::test]
+async fn daemon_resumes_bootstrap_after_sigkill() {
+    let work = WorkingDirectory::new();
+    let mut child = Daemon::command(&work, 0)
+        .env("CANAVERAL_TEST_PARK_BOOTSTRAP", "1")
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    timeout(TIMEOUT, async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line == "test fixture parked after durable store identity" {
+                return;
+            }
+        }
+        panic!("daemon exited before the bootstrap crash point");
+    })
+    .await
+    .unwrap();
+    assert!(!work.path().join("state/identity.json").exists());
+    child.start_kill().unwrap();
+    assert_eq!(child.wait().await.unwrap().signal(), Some(9));
+    let mut daemon = Daemon::start(&work, 0).await;
+    assert!(daemon.setup_path().await.is_file());
+    assert!(work.path().join("state/identity.json").is_file());
+    daemon.stop("-TERM").await;
+}
+
+#[tokio::test]
 async fn store_identity_is_recovered_and_missing_database_fails_closed() {
     use canaveral_store::{OpenOptions, SqliteStore};
 
@@ -549,6 +576,8 @@ async fn system_install_contract() {
             "raftRunning",
             "schemaVersion",
             "sizeBytes",
+            "snapshotBuildFailures",
+            "snapshotLastIndex",
             "storePresent",
         ]
         .into_iter()
@@ -556,6 +585,8 @@ async fn system_install_contract() {
     );
     assert_eq!(status["daemonRunning"], true);
     assert_eq!(status["raftRunning"], true);
+    assert_eq!(status["snapshotBuildFailures"], 0);
+    assert!(status["snapshotLastIndex"].is_null());
     assert_eq!(
         std::fs::metadata(status_file).unwrap().permissions().mode() & 0o777,
         0o600

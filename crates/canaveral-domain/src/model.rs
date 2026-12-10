@@ -1,4 +1,7 @@
-use crate::{Fingerprint, PasswordHash, Verifier};
+use crate::{
+    ControlCaIssuer, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster, NodeDefaults,
+    NodeRoles, PasswordHash, PublicControlCa, PublicNodeIdentity, ReservationRequest, Verifier,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -20,6 +23,7 @@ pub struct ProjectScope {
 )]
 pub enum Collection {
     Nodes,
+    JoinTokens,
     Organisations,
     OrganisationMembers { organisation_id: Uuid },
     Projects { organisation_id: Uuid },
@@ -84,6 +88,8 @@ pub struct NodeInventory {
     pub architecture: String,
     pub logical_cpus: u32,
     pub memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_bytes: Option<u64>,
     pub reported_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskInventory>,
@@ -139,6 +145,8 @@ pub struct Node {
     pub created_at: Timestamp,
     pub version: Version,
     pub inventory: NodeInventory,
+    #[serde(default)]
+    pub cluster: Box<NodeCluster>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -269,6 +277,8 @@ pub struct Session {
 pub enum Resource {
     Installation(Installation),
     Node(Node),
+    NodeDefaults(NodeDefaults),
+    JoinToken(JoinToken),
     Organisation(Organisation),
     OrganisationMember(OrganisationMember),
     Project(Project),
@@ -283,6 +293,8 @@ impl Resource {
         match self {
             Self::Installation(value) => value.version,
             Self::Node(value) => value.version,
+            Self::NodeDefaults(value) => value.version,
+            Self::JoinToken(value) => value.version,
             Self::Organisation(value) => value.version,
             Self::OrganisationMember(value) => value.version,
             Self::Project(value) => value.version,
@@ -297,6 +309,8 @@ impl Resource {
         match self {
             Self::Installation(value) => value.version = version,
             Self::Node(value) => value.version = version,
+            Self::NodeDefaults(value) => value.version = version,
+            Self::JoinToken(value) => value.version = version,
             Self::Organisation(value) => value.version = version,
             Self::OrganisationMember(value) => value.version = version,
             Self::Project(value) => value.version = version,
@@ -309,13 +323,71 @@ impl Resource {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "verifier", rename_all = "snake_case")]
+#[serde(from = "ActorWire", into = "ActorWire")]
 pub enum Actor {
     Anonymous,
     Session(Verifier),
     ProjectKey(Verifier),
     Setup(Verifier),
+    Join(Verifier),
+    Node(NodeActor),
     Internal,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum ActorWire {
+    Anonymous,
+    Session { verifier: Verifier },
+    ProjectKey { verifier: Verifier },
+    Setup { verifier: Verifier },
+    Join { verifier: Verifier },
+    Node { node_id: Uuid, incarnation: u64 },
+    Internal,
+}
+
+impl From<Actor> for ActorWire {
+    fn from(actor: Actor) -> Self {
+        match actor {
+            Actor::Anonymous => Self::Anonymous,
+            Actor::Session(verifier) => Self::Session { verifier },
+            Actor::ProjectKey(verifier) => Self::ProjectKey { verifier },
+            Actor::Setup(verifier) => Self::Setup { verifier },
+            Actor::Join(verifier) => Self::Join { verifier },
+            Actor::Node(NodeActor {
+                node_id,
+                incarnation,
+            }) => Self::Node {
+                node_id,
+                incarnation,
+            },
+            Actor::Internal => Self::Internal,
+        }
+    }
+}
+
+impl From<ActorWire> for Actor {
+    fn from(wire: ActorWire) -> Self {
+        match wire {
+            ActorWire::Anonymous => Self::Anonymous,
+            ActorWire::Session { verifier } => Self::Session(verifier),
+            ActorWire::ProjectKey { verifier } => Self::ProjectKey(verifier),
+            ActorWire::Setup { verifier } => Self::Setup(verifier),
+            ActorWire::Join { verifier } => Self::Join(verifier),
+            ActorWire::Node {
+                node_id,
+                incarnation,
+            } => Self::Node(NodeActor {
+                node_id,
+                incarnation,
+            }),
+            ActorWire::Internal => Self::Internal,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -346,13 +418,71 @@ pub enum Mutation {
     },
     ReportInventory {
         node_id: Uuid,
+        incarnation: u64,
         inventory: NodeInventory,
+    },
+    ConfigureNode {
+        node: NodeActor,
+        name: Option<String>,
+        roles: Option<NodeRoles>,
+        budgets: Option<NodeBudgets>,
+    },
+    SetNodeDefaults {
+        roles: NodeRoles,
+        budgets: NodeBudgets,
+    },
+    CreateJoinToken {
+        id: Uuid,
+        verifier: Verifier,
+        ttl_seconds: Option<u32>,
+        name: Option<String>,
+        roles: Option<NodeRoles>,
+    },
+    RevokeJoinToken {
+        id: Uuid,
+    },
+    EnrolNode {
+        node_id: Uuid,
+        previous_incarnation: Option<u64>,
+        name: String,
+        inventory: NodeInventory,
+        mesh_public_key: String,
+        endpoints: Vec<String>,
+    },
+    ActivateNode {
+        node: NodeActor,
+        certificate_fingerprint: String,
+        certificate_issuer: ControlCaIssuer,
+        control_ca: Option<PublicControlCa>,
+    },
+    PublishControlCa {
+        node: NodeActor,
+        ca: PublicControlCa,
+    },
+    RemoveNode {
+        node: NodeActor,
+        force: bool,
+    },
+    RotateNodeIdentity {
+        node: NodeActor,
+        identity: PublicNodeIdentity,
+    },
+    Reserve {
+        node: NodeActor,
+        expected_revision: Version,
+        request: ReservationRequest,
+    },
+    Release {
+        node: NodeActor,
+        expected_revision: Version,
+        workload_id: Uuid,
     },
     EditInstallation {
         name: String,
     },
     EditNode {
         node_id: Uuid,
+        incarnation: u64,
         name: String,
     },
     CreateOrganisation {
@@ -449,7 +579,7 @@ pub struct Operation {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CommandV1 {
+pub struct CommandV2 {
     pub actor: Actor,
     pub at: Timestamp,
     pub operation: Option<Operation>,
@@ -460,8 +590,8 @@ pub struct CommandV1 {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "version", content = "command")]
 pub enum Command {
-    #[serde(rename = "1")]
-    V1(CommandV1),
+    #[serde(rename = "2")]
+    V2(CommandV2),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -516,6 +646,27 @@ errors! {
     PreconditionRequired => ("precondition_required", 428, "If-Match required"),
     ReceiptQuotaExceeded => ("receipt_quota_exceeded", 429, "Operation receipt quota reached"),
     RateLimited => ("rate_limited", 429, "Too many requests"),
+    CertificateChangeForbidden => ("certificate_change_forbidden", 403, "Certificate changes require a control node"),
+    UntrustedCertificateIssuer => ("untrusted_certificate_issuer", 409, "Issuing control node CA is not in the trust bundle"),
+    NodeIdentityInUse => ("node_identity_in_use", 409, "Public identity already used by another node"),
+    RoleHasReservations => ("role_has_reservations", 409, "Host role still has reservations"),
+    AssignmentAlreadyReserved => ("assignment_already_reserved", 409, "Assignment is reserved on another node"),
+    StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
+    LastControlNode => ("last_control_node", 409, "At least one control node is required"),
+    NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),
+    NodeNotActive => ("node_not_active", 409, "Node is not active"),
+    NoRole => ("no_role", 409, "Node lacks the requested role"),
+    ArchitectureMismatch => ("architecture_mismatch", 409, "Node architecture does not match"),
+    InsufficientCpu => ("insufficient_cpu", 409, "Insufficient CPU"),
+    InsufficientMemory => ("insufficient_memory", 409, "Insufficient memory"),
+    InsufficientDisk => ("insufficient_disk", 409, "Insufficient disk"),
+    InsufficientGpuMemory => ("insufficient_gpu_memory", 409, "Insufficient GPU memory"),
+    InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
+    BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
+    BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),
+    BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),
+    BudgetGpuMemoryExceeded => ("budget_gpu_memory_exceeded", 422, "Budget and headroom exceed node GPU memory"),
+    InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
 }
@@ -528,6 +679,8 @@ pub struct Problem {
     pub title: &'static str,
     pub status: u16,
     pub code: ErrorCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<&'static str>,
 }
 
 impl From<ErrorCode> for Problem {
@@ -537,6 +690,14 @@ impl From<ErrorCode> for Problem {
             title: code.title(),
             status: code.status(),
             code,
+            field: match code {
+                ErrorCode::BudgetCpuExceeded
+                | ErrorCode::BudgetMemoryExceeded
+                | ErrorCode::BudgetDiskExceeded
+                | ErrorCode::BudgetGpuMemoryExceeded => Some("/budgets"),
+                ErrorCode::InvalidFailoverReserve => Some("/budgets/failoverReserve"),
+                _ => None,
+            },
         }
     }
 }
