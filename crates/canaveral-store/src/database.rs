@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 8;
-pub(crate) const RAFT_FORMAT: u32 = 5;
+pub(crate) const SCHEMA_VERSION: u32 = 9;
+pub(crate) const RAFT_FORMAT: u32 = 6;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -710,6 +710,12 @@ fn migrate(
             }
             // The ordinary reservation limit and stored failover provenance
             // change how a committed assignment applies: Raft format 5.
+            8 => {
+                tx.execute("UPDATE identity SET raft_format = 5", [])
+                    .map_err(open_sql)?;
+            }
+            // Ephemeral requests, leases, quotas and the replicated clock change
+            // the replicated values: Raft format 6.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

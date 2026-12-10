@@ -99,7 +99,7 @@ controller reservation and proposal formulas are inputs to that calibration
 and remain on the controller side.
 
 Before an arm or extension, the binding must successfully commit the record.
-Version 4 has a bounded JSON payload and a SHA-256 checksum in a versioned
+Version 5 has a bounded JSON payload and a SHA-256 checksum in a versioned
 header. The local store writes a private temporary file, syncs it, atomically
 renames it over the record, and syncs the containing directory. The directory
 must be trusted, owner-only, and have one writer. The record carries placement
@@ -107,10 +107,33 @@ and admission watermarks, the process counter, outstanding challenge, original
 send time and accepted grant, candidate deadline, and last report. Decoding
 checks generation identity and timestamp ordering before accepting evidence. A record
 of an older version is refused rather than reinterpreted, so it takes the load
-failure path below and fences the workload. A successful
+failure path below and fences the workload. Version 5 adds the VM supervisor
+token, which never changes after provisioning; version 4 and older records
+carry no token and are refused. A successful
 write followed by a crash may leave only the older timer armed. `DriverBinding::recover`
 uses the record as a floor and collects inventory before taking any new
 authority. All load failures, including a missing record, fence the workload.
+
+First placement issues a VM supervisor token, durably provisions the record
+with it, and only then prepares the VM through `Driver::for_supervisor` with
+the same token. The driver stores only a SHA-256 verifier of the token with the
+instance. Retry preparation with the same token, and keep the supervisor record
+outside the VM instance directory. Start, arm and resume always use the token
+of a record that passed every check of `load`.
+
+Recovery has an authorized stop for a surviving run. When `load` refuses the
+record, the binding still reads the target and token of a checksummed
+current-version record through `Store::containment`. It uses that token only
+to observe, pause and stop the run, never to start, arm, resume or admit. An
+instance prepared before ownership enforcement has no verifier. The driver
+accepts an ordinary stop for it, so the binding falls back to an ordinary stop
+when it holds no token or the driver reports a token mismatch. A legacy survivor
+therefore stops on the first recovery tick, and admission stays closed until
+the operator reprovisions the instance as protected. The binding cannot stop a
+protected run whose token is lost with every copy of the record: a missing,
+torn or older-version record, or a copy for another target. The armed watchdog
+and the service-level interlock own fencing in that case, as they do for a
+stalled supervisor.
 Only the placement path can initialize a record through `FileStore::provision`
 with a `FirstPlacement` marker asserting verified first placement. Provisioning
 durably claims a separate one-shot receipt before creating the authority file.
@@ -231,7 +254,7 @@ unresponsive.
 
 | Driver | Execution gate | Native work required |
 | --- | --- | --- |
-| Protected mutation handles | Restrict them to the supervisor process. | A second holder can call ordinary `Driver::start` on a prepared instance before supervised start, and can call `arm_deadline` with a later instant in the same epoch. The driver needs durable supervised configuration and caller-bound renewal authority to reject those bypasses. |
+| Protected mutation handles | Prepare through `Driver::for_supervisor` and scope each mutation to the token in the authority record. On a protected instance an ordinary handle cannot start, arm, pause, resume, stop or destroy, and its observation never attaches to a detached helper. | Keep the authority record private to the supervisor process and preserve it across restarts. |
 | Linux QEMU | The supervisor owns the paused start, arm and resume sequence. The QEMU watchdog uses a boot-time timer and the VM must run outside any auto-restart unit. | Qualify the generation-bound stop and timer checks at arm and resume, supervise helper and VM containment, and provide pre-wake and supervisor-loss interlocks. A userspace timerfd can react only after an unannounced wake. Test dedicated identity and common-cgroup freeze behavior. |
 | Apple Virtualization | The supervisor configures a supervised, unstarted VM, arms it and then resumes it through the helper. Planned sleep pauses an armed guest and wake never resumes it. Only an explicit `resume` continues a paused guest; `start` and attach never do. Detach and reattach leave the guest and its armed deadline as they were. | A dead helper does not prove its separate VM service stopped. Qualify an independently runnable timer and physical power-off path even if the helper's main actor blocks. Lost helper and cross-instance contention can leave driver calls uncertain. |
 
@@ -243,6 +266,11 @@ completion bounds, before it issues a grant that relies on the earlier one or
 releases the workload elsewhere. Granting a renewal must count as possibly
 armed from the moment the grant is sent.
 
+Tokens protect against incorrect daemon wiring and components holding an
+ordinary driver handle. A same-user process with filesystem access can read
+the authority record or tamper with local state. A separate service identity
+or equivalent process boundary is required against that threat.
+
 The daemon wiring package must quiesce or contain every outstanding driver
 worker before replacing its binding. A timeout alone does not establish that
 an old driver mutation has finished.
@@ -251,9 +279,11 @@ The library and hosted fixtures supply the host state machine and driver
 binding. A service entry point, IPC, independent interlocks, and native
 timing and physical-containment trials are integration work.
 
-The inventory oracle exhausts 11,831,721 six-step continuations from five
+The inventory oracle exhausts 15,788,431 six-step continuations from six
 prepared checkpoints: empty, running, paused, awaiting a stop of a replaced
-run, and after the resume intent is saved. The enabled actions vary by
+run, after the resume intent is saved, and a legacy survivor recovered without
+a token. Every saved record must keep the provisioned token, and a binding
+without one may only observe, pause or stop. The enabled actions vary by
 checkpoint. They cover lifecycle events, observations of named and unnamed
 runs, delivered or lost replies, refusals, failures, timeouts, worker
 return, replacement, exit and removal, crash before dispatch or reply, same-boot

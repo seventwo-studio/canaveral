@@ -436,6 +436,10 @@ impl Default for CapacityLedger {
 }
 
 impl CapacityLedger {
+    /// Returns permanent, ephemeral and borrowed usage. A failover claim's
+    /// borrowed part counts as ephemeral until that reservation is released.
+    /// This is the one place that decides it: whether borrowed reserve should
+    /// be reclassified as permanent capacity before release is still open.
     pub fn usage(&self) -> (Resources, Resources, Resources) {
         self.reservations.values().fold(
             (

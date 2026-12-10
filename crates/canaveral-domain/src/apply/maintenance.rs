@@ -93,7 +93,7 @@ fn prune(tx: &mut impl Transaction, target: PruneTarget) -> StorageResult<()> {
 }
 
 pub(super) fn advance(tx: &mut impl Transaction, timestamp: Timestamp) -> StorageResult<Timestamp> {
-    let at = clock(tx)?.at.max(timestamp);
+    let at = timestamp;
     advance_queue(tx, at, false, RECEIPT_REPLAY_WINDOW)?;
     advance_queue(tx, at, true, SCHEDULER_RECEIPT_WINDOW)?;
     Ok(at)

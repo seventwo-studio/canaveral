@@ -17,6 +17,9 @@ struct Request: Codable {
     /// The session from the attach acknowledgement. Every request over the
     /// attach FIFOs must carry the current one.
     let session: UUID?
+    /// The supervisor token on a protected run's attach, configuration and
+    /// mutations. Protocol version 2 only.
+    let owner: [UUID]?
     let message: Message
     struct Message: Codable {
         let kind: Kind
@@ -43,6 +46,7 @@ struct Request: Codable {
         let run: Reference?
         let spec: Spec?
         let supervised: Bool?
+        let supervisor_verifier: [UInt8]?
         let instant: Instant?
         let epoch: UInt64?
         let ticket: UUID?

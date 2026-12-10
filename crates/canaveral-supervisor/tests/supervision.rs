@@ -2,7 +2,9 @@ mod support;
 
 use canaveral_supervisor::*;
 use canaveral_vm::testing::{Injection, Operation, RecoveryCut};
-use canaveral_vm::{Driver, DriverError, ErrorCode, Observation, RunRef, StopOutcome, VmState};
+use canaveral_vm::{
+    Driver, DriverError, ErrorCode, Observation, RunRef, StopOutcome, SupervisorToken, VmState,
+};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering::Relaxed;
 use support::*;
@@ -476,7 +478,8 @@ fn promises_membership_recovery_and_maintenance_leave_the_deadline_unchanged() {
 #[test]
 fn unprotected_and_single_machine_workloads_are_not_armed_or_stopped() {
     for (protected, has_other_node) in [(true, false), (false, true)] {
-        let vm = TestVm::new();
+        // Neither configuration prepares a protected instance.
+        let vm = TestVm::legacy();
         vm.memory.start(&vm.handle).unwrap();
         let mut store = MemoryStore::default();
         for process in [1, 2] {
@@ -615,6 +618,8 @@ fn record_roundtrip_detects_torn_older_and_corrupt_state() {
         Err(RecordError::UnsupportedVersion(0))
     ));
 
+    // With every copy of the token lost, the protected run refuses the
+    // supervisor's stop. Its armed watchdog remains the enforcement layer.
     let mut supervisor = binding(
         &vm,
         &mut store,
@@ -622,6 +627,68 @@ fn record_roundtrip_detects_torn_older_and_corrupt_state() {
         true,
         true,
         Recovery::Unavailable,
+    );
+    let stops = vm.stops.load(Relaxed);
+    let report = supervisor.dispatch(Event::Tick).report;
+    assert!(vm.stops.load(Relaxed) > stops);
+    assert_eq!(vm.physical().state, VmState::Running);
+    assert_eq!(report.inventory.state(), VmState::Unknown);
+    assert_eq!(
+        supervisor.record_request(),
+        Err(Outcome::DurableStateUnavailable)
+    );
+    assert_eq!(
+        supervisor.dispatch(Event::Start).outcome,
+        Some(Outcome::StartRefused)
+    );
+    vm.advance(5 * SECOND + PAD);
+    assert_eq!(vm.physical().state, VmState::Stopped);
+    let report = supervisor.dispatch(Event::Tick).report;
+    assert_eq!(report.inventory.state(), VmState::Stopped);
+    assert_eq!(
+        supervisor.record_request(),
+        Err(Outcome::DurableStateUnavailable)
+    );
+}
+
+#[test]
+fn restored_older_record_still_yields_the_token_to_stop_a_survivor() {
+    let vm = TestVm::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority");
+    let mut store = FileStore::new(path.clone());
+    store.provision(first_placement(TARGET)).unwrap();
+    let older = std::fs::read(&path).unwrap();
+    let timeout = std::time::Duration::from_secs(2);
+    {
+        let mut supervisor = open(
+            &vm,
+            &mut store,
+            origin(8, 0).boot,
+            limits(),
+            true,
+            true,
+            timeout,
+        );
+        launch(&mut supervisor, 5 * SECOND);
+    }
+    assert_eq!(vm.physical().state, VmState::Running);
+    // A restored older record fails the receipt check but carries the same
+    // token, which the binding uses only to contain the run.
+    std::fs::write(&path, &older).unwrap();
+    assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
+    assert_eq!(
+        store.containment().unwrap().supervisor_token,
+        fixture_owner()
+    );
+    let mut supervisor = open(
+        &vm,
+        &mut store,
+        origin(8, 0).boot,
+        limits(),
+        true,
+        true,
+        timeout,
     );
     supervisor.dispatch(Event::Tick);
     assert_eq!(vm.physical().state, VmState::Stopped);
@@ -633,6 +700,100 @@ fn record_roundtrip_detects_torn_older_and_corrupt_state() {
         supervisor.dispatch(Event::Start).outcome,
         Some(Outcome::StartRefused)
     );
+}
+
+#[test]
+fn ownership_scopes_every_supervisor_mutation_to_the_provisioned_token() {
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    let mut supervisor = binding(
+        &vm,
+        &mut store,
+        origin(8, 1),
+        true,
+        true,
+        Recovery::Provision,
+    );
+    launch(&mut supervisor, 5 * SECOND);
+    let run = RunRef {
+        instance: vm.handle.clone(),
+        generation: vm.physical().generation.unwrap(),
+    };
+    // Ordinary handles can no longer start, extend, pause or stop the run.
+    let required = DriverError::Refused(ErrorCode::SupervisorTokenRequired);
+    let later = vm
+        .memory
+        .continuous_now()
+        .unwrap()
+        .checked_add(std::time::Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(vm.memory.start(&vm.handle), Err(required));
+    assert_eq!(
+        vm.memory.arm_deadline(&run, later, PLACEMENT.epoch),
+        Err(required)
+    );
+    assert_eq!(vm.memory.pause(&run), Err(required));
+    assert_eq!(vm.memory.force_stop(&run), Err(required));
+    assert_eq!(
+        vm.memory.observe(&vm.handle).unwrap(),
+        Observation::new(VmState::Unknown, Some(run.generation))
+    );
+    let other = SupervisorToken::issue();
+    assert_eq!(
+        vm.memory
+            .scoped(&other)
+            .arm_deadline(&run, later, PLACEMENT.epoch),
+        Err(DriverError::Refused(ErrorCode::SupervisorTokenMismatch))
+    );
+    // The supervisor itself keeps full control through its token.
+    assert_eq!(
+        supervisor
+            .dispatch(Event::PrepareSleep)
+            .report
+            .inventory
+            .state(),
+        VmState::Paused
+    );
+    vm.advance(10 * SECOND);
+    assert_eq!(
+        supervisor.dispatch(Event::Tick).report.inventory.state(),
+        VmState::Stopped
+    );
+    assert_eq!(
+        store.record.as_ref().unwrap().supervisor_token,
+        fixture_owner()
+    );
+}
+
+#[test]
+fn a_token_for_a_legacy_instance_falls_back_to_an_ordinary_stop() {
+    // An operator reprovisioned the authority record without reprovisioning
+    // the instance, which still has no verifier.
+    let vm = TestVm::legacy();
+    let run = vm.memory.start(&vm.handle).unwrap();
+    assert_eq!(
+        vm.memory.scoped(&fixture_owner()).force_stop(&run),
+        Err(DriverError::Refused(ErrorCode::SupervisorTokenMismatch))
+    );
+    let mut store = MemoryStore::default();
+    let mut supervisor = binding(
+        &vm,
+        &mut store,
+        origin(8, 1),
+        true,
+        true,
+        Recovery::Provision,
+    );
+    supervisor.dispatch(Event::Tick);
+    assert_eq!(vm.physical().state, VmState::Stopped);
+    // Start goes through the scoped handle, which the legacy instance refuses.
+    let grant = mint(&mut supervisor, PLACEMENT, 5 * SECOND);
+    assert!(matches!(
+        supervisor.dispatch(Event::Authority(&grant)).outcome,
+        Some(Outcome::Accepted(_))
+    ));
+    supervisor.dispatch(Event::Start);
+    assert_eq!(vm.physical().state, VmState::Stopped);
 }
 
 #[test]
@@ -1015,10 +1176,13 @@ fn placement_change_fences_the_old_run_before_new_admission() {
 mod sequences;
 
 fn first_placement(target: Target) -> FirstPlacement {
-    FirstPlacement::from_verified_new_placement(AppliedPlacement {
-        target,
-        placement: PLACEMENT,
-    })
+    FirstPlacement::from_verified_new_placement(
+        AppliedPlacement {
+            target,
+            placement: PLACEMENT,
+        },
+        fixture_owner(),
+    )
 }
 
 #[test]
@@ -1082,8 +1246,9 @@ fn file_recovery_fences_on_every_load_failure() {
         } else {
             std::fs::remove_file(&path).unwrap();
         }
-        let vm = TestVm::new();
-        // Simulate recovery of a previously running workload.
+        // Simulate recovery of a workload that has been running since before
+        // ownership enforcement. Its instance accepts an ordinary stop.
+        let vm = TestVm::legacy();
         vm.memory.start(&vm.handle).unwrap();
         let mut supervisor = open(
             &vm,
@@ -1899,9 +2064,9 @@ fn stale_generation_refusal_on_recovery_reconciles_once_and_keeps_the_old_run_ap
         instance: vm.handle.clone(),
         generation: first,
     };
-    vm.memory.force_stop(&old).unwrap();
-    let current = vm.memory.start_paused(&vm.handle).unwrap();
-    vm.memory.force_stop(&current).unwrap();
+    vm.control().force_stop(&old).unwrap();
+    let current = vm.control().start_paused(&vm.handle).unwrap();
+    vm.control().force_stop(&current).unwrap();
     let stops = vm.stops.load(Relaxed);
     vm.observations
         .lock()
@@ -1980,6 +2145,19 @@ fn stale_generation_refusal_on_recovery_reconciles_once_and_keeps_the_old_run_ap
     assert!(rebooted.record_request().is_ok());
 }
 
+/// Encode a record in the version 4 format, which had no supervisor token.
+fn version_4(record: &Record) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut payload = serde_json::to_value(record).unwrap();
+    payload.as_object_mut().unwrap().remove("supervisor_token");
+    let payload = serde_json::to_vec(&payload).unwrap();
+    let mut bytes = b"CNVS".to_vec();
+    bytes.push(4);
+    bytes.extend_from_slice(&Sha256::digest(&payload));
+    bytes.extend_from_slice(&payload);
+    bytes
+}
+
 #[test]
 fn earlier_records_are_refused_and_fence() {
     let vm = TestVm::new();
@@ -2000,28 +2178,32 @@ fn earlier_records_are_refused_and_fence() {
     let without_report = initial_record(TARGET, PLACEMENT);
     for record in [with_report, without_report] {
         let mut bytes = record.encode().unwrap();
-        assert_eq!(bytes[4], 4);
+        assert_eq!(bytes[4], 5);
         assert_eq!(Record::decode(&bytes).unwrap(), record);
         // Only the version byte differs; the checksum covers the payload.
-        bytes[4] = 2;
-        assert!(matches!(
-            Record::decode(&bytes),
-            Err(RecordError::UnsupportedVersion(2))
-        ));
+        for older in [2, 4] {
+            bytes[4] = older;
+            assert!(matches!(
+                Record::decode(&bytes),
+                Err(RecordError::UnsupportedVersion(version)) if version == older
+            ));
+        }
     }
 
+    // A genuine version 4 record from before ownership enforcement: the same
+    // payload without a token, under its own checksum.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authority");
     let mut file_store = FileStore::new(path.clone());
     file_store.provision(first_placement(TARGET)).unwrap();
-    let mut older = std::fs::read(&path).unwrap();
-    older[4] = 2;
-    std::fs::write(&path, &older).unwrap();
+    std::fs::write(&path, version_4(&file_store.load().unwrap())).unwrap();
     assert!(matches!(
         file_store.load(),
-        Err(RecordError::UnsupportedVersion(2))
+        Err(RecordError::UnsupportedVersion(4))
     ));
-    let vm = TestVm::new();
+    assert!(file_store.containment().is_err());
+    // Its instance was prepared without a verifier and is still running.
+    let vm = TestVm::legacy();
     vm.memory.start(&vm.handle).unwrap();
     let mut supervisor = open(
         &vm,
@@ -2058,13 +2240,13 @@ fn stale_refusal_with_unnamed_observations_retains_identity_and_makes_progress()
         );
         launch(&mut supervisor, 8 * SECOND);
         let old = vm.physical().generation.unwrap();
-        vm.memory
+        vm.control()
             .force_stop(&RunRef {
                 instance: vm.handle.clone(),
                 generation: old,
             })
             .unwrap();
-        vm.memory.start_paused(&vm.handle).unwrap();
+        vm.control().start_paused(&vm.handle).unwrap();
         vm.observations
             .lock()
             .unwrap()
@@ -2122,11 +2304,11 @@ fn out_of_band_resume_and_replacement_leave_no_old_execution_bound() {
     };
     assert!(paused.inventory.paused_at().is_some());
     vm.advance(SECOND);
-    vm.memory.resume(&old).unwrap();
+    vm.control().resume(&old).unwrap();
     vm.advance(SECOND);
     assert_eq!(supervisor.report().inventory.last_execution_by(), None);
-    vm.memory.force_stop(&old).unwrap();
-    let replacement = vm.memory.start_paused(&vm.handle).unwrap();
+    vm.control().force_stop(&old).unwrap();
+    let replacement = vm.control().start_paused(&vm.handle).unwrap();
     vm.observations
         .lock()
         .unwrap()
@@ -2255,10 +2437,10 @@ fn manual_reset_requires_both_files_removed_and_fresh_provisioning() {
             instance: vm.handle.clone(),
             generation: vm.physical().generation.unwrap(),
         };
-        assert_eq!(vm.memory.force_stop(&run).unwrap(), StopOutcome::Stopped);
-        let replacement = vm.memory.start_paused(&vm.handle).unwrap();
+        assert_eq!(vm.control().force_stop(&run).unwrap(), StopOutcome::Stopped);
+        let replacement = vm.control().start_paused(&vm.handle).unwrap();
         assert_eq!(
-            vm.memory.force_stop(&replacement).unwrap(),
+            vm.control().force_stop(&replacement).unwrap(),
             StopOutcome::Stopped
         );
         assert_eq!(supervisor.dispatch(Event::Tick).report.superseded.len(), 1);
@@ -2270,10 +2452,13 @@ fn manual_reset_requires_both_files_removed_and_fresh_provisioning() {
         generation: PLACEMENT.generation + 1,
     };
     let placement = || {
-        FirstPlacement::from_verified_new_placement(AppliedPlacement {
-            target: TARGET,
-            placement: fresh,
-        })
+        FirstPlacement::from_verified_new_placement(
+            AppliedPlacement {
+                target: TARGET,
+                placement: fresh,
+            },
+            fixture_owner(),
+        )
     };
     std::fs::remove_file(&path).unwrap();
     assert!(store.provision(placement()).is_err());
