@@ -2518,6 +2518,14 @@ coverage:
           - canaveral_mesh::macos::native::qualification::macos_packet_filter_fixture
           - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
   - capabilities:
+      - feature:macos-mesh-packet-filter-read-back-accepts-pf-reordering-only
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::pfctl_output_is_parsed_strictly
+          - canaveral_mesh::macos::filter::tests::a_dual_stack_grant_verifies_the_pass_anchor_pf_reordered
+          - canaveral_mesh::macos::native::qualification::macos_wire_fixture
+  - capabilities:
       - feature:macos-mesh-packet-filter-drift-closes-the-gate
       - feature:macos-mesh-packet-filter-grant-admits-only-at-the-verified-epoch
       - feature:macos-mesh-packet-filter-watcher-withdraws-lapsed-grants

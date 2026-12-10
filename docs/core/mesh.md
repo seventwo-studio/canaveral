@@ -533,8 +533,13 @@ five pfctl runs: pf is enabled; the main ruleset reaches `anchor
 `dummynet-anchor`, block rules and pass rules without `quick`; no anchor
 under `com.apple` other than Canaveral's pass anchors sorts before the block
 anchor; the block anchor holds exactly the provisioned rules; and the pass
-anchor holds exactly what the adapter loaded. Before any of that, each check
-reads the provisioning file through a nonblocking, no-follow open and
+anchor holds exactly what the adapter loaded. Exactly means the same rules,
+each the same number of times, in any order: pfctl's default optimizer
+reorders a load (hosted macOS 15 printed the dual-stack utun passes grouped
+by interface and direction), and every rule in one of these anchors is a
+quick rule of the same action, so order cannot change what it decides. Any
+added, missing, changed or repeated rule is drift. Before any of that, each
+check reads the provisioning file through a nonblocking, no-follow open and
 validates the opened descriptor before reading. It checks the file again
 after reading back the anchors. A missing, untrusted or different file
 refuses as `Superseded`. The watcher polls about once per second after a

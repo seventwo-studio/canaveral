@@ -783,6 +783,23 @@ pub(super) fn anchor_rules(run: &Run) -> Result<Anchor, FilterRefusal> {
     ))
 }
 
+/// Whether an anchor read back holds exactly `expected`, in any order.
+/// pfctl's default ruleset optimizer may reorder the rules it loads: on
+/// hosted macOS 15 it printed a pass anchor's IPv4 and IPv6 rules grouped by
+/// interface and direction, not in the order they were written. Each
+/// adapter anchor holds quick rules of one action only (block in the block
+/// anchor, pass in a pass anchor), so when the two hold the same rules the
+/// same number of times their order cannot change what the anchor decides.
+/// Any added, missing, changed or repeated rule is still a mismatch.
+pub(super) fn same_rules(found: &[String], expected: &[String]) -> bool {
+    let sorted = |rules: &[String]| {
+        let mut rules = rules.to_vec();
+        rules.sort_unstable();
+        rules
+    };
+    found.len() == expected.len() && sorted(found) == sorted(expected)
+}
+
 fn family(prefix: OverlayPrefix) -> &'static str {
     if prefix.network.is_ipv4() {
         "inet"
@@ -1038,7 +1055,7 @@ impl PacketFilter {
         let loaded = loaded.and_then(|()| {
             if !utun {
                 let found = self.anchor(anchor)?.rules();
-                if found != state.pass {
+                if !same_rules(&found, &state.pass) {
                     return Err(FilterRefusal::PassDrift(found));
                 }
             }
@@ -1090,12 +1107,12 @@ impl PacketFilter {
             Anchor::Rules(rules) if !rules.is_empty() => rules,
             Anchor::Absent | Anchor::Rules(_) => return Err(FilterRefusal::NotProvisioned),
         };
-        if block != block_rules(&self.prefixes) {
+        if !same_rules(&block, &block_rules(&self.prefixes)) {
             return Err(FilterRefusal::BlockDrift(block));
         }
         // The pass anchor may be absent only while nothing is loaded in it.
         let pass = self.anchor(&self.pass_anchor)?.rules();
-        if pass != state.pass {
+        if !same_rules(&pass, &state.pass) {
             return Err(FilterRefusal::PassDrift(pass));
         }
         self.provisioned()
@@ -1348,6 +1365,10 @@ pub(super) mod tests {
         pub const BLOCK_READ_BACK: &str = "block drop quick inet from any to 198.18.221.0/24\nblock drop quick inet from 198.18.221.0/24 to any\nblock drop quick inet6 from any to fd42:7a3e:221::/64\nblock drop quick inet6 from fd42:7a3e:221::/64 to any\n";
         /// A pass anchor's lo0 rules read back, IPv4 and IPv6.
         pub const PASS_READ_BACK: &str = "pass quick on lo0 inet from any to 198.18.221.9 no state\npass quick on lo0 inet from 198.18.221.9 to any no state\npass quick on lo0 inet6 from any to fd42:7a3e:221::9 no state\npass quick on lo0 inet6 from fd42:7a3e:221::9 to any no state\n";
+        /// A pass anchor's lo0 and utun rules for IPv4 and IPv6, read back
+        /// on hosted macOS 15 after loading them in `pass_rules` order:
+        /// pfctl grouped them by interface and direction.
+        pub const PASS_UTUN_READ_BACK: &str = "pass quick on lo0 inet from any to 198.18.221.9 no state\npass quick on lo0 inet from 198.18.221.9 to any no state\npass quick on lo0 inet6 from any to fd42:7a3e:221::9 no state\npass quick on lo0 inet6 from fd42:7a3e:221::9 to any no state\npass out quick on utun99 inet from 198.18.221.9 to 198.18.221.0/24 no state\npass out quick on utun99 inet6 from fd42:7a3e:221::9 to fd42:7a3e:221::/64 no state\npass in quick on utun99 inet from 198.18.221.0/24 to 198.18.221.9 no state\npass in quick on utun99 inet6 from fd42:7a3e:221::/64 to fd42:7a3e:221::9 no state\n";
         pub const INFO_ENABLED: &str = "Status: Enabled for 0 days 00:00:00           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                               0               \n  inserts                                0               \n  removals                               0               \nCounters\n  match                                  0               \n  bad-offset                             0               \n  fragment                               0               \n  short                                  0               \n  normalize                              0               \n  memory                                 0               \n  bad-timestamp                          0               \n  congestion                             0               \n  ip-option                              0               \n  proto-cksum                            0               \n  state-mismatch                         0               \n  state-insert                           0               \n  state-limit                            0               \n  src-limit                              0               \n  synproxy                               0               \n  dummynet                               0               \n  invalid-port                           0               \n";
         /// `pfctl -s info` after the last reference was released.
         pub const INFO_RELEASED: &str = "Status: Disabled for 0 days 00:00:00          Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                               0               \n  inserts                                0               \n  removals                               0               \nCounters\n  match                                  0               \n  bad-offset                             0               \n  fragment                               0               \n  short                                  0               \n  normalize                              0               \n  memory                                 0               \n  bad-timestamp                          0               \n  congestion                             0               \n  ip-option                              0               \n  proto-cksum                            0               \n  state-mismatch                         0               \n  state-insert                           0               \n  state-limit                            0               \n  src-limit                              0               \n  synproxy                               0               \n  dummynet                               0               \n  invalid-port                           0               \n";
@@ -1421,6 +1442,23 @@ pub(super) mod tests {
         pub fn pf(&self) -> std::sync::MutexGuard<'_, ModelPf> {
             self.state.lock().unwrap()
         }
+    }
+
+    /// The order pfctl's optimizer printed a loaded anchor in on hosted
+    /// macOS 15 (`recorded::PASS_UTUN_READ_BACK`): rules grouped by the
+    /// words before the address family, the groups in the order they first
+    /// appear, each group in written order.
+    fn optimized(rules: Vec<String>) -> Vec<String> {
+        let group = |rule: &str| rule.split(" inet").next().unwrap_or_default().to_owned();
+        let mut groups: Vec<String> = Vec::new();
+        for rule in &rules {
+            if !groups.contains(&group(rule)) {
+                groups.push(group(rule));
+            }
+        }
+        let mut rules = rules;
+        rules.sort_by_key(|rule| groups.iter().position(|seen| *seen == group(rule)));
+        rules
     }
 
     fn ok(stdout: String, stderr: &str) -> io::Result<Run> {
@@ -1592,7 +1630,7 @@ pub(super) mod tests {
                     {
                         return Ok(Run::default());
                     }
-                    pf.anchors.insert((*anchor).into(), rules);
+                    pf.anchors.insert((*anchor).into(), optimized(rules));
                     Ok(Run {
                         success: true,
                         stdout: String::new(),
@@ -1855,6 +1893,61 @@ pub(super) mod tests {
             anchor_rules(&run(recorded::PASS_READ_BACK, recorded::ALTQ)),
             Ok(Anchor::Rules(pass_rules(&prefixes, &local, None)))
         );
+        // With utun passes for both families pf prints the same rules in
+        // another order; the read-back comparison accepts exactly those.
+        let expected = pass_rules(&prefixes, &local, Some("utun99"));
+        let found = anchor_rules(&run(recorded::PASS_UTUN_READ_BACK, recorded::ALTQ))
+            .unwrap()
+            .rules();
+        assert_ne!(found, expected);
+        assert_eq!(found, optimized(expected.clone()));
+        assert!(same_rules(&found, &expected));
+        let mut extra = found.clone();
+        extra.push("pass quick inet from any to 198.18.221.0/24 no state".into());
+        let mut repeated = found[1..].to_vec();
+        repeated.push(found[2].clone());
+        let mut widened = found.clone();
+        widened[4] = widened[4].replace(" on utun99", "");
+        for drifted in [extra, found[1..].to_vec(), repeated, widened, Vec::new()] {
+            assert!(!same_rules(&drifted, &expected), "{drifted:?}");
+        }
+    }
+
+    /// A grant for both families verifies although pf printed its pass
+    /// anchor in another order than it was loaded in.
+    #[test]
+    fn a_dual_stack_grant_verifies_the_pass_anchor_pf_reordered() {
+        let prefixes = vec![prefix(), prefix6()];
+        let model = Model::provisioned(&prefixes);
+        let pf = PacketFilter::new(
+            Arc::clone(&model) as Arc<dyn Pfctl>,
+            Arc::clone(&model) as Arc<dyn Provisioning>,
+            prefixes.clone(),
+            uuid::Uuid::from_u128(1),
+        );
+        let local: BTreeSet<IpAddr> = [
+            IpAddr::from([198, 18, 221, 1]),
+            "fd42:7a3e:221::1".parse().unwrap(),
+        ]
+        .into();
+        pf.start(true).unwrap();
+        pf.prepare(&local).unwrap();
+        pf.grant("utun7", None).unwrap();
+        let loaded = pass_rules(&prefixes, &local, Some("utun7"));
+        assert_ne!(model.pf().anchors[PASS], loaded);
+        pf.verify().unwrap();
+        assert!(pf.status().utun_pass);
+        // A widened pass is still drift, wherever pf printed it.
+        let widened = model.pf().anchors[PASS]
+            .iter()
+            .map(|rule| rule.replace(" on utun7", ""))
+            .collect();
+        model.pf().anchors.insert(PASS.into(), widened);
+        assert!(matches!(pf.verify(), Err(FilterRefusal::PassDrift(_))));
+        // Withdrawing reloads the lo0 passes, which verify again.
+        pf.withdraw().unwrap();
+        assert!(!pf.status().utun_pass);
+        pf.verify().unwrap();
     }
 
     /// The hosted capture of an absent anchor reads as absent, and only

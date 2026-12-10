@@ -601,9 +601,13 @@ fn survey() {
             filter::parse_load(&pfctl(&["-a", anchor, "-f", "-"], Some(&rules_text(rules))));
         survey.note(&format!("{anchor} -f"), loaded.is_ok(), &loaded);
         let found = filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None));
+        // The adapter's own comparison: pf may print the rules in another
+        // order (it groups the dual-stack utun passes).
         survey.note(
             &format!("{anchor} reads back exactly"),
-            found == Ok(Anchor::Rules(rules.clone())),
+            found
+                .clone()
+                .is_ok_and(|found| filter::same_rules(&found.rules(), rules)),
             &found,
         );
     }
