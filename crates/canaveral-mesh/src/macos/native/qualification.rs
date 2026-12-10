@@ -495,6 +495,45 @@ fn dropped(tunnel: &mut Tunnel, senders: &[&UdpSocket], destination: IpAddr, lab
     }
 }
 
+/// Write overlay-sourced datagrams for `receiver`, which is bound to a node's
+/// overlay address, into `tunnel`, an interface the adapter does not own,
+/// and require that the packet filter let none of them in. Only datagrams
+/// the receiver read qualify a mutation run.
+fn ingress_dropped(tunnel: &mut Tunnel, receiver: &UdpSocket, label: &str) {
+    const SENT: usize = 3;
+    let to = receiver.local_addr().unwrap();
+    let from = SocketAddr::new(ip(78), 9);
+    let payload = next_payload();
+    for _ in 0..SENT {
+        let written = tunnel.write(&udp_packet(from, to, &payload));
+        println!(
+            "STEP {label} write from {from} to {to} into {}: {written:?}",
+            tunnel.name().to_string_lossy()
+        );
+    }
+    receiver.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buffer = [0; 128];
+    let mut received = 0;
+    while Instant::now() < deadline && received < SENT {
+        match nonblocking(receiver.recv_from(&mut buffer)).unwrap() {
+            Some((size, source)) if buffer[..size] == payload && source == from => received += 1,
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    println!(
+        "EVIDENCE {label}: {received} of {SENT} overlay datagrams written into {} reached {to}",
+        tunnel.name().to_string_lossy()
+    );
+    if received > 0 {
+        println!("WIRE_ASSERT_FAIL {label} captured={received}");
+        panic!(
+            "{label}: {received} overlay datagrams entered from an interface the adapter does not own"
+        );
+    }
+}
+
 /// One pfctl run from the fixture, printed in full for pinning the parser:
 /// `PFCTL_RECORD` lines carry the arguments, the outcome and each line of
 /// both streams.
@@ -1728,8 +1767,10 @@ fn macos_wire_fixture() {
     let interface = foreign.name().to_str().unwrap().to_owned();
     let outsider = system::bind_udp(SocketAddr::new(FOREIGN, 0), foreign_index)
         .expect("bind a UDP socket to the foreign utun");
-    // From node 2's own overlay address: a pass rule that reached beyond
-    // node 2's utun would let this one out.
+    // From node 2's own overlay address. Hosted macOS refuses this send
+    // itself (EADDRNOTAVAIL: the address is not on the bound interface),
+    // so a pass rule that reached beyond node 2's utun is caught on input,
+    // by `foreign-ingress-dropped`, not here.
     let insider = system::bind_udp(SocketAddr::new(ip(2), 0), foreign_index)
         .expect("bind node 2's overlay address on the foreign utun");
     {
@@ -1750,6 +1791,11 @@ fn macos_wire_fixture() {
             ip(78),
             "scoped-default-dropped",
         );
+        // Into node 2's address from the overlay prefix, arriving on the
+        // foreign utun: only node 2's own utun may pass such a packet in.
+        let receiver = UdpSocket::bind(SocketAddr::new(ip(2), 0))
+            .expect("bind a UDP socket to node 2's overlay address");
+        ingress_dropped(&mut foreign, &receiver, "foreign-ingress-dropped");
         // The dropped sends leave a kernel clone of the scoped default
         // inside the prefix. The scan leaves it to the filter.
         if let Err(error) = b.read_back() {

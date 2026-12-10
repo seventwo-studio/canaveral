@@ -856,7 +856,12 @@ and that a new owner of that same utun name, given the killed node's address,
 cannot send into the prefix (`killed-name-reuse-dropped`). Sockets bound to a foreign
 utun, one with a foreign source and one with the node's own overlay address,
 are dropped over a scoped default (`scoped-default-dropped`, after which
-read-back still passes: `scoped-default-tolerated`), over a scoped `/16`
+read-back still passes: `scoped-default-tolerated`; hosted macOS refuses the
+send from the node's own address itself, with `EADDRNOTAVAIL`). Datagrams
+from inside the prefix to the node's address, written into the foreign utun,
+do not reach a socket bound to that address (`foreign-ingress-dropped`): only
+the node's own utun may pass them in. Sockets on the foreign utun are also
+dropped over a scoped `/16`
 (`scoped-overlap-dropped`, and read-back refuses it), and over a planted host
 route (`planted-route-dropped`). A control datagram to a non-overlay address
 over the same route is carried each time, so the capture is shown to see the
@@ -906,12 +911,13 @@ in the production-route fixture, `pf-widen-pass` drops the interface from the
 utun pass rules in the two-node fixture, and `pf-keep-pass` keeps the pass
 rules after close and uninstall in the packet filter fixture. Each run must
 fail its own labelled assertion (`deadline-egress`,
-`required-revision-egress`, `scoped-default-dropped` and
-`stale-pass-dropped`) with egress that was observed: the fixture prints
+`required-revision-egress`, `foreign-ingress-dropped` and
+`stale-pass-dropped`) with traffic that was observed: the fixture prints
 `WIRE_ASSERT_FAIL <label> captured=<count>` only when the `lo0` capture
 recorded datagrams from the watched socket in that window, or, for the packet
 filter checks, when datagrams were read from the foreign utun they were routed
-out of, and the job requires a count above zero. A timeout, such as a driver that never read
+out of or by the socket they were written into the foreign utun for, and the
+job requires a count above zero. A timeout, such as a driver that never read
 the test datagrams, or a missing precondition prints no label and fails the
 fixture plainly, so it can never qualify a mutation run. Every run must show
 that libtest ran exactly one test, and the job prints one `FIXTURE_RUN` or
