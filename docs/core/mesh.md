@@ -417,7 +417,8 @@ ends evaluation. Canaveral uses two of those anchors, so the main ruleset is
 not changed:
 
 - `com.apple/001.canaveral`, the block anchor, laid down by installation
-  provisioning and never changed by the adapter. Per prefix it holds:
+  provisioning. The adapter changes it only to load the same provisioned
+  rules again after drift (below). Per prefix it holds:
 
   ```text
   block drop quick inet from any to 198.18.221.0/24
@@ -441,21 +442,59 @@ took: a socket bound to another interface, a scoped default, a planted host
 route or a scoped `/16`. Pass rules keep no state, so a withdrawn rule stops
 the next packet.
 
-**Ordering.** Open takes the owner lock, empties this node's pass anchor
-(left by a killed run, it may name a utun that is now someone else's) and
-requires the provisioned state. Configure takes a pf enable reference
-(`pfctl -E`), loads the `lo0` rules and reads everything back before it
-creates the utun, so the block is in force before the utun exists. A grant
-loads the utun rules and reads them back before it checks routes, and admits
-only if no withdrawal, failed check or restart happened in between (the
-filter epoch; `a_grant_admits_only_at_the_filter_epoch_it_was_verified_at`).
+**Ownership.** The pass anchor is system-wide, so the runtime directory's
+owner lock cannot guard it: a second opener with another runtime directory
+would hold a different lock. Open therefore also takes a system-wide lock on
+the anchor, `/var/run/canaveral-mesh/000.canaveral.<node id>.lock` (the
+directory is created with mode 0700 and checked like the runtime directory),
+and refuses with `WouldBlock`, touching nothing in pf, while anyone else
+holds it. Beside the lock lies the owner record (`.owner`): installation,
+node and boot ID, written before this owner loads anything into the anchor.
+Open flushes rules it finds in the anchor only when the record names this
+installation, node and boot; a missing, foreign or older record with rules
+in the anchor is refused as `Unowned`, never flushed
+(`startup_refuses_rather_than_flushes_rules_without_ownership_evidence`,
+`a_second_opener_with_another_runtime_directory_cannot_flush_live_rules`).
+This is the evidence rule the Linux adapter applies to its creation nonce.
+
+**Sentinel.** Pass rules name the utun, and XNU reuses a utun name once its
+last descriptor closes. Right after configure opens the utun, before any
+pass can name it, the adapter starts a sentinel: `/bin/sh` running a fixed
+script, in its own process group, holding a copy of the utun descriptor and
+of the anchor lock, with its input on a pipe from the adapter and nothing
+else inherited. Uninstall and drop clear the pass anchor first and then
+release the sentinel, which ends without touching pf. If the adapter's
+process ends any other way (SIGKILL, a crash, or a clear that failed at
+drop), the sentinel's input reaches end of file: it ignores hang-up,
+interrupt and termination, flushes the anchor and retries every second until
+pfctl reads it back absent or empty with a zero exit, and only then exits.
+Until then the utun name and the anchor lock stay held, so no other owner can
+take the name while a pass names it, and no new opener can take the anchor
+(`an_abandoned_sentinel_empties_the_anchor_before_it_lets_go`,
+`the_sentinel_is_released_only_after_the_pass_anchor_is_clear`).
+
+**Ordering.** Open takes the owner lock and the anchor lock, empties this
+node's pass anchor on the evidence above and requires the provisioned state.
+Configure takes a pf enable reference (`pfctl -E`), loads the `lo0` rules and
+reads everything back before it creates the utun, so the block is in force
+before the utun exists, and starts the sentinel before anything else is done
+with the utun. A grant loads the utun rules and reads them back before it
+checks routes, and admits only if no withdrawal, failed check or restart
+happened in between (the filter epoch;
+`a_grant_admits_only_at_the_filter_epoch_it_was_verified_at`). Every send
+syscall, overlay or relay, checks the epoch immediately before it: a refused
+verification moves the epoch before the grant is revoked, so a relay send in
+that gap is refused too
+(`a_relay_send_refuses_between_a_failed_verification_and_the_revoke`).
 Closing the gate withdraws the utun rules right after admission closes.
 Uninstall empties the pass anchor before the utun goes; if that fails, the
-utun is kept, so its name cannot reach another owner while a pass names it.
-It then releases its enable reference (`pfctl -X`). The deadline is still
-enforced in userspace at release: a utun pass that outlives a lapsed deadline
-lets packets reach only the adapter, which drops them, and the watcher
-withdraws it on its next pass.
+utun and the sentinel are kept, so the name cannot reach another owner while a
+pass names it. It then releases the sentinel and its enable reference
+(`pfctl -X`). Drop does the same; if the clear fails there, it abandons the
+sentinel, which keeps the utun until it has emptied the anchor. The deadline
+is still enforced in userspace at release: a utun pass that outlives a lapsed
+deadline lets packets reach only the adapter, which drops them, and the
+watcher withdraws it on its next pass.
 
 **Read-back and drift.** Configure, every grant and every read-back check, in
 five pfctl runs: pf is enabled; the main ruleset reaches `anchor
@@ -464,14 +503,50 @@ five pfctl runs: pf is enabled; the main ruleset reaches `anchor
 under `com.apple` other than Canaveral's pass anchors sorts before the block
 anchor; the block anchor holds exactly the provisioned rules; and the pass
 anchor holds exactly what the adapter loaded. A watcher thread repeats the
-check every second while a grant is open, and at once when the gate is
-revoked. Any refusal closes the gate. Drift is therefore seen within about one
-second plus the check itself, normally a few tens of milliseconds. Each pfctl
-run is bounded at 2 s, so a hung pfctl takes at most about 11 s, and the run
-that hits its bound is itself a refusal. The hosted fixture prints the
-measured delay for each drift. Closing the gate does not repair pf. It stops
-admission and makes the failure visible until pf is put right and a grant
-passes again.
+check every second while a utun is configured or a grant is open, and at once
+when the gate is revoked. Any refusal closes the gate. Drift is therefore seen
+within about one second plus the check itself, normally a few tens of
+milliseconds. Each pfctl run is bounded at 2 s, so a hung pfctl takes at most
+about 11 s, and the run that hits its bound is itself a refusal. The hosted
+fixture prints the measured delay for each drift.
+
+**Repair.** On a refusal the watcher first revokes, in process and without
+pfctl, every grant decided before the refusal (a grant decided after it
+passed a full check of its own and stays;
+`a_failed_verification_revokes_only_grants_decided_before_it`). Then, before
+anything else, it loads the deny rules again where it can: pf disabled is
+enabled under a new reference of the adapter's own, a missing or drifted block
+anchor is loaded with the provisioned rules, and its own pass anchor goes back
+to the `lo0` passes. Each repair is checked again in full
+(`the_watcher_reloads_the_deny_rules_first_and_reports_what_it_cannot`). A
+drift only someone else can repair (the hook detached, an earlier rule or
+anchor, pfctl failing or hanging) is reported as degraded isolation: the gate
+stays closed, `PacketFilterStatus::degraded` names the refusal, and it clears
+at the next check that passes. A repair never reopens the gate; the next grant
+does, after its own check.
+
+### Failure states
+
+Every state the pf anchors, the utun, the routes and userspace admission can
+be in after a failure, and what traffic can pass. "Fail-closed" means no
+overlay packet leaves unencrypted and the adapter releases nothing.
+"Uncertain" means the adapter cannot exclude plaintext egress and says so.
+The guard route on `lo0` persists in every row.
+
+| Failure | pf anchors | utun and routes | Admission | What can pass | Verdict | Proof |
+| --- | --- | --- | --- | --- | --- | --- |
+| Block anchor flushed or drifted | Missing or wrong until the watcher reloads it | Kept | Closed at the next check (about 1 s) | Plaintext to or from a prefix on another interface, only until the reload | Uncertain for that window, then fail-closed; counted in `restored` | `the_watcher_reloads_the_deny_rules_first_and_reports_what_it_cannot`; fixture `block-restored`, `flushed-block-restored` |
+| pf disabled (`pfctl -d` or every reference released) | Loaded but not enforced until the adapter enables pf | Kept | Closed at the next check | As above, until pf is enabled | Uncertain for that window, then fail-closed | Same unit test; fixture `pf-reenabled` |
+| Pass anchor drifted | Reloaded with the `lo0` passes | Kept | Closed | Nothing beyond the adapter | Fail-closed | Same unit test; fixture `extra-pass-rule` |
+| Hook detached, earlier rule or anchor, pfctl failing or hung | Not repairable by the adapter | Kept | Closed until a check passes | Plaintext on another interface, wherever the remaining rules allow it | Uncertain, reported as `degraded` | Same unit test; fixture `earlier-anchor`, `anchor-detached` |
+| Clear fails at uninstall | Pass anchor may still name the utun | Utun, routes and sentinel kept; error returned | Closed | Nothing: the name is still owned | Fail-closed | `uninstall_keeps_the_utun_while_the_pass_anchor_cannot_be_withdrawn` |
+| Clear fails at drop | As above | Sentinel keeps the utun and the anchor lock, retries the flush | Gone with the adapter | Nothing: the name and lock stay held until the anchor is empty | Fail-closed | `the_sentinel_is_released_only_after_the_pass_anchor_is_clear`, `an_abandoned_sentinel_empties_the_anchor_before_it_lets_go` |
+| SIGKILL or crash of the adapter | Flushed by the sentinel before the name goes | Utun held by the sentinel until then; host routes go with it | Gone | Nothing passes a later owner of the name | Fail-closed | Sentinel unit tests; fixture `killed-pass-cleared`, `killed-name-reuse-dropped`, `killed-node-dropped` |
+| SIGKILL of the adapter and its sentinel | Stale passes name a released utun | Gone | Gone | Packets from the node's addresses into a prefix on a new owner of that name, until the next open | Uncertain; native only (documented above) | Not covered: needs a deliberate sentinel kill on a native host |
+| Restart, same runtime directory | Flushed at open on the owner record | New utun | Closed until a grant | Nothing | Fail-closed | `open_requires_the_provisioned_packet_filter_and_clears_a_stale_pass`; fixture `restart-fenced` |
+| Restart with another runtime directory while the first owner or its sentinel lives | Untouched | Untouched | The new open is refused | What the live owner admits | Fail-closed | `a_second_opener_with_another_runtime_directory_cannot_flush_live_rules` |
+| Open finds rules without matching owner record | Untouched | None opened | The open is refused (`Unowned`) | What those rules' owner admits | Fail-closed for this adapter | `startup_refuses_rather_than_flushes_rules_without_ownership_evidence` |
+| Relay send between a refused check and the revoke | Unchanged | Unchanged | Refused by the moved epoch | Nothing | Fail-closed | `a_relay_send_refuses_between_a_failed_verification_and_the_revoke` |
 
 **Running pfctl.** The adapter starts `/sbin/pfctl` by absolute path with
 `posix_spawn`, an explicit argument vector, no shell, the environment
@@ -524,13 +599,17 @@ failed or printed something unrecognised).
 
 **Operator status.** `MacosAdapter::packet_filter` reports the block and pass
 anchor names, whether a utun pass is loaded, whether the adapter holds an
-enable reference, the number of checks and the last outcome with its refusal.
+enable reference, the number of checks and the last outcome with its refusal,
+how many drifts it repaired, and the refusal while isolation is degraded.
 
 **Not guaranteed:**
 
-- The window at boot before the provisioning daemon has run, and any time an
-  administrator flushes pf, until the daemon runs again. The gate stays
+- The window at boot before the provisioning daemon has run. The gate stays
   closed meanwhile.
+- The window between a drift and its repair: about one second plus the check
+  while a utun is configured, and until the next configure otherwise. A
+  drift only someone else can repair leaves isolation degraded until it is
+  repaired; the adapter reports it and keeps the gate closed.
 - Third-party VPNs and network extensions. A content filter, transparent
   proxy or packet tunnel provider can see or divert packets outside pf's
   interface hooks; a VPN's own pf rules sorted before the block anchor are
@@ -545,10 +624,13 @@ enable reference, the number of checks and the last outcome with its refusal.
   must pass the hosted fixture.
 - pf states created before the block anchor was loaded keep passing their
   flow until they expire, since pf checks states before rules.
-- The stale pass anchor between a SIGKILL and the restart: if another process
-  takes the killed node's utun name in that window, packets from the node's
-  overlay addresses into the prefix pass on it. The block anchor itself stays
-  (`killed-node-dropped`), and the next open empties the stale anchor.
+- A sentinel killed with SIGKILL before it has emptied the anchor, for
+  example by a signal to its process group sent after it started, or by root
+  killing it directly. The utun name is then released with the pass still
+  naming it: if another process takes that name before the next open, packets
+  from the node's overlay addresses into the prefix pass on it. The block
+  anchor itself stays (`killed-node-dropped`), and the next open of the same
+  installation and node in the same boot empties the anchor.
 - Root can change pf at will. The watcher detects it within the delay above;
   it does not prevent it. Other nodes' `000.canaveral.*` anchors are trusted
   (two nodes share a host only in the hosted fixture).
@@ -679,18 +761,25 @@ first-grant and revision fencing, relay release, removal and rotation,
 host-route drift, a stopped and killed daemon, restart, and that a foreign
 route inside the prefix fails read-back. After the SIGKILL it checks that pf
 is still enabled with the block anchor intact and that a send to the killed
-node's address is dropped (`killed-node-dropped`). Sockets bound to a foreign
+node's address is dropped (`killed-node-dropped`), that the killed node's
+sentinel emptied its pass anchor before its utun went (`killed-pass-cleared`),
+and that a new owner of that same utun name, given the killed node's address,
+cannot send into the prefix (`killed-name-reuse-dropped`). Sockets bound to a foreign
 utun, one with a foreign source and one with the node's own overlay address,
 are dropped over a scoped default (`scoped-default-dropped`, after which
 read-back still passes: `scoped-default-tolerated`), over a scoped `/16`
 (`scoped-overlap-dropped`, and read-back refuses it), and over a planted host
 route (`planted-route-dropped`). A control datagram to a non-overlay address
 over the same route is carried each time, so the capture is shown to see the
-route. The packet filter fixture opens a grant, then drifts pf in five ways
+route. The packet filter fixture opens a grant, then drifts pf in six ways
 and requires the watcher to close the gate each time: an extra pass rule, a
-removed block rule, an earlier anchor, a detached hook, and pf disabled (run
-only when pf was disabled before the fixture, since nothing here disables a
-filter someone else enabled). It then uninstalls, takes the released utun name
+removed block rule, a flushed block anchor, an earlier anchor, a detached
+hook, and pf disabled (run only when pf was disabled before the fixture,
+since nothing here disables a filter someone else enabled). After the block
+anchor drifts and after pf is disabled it requires the adapter to have loaded
+the provisioned rules and enabled pf again (`block-restored`,
+`flushed-block-restored`, `pf-reenabled`); after the earlier anchor and the
+detached hook it requires degraded isolation to be reported. It then uninstalls, takes the released utun name
 again and requires a send from the old node address through it to be dropped
 (`stale-pass-dropped`). Each node's route monitor closes its gate on
 the other node's route changes, so the fixture grants a node again after the

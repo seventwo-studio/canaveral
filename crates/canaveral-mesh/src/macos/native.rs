@@ -1,5 +1,5 @@
 use super::{
-    filter::{PacketFilter, PacketFilterStatus, Pfctl, SystemPfctl},
+    filter::{PacketFilter, PacketFilterStatus, Pfctl, Sentinel, SystemPfctl},
     invalid, read_back, routes,
     system::{self, Owned, RouteMonitor, RoutingSocket, RuntimeDirectory, Tunnel},
     wire::{Output, Wire, MTU, TIMER_PERIOD, WIRE_LIMIT},
@@ -73,10 +73,16 @@ const BACKOFF_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Reads that a fresh admission's fence may discard before the grant fails.
 const FENCE_BUDGET: usize = 4096;
 
-/// How often the packet filter is verified while a grant is open, and the
-/// longest a lapsed grant keeps its utun pass rules. Each verification runs
-/// pfctl five times, each bounded by `filter::PFCTL_LIMIT`.
+/// How often the packet filter is verified while a utun is configured or a
+/// grant is open, and the longest a lapsed grant keeps its utun pass rules.
+/// Each verification runs pfctl five times, each bounded by
+/// `filter::PFCTL_LIMIT`.
 const WATCH_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The system-wide directory of pass anchor locks and owner records. A pass
+/// anchor is system-wide, so its lock cannot live in a runtime directory a
+/// second opener may choose differently.
+const ANCHOR_LOCKS: &str = "/var/run/canaveral-mesh";
 
 /// The state of one output direction: to the network (UDP) or to the
 /// utun. An operator reads it through `MacosAdapter::output_health`.
@@ -153,6 +159,9 @@ impl OutputHealth {
 
 struct Devices {
     tunnel: Tunnel,
+    /// Holds the utun and the anchor lock past this process until the pass
+    /// anchor is empty. `None` only for the unprivileged test stand-in.
+    sentinel: Option<Box<dyn Sentinel>>,
     udp: UdpSocket,
     wire: Wire,
     local: BTreeSet<IpAddr>,
@@ -403,6 +412,19 @@ impl Shared {
         self.notify_watcher();
     }
 
+    /// Close a grant decided before the filter epoch `failed_at`, which a
+    /// refused verification moved to. A grant decided later passed a full
+    /// verification of its own after that refusal, and stays.
+    fn revoke_before(&self, failed_at: u64) {
+        let stale = self
+            .admission
+            .lock()
+            .map_or(true, |admission| admission.filter < failed_at);
+        if stale {
+            self.revoke();
+        }
+    }
+
     /// Run the packet filter watcher now rather than at its next period.
     fn notify_watcher(&self) {
         let (pending, wake) = &self.watch;
@@ -469,6 +491,15 @@ pub struct MacosAdapter {
     stoppers: Arc<Mutex<Option<std::sync::Weak<Shared>>>>,
     routing: RefCell<RoutingSocket>,
     _lock: File,
+    /// The system-wide lock on this node's pass anchor. The sentinel holds
+    /// a copy, so the lock outlives this process until the anchor is empty.
+    anchor_lock: File,
+}
+
+/// What the owner record says: the pass anchor was last loaded by this
+/// installation's node in this boot.
+fn owner_record(scope: Scope, node: NodeId, boot: Uuid) -> String {
+    format!("{} {} {}\n", scope.installation, node, boot)
 }
 
 fn lock_owner(runtime: &RuntimeDirectory, name: &str, underlay: &str) -> io::Result<File> {
@@ -486,13 +517,19 @@ impl MacosAdapter {
     /// any tunnel. Refuses unless installation provisioning has left pf
     /// enabled with the block anchor in place (see `PacketFilterStatus`).
     pub fn open(config: MacosConfig, clock: MacosClock) -> io::Result<Self> {
-        Self::open_with(config, clock, Arc::new(SystemPfctl))
+        Self::open_with(
+            config,
+            clock,
+            Arc::new(SystemPfctl),
+            std::path::Path::new(ANCHOR_LOCKS),
+        )
     }
 
     fn open_with(
         config: MacosConfig,
         clock: MacosClock,
         pfctl: Arc<dyn Pfctl>,
+        anchors: &std::path::Path,
     ) -> io::Result<Self> {
         if config.overlay_prefixes.is_empty()
             || config.overlay_prefixes.len() > 2
@@ -524,14 +561,26 @@ impl MacosAdapter {
             "-",
             RoutingSocket::open,
         )?);
-        // With the owner lock held: this node's pass anchor is ours alone.
         let filter = PacketFilter::new(pfctl, config.overlay_prefixes.clone(), config.node);
+        // The pass anchor is system-wide, so it is locked system-wide: an
+        // opener with another runtime directory, or a sentinel still
+        // emptying the anchor for a run that died, holds it and this open
+        // is refused without touching pf.
+        let anchors = RuntimeDirectory::create(anchors, system::service_user())?;
+        let leaf = filter.pass_leaf().to_owned();
+        let anchor_lock = lock_owner(&anchors, &format!("{leaf}.lock"), &config.underlay)?;
+        // Rules left in the anchor are flushed only on evidence that this
+        // installation's node loaded them in this boot.
+        let record = owner_record(config.scope, config.node, clock.boot_id());
+        let owned = anchors.read(&format!("{leaf}.owner"))?.as_deref() == Some(record.as_bytes());
         system::network_step(
             "verify provisioned packet filter",
             &config.underlay,
             "-",
-            || filter.start().map_err(io::Error::from),
+            || filter.start(owned).map_err(io::Error::from),
         )?;
+        // Before this owner loads anything into the anchor.
+        anchors.publish(&format!("{leaf}.owner"), record.as_bytes())?;
         let shared = Arc::new(Shared::new(clock, config.overlay_prefixes.clone(), filter)?);
         let stoppers = Arc::new(Mutex::new(Some(Arc::downgrade(&shared))));
         let watcher = Arc::clone(&shared);
@@ -559,6 +608,7 @@ impl MacosAdapter {
             stoppers,
             routing,
             _lock: lock,
+            anchor_lock,
         })
     }
 
@@ -609,11 +659,14 @@ impl MacosAdapter {
             .take();
         self.shared.owned_tunnel.store(0, Ordering::SeqCst);
         self.shared.wake();
-        let result = if let Some(devices) = devices {
-            devices
+        let result = if let Some(mut devices) = devices {
+            let deleted = devices
                 .hosts
                 .iter()
-                .try_for_each(|&host| self.routing.get_mut().delete(&devices.tunnel, host))
+                .try_for_each(|&host| self.routing.get_mut().delete(&devices.tunnel, host));
+            // The anchor is empty: the sentinel ends without touching it.
+            let released = devices.sentinel.take().map_or(Ok(()), |s| s.release());
+            deleted.and(released)
         } else {
             Ok(())
         };
@@ -687,6 +740,40 @@ impl MacosAdapter {
             .find(|prefix| prefix.contains(address))
     }
 
+    /// Address, raise and check a fresh utun, and publish its record.
+    fn open_tunnel(&mut self, mut tunnel: Tunnel, config: &InterfaceConfig) -> io::Result<Tunnel> {
+        for &address in &config.overlay_addresses {
+            tunnel.add_address(address)?;
+        }
+        tunnel.up()?;
+        let mtu = tunnel.mtu()?;
+        if mtu != MTU {
+            return Err(io::Error::other(format!(
+                "new utun MTU is {mtu}, expected the mesh MTU {MTU}"
+            )));
+        }
+        let hosts = BTreeSet::new();
+        let owned = Owned {
+            tunnel: tunnel.index(),
+            hosts: &hosts,
+            local: &config.overlay_addresses,
+        };
+        for &prefix in &self.config.overlay_prefixes {
+            self.routing
+                .get_mut()
+                .verify_no_shadow(prefix, Some(&owned))?;
+        }
+        // A stale record is evidence for diagnostics, never authority over a
+        // name a foreign socket may now own. Publish only our fresh allocation.
+        let record = format!(
+            "{} {}\n",
+            tunnel.name().to_string_lossy(),
+            self.clock.boot_id()
+        );
+        self.runtime.publish(&self.record, record.as_bytes())?;
+        Ok(tunnel)
+    }
+
     /// Everything a grant rests on: the exact host routes, the guard, no
     /// route that shadows the guard anywhere in a prefix, and the mesh MTU.
     fn verify_routes(&self, devices: &Devices) -> io::Result<()> {
@@ -732,16 +819,24 @@ impl Drop for MacosAdapter {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.close();
         // As at uninstall, before the utun goes. Each pfctl run is bounded.
-        let _ = self.shared.filter.clear();
+        let cleared = self.shared.filter.clear();
         // Close the utun, the UDP socket and the relay listeners now rather
         // than when the driver thread lets go of the shared state.
-        drop(
-            self.shared
-                .devices
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+        let devices = self
+            .shared
+            .devices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(sentinel) = devices.and_then(|mut devices| devices.sentinel.take()) {
+            match cleared {
+                Ok(()) => drop(sentinel.release()),
+                // The pass anchor may still name the utun: the sentinel
+                // keeps the utun and the anchor lock until it has emptied
+                // the anchor, so this drop cannot hand the name on.
+                Err(_) => sentinel.abandon(),
+            }
+        }
         self.shared
             .relay
             .lock()
@@ -890,13 +985,21 @@ fn watch(shared: &Shared) {
     }
 }
 
-/// While a grant is open, verify the packet filter in full and close on any
-/// drift; pfctl exposes no ruleset ticket, so this poll is the detection.
-/// Once no grant is open, withdraw the utun passes.
+/// While a utun is configured or a grant is open, verify the packet filter
+/// in full; pfctl exposes no ruleset ticket, so this poll is the detection.
+/// On drift, close the gate and load the deny rules again; a drift that
+/// cannot be repaired is reported as degraded isolation. Once no grant is
+/// open, withdraw the utun passes.
 fn watch_pass(shared: &Shared) {
-    if shared.open_for().is_some() && shared.filter.verify().is_err() {
-        // The epoch has moved, so nothing is admitted from here on.
-        shared.revoke();
+    let configured = shared.owned_tunnel.load(Ordering::SeqCst) != 0;
+    if (configured || shared.open_for().is_some()) && shared.filter.verify().is_err() {
+        // The epoch has moved, so nothing decided before it is admitted from
+        // here on; the revoke ends that grant in process, without waiting on
+        // pfctl.
+        shared.revoke_before(shared.filter.epoch());
+        // Then, before anything else, the kernel deny rules: without them
+        // plaintext can leave on another interface.
+        let _ = shared.filter.restore();
     }
     let _ = shared
         .filter
@@ -1191,43 +1294,29 @@ impl Adapter for MacosAdapter {
         // utun pass until a grant.
         self.shared.filter.prepare(&config.overlay_addresses)?;
         let udp = system::bind_udp(config.listen, self.underlay)?;
-        let mut tunnel = Tunnel::open()?;
-        for &address in &config.overlay_addresses {
-            tunnel.add_address(address)?;
-        }
-        tunnel.up()?;
-        let mtu = tunnel.mtu()?;
-        if mtu != MTU {
-            return Err(io::Error::other(format!(
-                "new utun MTU is {mtu}, expected the mesh MTU {MTU}"
-            )));
-        }
-        let hosts = BTreeSet::new();
-        let owned = Owned {
-            tunnel: tunnel.index(),
-            hosts: &hosts,
-            local: &config.overlay_addresses,
+        let tunnel = Tunnel::open()?;
+        // Before any pass can name the utun: from here on its name is held
+        // until the pass anchor is empty, whatever ends this process.
+        let sentinel = self
+            .shared
+            .filter
+            .sentinel(&[tunnel.descriptor(), self.anchor_lock.as_raw_fd()])?;
+        let tunnel = match self.open_tunnel(tunnel, config) {
+            Ok(tunnel) => tunnel,
+            Err(error) => {
+                // No utun pass was loaded for it, so the anchor names it not.
+                let _ = sentinel.release();
+                return Err(error);
+            }
         };
-        for &prefix in &self.config.overlay_prefixes {
-            self.routing
-                .get_mut()
-                .verify_no_shadow(prefix, Some(&owned))?;
-        }
-        // A stale record is evidence for diagnostics, never authority over a
-        // name a foreign socket may now own. Publish only our fresh allocation.
-        let record = format!(
-            "{} {}\n",
-            tunnel.name().to_string_lossy(),
-            self.clock.boot_id()
-        );
-        self.runtime.publish(&self.record, record.as_bytes())?;
         // Fresh devices end a failure: no state survives from before.
         self.shared.reset(Some(Devices {
             tunnel,
+            sentinel: Some(sentinel),
             udp,
             wire: Wire::new(&config.private_key, config.overlay_addresses.clone()),
             local: config.overlay_addresses.clone(),
-            hosts,
+            hosts: BTreeSet::new(),
             next_timer: Instant::now(),
             health: DataPlaneHealth::default(),
         }));
@@ -1436,12 +1525,14 @@ impl Adapter for MacosAdapter {
             return Ok(false);
         };
         let changed = self.shared.read_routes(&monitor);
-        let routes = self.shared.routes.load(Ordering::SeqCst);
-        // Checked immediately before the syscall, as for overlay release.
+        // Checked immediately before the syscall, as for overlay release:
+        // the route generation and the packet filter epoch both. A refused
+        // verification moves the epoch before the grant is revoked, so the
+        // epoch is what refuses a send in between.
         let admitted = !changed
             && !self.shared.failed.load(Ordering::SeqCst)
             && self.shared.admission.lock().is_ok_and(|admission| {
-                admission.routes == routes
+                self.shared.current(&admission)
                     && admission.relay(
                         self.shared.now(),
                         packet.enforced,
@@ -1528,7 +1619,7 @@ mod qualification;
 mod tests {
     use super::*;
     use crate::macos::filter::tests::{Model, ModelPf};
-    use crate::macos::filter::{pass_rules, FilterRefusal, BLOCK_ANCHOR};
+    use crate::macos::filter::{block_rules, pass_rules, FilterRefusal, BLOCK_ANCHOR};
 
     fn modelled_filter(model: &Arc<Model>) -> PacketFilter {
         PacketFilter::new(
@@ -1578,8 +1669,15 @@ mod tests {
             },
             MacosClock::open().unwrap(),
             pf,
+            &anchors(runtime),
         )
         .unwrap()
+    }
+
+    /// The anchor lock directory for one test: a private one beside its
+    /// runtime directory, so tests never share a lock.
+    fn anchors(runtime: &std::path::Path) -> std::path::PathBuf {
+        runtime.join("anchors")
     }
 
     fn scope() -> Scope {
@@ -1683,6 +1781,7 @@ mod tests {
             let mut admission = adapter.shared.admission.lock().unwrap();
             admission.stamp = Some(stamp);
             admission.grant = Some(gate);
+            admission.filter = adapter.shared.filter.epoch();
         }
         let identity = |node: u128, key: u8| PeerIdentity {
             node: Uuid::from_u128(node),
@@ -1839,6 +1938,7 @@ mod tests {
                     // Timers stay out of these single-batch tests.
                     next_timer: Instant::now() + Duration::from_secs(3600),
                     health: DataPlaneHealth::default(),
+                    sentinel: None,
                 },
                 utun,
                 peer,
@@ -2406,6 +2506,7 @@ mod tests {
                 admission.stamp = Some(stamp);
                 admission.grant = Some(gate);
                 admission.routes = adapter.shared.routes.load(Ordering::SeqCst);
+                admission.filter = adapter.shared.filter.epoch();
             }
             let identity = |node: u128, key: u8| PeerIdentity {
                 node: Uuid::from_u128(node),
@@ -2512,6 +2613,7 @@ mod tests {
             hosts: BTreeSet::new(),
             next_timer: Instant::now() + Duration::from_secs(3600),
             health: DataPlaneHealth::default(),
+            sentinel: None,
         }));
         let relay = free_port();
         adapter.bind_relay(relay).unwrap();
@@ -2649,6 +2751,7 @@ mod tests {
             hosts: BTreeSet::new(),
             next_timer: Instant::now() + Duration::from_secs(3600),
             health: DataPlaneHealth::default(),
+            sentinel: None,
         }));
         let relay = free_port();
         adapter.bind_relay(relay).unwrap();
@@ -2719,26 +2822,211 @@ mod tests {
             let runtime = private_runtime();
             let model = Model::provisioned(&[prefix()]);
             unprovision(&mut model.pf());
-            let error =
-                MacosAdapter::open_with(config(runtime.path()), MacosClock::open().unwrap(), model)
-                    .err()
-                    .expect("an unprovisioned packet filter is refused");
+            let error = MacosAdapter::open_with(
+                config(runtime.path()),
+                MacosClock::open().unwrap(),
+                model,
+                &anchors(runtime.path()),
+            )
+            .err()
+            .expect("an unprovisioned packet filter is refused");
             assert!(error.to_string().contains(&refusal.to_string()), "{error}");
         }
 
-        // What a killed run left in this node's pass anchor goes at open.
+        // What a killed run of this owner left in its pass anchor goes at
+        // open: the owner record names this installation, node and boot.
         let runtime = private_runtime();
         let model = Model::provisioned(&[prefix()]);
         model
             .pf()
             .anchors
             .insert(PASS2.into(), vec!["pass all".into()]);
+        write_owner_record(
+            runtime.path(),
+            &owner_record(
+                scope(),
+                Uuid::from_u128(2),
+                MacosClock::open().unwrap().boot_id(),
+            ),
+        );
         let adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
         assert!(!model.pf().anchors.contains_key(PASS2));
         let status = adapter.packet_filter();
         assert_eq!(status.pass_anchor, PASS2);
         assert_eq!(status.last, Some(Ok(())));
         assert!(!status.utun_pass && !status.reference);
+    }
+
+    /// Leave an owner record for node 2's pass anchor, as a run that died
+    /// would have.
+    fn write_owner_record(runtime: &std::path::Path, record: &str) {
+        let anchors = RuntimeDirectory::create(&anchors(runtime), system::service_user()).unwrap();
+        anchors
+            .publish(
+                &format!("{}.owner", &PASS2["com.apple/".len()..]),
+                record.as_bytes(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn startup_refuses_rather_than_flushes_rules_without_ownership_evidence() {
+        let boot = MacosClock::open().unwrap().boot_id();
+        let node = Uuid::from_u128(2);
+        let other = Scope {
+            installation: Uuid::from_u128(18),
+            ..scope()
+        };
+        let records = [
+            None,
+            Some(owner_record(other, node, boot)),
+            Some(owner_record(scope(), Uuid::from_u128(3), boot)),
+            Some(owner_record(scope(), node, Uuid::from_u128(99))),
+            Some("garbage".into()),
+        ];
+        for record in records {
+            let runtime = private_runtime();
+            let model = Model::provisioned(&[prefix()]);
+            let live = vec!["pass quick on lo0 inet from any to 198.18.221.2 no state".to_owned()];
+            model.pf().anchors.insert(PASS2.into(), live.clone());
+            if let Some(record) = &record {
+                write_owner_record(runtime.path(), record);
+            }
+            let error = MacosAdapter::open_with(
+                config(runtime.path()),
+                MacosClock::open().unwrap(),
+                Arc::clone(&model) as Arc<dyn Pfctl>,
+                &anchors(runtime.path()),
+            )
+            .err()
+            .expect("rules without ownership evidence are refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&FilterRefusal::Unowned(live.clone()).to_string()),
+                "{record:?}: {error}"
+            );
+            // Refused, never flushed.
+            assert_eq!(model.pf().anchors[PASS2], live, "{record:?}");
+            assert!(
+                !model.pf().log.iter().any(|run| run.contains("-F")),
+                "{record:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_opener_with_another_runtime_directory_cannot_flush_live_rules() {
+        let (first, second) = (private_runtime(), private_runtime());
+        let model = Model::provisioned(&[prefix()]);
+        let adapter = unprivileged_with(first.path(), Arc::clone(&model));
+        adapter.shared.filter.prepare(&[ip(2)].into()).unwrap();
+        let live = model.pf().anchors[PASS2].clone();
+        model.pf().log.clear();
+        // Its own runtime directory and owner lock, but the anchor lock is
+        // the same system-wide one.
+        let error = MacosAdapter::open_with(
+            config(second.path()),
+            MacosClock::open().unwrap(),
+            Arc::clone(&model) as Arc<dyn Pfctl>,
+            &anchors(first.path()),
+        )
+        .err()
+        .expect("a second opener of the same pass anchor is refused");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+        assert!(model.pf().log.is_empty(), "{:?}", model.pf().log);
+        assert_eq!(model.pf().anchors[PASS2], live);
+        // Once the first owner is gone, the same opener starts normally.
+        drop(adapter);
+        MacosAdapter::open_with(
+            config(second.path()),
+            MacosClock::open().unwrap(),
+            Arc::clone(&model) as Arc<dyn Pfctl>,
+            &anchors(first.path()),
+        )
+        .unwrap();
+    }
+
+    /// An adapter with stand-in devices whose sentinel is the model's, and
+    /// a utun pass for them loaded.
+    fn with_sentinel(runtime: &std::path::Path, model: &Arc<Model>) -> MacosAdapter {
+        let adapter = unprivileged_with(runtime, Arc::clone(model));
+        let Plane { mut devices, .. } = Plane::new();
+        // No host routes: deleting one needs privilege.
+        devices.hosts.clear();
+        devices.sentinel = Some(adapter.shared.filter.sentinel(&[]).unwrap());
+        adapter.shared.reset(Some(devices));
+        adapter.shared.filter.prepare(&[ip(1)].into()).unwrap();
+        adapter.shared.filter.grant("lo0").unwrap();
+        adapter
+    }
+
+    #[test]
+    fn the_sentinel_is_released_only_after_the_pass_anchor_is_clear() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = with_sentinel(runtime.path(), &model);
+        adapter.uninstall().unwrap();
+        let log = model.pf().log.clone();
+        let position = |entry: &str| log.iter().position(|run| run == entry);
+        let cleared = position(&format!("-a {PASS2} -F rules")).unwrap();
+        let released = position(&format!("sentinel release {PASS2}")).unwrap();
+        assert!(cleared < released, "{log:?}");
+        assert!(position(&format!("sentinel abandon {PASS2}")).is_none());
+
+        // A clear that fails at uninstall keeps the utun and its sentinel.
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = with_sentinel(runtime.path(), &model);
+        model.pf().hang = true;
+        assert!(adapter.uninstall().is_err());
+        assert!(adapter
+            .shared
+            .devices
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|devices| devices.sentinel.is_some()));
+        // At drop it fails again: the sentinel is abandoned with the utun and
+        // empties the anchor itself before either can go to another owner.
+        drop(adapter);
+        model.pf().hang = false;
+        let log = model.pf().log.clone();
+        assert!(
+            log.contains(&format!("sentinel abandon {PASS2}")),
+            "{log:?}"
+        );
+        assert!(
+            !log.contains(&format!("sentinel release {PASS2}")),
+            "{log:?}"
+        );
+        assert!(!model.pf().anchors.contains_key(PASS2));
+    }
+
+    #[test]
+    fn a_relay_send_refuses_between_a_failed_verification_and_the_revoke() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
+        // Stop the watcher, so nothing revokes behind the test's back.
+        adapter.shared.closed.store(true, Ordering::SeqCst);
+        adapter.shared.notify_watcher();
+        let _ = adapter.workers.remove(0).recv();
+        let case = RelayCase::new(&mut adapter);
+        let payload = b"relay payload";
+        assert!(adapter.send_relay(case.datagram(payload)).unwrap());
+        case.delivered(payload);
+        // The block anchor is flushed and a verification sees it: the epoch
+        // has moved, and the grant is not yet revoked.
+        model.pf().anchors.remove(BLOCK_ANCHOR);
+        assert!(adapter.shared.filter.verify().is_err());
+        assert!(adapter.shared.admission.lock().unwrap().grant.is_some());
+        assert!(!adapter.send_relay(case.datagram(payload)).unwrap());
+        let mut buffer = [0; 64];
+        case.second.set_nonblocking(true).unwrap();
+        assert!(nonblocking(case.second.recv_from(&mut buffer))
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -2847,6 +3135,145 @@ mod tests {
             // The utun passes go with the grant.
             assert!(!plane.shared.filter.granted());
         }
+    }
+
+    #[test]
+    fn the_watcher_reloads_the_deny_rules_first_and_reports_what_it_cannot() {
+        type Drift = fn(&mut ModelPf);
+        type Expected = fn(&FilterRefusal) -> bool;
+        let restorable: [Drift; 4] = [
+            |pf| {
+                pf.anchors.remove(BLOCK_ANCHOR);
+            },
+            |pf| {
+                pf.anchors.get_mut(BLOCK_ANCHOR).unwrap().pop();
+            },
+            |pf| {
+                pf.tokens.clear();
+                pf.enabled = false;
+            },
+            |pf| pf.anchors.get_mut(PASS1).unwrap().push("pass all".into()),
+        ];
+        for drift in restorable {
+            let model = Model::provisioned(&[prefix()]);
+            let plane = Plane::with_filter(&model);
+            granted(&plane);
+            drift(&mut model.pf());
+            model.pf().log.clear();
+            watch_pass(&plane.shared);
+            assert!(!plane.shared.admits());
+            let pf = model.pf();
+            assert!(pf.enabled);
+            assert_eq!(pf.anchors[BLOCK_ANCHOR], block_rules(&[prefix()]));
+            assert_eq!(
+                pf.anchors[PASS1],
+                pass_rules(&[prefix()], &[ip(1)].into(), None)
+            );
+            // The first change the watcher makes is the repair, before the
+            // utun passes are withdrawn.
+            let first = pf
+                .log
+                .iter()
+                .find(|run| run.contains(" -f -") || run.contains("-F") || *run == "-E")
+                .cloned();
+            assert!(
+                matches!(first.as_deref(), Some("-E"))
+                    || first == Some(format!("-a {BLOCK_ANCHOR} -f -"))
+                    || first == Some(format!("-a {PASS1} -f -")),
+                "{:?}",
+                pf.log
+            );
+            drop(pf);
+            let status = plane.shared.filter.status();
+            assert_eq!((status.restored, status.degraded), (1, None));
+            assert!(status.reference);
+            // The next grant passes again.
+            plane.shared.filter.grant("lo0").unwrap();
+        }
+
+        let degraded: [(Drift, Expected); 4] = [
+            (|pf| pf.main.clear(), |r| *r == FilterRefusal::NotReached),
+            (
+                |pf| pf.siblings.push("000.early".into()),
+                |r| matches!(r, FilterRefusal::EarlierAnchor(_)),
+            ),
+            (
+                |pf| pf.main.insert(0, "pass quick all".into()),
+                |r| matches!(r, FilterRefusal::EarlierRule(_)),
+            ),
+            (
+                |pf| pf.hang = true,
+                |r| matches!(r, FilterRefusal::Unavailable(_)),
+            ),
+        ];
+        for (drift, expected) in degraded {
+            let model = Model::provisioned(&[prefix()]);
+            let plane = Plane::with_filter(&model);
+            granted(&plane);
+            drift(&mut model.pf());
+            watch_pass(&plane.shared);
+            assert!(!plane.shared.admits());
+            let status = plane.shared.filter.status();
+            assert!(
+                status.degraded.as_ref().is_some_and(expected),
+                "{:?}",
+                status.degraded
+            );
+            assert_eq!(status.restored, 0);
+            // Repaired by someone else: the next verification clears it.
+            model.pf().hang = false;
+            *model.pf() = std::mem::take(&mut *Model::provisioned(&[prefix()]).pf());
+            model
+                .pf()
+                .anchors
+                .insert(PASS1.into(), pass_rules(&[prefix()], &[ip(1)].into(), None));
+            plane.shared.filter.verify().unwrap();
+            assert_eq!(plane.shared.filter.status().degraded, None);
+        }
+    }
+
+    #[test]
+    fn a_failed_verification_revokes_only_grants_decided_before_it() {
+        let model = Model::provisioned(&[prefix()]);
+        let plane = Plane::with_filter(&model);
+        granted(&plane);
+        let decided = plane.shared.filter.epoch();
+        model.pf().anchors.remove(BLOCK_ANCHOR);
+        assert!(plane.shared.filter.verify().is_err());
+        let failed_at = plane.shared.filter.epoch();
+        assert!(failed_at > decided);
+        // Repaired, and granted again after the refusal: that grant stays.
+        model
+            .pf()
+            .anchors
+            .insert(BLOCK_ANCHOR.into(), block_rules(&[prefix()]));
+        plane.shared.filter.grant("lo0").unwrap();
+        plane.open(60_000);
+        let admissions = plane.shared.admissions.load(Ordering::SeqCst);
+        plane.shared.revoke_before(failed_at);
+        assert!(plane.shared.admits());
+        assert_eq!(plane.shared.admissions.load(Ordering::SeqCst), admissions);
+        // One decided before it goes.
+        plane.shared.admission.lock().unwrap().filter = decided;
+        plane.shared.revoke_before(failed_at);
+        assert_eq!(plane.shared.admission.lock().unwrap().grant, None);
+        assert!(plane.shared.admissions.load(Ordering::SeqCst) > admissions);
+    }
+
+    #[test]
+    fn the_watcher_verifies_a_configured_utun_without_a_grant() {
+        let model = Model::provisioned(&[prefix()]);
+        let plane = Plane::with_filter(&model);
+        plane.shared.filter.prepare(&plane.devices.local).unwrap();
+        // No grant, no utun: nothing to watch.
+        model.pf().anchors.remove(BLOCK_ANCHOR);
+        watch_pass(&plane.shared);
+        assert!(!model.pf().anchors.contains_key(BLOCK_ANCHOR));
+        // A configured utun: the deny rules are watched and reloaded.
+        plane.shared.owned_tunnel.store(1, Ordering::SeqCst);
+        watch_pass(&plane.shared);
+        assert_eq!(model.pf().anchors[BLOCK_ANCHOR], block_rules(&[prefix()]));
+        assert_eq!(plane.shared.filter.status().restored, 1);
     }
 
     #[test]

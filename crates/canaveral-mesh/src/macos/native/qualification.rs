@@ -1623,6 +1623,32 @@ fn macos_wire_fixture() {
         dropped(&mut foreign, &[&outsider], ip(1), "killed-node-dropped");
         scoped_default.delete();
     }
+    println!(
+        "ASSERT after SIGKILL the killed node's sentinel emptied its pass anchor before its utun name went, and a new owner of that same name carries nothing"
+    );
+    // The utun went only once the sentinel had confirmed the anchor empty.
+    assert_eq!(
+        filter::anchor_rules(&pfctl(&["-a", &pass_anchor(1), "-s", "rules"], None))
+            .map(Anchor::rules),
+        Ok(Vec::new()),
+        "killed-pass-cleared"
+    );
+    {
+        let mut reused =
+            Tunnel::reopen_for_fixture(&a.name).expect("take the killed node's utun name again");
+        assert_eq!(reused.name(), a.name.as_c_str());
+        reused
+            .add_address(ip(1))
+            .expect("give the new owner the killed node's address");
+        reused.up().expect("bring the reused utun up");
+        let mut scoped = RoutingSocket::open().unwrap();
+        scoped
+            .add(&reused, ip(79))
+            .expect("route an overlay address out of the reused utun");
+        let sender = UdpSocket::bind(SocketAddr::new(ip(1), 0)).unwrap();
+        dropped(&mut reused, &[&sender], ip(79), "killed-name-reuse-dropped");
+        scoped.delete(&reused, ip(79)).unwrap();
+    }
     // The reference was taken by a pfctl process that exited at once, so
     // it never depended on the daemon: it outlives the SIGKILL, and only
     // its token releases it.
@@ -1787,8 +1813,40 @@ fn drift_closes(a: &MacosAdapter, label: &str, drift: impl FnOnce()) {
     );
 }
 
-/// Drift in every part of pf a grant rests on closes the gate, and a utun
-/// name the adapter released carries no pass rule to its next owner.
+/// After a drift: the watcher loaded the deny rules again, as the hosted
+/// pfctl reads them back, and has counted `count` repairs.
+fn restored(a: &MacosAdapter, label: &str, count: u64) {
+    until(
+        &format!("{label}: the adapter to reload the deny rules"),
+        Duration::from_secs(5),
+        || a.packet_filter().restored >= count,
+    );
+    let status = a.packet_filter();
+    assert_eq!(status.degraded, None, "{label}");
+    assert_eq!(
+        filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
+        Ok(Anchor::Rules(block_rules(&[prefix()]))),
+        "{label}"
+    );
+    println!("EVIDENCE {label}: the adapter reloaded the deny rules: {status:?}");
+}
+
+/// After a drift the adapter cannot repair: it reports degraded isolation.
+fn degraded(a: &MacosAdapter, label: &str) {
+    until(
+        &format!("{label}: the adapter to report degraded isolation"),
+        Duration::from_secs(5),
+        || a.packet_filter().degraded.is_some(),
+    );
+    println!(
+        "EVIDENCE {label}: degraded isolation reported: {:?}",
+        a.packet_filter().degraded
+    );
+}
+
+/// Drift in every part of pf a grant rests on closes the gate, the deny
+/// rules the adapter can load again are reloaded, and a utun name the
+/// adapter released carries no pass rule to its next owner.
 #[test]
 #[ignore = "requires privileged macOS utun, routing socket and packet filter fixture"]
 fn macos_packet_filter_fixture() {
@@ -1817,17 +1875,25 @@ fn macos_packet_filter_fixture() {
     // The pass anchor is the adapter's own: the next grant reloads it.
     grant(&mut a, 1, 60_000);
 
+    let before = a.packet_filter().restored;
     drift_closes(&a, "removed-block-rule", || {
         pf.load_block(&block_rules(&[prefix()])[1..]);
     });
-    assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
-    pf.load_block(&block_rules(&[prefix()]));
+    restored(&a, "block-restored", before + 1);
+    grant(&mut a, 1, 60_000);
+
+    let before = a.packet_filter().restored;
+    drift_closes(&a, "flushed-block-anchor", || {
+        assert!(pfctl(&["-a", BLOCK_ANCHOR, "-F", "rules"], None).success);
+    });
+    restored(&a, "flushed-block-restored", before + 1);
     grant(&mut a, 1, 60_000);
 
     drift_closes(&a, "earlier-anchor", || {
         let rule = "block drop quick inet from any to 192.0.2.99\n";
         assert!(pfctl(&["-a", "com.apple/000.early", "-f", "-"], Some(rule)).success);
     });
+    degraded(&a, "earlier-anchor");
     assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
     assert!(pfctl(&["-a", "com.apple/000.early", "-F", "rules"], None).success);
     grant(&mut a, 1, 60_000);
@@ -1841,6 +1907,7 @@ fn macos_packet_filter_fixture() {
             .collect();
         assert!(pfctl(&["-R", "-f", "-"], Some(&detached)).success);
     });
+    degraded(&a, "anchor-detached");
     assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
     assert!(pfctl(&["-R", "-f", "-"], Some(&pf.main_before)).success);
     assert_eq!(pfctl(&["-s", "rules"], None).stdout, pf.main_before);
@@ -1850,19 +1917,23 @@ fn macos_packet_filter_fixture() {
         println!("SKIP drift pf-disabled: another holder had pf enabled when the fixture started, and nothing here disables a filter someone else enabled");
     } else {
         let reference = a.shared.filter.token_for_fixture().unwrap();
+        let before = a.packet_filter().restored;
         drift_closes(&a, "pf-disabled", || {
             pf.release();
+            // The last reference: pfctl reports pf disabled. The adapter
+            // may enable it again at once, so pf is not read here.
             filter::parse_release(&pfctl(&["-X", &reference.to_string()], None))
                 .expect("release the adapter's reference");
-            assert_eq!(
-                filter::parse_enabled(&pfctl(&["-s", "info"], None)),
-                Ok(false)
-            );
         });
-        assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
         // Disabling pf invalidated the adapter's reference: it is forgotten,
-        // never released by a value the kernel may have handed on.
-        assert!(!a.packet_filter().reference);
+        // never released by a value the kernel may have handed on, and the
+        // adapter enables pf again under a reference of its own.
+        restored(&a, "pf-reenabled", before + 1);
+        assert_eq!(
+            filter::parse_enabled(&pfctl(&["-s", "info"], None)),
+            Ok(true)
+        );
+        assert!(a.packet_filter().reference);
         pf.reprovision();
         grant(&mut a, 1, 60_000);
     }

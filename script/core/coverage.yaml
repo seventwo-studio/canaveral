@@ -1707,6 +1707,46 @@ coverage:
           - canaveral_mesh::macos::native::qualification::macos_wire_fixture
           - canaveral_mesh::macos::native::qualification::macos_packet_filter_fixture
   - capabilities:
+      - feature:macos-mesh-packet-filter-drift-reloads-the-deny-rules
+      - feature:macos-mesh-packet-filter-irreparable-drift-reports-degraded-isolation
+      - feature:macos-mesh-packet-filter-watched-while-configured
+      - feature:macos-mesh-packet-filter-refusal-revokes-only-older-grants
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::restore_repairs_every_drift_it_can_in_one_pass
+          - canaveral_mesh::macos::native::tests::the_watcher_reloads_the_deny_rules_first_and_reports_what_it_cannot
+          - canaveral_mesh::macos::native::tests::the_watcher_verifies_a_configured_utun_without_a_grant
+          - canaveral_mesh::macos::native::tests::a_failed_verification_revokes_only_grants_decided_before_it
+          - canaveral_mesh::macos::native::qualification::macos_packet_filter_fixture
+  - capabilities:
+      - feature:macos-mesh-pass-anchor-system-wide-lock
+      - feature:macos-mesh-pass-anchor-flushed-only-with-owner-evidence
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::start_flushes_only_with_ownership_evidence
+          - canaveral_mesh::macos::native::tests::open_requires_the_provisioned_packet_filter_and_clears_a_stale_pass
+          - canaveral_mesh::macos::native::tests::startup_refuses_rather_than_flushes_rules_without_ownership_evidence
+          - canaveral_mesh::macos::native::tests::a_second_opener_with_another_runtime_directory_cannot_flush_live_rules
+          - canaveral_mesh::macos::native::qualification::macos_wire_fixture
+  - capabilities:
+      - feature:macos-mesh-pass-sentinel-holds-the-utun-until-the-anchor-is-empty
+      - feature:macos-mesh-killed-node-utun-name-reuse-carries-no-pass
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::an_abandoned_sentinel_empties_the_anchor_before_it_lets_go
+          - canaveral_mesh::macos::filter::tests::a_released_sentinel_ends_without_touching_pf
+          - canaveral_mesh::macos::native::tests::the_sentinel_is_released_only_after_the_pass_anchor_is_clear
+          - canaveral_mesh::macos::native::qualification::macos_wire_fixture
+  - capabilities:
+      - feature:macos-mesh-relay-send-checks-the-filter-epoch
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::tests::a_relay_send_refuses_between_a_failed_verification_and_the_revoke
+  - capabilities:
       - feature:macos-mesh-pfctl-bounded-run-with-fixed-argv-and-environment
       - feature:macos-mesh-pfctl-child-inherits-only-its-pipes
     checks:

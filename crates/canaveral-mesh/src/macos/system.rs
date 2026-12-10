@@ -213,6 +213,31 @@ impl RuntimeDirectory {
         Ok(Self { directory })
     }
 
+    /// As [`Self::open`], creating the directory with mode 0700 first if it
+    /// does not exist.
+    pub fn create(path: &std::path::Path, owner: libc::uid_t) -> io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        Self::open(path, owner)
+    }
+
+    /// The contents of `name`, at most 4 KiB, or `None` if it does not exist.
+    pub fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let file = match self.open_at(&Self::name(name)?, libc::O_RDONLY) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let mut contents = Vec::new();
+        file.take(4097).read_to_end(&mut contents)?;
+        if contents.len() > 4096 {
+            return Err(invalid("runtime record is too large"));
+        }
+        Ok(Some(contents))
+    }
+
     fn name(name: &str) -> io::Result<CString> {
         if name.is_empty() || name.contains('/') || name.starts_with('.') {
             return Err(invalid("runtime file name must be one plain component"));
@@ -374,6 +399,46 @@ pub(super) fn spawn(
     environment: &[CString],
     input: bool,
 ) -> io::Result<Spawned> {
+    spawn_with(program, arguments, environment, input, &[])
+}
+
+/// As [`spawn`], with standard input always a pipe, standard output and
+/// error on `/dev/null`, `held[i]` passed on as descriptor `3 + i`, and the
+/// child in a process group of its own, so a signal to this process's group
+/// does not reach it. Nothing else of this process is inherited.
+pub(super) fn spawn_holding(
+    program: &CStr,
+    arguments: &[CString],
+    environment: &[CString],
+    held: &[std::os::fd::RawFd],
+) -> io::Result<Spawned> {
+    // Close-on-exec copies above every target, dropped once the child has
+    // its own.
+    let copies = held
+        .iter()
+        .map(|&fd| {
+            // SAFETY: F_DUPFD_CLOEXEC returns a new descriptor or fails.
+            let copy = result(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, HELD_FLOOR) })?;
+            // SAFETY: copy is new and owned only here.
+            Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let raw: Vec<_> = copies.iter().map(AsRawFd::as_raw_fd).collect();
+    spawn_with(program, arguments, environment, true, &raw)
+}
+
+/// Descriptors a holder is given are first copied to at least this number,
+/// above every descriptor number the child receives.
+const HELD_FLOOR: libc::c_int = 16;
+
+fn spawn_with(
+    program: &CStr,
+    arguments: &[CString],
+    environment: &[CString],
+    input: bool,
+    held: &[std::os::fd::RawFd],
+) -> io::Result<Spawned> {
+    let holding = !held.is_empty();
     let stdin = if input { Some(spawn_pipe()?) } else { None };
     let (stdout, stdout_child) = spawn_pipe()?;
     let (stderr, stderr_child) = spawn_pipe()?;
@@ -404,9 +469,28 @@ pub(super) fn spawn(
         let mut defaults = std::mem::zeroed::<libc::sigset_t>();
         libc::sigemptyset(&mut defaults);
         libc::sigaddset(&mut defaults, libc::SIGPIPE);
-        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+        let mut flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
             | libc::POSIX_SPAWN_SETSIGMASK
             | libc::POSIX_SPAWN_SETSIGDEF;
+        if holding {
+            flags |= libc::POSIX_SPAWN_SETPGROUP;
+        }
+        // A holder writes nothing: its output streams are /dev/null, so it
+        // never blocks on, or is signalled by, a pipe this process stops
+        // reading when it dies.
+        let output = |fd, child: &OwnedFd, actions: &mut libc::posix_spawn_file_actions_t| {
+            if holding {
+                libc::posix_spawn_file_actions_addopen(
+                    actions,
+                    fd,
+                    c"/dev/null".as_ptr(),
+                    libc::O_WRONLY,
+                    0,
+                )
+            } else {
+                libc::posix_spawn_file_actions_adddup2(actions, child.as_raw_fd(), fd)
+            }
+        };
         let steps = [
             match &stdin {
                 Some((read, _)) => {
@@ -420,23 +504,35 @@ pub(super) fn spawn(
                     0,
                 ),
             },
-            libc::posix_spawn_file_actions_adddup2(&mut actions, stdout_child.as_raw_fd(), 1),
-            libc::posix_spawn_file_actions_adddup2(&mut actions, stderr_child.as_raw_fd(), 2),
+            output(1, &stdout_child, &mut actions),
+            output(2, &stderr_child, &mut actions),
             libc::posix_spawn_file_actions_addchdir_np(&mut actions, c"/".as_ptr()),
             libc::posix_spawnattr_setsigmask(&mut attributes, &empty),
             libc::posix_spawnattr_setsigdefault(&mut attributes, &defaults),
+            libc::posix_spawnattr_setpgroup(&mut attributes, 0),
             libc::posix_spawnattr_setflags(&mut attributes, flags as libc::c_short),
         ];
-        let spawned = steps.into_iter().try_for_each(spawn_check).and_then(|()| {
-            spawn_check(libc::posix_spawn(
-                &mut pid,
-                program.as_ptr(),
-                &actions,
-                &attributes,
-                argv.as_ptr(),
-                envp.as_ptr(),
-            ))
-        });
+        // After the standard streams, so a pipe end numbered 3 or 4 has
+        // already been copied. Every source is at least `HELD_FLOOR`, so no
+        // copy overwrites a source still to be copied.
+        let held_steps = held
+            .iter()
+            .zip(3..)
+            .map(|(&fd, target)| libc::posix_spawn_file_actions_adddup2(&mut actions, fd, target));
+        let spawned = steps
+            .into_iter()
+            .try_for_each(spawn_check)
+            .and_then(|()| held_steps.into_iter().try_for_each(spawn_check))
+            .and_then(|()| {
+                spawn_check(libc::posix_spawn(
+                    &mut pid,
+                    program.as_ptr(),
+                    &actions,
+                    &attributes,
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                ))
+            });
         libc::posix_spawn_file_actions_destroy(&mut actions);
         libc::posix_spawnattr_destroy(&mut attributes);
         spawned
@@ -487,6 +583,33 @@ impl Spawned {
             && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
         {}
         self.reaped = true;
+    }
+}
+
+impl Spawned {
+    /// Close the child's input and let it run on: a thread reaps it when it
+    /// exits, and nothing kills it.
+    pub fn detach(mut self) {
+        drop(self.stdin.take());
+        drop(self.stdout.take());
+        drop(self.stderr.take());
+        let pid = self.pid;
+        self.reaped = true;
+        let reap = move || {
+            let mut status = 0;
+            // SAFETY: The pid is our own unreaped child's; nothing else waits on it.
+            while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
+                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            {}
+        };
+        if std::thread::Builder::new()
+            .name("canaveral-mesh-reap".into())
+            .spawn(reap)
+            .is_err()
+        {
+            // Without a thread the child stays a zombie until this process
+            // exits; it still runs to completion.
+        }
     }
 }
 

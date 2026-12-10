@@ -28,6 +28,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
+use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -86,6 +87,10 @@ pub enum FilterRefusal {
     BlockDrift(Vec<String>),
     /// The adapter's pass anchor holds other rules than it loaded.
     PassDrift(Vec<String>),
+    /// At open, the pass anchor holds rules and nothing shows that this
+    /// owner loaded them: the owner record is missing, or names another
+    /// installation, node or boot. The adapter refuses rather than flush.
+    Unowned(Vec<String>),
 }
 
 impl fmt::Display for FilterRefusal {
@@ -113,6 +118,10 @@ impl fmt::Display for FilterRefusal {
                 write!(formatter, "{BLOCK_ANCHOR} differs from provisioning: {rules:?}")
             }
             Self::PassDrift(rules) => write!(formatter, "the pass anchor drifted: {rules:?}"),
+            Self::Unowned(rules) => write!(
+                formatter,
+                "the pass anchor holds rules this owner has no record of loading: {rules:?}"
+            ),
         }
     }
 }
@@ -139,6 +148,14 @@ pub struct PacketFilterStatus {
     pub checks: u64,
     /// The outcome of the last verification.
     pub last: Option<Result<(), FilterRefusal>>,
+    /// Drifts the adapter repaired by loading the deny rules again: pf
+    /// enabled, the block anchor and its own pass anchor.
+    pub restored: u64,
+    /// Isolation is degraded: pf drifted in a way the adapter cannot
+    /// repair (the hook, an earlier rule or anchor, pfctl itself), so
+    /// plaintext may leave on another interface. The gate stays closed;
+    /// this clears at the next verification that passes.
+    pub degraded: Option<FilterRefusal>,
 }
 
 /// One finished pfctl run.
@@ -152,6 +169,26 @@ pub(super) struct Run {
 /// How the adapter reaches pfctl. Tests substitute a model of pf.
 pub(super) trait Pfctl: Send + Sync {
     fn run(&self, arguments: &[&str], input: Option<&str>) -> io::Result<Run>;
+
+    /// Start the sentinel for `anchor`, holding `held` (the owned utun and
+    /// the anchor lock) for as long as it runs.
+    fn sentinel(self: Arc<Self>, anchor: &str, held: &[RawFd]) -> io::Result<Box<dyn Sentinel>>;
+}
+
+/// A process that holds the owned utun and the pass anchor's lock beside
+/// the adapter. Pass rules name the utun, and a utun name is reused once
+/// its last descriptor closes, so the name must never be released while a
+/// pass names it. In process the adapter clears first and then releases
+/// the sentinel. If the process ends any other way (a SIGKILL, a crash, a
+/// clear that failed at drop), the sentinel's input reaches end of file
+/// and it empties the pass anchor, retrying until pf confirms it is empty,
+/// before its copies close: only then can the utun name or the anchor go
+/// to anyone else.
+pub(super) trait Sentinel: Send {
+    /// The pass anchor names this utun no more: end without touching pf.
+    fn release(self: Box<Self>) -> io::Result<()>;
+    /// The pass anchor may still name this utun: empty it, then end.
+    fn abandon(self: Box<Self>);
 }
 
 pub(super) struct SystemPfctl;
@@ -159,6 +196,91 @@ pub(super) struct SystemPfctl;
 impl Pfctl for SystemPfctl {
     fn run(&self, arguments: &[&str], input: Option<&str>) -> io::Result<Run> {
         bounded(PFCTL, arguments, input, PFCTL_LIMIT)
+    }
+
+    fn sentinel(self: Arc<Self>, anchor: &str, held: &[RawFd]) -> io::Result<Box<dyn Sentinel>> {
+        Ok(Box::new(SystemSentinel::start(PFCTL, anchor, held)?))
+    }
+}
+
+/// The sentinel's program, run by `/bin/sh` with the anchor as `$1` and
+/// pfctl's path as `$2`. It ignores hang-up, interrupt and termination, so
+/// only a deliberate SIGKILL ends it before the anchor is empty. An anchor
+/// that is absent or empty with a zero exit is done; anything else retries.
+const SENTINEL: &str = r#"trap '' HUP INT TERM PIPE
+IFS= read -r verdict
+[ "$verdict" = release ] && exit 0
+while :; do
+  "$2" -a "$1" -F rules >/dev/null 2>&1
+  rules=$("$2" -a "$1" -s rules 2>/dev/null) && [ -z "$rules" ] && exit 0
+  sleep 1
+done
+"#;
+
+pub(super) struct SystemSentinel(Option<system::Spawned>);
+
+impl SystemSentinel {
+    pub(super) fn start(pfctl: &str, anchor: &str, held: &[RawFd]) -> io::Result<Self> {
+        let c = |text: &str| {
+            CString::new(text).map_err(|_| io::Error::other("a sentinel argument contains NUL"))
+        };
+        let arguments = [
+            c("-c")?,
+            c(SENTINEL)?,
+            c("canaveral-pass-sentinel")?,
+            c(anchor)?,
+            c(pfctl)?,
+        ];
+        let environment = [c("PATH=/usr/bin:/bin:/usr/sbin:/sbin")?, c("LC_ALL=C")?];
+        let child = system::spawn_holding(c"/bin/sh", &arguments, &environment, held)?;
+        Ok(Self(Some(child)))
+    }
+}
+
+impl Sentinel for SystemSentinel {
+    fn release(mut self: Box<Self>) -> io::Result<()> {
+        let mut child = self.0.take().expect("a sentinel is released once");
+        let told = child
+            .stdin
+            .take()
+            .map_or(Ok(()), |mut stdin| stdin.write_all(b"release\n"));
+        let deadline = Instant::now() + PFCTL_LIMIT;
+        let ended = loop {
+            match child.try_wait()? {
+                Some(clean) => break clean,
+                None if Instant::now() >= deadline => {
+                    // The anchor is already clear, so ending it here leaves
+                    // nothing behind.
+                    child.kill();
+                    break false;
+                }
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        told?;
+        if ended {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "the pass anchor sentinel did not end when released",
+            ))
+        }
+    }
+
+    fn abandon(mut self: Box<Self>) {
+        if let Some(child) = self.0.take() {
+            child.detach();
+        }
+    }
+}
+
+impl Drop for SystemSentinel {
+    /// Neither released nor abandoned (an unwinding panic): the anchor may
+    /// still name the utun, so the sentinel empties it.
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            child.detach();
+        }
     }
 }
 
@@ -558,6 +680,8 @@ struct State {
     token: Option<u64>,
     checks: u64,
     last: Option<Result<(), FilterRefusal>>,
+    restored: u64,
+    degraded: Option<FilterRefusal>,
 }
 
 impl PacketFilter {
@@ -588,7 +712,23 @@ impl PacketFilter {
             reference: state.token.is_some(),
             checks: state.checks,
             last: state.last.clone(),
+            restored: state.restored,
+            degraded: state.degraded.clone(),
         }
+    }
+
+    /// The pass anchor's name under `com.apple`, which also names its
+    /// system-wide lock and owner record.
+    pub fn pass_leaf(&self) -> &str {
+        self.pass_anchor
+            .strip_prefix("com.apple/")
+            .unwrap_or(&self.pass_anchor)
+    }
+
+    /// Start the sentinel that holds `held` and empties this pass anchor
+    /// if the adapter ends without clearing it.
+    pub fn sentinel(&self, held: &[RawFd]) -> io::Result<Box<dyn Sentinel>> {
+        Arc::clone(&self.pfctl).sentinel(&self.pass_anchor, held)
     }
 
     #[cfg(test)]
@@ -662,6 +802,8 @@ impl PacketFilter {
         let result = self.check(state);
         if result.is_err() {
             self.epoch.fetch_add(1, Ordering::SeqCst);
+        } else {
+            state.degraded = None;
         }
         if result == Err(FilterRefusal::Disabled) {
             // Disabling pf invalidates every reference. The kernel may hand
@@ -680,15 +822,80 @@ impl PacketFilter {
         self.verify_locked(&mut self.state())
     }
 
-    /// At open, with the owner lock held: drop whatever an earlier run of
-    /// this node left in its pass anchor (it may name a utun that is now
-    /// someone else's), then require the provisioned state.
-    pub fn start(&self) -> Result<(), FilterRefusal> {
+    /// At open, with the system-wide anchor lock held: drop whatever an
+    /// earlier run of this owner left in its pass anchor (it may name a utun
+    /// that is now someone else's), then require the provisioned state.
+    /// `owned` is the evidence that the rules found are this owner's: the
+    /// owner record names this installation, node and boot. Without it a
+    /// non-empty anchor is refused, never flushed.
+    pub fn start(&self, owned: bool) -> Result<(), FilterRefusal> {
         let mut state = self.state();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         state.local.clear();
+        if !owned {
+            let found = self.anchor(&self.pass_anchor)?.rules();
+            if !found.is_empty() {
+                let refusal = FilterRefusal::Unowned(found);
+                state.last = Some(Err(refusal.clone()));
+                return Err(refusal);
+            }
+        }
         self.load(&mut state, Vec::new(), false)?;
         self.verify_locked(&mut state)
+    }
+
+    /// After a refused verification: load the deny rules again wherever the
+    /// adapter can, before anything else. pf disabled is enabled under a new
+    /// reference, a missing or drifted block anchor is loaded with the
+    /// provisioned rules, and the pass anchor goes back to the lo0 passes
+    /// (the utun passes went with the grant). A drift it cannot repair (the
+    /// hook, an earlier rule or anchor, pfctl itself) is recorded as
+    /// degraded isolation and returned. Admission stays closed either way:
+    /// the refusal already moved the epoch.
+    pub fn restore(&self) -> Result<(), FilterRefusal> {
+        let mut state = self.state();
+        let result = self.restore_locked(&mut state);
+        state.checks += 1;
+        state.last = Some(result.clone().map(drop));
+        match &result {
+            Ok(repaired) => {
+                state.restored += u64::from(*repaired);
+                state.degraded = None;
+            }
+            Err(refusal) => state.degraded = Some(refusal.clone()),
+        }
+        result.map(drop)
+    }
+
+    /// Returns whether anything was repaired.
+    fn restore_locked(&self, state: &mut State) -> Result<bool, FilterRefusal> {
+        let mut repaired = false;
+        // One repair per kind of drift; each is checked again in full.
+        for _ in 0..4 {
+            let refusal = match self.check(state) {
+                Ok(()) => return Ok(repaired),
+                Err(refusal) => refusal,
+            };
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            match refusal {
+                FilterRefusal::Disabled => {
+                    // Disabling invalidated every reference, ours included.
+                    state.token = None;
+                    state.token = Some(parse_token(&self.run(&["-E"], None)?)?);
+                }
+                FilterRefusal::NotProvisioned | FilterRefusal::BlockDrift(_) => {
+                    let rules = text(&block_rules(&self.prefixes));
+                    parse_load(&self.run(&["-a", BLOCK_ANCHOR, "-f", "-"], Some(&rules))?)?;
+                }
+                FilterRefusal::PassDrift(_) => {
+                    let rules = pass_rules(&self.prefixes, &state.local, None);
+                    self.load(state, rules, false)?;
+                }
+                other => return Err(other),
+            }
+            repaired = true;
+        }
+        self.check(state).map(|()| repaired)
     }
 
     /// At configure, before the utun exists: take this adapter's enable
@@ -794,6 +1001,7 @@ mod mutation {
 pub(super) mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::os::unix::net::UnixStream;
 
     /// pfctl output captured on the hosted `core / macOS mesh wire` runner
     /// (macOS 15.8.2, build 24H232) from its `PFCTL_RECORD` lines, over two
@@ -868,7 +1076,42 @@ pub(super) mod tests {
         })
     }
 
+    /// A sentinel on the model: abandoning it empties its anchor, as the
+    /// real one does once the adapter's process has ended.
+    pub(in crate::macos) struct ModelSentinel {
+        model: Arc<Model>,
+        anchor: String,
+    }
+
+    impl Sentinel for ModelSentinel {
+        fn release(self: Box<Self>) -> io::Result<()> {
+            self.model
+                .pf()
+                .log
+                .push(format!("sentinel release {}", self.anchor));
+            Ok(())
+        }
+
+        fn abandon(self: Box<Self>) {
+            let mut pf = self.model.pf();
+            pf.log.push(format!("sentinel abandon {}", self.anchor));
+            pf.anchors.remove(&self.anchor);
+        }
+    }
+
     impl Pfctl for Model {
+        fn sentinel(
+            self: Arc<Self>,
+            anchor: &str,
+            _held: &[RawFd],
+        ) -> io::Result<Box<dyn Sentinel>> {
+            self.pf().log.push(format!("sentinel start {anchor}"));
+            Ok(Box::new(ModelSentinel {
+                model: self,
+                anchor: anchor.into(),
+            }))
+        }
+
         fn run(&self, arguments: &[&str], input: Option<&str>) -> io::Result<Run> {
             let mut pf = self.pf();
             pf.log.push(arguments.join(" "));
@@ -1232,17 +1475,23 @@ pub(super) mod tests {
         // The block anchor absent, as the hosted runner prints it.
         let model = Model::provisioned(&[prefix()]);
         model.pf().anchors.remove(BLOCK_ANCHOR);
-        assert_eq!(filter(&model).start(), Err(FilterRefusal::NotProvisioned));
+        assert_eq!(
+            filter(&model).start(true),
+            Err(FilterRefusal::NotProvisioned)
+        );
         // Present but empty is no better.
         let model = Model::provisioned(&[prefix()]);
         model.pf().anchors.insert(BLOCK_ANCHOR.into(), Vec::new());
-        assert_eq!(filter(&model).start(), Err(FilterRefusal::NotProvisioned));
+        assert_eq!(
+            filter(&model).start(true),
+            Err(FilterRefusal::NotProvisioned)
+        );
 
         // The pass anchor absent with nothing loaded: fine, at start and
         // after a clear.
         let model = Model::provisioned(&[prefix()]);
         let pf = filter(&model);
-        assert_eq!(pf.start(), Ok(()));
+        assert_eq!(pf.start(true), Ok(()));
         assert!(!model.pf().anchors.contains_key(PASS));
         pf.prepare(&local()).unwrap();
         pf.clear().unwrap();
@@ -1275,7 +1524,7 @@ pub(super) mod tests {
             .insert(PASS.into(), vec!["pass all".into()]);
         let filter = filter(&model);
         assert_eq!(filter.status().pass_anchor, PASS);
-        filter.start().unwrap();
+        filter.start(true).unwrap();
         assert!(!model.pf().anchors.contains_key(PASS));
 
         filter.prepare(&local()).unwrap();
@@ -1383,7 +1632,7 @@ pub(super) mod tests {
         for (drift, expected) in cases {
             let model = Model::provisioned(&[prefix()]);
             let filter = filter(&model);
-            filter.start().unwrap();
+            filter.start(true).unwrap();
             filter.prepare(&local()).unwrap();
             let epoch = filter.grant("utun7").unwrap();
             drift(&mut model.pf());
@@ -1419,6 +1668,167 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn start_flushes_only_with_ownership_evidence() {
+        let model = Model::provisioned(&[prefix()]);
+        let filter = filter(&model);
+        // Nothing there: no evidence needed, and nothing is flushed.
+        filter.start(false).unwrap();
+        assert!(!model.pf().log.iter().any(|run| run.contains("-F")));
+        let live = pass_rules(&[prefix()], &local(), Some("utun7"));
+        model.pf().anchors.insert(PASS.into(), live.clone());
+        assert_eq!(
+            filter.start(false),
+            Err(FilterRefusal::Unowned(live.clone()))
+        );
+        assert_eq!(model.pf().anchors[PASS], live);
+        assert_eq!(
+            filter.status().last,
+            Some(Err(FilterRefusal::Unowned(live)))
+        );
+        filter.start(true).unwrap();
+        assert!(!model.pf().anchors.contains_key(PASS));
+    }
+
+    #[test]
+    fn restore_repairs_every_drift_it_can_in_one_pass() {
+        let model = Model::provisioned(&[prefix()]);
+        let filter = filter(&model);
+        filter.start(true).unwrap();
+        filter.prepare(&local()).unwrap();
+        filter.grant("utun7").unwrap();
+        // `pfctl -d` and a flush of the block anchor, together.
+        {
+            let mut pf = model.pf();
+            pf.enabled = false;
+            pf.tokens.clear();
+            pf.anchors.remove(BLOCK_ANCHOR);
+        }
+        let epoch = filter.epoch();
+        assert_eq!(filter.verify(), Err(FilterRefusal::Disabled));
+        filter.restore().unwrap();
+        assert!(filter.epoch() > epoch, "a repair never revives a grant");
+        let pf = model.pf();
+        assert!(pf.enabled);
+        assert_eq!(pf.anchors[BLOCK_ANCHOR], block_rules(&[prefix()]));
+        drop(pf);
+        let status = filter.status();
+        assert!(status.reference && status.degraded.is_none());
+        assert_eq!((status.restored, status.last), (1, Some(Ok(()))));
+
+        // What only someone else can fix stays degraded, repaired parts kept.
+        model.pf().main.clear();
+        model.pf().anchors.remove(BLOCK_ANCHOR);
+        assert_eq!(filter.restore(), Err(FilterRefusal::NotReached));
+        assert_eq!(filter.status().degraded, Some(FilterRefusal::NotReached));
+    }
+
+    /// A stand-in pfctl for the sentinel: it logs each run, keeps one
+    /// anchor's rules in a file, and fails its first `failures` flushes.
+    fn fake_pfctl(directory: &std::path::Path, failures: usize) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = directory.join("pfctl");
+        let (log, state, count) = (
+            directory.join("log"),
+            directory.join("rules"),
+            directory.join("count"),
+        );
+        std::fs::write(&state, "pass all\n").unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$3\" in\n\
+                 -F) echo x >> '{count}'; [ $(wc -l < '{count}') -le {failures} ] && exit 1; : > '{state}' ;;\n\
+                 -s) cat '{state}' ;;\nesac\n",
+                log = log.display(),
+                state = state.display(),
+                count = count.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// A descriptor the sentinel holds, and a way to see that it let go:
+    /// the read end reaches end of file only once every write end is closed.
+    fn held_pipe() -> (UnixStream, UnixStream) {
+        UnixStream::pair().unwrap()
+    }
+
+    fn let_go(read: &mut UnixStream) -> bool {
+        let mut byte = [0; 1];
+        matches!(read.read(&mut byte), Ok(0))
+    }
+
+    #[test]
+    fn an_abandoned_sentinel_empties_the_anchor_before_it_lets_go() {
+        use std::os::fd::AsRawFd;
+        let directory = tempfile::tempdir().unwrap();
+        // pf refuses the first two flushes.
+        let pfctl = fake_pfctl(directory.path(), 2);
+        let lock_path = directory.path().join("anchor.lock");
+        let lock = std::fs::File::create(&lock_path).unwrap();
+        lock.try_lock().unwrap();
+        let (mut read, write) = held_pipe();
+        let sentinel = Box::new(
+            SystemSentinel::start(&pfctl, PASS, &[write.as_raw_fd(), lock.as_raw_fd()]).unwrap(),
+        );
+        drop((write, lock));
+        let locked = || std::fs::File::open(&lock_path).unwrap().try_lock().is_err();
+        // The adapter's process is gone: its end of the sentinel's input
+        // closes without a release.
+        read.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let started = Instant::now();
+        sentinel.abandon();
+        thread::sleep(Duration::from_millis(300));
+        // Still flushing: the utun and the anchor lock are held.
+        assert!(locked());
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("rules")).unwrap(),
+            "pass all\n"
+        );
+        assert!(let_go(&mut read), "the sentinel kept the utun");
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("rules")).unwrap(),
+            ""
+        );
+        assert!(!locked(), "the sentinel kept the anchor lock");
+        let log = std::fs::read_to_string(directory.path().join("log")).unwrap();
+        assert_eq!(
+            log.lines().last(),
+            Some(format!("-a {PASS} -s rules").as_str()),
+            "{log}"
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|run| *run == format!("-a {PASS} -F rules"))
+                .count(),
+            3,
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn a_released_sentinel_ends_without_touching_pf() {
+        use std::os::fd::AsRawFd;
+        let directory = tempfile::tempdir().unwrap();
+        let pfctl = fake_pfctl(directory.path(), 0);
+        let (mut read, write) = held_pipe();
+        let sentinel = Box::new(SystemSentinel::start(&pfctl, PASS, &[write.as_raw_fd()]).unwrap());
+        drop(write);
+        read.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        sentinel.release().unwrap();
+        assert!(let_go(&mut read));
+        assert!(!directory.path().join("log").exists());
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("rules")).unwrap(),
+            "pass all\n"
+        );
+    }
+
+    #[test]
     fn start_refuses_a_mac_without_the_provisioned_state() {
         for unprovision in [
             (|pf: &mut ModelPf| {
@@ -1432,12 +1842,12 @@ pub(super) mod tests {
         ] {
             let model = Model::provisioned(&[prefix()]);
             unprovision(&mut model.pf());
-            assert!(filter(&model).start().is_err());
+            assert!(filter(&model).start(true).is_err());
         }
         // Provisioned for another prefix set.
         let model = Model::provisioned(&[prefix(), prefix6()]);
         assert!(matches!(
-            filter(&model).start(),
+            filter(&model).start(true),
             Err(FilterRefusal::BlockDrift(_))
         ));
     }
