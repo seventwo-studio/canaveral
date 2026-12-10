@@ -6,7 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_VERSIONS: usize = 8;
 pub const MAX_PENDING: usize = 16;
+/// Streams open on the wire. Both ends count the same streams: a stream
+/// stops counting once both directions have ended and no abort or ticket is
+/// outstanding, whether or not this end still holds unread bytes from it.
 pub const MAX_STREAMS: usize = 16;
+/// Closed streams whose unread bytes this end still holds. While it holds
+/// this many, it refuses to grant more credit until the application consumes
+/// or discards some. The bytes themselves stay charged to the connection
+/// window.
+pub const MAX_CLOSED_UNREAD: usize = MAX_STREAMS;
 pub const MAX_STREAM_CREDIT: u32 = 128 * 1024;
 pub const CONTROL_EVENT_CREDIT: u32 = 1024;
 pub const MAX_CONNECTION_CREDIT: u32 = 1024 * 1024;
@@ -45,6 +53,15 @@ struct Flow {
 }
 
 impl Flow {
+    /// Both directions ended on the wire and nothing more can be exchanged:
+    /// no abort awaits acknowledgement and no ticket is outstanding. Only
+    /// locally buffered bytes may remain.
+    fn closed(&self) -> bool {
+        self.closing == [false, false]
+            && self.events.is_empty()
+            && self.lanes.iter().flatten().all(|lane| lane.ended)
+    }
+
     fn drained(&self) -> bool {
         self.closing == [false, false]
             && self
@@ -161,9 +178,31 @@ impl Session {
         self.streams.get(&id).is_some_and(|flow| flow.orphan)
     }
 
-    /// Whether `id` is open on this end, including a stream that is closing.
+    /// Whether `id` is open on this end, including a stream that is closing
+    /// and a closed stream whose unread bytes this end still holds.
     pub fn stream_live(&self, id: u64) -> bool {
         self.streams.contains_key(&id)
+    }
+
+    /// Streams that count against `MAX_STREAMS`. Both ends agree on this
+    /// count once no message is in flight.
+    pub fn open_streams(&self) -> usize {
+        self.streams.values().filter(|flow| !flow.closed()).count()
+    }
+
+    /// Closed streams that still hold unread bytes on this end.
+    pub fn closed_unread(&self) -> usize {
+        self.streams.values().filter(|flow| flow.closed()).count()
+    }
+
+    /// Open streams plus every reservation a request holds or may hold.
+    fn committed_streams(&self) -> usize {
+        let pending = self
+            .requests
+            .values()
+            .filter(|request| request.plan.is_some())
+            .count();
+        self.open_streams() + self.planned.len() + pending
     }
 
     /// Whether a pending or approved request holds `id` as a reservation.
@@ -299,12 +338,7 @@ impl Session {
                     {
                         return Err(Fault::Unexpected);
                     }
-                    let pending = self
-                        .requests
-                        .values()
-                        .filter(|request| request.plan.is_some())
-                        .count();
-                    if self.streams.len() + self.planned.len() + pending >= MAX_STREAMS {
+                    if self.committed_streams() >= MAX_STREAMS {
                         return Err(Fault::Limit);
                     }
                 }
@@ -367,6 +401,11 @@ impl Session {
                         }))
                 {
                     return Ok(());
+                }
+                // Unread bytes on closed streams are bounded on this end: it
+                // grants no more credit until the application reads some.
+                if from == self.local && self.closed_unread() >= MAX_CLOSED_UNREAD {
+                    return Err(Fault::Limit);
                 }
                 let flow = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
                 let lane = flow.lanes[index].as_mut().ok_or(Fault::Flow)?;
@@ -487,7 +526,9 @@ impl Session {
                     return Ok(());
                 }
                 let flow = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
-                if flow.closing[index] {
+                // A closed stream is gone from the wire, whether or not this
+                // end still holds unread bytes: consuming discards them.
+                if flow.closing[index] || (from == self.local && flow.closed()) {
                     return Err(Fault::Unexpected);
                 }
                 flow.closing[index] = true;
@@ -527,12 +568,7 @@ impl Session {
     }
     fn open_stream(&mut self, id: u64, binding: &StreamBinding) -> Result<()> {
         let planned = self.planned.get(&id);
-        let pending = self
-            .requests
-            .values()
-            .filter(|request| request.plan.is_some())
-            .count();
-        if self.streams.len() + self.planned.len() + pending >= MAX_STREAMS && planned.is_none() {
+        if self.committed_streams() >= MAX_STREAMS && planned.is_none() {
             return Err(Fault::Limit);
         }
         let mut ticket = None;

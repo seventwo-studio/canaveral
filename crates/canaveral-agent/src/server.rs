@@ -1,10 +1,12 @@
 use canaveral_agent_protocol::{
-    self as protocol, Binding, Fault, Message, Session, Side, StreamBinding, IO_TIMEOUT,
+    self as protocol, Binding, DeadlineKind, Deadlines, Fault, Message, Session, Side,
+    StreamBinding, IO_TIMEOUT,
 };
 use canaveral_capability::{ByteRange, Error, Reply, Request, Target, TerminalRead};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
 
 pub const TICK: Duration = Duration::from_millis(20);
 
@@ -106,6 +108,39 @@ async fn emit(
     protocol::send(writer, &message, IO_TIMEOUT).await
 }
 
+/// This side's aborts that the node has not yet acknowledged, with the time
+/// by which it must. The node is required to acknowledge every abort; one
+/// that does not within the deadline violates the protocol even if it keeps
+/// the channel alive with Ping, and the channel closes.
+#[derive(Default)]
+struct Aborts(BTreeMap<u64, Instant>);
+
+impl Aborts {
+    async fn send(
+        &mut self,
+        session: &mut Session,
+        writer: &mut (impl AsyncWrite + Unpin),
+        id: u64,
+        error: Error,
+    ) -> protocol::Result<()> {
+        emit(session, writer, Message::StreamAbort { id, error }).await?;
+        let deadline = Instant::now() + Deadlines::default().stream_abort_ack;
+        self.0.insert(id, deadline);
+        Ok(())
+    }
+
+    fn acknowledged(&mut self, id: u64) {
+        self.0.remove(&id);
+    }
+
+    fn check(&self, now: Instant) -> protocol::Result<()> {
+        if self.0.values().any(|deadline| *deadline <= now) {
+            return Err(Fault::PeerDeadline(DeadlineKind::AbortAck));
+        }
+        Ok(())
+    }
+}
+
 enum Event {
     Message(Message),
     Tick,
@@ -121,6 +156,7 @@ async fn active(
 ) -> protocol::Result<()> {
     let mut pending = BTreeMap::<u64, Option<Request>>::new();
     let mut terminals = BTreeMap::<u64, TerminalRead>::new();
+    let mut aborts = Aborts::default();
 
     let mut last_input = tokio::time::Instant::now();
     loop {
@@ -138,8 +174,9 @@ async fn active(
             match event {
                 Event::Message(message) => break message,
                 Event::Tick => {
+                    aborts.check(Instant::now())?;
                     target.tick().map_err(|_| Fault::Io)?;
-                    pump(target, session, writer, &mut terminals).await?;
+                    pump(target, session, writer, &mut terminals, &mut aborts).await?;
                 }
                 Event::Dispatch => {
                     let Some((id, request)) = pending.pop_first() else {
@@ -166,15 +203,7 @@ async fn active(
             Message::Pong { .. } | Message::StreamCredit { .. } => {}
             Message::StreamOpen { id, .. } if session.orphaned(id) => {
                 // A ticket crossed this side's abort of its control stream.
-                emit(
-                    session,
-                    writer,
-                    Message::StreamAbort {
-                        id,
-                        error: Error::Cancelled,
-                    },
-                )
-                .await?;
+                aborts.send(session, writer, id, Error::Cancelled).await?;
             }
             Message::StreamOpen { id, binding } => {
                 let terminal = match binding {
@@ -199,10 +228,10 @@ async fn active(
                         terminals.insert(id, terminal.ok_or(Fault::Unexpected)?);
                         emit(session, writer, Message::StreamReady { id }).await?;
                     }
-                    Err(error) => emit(session, writer, Message::StreamAbort { id, error }).await?,
+                    Err(error) => aborts.send(session, writer, id, error).await?,
                 }
             }
-            Message::StreamAborted { .. } => {}
+            Message::StreamAborted { id } => aborts.acknowledged(id),
             Message::StreamAbort { id, .. } => {
                 if let Some(terminal) = terminals.remove(&id) {
                     target.detach_terminal(terminal.session);
@@ -219,6 +248,7 @@ async fn pump(
     session: &mut Session,
     writer: &mut (impl AsyncWrite + Unpin),
     terminals: &mut BTreeMap<u64, TerminalRead>,
+    aborts: &mut Aborts,
 ) -> protocol::Result<()> {
     let mut ended = Vec::new();
     let chunk = target.advertisement().limits.chunk_bytes;
@@ -248,7 +278,7 @@ async fn pump(
                 }
             }
             Err(error) => {
-                emit(session, writer, Message::StreamAbort { id, error }).await?;
+                aborts.send(session, writer, id, error).await?;
                 ended.push(id);
             }
         }

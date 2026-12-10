@@ -1516,3 +1516,84 @@ async fn live_agent_expires_idle_and_absolute_transfers_and_terminals() {
         task.await.unwrap();
     }
 }
+
+/// The agent's own aborts must be acknowledged within the documented 10 s,
+/// even while the node keeps the channel alive with Ping.
+#[tokio::test(start_paused = true)]
+async fn unacknowledged_agent_abort_closes_the_channel() {
+    for acknowledge in [false, true] {
+        let root = workspace();
+        let (a, b) = tokio::io::duplex(8192);
+        let (a_read, a_write) = tokio::io::split(a);
+        let (b_read, b_write) = tokio::io::split(b);
+        let task = tokio::spawn({
+            let mut agent = agent(root.path(), Limits::default());
+            async move {
+                canaveral_agent::serve_with_tick(
+                    &mut agent,
+                    Some(binding()),
+                    a_read,
+                    a_write,
+                    Duration::from_millis(1),
+                )
+                .await
+            }
+        });
+        let mut client = Client::connect(b_read, b_write, binding()).await;
+        // This agent serves no transfer binding and aborts the open.
+        client
+            .send(Message::StreamOpen {
+                id: 1,
+                binding: wire::StreamBinding::Transfer {
+                    transfer: 1,
+                    source: Side::Agent,
+                    manifest: None,
+                },
+            })
+            .await;
+        assert_eq!(
+            client.receive().await,
+            Message::StreamAbort {
+                id: 1,
+                error: Error::CapabilityUnsupported,
+            }
+        );
+        if acknowledge {
+            client.send(Message::StreamAborted { id: 1 }).await;
+        }
+        let started = tokio::time::Instant::now();
+        // Ping every 3 s for 15 s; the agent answers each until it closes.
+        let mut answered = 0;
+        for nonce in 1..=5 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let ping = Message::Ping { nonce };
+            client.session.outgoing(&ping).unwrap();
+            if wire::send(&mut client.writer, &ping, OBSERVE)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            match wire::receive(&mut client.reader, OBSERVE).await {
+                Ok(message) => {
+                    assert_eq!(message, Message::Pong { nonce });
+                    client.session.incoming(&message).unwrap();
+                    answered += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if acknowledge {
+            assert_eq!(answered, 5);
+            drop(client);
+            assert_eq!(task.await.unwrap(), Err(Fault::Disconnected));
+        } else {
+            assert_eq!(answered, 3, "pings at 3, 6 and 9 s are answered");
+            assert_eq!(
+                task.await.unwrap(),
+                Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
+            );
+            assert!(started.elapsed() < Duration::from_secs(13));
+        }
+    }
+}

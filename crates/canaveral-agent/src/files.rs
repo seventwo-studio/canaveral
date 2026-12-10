@@ -321,8 +321,30 @@ impl Root {
         Ok(file)
     }
 
+    /// Metadata of `name` in a directory already resolved beneath the root,
+    /// without following a link or crossing a mount at the leaf. On Linux the
+    /// leaf is opened `O_PATH | O_NOFOLLOW` with the same resolution flags as
+    /// every other lookup, so a mount point fails with `EXDEV` even when it
+    /// is a bind mount of the same filesystem. A trailing symbolic link
+    /// yields the link itself. Without `openat2`, and on macOS, `statat`
+    /// with a device check is used, which cannot see a same-device bind
+    /// mount.
+    fn leaf(&self, parent: &File, name: &str) -> std::result::Result<Stat, Errno> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::ResolveFlags;
+            let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS;
+            let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            match fs::openat2(parent, name, flags, Mode::empty(), resolve) {
+                Err(Errno::NOSYS | Errno::PERM) => {}
+                result => return result.and_then(|leaf| fs::fstat(&leaf)),
+            }
+        }
+        fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+    }
+
     fn allow_destination(&self, parent: &File, name: &str) -> Result<()> {
-        match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        match self.leaf(parent, name) {
             Ok(stat) if self.info(name, &stat)?.kind == FileKind::File => Ok(()),
             Ok(_) => Err(Error::InvalidPath),
             Err(Errno::NOENT) => Ok(()),
@@ -415,9 +437,10 @@ impl Files {
             if name <= after {
                 continue;
             }
-            let metadata = match fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            let metadata = match self.root.leaf(&fd, name) {
                 Ok(metadata) => metadata,
-                Err(Errno::NOENT) => continue,
+                // Gone since the scan, or a mount point: not listed.
+                Err(Errno::NOENT | Errno::XDEV) => continue,
                 Err(error) => return Err(os_error(error)),
             };
             let Ok(info) = self.root.info(name, &metadata) else {
@@ -443,7 +466,7 @@ impl Files {
             return self.root.info("", &self.root.identity);
         }
         let (parent, name) = self.root.parent(path)?;
-        let stat = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+        let stat = self.root.leaf(&parent, name).map_err(os_error)?;
         self.root.info(name, &stat)
     }
 
@@ -486,7 +509,7 @@ impl Files {
 
     pub fn delete(&self, path: &str) -> Result<Empty> {
         let (parent, name) = self.root.parent(path)?;
-        let stat = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+        let stat = self.root.leaf(&parent, name).map_err(os_error)?;
         let flags = match self.root.info(name, &stat)?.kind {
             FileKind::File => AtFlags::empty(),
             FileKind::Directory => AtFlags::REMOVEDIR,
@@ -729,6 +752,70 @@ mod tests {
             resolver.walk(&["a", "b", "f"], DATA_FILE),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn leaf_metadata_follows_no_link() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        std::fs::write(root.path().join("f"), b"inside").unwrap();
+        std::os::unix::fs::symlink("/", root.path().join("link")).unwrap();
+        let resolver = Root::open(root.path()).unwrap();
+        let file = resolver.leaf(&resolver.file, "f").unwrap();
+        assert_eq!(resolver.info("f", &file).unwrap().kind, FileKind::File);
+        let link = resolver.leaf(&resolver.file, "link").unwrap();
+        assert_eq!(FileType::from_raw_mode(link.st_mode), FileType::Symlink);
+        assert_eq!(resolver.info("link", &link).unwrap().kind, FileKind::Other);
+        assert_eq!(
+            resolver.leaf(&resolver.file, "gone").err(),
+            Some(Errno::NOENT)
+        );
+    }
+
+    /// A mount point at the leaf is refused. On Linux resolution itself
+    /// refuses it, not only the device check, so a same-filesystem bind
+    /// mount is refused too; `/proc` stands in for a mount below the root,
+    /// since a same-device bind mount needs privileges this suite lacks.
+    /// Elsewhere the device check refuses `/dev`.
+    #[test]
+    fn leaf_metadata_does_not_cross_a_mount() {
+        let mount = if cfg!(target_os = "linux") {
+            "proc"
+        } else {
+            "dev"
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::ResolveFlags;
+            let resolver = Root::open(OsPath::new("/")).unwrap();
+            let probe = fs::openat2(
+                &resolver.file,
+                ".",
+                DIRECTORY,
+                Mode::empty(),
+                ResolveFlags::BENEATH,
+            );
+            if let Err(Errno::NOSYS | Errno::PERM) = probe {
+                eprintln!("openat2 unavailable: the documented fallback applies");
+            } else {
+                assert_eq!(
+                    resolver.leaf(&resolver.file, mount).err(),
+                    Some(Errno::XDEV)
+                );
+            }
+        }
+        let files = Files::new(OsPath::new("/")).unwrap();
+        assert!(matches!(files.stat(mount), Err(Error::InvalidPath)));
+        let page = files
+            .list(
+                List {
+                    path: String::new(),
+                    cursor: None,
+                    limit: 128,
+                },
+                &Limits::default(),
+            )
+            .unwrap();
+        assert!(page.entries.iter().all(|info| info.name != mount));
     }
 
     #[test]

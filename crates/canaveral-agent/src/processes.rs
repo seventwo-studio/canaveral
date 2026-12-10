@@ -20,6 +20,10 @@ use tokio::time::Instant;
 
 const MAX_ARGUMENTS: usize = 128;
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
+/// Further cleanup attempts after a failed stop, one per tick, before the
+/// leader is reaped regardless. The leader stays unreaped until then, so its
+/// process and group IDs cannot be recycled while they are still signalled.
+const CLEANUP_RETRIES: u8 = 8;
 
 fn nonblocking(fd: impl AsFd) -> Result<()> {
     let flags = fs::fcntl_getfl(&fd).map_err(os_error)?;
@@ -136,8 +140,15 @@ struct Running {
     code: Option<i32>,
     signal: Option<i32>,
     failure: Option<Error>,
+    /// Cleanup attempts left after a failed stop. Zero once cleanup finished
+    /// or was abandoned and the leader was reaped.
+    retries: u8,
     #[cfg(test)]
     stop_error: Option<Error>,
+    /// Injected failures of the first terminal cleanup step: the session scan
+    /// on Linux, the foreground group elsewhere.
+    #[cfg(test)]
+    scan_errors: u8,
 }
 
 impl Running {
@@ -221,31 +232,83 @@ impl Running {
             code: None,
             signal: None,
             failure: None,
+            retries: 0,
             #[cfg(test)]
             stop_error: None,
+            #[cfg(test)]
+            scan_errors: 0,
         })
     }
 
     fn finish(&mut self, state: ProcessState, terminal: Option<&File>) -> Result<()> {
-        self.finish_with(|process| process.stop(state, terminal))
+        self.finish_with(terminal, |process| process.stop(state, terminal))
     }
 
-    fn finish_with(&mut self, stop: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+    fn finish_with(
+        &mut self,
+        terminal: Option<&File>,
+        stop: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         if self.state != ProcessState::Running {
             return self.failure.map_or(Ok(()), Err);
         }
         let result = stop(self);
         if let Err(error) = result {
-            self.fail(error);
+            self.fail(error, terminal);
         }
         result
     }
 
-    fn fail(&mut self, error: Error) {
+    /// Record a failure and still clean up. The leader is killed and every
+    /// group the process may have left behind is signalled; a step that fails
+    /// is retried on later ticks before the leader is reaped.
+    fn fail(&mut self, error: Error, terminal: Option<&File>) {
         self.state = ProcessState::Failed;
         self.failure = Some(error);
-        if self.child_pid().and_then(|pid| child_exited(pid).ok()) == Some(false) {
+        self.retries = CLEANUP_RETRIES;
+        self.retry_cleanup(terminal);
+    }
+
+    /// One more cleanup attempt for a failed process.
+    fn retry_cleanup(&mut self, terminal: Option<&File>) {
+        if self.retries == 0 {
+            return;
+        }
+        let exited = match self.child_pid().map(child_exited) {
+            Some(Ok(exited)) => exited,
+            // Already reaped: its IDs may have been recycled, so signal
+            // nothing more.
+            None | Some(Err(rustix::io::Errno::CHILD)) => {
+                self.retries = 0;
+                return;
+            }
+            Some(Err(_)) => false,
+        };
+        if !exited {
             let _ = self.child.kill();
+        }
+        let done = self
+            .child_pid()
+            .is_none_or(|pid| self.signal_all(pid, exited, terminal).is_ok());
+        self.retries -= 1;
+        if done || self.retries == 0 {
+            self.retries = 0;
+            self.collect();
+        }
+    }
+
+    /// Reap a failed leader once it has exited, keeping its status.
+    fn collect(&mut self) {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            self.code = status.code();
+            self.signal = status.signal();
+        }
+    }
+
+    /// Use every remaining attempt now, when no later tick will come.
+    fn settle(&mut self, terminal: Option<&File>) {
+        while self.retries > 0 {
+            self.retry_cleanup(terminal);
         }
     }
 
@@ -265,21 +328,50 @@ impl Running {
         }
         // Keep the leader waitable until after signalling its group, so the
         // kernel cannot recycle the process ID in between.
-        #[cfg(target_os = "linux")]
+        self.signal_all(pid, state == ProcessState::Exited, terminal)?;
+        self.reap(state)
+    }
+
+    /// Signal the session members, the terminal's foreground group and the
+    /// leader's group. Every step runs even when an earlier one fails; the
+    /// first failure is returned.
+    fn signal_all(&mut self, pid: Pid, exited: bool, terminal: Option<&File>) -> Result<()> {
+        let mut first = None;
         if terminal.is_some() {
-            kill_terminal_session(pid)?;
-        }
-        if let Some(foreground) = terminal.and_then(foreground_group) {
-            if foreground != pid {
-                signal_group(foreground)?;
+            // The first terminal step: the session scan on Linux, the
+            // foreground group elsewhere.
+            let injected = self.injected_scan_error();
+            if injected {
+                note(&mut first, Err(Error::Io));
+            }
+            #[cfg(target_os = "linux")]
+            if !injected {
+                note(&mut first, kill_terminal_session(pid));
+            }
+            if let Some(foreground) = terminal.and_then(foreground_group) {
+                if foreground != pid && (cfg!(target_os = "linux") || !injected) {
+                    note(&mut first, signal_group(foreground));
+                }
             }
         }
         match signal_group(pid) {
-            Err(Error::PermissionDenied)
-                if state == ProcessState::Exited && only_exited_leader(pid) => {}
-            result => result?,
+            Err(Error::PermissionDenied) if exited && only_exited_leader(pid) => {}
+            result => note(&mut first, result),
         }
-        self.reap(state)
+        first.map_or(Ok(()), Err)
+    }
+
+    #[cfg(test)]
+    fn injected_scan_error(&mut self) -> bool {
+        self.scan_errors
+            .checked_sub(1)
+            .map(|left| self.scan_errors = left)
+            .is_some()
+    }
+
+    #[cfg(not(test))]
+    fn injected_scan_error(&mut self) -> bool {
+        false
     }
 
     fn child_pid(&self) -> Option<Pid> {
@@ -302,7 +394,11 @@ impl Running {
     fn tick(&mut self, now: Instant, terminal: Option<&File>) -> Result<()> {
         if self.state != ProcessState::Running {
             if self.state == ProcessState::Failed {
-                let _ = self.child.try_wait();
+                if self.retries > 0 {
+                    self.retry_cleanup(terminal);
+                } else {
+                    self.collect();
+                }
             }
             return Ok(());
         }
@@ -324,6 +420,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.finish(ProcessState::Cancelled, None);
+        self.settle(None);
         let _ = self.child.try_wait();
     }
 }
@@ -336,6 +433,13 @@ fn child_exited(pid: Pid) -> rustix::io::Result<bool> {
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Keep the first failure of a cleanup that carries on past it.
+fn note(first: &mut Option<Error>, result: Result<()>) {
+    if let Err(error) = result {
+        first.get_or_insert(error);
     }
 }
 
@@ -505,6 +609,7 @@ impl Drop for Terminal {
         let _ = self
             .process
             .finish(ProcessState::Cancelled, Some(&self.master));
+        self.process.settle(Some(&self.master));
     }
 }
 
@@ -524,7 +629,7 @@ impl Processes {
         for job in self.commands.values_mut() {
             if let Err(error) = job.process.tick(now, None).and_then(|()| job.fill(limits)) {
                 if job.process.failure.is_none() {
-                    job.process.fail(error);
+                    job.process.fail(error, None);
                 }
             }
         }
@@ -547,7 +652,7 @@ impl Processes {
                 })
             {
                 if terminal.process.failure.is_none() {
-                    terminal.process.fail(error);
+                    terminal.process.fail(error, Some(&terminal.master));
                 }
             }
         }
@@ -767,10 +872,18 @@ fn only_exited_leader(_pid: Pid) -> bool {
 
 // A terminal may create multiple process groups in its session. Linux pidfds
 // let us signal a checked session member without signalling a recycled PID.
+// A failure for one member does not stop the walk; the first one is returned.
 #[cfg(target_os = "linux")]
 fn kill_terminal_session(leader: Pid) -> Result<()> {
+    let mut first = None;
     for entry in std::fs::read_dir("/proc").map_err(io_error)? {
-        let entry = entry.map_err(io_error)?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                first.get_or_insert(io_error(error));
+                continue;
+            }
+        };
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -785,16 +898,21 @@ fn kill_terminal_session(leader: Pid) -> Result<()> {
         let fd = match process::pidfd_open(pid, process::PidfdFlags::empty()) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::SRCH) => continue,
-            Err(error) => return Err(os_error(error)),
+            Err(error) => {
+                first.get_or_insert(os_error(error));
+                continue;
+            }
         };
         if session_of(pid) == Some(leader) {
             match process::pidfd_send_signal(fd, Signal::KILL) {
                 Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-                Err(error) => return Err(os_error(error)),
+                Err(error) => {
+                    first.get_or_insert(os_error(error));
+                }
             }
         }
     }
-    Ok(())
+    first.map_or(Ok(()), Err)
 }
 
 #[cfg(target_os = "linux")]
@@ -910,6 +1028,98 @@ mod tests {
         );
     }
 
+    /// Wait until no process is left in `group`. Killed members are zombies
+    /// until whoever inherited them reaps them.
+    fn group_gone(group: Pid) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match process::test_kill_process_group(group) {
+                Err(rustix::io::Errno::SRCH) => return true,
+                _ if std::time::Instant::now() >= deadline => return false,
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    #[test]
+    fn failed_command_stop_still_signals_its_group() {
+        // The shell waits on a background child in its own process group.
+        // A failed stop must not leave that child running.
+        let mut running = Running::spawn(
+            fixture("/bin/sh", &["-c", "/bin/sleep 30 & /bin/sleep 30; wait"]),
+            directory(),
+            &Limits::default(),
+            None,
+        )
+        .unwrap();
+        let group = running.child_pid().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        running.stop_error = Some(Error::PermissionDenied);
+        assert_eq!(
+            running.finish(ProcessState::Cancelled, None),
+            Err(Error::PermissionDenied)
+        );
+        assert_eq!(running.state, ProcessState::Failed);
+        assert_eq!(running.failure, Some(Error::PermissionDenied));
+        assert_eq!(running.retries, 0, "cleanup finished on the first retry");
+        assert_eq!(running.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(group_gone(group), "the command's group survived");
+    }
+
+    #[test]
+    fn failed_terminal_cleanup_step_still_signals_and_retries() {
+        let limits = Limits::default();
+        let mut processes = Processes::default();
+        let open = TerminalOpen {
+            process: fixture("/bin/sh", &["-c", "/bin/sleep 30 & /bin/sleep 30; wait"]),
+            rows: 24,
+            cols: 80,
+        };
+        let id = processes
+            .open_terminal(open, directory(), &limits, 1)
+            .unwrap()
+            .session;
+        std::thread::sleep(Duration::from_millis(200));
+        let terminal = processes.terminals.get_mut(&id).unwrap();
+        let group = terminal.process.child_pid().unwrap();
+        // The first step fails on the stop and on every retry but the last.
+        terminal.process.scan_errors = CLEANUP_RETRIES;
+        assert_eq!(
+            terminal
+                .process
+                .finish(ProcessState::Cancelled, Some(&terminal.master)),
+            Err(Error::Io)
+        );
+        assert_eq!(terminal.process.state, ProcessState::Failed);
+        assert_eq!(terminal.process.failure, Some(Error::Io));
+        // The leader stays unreaped while retries remain, so its group ID
+        // cannot be recycled, and is reaped once a retry succeeds.
+        assert_eq!(terminal.process.retries, CLEANUP_RETRIES - 1);
+        // Ticks are spaced as the server spaces them, so the killed leader
+        // has exited by the time the last retry succeeds.
+        for _ in 0..CLEANUP_RETRIES {
+            std::thread::sleep(Duration::from_millis(20));
+            processes.tick(Instant::now(), &limits).unwrap();
+        }
+        let terminal = processes.terminals.get(&id).unwrap();
+        assert_eq!(terminal.process.retries, 0);
+        assert_eq!(terminal.process.scan_errors, 0);
+        assert_eq!(terminal.process.signal, Some(libc::SIGKILL));
+        // Every attempt signalled the leader's group despite the failed step.
+        assert!(group_gone(group), "the terminal's group survived");
+        assert_eq!(
+            processes.read_terminal(
+                TerminalRead {
+                    session: id,
+                    cursor: 0
+                },
+                false,
+                64
+            ),
+            Err(Error::Io)
+        );
+    }
+
     #[test]
     fn cleanup_failure_is_recorded_and_later_commands_still_work() {
         let limits = Limits::default();
@@ -928,7 +1138,7 @@ mod tests {
             .unwrap();
         let job = &mut processes.commands.get_mut(&1).unwrap().process;
         assert_eq!(
-            job.finish_with(|_| Err(Error::PermissionDenied)),
+            job.finish_with(None, |_| Err(Error::PermissionDenied)),
             Err(Error::PermissionDenied)
         );
         processes.tick(Instant::now(), &limits).unwrap();

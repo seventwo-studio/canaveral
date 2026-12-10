@@ -70,8 +70,8 @@ that was moved out of the root after an earlier one.
 
 | Platform | Resolution | Guaranteed |
 | --- | --- | --- |
-| Linux 5.6 and later | `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_XDEV` and `RESOLVE_NO_SYMLINKS` for every resolution. Reads open the leaf with `O_PATH`, check its type, and reopen that inode through `/proc/self/fd`. | No symbolic link is followed at any component, resolution does not leave the root or cross a mount, and a read opens the inode whose type was checked. Requires procfs. |
-| Linux without `openat2` | When `openat2` returns `ENOSYS` or `EPERM` (an older kernel or a filtering sandbox), one `O_NOFOLLOW` open per component, each from the previous directory descriptor, with a device check per directory. | As above, except that a bind mount of the same device inside the workspace is not detected. |
+| Linux 5.6 and later | `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_XDEV` and `RESOLVE_NO_SYMLINKS` for every resolution. Reads open the leaf with `O_PATH`, check its type, and reopen that inode through `/proc/self/fd`. List, stat, delete and a write destination take metadata from the leaf opened `O_PATH \| O_NOFOLLOW` with the same flags, never from `fstatat`. | No symbolic link is followed at any component, resolution does not leave the root or cross a mount, including a mount point at the leaf, and a read opens the inode whose type was checked. Requires procfs. |
+| Linux without `openat2` | When `openat2` returns `ENOSYS` or `EPERM` (an older kernel or a filtering sandbox), one `O_NOFOLLOW` open per component, each from the previous directory descriptor, with a device check per directory. Leaf metadata comes from `fstatat` without following links, with the same device check. | As above, except that a bind mount of the same device inside the workspace, at any component or the leaf, is not detected. |
 | macOS | The same component walk. Reads check the leaf's type and identity before and after opening it. | No symbolic link is followed at any component and resolution stays on the root's device. |
 | Windows | The agent advertises no Files operations. | Nothing. |
 
@@ -129,10 +129,16 @@ for a normal exit and `signal` for the signal that ended the process.
 Process groups for commands are cancelled on disconnect. A retained
 terminal can reconnect at a byte cursor within its detach window. Cleanup
 failures become `failed` command status with a typed `failure` and do not
-close the channel.
+close the channel. A failed cleanup step does not skip the others: the
+leader is killed and its group, the terminal's foreground group and, on
+Linux, the checked session members are still signalled. A failed cleanup is
+retried on each later tick, up to eight times, before the leader is reaped;
+until then the unreaped leader keeps its process and group IDs from being
+recycled.
 
 On Linux, terminal cleanup also walks session members and signals checked
-members by pidfd. A process that creates a new session, or forks outside the
+members by pidfd. A member that cannot be checked or signalled does not stop
+the walk. A process that creates a new session, or forks outside the
 cleanup snapshot, can survive until the supervisor reaps the workload. On
 macOS the leader's group and the terminal's foreground group are stopped.
 A separate background job-control group can survive until supervisor cleanup.
@@ -237,6 +243,14 @@ that needs more reconnects.
 A duplex stream has independent credit, cursors, and half-closes for its two
 directions. The connection reserves receive and send windows separately.
 Credit stays charged until the application consumes or discards the bytes.
+A stream stops holding one of the live stream slots once both directions
+have ended, or its abort is acknowledged, and no ticket on it is
+outstanding. Both ends count slots the same way, so an end that still holds
+unread bytes from a closed stream does not refuse the node's next open. Those
+bytes stay charged to that end's connection window, and the stream can no
+longer be aborted, only consumed or discarded. An end holding unread bytes
+from 16 closed streams refuses to grant more credit until the application
+consumes some.
 An abort closes both directions. The peer sends `StreamAborted` after
 processing the abort. Data already in flight can use its existing credit
 until that acknowledgement. The receiver discards it while aborting.
@@ -274,7 +288,10 @@ Request expiry sends Cancel. A reply is required by the end of cancellation
 grace. Stream lifetime, credit starvation, and data starvation abort only
 the affected stream and report a typed expiry to the caller. The agent
 must confirm stream readiness or send an abort after an open, and must
-acknowledge a received abort. Missing these required responses is a protocol
+acknowledge a received abort. The node must acknowledge the agent's aborts in
+turn: the agent closes the channel with an abort-acknowledgement deadline
+fault when one stays unacknowledged for 10 seconds, even while Pings keep the
+channel otherwise alive. Missing these required responses is a protocol
 violation. Protocol violations and transport failures close the channel.
 
 The node initiates Ping every 10 seconds, with one outstanding Ping at a
@@ -312,12 +329,13 @@ forwarding resource IDs or replay requests.
 | --- | --- |
 | Frame, chunk, frame I/O deadline | 128 KiB, 32 KiB, 30 s |
 | Offered versions per layer, pending calls, live streams | 8, 16, 16 |
+| Closed streams with unread bytes, per end | 16 |
 | Skipped stream ID ranges per connection | 1,024 |
 | Credit per stream direction and per connection direction | 128 KiB, 1 MiB |
 | Credit per control-stream notification | 1 KiB |
 | Manifest-bearing stream, file, transfer | 64 MiB each |
 | Request and cancellation grace | 30 s, 5 s |
-| Stream readiness, abort acknowledgement and producer credit starvation | 10 s each |
+| Stream readiness, abort acknowledgement (on both ends) and producer credit starvation | 10 s each |
 | Data starvation with receive credit | 30 s |
 | Ping interval and peer idle deadline | 10 s, 30 s |
 | Transfer and display stream lifetime | 10 min each |

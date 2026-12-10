@@ -759,3 +759,68 @@ fn data_after_abort_releases_credit_on_both_ends() {
     wire.exchange(NODE, credit(2, MAX_STREAM_CREDIT));
     wire.settled(&[2], true);
 }
+
+/// Streams whose directions all ended stop counting against `MAX_STREAMS` on
+/// both ends at once, even while the consumer still holds their unread bytes.
+/// The peer may then open new streams, and the consumer bounds its unread
+/// closed streams locally by refusing more credit.
+#[test]
+fn closed_streams_with_unread_bytes_free_their_slots() {
+    let full = MAX_STREAMS as u64;
+    for (producer, duplex) in [(NODE, false), (AGENT, false), (NODE, true)] {
+        let consumer = peer(producer);
+        let mut wire = Wire::active();
+        for id in 1..=full {
+            if duplex {
+                tunnel(&mut wire, id);
+            } else {
+                transfer(&mut wire, id, producer);
+            }
+            wire.exchange(consumer, credit(id, 4));
+            wire.exchange(producer, data(id, 0));
+            wire.exchange(producer, Message::StreamEnd { id });
+            if duplex {
+                wire.exchange(consumer, Message::StreamEnd { id });
+            }
+        }
+        for side in [NODE, AGENT] {
+            assert_eq!(wire.end(side).open_streams(), 0, "{side:?}");
+        }
+        assert_eq!(wire.end(consumer).closed_unread(), MAX_STREAMS);
+        assert!(wire.end(consumer).stream_live(1));
+        assert!(!wire.end(producer).stream_live(1));
+        // Nothing remains on the wire to abort; consuming discards.
+        assert_eq!(wire.send(consumer, abort(1)), Err(Fault::Unexpected));
+
+        // The node opens a full set of new streams and the agent accepts.
+        for id in full + 1..=2 * full {
+            transfer(&mut wire, id, producer);
+        }
+        for side in [NODE, AGENT] {
+            assert_eq!(wire.end(side).open_streams(), MAX_STREAMS, "{side:?}");
+        }
+        let over = Message::StreamOpen {
+            id: 2 * full + 1,
+            binding: StreamBinding::Transfer {
+                transfer: 2 * full + 1,
+                source: producer,
+                manifest: None,
+            },
+        };
+        assert_eq!(wire.send(NODE, over.clone()), Err(Fault::Limit));
+
+        // The consumer grants no credit until it reads a closed stream.
+        assert_eq!(wire.send(consumer, credit(full + 1, 4)), Err(Fault::Limit));
+        wire.end(consumer).consumed(1, producer, 4).unwrap();
+        assert!(!wire.end(consumer).stream_live(1));
+        wire.exchange(consumer, credit(full + 1, 4));
+        for id in 2..=full {
+            wire.end(consumer).consumed(id, producer, 4).unwrap();
+        }
+        wire.settled(&(1..=full).collect::<Vec<_>>(), false);
+        wire.settled(&(full + 1..=2 * full).collect::<Vec<_>>(), true);
+        // The agent counts the same: one more open is over its limit too.
+        wire.to_agent.push_back(over);
+        assert_eq!(wire.deliver(AGENT), Err(Fault::Limit));
+    }
+}

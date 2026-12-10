@@ -2432,7 +2432,7 @@ coverage:
           - protocol::handshake_and_keepalive
           - protocol::request_correlation_and_hostile_peers
           - protocol::multiplex_credit_and_hostile_streams
-          - protocol::aborted_streams_keep_buffered_bytes_charged
+          - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
       - job: core/capability-windows
         tests:
           - protocol::message_goldens
@@ -2442,7 +2442,7 @@ coverage:
           - protocol::handshake_and_keepalive
           - protocol::request_correlation_and_hostile_peers
           - protocol::multiplex_credit_and_hostile_streams
-          - protocol::aborted_streams_keep_buffered_bytes_charged
+          - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
   - capabilities:
       - capability-limit:list_entries
       - capability-limit:list_bytes
@@ -2480,6 +2480,7 @@ coverage:
       - agent-protocol-limit:MAX_VERSIONS
       - agent-protocol-limit:MAX_PENDING
       - agent-protocol-limit:MAX_STREAMS
+      - agent-protocol-limit:MAX_CLOSED_UNREAD
       - agent-protocol-limit:MAX_STREAM_CREDIT
       - agent-protocol-limit:MAX_CONNECTION_CREDIT
       - agent-protocol-limit:MAX_STREAM_TRANSFER_BYTES
@@ -2491,7 +2492,7 @@ coverage:
           - protocol::handshake_and_keepalive
           - protocol::request_correlation_and_hostile_peers
           - protocol::multiplex_credit_and_hostile_streams
-          - protocol::aborted_streams_keep_buffered_bytes_charged
+          - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
           - crossings::skipped_ranges_are_bounded
       - job: core/capability-windows
         tests:
@@ -2499,7 +2500,7 @@ coverage:
           - protocol::handshake_and_keepalive
           - protocol::request_correlation_and_hostile_peers
           - protocol::multiplex_credit_and_hostile_streams
-          - protocol::aborted_streams_keep_buffered_bytes_charged
+          - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
           - crossings::skipped_ranges_are_bounded
   - capabilities:
       - feature:agent-path-confinement
@@ -2508,6 +2509,8 @@ coverage:
       - job: core/capability-agent
         tests:
           - agent_conformance::file_symlink_race_and_path_types
+          - canaveral_agent::files::tests::leaf_metadata_follows_no_link
+          - canaveral_agent::files::tests::leaf_metadata_does_not_cross_a_mount
   - capabilities:
       - feature:agent-workspace-boundary
       - feature:agent-direct-execution
@@ -2533,6 +2536,7 @@ coverage:
           - crossings::crossing_credit_and_close
           - crossings::crossing_data_and_abort
           - crossings::crossing_close_and_close
+          - crossings::closed_streams_with_unread_bytes_free_their_slots
           - crossings::crossing_heartbeat_and_anything
       - job: core/capability-windows
         tests:
@@ -2545,6 +2549,7 @@ coverage:
           - crossings::crossing_credit_and_close
           - crossings::crossing_data_and_abort
           - crossings::crossing_close_and_close
+          - crossings::closed_streams_with_unread_bytes_free_their_slots
           - crossings::crossing_heartbeat_and_anything
   - capabilities:
       - feature:agent-opened-stream-tracking
@@ -2594,10 +2599,13 @@ coverage:
           - canaveral_agent::processes::tests::cleanup_accepts_already_reaped_children
           - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
           - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
+          - canaveral_agent::processes::tests::failed_command_stop_still_signals_its_group
+          - canaveral_agent::processes::tests::failed_terminal_cleanup_step_still_signals_and_retries
   # Native Linux coverage gaps in the agent:
-  # - Cross-mount refusal by openat2, and selecting the component walk when
-  #   openat2 is unavailable (the walk itself runs in the unit test above),
-  #   and procfs unavailable.
+  # - Refusal of a same-device bind mount by openat2 needs mount privileges.
+  #   The hosted test refuses /proc at the leaf through openat2 itself.
+  #   Selecting the component walk when openat2 is unavailable (the walk
+  #   itself runs in the unit test above), and procfs unavailable.
   # - A directory renamed out of the root inside one mutation. Only the
   #   stated precondition (the workspace is its own mount) closes that window.
   # - Filesystem without O_TMPFILE support, and PR_SET_DUMPABLE refusal.
@@ -2650,6 +2658,12 @@ coverage:
           - node_driver::unanswered_requests_cancel_then_close_despite_heartbeats
           - node_driver::cancellation_grace_accepts_reply_and_releases_slot
           - node_driver::stream_ready_credit_and_lifetime_are_independent
+  - capabilities:
+      - feature:agent-abort-ack-deadline
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::unacknowledged_agent_abort_closes_the_channel
   - capabilities:
       - feature:agent-node-driver-peer-faults
     checks:
