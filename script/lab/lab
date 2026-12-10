@@ -267,6 +267,8 @@ esac
 command -v limactl >/dev/null || die 'install Lima 2.3 or later'
 command -v jq >/dev/null || die 'install jq'
 limactl() { command limactl --tty=false "$@"; }
+# Supervised steps run the binary directly, so an interrupt signals limactl itself.
+limactl_bin=$(type -P limactl)
 
 lock_held=false
 cleanup=()
@@ -456,7 +458,7 @@ boot() {
   # Invariant III: recovery stops only a guest this invocation started.
   if [[ $status != Running ]]; then
     started=true
-    if ! supervise limactl start --timeout=10m "$name"; then
+    if ! supervise "$limactl_bin" --tty=false start --timeout=10m "$name"; then
       write_state boot-failed
       stop_started_guest
       die "boot failed; $name was stopped and marked boot-failed (retry with lab start, remove with lab clean)"
@@ -465,7 +467,7 @@ boot() {
   if [[ ! -f $instance/$provisioned_name ]]; then
     phase=provision
     write_state provisioning
-    if ! supervise limactl shell --workdir / "$name" bash -s -- "$profile" < "$script_dir/provision.sh"; then
+    if ! supervise "$limactl_bin" --tty=false shell --workdir / "$name" bash -s -- "$profile" < "$script_dir/provision.sh"; then
       write_state provision-failed
       stop_started_guest
       die "provisioning failed; $name was marked provision-failed and stopped if this command started it (retry with lab start, remove with lab clean)"

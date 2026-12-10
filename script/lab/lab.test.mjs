@@ -78,7 +78,15 @@ echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
         await new Promise(resolve => setTimeout(resolve, 20));
       }
       child.kill('SIGTERM');
-      return { ...(await closed), stderr };
+      // The stub sleeps for 60 s; output closes promptly only if the harness
+      // ended the limactl process it was supervising.
+      let timer;
+      const outlived = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`limactl outlived the interrupted harness: ${stderr}`)), 10_000); });
+      try {
+        return { ...(await Promise.race([closed, outlived])), stderr };
+      } finally {
+        clearTimeout(timer);
+      }
     },
     script(name, args, overrides) {
       const path = fileURLToPath(new URL(`./${name}`, import.meta.url));
@@ -1002,7 +1010,7 @@ test('Apple rehearsal refuses a ref without the VM driver types before building'
     'crates/canaveral-vm/src/apple.rs': 'pub struct MacOsInstallation;\n',
   });
   writeFileSync(join(evidence, 'existing'), '');
-  const passed = rehearse(compatible.worktree, compatible.ref, ['macos', join(lab.root, 'restore.ipsw'), 'a'.repeat(64)]);
+  const passed = rehearse(compatible.worktree, compatible.ref);
   assert.equal(passed.status, 1);
   assert.doesNotMatch(passed.stderr, /lacks/);
   assert.match(passed.stderr, /evidence directory must be empty/);
