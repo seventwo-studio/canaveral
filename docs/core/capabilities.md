@@ -212,8 +212,12 @@ Three invariants hold for every command and terminal:
    process that was checked, never a recycled ID.
 2. No cleanup call blocks without bound. Stopping a process signals it and
    returns. The leader is collected with non-blocking waits on later ticks
-   for up to 10 seconds. `Agent::shutdown`, and dropping the agent, signal
-   every process and poll for all of them together for at most 100 ms.
+   for up to 10 seconds. `Agent::shutdown`, and dropping the agent, stop
+   every process and run all of their cleanups together for at most
+   100 ms. Within that window a failed signal round is retried an eighth
+   of the window later, as a tick would, not immediately: macOS refuses the
+   group signal for a terminal's session until its killed leader is
+   waitable. Rounds still due when the window closes run at once.
 3. Cleanup that cannot be completed is never dropped silently. A process is
    tracked from the moment it is spawned, so a setup step that fails after
    a successful spawn retires it like any other. A process that leaves the
